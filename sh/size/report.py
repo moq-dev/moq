@@ -62,6 +62,10 @@ RETIRED = {
     # Dart stopped shipping x86_64 macOS and the x86_64 iOS simulator (moq-dev/moq#10302).
     "release/dart-lib-x86_64-apple-darwin/libmoq_ffi.dylib.deflated",
     "release/dart-lib-x86_64-apple-ios/libmoq_ffi.dylib.deflated",
+    # Go switched Windows from the MSVC archive to the GNU archive (moq-dev/moq#12345).
+    # Temporary: delete after 2027-01-15, once every retained report predates the switch.
+    "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
+    "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.dll.lib",
 }
 
 

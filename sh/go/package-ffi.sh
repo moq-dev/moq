@@ -20,7 +20,7 @@ set -euo pipefail
 #   $LIB_DIR/x86_64-unknown-linux-gnu/libmoq_ffi.a
 #   $LIB_DIR/aarch64-unknown-linux-gnu/libmoq_ffi.a
 #   $LIB_DIR/aarch64-apple-darwin/libmoq_ffi.a
-#   $LIB_DIR/x86_64-pc-windows-msvc/moq_ffi.lib
+#   $LIB_DIR/x86_64-pc-windows-gnu/libmoq_ffi.a
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GO_ROOT="$(cd "$SCRIPT_DIR/../../go" && pwd)"
@@ -140,9 +140,8 @@ cp "$GENERATED_H" "$PKG_STAGE/moq/moq.h"
 # Go 1.26.11 and 1.27.4 refuse to link a cgo archive with LLVM bitcode or GCC LTO
 # sections ("disallowed LTO section"). Rust's prebuilt compiler_builtins embeds
 # bitcode and skips LTO, so every staticlib carries it; the linker never reads
-# it. llvm-objcopy can't rewrite the MSVC .lib in one pass (its raw-dylib
-# import members are unsupported), so strip the offending members one by one
-# and replace them in place. rustc's own llvm-tools read every target's format.
+# it. Strip the offending members one by one and replace them in place. rustc's
+# own llvm-tools read every target's format.
 LLVM_BIN="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin"
 for tool in llvm-ar llvm-objcopy llvm-objdump; do
     [[ -x "$LLVM_BIN/$tool" ]] || {
@@ -200,7 +199,7 @@ GO_LIBS=(
     "x86_64-unknown-linux-gnu:linux_amd64:libmoq_ffi.a"
     "aarch64-unknown-linux-gnu:linux_arm64:libmoq_ffi.a"
     "aarch64-apple-darwin:darwin_arm64:libmoq_ffi.a"
-    "x86_64-pc-windows-msvc:windows_amd64:moq_ffi.lib"
+    "x86_64-pc-windows-gnu:windows_amd64:libmoq_ffi.a"
 )
 STAGED_ANY=false
 for entry in "${GO_LIBS[@]}"; do
@@ -255,7 +254,7 @@ Source, issues, and pull requests live in [moq-dev/moq](https://github.com/moq-d
 go get moq.dev/moq-ffi@v${VERSION}
 \`\`\`
 
-Prebuilt native libraries for \`linux/amd64\`, \`linux/arm64\`, \`darwin/arm64\` (\`libmoq_ffi.a\`), and \`windows/amd64\` (\`moq_ffi.lib\`) ship in nested modules, \`moq.dev/moq-ffi/lib/<goos>_<goarch>\`, required at this same version. A build downloads only its own platform's library. Windows is experimental: cgo's default MinGW toolchain doesn't yet link the MSVC-built library (https://github.com/moq-dev/moq/issues/12345).
+Prebuilt native libraries for \`linux/amd64\`, \`linux/arm64\`, \`darwin/arm64\`, and \`windows/amd64\` (\`libmoq_ffi.a\`) ship in nested modules, \`moq.dev/moq-ffi/lib/<goos>_<goarch>\`, required at this same version. A build downloads only its own platform's library.
 
 See [moq-dev/moq/go/ffi/README.md](https://github.com/moq-dev/moq/blob/main/go/ffi/README.md) for usage and the release process.
 

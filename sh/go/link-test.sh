@@ -33,6 +33,38 @@ VERSION="${name#moq-ffi-}"
 VERSION="v${VERSION%-go}"
 HOST="$(go env GOOS)_$(go env GOARCH)"
 
+run_consumer_without_mingw() {
+    if [[ "$HOST" != windows_amd64 ]]; then
+        "./$exe"
+        return
+    fi
+
+    # The executable must carry the MinGW runtimes. Remove every MinGW-like
+    # directory, including the directory that supplied the compiler, before
+    # launching it so a dynamic runtime dependency cannot hide in PATH.
+    local compiler compiler_path mingw_bin entry clean_path
+    for compiler in x86_64-w64-mingw32-gcc gcc; do
+        if compiler_path=$(command -v "$compiler" 2>/dev/null); then
+            mingw_bin=$(cd "$(dirname "$compiler_path")" && pwd)
+            break
+        fi
+    done
+    [[ -n "${mingw_bin:-}" ]] || {
+        echo "go link-test: could not locate the MinGW compiler to remove from PATH" >&2
+        return 1
+    }
+    clean_path=""
+    IFS=: read -ra entries <<<"$PATH"
+    for entry in "${entries[@]}"; do
+        [[ -z "$entry" ]] && continue
+        if [[ "$entry" == "$mingw_bin" || "${entry,,}" == *mingw* || "${entry,,}" == *ucrt* ]]; then
+            continue
+        fi
+        clean_path="${clean_path:+$clean_path:}$entry"
+    done
+    PATH="$clean_path" "./$exe"
+}
+
 # Build the proxy before pointing the go command at it: modzip's own
 # dependencies come from the default proxy.
 for dir in "$PACKAGE" "$PACKAGE"/lib/*/; do
@@ -75,7 +107,21 @@ GOMODCACHE="$WORK/tidy-cache" go mod tidy
 export GOMODCACHE="$WORK/build-cache"
 exe="consumer$(go env GOEXE)"
 go build -o "$exe" .
-"./$exe"
+if [[ "$HOST" == windows_amd64 ]]; then
+    objdump=$(command -v x86_64-w64-mingw32-objdump || command -v objdump || true)
+    [[ -n "$objdump" ]] || {
+        echo "go link-test: objdump is required to inspect Windows DLL imports" >&2
+        exit 1
+    }
+    imports=$("$objdump" -p "$exe")
+    if grep -Eiq 'DLL Name: (libstdc\+\+-6|libgcc_s_seh-1|libwinpthread-1)\.dll' <<<"$imports"; then
+        echo "go link-test: Windows executable imports a MinGW runtime DLL" >&2
+        grep -Ei 'DLL Name: (libstdc\+\+-6|libgcc_s_seh-1|libwinpthread-1)\.dll' <<<"$imports" >&2
+        exit 1
+    fi
+    echo "go link-test: no MinGW runtime DLL imports"
+fi
+run_consumer_without_mingw
 libs="$GOMODCACHE/cache/download/moq.dev/moq-ffi/lib"
 fetched=$(find "$libs" -name '*.zip' 2>/dev/null | sed "s|^$libs/||; s|/@v/.*||" | sort)
 if [[ "$fetched" != "$HOST" ]]; then
@@ -88,5 +134,5 @@ echo "go build: downloaded only lib/$HOST"
 go mod vendor
 rm -f "$exe"
 go build -mod=vendor -o "$exe" .
-"./$exe"
+run_consumer_without_mingw
 echo "go mod vendor: built and ran"

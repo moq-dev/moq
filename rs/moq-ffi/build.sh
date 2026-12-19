@@ -154,6 +154,19 @@ build_target() {
         if [[ "$target" == "aarch64-unknown-linux-gnu" && "$target" != "$HOST_TARGET" ]]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
         fi
+        if [[ "$target" == "x86_64-pc-windows-gnu" && "$target" != "$HOST_TARGET" ]]; then
+            if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+                mingw_cc=x86_64-w64-mingw32-gcc
+            elif [[ "$HOST_TARGET" == *-windows-* ]] && command -v gcc >/dev/null 2>&1; then
+                mingw_cc=gcc
+            else
+                echo "Error: x86_64-pc-windows-gnu needs a MinGW gcc linker" >&2
+                exit 1
+            fi
+            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$mingw_cc"
+            export CC_x86_64_pc_windows_gnu="$mingw_cc"
+            export CXX_x86_64_pc_windows_gnu="${mingw_cc/gcc/g++}"
+        fi
 
         # An explicit host --target changes dependency cache identities too.
         if [[ "$target" != "$HOST_TARGET" ]]; then
@@ -255,7 +268,11 @@ rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR/lib"
 TARGET_DIR=$(dirname "$BUILT_LIBRARY")
 
-if [[ "$TARGET" == *"-windows-"* ]]; then
+if [[ "$TARGET" == "x86_64-pc-windows-gnu" ]]; then
+    # MinGW cgo links GNU archives. MSVC consumers use the separate target.
+    cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
+
+elif [[ "$TARGET" == *"-windows-"* ]]; then
     cp "$TARGET_DIR/moq_ffi.dll" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/moq_ffi.dll.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
     cp "$TARGET_DIR/moq_ffi.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
