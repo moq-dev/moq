@@ -994,7 +994,7 @@ if [[ -n "$RATE" ]]; then
         # One datagram of burst, so the bucket paces a flight instead of letting it through whole.
         printf '\n[down.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$RATE" "$QUEUE"
         if [[ -n "$OUTAGE" ]]; then
-            OUTAGE_AT=$((DURATION / 2 * 1000))
+            OUTAGE_AT=$((DURATION * 1000 / 2))
             OUTAGE_MS=$(awk -v value="${OUTAGE%s}" 'BEGIN { printf "%.0f", value * 1000 }')
             RESTORE_AT=$((OUTAGE_AT + OUTAGE_MS))
             printf '\n[[down.steps]]\nat = "%sms"\nloss = 1\n' "$OUTAGE_AT"
