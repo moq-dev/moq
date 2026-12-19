@@ -13,7 +13,12 @@
 //! on its own stream's FIN or reset, never because its track ended. A lost datagram is not
 //! owed: it leaves a hole that waits out the grace like a stream reset before its header.
 
-use std::{collections::BTreeMap, ops::Range, task::Poll, time::Duration};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	ops::Range,
+	task::Poll,
+	time::Duration,
+};
 
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
@@ -36,6 +41,8 @@ pub(crate) struct Tail {
 	first: Option<u64>,
 	// Streams whose header arrived and that are still being read.
 	active: u64,
+	// Starts whose group span proof was lost to a FIN-complete eviction.
+	forgotten: BTreeSet<u64>,
 	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
 	writers: BTreeMap<(u64, u64), group::Handle>,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
@@ -58,6 +65,7 @@ impl Tail {
 			streams: 0,
 			first: None,
 			active: 0,
+			forgotten: BTreeSet::new(),
 			writers: BTreeMap::new(),
 			ended: false,
 		}
@@ -78,9 +86,14 @@ impl Tail {
 	/// it forgot was accounted for, and waiting could never settle. What it owes above that is still
 	/// waited for, since the wire can yet account for it.
 	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
-		self.ledger.forgotten().is_some_and(|below| {
-			owed.iter()
-				.any(|owed| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
+		owed.iter().any(|owed| {
+			self.forgotten
+				.range(owed.start..owed.end)
+				.any(|&key| !self.covers(key..key.saturating_add(1)))
+				|| self
+					.ledger
+					.forgotten()
+					.is_some_and(|below| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
 		})
 	}
 
@@ -89,7 +102,14 @@ impl Tail {
 	/// whether proof was lost.
 	pub fn answered(&self, groups: Range<u64>) -> bool {
 		let below = self.ledger.forgotten().unwrap_or(0);
-		self.covers(groups.start.max(below)..groups.end)
+		let mut start = groups.start.max(below);
+		for &key in self.forgotten.range(start..groups.end) {
+			if !self.covers(start..key) {
+				return false;
+			}
+			start = key.saturating_add(1);
+		}
+		self.covers(start..groups.end)
 	}
 
 	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
@@ -99,9 +119,14 @@ impl Tail {
 		let below = self.ledger.forgotten().unwrap_or(0);
 		let forgotten = groups.start..groups.end.min(below);
 		let rest = groups.start.max(below)..groups.end;
+		let marked = self
+			.forgotten
+			.range(groups.start.max(below)..groups.end)
+			.map(|&key| key..key.saturating_add(1));
 		(!forgotten.is_empty())
 			.then_some(forgotten)
 			.into_iter()
+			.chain(marked)
 			.chain(self.accounted(rest))
 	}
 
@@ -111,7 +136,7 @@ impl Tail {
 	/// for what it does not cover below the first of them, so [`Self::lost`] gives the
 	/// subscription up rather than wait for good, unless the wire accounts for that start yet.
 	pub fn forget_span(&mut self, key: u64) {
-		self.ledger.forget_below(key.saturating_add(2));
+		self.forgotten.insert(key.saturating_add(1));
 	}
 
 	/// Record that the publisher's FIN ended the track.

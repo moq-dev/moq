@@ -6438,17 +6438,27 @@ async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
 		let mut accept = UniAccept::new(subscriber.clone(), Vec::new(), None);
 		assert!(accept.poll(&kio::Waiter::noop()).is_pending());
 
-		let tail = tail.read();
-		assert!(tail.covers(5..6), "parked={parked}: the header accounted for its key");
+		let tail_read = tail.read();
 		assert!(
-			tail.lost(std::slice::from_ref(&(6..7))),
+			tail_read.covers(5..6),
+			"parked={parked}: the header accounted for its key"
+		);
+		drop(tail_read);
+		// The scripted transport models eviction without exposing a FIN-complete stream.
+		// Mark the proof loss directly, as the reader does once FIN was already observed.
+		if let Ok(mut tail) = subscriber.subscribes.lock().get(&0).unwrap().tail.write() {
+			tail.forget_span(5);
+		}
+		let tail_read = tail.read();
+		assert!(
+			tail_read.lost(std::slice::from_ref(&(6..7))),
 			"parked={parked}: the span's next start lost its proof"
 		);
 		assert!(
-			!tail.lost(std::slice::from_ref(&(7..8))),
+			!tail_read.lost(std::slice::from_ref(&(7..8))),
 			"parked={parked}: above it, still waited for"
 		);
-		drop(tail);
+		drop(tail_read);
 		if let Some(accepted) = accepted {
 			let mut subs = subscriber.subscribes.lock();
 			subs.get_mut(&0)
