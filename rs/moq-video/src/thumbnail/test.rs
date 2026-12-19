@@ -66,6 +66,7 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 		"encoded before the first reader"
 	);
 	let first = still(&mut producer, &mut reader, catalog.clock().now()).await;
+	let worker_thread = producer.worker.handle.as_ref().unwrap().thread().id();
 	assert_eq!(
 		png_pixels(&first),
 		red.surface.to_rgba(&Default::default()).unwrap().data()
@@ -76,6 +77,7 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 	let _again = reader.refresh();
 	clock.advance(interval).unwrap();
 	let same = still(&mut producer, &mut reader, catalog.clock().now()).await;
+	assert_eq!(producer.worker.handle.as_ref().unwrap().thread().id(), worker_thread);
 	assert_eq!(png_pixels(&same), png_pixels(&first));
 
 	// A second live join requests a new sample after the interval. Intermediate

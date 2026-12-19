@@ -1,7 +1,9 @@
 //! On-demand PNG and JPEG renditions of a live source.
 
 use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
 use std::task::{Poll, ready};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::{fmt, str::FromStr};
 
@@ -88,6 +90,7 @@ pub struct Producer {
 	encoder: Encoder,
 	latest: Option<Arc<Frame>>,
 	state: State,
+	worker: Worker,
 }
 
 enum State {
@@ -128,6 +131,7 @@ impl Producer {
 			encoder,
 			latest: None,
 			state: State::Idle,
+			worker: Worker::default(),
 		})
 	}
 
@@ -170,15 +174,7 @@ impl Producer {
 					let encoder = self.encoder;
 					let reply = kio::Producer::new(None);
 					let result = reply.consume();
-					std::thread::Builder::new()
-						.name("moq-thumbnail".into())
-						.spawn(move || {
-							let encoded = encoder.encode(&frame).map_err(Error::codec);
-							if let Ok(mut slot) = reply.write() {
-								*slot = Some(encoded);
-							}
-						})
-						.map_err(|err| Error::CodecGone(format!("failed to spawn thumbnail thread: {err}")))?;
+					self.worker.send(Job { encoder, frame, reply })?;
 					self.state = State::Encoding { timestamp, result };
 				}
 
@@ -201,6 +197,53 @@ impl Producer {
 		Ok(Finished {
 			track: self.track.finish()?,
 		})
+	}
+}
+
+struct Job {
+	encoder: Encoder,
+	frame: Arc<Frame>,
+	reply: kio::Producer<Option<Result<bytes::Bytes, Error>>>,
+}
+
+#[derive(Default)]
+struct Worker {
+	tx: Option<Sender<Job>>,
+	handle: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+	fn send(&mut self, job: Job) -> Result<(), Error> {
+		if self.tx.is_none() {
+			let (tx, rx) = mpsc::channel::<Job>();
+			let handle = std::thread::Builder::new()
+				.name("moq-thumbnail".into())
+				.spawn(move || {
+					while let Ok(job) = rx.recv() {
+						let encoded = job.encoder.encode(&job.frame).map_err(Error::codec);
+						if let Ok(mut slot) = job.reply.write() {
+							*slot = Some(encoded);
+						}
+					}
+				})
+				.map_err(|err| Error::CodecGone(format!("failed to spawn thumbnail thread: {err}")))?;
+			self.tx = Some(tx);
+			self.handle = Some(handle);
+		}
+		self.tx
+			.as_ref()
+			.unwrap()
+			.send(job)
+			.map_err(|_| Error::CodecGone("thumbnail thread exited".into()))
+	}
+}
+
+impl Drop for Worker {
+	fn drop(&mut self) {
+		self.tx.take();
+		if let Some(handle) = self.handle.take() {
+			let _ = handle.join();
+		}
 	}
 }
 

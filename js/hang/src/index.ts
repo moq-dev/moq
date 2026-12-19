@@ -11,8 +11,6 @@ export * as Net from "@moq/net";
 export * as Signals from "@moq/signals";
 /** The catalog schema describing a broadcast's tracks. */
 export * as Catalog from "./catalog/index.ts";
-/** The opt-in `compose.json` track composing independent broadcasts. */
-export * as Compose from "./compose/index.ts";
 /** Per-frame container formats, with consumers and producers to read and write them. */
 export * as Container from "./container/index.ts";
 /** Solicited viewer feedback schemas and broadcast names. */
@@ -23,5 +21,3 @@ export * as Health from "./health.ts";
 export * as Report from "./report.ts";
 /** Publisher media and transport snapshot schemas. */
 export * as Stats from "./stats.ts";
-/** Reading a broadcast's latest thumbnail still on demand. */
-export * as Thumbnail from "./thumbnail.ts";

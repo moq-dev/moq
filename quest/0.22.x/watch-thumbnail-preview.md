@@ -18,7 +18,6 @@ Public API: additive thumbnail reader/preview support in `@moq/hang` and `@moq/w
 
 ## Required
 
-- [Fix thumbnail refresh thread spawn and revert half-baked JS thumbnail preview](/quest/0.22.0/cleanup-thumbnails.md) - reverts `#12268`'s JS surface ahead of the next patch cut
 - [Publish thumbnails from @moq/publish and moq CLI](/quest/0.22.x/publish-thumbnails.md) - stock publishers emit catalog `thumbnail` renditions so previews work out of the box
 
 ## Related
