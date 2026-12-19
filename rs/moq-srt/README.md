@@ -62,26 +62,6 @@ while let Some(request) = server.accept().await {
 }
 ```
 
-### One port with QUIC
-
-`Server::feed` serves SRT on a QUIC listener's port instead of binding its own:
-pass it the `moq_tokio::quic::demux::Demux::srt` feed of the demux the QUIC
-server runs (`moq_relay::Relay::srt` for an embedded relay). The demux sends
-each SRT caller's handshake to the feed, and the listener pins the caller's
-address to SRT once the handshake completes, so the rest of its session reaches
-SRT whatever its first byte, while QUIC from any other address stays QUIC.
-
-```rust
-let mut server = moq_srt::Server::feed(relay.srt().expect("tokio serves QUIC"), moq_srt::Config::default())?;
-```
-
-### Rate caps
-
-Set `Import::rate` to a `moq_net::bandwidth::Limit` to cap the MPEG-TS a
-publisher sends. SRT has no receiver backpressure, so a publisher past the cap
-plus its burst is closed with `Error::RateLimited`. The limit is live: changing
-it applies to every session that shares it.
-
 ### Encryption
 
 Set `Import::passphrase` or `Export::passphrase` to encrypt a connection with

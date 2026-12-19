@@ -58,11 +58,11 @@ or any moq-transport draft) reaches the [auth server](/bin/relay/auth#the-contra
 with it as `implementation`, which is where to count client versions; older clients
 arrive without one.
 
-`bind` is the relay's one UDP port. Beside QUIC it carries WebRTC media and SRT
-for an [embedder](/bin/relay/#embed) that takes each feed; otherwise that traffic
-is dropped, as are STUN Binding queries and anything else. `/metrics` counts the
-drops in `moq_relay_demux_dropped_total` by `reason`: `unclaimed` (WebRTC or SRT
-with no embedder feed), `overflow`, `stun`, and `unknown`. Not with `runtime.io_uring`, which
+`bind` is the relay's one UDP port. Beside QUIC it carries WebRTC media for an
+[embedder](/bin/relay/#embed) that takes it; otherwise that traffic is dropped,
+as are STUN Binding queries and anything else. `/metrics` counts the drops in
+`moq_relay_demux_dropped_total` by `reason`: `unclaimed` (WebRTC with no
+embedder), `overflow`, `stun`, and `unknown`. Not with `runtime.io_uring`, which
 serves QUIC alone.
 
 `reset.secret` lets a relay restarted on the same address reset its

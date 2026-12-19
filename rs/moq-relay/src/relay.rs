@@ -119,12 +119,9 @@ pub struct Relay {
 	/// The cluster's own QUIC listener, requiring a client certificate. `None`
 	/// unless `cluster.listen.bind` is set.
 	peers: Option<moq_tokio::Listener>,
-	/// The tokio QUIC listener's demux, which every worker shares, until its WebRTC
-	/// feed is taken. `None` when nothing on tokio serves QUIC: a stream-only relay, or
-	/// the io_uring workers.
+	/// The tokio QUIC listener's demux, which every worker shares. `None` when
+	/// nothing on tokio serves QUIC: a stream-only relay, or the io_uring workers.
 	demux: Option<moq_tokio::quic::demux::Demux>,
-	/// The same demux, which hands out one SRT feed at a time.
-	srt: Option<moq_tokio::quic::demux::Demux>,
 	/// The sockets this relay hands to the relay that replaces it. `None` unless
 	/// `handoff.socket` is set.
 	handoff: Option<crate::handoff::Handoff>,
@@ -443,7 +440,6 @@ impl Relay {
 			workers,
 			#[cfg(uring)]
 			uring,
-			srt: demux.clone(),
 			demux,
 			handoff,
 			alone,
@@ -505,17 +501,6 @@ impl Relay {
 	/// split the port yet.
 	pub fn webrtc(&mut self) -> Option<moq_tokio::quic::demux::WebRtc> {
 		self.demux.take().map(|demux| demux.webrtc())
-	}
-
-	/// SRT arriving on the QUIC port, for an embedder's SRT listener (`moq_srt::Server::feed`)
-	/// to serve and answer through the same port: each caller's handshake request, then its
-	/// session once the listener pins it.
-	///
-	/// Until it is taken, and once it is dropped, that traffic is dropped and counted.
-	/// `None` while a feed taken earlier on the same listening sockets is alive, or when no
-	/// tokio listener serves QUIC, as for [`Self::webrtc`].
-	pub fn srt(&self) -> Option<moq_tokio::quic::demux::Srt> {
-		self.srt.as_ref().and_then(moq_tokio::quic::demux::Demux::srt)
 	}
 
 	/// The RTMP and RTMPS connections the public web listeners classify, for the

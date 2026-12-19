@@ -23,10 +23,9 @@ runtimes (`moq-tokio` and `moq-uring`).
 - **`fd`**: passing open sockets to another process over a Unix stream socket.
 - **`cpu`**: pinning worker threads to cores.
 - **`demux`**: classifying each datagram on a shared port by its first byte
-  (RFC 7983), and an SRT caller's handshake by its header, so QUIC, the WebRTC
-  media path (ICE, DTLS, RTP), and SRT share one socket, plus the pin table and
-  per-source queue the listeners divert through. Every QUIC endpoint behind it
-  turns QUIC-bit greasing off.
+  (RFC 7983), so QUIC and the WebRTC media path (ICE, DTLS, RTP) share
+  one socket, plus the pin table and per-source queue the listeners divert
+  through. Every QUIC endpoint behind it turns QUIC-bit greasing off.
 - **`udp`**: sending and receiving with GSO, GRO, and ECN, a hard fork of
   [quinn-udp](https://github.com/quinn-rs/quinn). All credit for it goes to
   the quinn developers; it stays under quinn's MIT or Apache-2.0 license. See
