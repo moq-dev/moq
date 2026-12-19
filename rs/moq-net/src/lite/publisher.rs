@@ -4734,8 +4734,6 @@ struct TrackRun {
 	track: track::Subscriber,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
 	idle: Option<Box<Idle>>,
-	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.
-	waited_on_children: bool,
 	/// Lite-05/06: the name's datagram track, which the subscription carries too.
 	datagrams: Option<LegacyDatagrams>,
 	/// How many ranges the SUBSCRIBE carried, which the first SUBSCRIBE_START answers once
@@ -4992,7 +4990,6 @@ impl TrackRun {
 			gave_way: false,
 			children: SendCell::default(),
 			idle: None,
-			waited_on_children: false,
 			datagrams: None,
 		}
 	}
@@ -5727,14 +5724,8 @@ impl TrackRun {
 				Err(err) => opening.settle_failed(&err),
 			}
 		}
-		// A retired machine releases its group; wake the track side only when it was
-		// waiting for children to drain or a group waiting for credit may now be stuck.
-		if self.children.len() < running
-			&& (self.opening.is_some() || (self.waited_on_children && self.children.is_empty()))
-		{
-			if self.children.is_empty() {
-				self.waited_on_children = false;
-			}
+		// A retired machine releases its group and may have changed state the track side reads.
+		if self.children.len() < running {
 			Idle::disarm(&mut self.idle);
 		}
 		// A group whose header does not fit this peer's varint wrote nothing. The
@@ -5992,10 +5983,8 @@ impl TrackRun {
 						if reranked || forwarded {
 							return Poll::Ready(Ok(ControlFlow::Continue(())));
 						}
-						self.waited_on_children = !self.children.is_empty();
 						return Poll::Pending;
 					}
-					self.waited_on_children = false;
 					// A verdict the read reached on its way to the end, such as a skip a copy it let
 					// go of declared, goes out first: it is already answered, so no upstream wait
 					// holds it back, and the drops below name not found only what is left.
@@ -6104,21 +6093,20 @@ impl TrackRun {
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
 		// range is answered, every group stream has drained, and every group is accounted for.
-		if self.peer_fin && self.bounded {
-			if !self.children.is_empty() {
-				self.waited_on_children = true;
-			} else if self.opening.is_none()
-				&& self.answer.waiting() == 0
-				&& matches!(
-					self.answer,
-					Answer::Ranges(Ranges {
-						delivery: Delivery::Answered { .. },
-						..
-					})
-				) && self.track.told_covered(self.floor)
-			{
-				return Poll::Ready(Ok(ControlFlow::Break(())));
-			}
+		if self.peer_fin
+			&& self.bounded
+			&& self.children.is_empty()
+			&& self.opening.is_none()
+			&& self.answer.waiting() == 0
+			&& matches!(
+				self.answer,
+				Answer::Ranges(Ranges {
+					delivery: Delivery::Answered { .. },
+					..
+				})
+			) && self.track.told_covered(self.floor)
+		{
+			return Poll::Ready(Ok(ControlFlow::Break(())));
 		}
 		Poll::Pending
 	}

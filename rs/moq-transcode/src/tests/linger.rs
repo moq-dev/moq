@@ -182,7 +182,6 @@ async fn linger_keeps_encoding_across_gaps_and_finishes_the_last_group() {
 async fn default_and_budgeted_rungs_stop_at_the_open_group() {
 	kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let budgeted = Config {
-		linger: Duration::from_secs(10),
 		sessions: Sessions::new(std::num::NonZeroUsize::MIN),
 		..Default::default()
 	};

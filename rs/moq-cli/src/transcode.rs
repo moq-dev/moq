@@ -19,22 +19,26 @@ pub struct Args {
 	#[usage(long)]
 	pub output: Option<String>,
 
-	/// A ladder rung as `size:bitrate[:codec[:fps]]` (short-side pixels : bits per
-	/// second : `h264` or `h265` : maximum frames per second), repeatable, e.g.
-	/// `--rung 1080:8000000:h264 --rung 720:2500000::30`. Within each codec, short
+	/// A ladder rung as `size:bitrate` or comma-separated `key=value` pairs, repeatable. For
+	/// example, `--rung 720:2500000` or `--rung size=720,bitrate=2500000,fps=30,codec=h264`.
+	/// Within each codec, short
 	/// sides and bitrates must increase together; input order does not matter.
 	/// Rungs above the source are dropped. A same-size rung needs a lower known
-	/// bitrate or deinterlacing, unless naming a codec on any rung made its codec,
-	/// other than the source's, a fallback ranked below the source. The fps cap is
+	/// bitrate or deinterlacing, unless `--codec-fallback` makes a codec other than
+	/// the source's a fallback ranked below the source. The fps cap is
 	/// whole frames per second. A faster source is divided down to the fps
 	/// cap (60 to 30, 50 to 25). The codec defaults to H.264 and the fps to the
 	/// source's. Defaults to a 240p..1080p ladder capped by the default video cap formula.
 	#[usage(long = "rung")]
 	rungs: Vec<RungArg>,
 
-	/// Audio target as `codec[:bitrate][:layout]`, repeatable. For example,
-	/// `--audio-rung opus:96000:2` or `--audio-rung aac` (macOS and Windows).
-	/// Use mono (1) or stereo (2), as in `opus:mono` for the default bitrate.
+	/// Treat rungs whose codec differs from the source as fallbacks for players that cannot decode it.
+	#[usage(long)]
+	codec_fallback: bool,
+
+	/// Audio target as comma-separated `key=value` pairs, repeatable. For example,
+	/// `--audio-rung codec=opus,bitrate=96000,layout=stereo` or `--audio-rung codec=aac`.
+	/// AAC requires a platform encoder. Linux supports Opus and uncompressed PCM.
 	/// Each language and label keeps its originals and gets missing targets on demand.
 	#[usage(long = "audio-rung")]
 	audio: Vec<AudioArg>,
@@ -92,8 +96,7 @@ pub struct Args {
 	pub v4l2_decoder: Option<std::path::PathBuf>,
 }
 
-/// A `size:bitrate[:codec[:fps]]` rung, e.g. `720:2500000`, `1080:8000000:h264`, or
-/// `720:2500000::30`.
+/// A `size:bitrate` or `key=value` rung.
 ///
 /// A newtype because Usage builds a value through `FromStr`, and `Rung` is not ours.
 #[derive(Clone)]
@@ -103,15 +106,35 @@ impl std::str::FromStr for RungArg {
 	type Err = String;
 
 	fn from_str(arg: &str) -> Result<Self, Self::Err> {
-		let mut fields = arg.split(':');
-		let (Some(size), Some(bitrate), codec, fps, None) = (
-			fields.next(),
-			fields.next(),
-			fields.next(),
-			fields.next(),
-			fields.next(),
-		) else {
-			return Err(format!("expected size:bitrate[:codec[:fps]], got `{arg}`"));
+		let (size, bitrate, codec, fps) = if let Some((size, bitrate)) = arg.split_once(':') {
+			if bitrate.contains(':') {
+				return Err(format!("expected size:bitrate or key=value pairs, got `{arg}`"));
+			}
+			(size, bitrate, None, None)
+		} else {
+			let mut size = None;
+			let mut bitrate = None;
+			let mut codec = None;
+			let mut fps = None;
+			for pair in arg.split(',') {
+				let (key, value) = pair
+					.split_once('=')
+					.ok_or_else(|| format!("expected key=value, got `{pair}`"))?;
+				match key {
+					"size" if size.is_none() => size = Some(value),
+					"bitrate" if bitrate.is_none() => bitrate = Some(value),
+					"codec" if codec.is_none() => codec = Some(value),
+					"fps" if fps.is_none() => fps = Some(value),
+					"size" | "bitrate" | "codec" | "fps" => return Err(format!("duplicate key `{key}`")),
+					_ => return Err(format!("unknown key `{key}`")),
+				}
+			}
+			(
+				size.ok_or_else(|| "missing key `size`".to_string())?,
+				bitrate.ok_or_else(|| "missing key `bitrate`".to_string())?,
+				codec,
+				fps,
+			)
 		};
 		let size: u32 = size.parse().map_err(|e| format!("invalid short side `{size}`: {e}"))?;
 		let bitrate: u64 = bitrate
@@ -140,25 +163,31 @@ impl std::str::FromStr for AudioArg {
 	type Err = String;
 
 	fn from_str(arg: &str) -> Result<Self, Self::Err> {
-		let mut fields = arg.split(':');
-		let codec = fields
-			.next()
-			.unwrap_or_default()
+		let mut codec = None;
+		let mut bitrate = None;
+		let mut layout = None;
+		for pair in arg.split(',') {
+			let (key, value) = pair
+				.split_once('=')
+				.ok_or_else(|| format!("expected key=value, got `{pair}`"))?;
+			match key {
+				"codec" if codec.is_none() => codec = Some(value),
+				"bitrate" if bitrate.is_none() => bitrate = Some(value),
+				"layout" if layout.is_none() => layout = Some(value),
+				"codec" | "bitrate" | "layout" => return Err(format!("duplicate key `{key}`")),
+				_ => return Err(format!("unknown key `{key}`")),
+			}
+		}
+		let codec = codec
+			.ok_or_else(|| "missing key `codec`".to_string())?
 			.parse::<moq_audio::encode::Codec>()
 			.map_err(|e| e.to_string())?;
 		let mut rung = moq_transcode::AudioRung::new(codec);
-		let layout = match (fields.next(), fields.next(), fields.next()) {
-			(None, None, None) => None,
-			(Some(name @ ("mono" | "stereo")), None, None) => Some(name),
-			(Some(""), Some(layout), None) => Some(layout),
-			(Some(rate), layout, None) => {
-				rung.bitrate = Some(moq_net::bandwidth::Rate::from_bps(
-					rate.parse().map_err(|e| format!("invalid bitrate `{rate}`: {e}"))?,
-				));
-				layout
-			}
-			_ => return Err(format!("expected codec[:bitrate][:layout], got `{arg}`")),
-		};
+		if let Some(rate) = bitrate {
+			rung.bitrate = Some(moq_net::bandwidth::Rate::from_bps(
+				rate.parse().map_err(|e| format!("invalid bitrate `{rate}`: {e}"))?,
+			));
+		}
 		rung.layout = match layout {
 			Some("mono" | "1") => Some(moq_audio::Layout::Mono),
 			Some("stereo" | "2") => Some(moq_audio::Layout::Stereo),
@@ -210,6 +239,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		config.ladder =
 			moq_transcode::Ladder::new(args.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
 	}
+	config.codec_fallback = args.codec_fallback;
 	config.encoder.backend = match args.encoder.as_str() {
 		"auto" => moq_video::encode::Backend::Auto,
 		"hardware" => moq_video::encode::Backend::Hardware,
@@ -356,16 +386,16 @@ mod tests {
 		for (arg, size, bitrate, codec, max) in [
 			("720:2500000", 720, 2_500_000, None, None),
 			(
-				"1080:8000000:h264",
+				"size=1080,bitrate=8000000,codec=h264",
 				1080,
 				8_000_000,
 				Some(moq_video::encode::Codec::H264),
 				None,
 			),
-			("720:2500000::30", 720, 2_500_000, None, fps(30)),
-			("720:2500000::", 720, 2_500_000, None, None),
+			("size=720,bitrate=2500000,fps=30", 720, 2_500_000, None, fps(30)),
+			("size=720,bitrate=2500000", 720, 2_500_000, None, None),
 			(
-				"720:2000000:h265:25",
+				"size=720,bitrate=2000000,codec=h265,fps=25",
 				720,
 				2_000_000,
 				Some(moq_video::encode::Codec::H265),
@@ -379,10 +409,11 @@ mod tests {
 		}
 		for arg in [
 			"720",
-			"720:2500000:vp9",
-			"720:2500000::0",
-			"720:2500000::x",
-			"720:2500000:h264:30:1",
+			"720:2500000:h264",
+			"size=720,bitrate=2500000,codec=vp9",
+			"size=720,bitrate=2500000,fps=0",
+			"size=720,bitrate=2500000,size=360",
+			"size=720,bitrate=2500000,wat=1",
 		] {
 			assert!(parse(arg).is_err(), "{arg}");
 		}
@@ -395,21 +426,23 @@ mod tests {
 			("stereo", 2, moq_audio::Layout::Stereo),
 		] {
 			for arg in [
-				format!("opus:{name}"),
-				format!("opus::{count}"),
-				format!("opus::{name}"),
+				format!("codec=opus,layout={name}"),
+				format!("codec=opus,layout={count}"),
 			] {
 				let rung = arg.parse::<AudioArg>().unwrap().0;
 				assert_eq!(rung.layout, Some(layout));
 				assert_eq!(rung.bitrate, None);
 			}
-			for arg in [format!("opus:32000:{name}"), format!("opus:32000:{count}")] {
+			for arg in [
+				format!("codec=opus,bitrate=32000,layout={name}"),
+				format!("codec=opus,bitrate=32000,layout={count}"),
+			] {
 				let rung = arg.parse::<AudioArg>().unwrap().0;
 				assert_eq!(rung.layout, Some(layout));
 				assert_eq!(rung.bitrate.unwrap().as_bps(), 32_000);
 			}
 		}
-		assert!("opus:32000:6".parse::<AudioArg>().is_err());
+		assert!("codec=opus,bitrate=32000,layout=6".parse::<AudioArg>().is_err());
 	}
 
 	/// A pending source catalog is a real run even before an encoder is needed. Replacing

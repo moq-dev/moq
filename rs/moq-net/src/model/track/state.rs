@@ -912,6 +912,18 @@ impl TrackState {
 			return false;
 		}
 		let taken = fills.taken(ending);
+		let boundary = state.data.max_key.and_then(|max| {
+			state
+				.data
+				.production
+				.appended
+				.or_else(|| (!state.data.upstream.anchors.received()).then_some(0))
+				.filter(|from| *from < max)
+				.map(|from| from..max)
+		});
+		let no_taken = boundary
+			.as_ref()
+			.is_none_or(|run| taken.overlapping(run.clone()).next().is_none());
 		// No handler is left to answer what the read window retired, so the skips it still
 		// retains go back to readers, keeping their original deadlines.
 		let mut retired = state.data.production.retired_skips.clone();
@@ -924,6 +936,11 @@ impl TrackState {
 		let skips = state.unproduced(taken);
 		for run in skips.iter() {
 			state.settle_run(run.clone());
+		}
+		// With no fill still able to create a key, the newest created group settles the
+		// boundary as well. This keeps forgotten gaps below it as NotFound after a later append.
+		if no_taken && let Some(run) = boundary {
+			state.skip_to(run.end);
 		}
 		!skips.is_empty() || !retired.is_empty()
 	}
@@ -2224,13 +2241,10 @@ impl TrackState {
 		from
 	}
 
-	/// Where a join placed at time `target` starts for a reader within `budget`: past the
-	/// groups the cache let go of, from the one containing `target` up, that the budget already
-	/// expired. They left before the join, so a publisher answering it never holds them (see
-	/// [`Self::join_start`]) and a direct reader reports none of them either, as `@moq/net`'s
-	/// reports no stale miss below the first group it passes. A fresh one, or a held group
-	/// containing `target`, keeps `target`.
-	pub(super) fn past_stale_departures(&self, target: u64, budget: Duration) -> u64 {
+	/// Where a bounded live join placed at `target` starts after groups evicted before it.
+	/// A publisher answering the join never holds those groups (see [`Self::join_start`]), so a
+	/// direct reader starts at the first group this copy holds after them, regardless of freshness.
+	pub(super) fn past_departures(&self, target: u64) -> u64 {
 		// The cache let go of the last group starting by `target`, which then contains it.
 		let Some((&gone, _)) = self.data.eviction.departed.range(..=target).next_back() else {
 			return target;
@@ -2241,17 +2255,7 @@ impl TrackState {
 		let Some((&first, _)) = self.walked(target..).next() else {
 			return target;
 		};
-		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
-		let edge = self.drift_edge(&Servable::ALL);
-		let mut start = target;
-		// Each piece shares one successor, so its newest key judges it, as a miss is judged.
-		for piece in self.split_at_departed(gone..first, &Servable::ALL) {
-			if !self.drifted(piece.end - 1, &edge, budget) {
-				break;
-			}
-			start = piece.end;
-		}
-		start
+		first
 	}
 
 	/// The first drop of `run` this track holds that settles a reader within `budget` reading

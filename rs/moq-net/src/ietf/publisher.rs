@@ -4150,10 +4150,25 @@ impl Publisher {
 
 	/// Close out every open PUBLISH_NAMESPACE request. A no-op for a loop whose entries
 	/// ride the SUBSCRIBE_NAMESPACE stream itself, which retracts them by ending.
-	fn withdraw_requests(&self, target: &mut Target, requests: &mut HashMap<crate::Path, NamespaceRequest>) {
-		let suffixes: Vec<crate::Path> = requests.keys().cloned().collect();
+	fn withdraw_requests(
+		&self,
+		target: &mut Target,
+		requests: &mut HashMap<crate::Path, NamespaceRequest>,
+		watched: &mut HashMap<crate::Path, Watched>,
+	) {
+		let suffixes: Vec<crate::Path> = match target {
+			Target::Requests => requests.keys().cloned().collect(),
+			Target::Inline(_) => watched
+				.iter()
+				.filter(|(_, watch)| watch.sent.wanted())
+				.map(|(suffix, _)| suffix.clone())
+				.collect(),
+		};
 		for suffix in suffixes {
-			let _ = self.withdraw_namespace(target, requests, suffix);
+			let _ = self.withdraw_namespace(target, requests, suffix.clone());
+			if let Some(watch) = watched.get_mut(&suffix) {
+				watch.sent = Advert::None;
+			}
 		}
 	}
 
@@ -6045,7 +6060,7 @@ impl ForwardNamespaces {
 
 	/// This loop's advertisements die with it.
 	fn end(&mut self, publisher: &Publisher, ns: &mut Namespaces, res: Result<(), Error>) -> Result<(), Error> {
-		publisher.withdraw_requests(&mut ns.target, &mut ns.requests);
+		publisher.withdraw_requests(&mut ns.target, &mut ns.requests, &mut ns.watched);
 		res
 	}
 
@@ -6272,7 +6287,7 @@ impl ForwardNamespaces {
 			NamespaceEvent::Update(None) => {
 				// The origin is gone: withdraw everything, then finish the stream and wait for
 				// delivery.
-				publisher.withdraw_requests(&mut ns.target, &mut ns.requests);
+				publisher.withdraw_requests(&mut ns.target, &mut ns.requests, &mut ns.watched);
 				self.state = ForwardState::Drain;
 			}
 			NamespaceEvent::Update(Some((update, active, restart))) => {

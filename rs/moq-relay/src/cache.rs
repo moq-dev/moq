@@ -289,6 +289,13 @@ enum Pressure {
 impl Pressure {
 	/// Watch PSI triggers where the host offers them, or fall back to the interval.
 	fn arm() -> anyhow::Result<Self> {
+		// A simulator has no host memory-pressure timeline. Keeping the fallback on its
+		// clock also keeps every governor wake scheduler-local, so the cross-thread wake
+		// probe continues to cover the simulated relay rather than an OS poll thread.
+		#[cfg(any(test, feature = "test-support"))]
+		if kio::clock::sim::is_running() {
+			return Ok(Self::Interval);
+		}
 		#[cfg(target_os = "linux")]
 		if let Some(watch) =
 			psi::Watch::start().map_err(|err| anyhow::anyhow!("failed to watch memory pressure: {err}"))?

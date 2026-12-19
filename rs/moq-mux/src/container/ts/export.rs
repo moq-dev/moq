@@ -4819,6 +4819,11 @@ where
 	/// generation still going out) is no lag of the sink's.
 	/// Returns whether it shed.
 	fn shed(&mut self) -> bool {
+		// A zero-delay export has no sink-lag budget. Frames may wait in the jitter
+		// buffer behind a decode clock, so shedding them would drop valid input.
+		if self.program.delay.is_zero() {
+			return false;
+		}
 		// Once every source has ended, the tail goes out late if it must.
 		if self.program.mux_rate.is_none() || self.held.is_some() || self.program.schedule.ended() {
 			return false;

@@ -12,7 +12,7 @@ decoder downstream sees the captions it expects. On-demand HLS export
 (`moq-hls`) keeps passthrough in-band SEI untouched, declares those passthrough
 channels per output video rendition in HLS playlists, and
 serves text-native captions as WebVTT sidecars through
-[export](/quest/0.23/text-export.md) instead of re-injecting stateful SEI
+[export](/quest/0.23/text-export/core.md) instead of re-injecting stateful SEI
 into stateless segments.
 
 ## Plan
@@ -22,7 +22,7 @@ text format, CEA-608/708 included where the container carries it (rejected:
 WebVTT for transcripts only; narrowed 2026-12-02 below so passthrough SEI is
 preserved and on-demand `moq-hls` uses passthrough declarations plus WebVTT
 sidecars). The text-native tracks themselves are
-[export](/quest/0.23/text-export.md)'s.
+[export](/quest/0.23/text-export/core.md)'s.
 
 Decided 2026-12-02 (maintainer, `/quest-plan`):
 
@@ -35,10 +35,10 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
   and `mkv` for raw caption tracks) and keep on-demand `moq-hls` stateless:
   `moq-hls` declares passthrough in-band SEI channels in HLS playlists (DASH
   MPD export is removed in [delete-hls-dash](/quest/0.23/delete-hls-dash.md)) and
-  uses [export](/quest/0.23/text-export.md)'s WebVTT sidecar subtitles for
+  uses [export](/quest/0.23/text-export/core.md)'s WebVTT sidecar subtitles for
   authored and transcribed text-native tracks across all variants (rejected:
   injecting stateful 608 SEI inside stateless on-demand `moq-hls` segments).
-  Explicit scope boundary: because [export](/quest/0.23/text-export.md)
+  Explicit scope boundary: because [export](/quest/0.23/text-export/core.md)
   stays text-native and `moq-hls` does not inject SEI, imported raw
   `cea608`/`cea708` captions are carried in `moq-hls` only on passthrough
   H.264/H.265 variants (non-passthrough transcoded, AV1, or VP9 variants carry
@@ -124,7 +124,7 @@ Decided 2026-12-02 (maintainer, `/quest-plan`):
 ### Cue encoding, pacing, and push container call sites
 
 Recommendation: for text-native formats (`vtt`, `ttml`, `utf8`, `transcript`),
-encode from the cues [export](/quest/0.23/text-export.md) converts each
+encode from the cues [export](/quest/0.23/text-export/core.md) converts each
 format to, writing roll-up for a transcript and for `utf8`, whose text arrives
 as it is spoken, and pop-on for cue formats; assign unoccupied 608 fields and
 708 services per the rules above, carrying the language in MPEG-TS's caption
@@ -160,14 +160,14 @@ push container exporters: `rs/moq-mux/src/container/fmp4/export.rs`,
 same per-channel/per-service insertion rule for raw `cea608`/`cea708` tracks
 missing from that channel in the video (even when the video already carries
 other in-band channels), while text-native renditions stay on Matroska's own
-`S_TEXT` tracks via [export](/quest/0.23/text-export.md).
+`S_TEXT` tracks via [export](/quest/0.23/text-export/core.md).
 
 ### On-demand HLS playlist declarations (`moq-hls` and `moq-transcode`)
 
 `moq-hls` does not inject SEI into on-demand segments (`fmp4::Muxer::fragment`):
 passthrough H.264/H.265 renditions keep their original in-band SEI intact, and
 authored/transcribed text-native captions are served as WebVTT sidecars through
-[export](/quest/0.23/text-export.md).
+[export](/quest/0.23/text-export/core.md).
 
 - **Forward source text tracks in `moq-transcode`:** update
   `rs/moq-transcode/src/catalog.rs` to forward source `text` rendition
@@ -200,4 +200,4 @@ Public API: none beyond the exporters' output. Wire: none.
 
 ## Required
 
-- [Re-land WebVTT and SubRip text export](/quest/0.23/text-export.md) - the cue conversion each text-native format goes through
+- [Re-land WebVTT and SubRip text export](/quest/0.23/text-export/core.md) - the cue conversion each text-native format goes through

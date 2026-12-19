@@ -432,30 +432,44 @@ fn is_supported_av1(av1: &AV1) -> bool {
 ///
 /// The names are placeholders: [`Names`] decides whether a rung keeps the name
 /// its predecessor was serving or takes a fresh one.
+#[cfg(test)]
 pub(crate) fn resolve_rungs(
 	ladder: &Ladder,
 	deinterlace: Deinterlace,
 	source_name: &str,
 	source: &VideoConfig,
 ) -> Result<Vec<Resolved>, Error> {
-	let resolved = resolve_configured(ladder, deinterlace, source_name, source)?;
+	resolve_rungs_with_fallback(ladder, deinterlace, false, source_name, source)
+}
+
+/// Resolve configured rungs with the fallback policy from [`crate::Config`].
+pub(crate) fn resolve_rungs_with_fallback(
+	ladder: &Ladder,
+	deinterlace: Deinterlace,
+	codec_fallback: bool,
+	source_name: &str,
+	source: &VideoConfig,
+) -> Result<Vec<Resolved>, Error> {
+	let resolved = resolve_configured(ladder, deinterlace, codec_fallback, source_name, source)?;
 	Ok(resolved.into_iter().map(|(_, rung)| rung).collect())
 }
 
 /// Whether rungs in `codec` are fallbacks for players that can't decode a source in
-/// `source_codec`: a codec other than the source's, in a ladder that sets a codec on any rung.
-/// Setting one makes the ladder codec-aware, so every rung outside the source's codec, implicit
-/// H.264 ones included, serves the players that need it, and a player that decodes only that
-/// codec has the whole group in one tier. A ladder that sets no codec, like the default, keeps
-/// every rung in the source's tier and under its bitrate, as it was before rungs had a codec.
-fn fallback(ladder: &Ladder, source_codec: Option<moq_video::encode::Codec>, codec: moq_video::encode::Codec) -> bool {
-	source_codec != Some(codec) && ladder.rungs().iter().any(|rung| rung.codec.is_some())
+/// `source_codec`. Fallback eligibility is an explicit config policy, so setting a codec on one
+/// rung never changes another rung's filtering.
+fn fallback(
+	codec_fallback: bool,
+	source_codec: Option<moq_video::encode::Codec>,
+	codec: moq_video::encode::Codec,
+) -> bool {
+	source_codec != Some(codec) && codec_fallback
 }
 
 /// [`resolve_rungs`], each beside the configured rung it came from.
 pub(crate) fn resolve_configured<'a>(
 	ladder: &'a Ladder,
 	deinterlace: Deinterlace,
+	codec_fallback: bool,
 	source_name: &str,
 	source: &VideoConfig,
 ) -> Result<Vec<(&'a Rung, Resolved)>, Error> {
@@ -478,7 +492,7 @@ pub(crate) fn resolve_configured<'a>(
 			continue;
 		}
 		let codec = rung.output_codec();
-		let fallback = fallback(ladder, source_codec, codec);
+		let fallback = fallback(codec_fallback, source_codec, codec);
 		let progressive = side == source_side
 			&& (deinterlace == Deinterlace::Always || (source.interlaced && deinterlace == Deinterlace::Auto));
 		if !fallback

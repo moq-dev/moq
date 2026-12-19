@@ -576,6 +576,19 @@ const cases: Case[] = [
 			arrived: ["group 1000", "end"],
 		},
 	},
+	{
+		name: "fresh expired",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 0 }, { append: 1000 }, "expire"],
+		after: ["finish"],
+		early: ["group 1000"],
+		ordered: ["group 1000", "end"],
+		join: {
+			max: HOUR,
+			widened: HOUR,
+			arrived: ["group 1000", "end"],
+		},
+	},
 	// A time start before every group starts at the first group.
 	{
 		name: "time before every group",
@@ -661,6 +674,18 @@ test("publisher accounting: a released open drop leaves the keys below it owed",
 		ordered: ["group 0", "end"],
 	};
 	expect(await read(c, 0, false)).toEqual([c.early, c.ordered, ["end", "group 0"]]);
+});
+
+// A gap forgotten when the last `Requests` handle closes stays not found after a later append.
+test.each([0, 1, 2])("publisher accounting: forgotten gap stays not found after append (%i links)", async (links) => {
+	const c: Case = {
+		name: "forgotten gap after append",
+		before: [{ create: 0 }, { create: 2 }, "release", "expire"],
+		after: [{ append: 3 }, "finish"],
+		early: ["gap 0..1 not found", "group 2"],
+		ordered: ["gap 0..1 not found", "group 2", "group 3", "end"],
+	};
+	expect(await read(c, links, false)).toEqual([c.early, c.ordered, ["end", "group 2", "group 3"]]);
 });
 
 // A long-lived publisher whose newest group was created rather than appended, dropping one

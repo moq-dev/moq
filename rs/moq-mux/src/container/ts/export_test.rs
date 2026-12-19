@@ -490,6 +490,69 @@ async fn export_packs_aac_frames_up_to_their_buffer() {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn zero_delay_96khz_aac_single_frame_groups_keep_every_frame() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(
+		&mut broadcast,
+		crate::catalog::Config::default().with_catalog(crate::catalog::hang::Catalog::<tscat::Ext>::default()),
+	)
+	.unwrap();
+	let name = broadcast.unique_name(".aac");
+	let track = broadcast
+		.create_track(
+			name.as_str(),
+			hang::container::track_info(hang::catalog::PRIORITY.audio),
+		)
+		.unwrap();
+	let mut cfg = AudioConfig::new(AAC { profile: 2 }, 96_000, 2);
+	cfg.description = Some(Bytes::from_static(&[0x10, 0x10]));
+	cfg.container = Container::Legacy;
+	{
+		let mut snapshot = catalog.modify(None).unwrap();
+		snapshot.audio.renditions.insert(name.to_string(), cfg);
+		snapshot.ext.mpegts.mux_rate = Some(4_000_000);
+	}
+	let mut producer = Producer::new(track, HangWire::legacy(crate::container::Kind::Data));
+	let source = crate::source::announced(&consumer).await;
+	let stream = source
+		.catalog::<tscat::Ext>(crate::catalog::CatalogFormat::Hang)
+		.await
+		.unwrap();
+	let mut exporter = Export::new(source, stream, Duration::ZERO);
+	assert!(poll_frames(&mut exporter).is_empty());
+	let start = kio::clock::now();
+	let mut out = Vec::new();
+	for i in 0..200u64 {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_micros(i * 1024 * 1_000_000 / 96_000))).await;
+		producer
+			.write(Frame {
+				timestamp: Timestamp::from_scale(i * 1024, 96_000).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from(vec![0x21; 540]),
+				keyframe: true,
+			})
+			.unwrap();
+		producer.cut(None).unwrap();
+		out.extend(poll_frames(&mut exporter));
+	}
+	let _finished = producer.finish().unwrap();
+	out.extend(drain_frames(&mut exporter).await);
+	let ts: Vec<u8> = out.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+	let stats = exporter.stats();
+	assert!(
+		!ts.is_empty(),
+		"stats={stats:?}, buffered={}, dropped={}",
+		exporter.buffered(),
+		exporter.dropped()
+	);
+	assert_eq!(stats.release.dropped, 0, "{stats:?}");
+	assert_eq!(access_units(&out), 200, "{stats:?}");
+	assert_eq!(assert_on_time(&out), 200, "{stats:?}");
+}
+
 /// The audio PES timestamps each slice of a stream starts, keyed off the PMT's PID
 /// assignments as they stand at that slice.
 fn audio_pts_by_slice(frames: &[Frame]) -> Vec<Vec<u64>> {

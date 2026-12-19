@@ -2055,7 +2055,11 @@ impl Misses {
 		asking: &Asking,
 		given_up: &mut GivenUp,
 	) {
-		while self.can_promote() {
+		if self.unasked.is_empty() && self.front_lapsed().is_none() {
+			return;
+		}
+		let allowance = self.allowance();
+		while self.asked.len() < allowance {
 			// A lapsed run at the front comes before every unasked one, which lies past it.
 			let run = match self.front_lapsed() {
 				Some(run) => {
@@ -2067,7 +2071,8 @@ impl Misses {
 						Order::Ascending => self.unasked.iter().next(),
 						Order::Descending => self.unasked.iter().next_back(),
 					};
-					let run = run.expect("an unasked run").clone();
+					let Some(run) = run else { break };
+					let run = run.clone();
 					self.unasked.remove(run.clone());
 					run
 				}

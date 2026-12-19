@@ -244,11 +244,16 @@ impl Pipeline {
 		carry: &[Published],
 	) -> Result<Vec<Published>, Error> {
 		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
-		let resolved: Vec<_> =
-			catalog::resolve_rungs(&self.config.ladder, self.config.deinterlace, source_name, source)?
-				.into_iter()
-				.filter(|rung| catalog::paces(rung, self.context.interval))
-				.collect();
+		let resolved: Vec<_> = catalog::resolve_rungs_with_fallback(
+			&self.config.ladder,
+			self.config.deinterlace,
+			self.config.codec_fallback,
+			source_name,
+			source,
+		)?
+		.into_iter()
+		.filter(|rung| catalog::paces(rung, self.context.interval))
+		.collect();
 
 		let mut published = Vec::new();
 		let mut refused = None;

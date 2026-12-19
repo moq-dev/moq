@@ -123,6 +123,9 @@ impl Transcoder {
 		mut output: moq_net::broadcast::Producer,
 		config: Config,
 	) -> Result<Self, Error> {
+		if config.linger > std::time::Duration::ZERO && config.sessions.is_set() {
+			return Err(Error::LingerWithSessions);
+		}
 		config.encoder.qp.validate()?;
 		for (index, target) in config.audio.iter().enumerate() {
 			if config.audio[..index].contains(target) {
@@ -412,6 +415,22 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn linger_and_sessions_are_refused_together() {
+		let source = moq_net::broadcast::Info::new().produce();
+		let output = moq_net::broadcast::Info::new().produce();
+		let config = Config {
+			linger: std::time::Duration::from_secs(1),
+			sessions: Sessions::new(std::num::NonZeroUsize::MIN),
+			..Default::default()
+		};
+		let err = match Transcoder::new(source.consume(), output, config) {
+			Err(err) => err,
+			Ok(_) => panic!("accepted linger with sessions"),
+		};
+		assert!(matches!(err, Error::LingerWithSessions));
+	}
+
 	/// A live source broadcast, whose producers keep its tracks open.
 	struct Source {
 		broadcast: moq_net::broadcast::Producer,
@@ -618,6 +637,24 @@ mod tests {
 		.await;
 		assert_eq!(derived.sync.clock, Some(first));
 		assert!(!transcoder.is_finished(), "the clock change ended the transcoder");
+		transcoder.abort();
+	}
+
+	/// A source clock ahead of the local host is informal metadata, so mirroring it does not end
+	/// the transcoder with an unmappable timestamp.
+	#[tokio::test(start_paused = true)]
+	async fn a_future_source_clock_is_mirrored() {
+		let first = clock_at(1_000_000_000);
+		let mut source = RawSource::new();
+		source.publish(Some(first), 640, 360);
+		let (transcoder, mut catalogs) = follow_raw(&source);
+
+		let derived = await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
+		assert_eq!(derived.sync.clock, Some(first));
+		assert!(
+			!transcoder.is_finished(),
+			"the future source clock ended the transcoder"
+		);
 		transcoder.abort();
 	}
 

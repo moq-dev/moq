@@ -22,10 +22,8 @@ Fresh workspace sweep on 2026-12-18 (6,184 tests per pass, probe enabled):
 - `moq-relay`: `stats_end_with_the_driver` saw a wake from another thread on both schedules (random `18021509258820415379`, PCT `14611524031756134028`). Both simulated drills `bursts_cross_a_cluster` and `bursts_cross_a_flapping_peer` saw the same diagnostic on PCT (`11148177031583218359` and `16356620803399162977`). Seeds cannot control host thread timing.
 - `moq-relay` integration: `quic_sim::concurrent_groups_carry_bulk_transfers_losslessly` reported a lost wakeup in the group publisher child pushed at `rs/moq-net/src/lite/publisher.rs:5727` (random `2427050527938544249`).
 
-The fresh findings are split into three child quests before the epic can close:
+The fresh finding has one remaining child quest before the epic can close:
 - `/quest/0.22.0/sim-sweep-findings/net-cross-identity-wakes.md`
-- `/quest/0.22.0/sim-sweep-findings/relay-wake-diagnostics.md`
-- `/quest/0.22.0/sim-sweep-findings/relay-concurrent-group-wake.md`
 
 Public API: none. Wire: none.
 

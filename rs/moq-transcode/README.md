@@ -91,14 +91,14 @@ compat.codec = Some(moq_video::encode::Codec::H264);
 let mut low = moq_transcode::Rung::new(720, moq_net::bandwidth::Rate::from_bps(2_500_000));
 low.max_framerate = Some(moq_video::FrameRate::new(30, 1)?);
 config.ladder = moq_transcode::Ladder::new([compat, low])?;
+config.codec_fallback = true;
 ```
 
-Setting `codec` on any rung makes the ladder codec-aware: every rung in a codec
-other than the source's, rungs with no codec included for H.264, is a fallback
+Set `Config::codec_fallback` to make every rung in a codec other than the source's a fallback
 for players that can't decode the source. Fallbacks skip the bitrate rules, so an H.264
 rung can sit at an HEVC source's size and cost more, and they share one
-`preference` tier below the source. A ladder that sets no codec, like the
-default, keeps all its rungs in the source's tier and under its bitrate. A source
+`preference` tier below the source. With the default disabled, codec selection does not alter
+filtering. A source
 faster than `max_framerate` is divided by the smallest whole number that fits
 (60 to 30, 50 to 25 fps): the rung keeps one in that many source frames at its
 source timestamp, live and fetched alike. Each group opens on its keyframe, then
@@ -116,8 +116,8 @@ source's rate changes out from under it. Rungs
 are named past the IDs the derivative passes the source through under: a source
 rendition called `video/720p` puts the 720p rung at `video/720p.2`.
 
-Use `config.ladder.resolve(&catalog.video)` to preview a fresh transcode without
-subscribing or opening codecs. The plan names the source rendition and lists
+Use `config.ladder.resolve_with(&catalog.video, config.codec_fallback)` to preview a fresh
+transcode without subscribing or opening codecs. The plan names the source rendition and lists
 each rung's bitrate and even coded dimensions. Use `rung.size.pixels()` for
 the pixel count per frame. Actual outputs depend on the codecs available on
 the host.
