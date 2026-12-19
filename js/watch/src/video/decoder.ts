@@ -26,6 +26,11 @@ import type { Source } from "./source.ts";
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Duration.millis(500);
 
+// Maximum decoded VideoFrames parked awaiting presentation plus chunks queued in the codec.
+// Leaves remaining playout delay or lookahead encoded so a high shared delay (e.g. audio NetEQ +
+// device output latency) cannot exhaust hardware WebCodecs surface pools (~8-16 surfaces).
+const MAX_DECODED = 4;
+
 // The startup floor counts received media across holes, without counting the missing spans.
 function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start: Duration; end: Duration } {
 	let duration = Duration.ZERO;
@@ -768,6 +773,18 @@ class Rendition {
 	// at while priming: two pictures fed at the same count have nothing cut between them.
 	#cuts = 0;
 	#stretches = new Map<number, number>();
+	// Decoded VideoFrames currently parked in present() awaiting the playback clock.
+	#parked = 0;
+	// Accepted encoded media waiting for codec headroom before submission.
+	#queue: Array<
+		| { kind: "frame"; frame: Container.ReceivedFrame }
+		| { kind: "gap" }
+		| { kind: "finish"; latest: bigint | undefined }
+	> = [];
+	// Wakes the decode loop when items arrive, a parked frame closes, or the codec dequeues.
+	#decodeWake?: () => void;
+	// Wakes callers waiting for #queue to drain before flushing the codec.
+	#drainWake?: () => void;
 
 	#signals = new Effect();
 
@@ -879,12 +896,14 @@ class Rendition {
 		const signal = effect.abort;
 		// Show a decoded picture once the clock reaches it.
 		const present = async (frame: VideoFrame, generation: number) => {
+			this.#parked++;
 			try {
 				const timestamp = Duration.micros(frame.timestamp);
 				if (this.first.peek() === undefined) this.first.set(timestamp);
 				if (this.#refill?.priming) {
 					this.#refill.priming = false;
 					this.#stretches.clear();
+					this.#wakeDrain();
 				}
 
 				// Render something while we wait for the sync to catch up, unless the frame is
@@ -919,6 +938,8 @@ class Rendition {
 				});
 			} finally {
 				frame.close();
+				this.#parked--;
+				this.#wakeDecode();
 			}
 		};
 
@@ -936,9 +957,14 @@ class Rendition {
 				if (generation === 0 && this.#start && timestamp.lt(this.#start) && frame.timestamp !== this.#cover) {
 					if (this.#refill?.priming && !this.#late(timestamp)) this.#hold(frame);
 					else frame.close();
+					this.#wakeDecode();
 					return;
 				}
-				if (this.#late(timestamp)) return frame.close();
+				if (this.#late(timestamp)) {
+					frame.close();
+					this.#wakeDecode();
+					return;
+				}
 
 				const held = this.#release(timestamp);
 				if (held) void present(held, generation);
@@ -949,7 +975,15 @@ class Rendition {
 				effect.close();
 			},
 		});
+		const onDequeue = () => this.#wakeDecode();
+		if (typeof decoder.addEventListener === "function") {
+			decoder.addEventListener("dequeue", onDequeue);
+			effect.cleanup(() => decoder.removeEventListener("dequeue", onDequeue));
+		}
 		effect.cleanup(() => {
+			this.#queue.length = 0;
+			this.#wakeDecode();
+			this.#wakeDrain();
 			if (decoder.state !== "closed") decoder.close();
 		});
 
@@ -962,8 +996,12 @@ class Rendition {
 			const next = refill.next;
 			refill.next = async (media) => {
 				if (!media && refill.priming && this.#eligible && decoder.state === "configured") {
-					await decoder.flush().catch(() => {});
+					await this.#waitForDrain(signal);
 					if (signal.aborted) return false;
+					if (refill.priming && decoder.state === "configured") {
+						await decoder.flush().catch(() => {});
+						if (signal.aborted) return false;
+					}
 					media = !refill.priming;
 				}
 				return next(media);
@@ -1012,56 +1050,7 @@ class Rendition {
 
 		this.#description = this.config.description ? Catalog.Hex.toBytes(this.config.description) : undefined;
 		this.#configure(decoder);
-
-		let previous: Duration | undefined;
-		let latest: bigint | undefined;
-		const recovery = new Recovery();
-
-		this.#spawn(effect, async () => {
-			for (;;) {
-				const next = await nextMedia(consumer, effect.abort);
-				if (!next) break;
-				if (next.kind === "finish") {
-					await this.#onFinish(effect, decoder, latest);
-					break;
-				}
-				this.#onRead(next, latest);
-
-				// A gap or declared end cuts the decoded span; neither bridges buffered ranges.
-				if (next.kind !== "frame") {
-					if (next.kind === "gap") recovery.gap();
-					previous = undefined;
-					// Nothing it cut is covered by the picture before it.
-					this.#cuts++;
-					continue;
-				}
-				const { frame } = next;
-
-				// An older keyframe would replace the codec references needed by live deltas. Group
-				// starts only grow within a subscription, so neither a hole nor an endpoint
-				// resets this guard. Rejected payloads still count as received bytes.
-				const stale = latest !== undefined && next.group < latest;
-				const accepted = !stale && recovery.accept(frame);
-				this.#receive(frame, accepted);
-				if (!accepted) continue;
-
-				// Track decode buffer: frames sent to decoder but not yet rendered. Only bridge from
-				// the previous frame when no gap or end came between them. Group ids can't answer that:
-				// they aren't required to be sequential (some encoders derive them from DTS), so
-				// adjacency neither proves continuity nor rules out a gap the consumer skipped, and
-				// reporting a skipped span as decoded overstates the buffer.
-				if (previous !== undefined) {
-					this.#addBuffered(previous, frame.timestamp);
-				}
-
-				previous = frame.timestamp;
-
-				latest = next.group;
-				this.#resetAtKeyframe(decoder, frame);
-				this.#submit(decoder, frame);
-				if (this.#refill || !this.sync.playing.peek()) await this.#waitForSpace(effect, frame.timestamp);
-			}
-		});
+		this.#pump(effect, consumer, decoder);
 	}
 
 	async #runCmaf(effect: Effect, sub: Moq.Track.Subscriber, decoder: VideoDecoder): Promise<void> {
@@ -1091,7 +1080,12 @@ class Rendition {
 		// Configure decoder with description from catalog
 		this.#description = description;
 		this.#configure(decoder);
+		this.#pump(effect, consumer, decoder);
+	}
 
+	// Read encoded media from `consumer` without stalling ingress accounting or arrival tracking, and
+	// submit it to `decoder` only while parked + queued pictures stay within `MAX_DECODED`.
+	#pump(effect: Effect, consumer: Container.Consumer, decoder: VideoDecoder): void {
 		let previous: Duration | undefined;
 		let latest: bigint | undefined;
 		const recovery = new Recovery();
@@ -1101,14 +1095,22 @@ class Rendition {
 				const next = await nextMedia(consumer, effect.abort);
 				if (!next) break;
 				if (next.kind === "finish") {
-					await this.#onFinish(effect, decoder, latest);
+					if (this.ended.peek() === undefined) this.ended.set(latest ?? 0n);
+					this.#queue.push({ kind: "finish", latest });
+					this.#wakeDecode();
 					break;
 				}
 				this.#onRead(next, latest);
 
-				// Do not bridge buffered ranges across a gap or end (see #runLegacy).
+				// A gap or declared end cuts the decoded span; neither bridges buffered ranges.
 				if (next.kind !== "frame") {
-					if (next.kind === "gap") recovery.gap();
+					if (next.kind === "gap") {
+						recovery.gap();
+						if (latest !== undefined) {
+							this.#queue.push({ kind: "gap" });
+							this.#wakeDecode();
+						}
+					}
 					previous = undefined;
 					// Nothing it cut is covered by the picture before it.
 					this.#cuts++;
@@ -1124,21 +1126,98 @@ class Rendition {
 				this.#receive(frame, accepted);
 				if (!accepted) continue;
 
-				// Track decode buffer (see #runLegacy: bridge only when no gap or end came between,
-				// never on group adjacency, which proves nothing about the timeline).
+				// Track decode buffer: frames received and accepted for decode, not yet rendered. Only
+				// bridge from the previous frame when no gap or end came between them. Group ids can't
+				// answer that: they aren't required to be sequential (some encoders derive them from
+				// DTS), so adjacency neither proves continuity nor rules out a gap the consumer skipped,
+				// and reporting a skipped span as decoded overstates the buffer.
 				if (previous !== undefined) {
 					this.#addBuffered(previous, frame.timestamp);
 				}
 
 				previous = frame.timestamp;
-
-				if (decoder.state === "closed") break;
 				latest = next.group;
-				this.#resetAtKeyframe(decoder, frame);
-				this.#submit(decoder, frame);
+				this.#prime(frame);
+				this.#queue.push({ kind: "frame", frame });
+				this.#wakeDecode();
 				if (this.#refill || !this.sync.playing.peek()) await this.#waitForSpace(effect, frame.timestamp);
 			}
 		});
+
+		this.#spawn(effect, async () => {
+			for (;;) {
+				while (!effect.abort.aborted && this.#queue.length === 0) {
+					await this.#waitDecode(effect.abort);
+				}
+				if (effect.abort.aborted) break;
+				const item = this.#queue[0];
+				if (item.kind === "gap") {
+					this.#queue.shift();
+					this.#holed = true;
+					this.#wakeDrain();
+					continue;
+				}
+				if (item.kind === "finish") {
+					this.#queue.shift();
+					this.#wakeDrain();
+					await this.#onFinish(effect, decoder, item.latest);
+					break;
+				}
+				// Reordered codecs drop decodeQueueSize back to 0 once they ingest an input into their
+				// DPB, so they keep receiving input until they emit MAX_DECODED parked VideoFrames.
+				while (!effect.abort.aborted && this.#parked + (decoder.decodeQueueSize ?? 0) >= MAX_DECODED) {
+					await this.#waitDecode(effect.abort);
+				}
+				if (effect.abort.aborted) break;
+				// #onBreak() can discard the queued timeline while waiting for headroom.
+				if (this.#queue[0] !== item) continue;
+				this.#queue.shift();
+				this.#wakeDrain();
+				if (decoder.state === "closed") break;
+				this.#resetAtKeyframe(decoder, item.frame);
+				this.#submit(decoder, item.frame);
+			}
+		});
+	}
+
+	#wakeDecode(): void {
+		const wake = this.#decodeWake;
+		this.#decodeWake = undefined;
+		wake?.();
+	}
+
+	#waitDecode(signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return Promise.resolve();
+		return new Promise((resolve) => {
+			const done = () => {
+				signal.removeEventListener("abort", done);
+				if (this.#decodeWake === done) this.#decodeWake = undefined;
+				resolve();
+			};
+			this.#decodeWake = done;
+			signal.addEventListener("abort", done, { once: true });
+		});
+	}
+
+	#wakeDrain(): void {
+		if (this.#queue.length > 0 && this.#refill?.priming) return;
+		const wake = this.#drainWake;
+		this.#drainWake = undefined;
+		wake?.();
+	}
+
+	async #waitForDrain(signal: AbortSignal): Promise<void> {
+		while (this.#queue.length > 0 && this.#refill?.priming && !signal.aborted) {
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					signal.removeEventListener("abort", done);
+					if (this.#drainWake === done) this.#drainWake = undefined;
+					resolve();
+				};
+				this.#drainWake = done;
+				signal.addEventListener("abort", done, { once: true });
+			});
+		}
 	}
 
 	// Decoded pictures park until startup releases, so leave further media encoded upstream once this
@@ -1189,7 +1268,8 @@ class Rendition {
 			this.#seekGroup = undefined;
 		}
 		if (read.kind === "gap") {
-			if (latest !== undefined) this.#holed = true;
+			// Gap handling runs in decode order via #queue so #resetAtKeyframe sees #holed
+			// against the exact #submitted frontier.
 		} else if (read.kind === "end") {
 			// A live join can replay the marker from before the picture we're still showing.
 			if (this.#resume && read.end.lt(this.#resume)) return;
@@ -1222,6 +1302,10 @@ class Rendition {
 	#onBreak(): void {
 		this.#generation++;
 		this.#resume = undefined;
+		this.#holed = false;
+		this.#queue.length = 0;
+		this.#wakeDecode();
+		this.#wakeDrain();
 		this.first.set(undefined);
 		this.timestamp.set(undefined);
 		this.#buffered.set([]);
@@ -1246,10 +1330,9 @@ class Rendition {
 		this.#configure(decoder);
 	}
 
-	// Feed `frame` to the codec, noting the newest timestamp it holds, and whether it shows from the start.
+	// Feed `frame` to the codec, noting the newest timestamp it holds.
 	#submit(decoder: VideoDecoder, frame: Container.ReceivedFrame): void {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
-		this.#prime(frame);
 		decoder.decode(
 			new EncodedVideoChunk({
 				type: frame.keyframe ? "key" : "delta",

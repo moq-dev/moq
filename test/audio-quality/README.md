@@ -122,14 +122,16 @@ players' target series, so a difference in totals alone says nothing about the e
 
 ## A/V rows
 
-`--av` plays audio beside video through a bloated downlink instead of the tone alone: whether audio
-outlives video's congestion, and how the picture freezes, recovers, and climbs down and back up its
-ladder. Two profiles, each in both codecs, in the browser only (the native player plays no video):
+`--av` plays audio beside video through an impaired downlink instead of the tone alone: whether audio
+outlives video's congestion, how the picture freezes, recovers, and climbs down and back up its
+ladder, and how smooth video cadence stays under Wi-Fi jitter while NetEQ moves the shared target.
+Three profiles, each in both codecs, in the browser only (the native player plays no video):
 
 | Profile | Downlink, timed from shaper startup | Delay |
 | --- | --- | --- |
 | `av-bloat` | 4 Mbit/s behind a 1 s queue, 450 kbit/s from 30 s to 45 s | auto |
 | `av-staircase` | 4 Mbit/s behind a 1 s queue, then 1 Mbit/s at 30 s, 450 kbit/s at 42 s, 1 Mbit/s at 54 s, 4 Mbit/s at 66 s | auto |
+| `av-wifi` | unthrottled 8 ms + 12 ms gaussian jitter with 8-datagram / 40 ms clumping, spiking to 40 ms jitter from 30 s to 45 s | auto |
 
 The profiles are files under [`profiles/`](profiles), with 10 ms each way. Each low stair has room
 for audio and the next rung down but not the rung above, behind a queue that fills to a second of
@@ -152,6 +154,12 @@ the advertised height nearest its own. From those (`src/video.ts`):
 
 - `video_freezes`: gaps between pictures longer than two frame intervals, and a last picture held
   that long at the window's end. `video_freeze_ms` sums them, with the longest as `max`.
+- `video_cadence_ms`: inter-frame paint cadence deviation (`|dt - frame interval|`) at `p95` and
+  `max`, catching micro-stutters shorter than a freeze as well as burst dumps.
+- `video_bursts`: consecutive pictures painted less than half a frame interval apart, such as parked
+  frames dumped after an unpaced delay drop.
+- `video_late`: the player's own count of video frames received past their playout deadline across
+  the window.
 - `video_skew_ms`: each picture's gap to audio as it went up, the audio playhead minus its timestamp.
   Positive is video behind.
 - `video_recover_ms`: after each rise in the rate, until video first played two seconds without a

@@ -52,6 +52,8 @@ test("the A/V rows play in the browser only, beyond each profile's last rate cha
 		"chromium-aac-44100-av-bloat",
 		"chromium-opus-48000-av-staircase",
 		"chromium-aac-44100-av-staircase",
+		"chromium-opus-48000-av-wifi",
+		"chromium-aac-44100-av-wifi",
 	]);
 	// Without --duration, an A/V profile plays long enough to cover its last change.
 	const defaulted = Bun.spawnSync(["bash", script, "--av", "--list"]);

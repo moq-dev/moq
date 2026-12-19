@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Frame, RateStep, Rung } from "./schema.ts";
-import { freezes, recovered, rungOf, video } from "./video.ts";
+import { cadence, freezes, recovered, rungOf, video } from "./video.ts";
 
 const ladder: Rung[] = [
 	{ name: "hi", bitrate: 1_200_000, height: 480, framerate: 30 },
@@ -69,12 +69,14 @@ test("an unshaped steady row freezes never and switches never, and grades no ste
 	expect(metrics).toMatchObject({
 		video_freezes_total: 0,
 		video_freeze_ms_max: 0,
+		video_bursts_total: 0,
 		video_switches_total: 0,
 		video_reversals_max: null,
 		video_downgrade_ms_max: null,
 		video_upgrade_ms_max: null,
 		video_recover_ms_max: null,
 	});
+	expect(Math.max(...metrics.video_cadence_ms)).toBeCloseTo(0, 6);
 	expect(new Set(metrics.video_skew_ms.map(Math.round))).toEqual(new Set([25]));
 });
 
@@ -157,6 +159,25 @@ test("a drop walked down two rungs ends its downgrade at the rung that fits, and
 	expect(metrics.video_downgrade_ms_max).toBeCloseTo(3000, 0);
 	expect(metrics.video_switches_total).toBe(4);
 	expect(metrics.video_reversals_max).toBe(0);
+});
+
+test("cadence catches sub-freeze micro-stutters and rapid burst dumps", () => {
+	// 30 fps (33.33 ms interval): one 55 ms micro-stutter (below the 66.67 ms freeze threshold),
+	// followed by two frames dumped 4 ms apart after a delay drop.
+	const frames: Frame[] = [
+		{ at: 0, timestamp: 0, height: 480 },
+		{ at: INTERVAL, timestamp: INTERVAL, height: 480 },
+		{ at: INTERVAL + 55, timestamp: 2 * INTERVAL, height: 480 },
+		{ at: INTERVAL + 59, timestamp: 3 * INTERVAL, height: 480 },
+		{ at: INTERVAL + 63, timestamp: 4 * INTERVAL, height: 480 },
+	];
+	const metrics = video({ frames, ladder, schedule: [], audioBitrate: AUDIO, from: 0, to: INTERVAL + 63 });
+	expect(metrics.video_freezes_total).toBe(0);
+	expect(metrics.video_bursts_total).toBe(2);
+	expect(Math.max(...metrics.video_cadence_ms)).toBeCloseTo(INTERVAL - 4, 4);
+	const scoped = cadence(frames, INTERVAL, INTERVAL + 56, 1000);
+	expect(scoped.bursts).toBe(2);
+	expect(scoped.errors).toHaveLength(2);
 });
 
 test("a freeze straddling the window's start counts only its part inside", () => {

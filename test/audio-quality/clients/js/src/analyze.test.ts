@@ -180,4 +180,18 @@ describe("analyze", () => {
 		// First audio at sample 0, the target back on its final value from sample 60.
 		expect(analyze(input(samples)).metrics.converge_ms_last).toBe(60 * 250);
 	});
+
+	test("video late count rises across the window and unthrottled A/V rows void with no picture", () => {
+		const samples = clean().map((s, i) => ({ ...s, videoLate: i < 100 ? 2 : 7 }));
+		const summary = analyze(
+			input(samples, {
+				environment: {
+					transport: "webtransport",
+					video: [{ name: "v", height: 480, framerate: 30 }],
+				},
+			}),
+		);
+		expect(summary.metrics.video_late_total).toBe(5);
+		expect(summary.voids.map((v) => v.assertion)).toContain("video");
+	});
 });

@@ -1014,6 +1014,70 @@ for (const { bframes, offset, shows } of [
 	});
 }
 
+test("DVR priming exits refill drain without flushing once async decode outputs a picture", async () => {
+	// Model a real browser VideoDecoder with async output + decodeQueueSize + dequeue events:
+	// the initial DVR window empties into #queue before the first async output clears refill.priming.
+	let flushes = 0;
+	await play(
+		(recording) => {
+			recording.session(0, 0);
+			recording.write(0, 8 * GOP);
+		},
+		async ({ clock, device, player }) => {
+			const Base = globalThis.VideoDecoder;
+			const target = new EventTarget();
+			globalThis.VideoDecoder = class extends Base {
+				#queued = 0;
+				override get decodeQueueSize() {
+					return this.#queued;
+				}
+				constructor(init: VideoDecoderInit) {
+					super({
+						...init,
+						output: (frame) => {
+							this.#queued = Math.max(0, this.#queued - 1);
+							target.dispatchEvent(new Event("dequeue"));
+							return init.output(frame);
+						},
+					});
+				}
+				override addEventListener(type: string, listener: EventListenerOrEventListenerObject | null) {
+					target.addEventListener(type, listener);
+				}
+				override removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null) {
+					target.removeEventListener(type, listener);
+				}
+				override decode(chunk: EncodedVideoChunk) {
+					this.#queued++;
+					super.decode(chunk);
+				}
+				override reset() {
+					this.#queued = 0;
+					super.reset();
+				}
+				override flush() {
+					flushes++;
+					return super.flush();
+				}
+			};
+			try {
+				await clock.advance(Duration.millis(DECODE));
+				flushes = 0;
+				player.seek(Duration.millis(2 * GOP));
+				await clock.advance(Duration.millis(DECODE));
+				const { pictures } = await watch(clock, device, 3 * GOP);
+				expect(pictures.at(-1)?.timestamp).toBeGreaterThanOrEqual(4 * GOP);
+				// Once async decode emitted the first picture and cleared refill.priming, refill.next
+				// exited #waitForDrain immediately without waiting for #queue to empty or calling flush().
+				expect(flushes).toBe(0);
+			} finally {
+				globalThis.VideoDecoder = Base;
+			}
+		},
+		{ muted: true },
+	);
+});
+
 test("seeking requires DVR mode", () => {
 	const player = new Player({ name: NAME });
 	try {

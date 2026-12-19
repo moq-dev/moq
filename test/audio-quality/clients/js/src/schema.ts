@@ -199,6 +199,27 @@ export const METRICS = {
 		aggregations: ["total", "max"],
 		description: "How long the picture stood still in those freezes, summed, and the longest one as `max`.",
 	},
+	video_cadence_ms: {
+		unit: "ms",
+		clock: "viewer",
+		aggregations: ["p95", "max"],
+		description:
+			"Inter-frame paint cadence deviation (`|dt - frame interval|`) for consecutive pictures in the window, catching micro-stutters shorter than a freeze and burst dumps.",
+	},
+	video_bursts: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["total", "per_min"],
+		description:
+			"Consecutive pictures painted less than half a frame interval apart, such as parked frames dumped after an unpaced delay drop.",
+	},
+	video_late: {
+		unit: "count",
+		clock: "viewer",
+		aggregations: ["total", "per_min"],
+		description:
+			"The player's own count of video frames that arrived past their playout deadline across the window.",
+	},
 	video_skew_ms: {
 		unit: "ms",
 		clock: "media",
@@ -578,6 +599,8 @@ export type Sample = {
 	stalls?: Stall[];
 	/** Video pictures put up since the previous sample. */
 	frames?: Frame[];
+	/** `video.out.stats.late`, cumulative: video frames received past their playout deadline. */
+	videoLate?: number;
 	/** Native only: cumulative device time filled with comfort noise for a declared silence. */
 	comfort?: Ms;
 	/** Native only: utterances resumed since the previous sample. */

@@ -1,0 +1,31 @@
+# A 2.4 GHz Wi-Fi LAN path carrying audio beside a video ladder without a rate bottleneck: moderate
+# jitter and packet clumping (AMPDU / channel contention), then a 15 s interference jitter spike
+# from 30 s to 45 s so NetEQ climbs and decays while video stays on its top rung.
+#
+# No downlink rate limit is set, so any video freeze, cadence jitter, or burst dump comes from
+# arrival jitter, NetEQ target movement, or A/V sync rather than ABR congestion.
+name = "av-wifi"
+seed = 11
+shared = true
+
+[up]
+delay = "5ms"
+jitter = "5ms"
+jitter_model = "gaussian"
+
+[down]
+delay = "8ms"
+jitter = "12ms"
+jitter_model = "gaussian"
+
+[down.batch]
+count = 8
+window = "40ms"
+
+[[down.steps]]
+at = "30s"
+jitter = "40ms"
+
+[[down.steps]]
+at = "45s"
+jitter = "12ms"

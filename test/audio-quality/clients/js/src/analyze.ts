@@ -298,9 +298,14 @@ export function analyze(input: Input): Summary {
 		to: t1,
 	});
 	// An A/V row graded on audio alone would pass as a baseline for video it never showed.
-	if (input.schedule.length > 0 && first && pictures.video_freezes_total === null) {
+	if (
+		(input.schedule.length > 0 || (environment?.video?.length ?? 0) > 0) &&
+		first &&
+		pictures.video_freezes_total === null
+	) {
 		voids.push({ assertion: "video", detail: "the player put up no picture in the graded window" });
 	}
+	const videoLate = rise((s) => s.videoLate);
 
 	const metrics: Record<string, number | null> = Object.fromEntries(METRIC_KEYS.map((k) => [k, null]));
 	const perMin = (total: number) => round(total / minutes);
@@ -339,6 +344,12 @@ export function analyze(input: Input): Summary {
 		video_freezes_per_min: pictures.video_freezes_total === null ? null : perMin(pictures.video_freezes_total),
 		video_freeze_ms_total: round(pictures.video_freeze_ms_total),
 		video_freeze_ms_max: round(pictures.video_freeze_ms_max),
+		video_cadence_ms_p95: round(percentile(pictures.video_cadence_ms, 95)),
+		video_cadence_ms_max: round(percentile(pictures.video_cadence_ms, 100)),
+		video_bursts_total: pictures.video_bursts_total,
+		video_bursts_per_min: pictures.video_bursts_total === null ? null : perMin(pictures.video_bursts_total),
+		video_late_total: videoLate,
+		video_late_per_min: videoLate === null ? null : perMin(videoLate),
 		video_skew_ms_p50: round(percentile(pictures.video_skew_ms, 50)),
 		video_skew_ms_p95: round(percentile(pictures.video_skew_ms, 95)),
 		video_recover_ms_max: round(pictures.video_recover_ms_max),

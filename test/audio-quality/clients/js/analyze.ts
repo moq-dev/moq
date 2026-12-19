@@ -99,7 +99,8 @@ function scheduleOf(path: string | undefined, timeOrigin: Ms | undefined): RateS
 	};
 	const profile = Bun.TOML.parse(readFileSync(path, "utf8")) as Profile;
 	const initial = profile.down?.rate?.bits_per_second;
-	if (initial === undefined) throw new Error(`${path} shapes no downlink rate`);
+	// Profiles without a downlink rate limit (e.g. Wi-Fi jitter) have no ABR rate steps to grade.
+	if (initial === undefined) return [];
 	const start = read(`shaper-${tag}.start`);
 	if (start === undefined) throw new Error(`shaper-${tag}.start is missing, so ${path}'s steps cannot be placed`);
 	// A page that never reported is void already, with nothing to grade against the steps.

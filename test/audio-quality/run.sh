@@ -22,9 +22,9 @@ source "$AQ_DIR/../lib/harness.sh"
 RERUN="$(harness_env AQ_PROFILE RELAY_BIN)just test audio-quality$(harness_argv "$@")"
 
 ALL_PROFILES=(near-zero mild wide bursty step congestion fixed-250)
-# Audio beside a video ladder through a bloated downlink, shaped by the profiles under profiles/. Run
-# on their own (`--av`): they play longer than the tone rows, and only the browser plays video.
-AV_PROFILES=(av-bloat av-staircase)
+# Audio beside a video ladder through an impaired downlink, shaped by the profiles under profiles/.
+# Run on their own (`--av`): they play longer than the tone rows, and only the browser plays video.
+AV_PROFILES=(av-bloat av-staircase av-wifi)
 ALL_RUNTIMES=(chromium native)
 ALL_CODECS=(opus aac)
 

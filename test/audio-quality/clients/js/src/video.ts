@@ -29,6 +29,8 @@ export type VideoMetrics = {
 	video_freezes_total: number | null;
 	video_freeze_ms_total: number | null;
 	video_freeze_ms_max: number | null;
+	video_cadence_ms: number[];
+	video_bursts_total: number | null;
 	video_skew_ms: number[];
 	video_recover_ms_max: number | null;
 	video_downgrade_ms_max: number | null;
@@ -42,6 +44,9 @@ const DEFAULT_FPS = 30;
 
 /** A gap between pictures past this many frame intervals is a freeze. */
 const FREEZE_INTERVALS = 2;
+
+/** Consecutive pictures closer than this fraction of a frame interval are a burst dump. */
+const BURST_INTERVAL_SHARE = 0.5;
 
 /**
  * Video has recovered once it plays this long without a freeze: two of the publisher's one-second
@@ -81,6 +86,25 @@ export function freezes(frames: Frame[], intervalMs: Ms, from: Ms, to: Ms): Free
 }
 
 /**
+ * Inter-frame paint cadence deviations (`|dt - intervalMs|`) and burst dumps (`dt < 0.5 * intervalMs`)
+ * for consecutive pictures whose second paint falls inside `[from, to]`.
+ */
+export function cadence(frames: Frame[], intervalMs: Ms, from: Ms, to: Ms): { errors: Ms[]; bursts: number } {
+	const burstLimit = BURST_INTERVAL_SHARE * intervalMs;
+	const errors: Ms[] = [];
+	let bursts = 0;
+	for (let i = 1; i < frames.length; i++) {
+		const start = (frames[i - 1] as Frame).at;
+		const end = (frames[i] as Frame).at;
+		if (end < from || end > to) continue;
+		const dt = end - start;
+		errors.push(Math.abs(dt - intervalMs));
+		if (dt < burstLimit) bursts++;
+	}
+	return { errors, bursts };
+}
+
+/**
  * When video recovered after the rate came back at `from`: the start of its first stretch of
  * {@link RECOVERED_MS} without a freeze, or `to` when none began before the next change.
  */
@@ -103,6 +127,8 @@ export function video(input: VideoInput): VideoMetrics {
 			video_freezes_total: null,
 			video_freeze_ms_total: null,
 			video_freeze_ms_max: null,
+			video_cadence_ms: [],
+			video_bursts_total: null,
 			video_skew_ms: [],
 			video_recover_ms_max: null,
 			video_downgrade_ms_max: null,
@@ -113,7 +139,9 @@ export function video(input: VideoInput): VideoMetrics {
 	}
 
 	const fps = Math.max(0, ...ladder.map((r) => r.framerate ?? 0)) || DEFAULT_FPS;
-	const frozen = freezes(frames, 1000 / fps, from, to);
+	const intervalMs = 1000 / fps;
+	const frozen = freezes(frames, intervalMs, from, to);
+	const pacing = cadence(frames, intervalMs, from, to);
 
 	const skew = shown.flatMap((f) => (f.audio === undefined ? [] : [f.audio - f.timestamp]));
 
@@ -191,6 +219,8 @@ export function video(input: VideoInput): VideoMetrics {
 		video_freezes_total: frozen.length,
 		video_freeze_ms_total: frozen.reduce((a, z) => a + (z.end - z.start), 0),
 		video_freeze_ms_max: Math.max(0, ...frozen.map((z) => z.end - z.start)),
+		video_cadence_ms: pacing.errors,
+		video_bursts_total: pacing.bursts,
 		video_skew_ms: skew,
 		video_recover_ms_max: recover,
 		video_downgrade_ms_max: downgrade,

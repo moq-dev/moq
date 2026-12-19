@@ -199,6 +199,7 @@ export function probe(watch: MoqWatch, capture = false, record = false): Probe {
 			gaps: gaps.length > 0 ? gaps : undefined,
 			stalls: taken.length > 0 ? taken : undefined,
 			frames: pictures.length > 0 ? pictures : undefined,
+			videoLate: video.out?.stats.peek()?.late,
 		};
 	};
 
