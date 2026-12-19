@@ -327,7 +327,7 @@ export class Decoder {
 		const pending = floor(pendingTrack?.track, pendingTrack?.catalog);
 		const delay = switchDelay({ active, pending });
 		effect.set(this.#delay, delay);
-		effect.set(this.#out.jitter, delay && delay.network.add(delay.extra));
+		effect.set(this.#out.jitter, delay?.network.add(delay.extra));
 	}
 
 	// The selected rendition still preparing to replace `active`.
