@@ -165,7 +165,7 @@ client = moq.Client(
   - `.allocator() → Allocator`. Divide the send estimate between encoders and app-owned tracks.
   - `.viewers() → Viewers`. Divide the receive estimate between watched broadcasts: `.watch(max_bps) → Viewer` claims up to a ceiling, `Viewer.rate()` reads its slice (`None` while there is no estimate), and dropping or `.cancel()`ing the viewer releases it. The summed ceilings are the PROBE target; `.set_target(bps)` overrides it (`0` sends none, `None` follows the viewers again).
   - `.grants() → GrantConsumer`. On `moq-lite-07`, `.grant()` reads the peer's `Grant` and `async for grant in session.grants()` follows it.
-  - `.tokens() → Tokens | None`. A client session's credentials: `.set([...])` replaces them without reconnecting and `await .answered()` raises the relay's refusal. Use `async for status in tokens.watch(token)` to follow one token through revocation. `await watch.next()` returns the current status first, then waits for changes. `watch.status()` peeks without advancing the watch.
+  - `.tokens() → Tokens | None`. A client session's credentials: `.set([...])` replaces them without reconnecting and `await .answered()` raises the relay's refusal. Use `async for status in tokens.watch(token)` to follow one token through revocation. `watch.status()` reads the current status, and `await watch.changed()` waits for a later change.
   - `.credential(token) → Credential`. Present a request token for a route or claim to carry with `.set_auth(credential)`. `await .answered()` raises the peer's refusal (`Unsupported` on moq-lite without AUTH); `.cancel()`, or leaving an `async with`, withdraws it unless a route or claim still names it.
 
 ### Publishing

@@ -194,7 +194,7 @@ class GrantConsumer:
     async def __anext__(self) -> Grant | None:
         if not self._started:
             self._started = True
-            return self.grant()
+            return Grant._from_ffi(self._inner.read())
         try:
             return await self.changed()
         except Exception as err:
@@ -214,6 +214,7 @@ class GrantConsumer:
 
         Raises once nothing will change it again: a client's connection or a server's
         session ended, or :meth:`cancel`. A reconnect is not an end."""
+        self._started = True
         return Grant._from_ffi(await self._inner.changed())
 
     def cancel(self) -> None:
@@ -260,18 +261,23 @@ class TokenWatch(_Stream[TokenStatus]):
 
     def __init__(self, inner: MoqTokenWatch) -> None:
         self._inner = inner
+        self._started = False
 
     def status(self) -> TokenStatus:
         """Read the current status without consuming a change, even after cancellation."""
         return TokenStatus._from_ffi(self._inner.status())
 
-    async def next(self) -> TokenStatus:
-        """Return the current status on the first call, then wait for changes. Refusals arrive as values."""
-        return TokenStatus._from_ffi(await self._inner.next())
+    async def changed(self) -> TokenStatus:
+        """Wait for the status to differ from the one this last returned, or held when it was made."""
+        self._started = True
+        return TokenStatus._from_ffi(await self._inner.changed())
 
     async def _next(self) -> TokenStatus | None:
         try:
-            return await self.next()
+            if not self._started:
+                self._started = True
+                return TokenStatus._from_ffi(self._inner.read())
+            return TokenStatus._from_ffi(await self._inner.changed())
         except Exception as err:
             if is_shutdown(err):
                 return None

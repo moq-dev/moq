@@ -705,16 +705,16 @@ async def test_session_auth_reads_the_grant():
                 assert isinstance(denied.verdict.error, moq.Error.Unsupported)
                 assert denied.grant is None
                 # Iteration starts after the answer. It must not replay it at shutdown.
-                assert isinstance((await anext(late)).verdict, moq.TokenVerdict.REFUSED)
+                assert isinstance((await late.changed()).verdict, moq.TokenVerdict.REFUSED)
                 async with tokens.watch("setup") as setup:
                     assert isinstance(setup.status().verdict, moq.TokenVerdict.GRANTED)
                 assert setup.status().grant == everything
                 with pytest.raises(moq.Error.Cancelled):
-                    await setup.next()
+                    await setup.changed()
                 idle = tokens.watch("idle")
-                assert isinstance((await idle.next()).verdict, moq.TokenVerdict.PENDING)
+                assert isinstance(idle.status().verdict, moq.TokenVerdict.PENDING)
             with pytest.raises(moq.Error.Closed):
-                await asyncio.wait_for(idle.next(), timeout=5.0)
+                await asyncio.wait_for(idle.changed(), timeout=5.0)
             with pytest.raises(StopAsyncIteration):
                 await asyncio.wait_for(anext(extra), timeout=5.0)
             with pytest.raises(StopAsyncIteration):

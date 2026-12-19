@@ -1461,7 +1461,6 @@ class SmokeTest {
                     val setup = tokens.watch("setup")
                     val extra = tokens.watch("extra")
                     val late = tokens.watch("extra")
-                    assertIs<TokenVerdictPending>(extra.next().verdict)
                     assertIs<TokenVerdictPending>(extra.status().verdict)
                     assertNull(extra.status().grant)
                     tokens.set(listOf("setup", "extra"))
@@ -1469,14 +1468,14 @@ class SmokeTest {
                     assertEquals(everything, moq.grants().grant())
                     assertIs<TokenVerdictGranted>(setup.status().verdict)
                     setup.cancel()
-                    assertFailsWith<MoqException.Cancelled> { setup.next() }
+                    assertFailsWith<MoqException.Cancelled> { setup.changed() }
                     assertEquals(everything, setup.status().grant)
                     val status = extra.updates().first()
                     val idle = tokens.watch("idle")
-                    assertIs<TokenVerdictPending>(idle.next().verdict)
+                    assertIs<TokenVerdictPending>(idle.status().verdict)
                     moq.session.cancel(0u)
-                    assertFailsWith<MoqException.Closed> { idle.next() }
-                    assertIs<TokenVerdictRefused>(late.updates().toList().single().verdict)
+                    assertFailsWith<MoqException.Closed> { idle.changed() }
+                    assertIs<TokenVerdictRefused>(late.updates().first().verdict)
                     val denied = assertIs<TokenVerdictRefused>(status.verdict)
                     assertIs<MoqException.Unsupported>(denied.error)
                     assertNull(status.grant)

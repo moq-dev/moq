@@ -2082,6 +2082,14 @@ impl Watch {
 		self.selector.current(&self.state.read())
 	}
 
+	/// Read the current grant and use it as the baseline for the next change.
+	pub fn read(&mut self) -> Option<Grant> {
+		let state = self.state.read();
+		self.last = self.selector.current(&state);
+		self.revision = self.selector.revision(&state);
+		self.last.clone()
+	}
+
 	/// The grant once it differs from the last one this watch returned (or saw at
 	/// creation).
 	///

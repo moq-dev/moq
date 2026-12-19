@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `MoqTokens::watch` and `MoqTokenWatch` expose a snapshot and change wait ([#11911](https://github.com/moq-dev/moq/pull/11911)).
+- `MoqTokenWatch::read` and `MoqGrantConsumer::read` read a snapshot and establish the change baseline.
+- `MoqSession::consume_broadcast` is available to bindings ([#11130](https://github.com/moq-dev/moq/pull/11130)).
+
 - `MoqAudioConsumer::sample_rate` and `channels` report the decoded PCM rate and channel count as soon as the subscription opens.
 - `MoqFill::floor` names the oldest group that may answer a reader's time start, so a handler with an index answers it with the group containing the time through `accept`; the Python, Swift, and Go wrappers expose it as `Fill.floor` / `Fill.Floor`.
 
