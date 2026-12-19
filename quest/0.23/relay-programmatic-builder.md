@@ -15,7 +15,3 @@ Steps:
 - Mark PR with `!` and document migration under `## Impact` for `MIGRATE.md`.
 
 Public API: breaking in `moq-relay` and `moq-crypto`. Wire: none.
-
-## Related
-
-- [Clean up unpublished relay, auth, tokio, and crypto APIs](/quest/0.22.0/cleanup-relay-auth-crypto-apis.md) - cleaned up the rest of the unpublished relay/crypto APIs in `0.22.0`

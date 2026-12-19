@@ -11,6 +11,10 @@
 //! wrapper over the two.
 
 #![warn(missing_docs)]
+#![expect(
+	deprecated,
+	reason = "relay internals retain the deprecated stats config field for compatibility"
+)]
 
 pub mod auth;
 pub mod cache;

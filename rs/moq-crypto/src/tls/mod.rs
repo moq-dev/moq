@@ -442,6 +442,10 @@ pub struct Connect {
 	#[serde(skip)]
 	pub provider: Option<crypto::Provider>,
 
+	#[usage(skip)]
+	#[serde(skip)]
+	reload: Option<ReloadTrigger>,
+
 	/// Trust the TLS root at this path, encoded as PEM.
 	///
 	/// This value can be provided multiple times for multiple roots.
@@ -1021,13 +1025,13 @@ impl Connect {
 	/// [`host_name`](Self::host_name) is only validated here: a standalone caller must pass
 	/// it to its own connector as the server name, as MoQ's transports do.
 	pub fn build(&self) -> Result<rustls::ClientConfig> {
-		self.build_with(Source::Default)
+		self.build_with(self.reload.as_ref().map_or(Source::Default, Source::Manual))
 	}
 
-	/// Build as in [`Self::build`], reloading the client identity and custom roots
-	/// only on [`ReloadTrigger::reload`]. The resulting config owns the registrations.
-	pub fn build_manual(&self, trigger: &ReloadTrigger) -> Result<rustls::ClientConfig> {
-		self.build_with(Source::Manual(trigger))
+	/// Reload file-backed client identity and custom roots when `trigger` fires.
+	pub fn with_reload(mut self, trigger: &ReloadTrigger) -> Self {
+		self.reload = Some(trigger.clone());
+		self
 	}
 
 	fn build_with(&self, source: Source<'_>) -> Result<rustls::ClientConfig> {
@@ -1299,6 +1303,10 @@ pub struct Listen {
 	#[serde(skip)]
 	pub provider: Option<crypto::Provider>,
 
+	#[usage(skip)]
+	#[serde(skip)]
+	reload: Option<ReloadTrigger>,
+
 	/// Load the given certificate from disk.
 	#[usage(
 		long = "listen-tls-cert",
@@ -1457,13 +1465,13 @@ impl Listen {
 	///
 	/// File-backed certificates reload on the file watcher's thread, so this needs no runtime.
 	pub fn load(&self) -> Result<Serve> {
-		self.load_with(Source::Default)
+		self.load_with(self.reload.as_ref().map_or(Source::Default, Source::Manual))
 	}
 
-	/// Load as in [`Self::load`], reloading the server identity and client roots
-	/// only on [`ReloadTrigger::reload`]. [`Serve`] and its configs keep the registrations alive.
-	pub fn load_manual(&self, trigger: &ReloadTrigger) -> Result<Serve> {
-		self.load_with(Source::Manual(trigger))
+	/// Reload the server identity and client roots when `trigger` fires.
+	pub fn with_reload(mut self, trigger: &ReloadTrigger) -> Self {
+		self.reload = Some(trigger.clone());
+		self
 	}
 
 	fn load_with(&self, source: Source<'_>) -> Result<Serve> {

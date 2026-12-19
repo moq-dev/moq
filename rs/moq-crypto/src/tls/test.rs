@@ -130,7 +130,7 @@ fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 		..Default::default()
 	};
 	let trigger = ReloadTrigger::default();
-	let serving = config.load_manual(&trigger).unwrap();
+	let serving = config.clone().with_reload(&trigger).load().unwrap();
 	let sibling = serving.clone();
 	let certificates = sibling.certificates();
 	let previous = certificates.fingerprints();
@@ -1280,7 +1280,8 @@ fn reloadable_roots_disable_session_resumption() {
 		root: vec![root_file.path().to_path_buf()],
 		..Default::default()
 	}
-	.build_manual(&ReloadTrigger::default())
+	.with_reload(&ReloadTrigger::default())
+	.build()
 	.unwrap();
 	let server = rustls::ServerConfig::builder_with_provider(provider)
 		.with_safe_default_protocol_versions()
@@ -1319,7 +1320,8 @@ fn reloadable_roots_disable_session_resumption() {
 		key: Some(key),
 		..Default::default()
 	}
-	.build_manual(&ReloadTrigger::default())
+	.with_reload(&ReloadTrigger::default())
+	.build()
 	.unwrap();
 	let identity = Arc::new(identity);
 	for _ in 0..2 {
@@ -1357,7 +1359,8 @@ fn client_certificate_reloads_for_new_handshakes() {
 		key: Some(key.clone()),
 		..Default::default()
 	}
-	.build_manual(&trigger)
+	.with_reload(&trigger)
+	.build()
 	.unwrap();
 	let leaf = || config.client_auth_cert_resolver.resolve(&[], &[]).unwrap().cert[0].clone();
 	assert_eq!(leaf(), read_certs(&cert).unwrap()[0]);
@@ -1501,7 +1504,8 @@ fn manual_rotation_reaches_both_sides_of_the_next_handshake() {
 			require: true,
 			..Default::default()
 		}
-		.load_manual(trigger)
+		.with_reload(trigger)
+		.load()
 		.unwrap();
 		let client = Connect {
 			cert: Some(path("client.pem")),
@@ -1509,7 +1513,8 @@ fn manual_rotation_reaches_both_sides_of_the_next_handshake() {
 			root: vec![path("root.pem")],
 			..Default::default()
 		}
-		.build_manual(trigger)
+		.with_reload(trigger)
+		.build()
 		.unwrap();
 		(Arc::new(client), serve.config(Vec::new()).unwrap())
 	};
@@ -1558,12 +1563,12 @@ fn manual_reload_stops_with_the_last_config() {
 		root: vec![root.clone()],
 		..Default::default()
 	};
-	let client = connect.build_manual(&trigger).unwrap();
+	let client = connect.clone().with_reload(&trigger).build().unwrap();
 	let listen = Listen {
 		root: vec![root.clone()],
 		..pem_identity(dir.path())
 	};
-	let serve = listen.load_manual(&trigger).unwrap();
+	let serve = listen.with_reload(&trigger).load().unwrap();
 	let server = serve.config(Vec::new()).unwrap();
 	let server_roots = serve.0.roots.clone();
 	let owner = Arc::downgrade(&serve.0);

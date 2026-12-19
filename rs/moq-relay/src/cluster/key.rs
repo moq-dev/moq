@@ -8,10 +8,6 @@ use url::Url;
 pub(crate) struct PeerKey(String);
 
 impl PeerKey {
-	pub(crate) fn as_str(&self) -> &str {
-		&self.0
-	}
-
 	/// The key for `peer`, a URL, a bare `host:port`, or a LAN discovery id.
 	///
 	/// Drops the query (where `?jwt=` and `?cost=` live) and everything

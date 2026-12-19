@@ -211,7 +211,7 @@ impl Serving {
 		let lease = match admitted {
 			Ok(lease) => lease,
 			Err(err) => {
-				request.reject(self.auth.session_error(&err));
+				request.reject(moq_net::SessionError::from(&err));
 				return Err(anyhow::Error::new(err).context("session refused"));
 			}
 		};

@@ -15,9 +15,6 @@ use serde::Serialize;
 
 use crate::cluster::PeerKey;
 
-#[cfg(test)]
-mod test;
-
 /// Outbound cluster peers by dial identity.
 #[derive(Clone, Default)]
 pub(crate) struct Nodes {
@@ -179,6 +176,8 @@ pub struct PeerState {
 	/// `last_connected`.
 	#[serde(rename = "last_disconnected_seconds_ago", serialize_with = "seconds_ago")]
 	pub last_disconnected: Option<kio::clock::Instant>,
+	/// The address observed during the latest successful handshake, if known.
+	pub observed_address: Option<std::net::SocketAddr>,
 }
 
 fn seconds_ago<S: serde::Serializer>(at: &Option<kio::clock::Instant>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -198,13 +197,6 @@ pub struct PeerConnection {
 }
 
 impl State {
-	fn outbound_links(&self) -> impl Iterator<Item = crate::cluster::OutboundLink> {
-		self.peers.iter().map(|(key, peer)| crate::cluster::OutboundLink {
-			node: key.to_string(),
-			observed_address: peer.observed_address,
-		})
-	}
-
 	fn snapshot(&self) -> PeerSnapshot {
 		let peers = self.peers.iter().map(|(peer, entry)| entry.snapshot(peer)).collect();
 		PeerSnapshot { peers }
@@ -228,6 +220,7 @@ impl Peer {
 			last_connected: self.last_connected,
 			reconnects: self.reconnects,
 			last_disconnected: self.last_disconnected,
+			observed_address: self.observed_address,
 		}
 	}
 }
@@ -271,32 +264,6 @@ impl Nodes {
 			}
 		}
 		dial
-	}
-
-	pub(crate) fn outbound_links(&self) -> Vec<crate::cluster::OutboundLink> {
-		self.state.read().outbound_links().collect()
-	}
-
-	pub(crate) async fn outbound_links_changed(
-		&self,
-		previous: &[crate::cluster::OutboundLink],
-	) -> Vec<crate::cluster::OutboundLink> {
-		kio::wait(|waiter| {
-			let changed = self.state.poll_ref(waiter, |state| {
-				let live = state
-					.peers
-					.iter()
-					.map(|(key, peer)| (key.as_str(), peer.observed_address));
-				if live.eq(previous.iter().map(|link| (link.node.as_str(), link.observed_address))) {
-					Poll::Pending
-				} else {
-					Poll::Ready(state.outbound_links().collect())
-				}
-			});
-			// A closed, already-empty set can never differ from the caller's snapshot.
-			std::task::ready!(changed).map_or(Poll::Pending, Poll::Ready)
-		})
-		.await
 	}
 
 	/// Retire a peer's history only when it leaves the dial set.

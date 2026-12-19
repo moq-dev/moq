@@ -10,6 +10,7 @@ use crate::lease::{self, Due, DueTimers, Reason};
 use crate::{Bytes, Error, Event, Grant, Refusal, Request, Token};
 
 mod trace;
+pub use trace::TraceContext;
 
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,8 +107,8 @@ impl Client<Http> {
 	/// Each header is limited to 512 bytes. A missing, invalid or repeated
 	/// `traceparent` clears both. Invalid `tracestate` is dropped independently. The headers
 	/// accompany each POST for the lease, outside the authorization JSON.
-	pub fn set_trace_context(&mut self, headers: &reqwest::header::HeaderMap) {
-		let trace = trace::Trace::extract(headers);
+	pub fn set_trace_context(&mut self, context: Option<TraceContext>) {
+		let trace = context.map(trace::Trace::from_context);
 		if trace.is_some() || self.transport.trace.is_some() {
 			Arc::make_mut(&mut self.transport).trace = trace;
 		}

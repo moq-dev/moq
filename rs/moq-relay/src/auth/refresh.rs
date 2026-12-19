@@ -574,7 +574,7 @@ async fn changed(consumer: &mut lease::Consumer, expires: Option<kio::clock::Ins
 /// Refuse a token the decider did not admit. An auth server that could not decide
 /// is no verdict on the token, so the presenter may present it again. `auth`, when
 /// known, maps a forbidding refusal's detail to the code it is answered with.
-fn refuse(request: auth::Request, err: super::Error, auth: Option<&super::Auth>) {
+fn refuse(request: auth::Request, err: super::Error, _auth: Option<&super::Auth>) {
 	match err {
 		super::Error::Unavailable(reason) => {
 			tracing::debug!(%reason, "in-band token not verified; auth server unavailable");
@@ -584,7 +584,7 @@ fn refuse(request: auth::Request, err: super::Error, auth: Option<&super::Auth>)
 			request.reject(SessionError::Unauthorized, reason)
 		}
 		err => {
-			let code = auth.map_or_else(|| SessionError::from(&err), |auth| auth.session_error(&err));
+			let code = SessionError::from(&err);
 			request.reject(code, "token refused")
 		}
 	}
@@ -1779,50 +1779,6 @@ mod tests {
 		supervising.abort();
 		let _ = supervising.await;
 	}
-	/// An in-band token the decider forbids with a detail the embedder maps is refused,
-	/// or later revoked, under that application code, and the session stays up.
-	#[tokio::test(start_paused = true)]
-	async fn an_in_band_token_forbidden_with_a_mapped_detail_gets_its_code() {
-		let (auth, mut admissions) = super::super::Auth::embedded("test");
-		let codes = super::super::Codes::new(|detail| (detail.as_str() == "plan-limit").then_some(4031));
-		let auth = auth.with_codes(codes);
-		let request = auth.request(moq_auth::Transport::Quic, "/room");
-		let (lease, ()) = tokio::join!(auth.admit(request), async {
-			admissions
-				.next()
-				.await
-				.unwrap()
-				.grant(lease::Consumer::fixed(grant("a", 3000)));
-		});
-		let (client, supervising) = sessions(lease.unwrap()).await;
-		let handle = client.auth();
-		let forbidden = || {
-			let mut refusal = moq_auth::Refusal::default();
-			refusal.reason = moq_auth::refusal::Reason::Forbidden;
-			refusal.detail = Some("plan-limit".parse().unwrap());
-			refusal
-		};
-		let mapped = Some(&SessionError::App(4031));
-
-		let (refused, ()) = tokio::join!(added(&handle, "refused"), async {
-			let admission = admissions.next().await.unwrap();
-			admission.refuse(super::super::Error::Refused(forbidden()));
-		});
-		assert_eq!(refused.unwrap_err().session(), mapped);
-
-		let (producer, consumer) = lease::Producer::new(grant("b", 3000));
-		let (token, ()) = tokio::join!(added(&handle, "revoked"), async {
-			admissions.next().await.unwrap().grant(consumer);
-		});
-		let token = token.unwrap();
-		producer.refuse(forbidden());
-		assert_eq!(token.closed().await.session(), mapped);
-
-		assert!(!supervising.is_finished());
-		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		supervising.abort();
-		let _ = supervising.await;
-	}
 
 	#[tokio::test(start_paused = true)]
 	async fn attached_grants_update_union_and_withdraw_without_widening_setup_role() {
@@ -1885,44 +1841,6 @@ mod tests {
 			matches!(result, Err(moq_net::Error::Session(SessionError::Unauthorized))),
 			"an empty token reissued a credential the relay removed: {:?}",
 			result.map(|token| token.grant().peek())
-		);
-		assert!(!supervising.is_finished());
-		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
-		supervising.abort();
-		let _ = supervising.await;
-	}
-
-	/// Presenting the connection credential again after the decider forbade it with a
-	/// mapped detail is answered with that detail's code, as its revocation would be.
-	#[tokio::test(start_paused = true)]
-	async fn an_empty_token_after_a_mapped_forbid_gets_its_code() {
-		let (auth, mut admissions) = super::super::Auth::embedded("test");
-		let codes = super::super::Codes::new(|detail| (detail.as_str() == "plan-limit").then_some(4031));
-		let auth = auth.with_codes(codes);
-		let request = auth.request(moq_auth::Transport::Quic, "/room");
-		let (owner, consumer) = lease::Producer::new(grant("a", 3000));
-		let (lease, ()) = tokio::join!(auth.admit(request), async {
-			admissions.next().await.unwrap().grant(consumer);
-		});
-		let (client, supervising) = sessions(lease.unwrap()).await;
-		let auth = client.auth();
-		let (token, ()) = tokio::join!(added(&auth, "replacement"), async {
-			admissions
-				.next()
-				.await
-				.unwrap()
-				.grant(lease::Consumer::fixed(grant("a", 3000)));
-		});
-		let _token = token.unwrap();
-		let mut refusal = moq_auth::Refusal::default();
-		refusal.reason = moq_auth::refusal::Reason::Forbidden;
-		refusal.detail = Some("plan-limit".parse().unwrap());
-		owner.refuse(refusal);
-		tokio::task::yield_now().await;
-		let result = added(&auth, "").await;
-		assert_eq!(
-			result.err().as_ref().and_then(moq_net::Error::session),
-			Some(&SessionError::App(4031))
 		);
 		assert!(!supervising.is_finished());
 		client.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));

@@ -112,10 +112,10 @@ impl Node {
 		let link = self.cluster.peer_link(dialed);
 		let client = moq_net::Client::new()
 			.with_versions(version.into())
-			.with_publisher(link.publisher.clone())
-			.with_subscriber(link.subscriber.clone())
-			.with_limits(link.limits)
-			.with_stats(link.stats.clone());
+			.with_publisher(link.publisher().clone())
+			.with_subscriber(link.subscriber().clone())
+			.with_limits(link.limits())
+			.with_stats(link.stats().clone());
 		let (session, driver) = client
 			.connect(moq_net::clock::Instant::now(), dialing)
 			.await
@@ -257,7 +257,7 @@ async fn embedded_live_prefixes() {
 async fn an_embedder_link_carries_broadcasts_both_ways() {
 	let (a, b) = (Node::new(), Node::new());
 	let (link, _session, accepted) = a.dial(Link::Peer, &b, Some(Link::Peer)).await;
-	assert_eq!(link.limits.announces, PEER_ANNOUNCES);
+	assert_eq!(link.limits().announces, PEER_ANNOUNCES);
 	assert_eq!(accepted.announces, PEER_ANNOUNCES);
 
 	let broadcast = a.publish("live/cam");
