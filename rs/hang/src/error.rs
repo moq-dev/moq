@@ -25,14 +25,6 @@ pub enum Error {
 	#[error("broadcast reference escapes the root: {0}")]
 	EscapingBroadcast(String),
 
-	/// A `compose.json` state has a version this reader does not implement.
-	#[error("unsupported compose version {0}: upgrade to read it")]
-	UnsupportedCompose(u64),
-
-	/// A `compose.json` track has no timescale, so its states take effect at no time.
-	#[error("compose track must be timed")]
-	UntimedCompose,
-
 	/// The specified codec is invalid or malformed.
 	#[error("invalid codec")]
 	InvalidCodec,

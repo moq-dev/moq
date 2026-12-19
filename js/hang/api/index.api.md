@@ -27,8 +27,6 @@ import { input } from "zod/mini";
 
 export * as Catalog from "@moq/hang/catalog";
 
-export * as Compose from "@moq/hang/compose";
-
 export * as Container from "@moq/hang/container";
 
 export namespace Echo {
