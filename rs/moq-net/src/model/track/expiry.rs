@@ -270,6 +270,7 @@ impl group::Expiry for FetchExpiry {
 		Asking {
 			priority: self.priority,
 			order: Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		}
 	}
 
@@ -310,6 +311,7 @@ impl group::Expiry for GroupExpiry {
 		Asking {
 			priority: subscription.policy().priority,
 			order: subscription.policy().order,
+			max_age: std::time::Duration::MAX,
 		}
 	}
 

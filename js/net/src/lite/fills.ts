@@ -124,6 +124,8 @@ export interface FillAsk {
 	priority: number;
 	/** Oldest first, unless a held fill reads newest first. */
 	order: track.Order;
+	/** The widest live max age covering the held fills, or `null` for history. */
+	maxAge?: number | null;
 }
 
 /**
@@ -155,7 +157,7 @@ export class RangeFills {
 	readonly #copy: track.Producer;
 	// Each run goes on its own subscription before lite-07 or after the original feed ends.
 	#perRun: boolean;
-	readonly #recover: (groups: Run, priority: number) => RecoveryHandle;
+	readonly #recover: (groups: Run, priority: number, maxAge: number | null) => RecoveryHandle;
 	#held: track.FillGroups[] = [];
 	/** What the subscription asks for the fills now. */
 	ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
@@ -180,7 +182,11 @@ export class RangeFills {
 	#closed = false;
 
 	/** The fills of `copy`, whose upstream speaks `version`, each recovery opened by `recover`. */
-	constructor(copy: track.Producer, version: Version, recover: (groups: Run, priority: number) => RecoveryHandle) {
+	constructor(
+		copy: track.Producer,
+		version: Version,
+		recover: (groups: Run, priority: number, maxAge: number | null) => RecoveryHandle,
+	) {
 		this.#copy = copy;
 		this.#perRun = !hasRanges(version);
 		this.#recover = recover;
@@ -273,10 +279,16 @@ export class RangeFills {
 		// of the fills held now: the last ask may predate them.
 		let priority = this.ask.priority;
 		for (const fill of this.#held) priority = Math.max(priority, fill.priority);
+		let maxAge: number | null | undefined = this.ask.maxAge;
+		for (const fill of this.#held) {
+			const age = fill.maxAge;
+			if (age === undefined) maxAge = null;
+			else if (maxAge !== null) maxAge = Math.max(maxAge ?? 0, age);
+		}
 		for (const run of this.#toRecover.splice(0)) {
 			insertRun(this.#recovered, run.start, run.end);
 			insertRun(this.#recovering, run.start, run.end);
-			this.#recoveries.add(new Recovery(this.#recover(run, priority), () => this.#bump()));
+			this.#recoveries.add(new Recovery(this.#recover(run, priority, maxAge ?? null), () => this.#bump()));
 		}
 		// What a finished recovery did not deliver stands refused.
 		for (const done of this.#recoveries) {
@@ -327,6 +339,9 @@ export class RangeFills {
 				for (const gap of runGaps(waiting, run.start, run.end)) insertRun(ask.groups, gap.start, gap.end);
 				ask.priority = Math.max(ask.priority, fill.priority);
 				if (fill.order === "descending") ask.order = "descending";
+				const maxAge = fill.maxAge;
+				if (maxAge === undefined) ask.maxAge = null;
+				else if (ask.maxAge !== null) ask.maxAge = Math.max(ask.maxAge ?? 0, maxAge);
 				held.push(fill);
 				break;
 			}
@@ -397,6 +412,7 @@ export class RangeFills {
 		if (this.#held.length === 0 && remaining.length > 0) {
 			ask.priority = this.ask.priority;
 			ask.order = this.ask.order;
+			ask.maxAge = this.ask.maxAge ?? null;
 		}
 		ask.groups = remaining;
 		if (ask.priority === this.ask.priority && ask.order === this.ask.order && sameRuns(ask.groups, this.ask.groups))
@@ -431,7 +447,7 @@ export class RangeFills {
 		for (const fill of this.#held.splice(0)) fill.close();
 		for (const recovery of this.#recoveries) recovery.handle.cancel();
 		this.#recoveries.clear();
-		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending" };
+		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending", maxAge: null };
 		this.#bump();
 	}
 

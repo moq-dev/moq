@@ -5194,6 +5194,7 @@ pub(super) fn asking(expiry: Option<&Arc<dyn Expiry>>) -> track::Asking {
 		track::Asking {
 			priority: 0,
 			order: super::subscription::Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		},
 		|expiry| expiry.asking(),
 	)
