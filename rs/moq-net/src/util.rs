@@ -1,6 +1,10 @@
 //! The driver-owned task set.
 
-use std::{collections::VecDeque, task::Poll};
+use std::{
+	collections::VecDeque,
+	sync::{Arc, Mutex},
+	task::{Poll, Wake, Waker},
+};
 
 mod by_id;
 mod cell;
@@ -117,8 +121,37 @@ impl TasksWeak {
 pub(crate) struct TaskSet {
 	state: kio::Shared<Submissions>,
 	active: kio::Tasks<BoxTask>,
+	active_waiter: kio::Waiter,
+	active_wake: Arc<ActiveWake>,
 	/// Closed once every owning handle is gone; see [`Tasks::alive`].
 	alive: kio::Consumer<()>,
+}
+
+/// Waker used by the active set to distinguish its own wake from a submission wake.
+struct ActiveWake {
+	state: Mutex<ActiveWakeState>,
+}
+
+struct ActiveWakeState {
+	pending: bool,
+	parent: Option<Waker>,
+}
+
+impl Wake for ActiveWake {
+	fn wake(self: Arc<Self>) {
+		self.wake_by_ref();
+	}
+
+	fn wake_by_ref(self: &Arc<Self>) {
+		let parent = {
+			let mut state = self.state.lock().unwrap();
+			state.pending = true;
+			state.parent.clone()
+		};
+		if let Some(parent) = parent {
+			parent.wake();
+		}
+	}
 }
 
 impl TaskSet {
@@ -126,9 +159,17 @@ impl TaskSet {
 	pub fn new() -> (Tasks, Self) {
 		let state = kio::Shared::<Submissions>::default();
 		let alive = kio::Producer::<()>::default();
+		let active_wake = Arc::new(ActiveWake {
+			state: Mutex::new(ActiveWakeState {
+				pending: true,
+				parent: None,
+			}),
+		});
 		let set = Self {
 			state: state.clone(),
 			active: kio::Tasks::new(),
+			active_waiter: kio::Waiter::new(Waker::from(active_wake.clone())),
+			active_wake,
 			alive: alive.consume(),
 		};
 		(Tasks { state, alive }, set)
@@ -137,9 +178,17 @@ impl TaskSet {
 	/// Create a set that only its owner can push to, for a loop that accepts streams
 	/// and serves each one as a child.
 	pub fn owned() -> Self {
+		let active_wake = Arc::new(ActiveWake {
+			state: Mutex::new(ActiveWakeState {
+				pending: true,
+				parent: None,
+			}),
+		});
 		Self {
 			state: kio::Shared::default(),
 			active: kio::Tasks::new(),
+			active_waiter: kio::Waiter::new(Waker::from(active_wake.clone())),
+			active_wake,
 			// No owning handle ever exists, so the set finishes when its children drain.
 			alive: kio::Producer::<()>::default().consume(),
 		}
@@ -157,6 +206,7 @@ impl TaskSet {
 	/// `Ready` once every submission handle is dropped and all children finish;
 	/// an owner-only set ([`Self::owned`]) reaches it when its children drain.
 	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		self.active_wake.state.lock().unwrap().parent = Some(waiter.waker().clone());
 		// Adopt submissions until the queue reports Pending, which is what
 		// registers `waiter` on it. The registration must land before the
 		// children run below: a child pushing through a `Tasks` clone mid-pass
@@ -189,7 +239,16 @@ impl TaskSet {
 			}
 		}
 
-		match self.active.poll(waiter) {
+		let active_woken = std::mem::take(&mut self.active_wake.state.lock().unwrap().pending);
+		if !active_woken {
+			return if submissions_done && self.active.is_empty() {
+				Poll::Ready(())
+			} else {
+				Poll::Pending
+			};
+		}
+
+		match self.active.poll(&self.active_waiter) {
 			Poll::Ready(()) if submissions_done => Poll::Ready(()),
 			_ => Poll::Pending,
 		}
