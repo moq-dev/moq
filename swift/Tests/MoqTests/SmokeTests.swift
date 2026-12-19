@@ -321,7 +321,7 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(setup.status().grant, everything)
         setup.cancel()
         do {
-        _ = try await setup.changed()
+            _ = try await setup.changed()
             XCTFail("expected cancellation")
         } catch MoqError.Cancelled {}
         XCTAssertEqual(setup.status().grant, everything)
@@ -330,7 +330,7 @@ final class SmokeTests: XCTestCase {
         guard case .pending = idle.status().verdict else { return XCTFail("expected pending") }
         session.cancel(code: 0)
         do {
-        _ = try await idle.changed()
+            _ = try await idle.changed()
             XCTFail("expected shutdown")
         } catch MoqError.Closed {}
         let end = try await updates.next()
