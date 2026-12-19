@@ -33,5 +33,5 @@ export {
 export * from "./contract.ts";
 export * from "./key.ts";
 /** Normalize grant roots. */
-export * as path from "./public-path.ts";
+export * as Path from "./public-path.ts";
 export * from "./set.ts";

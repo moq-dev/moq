@@ -5,6 +5,7 @@ import { Audio } from "@moq/publish";
 import { Broadcast } from "@moq/publish";
 import { Connection } from "@moq/net";
 import { Effect } from "@moq/signals";
+import { Getter } from "@moq/signals";
 import { Path } from "@moq/net";
 import { Preview } from "@moq/publish";
 import { Readonlys } from "@moq/signals";
@@ -33,6 +34,7 @@ export default class extends HTMLElement {
 	connectedCallback(): void;
 	get connection(): Connection;
 	set connection(value: Connection | undefined);
+	readonly activeConnection: Getter<Connection>;
 	readonly controls: {
 		announce: Signal<AnnounceMode>;
 		audio: {
