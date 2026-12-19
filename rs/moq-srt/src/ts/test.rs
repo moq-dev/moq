@@ -100,7 +100,7 @@ fn suppress(ts: &[u8], pid: u16, from: Duration, to: Duration) -> Vec<u8> {
 /// a time, each delivered when its pass's program clock says it is due. A pass starts as the
 /// one before ends, whatever its clock reads.
 async fn ingest(origin: &moq_net::origin::Producer, path: &str, passes: &[&[u8]]) {
-	let mut publisher = Publisher::new(origin, path, Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(origin, path, Default::default(), ImportMode::Semantic(None)).unwrap();
 	let (mut clock, mut start) = (Duration::ZERO, Duration::ZERO);
 	for ts in passes {
 		for payload in timed(ts).collect::<Vec<_>>().chunks(7) {
@@ -220,7 +220,7 @@ async fn program(origin: &moq_net::origin::Producer, path: &str) -> (u16, Vec<u1
 #[tokio::test(start_paused = true)]
 async fn publisher_refuses_a_multiplex() {
 	let origin = produce_origin();
-	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	let err = publisher.feed(two_programs(), None).unwrap_err();
 	let crate::Error::Mux(moq_mux::Error::Ts(ts::Error::MultiplePrograms { programs })) = &err else {
 		panic!("a multiplex refusal: {err}");
@@ -236,7 +236,8 @@ async fn publisher_refuses_a_multiplex() {
 async fn a_reconnect_replaces_the_stale_connection() {
 	let origin = produce_origin();
 	let consumer = origin.consume();
-	let mut stale_publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut stale_publisher =
+		Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	stale_publisher.feed(Bytes::from_static(BBB5S), None).unwrap();
 	let stale = consumer.request("ingest", None).await.unwrap();
 	let mut catalog = stale
@@ -246,7 +247,7 @@ async fn a_reconnect_replaces_the_stale_connection() {
 		.await
 		.unwrap();
 
-	let mut fresh = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut fresh = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	// Hidden until its catalog goes out, so a request still reaches the stale connection.
 	assert!(consumer.request("ingest", None).await.unwrap().is_clone(&stale));
 	fresh.feed(Bytes::from_static(BBB5S), None).unwrap();
@@ -272,7 +273,7 @@ async fn publisher_imports_one_program() {
 		&origin,
 		"ingest",
 		Default::default(),
-		Selection::Semantic(Some(Program::One(2))),
+		ImportMode::Semantic(Some(Program::One(2))),
 	)
 	.unwrap();
 	publisher.feed(two_programs(), None).unwrap();
@@ -287,7 +288,7 @@ async fn publisher_imports_every_program() {
 		&origin,
 		"ingest",
 		Default::default(),
-		Selection::Semantic(Some(Program::All)),
+		ImportMode::Semantic(Some(Program::All)),
 	)
 	.unwrap();
 	publisher.feed(two_programs(), None).unwrap();
@@ -309,7 +310,7 @@ async fn publisher_imports_every_program() {
 async fn a_finished_ingest_serves_its_catalog_for_the_linger() {
 	let origin = produce_origin();
 	let linger = Duration::from_secs(3);
-	let mut publisher = Publisher::new(&origin, "live/cam0", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(&origin, "live/cam0", Default::default(), ImportMode::Semantic(None)).unwrap();
 	publisher.feed(Bytes::from_static(BBB5S), None).unwrap();
 
 	let consumer = origin.consume();
@@ -343,7 +344,7 @@ async fn publisher_declares_the_configured_max_age() {
 		&origin,
 		"live/cam0",
 		moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(3)),
-		Selection::Semantic(None),
+		ImportMode::Semantic(None),
 	)
 	.unwrap();
 
@@ -433,7 +434,7 @@ async fn publisher_reports_a_silent_pid() {
 #[tokio::test(start_paused = true)]
 async fn publisher_preserves_scte35_cues() {
 	let origin = produce_origin();
-	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Semantic(None)).unwrap();
+	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Semantic(None)).unwrap();
 	// Announced once its catalog goes out.
 	publisher.feed(bytes::Bytes::from_static(BBB5S), None).unwrap();
 
@@ -554,7 +555,7 @@ async fn next_frame(reader: &mut moq_mux::container::Consumer<Wire>) -> Option<m
 #[tokio::test(start_paused = true)]
 async fn passthrough_keeps_both_programs_and_their_pids() {
 	let origin = produce_origin();
-	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), Selection::Passthrough).unwrap();
+	let mut publisher = Publisher::new(&origin, "ingest", Default::default(), ImportMode::Passthrough).unwrap();
 	let input = two_programs();
 	let mut group = input[5 * 188..7 * 188].to_vec();
 	group[5] |= 0x40;

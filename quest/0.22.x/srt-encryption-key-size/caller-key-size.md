@@ -15,7 +15,7 @@ Decided 2026-12-17 (maintainer, `/quest-import` of [moq-dev/moq#12395](https://g
 Guidance:
 
 1. **Wire `Encryption::key_size` in `moq-srt` (`rs/moq-srt/src/dial.rs`, `server.rs`)**:
-   - `moq_srt::KeySize` and `moq_srt::Encryption` (with `Import::encryption` / `Export::encryption` and deprecated `passphrase`) land in [cleanup-srt-import-export](/quest/0.22.0/cleanup-srt-import-export.md).
+   - `moq_srt::KeySize` and `moq_srt::Encryption` (with `Import::encryption` / `Export::encryption` and deprecated `passphrase`) land in the completed SRT API cleanup.
    - Reject a non-default `KeySize` (`Aes192`/`Aes256`) on listener `Publish::accept` / `Play::accept` / `handshake` until `listener-min-key-size.md` lands (never silently admit weaker callers when a listener asked for AES-192/256).
    - In `Client::call` (`rs/moq-srt/src/dial.rs`), map `encryption.key_size` onto `options.encryption.key_size` instead of hardcoding `KeySize::AES128`, and log the negotiated key length.
 2. **`moq-cli` flags and URL parsing (`rs/moq-cli/src/srt.rs`, `rs/moq-cli/src/srt/test.rs`)**:
@@ -27,10 +27,6 @@ Guidance:
    - Add CLI unit tests for `--pbkeylen`, `MOQ_SRT_PBKEYLEN`, URL `pbkeylen=`, conflicts, invalid values, and missing passphrase.
 
 Public API: additive (`moq_srt::Encryption`, `moq_srt::KeySize`, `Import::encryption`, `Export::encryption`, deprecation of `Import::passphrase`/`Export::passphrase`, additive CLI `--pbkeylen` / `MOQ_SRT_PBKEYLEN` / `pbkeylen=`). Wire: standard SRT KM key length negotiation.
-
-## Required
-
-- [Clean up moq-srt Import/Export API](/quest/0.22.0/cleanup-srt-import-export.md) - introduces `moq_srt::Encryption` and `moq_srt::KeySize`
 
 ## Related
 
