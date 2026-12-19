@@ -21,4 +21,3 @@ Accepted on [moq-dev/moq#9768](https://github.com/moq-dev/moq/pull/9768) by the 
 
 ## Related
 
-- [A widened resumed ordered reader asks its copies' stale give-ups again](/quest/0.22.0/widened-front-reader-asks-stale-again.md) - also re-judges a copy's stale verdicts across route switches

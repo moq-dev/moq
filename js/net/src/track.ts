@@ -8568,7 +8568,12 @@ export class Subscriber {
 		if (!gap) return undefined;
 		this.#reported.set(gap.start, gap.end, { start: gap.start, end: gap.end });
 		if (this.#resume && hole.maxAge !== undefined) {
-			this.#withdrawable.set(gap.start, gap.end, { start: gap.start, end: gap.end, reason: hole.reason, maxAge: hole.maxAge });
+			this.#withdrawable.set(gap.start, gap.end, {
+				start: gap.start,
+				end: gap.end,
+				reason: hole.reason,
+				maxAge: hole.maxAge,
+			});
 		}
 		const dropped: Recv & { kind: "drop" } = { kind: "drop", ...gap, reason: hole.reason, maxAge: hole.maxAge };
 		if (hole.failed) dropped.failed = true;

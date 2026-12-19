@@ -35,4 +35,3 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [A widened front reader asks stale keys again](/quest/0.22.0/widened-front-reader-asks-stale-again.md) - resumed front reader widening
