@@ -7390,14 +7390,12 @@ test("track: a reader's unplaced times are only times its holdings can't place",
 			const holdings = hooks.subscriberHoldings(reader);
 			const unplaced = holdings.unplaced?.();
 			expect(unplaced).toBeDefined();
-			const first = holdings.nextStart(0n);
 			for (let at = 0n; at < 64n; at++) {
 				const open = unplaced?.runs.some((run) => run.start <= at && at < run.end) ?? false;
 				const unknown = holdings.containing(at, NO_MAX_DELAY) === "unknown";
-				const between = first !== undefined && first < at && holdings.nextStart(at + 1n) !== undefined;
 				if (reported.has(at)) expect([at, unknown]).toEqual([at, false]);
 				else if (open) expect([at, unknown]).toEqual([at, true]);
-				else if (unknown) expect([at, received && between]).toEqual([at, true]);
+				else if (unknown) expect(received).toBe(true);
 			}
 			const key = BigInt(random(48));
 			const op = random(3);

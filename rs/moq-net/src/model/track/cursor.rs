@@ -2714,6 +2714,13 @@ impl Cursor {
 						false => Some(None),
 					};
 					let Some(unaccounted) = unaccounted else {
+						if let Some((&key, slot)) = state.data.lookup.range(..=time).next_back()
+							&& key >= self.next_key
+							&& !state.skipped_cover(TrackState::past_span(key, slot)..time.saturating_add(1))
+							&& window.may_hold(key, slot.end().or_else(|| state.key_after(key)))
+						{
+							continue;
+						}
 						continue;
 					};
 					if let Some(folds) = unaccounted {
@@ -2728,6 +2735,7 @@ impl Cursor {
 						continue;
 					}
 					waited.borrow_mut().push(time);
+					continue;
 				}
 				Poll::<Result<()>>::Pending
 			})

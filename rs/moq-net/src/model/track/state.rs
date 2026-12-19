@@ -196,6 +196,17 @@ impl TrackState {
 				.is_some_and(|run| run.end >= keys.end)
 	}
 
+	/// Whether a publisher-declared skip covers every key in `keys`.
+	pub(super) fn skipped_cover(&self, keys: ops::Range<u64>) -> bool {
+		keys.is_empty()
+			|| self
+				.data
+				.drops
+				.map
+				.get_key_value(&keys.start)
+				.is_some_and(|(run, hole)| matches!(hole, Hole::Skip) && run.end >= keys.end)
+	}
+
 	/// Whether skips and final drops, never a stale one, cover every key in `keys`. An empty run
 	/// is covered.
 	pub(super) fn gone_cover(&self, keys: ops::Range<u64>) -> bool {

@@ -6162,7 +6162,8 @@ export class Subscriber {
 					if (
 						below !== undefined &&
 						(below === time || placesAt(producer, below, time)) &&
-						drops.givenUp(pastSpan(producer, below), time + 1n, budget)
+						((producer.timescale != null && drops.givenUp(pastSpan(producer, below), time + 1n, budget)) ||
+							drops.skipsCover(pastSpan(producer, below), time + 1n))
 					)
 						return at(below);
 					const reported = timeStartContaining(anchors.starts.get(time), time);
@@ -9488,12 +9489,29 @@ export class Subscriber {
 	// no group spans another's start, unless its own end rules it out; and a range still to be placed
 	// may come to hold it.
 	#heldMayContain(time: bigint): boolean {
+		const producer = this.#state.producer;
+		const held = this.#items?.held;
+		if (
+			producer &&
+			held &&
+			(held.end === undefined || held.end > time) &&
+			!this.#state.drops.skipsCover(pastSpan(producer, held.start), time + 1n) &&
+			(this.#resume ? this.#resume.window() : this.#window).mayHold(held.start, held.end)
+		)
+			return true;
 		const groups = this.#state.groups.peek();
 		const after = lowerBound(groups, time + 1n);
 		const next = groups[after]?.start;
+		const window = this.#resume ? this.#resume.window() : this.#window;
 		for (let i = after - 1; i >= 0 && groups[i].start === groups[after - 1].start; i--) {
 			const end = groups[i].end ?? next;
-			if ((end === undefined || end > time) && this.#mayHold(groups[i].start, end)) return true;
+			if (
+				producer &&
+				(end === undefined || end > time) &&
+				!this.#state.drops.skipsCover(pastSpan(producer, groups[i].start), time + 1n) &&
+				window.mayHold(groups[i].start, end)
+			)
+				return true;
 		}
 		return false;
 	}

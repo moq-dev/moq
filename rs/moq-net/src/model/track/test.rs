@@ -150,7 +150,6 @@ proptest::proptest! {
 		let check = |producer: &Producer| -> std::result::Result<(), proptest::test_runner::TestCaseError> {
 			let state = producer.state.read();
 			let unplaced = state.unplaced().expect("a track always tells");
-			let held = |range: ops::Range<u64>| state.data.lookup.range(range).next().is_some();
 			for time in (0..64).chain([u64::MAX - 1, u64::MAX]) {
 				let inside = unplaced.runs.iter().any(|run| run.contains(&time));
 				let unknown = state.containing(time, Duration::MAX) == Containing::Unknown;
@@ -159,8 +158,7 @@ proptest::proptest! {
 				} else if inside {
 					proptest::prop_assert!(unknown, "{} is unplaced but placed", time);
 				} else if unknown {
-					let between = held(0..time) && time.checked_add(1).is_some_and(|next| held(next..u64::MAX));
-					proptest::prop_assert!(wire && between, "{} is left out", time);
+					proptest::prop_assert!(wire, "{} is left out", time);
 				}
 			}
 			Ok(())

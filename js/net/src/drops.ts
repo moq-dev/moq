@@ -206,6 +206,13 @@ export class DropSet {
 		return start >= end || this.coveredFrom(start) >= end;
 	}
 
+	/** Whether a publisher-declared skip covers every key in `[start, end)`. */
+	skipsCover(start: bigint, end: bigint): boolean {
+		if (start >= end) return true;
+		const run = this.#runs.at(start);
+		return run?.reason === "skip" && run.end >= end;
+	}
+
 	/**
 	 * Whether every key in `[start, end)` is given up for a reader within `budget` milliseconds:
 	 * skipped, dropped for good, or judged stale under at least that budget. An empty run is.
