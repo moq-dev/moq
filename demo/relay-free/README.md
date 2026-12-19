@@ -10,7 +10,9 @@ and generation rate sampled about once per second. Focus the scene to move
 with WASD and look with the arrow keys or by dragging. The producer listens
 on loopback and generates a certificate whose
 fingerprint the browser pins. Use a Chromium build with WebTransport and H.264
-WebCodecs support.
+WebCodecs support. The viewer defaults to `http://127.0.0.1:4444`. A `producer`
+override must use the same loopback address with an explicit port other than
+80 so the HTTPS upgrade preserves the port.
 
 The producer accepts up to four simultaneous viewers. Each gets a separate
 scene and software encoder. Close a viewer to free a slot. Movement follows

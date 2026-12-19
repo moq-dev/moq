@@ -90,6 +90,7 @@ async fn main() -> anyhow::Result<()> {
 		.map(|port| port.parse())
 		.transpose()?
 		.unwrap_or(4444);
+	anyhow::ensure!(port != 80, "Producer port 80 is not supported.");
 	let http = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
 	let mut config = moq_tokio::server::Config::default();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(http.local_addr()?));
@@ -183,12 +184,21 @@ async fn render_frame<T: Send + 'static>(
 	tokio::task::spawn_blocking(move || (permit, render())).await
 }
 
+// Opening starts codec threads before reporting readiness. A disconnect must leave
+// the slot with the task until those threads finish opening, even on failure.
+async fn open_encoder<T: Send + 'static>(
+	permit: SemaphorePermit<'static>,
+	open: impl Future<Output = T> + Send + 'static,
+) -> Result<(T, SemaphorePermit<'static>), tokio::task::JoinError> {
+	tokio::spawn(async move { (open.await, permit) }).await
+}
+
 async fn publish_video(
 	mut broadcast: moq_net::broadcast::Producer,
 	mut renderer: impl Renderer + Send + 'static,
 	mut input: watch::Receiver<(Control, clock::Instant)>,
 	session: &moq_net::Session,
-	mut permit: SemaphorePermit<'static>,
+	permit: SemaphorePermit<'static>,
 ) -> anyhow::Result<()> {
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
 	let timing_track = broadcast
@@ -204,8 +214,9 @@ async fn publish_video(
 	let (width, height) = (scene::WIDTH as u32, scene::HEIGHT as u32);
 	let mut config = moq_video::encode::Config::new(width, height, moq_video::FrameRate::new(FPS, 1).unwrap());
 	config.backend = moq_video::encode::Backend::Software;
-	let mut video =
-		moq_video::encode::Producer::new(&broadcast, catalog, moq_video::encode::Options::new(config)).await?;
+	let open = moq_video::encode::Opened::new(moq_video::encode::Options::new(config));
+	let (opened, mut permit) = open_encoder(permit, open).await?;
+	let mut video = opened?.publish(&broadcast, catalog)?;
 	let mut pixels = vec![0; scene::WIDTH * scene::HEIGHT];
 	let mut rgba = vec![0; pixels.len() * 4];
 	let mut applied = None;
@@ -320,6 +331,24 @@ fn mark_frame(pixels: &mut [u32], sequence: u32) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn disconnect_holds_slot_until_encoder_opens() {
+		static SLOT: Semaphore = Semaphore::const_new(1);
+		let permit = SLOT.try_acquire().unwrap();
+		let (started, running) = tokio::sync::oneshot::channel();
+		let (finish, blocked) = tokio::sync::oneshot::channel();
+		let viewer = tokio::spawn(open_encoder(permit, async move {
+			started.send(()).unwrap();
+			blocked.await.unwrap();
+		}));
+		running.await.unwrap();
+		viewer.abort();
+		assert!(viewer.await.is_err());
+		assert!(SLOT.try_acquire().is_err());
+		finish.send(()).unwrap();
+		let _replacement = SLOT.acquire().await.unwrap();
+	}
 
 	#[tokio::test]
 	async fn disconnect_holds_slot_until_render_finishes() {

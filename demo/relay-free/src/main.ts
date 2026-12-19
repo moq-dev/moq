@@ -53,8 +53,10 @@ async function main() {
 	const url = new URL(new URLSearchParams(location.search).get("producer") ?? "http://127.0.0.1:4444");
 	// The smoke test varies the port. Keep controls on the Rust producer's loopback address.
 	if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.href !== `${url.origin}/`) {
-		throw new Error("The producer must use http://127.0.0.1 with an optional port.");
+		throw new Error("The producer must use http://127.0.0.1 with an explicit port.");
 	}
+	// URL normalizes :80 away, so the HTTPS upgrade would silently switch to 443.
+	if (!url.port) throw new Error("Producer port 80 is not supported.");
 	const outgoing = new Moq.Origin.Producer();
 	const incoming = new Moq.Origin.Producer();
 	const route = outgoing.route(Moq.Path.from("viewer/relay-free"));

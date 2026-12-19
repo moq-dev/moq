@@ -140,10 +140,23 @@ try {
 		await blocked.goto(remote.href);
 		assert.equal(
 			await blocked.locator("#status").textContent(),
-			"The producer must use http://127.0.0.1 with an optional port.",
+			"The producer must use http://127.0.0.1 with an explicit port.",
 		);
-		await blocked.close();
 		console.log("Viewer rejects a remote producer override.");
+
+		let bootstrap = false;
+		await blocked.route("http://127.0.0.1/certificate.sha256", (route) => {
+			bootstrap = true;
+			return route.abort();
+		});
+		for (const endpoint of ["http://127.0.0.1:80", "http://127.0.0.1"]) {
+			remote.searchParams.set("producer", endpoint);
+			await blocked.goto(remote.href);
+			assert.equal(await blocked.locator("#status").textContent(), "Producer port 80 is not supported.");
+			assert.equal(bootstrap, false);
+		}
+		await blocked.close();
+		console.log("Viewer rejects explicit and implicit port 80 before certificate bootstrap.");
 
 		const unsupported = await browser.newPage();
 		await unsupported.addInitScript(() => {
