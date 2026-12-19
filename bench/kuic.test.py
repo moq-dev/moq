@@ -240,11 +240,61 @@ class Hardware(unittest.TestCase):
         with self.assertRaisesRegex(kuic.Refused, "unavailable"):
             kuic.relay_cases("chat-quic: " + json.dumps(unavailable))
 
-    def test_timed_rows_miss_only_when_swole_finds_them_slower(self):
+    def test_timed_rows_accept_v4_windows_and_unresolved(self):
+        def benchmark(verdict, reason=None):
+            side = {"time": {"value": 100.0, "unit": "ns"}}
+            change = {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict}
+            if reason:
+                change["reason"] = reason
+            return {
+                "base": side,
+                "head": side,
+                "change": change,
+                "windows": {"base": {"window": "call"}, "head": {"window": "call"}},
+            }
+
+        verdicts = ["slower", "unresolved", "unresolved", "faster", "unchanged"]
+        reasons = [None, "mixed_window", "short_per_call_window", None, None]
+        report = {
+            "schema_version": 4,
+            "clock_resolution_ns": 100,
+            "benchmarks": {name: benchmark(v, r) for name, v, r in zip(kuic.TIMING_ROWS, verdicts, reasons)},
+        }
+        timed = kuic.timed(report)
+        self.assertEqual([t.miss for t in timed], [v == "slower" for v in verdicts])
+        self.assertEqual(timed[1].reason, "mixed_window")
+        self.assertEqual(timed[1].windows, {"base": {"window": "call"}, "head": {"window": "call"}})
+        with mock.patch.object(kuic, "host", return_value="host"):
+            text = kuic.markdown(
+                kuic.Sides(base="a" * 40, counted="a" * 40, head="b" * 40, dirty=False),
+                [],
+                {},
+                {"cpu": 0, "copies": 2, "repetitions": 3, "figures": [], "timed": timed},
+                [],
+                [],
+                "test",
+            )
+        self.assertIn("unresolved (mixed_window) [base: call, head: call]", text)
+
+    def test_timed_refuses_unknown_verdict(self):
         def benchmark(verdict):
             side = {"time": {"value": 100.0, "unit": "ns"}}
             change = {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict}
             return {"base": side, "head": side, "change": change}
+
+        report = {"benchmarks": {name: benchmark("mystery") for name in kuic.TIMING_ROWS}}
+        with self.assertRaisesRegex(kuic.Refused, "unknown verdict"):
+            kuic.timed(report)
+
+    def test_timed_rows_miss_only_when_swole_finds_them_slower(self):
+        side = {"time": {"value": 100.0, "unit": "ns"}}
+
+        def benchmark(verdict):
+            return {
+                "base": side,
+                "head": side,
+                "change": {"value": 1.0, "lower": 0.99, "upper": 1.01, "verdict": verdict},
+            }
 
         verdicts = ["slower"] + ["unchanged"] * (len(kuic.TIMING_ROWS) - 1)
         report = {"benchmarks": {name: benchmark(v) for name, v in zip(kuic.TIMING_ROWS, verdicts)}}

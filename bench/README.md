@@ -1168,7 +1168,9 @@ side samples first in each pair. A change is the median of the pairs' ratios
 benchmark whose whole interval is more than 10% slower is a regression and
 fails its job after the upload, so the Alert workflow reports the failed Weekly run;
 one whose whole interval is more than 10% faster is listed as faster, and the
-rest as unchanged. A benchmark only one side has is reported as new or
+rest as unchanged. Coarse or mixed timing windows can withhold a directional verdict as
+`unresolved`, with a reason such as `mixed_window` or `short_per_call_window`. Such a row is
+reported for visibility and does not fail the gate. A benchmark only one side has is reported as new or
 removed, as is every benchmark of a base target from before swole's harness
 written with Criterion, which swole times as none. A base target that runs
 neither harness, such as one with a plain `main`, fails its pair. When a pair

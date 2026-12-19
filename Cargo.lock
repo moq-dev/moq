@@ -8349,8 +8349,8 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swole"
-version = "0.1.3"
-source = "git+https://github.com/kixel-ai/swole?rev=549d8cb79f66afd066a6599518190dd7d64a2003#549d8cb79f66afd066a6599518190dd7d64a2003"
+version = "0.2.0"
+source = "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#dc67ef933194382d70d72ed3d4ba84b798dde203"
 dependencies = [
  "inventory",
  "swole-macros",
@@ -8358,8 +8358,8 @@ dependencies = [
 
 [[package]]
 name = "swole-macros"
-version = "0.1.3"
-source = "git+https://github.com/kixel-ai/swole?rev=549d8cb79f66afd066a6599518190dd7d64a2003#549d8cb79f66afd066a6599518190dd7d64a2003"
+version = "0.2.0"
+source = "git+https://github.com/kixel-ai/swole?rev=dc67ef933194382d70d72ed3d4ba84b798dde203#dc67ef933194382d70d72ed3d4ba84b798dde203"
 dependencies = [
  "proc-macro2",
  "quote",

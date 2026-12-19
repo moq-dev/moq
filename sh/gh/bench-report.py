@@ -67,7 +67,7 @@ def write(path, entries):
 def swole_reports(directory):
     """Each label's swole `--report`, by the label its file is named for.
 
-    swole's `bench` reports are schema version 2 or 3; `quick` and `sim` stay at 1.
+    swole's `bench` reports are schema version 2, 3, or 4; `quick` and `sim` stay at 1.
     """
     paths = sorted((directory / "swole").glob("*.json"))
     if not paths:
@@ -75,8 +75,8 @@ def swole_reports(directory):
     reports = {}
     for path in paths:
         data = json.loads(path.read_text())
-        if data.get("schema_version") not in (2, 3) or data.get("mode") != "bench":
-            raise ValueError(f"not a swole bench report of schema version 2 or 3: {path}")
+        if data.get("schema_version") not in (2, 3, 4) or data.get("mode") != "bench":
+            raise ValueError(f"not a swole bench report of schema version 2, 3, or 4: {path}")
         reports[path.stem] = data
     return reports
 
@@ -174,7 +174,14 @@ def paired(directory, commit):
             }
             if "change" in benchmark:
                 change = {key: value(benchmark["change"][key]) for key in ("value", "lower", "upper")}
-                case.update(change=change, verdict=verdict(change))
+                if benchmark["change"].get("verdict") == "unresolved":
+                    case.update(
+                        change=change,
+                        verdict="unresolved",
+                        reason=benchmark["change"].get("reason"),
+                    )
+                else:
+                    case.update(change=change, verdict=verdict(change))
             elif base is None:
                 case["verdict"] = "new"
             elif head is None:
@@ -659,6 +666,9 @@ def paired_table(cases):
             )
         else:
             median, interval = case["verdict"], ""
+        if case["verdict"] == "unresolved":
+            median = f"unresolved ({case.get('reason') or 'unknown reason'})"
+            interval = f"{change_pct(case['change']['lower'])} to {change_pct(case['change']['upper'])}"
         body.append(
             f'<tr class="paired"><td>{html.escape(case["name"])}<td>{sides[0]}<td>{sides[1]}'
             f'<td class="{status}">{median}<td>{interval}'
@@ -677,6 +687,7 @@ PAIRED_SECTIONS = [
     ({"faster"}, "Faster", True),
     ({"new", "removed"}, "Measured on one side only", False),
     ({"unchanged"}, "Unchanged", False),
+    ({"unresolved"}, "Unresolved", False),
 ]
 
 
