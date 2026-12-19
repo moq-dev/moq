@@ -230,6 +230,29 @@ fn a_rival_with_no_feed_proves_nothing() {
 	}
 }
 
+/// A judge samples serving progress only when a registered rival report causes its poll.
+#[test]
+fn a_watch_reports_only_new_rival_progress() {
+	let mut rival = Copy::new();
+	let mut watch = Watch::new(Ok(rival.track.consume()), BUDGET);
+	let mut silence = Silence::new(Instant::ZERO);
+	assert!(
+		watch
+			.poll(&mut silence, BUDGET, Instant::ZERO, &kio::Waiter::noop())
+			.is_pending()
+	);
+	assert!(!watch.take_reported());
+
+	rival.write(0);
+	assert!(
+		watch
+			.poll(&mut silence, BUDGET, Instant::ZERO, &kio::Waiter::noop())
+			.is_pending()
+	);
+	assert!(watch.take_reported());
+	assert!(!watch.take_reported());
+}
+
 impl Fixture {
 	/// Move time to `millis`, poll every track's watch, and ask whether neither identity showed
 	/// progress for `patience`, as the judge does each time it wakes.
