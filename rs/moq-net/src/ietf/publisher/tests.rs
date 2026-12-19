@@ -171,7 +171,6 @@ async fn anonymous_chain_is_forwarded_with_zero_and_not_echoed() {
 		peer::PeerSetup::default(),
 		Version::Draft18,
 	);
-
 	let mut hops = crate::Hops::new();
 	hops.push(crate::Hop::UNKNOWN).unwrap();
 	hops.push(r1).unwrap();
@@ -427,6 +426,7 @@ async fn namespace_follows_route_eligibility_changes() {
 		requires_solicitation(),
 		Version::Draft18,
 	);
+	let withdrawal = publisher.withdrawal.clone();
 
 	// The prefix starts with only a route from the assigned peer: hop 0 on the
 	// chain, identity on `via`.
@@ -476,11 +476,23 @@ async fn namespace_follows_route_eligibility_changes() {
 	// The clean route retracts, leaving only the tainted one: withdrawn.
 	drop(clean);
 	settle().await;
-	assert!(futures::poll!(run.as_mut()).is_pending());
+	// Control the race explicitly: the session starts its graceful withdrawal while
+	// the route's End is still queued on the announce cursor. End must win the wire
+	// order so the peer reports a clean end rather than Offline.
+	withdrawal.begin();
+	assert!(matches!(futures::poll!(run.as_mut()), std::task::Poll::Ready(Ok(()))));
 	assert_eq!(
 		occurrences(&log, b"route-flip-cam"),
 		2,
 		"NAMESPACE_DONE after the last clean route detaches"
+	);
+	assert_eq!(
+		namespace_events(&log.writes.lock().unwrap(), Version::Draft18),
+		vec![
+			(ietf::Namespace::ID, "route-flip-cam".to_owned()),
+			(ietf::NamespaceDone::ID, "route-flip-cam".to_owned()),
+		],
+		"the clean End precedes session withdrawal",
 	);
 }
 
