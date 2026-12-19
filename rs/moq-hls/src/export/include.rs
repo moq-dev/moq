@@ -303,6 +303,7 @@ impl Context {
 		let id = identity.map_or_else(|| super::token(&moq_net::Identity::random()), super::token);
 		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
 		let renditions = renditions::Producer::lazy(self.window, self.spawner.clone());
+		renditions.set_named(self.named);
 		let format = super::catalog_format(self.catalog_format, &broadcast);
 		let owner = self.spawner.lead(super::WatchCatalog::new(
 			source,

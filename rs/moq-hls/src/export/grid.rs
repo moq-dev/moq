@@ -45,8 +45,8 @@ pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 /// different media on edges running different rules. Every segment tag leads with it (see
 /// [`segments::tag`](super::segments::tag)), so an edge refuses another rules' URL at once.
 ///
-/// 6 cut each segment into parts (see [`part_step`]).
-pub(crate) const RULES: u32 = 6;
+/// 7 cut each segment into parts (see [`part_step`]).
+pub(crate) const RULES: u32 = 7;
 
 /// The longest part a segment is cut into: Low-Latency HLS plays a part behind the live edge, so
 /// this bounds the latency parts add (maintainer, 2026-12-07).
