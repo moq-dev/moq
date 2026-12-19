@@ -911,6 +911,7 @@ fn late_packets_of_freed_path_zero_are_dropped() {
 		now: pair.time,
 		arrival: None,
 		remote: pair.client.addr,
+		local_ip: None,
 		ecn: None,
 		first_decode,
 		remaining,
