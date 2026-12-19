@@ -265,7 +265,7 @@ async function guardedPlayback(
 		backup?: Promise<boolean>;
 		initial?: Delay;
 		feeds?: Feeds;
-		measureTiming?: boolean;
+		measureTiming?: boolean | Signal<boolean>;
 		priority?: Signal<number>;
 		prefill?: (track: Moq.Track.Producer) => void;
 	} = {},
@@ -474,6 +474,9 @@ async function guardedPlayback(
 		get resets() {
 			return resets;
 		},
+		releaseOne() {
+			pending.shift()?.();
+		},
 		release() {
 			for (const emit of pending.splice(0)) emit();
 		},
@@ -538,6 +541,40 @@ it("omits ambiguous timing for overlapping WebCodecs timestamps and recovers on 
 		feeds.push(0, sample(0n, 2000));
 		await waitFor(playback.decoder.out.frame, (frame) => frame?.timestamp === 2000);
 		expect(playback.decoder.out.frameTiming.peek()?.timestamp.asMicros()).toBe(2000);
+	} finally {
+		playback.close();
+	}
+});
+
+it("keeps pending timestamps across timing toggles without resetting playback", async () => {
+	const feeds = new Feeds();
+	const measureTiming = new Signal(true);
+	const playback = await guardedPlayback("legacy", [], [1000], false, 0, { feeds, measureTiming });
+	try {
+		feeds.push(0, sample(0n, 1000));
+		await waitFor(
+			() => playback.submitted.length,
+			(count) => count === 1,
+		);
+		measureTiming.set(false);
+		await yieldNow();
+		measureTiming.set(true);
+		await yieldNow();
+		// Hold the second output too, so we can inspect the first picture in isolation.
+		playback.owed.add(1000);
+		feeds.push(0, sample(0n, 1000.5));
+		await waitFor(
+			() => playback.submitted.length,
+			(count) => count === 2,
+		);
+		playback.releaseOne();
+		await waitFor(playback.decoder.out.frame, (frame) => frame?.timestamp === 1000);
+		expect(playback.decoder.out.frameTiming.peek()).toBeUndefined();
+		playback.release();
+		feeds.push(0, sample(0n, 2000));
+		await waitFor(playback.decoder.out.frame, (frame) => frame?.timestamp === 2000);
+		expect(playback.decoder.out.frameTiming.peek()?.timestamp.asMicros()).toBe(2000);
+		expect(playback.resets).toBe(0);
 	} finally {
 		playback.close();
 	}

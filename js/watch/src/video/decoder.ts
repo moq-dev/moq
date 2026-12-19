@@ -762,7 +762,9 @@ class Rendition {
 	#holed = false;
 	// The newest timestamp fed to the codec since it last opened.
 	#submitted?: Duration;
-	#decodeTiming?: Map<number, Pick<FrameTiming, "arrived" | "submitted"> | undefined>;
+	// The codec can still emit pictures submitted before timing was enabled.
+	readonly #pendingTimestamps = new Map<number, "unique" | "ambiguous">();
+	#decodeTiming?: Map<number, Pick<FrameTiming, "arrived" | "submitted">>;
 	// The group the publisher declared the media ends with. It stays in force through holes until a
 	// later group starts a new timeline.
 	readonly ended = new Signal<bigint | undefined>(undefined);
@@ -960,7 +962,9 @@ class Rendition {
 				this.#count({ decoded: 1 });
 				const timestamp = Duration.micros(frame.timestamp);
 				const pending = this.#decodeTiming?.get(frame.timestamp);
-				if (pending) this.#decodeTiming?.delete(frame.timestamp);
+				if (this.#pendingTimestamps.get(frame.timestamp) === "unique")
+					this.#pendingTimestamps.delete(frame.timestamp);
+				this.#decodeTiming?.delete(frame.timestamp);
 				const timing = pending && { ...pending, timestamp, decoded: now() };
 				const generation = this.#generation;
 				// Decode the group's preroll for references, but never promote it through the normal
@@ -983,6 +987,7 @@ class Rendition {
 			},
 		});
 		effect.cleanup(() => {
+			this.#pendingTimestamps.clear();
 			this.#decodeTiming?.clear();
 			if (decoder.state !== "closed") decoder.close();
 		});
@@ -1277,6 +1282,7 @@ class Rendition {
 		// A closed decoder throws on reset.
 		if (!frame.keyframe || decoder.state === "closed") return;
 		decoder.reset();
+		this.#pendingTimestamps.clear();
 		this.#decodeTiming?.clear();
 		this.#configure(decoder);
 	}
@@ -1286,14 +1292,19 @@ class Rendition {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
 		// Key timing entries by the integer timestamp WebCodecs returns.
 		const timestamp = Math.trunc(frame.timestamp.asMicros());
-		const pending = this.#decodeTiming;
-		if (pending) {
-			// WebCodecs returns only a timestamp. Omit timing for overlapping submissions
-			// with the same key, even if the codec drops or reorders one of them.
-			pending.set(timestamp, pending.has(timestamp) ? undefined : { arrived: frame.arrival, submitted: now() });
-			if (pending.size > 256) {
-				const oldest = pending.keys().next();
-				if (!oldest.done) pending.delete(oldest.value);
+		// A dropped or reordered duplicate makes the timestamp ambiguous until reset or eviction.
+		if (this.#pendingTimestamps.has(timestamp)) {
+			this.#pendingTimestamps.set(timestamp, "ambiguous");
+			this.#decodeTiming?.delete(timestamp);
+		} else {
+			this.#pendingTimestamps.set(timestamp, "unique");
+			this.#decodeTiming?.set(timestamp, { arrived: frame.arrival, submitted: now() });
+		}
+		if (this.#pendingTimestamps.size > 256) {
+			const oldest = this.#pendingTimestamps.keys().next();
+			if (!oldest.done) {
+				this.#pendingTimestamps.delete(oldest.value);
+				this.#decodeTiming?.delete(oldest.value);
 			}
 		}
 		this.#prime(frame);

@@ -6,7 +6,7 @@ use anyhow::Context;
 use kio::clock;
 use moq_net::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 const FPS: u32 = 25;
 // Each viewer owns a CPU renderer and software encoder.
@@ -123,15 +123,14 @@ async fn accept(mut listener: moq_tokio::server::Listener) -> anyhow::Result<()>
 			continue;
 		};
 		tokio::spawn(async move {
-			let _permit = permit;
-			if let Err(err) = serve(request).await {
+			if let Err(err) = serve(request, permit).await {
 				eprintln!("Viewer session ended: {err:#}");
 			}
 		});
 	}
 }
 
-async fn serve(request: moq_tokio::server::Request) -> anyhow::Result<()> {
+async fn serve(request: moq_tokio::server::Request, permit: SemaphorePermit<'static>) -> anyhow::Result<()> {
 	let publish = moq_tokio::origin::spawn();
 	let controls = moq_tokio::origin::spawn();
 	let incoming = controls.consume();
@@ -146,7 +145,7 @@ async fn serve(request: moq_tokio::server::Request) -> anyhow::Result<()> {
 	tokio::select! {
 		_ = session.closed() => Ok(()),
 		result = read_control(incoming, input_tx) => result,
-		result = publish_video(route.broadcast().clone(), Grid::default(), input_rx, &session) => result,
+		result = publish_video(route.broadcast().clone(), Grid::default(), input_rx, &session, permit) => result,
 	}
 }
 
@@ -176,11 +175,20 @@ async fn read_control(
 	Ok(())
 }
 
+// A disconnected viewer drops the waiter, but a started blocking task keeps running.
+async fn render_frame<T: Send + 'static>(
+	permit: SemaphorePermit<'static>,
+	render: impl FnOnce() -> T + Send + 'static,
+) -> Result<(SemaphorePermit<'static>, T), tokio::task::JoinError> {
+	tokio::task::spawn_blocking(move || (permit, render())).await
+}
+
 async fn publish_video(
 	mut broadcast: moq_net::broadcast::Producer,
 	mut renderer: impl Renderer + Send + 'static,
 	mut input: watch::Receiver<(Control, clock::Instant)>,
 	session: &moq_net::Session,
+	mut permit: SemaphorePermit<'static>,
 ) -> anyhow::Result<()> {
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
 	let timing_track = broadcast
@@ -230,7 +238,7 @@ async fn publish_video(
 		// Await just one render at a time. Control reads continue during CPU work,
 		// and the next tick picks up the latest snapshot with its receipt time.
 		let changed;
-		(renderer, pixels, changed) = tokio::task::spawn_blocking(move || {
+		(permit, (renderer, pixels, changed)) = render_frame(permit, move || {
 			let changed = renderer.render(&control, step_seconds(elapsed), &mut pixels);
 			(renderer, pixels, changed)
 		})
@@ -312,6 +320,24 @@ fn mark_frame(pixels: &mut [u32], sequence: u32) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn disconnect_holds_slot_until_render_finishes() {
+		static SLOT: Semaphore = Semaphore::const_new(1);
+		let permit = SLOT.try_acquire().unwrap();
+		let (started, running) = tokio::sync::oneshot::channel();
+		let (finish, blocked) = tokio::sync::oneshot::channel();
+		let viewer = tokio::spawn(render_frame(permit, move || {
+			started.send(()).unwrap();
+			let _ = blocked.blocking_recv();
+		}));
+		running.await.unwrap();
+		viewer.abort();
+		assert!(viewer.await.is_err());
+		assert!(SLOT.try_acquire().is_err());
+		finish.send(()).unwrap();
+		let _replacement = SLOT.acquire().await.unwrap();
+	}
 
 	#[test]
 	fn movement_tracks_elapsed_time_and_bounds_pauses() {
