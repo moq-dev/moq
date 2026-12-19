@@ -665,6 +665,14 @@ fn cuda_resize_matches_cpu() {
 	// SAFETY: the frame's buffer is exactly host.len() bytes.
 	unsafe { result::memcpy_htod_sync(frame.device_ptr(), &host) }.unwrap();
 
+	// A consumer can request packed NV12 without copying the source padding.
+	assert_eq!(frame.device_ordinal(), ctx.ordinal());
+	let packed = Frames::new(&ctx).alloc(Size::new(w, h), w).unwrap();
+	let stream = ctx.new_stream().unwrap();
+	// SAFETY: packed is a distinct full-size allocation on this stream's device.
+	unsafe { frame.copy_to_device(packed.device_ptr(), w, stream.cu_stream().cast()) }.unwrap();
+	assert_eq!(packed.download_i420().unwrap().data, src_i420.data);
+
 	let scaled = frame.resize(Size::new(160, 120)).unwrap();
 	let gpu = scaled.download_i420().unwrap();
 	let cpu = src_i420.resize(Size::new(160, 120)).unwrap();

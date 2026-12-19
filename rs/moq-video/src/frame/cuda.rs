@@ -371,8 +371,25 @@ impl Frame {
 	/// Copy into `dst`, the same size, on `stream` and wait for it. The copy
 	/// engine needs no PTX, unlike [`scale_into`](Self::scale_into).
 	fn copy_into(&self, dst: &Self, stream: &Arc<CudaStream>) -> Result<(), Error> {
-		stream
-			.context()
+		// SAFETY: both frames have matching dimensions and live through the copy.
+		unsafe { self.copy_to_device(dst.buf.ptr, dst.pitch, stream.cu_stream().cast()) }
+	}
+
+	/// Ordinal of the device holding this picture in the current process.
+	pub fn device_ordinal(&self) -> usize {
+		self.buf.ctx.ordinal()
+	}
+
+	/// Copy the visible NV12 rows to another CUDA allocation and wait for this stream.
+	///
+	/// # Safety
+	/// The caller must own an exclusive, non-overlapping destination on this device
+	/// of at least `pitch * height * 3 / 2` bytes, with `pitch >= width`.
+	/// `stream` must be a valid CUDA stream in the device's primary context
+	/// and remain live until the copy completes.
+	pub unsafe fn copy_to_device(&self, dst: u64, pitch: u32, stream: *mut std::ffi::c_void) -> Result<(), Error> {
+		self.buf
+			.ctx
 			.bind_to_thread()
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA bind: {e:?}")))?;
 		// NV12 keeps its chroma rows right after the luma rows at the same pitch,
@@ -389,20 +406,19 @@ impl Frame {
 			dstY: 0,
 			dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
 			dstHost: std::ptr::null_mut(),
-			dstDevice: dst.buf.ptr,
+			dstDevice: dst,
 			dstArray: std::ptr::null_mut(),
-			dstPitch: dst.pitch as usize,
+			dstPitch: pitch as usize,
 			WidthInBytes: self.width as usize,
 			Height: self.height as usize * 3 / 2,
 		};
 		// SAFETY: both buffers are live NV12 allocations of `width` x `height` at
 		// their own pitch, which is at least `width`, so every row stays inside.
-		unsafe { cudarc::driver::sys::cuMemcpy2DAsync_v2(&copy, stream.cu_stream()) }
+		unsafe { cudarc::driver::sys::cuMemcpy2DAsync_v2(&copy, stream.cast()) }
 			.result()
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA copy: {e:?}")))?;
-		// As for `scale_into`: NVENC orders only against the default stream.
-		stream
-			.synchronize()
+		// SAFETY: the caller keeps the stream alive through completion.
+		unsafe { result::stream::synchronize(stream.cast()) }
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA copy sync: {e:?}")))
 	}
 
