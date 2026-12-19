@@ -520,7 +520,11 @@ impl<S: Stream> Client<S> {
 			.map_err(|e| crate::Error::Session(format!("rtmp request play: {e:?}")))?;
 		self.work.push_back(request);
 		self.metadata = crate::metadata::Dropped::new(path.as_str());
-		self.await_event(Direction::Play).await?;
+		tokio::select! {
+			biased;
+			() = ingest.stop.stopped() => return Ok(()),
+			result = self.await_event(Direction::Play) => result?,
+		}
 
 		let mut publisher = Publisher::new(origin, path.as_str(), ingest.catalog())?;
 

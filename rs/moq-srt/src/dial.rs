@@ -79,7 +79,11 @@ impl Client {
 	/// as [`Publish::accept`](crate::Publish::accept) describes, and the future resolves after that.
 	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
 		import.selection()?;
-		let socket = self.call(Mode::Request, import.passphrase.as_ref()).await?;
+		let socket = tokio::select! {
+			biased;
+			() = import.ingest.stop.stopped() => return Ok(()),
+			result = self.call(Mode::Request, import.passphrase.as_ref()) => result?,
+		};
 		serve_publish(socket, import).await
 	}
 

@@ -154,10 +154,7 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 	let client = client?;
 	let mut pull = Pull::new(&key, &target.origin, name);
 	pull.ingest = target.ingest;
-	let Some(result) = crate::moq::until_stopped(&stop, client.pull(pull)).await else {
-		return Ok(());
-	};
-	Ok(result?)
+	Ok(client.pull(pull).await?)
 }
 
 /// Push a broadcast from the Origin to a remote RTMP server (export), once it is served,

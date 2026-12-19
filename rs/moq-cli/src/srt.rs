@@ -220,10 +220,7 @@ pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) ->
 	import.program = args.program();
 	import.passthrough = args.passthrough;
 	import.passphrase = args.endpoint.passphrase;
-	let Some(result) = crate::moq::until_stopped(&stop, client.pull(import)).await else {
-		return Ok(());
-	};
-	result.map_err(suggest_program)
+	client.pull(import).await.map_err(suggest_program)
 }
 
 /// Push a broadcast from the Origin to a remote SRT server (export).
