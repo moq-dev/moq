@@ -37,4 +37,4 @@ Public API: additive publisher-side `.echo` bandwidth adaptation handle/options 
 ## Related
 
 - [Extract reusable rs/moq-publish capture and publisher crate](/quest/0.24/mobile-sdk/publish-crate.md) - reusable Rust publisher crate that will carry the same echo-adaptation wiring
-- [#12421](https://github.com/moq-dev/moq/issues/12421) - sibling receiver-side ABR rendition selection for multi-rung ladders
+- [Extract reusable rs/moq-watch synced player crate](/quest/0.22.x/media-transport-bench/watch-crate.md) - sibling receiver-side ABR rendition selection for multi-rung ladders (owns [#12421](https://github.com/moq-dev/moq/issues/12421))
