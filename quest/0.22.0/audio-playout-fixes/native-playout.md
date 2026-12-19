@@ -34,6 +34,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - shared sync consumer
 - [Enforce the A/V bufferbloat budgets and the native pulse rows](/quest/0.22.0/audio-bufferbloat-av.md) - native `pulse` audio-quality enforcement
 - [Extract reusable rs/moq-watch synced player crate](/quest/0.22.x/media-transport-bench/watch-crate.md) - FFI/mobile playout exposure

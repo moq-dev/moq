@@ -1426,7 +1426,10 @@ async fn video_arrivals_move_the_shared_clock() {
 			.unwrap();
 		let frame = consumer.next_frame().await.unwrap().unwrap();
 		role.received(frame.timestamp, consumer.arrival().unwrap());
-		role.set_target(consumer.delay());
+		role.set_delay(moq_mux::sync::Delay {
+			network: consumer.delay(),
+			extra: Duration::ZERO,
+		});
 		if index == 99 {
 			assert_eq!(schedule.delay(), Duration::from_millis(67));
 		}

@@ -7,6 +7,7 @@ import { type Entry, History, Jitter } from "./jitter";
 // The conformance corpus beside doc/concept/audio-jitter.md, read directly so this is graded
 // against the document rather than against another implementation.
 const CORPUS = join(dirname(fileURLToPath(import.meta.url)), "../../../../doc/concept/audio-jitter");
+const ESTIMATOR_CORPUS = join(CORPUS, "estimator/switch-during-join.json");
 
 interface Case {
 	name: string;
@@ -79,6 +80,29 @@ describe("audio jitter conformance", () => {
 });
 
 describe("Jitter", () => {
+	it("keeps the learned estimate when switching during a join", () => {
+		const c = JSON.parse(readFileSync(ESTIMATOR_CORPUS, "utf8")) as {
+			warm: { start: number; every: number; frames: number; offset: number };
+			join: number;
+			replacement: { start: number; every: number; frames: number; media_start: number };
+			expected: number;
+		};
+		const warm = new Jitter();
+		for (let i = 0; i < c.warm.frames; i++) {
+			warm.observe(c.warm.start + i * c.warm.every + c.warm.offset, i * c.warm.every);
+		}
+		warm.backlog(c.join);
+		const replacement = warm.fork();
+		for (let i = 0; i < c.replacement.frames; i++) {
+			replacement.observe(
+				c.replacement.start + i * c.replacement.every,
+				c.replacement.media_start + i * c.replacement.every,
+			);
+		}
+		expect(replacement.measured).toBe(c.expected);
+		expect(warm.measured).toBe(c.expected);
+	});
+
 	it("starts at the prior's 95th percentile", () => {
 		expect(new Jitter().measured).toBe(100);
 	});

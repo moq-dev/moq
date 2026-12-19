@@ -248,7 +248,10 @@ export class Decoder {
 			if (spread === undefined) return jitter;
 			const active = effect.get(this.#active);
 			const delay = active && effect.get(active.catalog)?.video?.renditions?.[active.track]?.delay;
-			return spread.add(Duration.millis(delay ?? 0)).max(jitter ?? Duration.ZERO);
+			return {
+				network: spread.max(jitter ?? Duration.ZERO),
+				extra: Duration.millis(delay ?? 0),
+			};
 		});
 		const startup = this.#signals.computed((effect) => {
 			if (!effect.get(this.in.enabled)) return undefined;

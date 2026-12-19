@@ -447,6 +447,11 @@ impl Stretch {
 		let energy = &self.energy;
 		let power = energy[natural + hop] - energy[natural];
 		let similarity = |shift: i64| {
+			// Repeating silence reaches into the previous hop and can echo speech that is no longer
+			// part of this timeline. There is no useful correlation to preserve when slowing silence.
+			if power == 0.0 && shift < 0 {
+				return f64::NEG_INFINITY;
+			}
 			let at = (natural as i64 + shift) as usize;
 			let shifted = (head as i64 + shift * channels as i64) as usize;
 			let mut dot = 0.0;

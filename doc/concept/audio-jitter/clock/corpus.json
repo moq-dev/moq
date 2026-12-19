@@ -49,4 +49,16 @@
 			{ "tracks": ["audio"], "start": 3000, "every": 20, "frames": 300, "offsets": [70], "reference": 0 }
 		]
 	}
+,
+	{
+		"name": "speaker-latency-deadband",
+		"about": "A 250 ms speaker latency is presentation extra and does not widen the 30 ms network deadband",
+		"delay": 310,
+		"network": 60,
+		"extra": 250,
+		"runs": [
+			{ "tracks": ["audio", "video"], "start": 0, "every": 20, "frames": 100, "offsets": [5, 35], "reference": 5 },
+			{ "tracks": ["audio", "video"], "start": 2000, "every": 20, "frames": 100, "offsets": [20, 25], "reference": 5 }
+		]
+	}
 ]
