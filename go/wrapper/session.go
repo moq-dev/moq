@@ -186,9 +186,6 @@ func watchAll[T any](ctx context.Context, cancel func(), read func() T, changed 
 		for {
 			value, err := changed(ctx)
 			if err != nil {
-				if errors.Is(err, ErrClosed) {
-					return
-				}
 				if ctx.Err() != nil {
 					cancel()
 				}
