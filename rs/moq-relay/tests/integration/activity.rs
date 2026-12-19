@@ -129,7 +129,7 @@ async fn scenario(metered: bool) {
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.stats.enabled = metered;
-	config.stats.registry = config.stats.registry.with_tracks(true).with_track_activity(10);
+	config.stats.registry = config.stats.registry.with_tracks(true);
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);
 	let url = format!("moql://{}/alias", relay.quic_addr().unwrap()).parse().unwrap();
 	let mut handle = relay.activity();

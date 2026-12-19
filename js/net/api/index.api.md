@@ -138,7 +138,6 @@ export namespace Broadcast {
 		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksEvent, void, undefined>;
 		close(): void;
 		next(): Promise<Broadcast.TracksEvent | undefined>;
-		nextUpdate(): Promise<Broadcast.TracksUpdate | undefined>;
 	}
 	export type TracksEvent = {
 		kind: "added";
@@ -153,9 +152,6 @@ export namespace Broadcast {
 		type: Broadcast.Kind;
 	} | {
 		kind: "synced";
-	};
-	export type TracksUpdate = Broadcast.TracksEvent | {
-		kind: "incomplete";
 	};
 }
 
@@ -319,7 +315,6 @@ export class Connection {
 	readonly liveness: Getter<Connection.Liveness | undefined>;
 	readonly origin: Getter<Origin.Table | undefined>;
 	readonly probe: Getter<Connection.Probe | undefined>;
-	routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 	readonly sample: Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Getter<Connection.Status>;
