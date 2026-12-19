@@ -2927,11 +2927,6 @@ impl<R: Route> Conn<R> {
 			let Some(mut since) = numbers.time_of_last_ack_eliciting_packet else {
 				continue;
 			};
-			if p.pto_count > 0
-				&& let Some(fired) = p.pto_fired
-			{
-				since = since.max(fired);
-			}
 			// While another open path could take over, a probe timeout that decides whether the path
 			// went silent counts from the oldest packet the peer has not answered, which later sends
 			// would otherwise push back. An abandoned path still draining takes over nothing.
@@ -2940,6 +2935,13 @@ impl<R: Route> Conn<R> {
 				&& let Some(oldest) = p.route.unacked_since()
 			{
 				since = since.min(oldest);
+			}
+			// A fired PTO must always re-arm after the instant it fired. Apply this clamp after
+			// the multipath oldest-unanswered adjustment so it cannot be moved back into the past.
+			if p.pto_count > 0
+				&& let Some(fired) = p.pto_fired
+			{
+				since = since.max(fired);
 			}
 			let pto = since.saturating_add(duration(space));
 			if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
