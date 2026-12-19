@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise artifact selection, independent release gates, and build-free bindings."""
+"""Exercise artifact selection and build-free bindings."""
 
 import json
 import os
@@ -11,7 +11,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "sh/gh/ffi.py"
-ATTEMPT_1, ATTEMPT_2 = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"
 
 
 class Ffi(unittest.TestCase):
@@ -28,11 +27,6 @@ class Ffi(unittest.TestCase):
             GITHUB_OUTPUT=str(self.root / "output"),
             LIB_PREFIX="default",
             BUILD_TARGETS='["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]',
-            GITHUB_EVENT_NAME="workflow_run",
-            UPSTREAM_NAME="Release FFI",
-            UPSTREAM_RUN_ID="42",
-            UPSTREAM_RUN_STARTED_AT=ATTEMPT_2,
-            GITHUB_REPOSITORY="moq-dev/moq",
             TEST_ROOT=str(self.root),
         )
         # The native case asserts that only a cross build sets this linker.
@@ -89,94 +83,6 @@ class Ffi(unittest.TestCase):
         (raw / "libmoq_ffi.a").write_bytes(b"native")
         self.run_helper("stage")
         self.assertEqual((self.root / "libs/x86_64-unknown-linux-gnu/libmoq_ffi.a").read_bytes(), b"native")
-
-    def jobs(self, language, conclusion="success"):
-        group, publisher = {
-            "go": ("Release Go FFI", "Publish to Go module mirror"),
-            "kotlin": ("Release Kotlin FFI", "Publish to maven.moq.dev"),
-            "swift": ("Release Swift FFI", "Publish to Swift Package mirror"),
-        }[language]
-        return [{"name": f"{group} / {publisher}", "status": "completed", "conclusion": conclusion}]
-
-    def gh(self, jobs):
-        jobs = [dict(dict(run_attempt=2, started_at=ATTEMPT_2), **job) for job in jobs]
-        (self.root / "jobs").write_text(json.dumps([{"jobs": jobs[:1]}, {"jobs": jobs[1:]}]))
-        self.tool(
-            "gh",
-            """import os, pathlib, sys
-assert sys.argv[1:] == ["api", "repos/moq-dev/moq/actions/runs/42/jobs?filter=all", "--paginate", "--slurp"]
-root = pathlib.Path(os.environ["TEST_ROOT"])
-(root / "queried").touch()
-if os.environ.get("GH_FAIL"): sys.exit(1)
-print((root / "jobs").read_text())
-""",
-        )
-
-    def test_unrelated_failure_does_not_suppress_own_release(self):
-        for language in ["go", "kotlin", "swift"]:
-            with self.subTest(language=language):
-                (self.root / "output").unlink(missing_ok=True)
-                jobs = self.jobs(language) + [
-                    {"name": "Another language / Build", "status": "completed", "conclusion": "failure"},
-                    {
-                        "name": self.jobs(language)[0]["name"].split(" / ")[0] + " / Publish dry-run",
-                        "status": "completed",
-                        "conclusion": "skipped",
-                    },
-                ]
-                self.gh(jobs)
-                self.assertEqual(self.run_helper("completed", language), "ready=true\n")
-
-    def test_own_failure_or_incomplete_job_prevents_release(self):
-        for jobs in [
-            self.jobs("go", "failure"),
-            self.jobs("go") + [{"name": "Release Go FFI / Package", "status": "in_progress", "conclusion": None}],
-            self.jobs("go") + [{"name": "Release Go FFI / Package", "status": "completed", "conclusion": "failure"}],
-        ]:
-            with self.subTest(jobs=jobs):
-                (self.root / "output").unlink(missing_ok=True)
-                self.gh(jobs)
-                self.assertEqual(self.run_helper("completed", "go"), "ready=false\n")
-
-    def test_partial_reruns_use_the_latest_execution_of_each_own_job(self):
-        for old, new, ready in [("failure", "success", "true"), ("success", "failure", "false")]:
-            (self.root / "output").unlink(missing_ok=True)
-            self.gh(
-                [
-                    dict(self.jobs("go", old)[0], run_attempt=1, started_at=ATTEMPT_1),
-                    dict(self.jobs("go", new)[0], run_attempt=2),
-                ]
-            )
-            self.assertEqual(self.run_helper("completed", "go"), f"ready={ready}\n")
-
-    def test_publisher_copied_from_an_earlier_attempt_does_not_release_again(self):
-        # Attempt 1 published Go and failed Kotlin, so Go's wrapper already ran.
-        # A newer tag may have published since; rerunning only Kotlin must not
-        # re-cut Go's wrapper from this older tag. GitHub copies the successful
-        # job into attempt 2 with its original start time.
-        go, kotlin = self.jobs("go")[0], self.jobs("kotlin")[0]
-        self.gh(
-            [
-                dict(go, run_attempt=1, started_at=ATTEMPT_1),
-                dict(go, run_attempt=2, started_at=ATTEMPT_1),
-                dict(kotlin, run_attempt=1, started_at=ATTEMPT_1, conclusion="failure"),
-                kotlin,
-            ]
-        )
-        self.assertEqual(self.run_helper("completed", "go"), "ready=false\n")
-        (self.root / "output").unlink()
-        self.assertEqual(self.run_helper("completed", "kotlin"), "ready=true\n")
-
-    def test_missing_publisher_and_api_error_fail_loudly(self):
-        self.gh(self.jobs("swift"))
-        self.run_helper("completed", "go", success=False)
-        self.env["GH_FAIL"] = "1"
-        self.run_helper("completed", "swift", success=False)
-
-    def test_direct_trigger_needs_no_api(self):
-        self.env.update(GITHUB_EVENT_NAME="push", UPSTREAM_NAME="")
-        self.assertEqual(self.run_helper("completed", "go"), "ready=true\n")
-        self.assertFalse((self.root / "queried").exists())
 
     def test_native_and_cross_builds_stage_the_selected_artifacts(self):
         # A native request must share host units, even when --target was

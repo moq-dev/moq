@@ -162,7 +162,7 @@ test("a failed publish opens an issue per workflow and ref, matching the exact t
 	// A chained publisher reports `main`, not the tag it was publishing.
 	for (const run of [
 		{ name: "Docker", event: "push", ref: "moq-cli-v0.14.19" },
-		{ name: "release-brew", event: "workflow_run", ref: "main" },
+		{ name: "Release Py", event: "workflow_run", ref: "main" },
 	]) {
 		const calls = await fileIssue(run, [
 			{ number: 7, title: `${run.name} failed on ${run.ref}0` },

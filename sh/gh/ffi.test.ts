@@ -10,11 +10,17 @@ type Job = {
 	needs?: string[];
 	permissions?: Record<string, string>;
 	with?: Record<string, string | boolean>;
+	outputs?: Record<string, string>;
 	steps?: { name?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; run?: string }[];
 };
 type Workflow = {
 	concurrency?: { group: string; queue?: string; "cancel-in-progress"?: boolean | string };
-	on: { push?: { tags?: string[] }; workflow_call?: unknown; workflow_run?: { workflows: string[] } };
+	on: {
+		push?: { tags?: string[] };
+		workflow_call?: unknown;
+		workflow_dispatch?: unknown;
+		workflow_run?: { workflows: string[] };
+	};
 	permissions: Record<string, string>;
 	jobs: Record<string, Job>;
 };
@@ -33,12 +39,49 @@ test("FFI tags queue through completion while Nightly cancels superseded runs", 
 	});
 });
 
-test("wrapper releases queue both release pushes and FFI completions", async () => {
-	expect((await read("release-go")).concurrency).toEqual({ group: "release-go", queue: "max" });
-	expect((await read("release-swift-lib")).concurrency).toEqual({
-		group: "release-swift-lib-${{ (github.event_name == 'push' || github.event_name == 'workflow_run') && 'publish' || github.ref }}",
+test("wrapper releases queue release pushes and tags", async () => {
+	const go = await read("release-go");
+	expect(go.concurrency).toEqual({ group: "release-go", queue: "max" });
+	expect(go.jobs.publish.concurrency).toEqual({ group: "release-go-publish", queue: "max" });
+	const swift = await read("release-swift-lib");
+	expect(swift.concurrency).toEqual({
+		group: "release-swift-lib-${{ github.event_name == 'push' && 'release' || github.ref }}",
 		queue: "max",
 	});
+	expect(swift.jobs.publish.concurrency).toEqual({ group: "release-swift-lib-publish", queue: "max" });
+});
+
+test("FFI coordinator chains wrappers after language publishers", async () => {
+	const shared = await read("release-shared-ffi");
+	for (const [job, publisher, workflow] of [
+		["go-wrapper", "go", "release-go"],
+		["swift-wrapper", "swift", "release-swift-lib"],
+	] as const) {
+		expect(shared.jobs[job].needs).toEqual([publisher]);
+		expect(shared.jobs[job].uses).toBe(`./.github/workflows/${workflow}.yml`);
+		expect(shared.jobs[job].with?.["ffi-published"]).toBe(true);
+		// A Nightly call is never a tag push, so it never publishes a wrapper.
+		expect(shared.jobs[job].if).toBe(
+			`\${{ github.event_name == 'push' && needs.${publisher}.result == 'success' }}`,
+		);
+		expect(shared.jobs[job].permissions).toEqual({ contents: "read" });
+	}
+});
+
+test("manual Go publish is absent and Nightly Swift dry-run remains enabled", async () => {
+	const go = await read("release-go");
+	expect(go.on.workflow_dispatch).toBeUndefined();
+	expect(go.jobs.publish.if).toBe("needs.build.outputs.publish == 'true'");
+	const swift = await read("release-swift-lib");
+	expect(swift.jobs["publish-dry-run"].if).toBe("github.event_name != 'push'");
+	expect(JSON.stringify(swift.jobs.build)).toContain("inputs.ffi-published");
+});
+
+test("bot Environment admits binary release tags", async () => {
+	const infra = await Bun.file("infra/README.md").text();
+	const bot = infra.split("\n").find((line) => line.startsWith("| `bot` |"));
+	// Go and Swift wrappers publish under the `moq-ffi-v*` tag that called them.
+	for (const tag of ["moq-ffi-v*", "moq-cli-v*", "moq-relay-v*", "moq-gst-v*"]) expect(bot).toContain(`\`${tag}\``);
 });
 
 test("Go mirror writes serialize without dropping pending tags", async () => {
@@ -71,58 +114,56 @@ test("shared default builds cover each consumer exactly once", async () => {
 	expect(shared.on.push?.tags).toEqual(["moq-ffi-v*"]);
 });
 
-test("wrapper gates preserve trusted tag inputs and inspect only their publisher", async () => {
-	for (const [file, language, first] of [
-		["go", "go", "build"],
-		["swift-lib", "swift", "build"],
-	]) {
-		const wrapper = await read(`release-${file}`);
-		expect(wrapper.on.workflow_run?.workflows).toEqual(["Release FFI"]);
+test("wrapper releases publish only from the FFI coordinator or a release push", async () => {
+	for (const file of ["release-go", "release-swift-lib"]) {
+		const wrapper = await read(file);
+		expect(wrapper.on.push?.tags).toBeUndefined();
+		expect(wrapper.on.workflow_run).toBeUndefined();
+		expect(wrapper.on.workflow_call).toEqual({ inputs: { "ffi-published": { type: "boolean", default: false } } });
 		expect(wrapper.permissions).toEqual({ contents: "read" });
-		const gate = wrapper.jobs["ffi-release"];
-		expect(gate.permissions).toEqual({ contents: "read", actions: "read" });
-		expect(gate.if).toContain("github.repository_owner == 'moq-dev'");
-		expect(gate.if).toContain("github.event.workflow_run.event == 'push'");
-		expect(gate.if).toContain("startsWith(github.event.workflow_run.head_branch, 'moq-ffi-v')");
-		expect(gate.steps?.[0]?.with?.ref).toBe("${{ github.sha }}");
-		expect(gate.steps?.at(-1)?.run).toBe(`just gh ffi completed ${language}`);
-		expect(gate.steps?.at(-1)?.env?.UPSTREAM_RUN_STARTED_AT).toBe(
-			"${{ github.event.workflow_run.run_started_at }}",
+		expect(wrapper.jobs.build.if).toBe("github.repository_owner == 'moq-dev'");
+		expect(wrapper.jobs.build.needs).toBeUndefined();
+		expect(wrapper.jobs.build.outputs?.publish).toStartWith(
+			"${{ ((inputs.ffi-published && startsWith(github.ref, 'refs/tags/moq-ffi-v')) || (github.event_name == 'push' && github.ref == 'refs/heads/release'))",
 		);
-		expect(wrapper.jobs[first].needs).toEqual(["ffi-release"]);
-		expect(wrapper.jobs[first].if).toBe("needs.ffi-release.outputs.ready == 'true'");
+		// A bare `!` starts a YAML tag, silently emptying the condition.
+		for (const job of Object.values(wrapper.jobs)) {
+			for (const holder of [job, ...(job.steps ?? [])]) {
+				if ("if" in holder) expect(holder.if).toBeTruthy();
+			}
+		}
 	}
 });
 
-// The tag patterns the `release tags` ruleset protects (infra/README.md).
 const PROTECTED = /^(moq-(relay|cli|gst|ffi)|libmoq|c|cpp)-v$/;
-
 test("privileged workflow_run jobs require a protected release tag before running its code", async () => {
-	for (const [file, job] of [
-		["release-go", "ffi-release"],
-		["release-swift-lib", "ffi-release"],
-		["release-py", "build"],
-		["release-brew", "publish"],
-	]) {
-		const gated = (await read(file)).jobs[job];
-		// Every accepted head_branch prefix must be one the `release tags` ruleset
-		// protects, or a pusher could create a matching tag on their own commit.
-		const prefixes = [...(gated.if ?? "").matchAll(/head_branch, '([^']+)'\)/g)].map((match) => match[1]);
-		expect([file, prefixes.length > 0]).toEqual([file, true]);
-		for (const prefix of prefixes) expect([file, prefix]).toEqual([file, expect.stringMatching(PROTECTED)]);
-		const steps = gated.steps ?? [];
-		const gate = steps.findIndex((step) => step.name === "Require a release tag at the run's commit");
-		expect([file, gate]).not.toEqual([file, -1]);
-		expect(steps[gate].env).toEqual({
-			GH_TOKEN: "${{ github.token }}",
-			TAG: "${{ github.event.workflow_run.head_branch }}",
-			SHA: "${{ github.event.workflow_run.head_sha }}",
-		});
-		expect(steps[gate].run).toContain('commits/refs/tags/$TAG"');
-		// Nothing from the triggering commit runs before the gate.
-		const head = steps.findIndex((step) => step.with?.ref?.includes("workflow_run.head_sha"));
-		expect([file, head === -1 || head > gate]).toEqual([file, true]);
-	}
+	const gated = (await read("release-py")).jobs.build;
+	// Every accepted head_branch prefix must be one the `release tags` ruleset
+	// protects, or a pusher could create a matching tag on their own commit.
+	const prefixes = [...(gated.if ?? "").matchAll(/head_branch, '([^']+)'\)/g)].map((match) => match[1]);
+	expect(prefixes.length).toBeGreaterThan(0);
+	for (const prefix of prefixes) expect(prefix).toMatch(PROTECTED);
+	const steps = gated.steps ?? [];
+	const gate = steps.findIndex((step) => step.name === "Require a release tag at the run's commit");
+	expect(gate).not.toBe(-1);
+	expect(steps[gate].env).toEqual({
+		GH_TOKEN: "${{ github.token }}",
+		TAG: "${{ github.event.workflow_run.head_branch }}",
+		SHA: "${{ github.event.workflow_run.head_sha }}",
+	});
+	expect(steps[gate].run).toContain('commits/refs/tags/$TAG"');
+	// Nothing from the triggering commit runs before the gate.
+	const head = steps.findIndex((step) => step.with?.ref?.includes("workflow_run.head_sha"));
+	expect(head === -1 || head > gate).toBe(true);
+});
+
+test("Homebrew publisher dispatches on the release tag", async () => {
+	const brew = await read("release-brew");
+	expect(brew.on.workflow_dispatch).toBeDefined();
+	expect(brew.on.push).toBeUndefined();
+	expect(brew.jobs.publish.if).toStartWith("github.ref_type == 'tag' && ");
+	const script = await Bun.file("sh/gh/trigger-repo-publish.sh").text();
+	expect(script).toContain('gh workflow run release-brew.yml --ref "$TAG"');
 });
 
 test("Nightly and alert chains retain packaged outputs with one shared producer", async () => {
@@ -135,15 +176,6 @@ test("Nightly and alert chains retain packaged outputs with one shared producer"
 	);
 	expect(nightly.jobs.sizes).toBeUndefined();
 	expect(nightly.jobs["release-py-ffi"]).toBeDefined();
-	// A called workflow's jobs cannot exceed the caller's grant, so a dry-run
-	// of a gated wrapper must pass on the gate's permissions.
-	for (const [name, job] of Object.entries(nightly.jobs)) {
-		const file = job.uses?.match(/^\.\/\.github\/workflows\/(.+)\.yml$/)?.[1];
-		const gate = file ? (await read(file)).jobs["ffi-release"] : undefined;
-		if (!gate) continue;
-		for (const [scope, level] of Object.entries(gate.permissions ?? {}))
-			expect([name, scope, job.permissions?.[scope]]).toEqual([name, scope, level]);
-	}
 	expect((await read("alert")).on.workflow_run?.workflows).toContain("Release FFI");
 });
 

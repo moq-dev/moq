@@ -42,7 +42,7 @@ test("no workflow that runs as main names the publish Environment", async () => 
 
 test("tag runs reach their publishers without workflow_run", async () => {
 	// winget runs as the tag it submits, dispatched rather than nested so a
-	// failed submission leaves the release run, which release-brew needs green.
+	// failed submission leaves the release run green.
 	const winget = await read("release-winget");
 	expect(Object.keys(winget.on)).toEqual(["workflow_dispatch"]);
 	expect(winget.jobs.publish.environment).toBe("${{ github.ref_type == 'tag' && 'publish' || '' }}");
@@ -80,6 +80,7 @@ test("release dispatches name a release ref", async () => {
 		'gh workflow run apt-repo.yml --ref release -f "tag=$TAG"',
 		'gh workflow run rpm-repo.yml --ref release -f "tag=$TAG"',
 		"gh workflow run moq-sh.yml --ref release",
+		'gh workflow run release-brew.yml --ref "$TAG"',
 		'gh workflow run release-winget.yml --ref "$TAG"',
 	]);
 });

@@ -55,3 +55,8 @@ standalone packages. To activate a pin, commit the new minor's published
 version and all four hashes. Dispatch `release-c.yml` and `release-cpp.yml`
 on that branch with default inputs before landing. Both dry runs check
 installed consumers of packages built from the actual downloads.
+
+The Go and Swift ergonomic wrappers are called by `release-shared-ffi.yml` only
+after their corresponding Go or Swift FFI publisher succeeds. Those calls retain
+the `moq-ffi-v*` tag ref and pass `ffi-published`; Nightly calls the wrappers
+without that input and therefore runs their dry-run checks.
