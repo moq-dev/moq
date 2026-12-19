@@ -141,7 +141,7 @@ pub struct MoqTokenWatch {
 
 impl MoqTokenWatch {
 	pub(crate) fn new(tokens: &moq_net::auth::Tokens, token: &moq_net::auth::Token) -> Self {
-		let mut changed = tokens.watch(token);
+		let changed = tokens.watch(token);
 		Self {
 			peek: tokens.watch(token),
 			changed: Polled::new(changed),
