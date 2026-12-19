@@ -714,6 +714,10 @@ export const OperationSchema: ZodMiniEnum<{
 	verify: "verify";
 }>;
 
+export namespace Path {
+	export function normalize(path: string): string;
+}
+
 export type Peer = infer<typeof PeerSchema>;
 
 export const PeerSchema: ZodMiniObject<{
@@ -1035,8 +1039,4 @@ export const TransportSchema: ZodMiniPipe<ZodMiniString<string>, ZodMiniCatch<Zo
 	websocket: "websocket";
 	webtransport: "webtransport";
 }>>>;
-
-export namespace path {
-	export function normalize(path: string): string;
-}
 ```

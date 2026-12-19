@@ -8,6 +8,7 @@ import { Connection } from "@moq/net";
 import { Delay } from "@moq/watch";
 import { Duration } from "@moq/clock";
 import { Effect } from "@moq/signals";
+import { Getter } from "@moq/signals";
 import { Mode } from "@moq/watch";
 import { Path } from "@moq/net";
 import { Root } from "@moq/hang/catalog";
@@ -35,6 +36,7 @@ export default class extends HTMLElement {
 	connectedCallback(): void;
 	get connection(): Connection;
 	set connection(value: Connection | undefined);
+	readonly activeConnection: Getter<Connection>;
 	readonly controls: {
 		audio: {
 			muted: Signal<boolean>;
@@ -61,8 +63,6 @@ export default class extends HTMLElement {
 	};
 	get delay(): Delay;
 	set delay(value: Delay);
-	get direct(): boolean;
-	set direct(value: boolean);
 	disconnectedCallback(): void;
 	get echo(): string | undefined;
 	set echo(value: string | undefined);

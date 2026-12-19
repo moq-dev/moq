@@ -86,6 +86,3 @@ import { Effect, Signal } from "@moq/signals";
 declare const decoded: VideoFrame;
 @@ js/watch/README.md#1
 declare const canvas: HTMLCanvasElement;
-@@ js/watch/README.md#2
-import * as Watch from "@moq/watch";
-declare const canvas: HTMLCanvasElement, connection: Watch.Net.Connection;

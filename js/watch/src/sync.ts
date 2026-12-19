@@ -732,7 +732,7 @@ export class Sync {
 	/**
 	 * Restart historical playback at `timestamp`, or at the next group when it falls between groups
 	 * or before the oldest retained one. Requires DVR mode.
-	 * @internal Called through `Player.seek`, whose catalog follows the origin.
+	 * Called through `Player.seek`, whose catalog follows the origin.
 	 */
 	seek(timestamp: Duration): void {
 		if (this.mode.peek() !== "dvr") throw new Error("seeking requires DVR mode");

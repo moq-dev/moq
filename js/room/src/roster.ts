@@ -1,9 +1,9 @@
 import * as Moq from "@moq/net";
-import { Effect, type Getter, getter, type Readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { type Alias, aliases, confirm, reconcile } from "./flow.ts";
 import { type Kind, parse } from "./path.ts";
 import type { RemoteInput } from "./remote.ts";
-import type { RoomInput, RoomProps } from "./room.ts";
+import type { RoomInput } from "./room.ts";
 
 class Slot {
 	#aliases: Alias<Moq.Path.Valid>[] = [];
@@ -25,11 +25,18 @@ class Slot {
 
 type Slots = Record<Kind, Slot>;
 
-type Paths = Readonlys<Pick<RemoteInput, Kind>>;
+/** Inputs wired into a roster. */
+export type RosterInput = Omit<RoomInput, "viewers">;
+/** Participants discovered by a roster. */
+export type RosterOutput = ReadonlyMap<Moq.Path.Valid, Readonlys<Pick<RemoteInput, Kind>>>;
+/** Constructor options for {@link Roster}. */
+export type RosterProps = Inputs<RosterInput>;
+/** A participant's discovered camera and screen paths. */
+export type Participant = Readonlys<Pick<RemoteInput, Kind>>;
 
 /** Discover remote participants without subscribing to media or metadata. */
 export class Roster {
-	readonly #participants = new Signal(new Map<Moq.Path.Valid, Paths>());
+	readonly #participants = new Signal(new Map<Moq.Path.Valid, Participant>());
 	readonly #slots = new Map<Moq.Path.Valid, Slots>();
 	readonly #signals = new Effect();
 
@@ -37,7 +44,7 @@ export class Roster {
 	onchange?: (identity?: Moq.Path.Valid) => void;
 
 	/** Room discovery inputs, including the optional local identity to omit. */
-	readonly in: Readonlys<Omit<RoomInput, "viewers">>;
+	readonly in: Readonlys<RosterInput>;
 	/**
 	 * Observe participants for joins and leaves. Each room-relative identity has
 	 * separate camera and screen signals with origin-relative paths. The first
@@ -47,10 +54,10 @@ export class Roster {
 	 */
 	readonly out: {
 		/** Each remote participant by room-relative identity, with its camera and screen broadcast paths. */
-		readonly participants: Getter<ReadonlyMap<Moq.Path.Valid, Readonlys<Pick<RemoteInput, Kind>>>>;
+		readonly participants: Getter<RosterOutput>;
 	} = { participants: this.#participants };
 
-	constructor(props?: Omit<RoomProps, "viewers">) {
+	constructor(props?: RosterProps) {
 		this.in = {
 			origin: getter(props?.origin),
 			identity: getter(props?.identity),
