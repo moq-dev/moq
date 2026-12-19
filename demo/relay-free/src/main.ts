@@ -68,6 +68,13 @@ async function main() {
 		publish: outgoing.consume(),
 		consume: incoming,
 		websocket: { enabled: false },
+	}).catch((cause: unknown) => {
+		const detail = cause instanceof Error ? cause.message : String(cause);
+		const hint =
+			url.port === "4444"
+				? "Check that the producer is running."
+				: "Check the producer port. Browsers block some ports. Try the default port 4444 on both sides.";
+		throw new Error(`Could not connect to ${url.origin}. ${hint} (${detail})`, { cause });
 	});
 	const decodeTiming = new Map<number, Watch.Video.FrameTiming>();
 	const producerTiming = new Map<number, ProducerTiming>();

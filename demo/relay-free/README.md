@@ -12,10 +12,15 @@ on loopback and generates a certificate whose
 fingerprint the browser pins. Use a Chromium build with WebTransport and H.264
 WebCodecs support. The viewer defaults to `http://127.0.0.1:4444`. A `producer`
 override must use the same loopback address with an explicit port other than
-80 so the HTTPS upgrade preserves the port.
+80 so the HTTPS upgrade preserves the port. Chromium blocks HTTP requests on
+some ports, including 10080, even when the producer can listen on them. This
+prevents the viewer from fetching the certificate fingerprint. If that happens,
+restart with `just relay-free` and remove the `producer` override to use port
+4444 on both sides.
 
 The producer accepts up to four simultaneous viewers. Each gets a separate
-scene and software encoder. Close a viewer to free a slot. Movement follows
+scene and software encoder. Closing a viewer frees its slot once any
+in-flight render or encoder operation finishes. Movement follows
 elapsed time between frames, capped at 250 ms so a pause cannot cause a large
 jump. The producer continues reading controls while rendering.
 

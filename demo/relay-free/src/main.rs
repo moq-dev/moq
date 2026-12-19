@@ -146,7 +146,7 @@ async fn serve(request: moq_tokio::server::Request, permit: SemaphorePermit<'sta
 	tokio::select! {
 		_ = session.closed() => Ok(()),
 		result = read_control(incoming, input_tx) => result,
-		result = publish_video(route.broadcast().clone(), Grid::default(), input_rx, &session, permit) => result,
+		result = run_video(permit, publish_video(route.broadcast().clone(), Grid::default(), input_rx, session.clone())) => result,
 	}
 }
 
@@ -176,30 +176,30 @@ async fn read_control(
 	Ok(())
 }
 
-// A disconnected viewer drops the waiter, but a started blocking task keeps running.
-async fn render_frame<T: Send + 'static>(
+// Dropping the select branch detaches this task. Keep the slot until the entire
+// pipeline stops: even a normal write can start a codec thread after an idle period.
+async fn run_video(
 	permit: SemaphorePermit<'static>,
-	render: impl FnOnce() -> T + Send + 'static,
-) -> Result<(SemaphorePermit<'static>, T), tokio::task::JoinError> {
-	tokio::task::spawn_blocking(move || (permit, render())).await
-}
-
-// Opening starts codec threads before reporting readiness. A disconnect must leave
-// the slot with the task until those threads finish opening, even on failure.
-async fn open_encoder<T: Send + 'static>(
-	permit: SemaphorePermit<'static>,
-	open: impl Future<Output = T> + Send + 'static,
-) -> Result<(T, SemaphorePermit<'static>), tokio::task::JoinError> {
-	tokio::spawn(async move { (open.await, permit) }).await
+	video: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+) -> anyhow::Result<()> {
+	tokio::spawn(async move {
+		let _permit = permit;
+		video.await
+	})
+	.await?
 }
 
 async fn publish_video(
 	mut broadcast: moq_net::broadcast::Producer,
 	mut renderer: impl Renderer + Send + 'static,
 	mut input: watch::Receiver<(Control, clock::Instant)>,
-	session: &moq_net::Session,
-	permit: SemaphorePermit<'static>,
+	session: moq_net::Session,
 ) -> anyhow::Result<()> {
+	// The control reader owns the only sender. Once it goes away, finish the
+	// current operation without starting another render or encoder write.
+	if input.has_changed().is_err() {
+		return Ok(());
+	}
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
 	let timing_track = broadcast
 		.create_track(
@@ -214,9 +214,8 @@ async fn publish_video(
 	let (width, height) = (scene::WIDTH as u32, scene::HEIGHT as u32);
 	let mut config = moq_video::encode::Config::new(width, height, moq_video::FrameRate::new(FPS, 1).unwrap());
 	config.backend = moq_video::encode::Backend::Software;
-	let open = moq_video::encode::Opened::new(moq_video::encode::Options::new(config));
-	let (opened, mut permit) = open_encoder(permit, open).await?;
-	let mut video = opened?.publish(&broadcast, catalog)?;
+	let mut video =
+		moq_video::encode::Producer::new(&broadcast, catalog, moq_video::encode::Options::new(config)).await?;
 	let mut pixels = vec![0; scene::WIDTH * scene::HEIGHT];
 	let mut rgba = vec![0; pixels.len() * 4];
 	let mut applied = None;
@@ -238,6 +237,9 @@ async fn publish_video(
 	ticker.set_missed_tick_behavior(clock::MissedTickBehavior::Skip);
 	loop {
 		ticker.tick().await;
+		if input.has_changed().is_err() {
+			return Ok(());
+		}
 		let (control, received_at) = input.borrow_and_update().clone();
 		let frame_start = clock::now();
 		let timestamp_us = frame_start.saturating_duration_since(start).as_micros() as u64;
@@ -249,11 +251,14 @@ async fn publish_video(
 		// Await just one render at a time. Control reads continue during CPU work,
 		// and the next tick picks up the latest snapshot with its receipt time.
 		let changed;
-		(permit, (renderer, pixels, changed)) = render_frame(permit, move || {
+		(renderer, pixels, changed) = tokio::task::spawn_blocking(move || {
 			let changed = renderer.render(&control, step_seconds(elapsed), &mut pixels);
 			(renderer, pixels, changed)
 		})
 		.await?;
+		if input.has_changed().is_err() {
+			return Ok(());
+		}
 		if changed && applied.is_none_or(|(applied, _)| applied != sequence) {
 			applied = Some((sequence, received_at));
 			remaining_samples = TIMING_FRAMES;
@@ -333,14 +338,42 @@ mod tests {
 	use super::*;
 
 	#[tokio::test]
+	async fn disconnect_during_encoder_reopen_holds_slot_until_write_finishes() {
+		static SLOT: Semaphore = Semaphore::const_new(1);
+		let (input_tx, mut input_rx) = watch::channel(());
+		let (reopening, started) = tokio::sync::oneshot::channel();
+		let (finish, blocked) = tokio::sync::oneshot::channel();
+		let (finished, done) = tokio::sync::oneshot::channel();
+		let viewer = tokio::spawn(run_video(SLOT.try_acquire().unwrap(), async move {
+			// Simulate a later write waiting on codec readiness after an idle period.
+			input_rx.changed().await.unwrap();
+			reopening.send(()).unwrap();
+			blocked.await.unwrap();
+			assert!(input_rx.has_changed().is_err());
+			finished.send(()).unwrap();
+			Ok(())
+		}));
+		input_tx.send_replace(());
+		started.await.unwrap();
+		viewer.abort();
+		drop(input_tx);
+		assert!(viewer.await.is_err());
+		assert!(SLOT.try_acquire().is_err());
+		finish.send(()).unwrap();
+		done.await.unwrap();
+		let _replacement = SLOT.acquire().await.unwrap();
+	}
+
+	#[tokio::test]
 	async fn disconnect_holds_slot_until_encoder_opens() {
 		static SLOT: Semaphore = Semaphore::const_new(1);
 		let permit = SLOT.try_acquire().unwrap();
 		let (started, running) = tokio::sync::oneshot::channel();
 		let (finish, blocked) = tokio::sync::oneshot::channel();
-		let viewer = tokio::spawn(open_encoder(permit, async move {
+		let viewer = tokio::spawn(run_video(permit, async move {
 			started.send(()).unwrap();
 			blocked.await.unwrap();
+			Ok(())
 		}));
 		running.await.unwrap();
 		viewer.abort();
@@ -356,9 +389,13 @@ mod tests {
 		let permit = SLOT.try_acquire().unwrap();
 		let (started, running) = tokio::sync::oneshot::channel();
 		let (finish, blocked) = tokio::sync::oneshot::channel();
-		let viewer = tokio::spawn(render_frame(permit, move || {
-			started.send(()).unwrap();
-			let _ = blocked.blocking_recv();
+		let viewer = tokio::spawn(run_video(permit, async move {
+			tokio::task::spawn_blocking(move || {
+				started.send(()).unwrap();
+				let _ = blocked.blocking_recv();
+			})
+			.await?;
+			Ok(())
 		}));
 		running.await.unwrap();
 		viewer.abort();

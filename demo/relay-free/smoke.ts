@@ -155,6 +155,14 @@ try {
 			assert.equal(await blocked.locator("#status").textContent(), "Producer port 80 is not supported.");
 			assert.equal(bootstrap, false);
 		}
+		// Chromium blocks Fetch on this port even if the producer can bind it.
+		remote.searchParams.set("producer", "http://127.0.0.1:10080");
+		await blocked.goto(remote.href);
+		await blocked.waitForFunction(() => document.querySelector("#status")?.textContent !== "Connecting…");
+		const message = await blocked.locator("#status").textContent();
+		assert.match(message ?? "", /10080/);
+		assert.match(message ?? "", /4444/);
+		console.log("Viewer suggests a usable port when Chromium blocks certificate bootstrap.");
 		await blocked.close();
 		console.log("Viewer rejects explicit and implicit port 80 before certificate bootstrap.");
 
