@@ -294,9 +294,23 @@ impl Subscriber {
 			if (reader.reads(&reader.copies[index], Duration::MAX, delivered, &kio::Waiter::noop())).is_none() {
 				continue;
 			}
-			if let Sub::Ready(sub) = &mut reader.copies[index].sub
-				&& let Some(owed) = sub.lowest_owed(delivered.floor(), delivered)
-			{
+			let owed = match &mut reader.copies[index].sub {
+				Sub::Ready(sub) => sub.lowest_owed(delivered.floor(), delivered),
+				Sub::Pending(_) => None,
+			};
+			let has_successor = owed.is_some_and(|owed| match &reader.copies[index].sub {
+				Sub::Ready(sub) => sub.has_successor(owed, reader.copies[index].end()),
+				Sub::Pending(_) => false,
+			});
+			if let Some(owed) = owed
+				&& (has_successor
+					|| !reader.copies.get(newest).is_some_and(|copy| {
+						copy.track.max_age_bound().is_some()
+							&& copy
+								.track
+								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.is_ready()
+					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
 			}
 		}
@@ -324,9 +338,23 @@ impl Subscriber {
 			if (reader.reads(&reader.copies[index], Duration::MAX, delivered, &kio::Waiter::noop())).is_none() {
 				continue;
 			}
-			if let Sub::Ready(sub) = &mut reader.copies[index].sub
-				&& let Some(owed) = sub.lowest_owed(delivered.floor(), delivered)
-			{
+			let owed = match &mut reader.copies[index].sub {
+				Sub::Ready(sub) => sub.lowest_owed(delivered.floor(), delivered),
+				Sub::Pending(_) => None,
+			};
+			let has_successor = owed.is_some_and(|owed| match &reader.copies[index].sub {
+				Sub::Ready(sub) => sub.has_successor(owed, reader.copies[index].end()),
+				Sub::Pending(_) => false,
+			});
+			if let Some(owed) = owed
+				&& (has_successor
+					|| !reader.copies.get(newest).is_some_and(|copy| {
+						copy.track.max_age_bound().is_some()
+							&& copy
+								.track
+								.poll_stale(owed, Duration::MAX, None, &reader.live, &kio::Waiter::noop())
+								.is_ready()
+					})) {
 				kept = Some(kept.map_or(owed, |kept| kept.min(owed)));
 			}
 		}
