@@ -377,6 +377,7 @@ impl Broadcaster {
 		let renditions = renditions::Producer::new(config.window, spawner.clone());
 		let grid = Grid::new(config.fallback_interval);
 		let include = includes.map(|sources| {
+			renditions.set_named(sources.named);
 			include::Producer::new(
 				sources,
 				config.window,

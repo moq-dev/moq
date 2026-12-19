@@ -11,6 +11,7 @@
 
 use kio::clock::Wall;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
@@ -226,6 +227,7 @@ impl kio::Task for Unmetered {
 #[derive(Clone)]
 pub(crate) struct Fanout {
 	pub(super) lazy: bool,
+	named: Arc<AtomicBool>,
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
 	spawner: Spawner,
@@ -237,6 +239,7 @@ impl Producer {
 			state: kio::Producer::new(State::default()),
 			fanout: Fanout {
 				lazy: false,
+				named: Arc::new(AtomicBool::new(false)),
 				feed: kio::Producer::new(Feed {
 					targets: Vec::new(),
 					discontinuities: Discontinuities::default(),
@@ -256,6 +259,11 @@ impl Producer {
 		let mut producer = Self::new(window, spawner);
 		producer.fanout.lazy = true;
 		producer
+	}
+
+	/// Require named identities when a server fronts multiple edges.
+	pub fn set_named(&self, named: bool) {
+		self.fanout.named.store(named, Ordering::Release);
 	}
 
 	/// A producer whose renditions run on a driver spawned on the ambient runtime.
@@ -465,6 +473,9 @@ impl Producer {
 }
 
 impl Fanout {
+	pub fn named(&self) -> bool {
+		self.named.load(Ordering::Acquire)
+	}
 	/// Run `task` on the broadcaster's driver until it finishes or the returned [`Owner`] drops.
 	pub fn spawn(&self, task: impl kio::Task<Output = ()> + Send + 'static) -> Owner {
 		self.spawner.spawn(task)

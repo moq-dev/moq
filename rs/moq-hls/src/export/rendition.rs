@@ -816,6 +816,15 @@ impl Rendition {
 			.clamp(MIN_SEGMENT_GROUPS, MAX_SEGMENT_GROUPS)
 	}
 
+	/// The deterministic LL-HLS part step. Audio keeps each short group in its own part, while
+	/// video and other renditions retain the grid-derived split.
+	fn part_step(&self) -> Duration {
+		match self.kind {
+			Kind::Audio => self.interval.min(grid::MAX_PART),
+			Kind::Video => grid::part_step(self.segment),
+		}
+	}
+
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
 	/// and the DASH `bandwidth`. Falls back to a per-kind default when the catalog carries none.
 	pub fn bandwidth(&self) -> u64 {
@@ -2402,7 +2411,7 @@ impl Fetch {
 						Plan::Open { .. } => None,
 					};
 					let muxer = rendition.muxer()?;
-					let cut = muxer.parts(plan.segment(), grid::part_step(rendition.segment))?;
+					let cut = muxer.parts(plan.segment(), rendition.part_step())?;
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,
@@ -2869,7 +2878,14 @@ impl Rendition {
 
 	/// Fetch the listed segment numbered `segment`.
 	pub(crate) async fn listed_segment(&self, segment: u64) -> Result<Option<Bytes>> {
-		self.numbered(&self.tag.clone(), segment).await
+		let tag = self
+			.live
+			.window()
+			.segments
+			.into_iter()
+			.find(|row| row.segment == segment)
+			.map_or_else(|| self.tag.clone(), |row| row.tag);
+		self.numbered(&tag, segment).await
 	}
 
 	/// Fetch the listed segment starting at `time` milliseconds.
@@ -2923,6 +2939,9 @@ struct WatchMedia {
 	/// The rendition's media and the binding it is read through, held while the watch runs.
 	held: Option<(Arc<Media>, Arc<moq_mux::Binding>)>,
 	groups: Option<index::Reader>,
+	source: Option<GroupTrack>,
+	recovery: Option<(Span, std::ops::Range<u64>, u64)>,
+	resume_recovery: bool,
 	step: Step,
 }
 
@@ -2939,6 +2958,8 @@ enum Step {
 	/// Waiting for the bound broadcast to serve the track.
 	Track,
 	Subscribing(index::Opening),
+	/// Asking the bound publisher for a reader gap before deciding whether it is unsafe.
+	Recover,
 	/// Waiting for the next group, reading the newest one's frames as they arrive.
 	Next,
 	/// Reading a group's first frame, which places it.
@@ -3004,6 +3025,17 @@ struct Follow {
 	/// Whether the newest group's frames are still read as they arrive, which may place it before
 	/// its successor starts.
 	reading: bool,
+	/// Reader gaps which were not publisher-declared skips. They stay until a GROUP_END or a late
+	/// SUBSCRIBE_SKIP proves each span empty, because a later group does not prove an earlier one
+	/// was never produced.
+	unproven: Vec<std::ops::Range<u64>>,
+	/// The last slot whose bytes may have been changed by an unproven gap. Such slots are listed as
+	/// HLS gaps and are never opened for LL-HLS parts.
+	unsafe_through: Option<u64>,
+	/// The identity of a pinned sibling broadcast, carried into every segment tag.
+	source: Option<Arc<str>>,
+	/// Archive tracks retain sparse history. Their ordered holes are not live delivery loss.
+	durable: bool,
 }
 
 impl Follow {
@@ -3027,6 +3059,10 @@ impl Follow {
 			spacing: None,
 			whole: false,
 			reading: false,
+			unproven: Vec::new(),
+			unsafe_through: None,
+			source: None,
+			durable: false,
 		}
 	}
 
@@ -3036,7 +3072,7 @@ impl Follow {
 			tracing::warn!(track = %self.track, group = group.start(), "skipping a group without a timed first frame");
 			return None;
 		};
-		let (slots, read, size) = match first {
+		let (mut slots, read, size) = match first {
 			// A discontinuity marker carries no media: the content before it ends there, and the
 			// grid numbers what resumes by its own timestamps, as every edge does.
 			First::Marker(at) => {
@@ -3067,7 +3103,63 @@ impl Follow {
 				(slots, (sequence, Some(At { place: pts, media })), declared)
 			}
 		};
-		self.list(rendition, slots, Some(read), size, false)
+		if !self.unproven.is_empty() {
+			let through = slots
+				.iter()
+				.filter_map(grid::Slot::segment)
+				.max()
+				.or_else(|| self.grid.open());
+			if let Some(through) = through {
+				self.unsafe_through.get_or_insert(through);
+			}
+		}
+		if let Some(through) = self.unsafe_through {
+			for slot in &mut slots {
+				if let grid::Slot::Media {
+					segment, start, end, ..
+				} = slot && *segment <= through
+				{
+					*slot = grid::Slot::Gap {
+						segment: *segment,
+						pts: *start,
+						end: *end,
+					};
+				}
+			}
+		}
+		let tainted = !self.unproven.is_empty();
+		let done = self.list(rendition, slots, Some(read), size, false);
+		if tainted && self.whole {
+			self.unproven.clear();
+			self.unsafe_through = None;
+		}
+		done
+	}
+
+	fn mark_unproven(&mut self, range: std::ops::Range<u64>) {
+		if range.is_empty() {
+			return;
+		}
+		self.unproven.push(range);
+	}
+
+	fn prove_skip(&mut self, proved: std::ops::Range<u64>) {
+		if proved.is_empty() {
+			return;
+		}
+		let mut remaining = Vec::with_capacity(self.unproven.len());
+		for range in self.unproven.drain(..) {
+			if range.start < proved.start {
+				remaining.push(range.start..range.end.min(proved.start));
+			}
+			if range.end > proved.end {
+				remaining.push(range.start.max(proved.end)..range.end);
+			}
+		}
+		self.unproven = remaining;
+		if self.unproven.is_empty() {
+			self.unsafe_through = None;
+		}
 	}
 
 	/// Keep the group in its segment so a missing payload cannot become a gap or a short fragment.
@@ -3162,6 +3254,9 @@ impl Follow {
 	/// [`place`](Self::place) would once it completes, through the groups it will list.
 	fn open(&self, rendition: &Rendition, claim: &Claim) -> Option<segments::Open> {
 		let (segment, groups, whole) = self.grid.opened()?;
+		if self.unsafe_through.is_some_and(|through| segment <= through) {
+			return None;
+		}
 		if segment < claim.start || !whole {
 			return None;
 		}
@@ -3195,7 +3290,10 @@ impl Follow {
 		}
 		groups.first()?;
 		Some(segments::Open {
-			tag: rendition.tag.clone(),
+			tag: self.source.as_deref().map_or_else(
+				|| rendition.tag.clone(),
+				|source| Arc::from(segments::tag(&format!("{}@{source}", rendition.tag), b"")),
+			),
 			segment,
 			groups,
 		})
@@ -3217,6 +3315,7 @@ impl Follow {
 			broken,
 			whole,
 			after,
+			source,
 			..
 		} = self;
 		let after = *after;
@@ -3302,7 +3401,7 @@ impl Follow {
 				*whole = true;
 			}
 			claim.next = segment + 1;
-			let mut row = row(&rendition, slot, *broken, &mut claim.covered);
+			let mut row = row(&rendition, source.as_deref(), slot, *broken, &mut claim.covered);
 			if last {
 				// Where it stopped reading is this edge's own, so the cut gets a URL of its own.
 				row.original = Some(row.tag.clone());
@@ -3350,6 +3449,9 @@ impl WatchMedia {
 			follow: None,
 			held: None,
 			groups: None,
+			source: None,
+			recovery: None,
+			resume_recovery: false,
 			step: Step::Start,
 		}
 	}
@@ -3401,14 +3503,47 @@ impl WatchMedia {
 				}
 				Step::Track => {
 					let (media, binding) = self.held.as_ref().expect("bound above");
+					let Some(rendition) = self.rendition.upgrade() else {
+						return Poll::Ready(Ok(()));
+					};
+					if media.sibling && rendition.fanout.named() {
+						let broadcast = ready!(binding.poll_broadcast(waiter))?;
+						if broadcast
+							.info()
+							.identity
+							.as_ref()
+							.is_none_or(|identity| identity.is_minted())
+						{
+							return Poll::Ready(Ok(()));
+						}
+					}
 					// The bound broadcast never serves the track: nothing to list.
 					let Some((broadcast, track)) = ready!(media.poll_track_or_refusal(binding, waiter))? else {
 						return Poll::Ready(Ok(()));
 					};
 					let info = ready!(track.info().into_inner().poll_ok(waiter))?;
-					let Some(rendition) = self.rendition.upgrade() else {
-						return Poll::Ready(Ok(()));
-					};
+					follow.durable = info.max_age.is_none();
+					self.source = Some(GroupTrack {
+						broadcast: broadcast.clone(),
+						track: track.clone(),
+						timed: info.timescale.is_some(),
+					});
+					if media.sibling {
+						// The binding is settled once here and retained for the watch. A later lookup
+						// could silently bind a replacement publisher under the old catalog URL.
+						follow.source = rendition
+							.fanout
+							.named()
+							.then(|| {
+								broadcast
+									.info()
+									.identity
+									.as_ref()
+									.filter(|identity| !identity.is_minted())
+									.map(super::token)
+							})
+							.flatten();
+					}
 					let opening = index::Opening::new(&rendition, &broadcast, track, info)?;
 					if matches!(opening, index::Opening::Payload(_)) {
 						follow.probe = rendition.muxer().ok();
@@ -3419,7 +3554,69 @@ impl WatchMedia {
 					self.groups = Some(ready!(opening.poll(waiter))?);
 					self.step = Step::Next;
 				}
+				Step::Recover => {
+					let Some((span, range, cursor)) = self.recovery.as_mut() else {
+						self.step = Step::Next;
+						continue;
+					};
+					let finish = |this: &mut Self| {
+						this.recovery = None;
+						this.step = Step::Next;
+					};
+					let item = match ready!(span.poll_item(waiter)) {
+						Ok(item) => item,
+						Err(_) => {
+							if *cursor < range.end && !span.is_skipped(*cursor..range.end) {
+								follow.mark_unproven(*cursor..range.end);
+							}
+							finish(self);
+							continue;
+						}
+					};
+					match item {
+						Some(moq_net::track::Item::Group(group)) => {
+							if group.start >= range.end {
+								if *cursor < range.end && !span.is_skipped(*cursor..range.end) {
+									follow.mark_unproven(*cursor..range.end);
+								}
+								finish(self);
+								continue;
+							}
+							if group.start < *cursor {
+								continue;
+							}
+							if *cursor < group.start && !span.is_skipped(*cursor..group.start) {
+								follow.mark_unproven(*cursor..group.start);
+							}
+							*cursor = group.start.saturating_add(1);
+							self.resume_recovery = true;
+							self.step = Step::First(index::Group::Payload(group));
+						}
+						Some(moq_net::track::Item::Gap { range: gap, .. }) => {
+							let start = (*cursor).max(gap.start).min(range.end);
+							let end = gap.end.min(range.end);
+							if start < end && !span.is_skipped(start..end) {
+								follow.mark_unproven(start..end);
+							}
+							*cursor = (*cursor).max(end);
+						}
+						Some(_) => unreachable!("track ordered items are groups or gaps"),
+						None => {
+							if *cursor < range.end && !span.is_skipped(*cursor..range.end) {
+								follow.mark_unproven(*cursor..range.end);
+							}
+							finish(self);
+						}
+					}
+				}
 				Step::Next => {
+					// A skip can arrive after its gap was handed out. Drain this independent
+					// channel before deciding whether continuity remains unknowable.
+					while let Poll::Ready(Some(range)) =
+						self.groups.as_mut().expect("subscribed above").poll_next_skip(waiter)
+					{
+						follow.prove_skip(range);
+					}
 					// The newest group's frames that are in may place it before its successor starts.
 					while follow.reading && follow.grid.pending() {
 						let Some((group, _, reach)) = follow.latest.as_mut() else {
@@ -3455,8 +3652,8 @@ impl WatchMedia {
 					}
 					let groups = self.groups.as_mut().expect("subscribed above");
 					// A segment is listed from the groups that arrive, so one given up on is read past.
-					self.step = match ready!(groups.poll_next(waiter))? {
-						Some(group) => {
+					self.step = match ready!(groups.poll_next_item(waiter))? {
+						Some(index::Item::Group(group)) => {
 							// A skip rules out intervening starts, not samples. Only a declared
 							// end proves where the group stopped before the pause.
 							if follow.grid.pending()
@@ -3464,12 +3661,31 @@ impl WatchMedia {
 								&& end.value() < group.start()
 								&& groups.is_skipped(end.value()..group.start())
 							{
+								follow.prove_skip(end.value()..group.start());
 								let slots = follow.grid.stop(end);
 								if let Some(done) = follow.list(&self.rendition, slots, None, None, false) {
 									return Poll::Ready(done);
 								}
 							}
 							Step::First(group)
+						}
+						Some(index::Item::Gap { range, skipped }) => {
+							if skipped {
+								follow.prove_skip(range);
+							} else if !follow.durable {
+								// A reader gap is a delivery verdict, not proof that the publisher
+								// never made these groups. Keep the affected slots unservable.
+								let Some(source) = self.source.as_ref() else {
+									follow.mark_unproven(range);
+									continue;
+								};
+								let sequence = range.start;
+								let end = range.end.saturating_sub(1);
+								self.recovery = Some((source.span(sequence, end), range, sequence));
+								self.step = Step::Recover;
+								continue;
+							}
+							continue;
 						}
 						None => {
 							let end = follow.end.clone()?;
@@ -3514,7 +3730,9 @@ impl WatchMedia {
 							None => None,
 						},
 					};
-					let Step::First(group) = std::mem::replace(&mut self.step, Step::Next) else {
+					let next = self.resume_recovery.then_some(Step::Recover).unwrap_or(Step::Next);
+					self.resume_recovery = false;
+					let Step::First(group) = std::mem::replace(&mut self.step, next) else {
 						unreachable!("reading the first frame");
 					};
 					if let Some(done) = follow.first(&self.rendition, group, first) {
@@ -3798,6 +4016,7 @@ fn first_frame(
 /// The row listing `slot`, starting a new discontinuity when `broken`.
 fn row(
 	rendition: &Rendition,
+	source: Option<&str>,
 	slot: grid::Slot,
 	broken: bool,
 	covered: &mut Option<moq_net::Timestamp>,
@@ -3859,7 +4078,10 @@ fn row(
 	segments::Row {
 		index: segment,
 		segment,
-		tag: rendition.tag.clone(),
+		tag: source.map_or_else(
+			|| rendition.tag.clone(),
+			|source| Arc::from(segments::tag(&format!("{}@{source}", rendition.tag), b"")),
+		),
 		groups: if stop { Default::default() } else { groups },
 		duration,
 		pts,
@@ -4003,6 +4225,32 @@ enum Span {
 }
 
 impl Span {
+	fn poll_item(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::track::Item>>> {
+		if let Self::Subscribing { pending } = self {
+			match ready!(pending.poll_ok(waiter)) {
+				Ok(subscriber) => {
+					*self = Self::Reading {
+						ordered: subscriber.ordered(),
+						budget: kio::coop::Budget::new(32),
+					};
+				}
+				Err(err) => return Poll::Ready(Err(err.into())),
+			}
+		}
+		let Self::Reading { ordered, budget } = self else {
+			unreachable!("subscribed above");
+		};
+		ready!(budget.poll_yield(waiter));
+		ordered.poll_next_item(waiter)
+	}
+
+	fn is_skipped(&self, range: std::ops::Range<u64>) -> bool {
+		match self {
+			Self::Subscribing { .. } => false,
+			Self::Reading { ordered, .. } => ordered.is_skipped(range),
+		}
+	}
+
 	/// The group starting at `sequence`, passing any older one the span starts at, or the error
 	/// saying it is unservable, as [`GroupRead::poll`] does.
 	fn poll_group(
@@ -4015,23 +4263,8 @@ impl Span {
 			true => Ok(Err(err)),
 			false => Err(err.into()),
 		};
-		if let Self::Subscribing { pending } = self {
-			match ready!(pending.poll_ok(waiter)) {
-				Ok(subscriber) => {
-					*self = Self::Reading {
-						ordered: subscriber.ordered(),
-						budget: kio::coop::Budget::new(32),
-					};
-				}
-				Err(err) => return Poll::Ready(unservable(err)),
-			}
-		}
-		let Self::Reading { ordered, budget } = self else {
-			unreachable!("subscribed above");
-		};
 		loop {
-			ready!(budget.poll_yield(waiter));
-			let item = match ready!(ordered.poll_next_item(waiter)) {
+			let item = match ready!(self.poll_item(waiter)) {
 				Ok(item) => item,
 				Err(err) => return Poll::Ready(unservable(err)),
 			};
