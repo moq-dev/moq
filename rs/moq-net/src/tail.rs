@@ -88,7 +88,7 @@ impl Tail {
 	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
 		owed.iter().any(|owed| {
 			self.evicted_gaps()
-				.any(|gap| owed.start < gap.end && gap.start < owed.end)
+				.any(|gap| owed.start < gap.end && gap.start < owed.end && !self.covers(gap.start..gap.end))
 				|| self
 					.ledger
 					.forgotten()
@@ -104,7 +104,7 @@ impl Tail {
 		self.covers(groups.start.max(below)..groups.end)
 			|| self
 				.evicted_gaps()
-				.any(|gap| groups.start < gap.end && gap.start < groups.end)
+				.all(|gap| groups.start < gap.end && gap.start < groups.end && self.covers(gap.start..gap.end))
 	}
 
 	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
@@ -145,8 +145,7 @@ impl Tail {
 	fn evicted_gaps(&self) -> impl Iterator<Item = Range<u64>> + '_ {
 		self.evicted.iter().map(|&key| {
 			let start = key.saturating_add(1);
-			let end = self.ledger.next_start(start).unwrap_or(u64::MAX);
-			start..end
+			start..start.saturating_add(1)
 		})
 	}
 

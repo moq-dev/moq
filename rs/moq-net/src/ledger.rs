@@ -381,10 +381,6 @@ impl Ledger {
 		self.proven
 	}
 
-	pub fn next_start(&self, from: u64) -> Option<u64> {
-		self.runs.range(from..).next().map(|(&start, _)| start)
-	}
-
 	/// Forget whether a proven ledger was told of the keys below `end` it does not cover: what
 	/// accounted for them is gone unread. An unproven ledger waits out its grace instead.
 	pub fn forget_below(&mut self, end: u64) {
