@@ -11,6 +11,7 @@ import { Echo } from "@moq/hang";
 import { Effect } from "@moq/signals";
 import { Getter } from "@moq/signals";
 import { Inputs } from "@moq/signals";
+import { Instant } from "@moq/clock";
 import { Origin } from "@moq/net";
 import { Path } from "@moq/net";
 import { Readonlys } from "@moq/signals";
@@ -204,6 +205,7 @@ export type PlayerInput = {
 	video: {
 		backend: Getter<Video.Backend>;
 		canvas: Getter<Video.Canvas | undefined>;
+		measureTiming: Getter<boolean>;
 		priority: Getter<number>;
 		target: Getter<Video.Target | undefined>;
 		visible: Getter<Video.Visible>;
@@ -321,6 +323,7 @@ export namespace Video {
 	}
 	export type DecoderInput = {
 		enabled: Getter<boolean>;
+		measureTiming: Getter<boolean>;
 		priority: Getter<number>;
 	};
 	export type DecoderOutput = {
@@ -331,6 +334,7 @@ export namespace Video {
 		}>;
 		ended: Getter<boolean>;
 		error: Getter<Error | undefined>;
+		frameTiming: Getter<Video.FrameTiming | undefined>;
 		stalled: Getter<boolean>;
 		stats: Getter<Video.Stats | undefined>;
 		timestamp: Getter<Duration | undefined>;
@@ -339,6 +343,13 @@ export namespace Video {
 		source: Video.Source;
 		sync: Sync;
 	};
+	export interface FrameTiming {
+		readonly arrived: Instant;
+		readonly decoded: Instant;
+		readonly ready: Instant;
+		readonly submitted: Instant;
+		readonly timestamp: Duration;
+	}
 	export class Renderer {
 		constructor(props: Video.RendererProps);
 		close(): void;

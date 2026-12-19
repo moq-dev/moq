@@ -1,4 +1,4 @@
-import { Duration, type Wall } from "@moq/clock";
+import { Duration, type Instant, now, type Wall } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
@@ -54,6 +54,8 @@ export type DecoderInput = {
 	 * `-128..=127` with higher sent first. Defaults to `Catalog.PRIORITY.video`.
 	 */
 	priority: Getter<number>;
+	/** Collect timing for pictures offered to the renderer. Defaults to false. */
+	measureTiming: Getter<boolean>;
 };
 
 /** Constructor properties for {@link Decoder}. */
@@ -63,6 +65,20 @@ export type DecoderProps = Inputs<DecoderInput> & {
 	/** Shared playback clock. */
 	sync: Sync;
 };
+
+/** Monotonic playback timestamps, keyed by the frame's presentation timestamp. */
+export interface FrameTiming {
+	/** Presentation time on the media timeline. */
+	readonly timestamp: Duration;
+	/** When the encoded frame arrived. */
+	readonly arrived: Instant;
+	/** When the frame was submitted for decoding. */
+	readonly submitted: Instant;
+	/** When WebCodecs returned the decoded picture. */
+	readonly decoded: Instant;
+	/** When the picture was offered to the renderer. */
+	readonly ready: Instant;
+}
 
 /** Cumulative video statistics since the decoder started. */
 export interface Stats {
@@ -119,6 +135,9 @@ export type DecoderOutput = {
 	/** The timestamp of the current frame. */
 	timestamp: Getter<Duration | undefined>;
 
+	/** Timing for the current frame when measurement is enabled. */
+	frameTiming: Getter<FrameTiming | undefined>;
+
 	/** The display size of the video in pixels, ideally sourced from the catalog. */
 	display: Getter<
 		| {
@@ -171,10 +190,13 @@ export class Decoder {
 
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
+	// Publish timing from the same state as the frame it describes.
+	readonly #picture = new Signal<{ frame: VideoFrame; timing?: FrameTiming } | undefined>(undefined);
 
 	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
-		frame: new Signal<VideoFrame | undefined>(undefined),
+		frame: new Derived([this.#picture], (picture) => picture?.frame),
+		frameTiming: new Derived([this.#picture], (picture) => picture?.timing),
 		paced: new Signal(false),
 		interlaced: new Signal<boolean>(false),
 		timestamp: new Signal<Duration | undefined>(undefined),
@@ -223,8 +245,8 @@ export class Decoder {
 	#clearCurrentFrame(): void {
 		this.#pictureOwner = undefined;
 		this.#out.paced.set(false);
-		this.#out.frame.update((prev) => {
-			prev?.close();
+		this.#picture.update((prev) => {
+			prev?.frame.close();
 			return undefined;
 		});
 		this.#out.timestamp.set(undefined);
@@ -233,6 +255,7 @@ export class Decoder {
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
+			measureTiming: getter(props.measureTiming ?? false),
 			priority: getter(props?.priority ?? Catalog.PRIORITY.video),
 		};
 
@@ -445,9 +468,10 @@ export class Decoder {
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
+			measureTiming: this.in.measureTiming,
 			// A selection may change again before the resumed rendition produces its first picture.
 			resume:
-				!fresh && !outgoing?.frame.peek() && this.#pictureOwner === active.closed
+				!fresh && !outgoing?.picture.peek() && this.#pictureOwner === active.closed
 					? this.#out.timestamp.peek()
 					: undefined,
 			// History presents from the playhead, or from a seek's target before anything anchored it.
@@ -504,7 +528,7 @@ export class Decoder {
 			// Promote the rendition; #runActive will be in charge of it now.
 			this.#active.set(rendition);
 			// A replacement has already played its handoff picture while it was pending.
-			const frame = rendition.frame.peek();
+			const frame = rendition.picture.peek()?.frame;
 			if (frame && rendition.timestamp.peek() !== undefined) this.#publish(frame);
 
 			// This effect is done; close it to avoid a useless re-run.
@@ -539,18 +563,19 @@ export class Decoder {
 		// Clone the frame so we own it independently of the Rendition.
 		// proxy() would share the same reference, allowing the source to close our frame.
 		effect.run((inner) => {
-			const frame = inner.get(active.frame);
-			if (!frame) return; // A promoted track holds the previous picture until its first frame.
+			const picture = inner.get(active.picture);
+			if (!picture) return; // A promoted track holds the previous picture until its first frame.
 			if (active.error.peek()) return;
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
+			const { frame, timing } = picture;
 			this.#pictureOwner = active.broadcast.closed;
 			this.#out.timestamp.set(Duration.micros(frame.timestamp));
 			this.#out.interlaced.set(active.config.interlaced);
-			this.#out.frame.update((prev) => {
-				prev?.close();
-				return frame.clone();
+			this.#picture.update((prev) => {
+				prev?.frame.close();
+				return { frame: frame.clone(), timing: timing && { ...timing, ready: now() } };
 			});
 		});
 		effect.proxy(this.#out.buffered, active.buffered);
@@ -684,6 +709,7 @@ interface RenditionProps {
 	key: Key;
 	// The subscription's priority.
 	priority: Getter<number>;
+	measureTiming: Getter<boolean>;
 }
 
 /** One rendition's playback through one WebCodecs decoder. */
@@ -702,7 +728,7 @@ class Rendition {
 	tally: Tally;
 	key: Key;
 	timestamp = new Signal<Duration | undefined>(undefined);
-	frame = new Signal<VideoFrame | undefined>(undefined);
+	picture = new Signal<{ frame: VideoFrame; timing?: Omit<FrameTiming, "ready"> } | undefined>(undefined);
 
 	// A cold join starts the shared max delay behind the live edge, which is also how late it may fall:
 	// the playout delay when live, and the delay plus the lookahead when buffered, so a reply written in
@@ -736,6 +762,11 @@ class Rendition {
 	#holed = false;
 	// The newest timestamp fed to the codec since it last opened.
 	#submitted?: Duration;
+	// The codec can still emit pictures submitted before timing was enabled.
+	readonly #pendingTimestamps = new Map<number, "unique" | "ambiguous">();
+	// An evicted picture may still arrive. Omit timing for new submissions at or below this timestamp.
+	#evictedThrough?: number;
+	#decodeTiming?: Map<number, Pick<FrameTiming, "arrived" | "submitted">>;
 	// The group the publisher declared the media ends with. It stays in force through holes until a
 	// later group starts a new timeline.
 	readonly ended = new Signal<bigint | undefined>(undefined);
@@ -763,7 +794,7 @@ class Rendition {
 	// Without a covering duration, the latest picture out of the codec before the start, with the
 	// stretch it was fed in. Pictures come out in presentation order, so it shows at the start once the
 	// next one passes the start from the same stretch, and never when the next one lands exactly on it.
-	#held?: { frame: VideoFrame; stretch?: number };
+	#held?: { frame: VideoFrame; stretch?: number; timing?: Omit<FrameTiming, "ready"> };
 	// Cuts (gaps and declared ends) read so far, and the count each timestamp (in microseconds) was fed
 	// at while priming: two pictures fed at the same count have nothing cut between them.
 	#cuts = 0;
@@ -788,6 +819,9 @@ class Rendition {
 		this.#order = new Derived([this.sync.out.buffered], mediaOrder);
 		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
+		this.#signals.run((effect) => {
+			this.#decodeTiming = effect.get(props.measureTiming) ? new Map() : undefined;
+		});
 		this.#resume = props.resume;
 
 		const playhead = props.playhead;
@@ -878,7 +912,7 @@ class Rendition {
 		// Keep output tied to this codec lifetime even if the effect opens another run.
 		const signal = effect.abort;
 		// Show a decoded picture once the clock reaches it.
-		const present = async (frame: VideoFrame, generation: number) => {
+		const present = async (frame: VideoFrame, generation: number, timing?: Omit<FrameTiming, "ready">) => {
 			try {
 				const timestamp = Duration.micros(frame.timestamp);
 				if (this.first.peek() === undefined) this.first.set(timestamp);
@@ -889,8 +923,8 @@ class Rendition {
 
 				// Render something while we wait for the sync to catch up, unless the frame is
 				// already off the timeline: WebCodecs can hold a picture past a reset or a skip.
-				if (this.frame.peek() === undefined && this.clock.presentable(timestamp)) {
-					this.frame.set(frame.clone());
+				if (this.picture.peek() === undefined && this.clock.presentable(timestamp)) {
+					this.picture.set({ frame: frame.clone(), timing });
 				}
 
 				// Resolves at once when the delay is "instant". Closing the track releases it.
@@ -913,9 +947,9 @@ class Rendition {
 				// Trim the decode buffer as frames are rendered
 				this.#trimBuffered(timestamp);
 
-				this.frame.update((prev) => {
-					prev?.close();
-					return frame.clone(); // avoid closing the frame here
+				this.picture.update((prev) => {
+					prev?.frame.close();
+					return { frame: frame.clone(), timing };
 				});
 			} finally {
 				frame.close();
@@ -929,20 +963,25 @@ class Rendition {
 				if (signal.aborted) return frame.close();
 				this.#count({ decoded: 1 });
 				const timestamp = Duration.micros(frame.timestamp);
+				const pending = this.#decodeTiming?.get(frame.timestamp);
+				if (this.#pendingTimestamps.get(frame.timestamp) === "unique")
+					this.#pendingTimestamps.delete(frame.timestamp);
+				this.#decodeTiming?.delete(frame.timestamp);
+				const timing = pending && { ...pending, timestamp, decoded: now() };
 				const generation = this.#generation;
 				// Decode the group's preroll for references, but never promote it through the normal
 				// handoff slack before the switch point. A history startup holds the latest one, in
 				// case it is the picture showing at the start.
 				if (generation === 0 && this.#start && timestamp.lt(this.#start) && frame.timestamp !== this.#cover) {
-					if (this.#refill?.priming && !this.#late(timestamp)) this.#hold(frame);
+					if (this.#refill?.priming && !this.#late(timestamp)) this.#hold(frame, timing);
 					else frame.close();
 					return;
 				}
 				if (this.#late(timestamp)) return frame.close();
 
 				const held = this.#release(timestamp);
-				if (held) void present(held, generation);
-				await present(frame, generation);
+				if (held) void present(held.frame, generation, held.timing);
+				await present(frame, generation, timing);
 			},
 			error: (error) => {
 				this.error.set(error);
@@ -950,6 +989,7 @@ class Rendition {
 			},
 		});
 		effect.cleanup(() => {
+			this.#clearTiming();
 			if (decoder.state !== "closed") decoder.close();
 		});
 
@@ -1243,18 +1283,45 @@ class Rendition {
 		// A closed decoder throws on reset.
 		if (!frame.keyframe || decoder.state === "closed") return;
 		decoder.reset();
+		this.#clearTiming();
 		this.#configure(decoder);
+	}
+
+	#clearTiming(): void {
+		this.#pendingTimestamps.clear();
+		this.#evictedThrough = undefined;
+		this.#decodeTiming?.clear();
 	}
 
 	// Feed `frame` to the codec, noting the newest timestamp it holds, and whether it shows from the start.
 	#submit(decoder: VideoDecoder, frame: Container.ReceivedFrame): void {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
+		// Key timing entries by the integer timestamp WebCodecs returns.
+		const timestamp = Math.trunc(frame.timestamp.asMicros());
+		// A dropped or reordered duplicate makes the timestamp ambiguous until the codec resets.
+		if (this.#pendingTimestamps.has(timestamp)) {
+			this.#pendingTimestamps.set(timestamp, "ambiguous");
+			this.#decodeTiming?.delete(timestamp);
+		} else if (this.#evictedThrough === undefined || timestamp > this.#evictedThrough) {
+			this.#pendingTimestamps.set(timestamp, "unique");
+			this.#decodeTiming?.set(timestamp, { arrived: frame.arrival, submitted: now() });
+		}
+		if (this.#pendingTimestamps.size > 256) {
+			const oldest = this.#pendingTimestamps.keys().next();
+			if (!oldest.done) {
+				if (this.#evictedThrough === undefined || oldest.value > this.#evictedThrough) {
+					this.#evictedThrough = oldest.value;
+				}
+				this.#pendingTimestamps.delete(oldest.value);
+				this.#decodeTiming?.delete(oldest.value);
+			}
+		}
 		this.#prime(frame);
 		decoder.decode(
 			new EncodedVideoChunk({
 				type: frame.keyframe ? "key" : "delta",
 				data: frame.payload,
-				timestamp: frame.timestamp.asMicros(),
+				timestamp,
 			}),
 		);
 	}
@@ -1284,14 +1351,14 @@ class Rendition {
 	}
 
 	// Keep `frame`, the latest picture out of the codec before the start, in place of the previous one.
-	#hold(frame: VideoFrame): void {
+	#hold(frame: VideoFrame, timing?: Omit<FrameTiming, "ready">): void {
 		this.#drop();
-		this.#held = { frame, stretch: this.#stretches.get(frame.timestamp) };
+		this.#held = { frame, timing, stretch: this.#stretches.get(frame.timestamp) };
 	}
 
 	// The held picture, if it shows at the start now that `timestamp` came out after it: past the start
 	// with nothing cut between, and no picture whose duration covers the start. Otherwise drop it.
-	#release(timestamp: Duration): VideoFrame | undefined {
+	#release(timestamp: Duration) {
 		const held = this.#held;
 		if (!held) return undefined;
 		this.#held = undefined;
@@ -1302,7 +1369,7 @@ class Rendition {
 			this.#cover === undefined &&
 			held.stretch !== undefined &&
 			held.stretch === this.#stretches.get(timestamp.asMicros());
-		if (shows) return held.frame;
+		if (shows) return held;
 		held.frame.close();
 		return undefined;
 	}
@@ -1361,8 +1428,8 @@ class Rendition {
 	close(): void {
 		this.#signals.close();
 
-		this.frame.update((prev) => {
-			prev?.close();
+		this.picture.update((prev) => {
+			prev?.frame.close();
 			return undefined;
 		});
 	}

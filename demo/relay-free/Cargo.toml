@@ -1,0 +1,27 @@
+# Keep the producer outside the root build and Python source distribution.
+[workspace]
+
+[package]
+name = "moq-demo-relay-free"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = [
+    "form", "http1", "json", "matched-path", "original-uri", "query", "tokio", "tracing",
+] }
+kio = { path = "../../rs/kio", features = ["async"] }
+moq-json = { path = "../../rs/moq-json", features = ["async"] }
+moq-mux = { path = "../../rs/moq-mux" }
+moq-net = { path = "../../rs/moq-net" }
+moq-tokio = { path = "../../rs/moq-tokio", default-features = false }
+moq-video = { path = "../../rs/moq-video", default-features = false, features = ["openh264"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sync"] }
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"

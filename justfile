@@ -215,6 +215,11 @@ relay action="default" *args:
 
 [no-cd]
 [positional-arguments]
+relay-free *args:
+    just --justfile {{ quote(justfile()) }} demo relay-free "$@"
+
+[no-cd]
+[positional-arguments]
 web action="default" *args:
     action="$1"; shift; just --justfile {{ quote(justfile()) }} demo web-"$action" "$@"
 

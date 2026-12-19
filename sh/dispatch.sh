@@ -201,7 +201,7 @@ module biome '\.([mc]?[jt]sx?|vue|svelte|astro|grit|jsonc?|css|html|graphql|gql|
 # Root Nix inputs own the browser version every npm Playwright pin matches.
 # js and dead_code share a lane because package builds remove and recreate
 # js/*/dist/ while fallow resolves js/*/test-dts/*.ts imports against dist/.
-module js '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js '^(vectors/|js/|bench/browser/|doc/|drafts/|skills/|demo/(boy|web|carla/web|relay-free)/|test/|rs/[^/]+/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
@@ -240,14 +240,20 @@ module carla '^(demo/carla/sim/|demo/python/|demo/justfile$|py/moq-rs/)' \
 # API changes compile it while other rs/ changes skip it.
 module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$|rs/)' \
     tools='cargo jq' compiles='check fix' lane=rust fix memo
-# Reads the bridge's manifest and the root workspace's, so it needs cargo and
-# runs only after setup. Dev-dependencies of the crates it reaches never build
-# into it, so they are left out.
-carla_bridge_scope() {
-    local crates
+# The relay-free producer and its transitive checkout dependencies.
+module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$)|rs/)' \
+    tools='cargo clippy-driver jq' compiles='check fix' lane=rust fix memo
+# Keep the browser build alongside JS checks that recreate package dist directories.
+module relay_free_smoke '^(\.cargo/config\.toml$|Cargo\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/|sh/js/|js/(net|json|watch|hang|signals|clock|common|libav|msf)/|package\.json$|bun\.lock$|flake\.(nix|lock)$|rs/)' \
+    tools='cargo jq bun uv' lane=js_dist compiles=check
+# Standalone demo workspaces use only their own path dependencies and the
+# transitive non-dev path dependencies of those crates. Replace the trailing
+# rs/ alternative in each demo selector with those dependency roots.
+demo_scope() {
+    local pattern=$1 manifest=$2 crates
     crates=$(
         {
-            cargo metadata --no-deps --format-version 1 --manifest-path demo/carla/bridge/Cargo.toml
+            cargo metadata --no-deps --format-version 1 --manifest-path "$manifest"
             cargo metadata --no-deps --format-version 1
         } | jq --binary -rs '
             def path: gsub("\\\\"; "/");
@@ -261,10 +267,10 @@ carla_bridge_scope() {
             tr '\n' '|'
     )
     [[ -n "$crates" ]] || {
-        echo "error: found no rs/ crates under the CARLA bridge" >&2
+        echo "error: found no rs/ crates for $manifest" >&2
         exit 1
     }
-    echo "^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/carla/bridge/|demo/justfile$|(${crates%|})/)"
+    echo "${pattern%rs/)}(${crates%|})/)"
 }
 # swift needs no tools: it skips off macOS by design, and platform.yml is its
 # real gate. Its formatter is absent where nixpkgs cannot build it (see
@@ -406,9 +412,16 @@ for module in "${modules[@]}"; do
     if ((${#absent[@]} == 0)); then
         # A query keeps every rs/ path: any rs/ change already selects rs,
         # which reports the same need and Rust cache.
-        if [[ "$module" == carla_bridge && -z "$all" ]]; then
-            pattern=$(carla_bridge_scope)
-            grep -qE "$pattern" "$selecting" || continue
+        if [[ -z "$all" ]]; then
+            case "$module" in
+                carla_bridge) manifest=demo/carla/bridge/Cargo.toml ;;
+                relay_free_rust | relay_free_smoke) manifest=demo/relay-free/Cargo.toml ;;
+                *) manifest= ;;
+            esac
+            if [[ -n "$manifest" ]]; then
+                pattern=$(demo_scope "$pattern" "$manifest")
+                grep -qE "$pattern" "$selecting" || continue
+            fi
         fi
         selected+=("$module")
     elif [[ -n "${CI_STRICT:-}" ]]; then
@@ -571,6 +584,8 @@ step() {
         check:rs) run just rs lint-changed "$rs_list" ;;
         check:rs_snippets) run python3 doc/lib/snippets/check.py rust ;;
         check:rs_cross) run just rs cross-lint-changed "$rs_list" ;;
+        check:relay_free_rust) run just relay-free rust-check ;;
+        check:relay_free_smoke) run just relay-free smoke ;;
         check:carla_bridge) run just carla bridge-check ;;
         check:bench)
             run python3 bench/compare.test.py
@@ -630,6 +645,7 @@ step() {
         # A check's own build already installed the test features.
         test:py) if [[ "$verb" == check ]]; then run just py pytest; else run just py test; fi ;;
         fix:rs) run just rs fix-changed "$rs_list" ;;
+        fix:relay_free_rust) run just relay-free rust-fix ;;
         fix:carla_bridge) run just carla bridge-fix ;;
         fix:standalone_locks) run just rs standalone-locks ;;
         fix:cargo_nix) run just rs cargo-nix ;;
