@@ -102,7 +102,7 @@ log only sessions whose handshake succeeded, split it:
 
 ```rust
 let encryption = passphrase.map(moq_srt::Encryption::new);
-match publish.handshake(encryption.as_ref()).await {
+match publish.handshake_encryption(encryption.as_ref()).await {
     // Connected: no media has been read yet.
     Ok(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
     // Wrong or missing passphrase: no session started.

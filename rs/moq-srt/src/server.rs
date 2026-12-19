@@ -451,7 +451,13 @@ impl Publish {
 	/// A completed handshake proves the caller's keys unwrap with `passphrase`, not that it
 	/// holds the passphrase now: a replayed key exchange completes it too, though without
 	/// the keys it carries the replayer can neither send nor read media.
-	pub async fn handshake(self, encryption: Option<&Encryption>) -> Result<Published> {
+	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Published> {
+		let encryption = passphrase.map(|passphrase| Encryption::new(passphrase.clone()));
+		self.handshake_encryption(encryption.as_ref()).await
+	}
+
+	/// Complete the SRT handshake with the configured encryption.
+	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Published> {
 		let peer = self.0.peer;
 		let socket = self.0.accept(encryption, MediaDirection::Receive).await?;
 		Ok(Published {
@@ -466,7 +472,10 @@ impl Publish {
 	pub async fn accept(self, import: Import<'_>) -> Result<()> {
 		let encryption = import.encryption()?;
 		import.selection()?;
-		self.handshake(encryption.as_ref()).await?.serve(import).await
+		self.handshake_encryption(encryption.as_ref())
+			.await?
+			.serve_inner(import)
+			.await
 	}
 
 	/// Reject the publish with a verdict the client can distinguish on the wire.
@@ -511,6 +520,10 @@ impl Published {
 		if import.encryption.is_some() || import.passphrase.is_some() {
 			return Err(crate::Error::EncryptionOnServe);
 		}
+		self.serve_inner(import).await
+	}
+
+	async fn serve_inner(self, import: Import<'_>) -> Result<()> {
 		let Self {
 			socket,
 			peer,
@@ -555,7 +568,13 @@ impl Play {
 	/// As [`Publish::handshake`]: resolves once the caller is connected, or fails with
 	/// [`Error::Refused`](crate::Error::Refused) when its encryption does not match. Then [`Played::serve`] the
 	/// session, or drop the handle to close it.
-	pub async fn handshake(self, encryption: Option<&Encryption>) -> Result<Played> {
+	pub async fn handshake(self, passphrase: Option<&Passphrase>) -> Result<Played> {
+		let encryption = passphrase.map(|passphrase| Encryption::new(passphrase.clone()));
+		self.handshake_encryption(encryption.as_ref()).await
+	}
+
+	/// Complete the SRT handshake with the configured encryption.
+	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Played> {
 		let peer = self.0.peer;
 		let socket = self.0.accept(encryption, MediaDirection::Send).await?;
 		Ok(Played {
@@ -569,7 +588,10 @@ impl Play {
 	/// then [`serve`](Played::serve) it.
 	pub async fn accept(self, export: Export<'_>) -> Result<()> {
 		let encryption = export.encryption()?;
-		self.handshake(encryption.as_ref()).await?.serve(export).await
+		self.handshake_encryption(encryption.as_ref())
+			.await?
+			.serve_inner(export)
+			.await
 	}
 
 	/// Reject the play with a verdict the client can distinguish on the wire.
@@ -589,6 +611,7 @@ pub struct Played {
 	encrypted: bool,
 }
 
+#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl Played {
 	/// Resolve the [`Export`]'s broadcast in its subscriber and stream its MPEG-TS
 	/// down to the caller until either side ends.
@@ -602,6 +625,10 @@ impl Played {
 		if export.encryption.is_some() || export.passphrase.is_some() {
 			return Err(crate::Error::EncryptionOnServe);
 		}
+		self.serve_inner(export).await
+	}
+
+	async fn serve_inner(self, export: Export<'_>) -> Result<()> {
 		let Self {
 			socket,
 			peer,
@@ -718,11 +745,13 @@ pub struct Export<'a> {
 	/// The passphrase the connection encrypts with, or `None` (the default) for plaintext.
 	/// A caller whose encryption does not match is refused during the handshake. Used by `accept`
 	/// and [`Client`](crate::Client); `serve` after a `handshake` ignores it.
+	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
 	pub passphrase: Option<Passphrase>,
 	/// The encryption used by the connection.
 	pub encryption: Option<Encryption>,
 }
 
+#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl<'a> Export<'a> {
 	/// Send `broadcast` from `subscriber`, ending the stream when its publisher does.
 	pub fn new(subscriber: &'a origin::Consumer, broadcast: impl Into<moq_net::Path>) -> Self {

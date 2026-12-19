@@ -1101,8 +1101,11 @@ async fn handshake(
 		tokio::join!(
 			async {
 				match server.accept().await {
-					Some(Request::Publish(publish)) => publish.handshake(encryption.as_ref()).await.map(|p| p.socket),
-					Some(Request::Play(play)) => play.handshake(encryption.as_ref()).await.map(|p| p.socket),
+					Some(Request::Publish(publish)) => publish
+						.handshake_encryption(encryption.as_ref())
+						.await
+						.map(|p| p.socket),
+					Some(Request::Play(play)) => play.handshake_encryption(encryption.as_ref()).await.map(|p| p.socket),
 					None => panic!("the listener stopped"),
 				}
 			},
@@ -1172,7 +1175,9 @@ async fn a_publish_handshake_reads_no_media() {
 				let Some(Request::Publish(publish)) = server.accept().await else {
 					panic!("m=publish must create a publish request");
 				};
-				publish.handshake(Some(&Encryption::new(passphrase.clone()))).await
+				publish
+					.handshake_encryption(Some(&Encryption::new(passphrase.clone())))
+					.await
 			},
 			async {
 				let stream_id = "#!::r=encrypted,m=publish".parse().unwrap();
@@ -1610,7 +1615,10 @@ async fn accept_libsrt_on(mut server: Server) {
 			panic!("expected a publish")
 		};
 		let encryption = local.map(Encryption::new);
-		let result = publish.handshake(encryption.as_ref()).await.map(|p| p.socket);
+		let result = publish
+			.handshake_encryption(encryption.as_ref())
+			.await
+			.map(|p| p.socket);
 		if let Some(reason) = rejection {
 			assert_eq!(refused(result), reason);
 			assert!(!peer.wait().await.unwrap().success());
