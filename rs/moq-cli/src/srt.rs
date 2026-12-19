@@ -205,7 +205,11 @@ pub async fn listen_export(
 
 /// Dial a remote SRT server and pull its stream into the Origin under `target.name` (import).
 pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) -> anyhow::Result<()> {
-	let (addr, resource) = parse_url(&url).await?;
+	let stop = target.ingest.stop.clone();
+	let Some(parsed) = crate::moq::until_stopped(&stop, parse_url(&url)).await else {
+		return Ok(());
+	};
+	let (addr, resource) = parsed?;
 	let name = moq_net::Path::new(&target.name)?;
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pulling");
 	notify_ready();
@@ -216,7 +220,10 @@ pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) ->
 	import.program = args.program();
 	import.passthrough = args.passthrough;
 	import.passphrase = args.endpoint.passphrase;
-	client.pull(import).await.map_err(suggest_program)
+	let Some(result) = crate::moq::until_stopped(&stop, client.pull(import)).await else {
+		return Ok(());
+	};
+	result.map_err(suggest_program)
 }
 
 /// Push a broadcast from the Origin to a remote SRT server (export).

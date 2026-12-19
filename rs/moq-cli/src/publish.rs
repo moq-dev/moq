@@ -1101,12 +1101,9 @@ impl Identity {
 		&mut self,
 		reader: &mut Reader<R>,
 	) -> anyhow::Result<Option<ts::Republished>> {
-		let Self {
-			decoder,
-			pending,
-			report,
-			..
-		} = self;
+		let mut decoder = &mut self.decoder;
+		let pending = &mut self.pending;
+		let report = &mut self.report;
 		let sections = report.as_ref().map(crate::report::Stats::sections);
 		// Run the read/decode loop so an error surfaces to the caller rather than
 		// dropping the decoder (and its tracks) with a bare Error::Dropped.
@@ -1118,7 +1115,7 @@ impl Identity {
 					return Ok(None); // EOF
 				}
 				reader.started = true;
-				if let Some(republished) = feed(decoder, pending, &reader.buffer)? {
+				if let Some(republished) = feed(&mut decoder, pending, &reader.buffer)? {
 					return Ok(Some(republished));
 				}
 
@@ -1180,7 +1177,7 @@ impl Identity {
 		stop: moq_mux::Stop,
 	) -> anyhow::Result<()> {
 		let Self {
-			decoder,
+			mut decoder,
 			mut catalog,
 			control,
 			broadcast,
@@ -1190,7 +1187,16 @@ impl Identity {
 		// Flush on a clean EOF; on any error (read, decode, or the flush itself) return, which
 		// drops the media tracks, then the catalog and report, unfinished.
 		let finished = match result {
-			Ok(()) => decoder.finish(),
+			Ok(()) => {
+				// A stopped fMP4 stream may end in the middle of a fragment. Discard only that
+				// incomplete fragment so the complete media and catalog tracks can still finish.
+				if stop.is_stopped()
+					&& let PublishDecoder::Fmp4(decoder) = &mut decoder
+				{
+					decoder.truncate()?;
+				}
+				decoder.finish()
+			}
 			Err(err) => {
 				if let Some(stats) = decoder.stats() {
 					report_mpegts(&report, &stats);

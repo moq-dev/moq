@@ -141,16 +141,23 @@ pub async fn listen_export(
 
 /// Dial a remote RTMP server and pull its play into the Origin under `target.name` (import).
 pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()> {
+	let stop = target.ingest.stop.clone();
 	let (connect, key) = parse_url(&url)?;
 	let name = moq_net::Path::new(&target.name)?;
 	// The stream key is the ingest credential, so log the URL without it instead.
 	tracing::info!(url = %connect.url, %name, "RTMP client pulling");
 	notify_ready();
 
-	let client = Client::connect(connect).await?;
+	let Some(client) = crate::moq::until_stopped(&stop, Client::connect(connect)).await else {
+		return Ok(());
+	};
+	let client = client?;
 	let mut pull = Pull::new(&key, &target.origin, name);
 	pull.ingest = target.ingest;
-	Ok(client.pull(pull).await?)
+	let Some(result) = crate::moq::until_stopped(&stop, client.pull(pull)).await else {
+		return Ok(());
+	};
+	Ok(result?)
 }
 
 /// Push a broadcast from the Origin to a remote RTMP server (export), once it is served,
