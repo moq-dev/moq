@@ -8730,10 +8730,10 @@ async fn an_open_leased_boundary_group_does_not_pin_sparse_folding() {
 			routes.serve(a.consume());
 		}
 		write(&a, 0);
-		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
-		open.write_frame(Frame::new(ts(1), b"x".as_ref())).unwrap();
 		let mut sub = subscribe(&logical, ms(1000));
 		let _held = recv(&mut sub);
+		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
+		open.write_frame(Frame::new(ts(1), b"x".as_ref())).unwrap();
 		routes.serve(b.consume());
 		write(&b, 2);
 		write(&b, 3);
@@ -8742,13 +8742,16 @@ async fn an_open_leased_boundary_group_does_not_pin_sparse_folding() {
 		// Group 1 is now idle on A and is skipped under the one-second reader budget.
 		kio::clock::sleep(ms(1100)).await;
 		assert!(drain(&mut sub, false).is_empty(), "nested {nested}");
+		// Widen before B's two-second max age expires. The leased copy must still reoffer group 1.
+		sub.update(Subscription::default().with_max(ms(2000))).unwrap();
+		assert_eq!(drain(&mut sub, false), [1], "nested {nested}");
 		for key in (5..2000).step_by(17) {
 			kio::clock::sleep(ms(1100)).await;
 			write(&b, key);
 			assert_eq!(drain(&mut sub, false), [key], "nested {nested}");
 		}
 		assert!(
-			sub.delivered_runs() <= 3,
+			sub.delivered_runs() <= 4,
 			"nested {nested}: {} runs",
 			sub.delivered_runs()
 		);
