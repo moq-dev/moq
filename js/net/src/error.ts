@@ -217,6 +217,14 @@ export class Stream extends Error {
 	}
 }
 
+/** A producer was dropped without finishing its track. @public */
+export class Dropped extends Error {
+	constructor(message = "producer dropped without finishing") {
+		super(message);
+		this.name = "Dropped";
+	}
+}
+
 /**
  * The reader asked for a frame the group never held, so the stream has a gap.
  *
@@ -517,6 +525,7 @@ const DELIVERY_FAILURES: ReadonlySet<number> = new Set([
  * @public
  */
 export function retry(err: unknown): Retry {
+	if (err instanceof Dropped) return Retry.Never;
 	if (err instanceof Stream) {
 		if (err.code === StreamCode.Unroutable) return Retry.Reroute;
 		return DELIVERY_FAILURES.has(err.code) ? Retry.Same : Retry.Never;

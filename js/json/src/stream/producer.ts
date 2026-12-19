@@ -78,14 +78,14 @@ export class Producer<T> {
 	}
 
 	/**
-	 * Release the track without finishing it, so readers see it end short rather than a complete
-	 * log. Idempotent, and a no-op after {@link finish}: the log is already complete.
+	 * Release the track without finishing it. Readers see terminal {@link Moq.Errors.Dropped}
+	 * rather than a complete log. Idempotent, and a no-op after {@link finish}: the log is already
+	 * complete.
 	 */
 	close(): void {
 		if (this.#closed) return;
-		this.#group?.abort();
-		this.#group = undefined;
 		this.#track.close();
+		this.#group = undefined;
 		this.#closed = true;
 	}
 

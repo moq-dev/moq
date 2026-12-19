@@ -21,6 +21,7 @@ import {
 } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
 import {
+	Dropped,
 	NotFound,
 	ProtocolViolation,
 	Skipped,
@@ -4634,18 +4635,21 @@ export class Producer {
 	 * Release this producer. Idempotent.
 	 *
 	 * With an end declared ({@link finish} or {@link finishAt}), the track ends
-	 * there and its subscribers drain to it. Without one, subscribers get an `Unroutable`
-	 * {@link StreamError} if the broadcast already closed, or `Cancel` otherwise.
-	 * This is the only way to stop a track, mirroring a dropped
-	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
+	 * there and its subscribers drain to it. Without one, subscribers get a terminal `Dropped`
+	 * error, or `Unroutable` if the broadcast already closed. A replacement `createTrack` does not
+	 * continue a dropped track. This is the only way to stop a track, mirroring a dropped Rust
+	 * `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
 		if (this.#state.end.peek() !== undefined) {
 			this.#close(undefined, true);
 			return;
 		}
-		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
-		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }), true);
+		const abort =
+			this.#broadcastClosed?.peek() === null
+				? new StreamError(StreamCode.Unroutable, { message: `track ${this.name} closed without finish` })
+				: new Dropped(`track ${this.name} dropped without finishing`);
+		this.#close(abort, true);
 	}
 
 	// `abort` is undefined for a clean close, which keeps whatever end was declared. A received

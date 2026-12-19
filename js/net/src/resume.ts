@@ -52,7 +52,7 @@ import type { Audience } from "./bandwidth.ts";
 import * as broadcast from "./broadcast.ts";
 import { Delivered } from "./delivered.ts";
 import { samePlaced } from "./demand.ts";
-import { NotFound, Retry, retry, SessionError, StreamCode, StreamError, sessionClosed } from "./error.ts";
+import { Dropped, NotFound, Retry, retry, SessionError, StreamCode, StreamError, sessionClosed } from "./error.ts";
 import type { Consumer as GroupConsumer } from "./group.ts";
 import {
 	type Ask,
@@ -3871,6 +3871,7 @@ class Recover implements GroupRecover {
 				// Nothing replaced a copy that closed the group, as when its track parks, so its
 				// close stands, unless its route failed: then it waits for a route as a failed
 				// copy does, unless none will come.
+				if (lost instanceof Dropped) throw lost;
 				if (closed && (!routeLost(current) || route.concluded)) throw standing();
 				// Nothing serves: a failed copy waits for a route, unless none will come.
 				if (failed && route.concluded) throw failed;
@@ -3882,6 +3883,7 @@ class Recover implements GroupRecover {
 				// if the subscription fails while this read waits for a continuation.
 				// It serves on with no front to replace it, so its close stands, unless its route
 				// failed or the front stages the copy to replace it: then that one may hold more.
+				if (lost instanceof Dropped) throw lost;
 				if ((!routeLost(current) && !route.staged) || route.concluded) throw standing();
 			} else if (generation !== this.#generation || failed) {
 				// The serving route gave the group up, which ends it with that route's error however
