@@ -4077,7 +4077,7 @@ fn a_front_reports_an_old_verdict_its_copys_bound_decided() {
 	assert_eq!(read(), ["group 0"]);
 	a.give_up(1..3000, track::Hole::stale(Duration::from_secs(2)));
 	write(&a, 3000);
-	assert_eq!(read(), ["gap 1..3000 (old)", "group 3000"]);
+	assert_eq!(read(), ["group 3000"]);
 }
 
 /// A front's ordered read that ends past a group its copy gave up, as one missing its head

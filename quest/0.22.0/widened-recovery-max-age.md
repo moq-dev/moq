@@ -32,6 +32,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10346](https://github.com/moq-dev/moq/issues/10346)
-
-## Related
-
