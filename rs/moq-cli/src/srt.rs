@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use moq_srt::{Export, Import, Passphrase, Server};
+use moq_srt::{Encryption, Export, Import, ImportMode, Passphrase, Server};
 use moq_tokio::RedactedUrl;
 use url::Url;
 
@@ -153,9 +153,11 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 		tokio::spawn(async move {
 			let mut import = Import::new(&origin, name.clone());
 			import.ingest = ingest;
-			import.program = program;
-			import.passphrase = passphrase;
-			import.passthrough = args.passthrough;
+			import.encryption = passphrase.map(Encryption::new);
+			import.mode = ImportMode::Semantic(program);
+			if args.passthrough {
+				import.mode = ImportMode::Passthrough;
+			}
 			if let Err(err) = publish.accept(import).await {
 				let err = suggest_program(err);
 				tracing::warn!(%name, err = format!("{err:#}"), "SRT ingest ended with error");
@@ -187,7 +189,7 @@ pub async fn listen_export(
 			let mut export = Export::new(&origin, name.clone());
 			export.follow = follow;
 			export.stitch = stitch;
-			export.passphrase = passphrase;
+			export.encryption = passphrase.map(Encryption::new);
 			export.passthrough = args.passthrough;
 			if let Err(err) = play.accept(export).await {
 				tracing::warn!(%name, %err, "SRT request ended with error");
@@ -208,9 +210,11 @@ pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) ->
 	let client = moq_srt::Client::new(addr, resource, config(args.endpoint.latency.into())).map_err(suggest_program)?;
 	let mut import = Import::new(&target.origin, name);
 	import.ingest = target.ingest;
-	import.program = args.program();
-	import.passthrough = args.passthrough;
-	import.passphrase = args.endpoint.passphrase;
+	import.mode = ImportMode::Semantic(args.program());
+	if args.passthrough {
+		import.mode = ImportMode::Passthrough;
+	}
+	import.encryption = args.endpoint.passphrase.map(Encryption::new);
 	client.pull(import).await.map_err(suggest_program)
 }
 
@@ -231,7 +235,7 @@ pub async fn connect_export(
 	export.follow = args.follow.into();
 	export.stitch = args.stitch;
 	export.passthrough = args.passthrough;
-	export.passphrase = args.endpoint.passphrase;
+	export.encryption = args.endpoint.passphrase.map(Encryption::new);
 	Ok(client.publish(export).await?)
 }
 

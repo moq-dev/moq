@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use kodecs_srt::options::{self, KeySize, MediaDirection};
+use kodecs_srt::options::{self, KeySize as SrtKeySize, MediaDirection};
 use kodecs_srt::settings::KeySettings;
 
 use crate::{Error, Result};
@@ -14,6 +14,39 @@ use crate::{Error, Result};
 /// SRT takes 10 to 79 bytes. Its [`Debug`](fmt::Debug) output hides the text.
 #[derive(Clone)]
 pub struct Passphrase(options::Passphrase);
+
+/// The AES key length used for an encrypted SRT connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeySize {
+	/// AES-128, the SRT default.
+	#[default]
+	Aes128,
+	/// AES-192.
+	Aes192,
+	/// AES-256.
+	Aes256,
+}
+
+/// Encryption settings for an SRT connection.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Encryption {
+	/// The passphrase used to derive the AES key.
+	pub passphrase: Passphrase,
+	/// The AES key length.
+	pub key_size: KeySize,
+}
+
+impl Encryption {
+	/// Encrypt with the default AES-128 key length.
+	pub fn new(passphrase: Passphrase) -> Self {
+		Self {
+			passphrase,
+			key_size: KeySize::default(),
+		}
+	}
+}
 
 impl Passphrase {
 	/// The shortest passphrase SRT takes, in bytes.
@@ -26,7 +59,7 @@ impl Passphrase {
 	pub(crate) fn key_settings(&self, direction: MediaDirection) -> KeySettings {
 		KeySettings {
 			direction,
-			key_size: KeySize::Unspecified,
+			key_size: SrtKeySize::Unspecified,
 			passphrase: self.0.clone(),
 		}
 	}
@@ -34,6 +67,21 @@ impl Passphrase {
 	/// The passphrase in kodecs-srt's form, for a caller's socket options.
 	pub(crate) fn options(&self) -> options::Passphrase {
 		self.0.clone()
+	}
+}
+
+impl Encryption {
+	pub(crate) fn key_settings(&self, direction: MediaDirection) -> KeySettings {
+		self.passphrase.key_settings(direction)
+	}
+
+	pub(crate) fn options(&self) -> Result<(options::Passphrase, SrtKeySize)> {
+		let key_size = match self.key_size {
+			KeySize::Aes128 => SrtKeySize::AES128,
+			KeySize::Aes192 => return Err(Error::UnsupportedKeySize(KeySize::Aes192)),
+			KeySize::Aes256 => return Err(Error::UnsupportedKeySize(KeySize::Aes256)),
+		};
+		Ok((self.passphrase.options(), key_size))
 	}
 }
 

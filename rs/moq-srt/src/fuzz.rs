@@ -14,7 +14,7 @@ use kodecs_srt::access::ConnectionMode;
 use moq_net::clock::Instant;
 use moq_net::origin;
 
-use crate::ts::{Program, Publisher, Selection};
+use crate::ts::{ImportMode, Program, Publisher};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.
@@ -65,10 +65,10 @@ fn publish(data: &[u8]) -> bool {
 	let consumer = origin.consume();
 	let mut announced = consumer.announced();
 	let selection = match selector % 4 {
-		0 => Selection::Passthrough,
-		1 => Selection::Semantic(None),
-		2 => Selection::Semantic(Some(Program::One(u16::from(selector >> 3)))),
-		_ => Selection::Semantic(Some(Program::All)),
+		0 => ImportMode::Passthrough,
+		1 => ImportMode::Semantic(None),
+		2 => ImportMode::Semantic(Some(Program::One(u16::from(selector >> 3)))),
+		_ => ImportMode::Semantic(Some(Program::All)),
 	};
 	let Ok(mut publisher) = Publisher::new(&origin, PATH, Default::default(), selection) else {
 		return false;
