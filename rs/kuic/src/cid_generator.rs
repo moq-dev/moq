@@ -110,8 +110,12 @@ impl RandomConnectionIdGenerator {
 		}
 	}
 
-	/// Set the lifetime of CIDs created by this generator
+	/// Set the lifetime of CIDs created by this generator.
 	#[cfg(any(test, feature = "_fuzz"))]
+	#[cfg_attr(
+		all(feature = "_fuzz", not(test)),
+		expect(dead_code, reason = "used by CID lifetime tests")
+	)]
 	pub(crate) fn set_lifetime(&mut self, d: Duration) -> &mut Self {
 		self.lifetime = Some(d);
 		self
