@@ -11,7 +11,7 @@ from pathlib import Path
 # Each pattern must yield a shipping file, so a renamed or skipped release job fails loudly.
 # Keep the Go static-library history keys when the coordinator supplies them.
 # Android and iOS staticlibs are already measured inside Kotlin/Swift packages.
-GO_TARGETS = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"}
+GO_TARGETS = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-gnu"}
 ARTIFACTS = [
     "go-lib-*",
     "libmoq-*",
