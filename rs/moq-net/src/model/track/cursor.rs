@@ -156,6 +156,7 @@ pub(super) fn asking(subscription: &Preferences, ordered: bool) -> miss::Asking 
 			true => Order::Ascending,
 			false => subscription.policy().order,
 		},
+		max_age: super::super::subscription::widest(subscription.subscription().ranges.iter()),
 	}
 }
 

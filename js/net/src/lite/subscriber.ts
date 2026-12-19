@@ -2593,8 +2593,8 @@ export class Subscriber {
 	// own per run, as the Rust serve loop's `range_fills` does.
 	async #runFills(broadcast: Path.Valid, consumed: Consumed, entry: SubscribeEntry): Promise<void> {
 		const requests = entry.track.requests();
-		const fills = new RangeFills(entry.track, this.version, (groups, priority) =>
-			this.#recover(broadcast, consumed, entry, groups, priority),
+		const fills = new RangeFills(entry.track, this.version, (groups, priority, maxAge) =>
+			this.#recover(broadcast, consumed, entry, groups, priority, maxAge),
 		);
 		entry.fills = fills;
 		const driving = this.#driveFills(entry, fills);
@@ -2662,6 +2662,7 @@ export class Subscriber {
 		copy: SubscribeEntry,
 		asked: Run | { time: bigint; start: TimeProbe["start"] },
 		priority: number,
+		maxAge: number | null = null,
 	): TimeProbe["recovery"] {
 		const producer = copy.track;
 		const id = this.#subscribeNext++;
@@ -2685,7 +2686,10 @@ export class Subscriber {
 					"time" in asked
 						? probe(asked.time)
 						: {
-								start: { absolute: groups.start, frame: 0 },
+								start:
+									maxAge === null
+										? { absolute: groups.start, frame: 0 }
+										: { joined: { absolute: groups.start, frame: 0, max: maxAge } },
 								end: { absolute: groups.end, frame: 0 },
 							},
 					msg,
