@@ -640,6 +640,24 @@ mod tests {
 		transcoder.abort();
 	}
 
+	/// A source clock ahead of the local host is informal metadata, so mirroring it does not end
+	/// the transcoder with an unmappable timestamp.
+	#[tokio::test(start_paused = true)]
+	async fn a_future_source_clock_is_mirrored() {
+		let first = clock_at(1_000_000_000);
+		let mut source = RawSource::new();
+		source.publish(Some(first), 640, 360);
+		let (transcoder, mut catalogs) = follow_raw(&source);
+
+		let derived = await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
+		assert_eq!(derived.sync.clock, Some(first));
+		assert!(
+			!transcoder.is_finished(),
+			"the future source clock ended the transcoder"
+		);
+		transcoder.abort();
+	}
+
 	/// The derivative republishes the source's media timestamps, so each catalog change is stamped
 	/// where the source stamped it, whatever clock (if any) the source advertises: never on the
 	/// derivative's own clock, whose reading has nothing to do with the source's media.
