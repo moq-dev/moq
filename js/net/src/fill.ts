@@ -949,7 +949,8 @@ export class FillGroups {
 		return this.#pending.askers.size > 0 ? "ascending" : "descending";
 	}
 
-	/** The widest live max age among readers waiting on this fill, or `undefined` for history. @internal */
+	/** The widest live max age among readers waiting on this fill, or `undefined` for history.
+	 * @internal */
 	get maxAge(): number | undefined {
 		let widest: number | undefined;
 		for (const asker of this.#pending.askers) {
