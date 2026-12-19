@@ -40,8 +40,6 @@ pub struct Reader<S: RecvStream, V> {
 	/// Whether the transport evicted the stream here: the error it read is this side's
 	/// decision, not a code the peer reset it with.
 	evicted: bool,
-	/// Whether a lease already showed the peer's FIN, even if later eviction discarded it.
-	fin: bool,
 }
 
 /// A receive stream that a drop stops with [`StreamError::Cancel`], the code a dropped
@@ -246,7 +244,6 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			log: Default::default(),
 			stats: Default::default(),
 			evicted: false,
-			fin: false,
 		}
 	}
 
@@ -254,10 +251,6 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	/// than the peer's reset.
 	pub(crate) fn evicted(&self) -> bool {
 		self.evicted
-	}
-
-	pub(crate) fn fin(&self) -> bool {
-		self.fin
 	}
 
 	pub(crate) fn with_stats(mut self, stats: &crate::stats::Session) -> Self {
@@ -331,7 +324,6 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 				};
 				Fault::Reset(read_error(version, evicted, &self.log, err), kind)
 			})?;
-			self.fin |= lease.is_fin();
 			if optional && !lease.has_remaining() {
 				lease.release();
 				return Poll::Ready(Err(Fault::Ended));
@@ -837,7 +829,6 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 			log: self.log,
 			stats: self.stats,
 			evicted: self.evicted,
-			fin: self.fin,
 		}
 	}
 }

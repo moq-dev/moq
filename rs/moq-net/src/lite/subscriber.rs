@@ -1746,7 +1746,7 @@ impl GroupRecv {
 		let Some((subscribe, key)) = self.unspanned else {
 			return;
 		};
-		if !self.reader.evicted() || !self.reader.fin() || !self.subscriber.version.has_group_span() {
+		if !self.reader.evicted() || !self.subscriber.version.has_group_span() {
 			return;
 		}
 		if let Some(entry) = self.subscriber.subscribes.lock().get(&subscribe)

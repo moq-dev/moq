@@ -6444,19 +6444,14 @@ async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
 			"parked={parked}: the header accounted for its key"
 		);
 		drop(tail_read);
-		// The scripted transport models eviction without exposing a FIN-complete stream.
-		// Mark the proof loss directly, as the reader does once FIN was already observed.
-		if let Ok(mut tail) = subscriber.subscribes.lock().get(&0).unwrap().tail.write() {
-			tail.forget_span(5);
-		}
 		let tail_read = tail.read();
 		assert!(
 			tail_read.lost(std::slice::from_ref(&(6..7))),
 			"parked={parked}: the span's next start lost its proof"
 		);
 		assert!(
-			!tail_read.lost(std::slice::from_ref(&(7..8))),
-			"parked={parked}: above it, still waited for"
+			tail_read.lost(std::slice::from_ref(&(7..8))),
+			"parked={parked}: the unknown span remains unproven"
 		);
 		drop(tail_read);
 		if let Some(accepted) = accepted {
