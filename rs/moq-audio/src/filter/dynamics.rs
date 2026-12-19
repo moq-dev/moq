@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use super::{Filter, Key, Reporter, Stage, amplitude, check_db, check_time};
+use super::{Filter, Key, Stage, amplitude, check_db, check_time};
 use crate::Error;
 
 /// The one-pole coefficient that covers about 63% of a step in `time`.
@@ -160,7 +160,7 @@ impl Stage for GateStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Gate(gate) = filter else { return false };
 		if *gate != self.settings {
 			self.apply(gate);
@@ -286,7 +286,7 @@ impl Stage for CompressorStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Compressor(compressor) = filter else {
 			return false;
 		};
@@ -415,7 +415,7 @@ impl Stage for LimiterStage {
 		self.window - 1
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Limiter(limiter) = filter else { return false };
 		self.threshold = amplitude(limiter.threshold_db);
 		self.release = coefficient(limiter.release, self.sample_rate);
@@ -532,7 +532,7 @@ impl Stage for DuckStage {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		let Filter::Duck(duck) = filter else { return false };
 		if *duck != self.settings {
 			self.apply(duck);

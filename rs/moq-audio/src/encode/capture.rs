@@ -37,8 +37,9 @@ use crate::{Error, Frame, Level};
 pub struct Capture {
 	/// An independent reader from the shared capture producer.
 	pub capture: capture::Consumer,
-	/// The track's stable codec and encode settings. [`publish_capture`] sets its
-	/// [`clock`](Options::clock) to [`Clock::Host`] whatever it holds.
+	/// The track's stable codec and encode settings. [`publish_capture`] uses
+	/// [`Clock::Host`] when [`Options::clock`] is `None` and rejects
+	/// [`Clock::Samples`] explicitly.
 	pub encode: Options,
 	/// Encode only while a subscriber wants the track, retaining raw audio up to its `max_age`
 	/// meanwhile.
@@ -163,8 +164,16 @@ pub fn publish_capture<E: CatalogExt>(
 	catalog: moq_mux::catalog::Producer<E>,
 	mut options: Capture,
 ) -> Result<(Publication, Driver), Error> {
-	// The device counts samples on its own clock; follow the host's, as the video does.
-	options.encode.clock = Clock::Host;
+	// A capture must follow the host clock so it stays aligned with video.
+	match options.encode.clock {
+		Some(Clock::Samples) => {
+			return Err(Error::Unsupported(
+				"publish_capture requires Clock::Host, but options.encode.clock explicitly requested Clock::Samples"
+					.into(),
+			));
+		}
+		None | Some(Clock::Host) => options.encode.clock = Some(Clock::Host),
+	}
 	let clock = catalog.clock();
 	let input = options.capture.input().clone();
 	let mut producer = Producer::new(&broadcast, catalog, input, &options.encode)?;

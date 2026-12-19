@@ -426,8 +426,6 @@ case "$action" in
             # that; the whole workspace finding none really is wrong.
             run=(--no-tests=pass -E "$filter")
         fi
-        # The plugin host's tests load an example library, which nextest never builds.
-        if wants moq-audio; then just rs test-plugins; fi
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then

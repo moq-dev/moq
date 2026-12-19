@@ -16,11 +16,6 @@ categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
 [package.metadata.cargo-shear]
 ignored = ["windows-core"]
 
-[[bin]]
-name = "moq-audio-plugin-host"
-path = "src/bin/plugin_host.rs"
-required-features = ["plugin-host"]
-
 [features]
 # Off by default: the device features, because on Linux cpal links libasound at
 # build time, the one system build dependency in this crate. macOS and Windows
@@ -31,6 +26,8 @@ required-features = ["plugin-host"]
 # (`default-features = false`) per crate, which keeps cpal out of the language
 # bindings.
 default = []
+# Built-in per-source audio filters.
+filter = ["dep:nnnoiseless"]
 # Device capture. Microphones go through cpal (pure-Rust: CoreAudio / WASAPI /
 # ALSA); macOS system audio goes through ScreenCaptureKit, which is where Apple
 # puts it, and Windows system and application audio through WASAPI process
@@ -75,44 +72,8 @@ playback = ["dep:cpal", "dep:tokio"]
 # make a dependency need two features.
 pipewire = ["cpal?/pipewire", "dep:pipewire", "dep:libc"]
 pulseaudio = ["cpal?/pulseaudio"]
-# The out-of-process plugin host: `filter::plugin::serve` and the
-# `moq-audio-plugin-host` binary that loads CLAP and VST3 plugins. Off by default
-# because the chain only spawns the host; it never loads plugin code itself.
-# A plugin's editor opens in a window of the host's own: Cocoa on macOS (the
-# objc2 deps are target-gated, so a no-op elsewhere), Win32 on Windows, and X11
-# on Linux through x11rb, which speaks the protocol itself and links nothing.
-plugin-host = [
-    "dep:clack-host",
-    "dep:clack-extensions",
-    "dep:libc",
-    "dep:libloading",
-    "dep:vst3",
-    "dep:block2",
-    "dep:dispatch2",
-    "dep:objc2",
-    "dep:objc2-app-kit",
-    "dep:objc2-foundation",
-    "dep:x11rb",
-    "windows/Win32_Graphics_Gdi",
-    "windows/Win32_Security",
-    "windows/Win32_System_Threading",
-    "windows/Win32_UI_WindowsAndMessaging",
-]
-
 [dependencies]
 bytes = { workspace = true }
-# CLAP plugin hosting, for the out-of-process plugin host only.
-clack-extensions = { version = "0.2.0", optional = true, features = [
-    "audio-ports",
-    "clack-host",
-    "gui",
-    "latency",
-    "params",
-    "posix-fd",
-    "state",
-    "timer",
-] }
-clack-host = { version = "0.2.0", optional = true }
 # Pure-Rust cross-platform audio I/O. Optional: only the `capture` and
 # `playback` features need it. Encode stays on kodecs-opus, so a build
 # without either pulls no new dependency.
@@ -122,17 +83,12 @@ kio = { workspace = true, features = ["async", "runtime"] }
 # Safe-Rust port of libopus 1.6.1: no CMake toolchain and no C linker hackery,
 # which keeps cross-compiling simple.
 kodecs-opus = { workspace = true }
-# Moves the plugin host's stdout aside, so a plugin's printing cannot reach
-# the protocol. Plugin host only.
-libc = { workspace = true, optional = true }
-# Loads VST3 modules, for the out-of-process plugin host only.
-libloading = { workspace = true, optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
 # RNNoise noise suppression for the filter chain, a recurrent network trained
 # on recorded noise, behind sonora's statistical suppressor. Without the
 # default `bin`/`dasp` features, which only serve its command line tool.
-nnnoiseless = { version = "0.5.2", default-features = false }
+nnnoiseless = { version = "0.5.2", default-features = false, optional = true }
 # Pure-Rust AC-3 and E-AC-3 decoder written from ATSC A/52 (MIT), the software
 # tier for broadcast Dolby audio on hosts without a platform decoder (Linux, and
 # Windows without a Dolby MFT). `oxideav-core` supplies the codec parameter,
@@ -174,10 +130,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["rt", "macros", "sync", "time"] }
 # Stream-error logging in the device features, and the decoder's fallback warning.
 tracing = { workspace = true }
-# VST3 plugin hosting, for the out-of-process plugin host only. Pre-generated
-# bindings to the MIT-licensed VST3 SDK, so it needs no SDK at build time.
-vst3 = { version = "0.3.0", optional = true }
-
 # AudioToolbox's AudioConverter is the platform audio decoder on Apple hosts, and
 # CoreAudioTypes describes its formats. Both are system frameworks, so they cost
 # no build dependency, and `capture` reads ScreenCaptureKit's PCM through the same types.
@@ -192,11 +144,8 @@ objc2-core-audio-types = "0.3.2"
 [target.'cfg(target_os="linux")'.dependencies]
 libc = { workspace = true, optional = true }
 pipewire = { version = "0.10", optional = true }
-x11rb = { workspace = true, optional = true }
 
-# macOS-only, and only pulled in by the `capture` feature (see above), or by
-# `plugin-host` for an editor's window (AppKit, with Foundation, blocks, and the
-# main dispatch queue to wake its event loop); a no-op on other platforms.
+# macOS-only, and only pulled in by the `capture` feature (see above).
 # AVFoundation queries/requests the microphone TCC permission so a denied mic
 # fails fast instead of feeding silence into the capture loop.
 # ScreenCaptureKit (plus CoreMedia/CoreAudioTypes to read the PCM out of its
@@ -205,17 +154,6 @@ x11rb = { workspace = true, optional = true }
 block2 = { workspace = true, optional = true }
 dispatch2 = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
-objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = [
-    "std",
-    "NSApplication",
-    "NSEvent",
-    "NSGraphics",
-    "NSGraphicsContext",
-    "NSResponder",
-    "NSRunningApplication",
-    "NSView",
-    "NSWindow",
-] }
 objc2-av-foundation = { workspace = true, optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGWindow"], optional = true }
 objc2-core-media = { workspace = true, features = [
@@ -240,9 +178,6 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Media_Medi
 windows-core = { version = "0.101", optional = true }
 
 [dev-dependencies]
-# Build the CLAP and VST3 test plugins in `examples/test_plugins/`.
-clack-extensions = { version = "0.2.0", features = ["audio-ports", "clack-plugin", "gui", "latency", "params", "state"] }
-clack-plugin = "0.2.0"
 kio = { path = "../kio", features = ["sim"] }
 # An HLS-only viewer starting an on-demand capture. Path-only, so `cargo publish` strips it:
 # moq-hls publishes after moq-audio, and a versioned dev-dependency must already be on crates.io.
@@ -253,15 +188,7 @@ serde_json = { workspace = true }
 swole = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tracing-test = { workspace = true }
-vst3 = "0.3.0"
 workspace-hack = { path = "../workspace-hack" }
-
-# CLAP plugins that the plugin host tests load: one halves the signal, one hangs,
-# one crashes, one delays and prints, and one stalls while activating.
-[[example]]
-name = "test_plugins"
-path = "examples/test_plugins/main.rs"
-crate-type = ["cdylib"]
 
 [[bench]]
 name = "batches"
