@@ -36,6 +36,8 @@
 #   ./run.sh --delay 2s            # pass the exporter's --delay
 #   ./run.sh --rate 7000000        # bufferbloat: 7 Mb/s to the subscriber behind a deep queue (moq-shaper)
 #   ./run.sh --passthrough         # carry the multiplex whole (`import/export ts --passthrough`)
+#   ./run.sh --rtt 100ms           # total userspace shaper RTT (default 50ms)
+#   ./run.sh --outage 9s           # cut the shaped path for 9s at the run midpoint
 #   ./run.sh --passthrough --mpts  # the same with two programs whose recovery points rarely line up
 #   ./run.sh --mpts --program 2 --join 5 # import each program as its own broadcast, export one 5 s in
 #   ./run.sh --passthrough --splice [forward] # an unflagged encoder switch, its clock 16,844.5 s back (or on)
@@ -109,6 +111,8 @@ SRT=""           # publish and capture over libsrt (FFmpeg's srt://) through moq
 SQUEEZE=""       # with --srt: narrow the ingest until SRT gives up on media, then grade the recovery
 RATE=""          # bits/s moq-shaper carries from the relay to the subscriber, behind QUEUE
 QUEUE=""         # how long a datagram may wait for RATE before the path tail-drops it
+RTT="${TSC_RTT:-50ms}" # total userspace shaper RTT
+OUTAGE="${TSC_OUTAGE:-}" # shaped-path outage duration, starting at the run midpoint
 PASSTHROUGH=""   # carry the multiplex whole and grade the capture packet by packet against the source
 MPTS=""          # publish two programs, which only --passthrough carries whole
 PROGRAM=""       # with --mpts: import each program as its own broadcast, and export this one late
@@ -252,6 +256,14 @@ while [[ $# -gt 0 ]]; do
             QUEUE="$2"
             shift 2
             ;;
+        --rtt)
+            RTT="$2"
+            shift 2
+            ;;
+        --outage)
+            OUTAGE="$2"
+            shift 2
+            ;;
         --passthrough)
             PASSTHROUGH=1
             shift
@@ -286,6 +298,22 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ -n "$OUTAGE" ]] && ! [[ "$OUTAGE" =~ ^[0-9]+(\.[0-9]+)?s$ ]]; then
+    echo "error: --outage takes seconds (got '$OUTAGE')" >&2
+    exit 1
+fi
+if ! [[ "$RTT" =~ ^[1-9][0-9]*ms$ ]]; then
+    echo "error: --rtt takes whole milliseconds (got '$RTT')" >&2
+    exit 1
+fi
+RTT_MS=${RTT%ms}
+((RTT_MS >= 2)) || { echo "error: --rtt must be at least 2ms" >&2; exit 1; }
+HALF_RTT=$((RTT_MS / 2))ms
+if [[ -n "$OUTAGE" && -z "$RATE" ]]; then
+    RATE="$BITRATE"
+    QUEUE=250ms
+fi
 
 if [[ -n "$PAIR" ]]; then
     if [[ -n "$LIVE" ]]; then
@@ -957,11 +985,18 @@ if [[ -n "$RATE" ]]; then
     SHAPER_PORT="$HARNESS_PORT"
     SEED="${TSC_SEED:-1}"
     PATH_NAME="ts-rate-$RATE"
-    PATH_DESC="${RATE} b/s behind a ${QUEUE} queue, 25 ms each way"
+    PATH_DESC="${RATE} b/s behind a ${QUEUE} queue, ${RTT} RTT"
     {
-        printf 'name = "%s"\nseed = %s\n\n[up]\ndelay = "25ms"\n\n[down]\ndelay = "25ms"\n' "$PATH_NAME" "$SEED"
+        printf 'name = "%s"\nseed = %s\n\n[up]\ndelay = "%s"\n\n[down]\ndelay = "%s"\n' "$PATH_NAME" "$SEED" "$HALF_RTT" "$HALF_RTT"
         # One datagram of burst, so the bucket paces a flight instead of letting it through whole.
         printf '\n[down.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$RATE" "$QUEUE"
+        if [[ -n "$OUTAGE" ]]; then
+            OUTAGE_AT=$((DURATION / 2 * 1000))
+            OUTAGE_MS=$(awk -v value="${OUTAGE%s}" 'BEGIN { printf "%.0f", value * 1000 }')
+            RESTORE_AT=$((OUTAGE_AT + OUTAGE_MS))
+            printf '\n[[down.steps]]\nat = "%sms"\nloss = 1\n' "$OUTAGE_AT"
+            printf '\n[[down.steps]]\nat = "%sms"\nloss = 0\n' "$RESTORE_AT"
+        fi
     } >"$HARNESS_RUN/shaper.toml"
     echo "### starting moq-shaper on 127.0.0.1:${SHAPER_PORT}: ${PATH_DESC} to the subscriber, seed $SEED"
     harness_spawn shaper "$HARNESS_RUN/shaper.log" "$SHAPER" --listen "127.0.0.1:$SHAPER_PORT" \
@@ -1005,15 +1040,15 @@ if [[ -n "$SRT" ]]; then
     INGEST_RATE=$((BITRATE * 11 / 10))
     QUEUE=250ms
     [[ -n "$SQUEEZE" ]] && QUEUE=100ms
-    PATH_DESC="${INGEST_RATE} b/s behind a ${QUEUE} queue, 25 ms each way${SQUEEZE:+, halved for 1.5 s from $((DURATION / 2)) s}"
+    PATH_DESC="${INGEST_RATE} b/s behind a ${QUEUE} queue, ${RTT} RTT${SQUEEZE:+, halved for 1.5 s from $((DURATION / 2)) s}"
     {
-        printf 'name = "ts-srt"\nseed = %s\n\n[up]\ndelay = "25ms"\n' "$SEED"
+        printf 'name = "ts-srt"\nseed = %s\n\n[up]\ndelay = "%s"\n' "$SEED" "$HALF_RTT"
         printf '\n[up.rate]\nbits_per_second = %s\nburst = 1500\nqueue = "%s"\n' "$INGEST_RATE" "$QUEUE"
         if [[ -n "$SQUEEZE" ]]; then
             printf '\n[[up.steps]]\nat = "%sms"\nbits_per_second = %s\n' $((DURATION * 500)) $((INGEST_RATE / 2))
             printf '\n[[up.steps]]\nat = "%sms"\nbits_per_second = %s\n' $((DURATION * 500 + 1500)) "$INGEST_RATE"
         fi
-        printf '\n[down]\ndelay = "25ms"\n'
+        printf '\n[down]\ndelay = "%s"\n' "$HALF_RTT"
     } >"$HARNESS_RUN/shaper.toml"
     echo "### starting moq-shaper on 127.0.0.1:${SHAPER_PORT}: ${PATH_DESC} into the SRT import, seed $SEED"
     harness_spawn shaper "$HARNESS_RUN/shaper.log" "$SHAPER" --listen "127.0.0.1:$SHAPER_PORT" \

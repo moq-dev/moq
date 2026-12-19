@@ -5503,14 +5503,9 @@ pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
 /// first frames go out late. No min, unlike [`subscribed`], so a live start begins at the newest
 /// group rather than reach back the delay.
 pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
-	// Keep fresh groups ahead of a growing backlog, even on resume. Oldest first, a path
-	// narrower than the media feeds the release clock ever later frames; the clock now survives
-	// that at the cost of the pictures the relay expires, and whether oldest first then loses
-	// less is #12300.
-	source.delivery(
-		crate::container::Delay::default().with_min(None).with_max(delay),
-		moq_net::track::Order::Descending,
-	)
+	// The source derives oldest-first versus newest-first from this playback budget. A zero
+	// budget stays newest-first so live-edge joins do not strand the current group.
+	source.delivery(crate::container::Delay::default().with_min(None).with_max(delay))
 }
 
 /// Give infrequent sections one more transport slot to arrive, without moving the join back.

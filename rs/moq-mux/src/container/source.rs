@@ -159,6 +159,15 @@ fn floor_range(floor: Bound<u64>, delay: crate::container::Delay) -> moq_net::tr
 	}
 }
 
+/// Choose playback order from the effective staleness budget. A zero budget must keep the live
+/// edge first, while a buffered reader drains the oldest playable group before it expires.
+fn delivery_order(delay: crate::container::Delay) -> moq_net::track::Order {
+	match delay.min.or(delay.max) {
+		Some(min) if min.is_zero() => moq_net::track::Order::Descending,
+		_ => moq_net::track::Order::Ascending,
+	}
+}
+
 /// Where a source stopped in its track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cursor {
@@ -215,9 +224,8 @@ pub(crate) struct ExportSource {
 	state: SourceState,
 	/// Where the subscription starts behind the live edge, and how late a group may fall.
 	delay: crate::container::Delay,
-	/// A muxer with its own release clock can choose its skip budget and delivery order
-	/// independently of where it joins.
-	delivery: Option<(crate::container::Delay, moq_net::track::Order)>,
+	/// A muxer with its own release clock can choose its skip budget independently of where it joins.
+	delivery: Option<crate::container::Delay>,
 	transform: Option<VideoTransform>,
 	/// Resolved codec configuration record (avcC / hvcC / AudioSpecificConfig /
 	/// OpusHead). Some once the codec config is available - from the catalog
@@ -503,9 +511,9 @@ impl ExportSource {
 		self
 	}
 
-	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
-	pub(crate) fn delivery(mut self, delay: crate::container::Delay, order: moq_net::track::Order) -> Self {
-		self.delivery = Some((delay, order));
+	/// Skip at `delay`, independently of the subscription's join.
+	pub(crate) fn delivery(mut self, delay: crate::container::Delay) -> Self {
+		self.delivery = Some(delay);
 		self
 	}
 
@@ -728,11 +736,11 @@ impl ExportSource {
 					};
 					// Drain a buffered join in playback order before its oldest group expires.
 					// An edge join needs fresh groups first to keep up on a congested path.
-					let order = match self.delivery {
-						Some((_, order)) => order,
-						None if delay.min.or(delay.max) == Some(Duration::ZERO) => moq_net::track::Order::Descending,
-						None => moq_net::track::Order::Ascending,
-					};
+					let order = delivery_order(if start.live {
+						delay
+					} else {
+						self.delivery.unwrap_or(delay)
+					});
 					let range = floor_range(start.floor, delay).with_order(order);
 					let subscription = self.source.subscription(delay.subscription(range.into()));
 					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
@@ -762,7 +770,7 @@ impl ExportSource {
 			// takes the delay from here rather than from it.
 			let consumer = Consumer::new(track, media)
 				.continuing(reached)
-				.skipping_at(self.delivery.map_or(self.delay, |(delay, _)| delay))
+				.skipping_at(self.delivery.unwrap_or(self.delay))
 				.with_opaque_groups(opaque);
 			// The floor is local to this reader: the subscription keeps its live budget.
 			let consumer = match floor {
