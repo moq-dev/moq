@@ -13,7 +13,7 @@
 //! [`Server::feed`] serves SRT on a QUIC listener's port, from its
 //! [`moq_tokio::quic::demux::Demux::srt`] feed, instead of binding a socket of its own.
 //!
-//! Set [`Import::passthrough`] and [`Export::passthrough`] to carry whole multiplexes
+//! Set [`Import::mode`] and [`Export::passthrough`] to carry whole multiplexes
 //! verbatim. A single-broadcast listener can use [`Server::accept_publish`] or
 //! [`Server::accept_play`] to accept callers without a stream ID.
 //!
@@ -29,7 +29,7 @@
 //! `moq_net::stats::Session::wire` before accepting to count them in the relay's stats, and keep
 //! the guard it returns until the accepting future resolves: dropping it ends the registration.
 //!
-//! A connection encrypts with the [`Import::passphrase`] or [`Export::passphrase`] it was
+//! A connection encrypts with the [`Import::encryption`] or [`Export::encryption`] it was
 //! accepted with, which an embedder may pick per connection from its stream id. A caller whose
 //! encryption does not match is refused during the handshake with libsrt's reason, failing with
 //! [`Error::Refused`], and the listener keeps serving everyone else. To learn that outcome before
@@ -68,8 +68,9 @@ mod ts;
 
 pub use dial::Client;
 pub use error::{Error, Refused, Result};
-pub use passphrase::Passphrase;
+pub use passphrase::{Encryption, KeySize, Passphrase};
 pub use server::{Config, Export, Import, Play, Played, Publish, Published, Reject, Request, Server};
+pub use ts::ImportMode;
 pub use ts::Program;
 
 #[cfg(test)]

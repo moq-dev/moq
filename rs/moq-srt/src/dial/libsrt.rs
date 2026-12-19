@@ -9,7 +9,8 @@ async fn call_ffmpeg() {
 		let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 		let client = Client::new(addr, "live", Config::default()).unwrap();
 		let mut peer = sender(addr, "listener", remote).await;
-		let result = client.call(Mode::Request, key.as_ref()).await;
+		let encryption = key.map(crate::Encryption::new);
+		let result = client.call(Mode::Request, encryption.as_ref()).await;
 		if rejection.is_none() {
 			receive(result.unwrap()).await;
 		} else {

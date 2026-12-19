@@ -48,9 +48,19 @@ pub struct Publisher {
 }
 
 /// The whole multiplex or a semantic program selection.
-pub(crate) enum Selection {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ImportMode {
+	/// Demux the feed semantically, optionally selecting a program.
 	Semantic(Option<Program>),
+	/// Carry the complete multiplex verbatim.
 	Passthrough,
+}
+
+impl Default for ImportMode {
+	fn default() -> Self {
+		Self::Semantic(None)
+	}
 }
 
 struct Multiplex {
@@ -109,11 +119,11 @@ impl Publisher {
 		origin: &origin::Producer,
 		path: &str,
 		config: moq_mux::catalog::Config,
-		selection: Selection,
+		selection: ImportMode,
 	) -> Result<Self> {
 		let name = moq_net::Path::new(path).map_err(moq_net::Error::from)?;
 		let importer = match selection {
-			Selection::Passthrough => {
+			ImportMode::Passthrough => {
 				let route = origin.route(name.as_str(), origin::RouteOptions::hidden())?;
 				let config = config.with_catalog(hang::Catalog::<ts::Ext>::default());
 				let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
@@ -130,11 +140,11 @@ impl Publisher {
 				)
 			}
 			// `ts::Programs` mints an identity per program.
-			Selection::Semantic(Some(Program::All)) => {
+			ImportMode::Semantic(Some(Program::All)) => {
 				tracing::info!(%path, "publishing ingest broadcasts");
 				Importer::All(Box::new(ts::Programs::new(origin.clone(), name, config)))
 			}
-			Selection::Semantic(program) => {
+			ImportMode::Semantic(program) => {
 				// Each identity is its own publisher, so an encoder reconnecting under the same
 				// stream id, or a source whose clock stepped, replaces the stale broadcast instead
 				// of resuming into it.

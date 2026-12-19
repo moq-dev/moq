@@ -20,11 +20,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use kodecs_srt::options::{KeySize, MediaDirection, StreamId};
+use kodecs_srt::options::{MediaDirection, StreamId};
 
 use crate::server::{options, serve_publish, serve_subscribe};
 use crate::srt::Connection;
-use crate::{Config, Export, Import, Passphrase, Result};
+use crate::{Config, Encryption, Export, Import, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
 #[derive(Debug, Clone)]
@@ -68,7 +68,8 @@ impl Client {
 
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
-		let socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
+		let encryption = export.encryption()?;
+		let socket = self.call(Mode::Publish, encryption.as_ref()).await?;
 		serve_subscribe(socket, export).await
 	}
 
@@ -79,22 +80,24 @@ impl Client {
 	/// as [`Publish::accept`](crate::Publish::accept) describes, and the future resolves after that.
 	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
 		import.selection()?;
-		let socket = self.call(Mode::Request, import.passphrase.as_ref()).await?;
+		let encryption = import.encryption()?;
+		let socket = self.call(Mode::Request, encryption.as_ref()).await?;
 		serve_publish(socket, import).await
 	}
 
 	/// Call the remote, encrypting with `passphrase` when there is one. It advertises AES-128,
 	/// the size it keys with, as libsrt does by default.
-	async fn call(&self, mode: Mode, passphrase: Option<&Passphrase>) -> Result<Connection> {
+	async fn call(&self, mode: Mode, encryption: Option<&Encryption>) -> Result<Connection> {
 		let (stream_id, direction) = match mode {
 			Mode::Publish => (&self.publish, MediaDirection::Send),
 			Mode::Request => (&self.request, MediaDirection::Receive),
 		};
 		let mut options = options(self.latency);
-		if let Some(passphrase) = passphrase {
+		if let Some(encryption) = encryption {
 			options.encryption.direction = direction;
-			options.encryption.key_size = KeySize::AES128;
-			options.encryption.passphrase = Some(passphrase.options());
+			let (passphrase, key_size) = encryption.options()?;
+			options.encryption.key_size = key_size;
+			options.encryption.passphrase = Some(passphrase);
 		}
 		let socket = crate::srt::call(self.addr, Some(stream_id.clone()), options).await?;
 		let settings = socket.settings();
@@ -102,7 +105,7 @@ impl Client {
 			addr = %self.addr,
 			resource = %self.resource,
 			mode = mode.as_str(),
-			encrypted = passphrase.is_some(),
+			encrypted = encryption.is_some(),
 			send_latency = ?settings.send_tsbpd_latency,
 			recv_latency = ?settings.recv_tsbpd_latency,
 			"SRT caller connected",
@@ -131,6 +134,7 @@ impl Mode {
 
 #[cfg(test)]
 mod tests {
+	use crate::Passphrase;
 	/// Build an origin producer, spawning its driver on the ambient runtime.
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
@@ -304,13 +308,13 @@ mod tests {
 					};
 					let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
 					import.ingest.linger = Duration::ZERO;
-					import.passphrase = Some(PASSPHRASE.parse().unwrap());
+					import.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
 					// Runs until the caller hangs up, which dropping its socket below does, and
 					// then fails for want of any media, which this test does not send.
 					publish.accept(import).await.ok();
 				},
 				async {
-					let called = client.call(Mode::Publish, Some(&passphrase)).await;
+					let called = client.call(Mode::Publish, Some(&Encryption::new(passphrase))).await;
 					called.map(drop)
 				},
 			)
