@@ -14,7 +14,7 @@ use std::task::{Poll, ready};
 use arrayvec::ArrayVec;
 use bytes::{Buf, Bytes, BytesMut};
 // Frame charges count locks inline. The standard mutex allocates separately on macOS.
-use crate::util::InlineMutex as Mutex;
+use kio::Mutex;
 
 #[cfg(feature = "unsafe")]
 mod segment;

@@ -2,52 +2,6 @@
 
 use std::{collections::VecDeque, task::Poll};
 
-/// An inline lock whose unwind-safety matches the old poisoning lock.
-///
-/// Lock users recover from poisoning, so an unwind cannot leave the lock
-/// unusable or change the invariants guarded by it. The transparent wrapper
-/// keeps parking-lot's inline storage and adds no allocation.
-#[repr(transparent)]
-pub(crate) struct InlineMutex<T>(parking_lot::Mutex<T>);
-
-impl<T> InlineMutex<T> {
-	pub(crate) fn new(value: T) -> Self {
-		Self(parking_lot::Mutex::new(value))
-	}
-	pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, T> {
-		self.0.lock()
-	}
-	pub(crate) fn get_mut(&mut self) -> &mut T {
-		self.0.get_mut()
-	}
-}
-
-impl<T: Default> Default for InlineMutex<T> {
-	fn default() -> Self {
-		Self::new(T::default())
-	}
-}
-
-impl<T> std::panic::UnwindSafe for InlineMutex<T> {}
-impl<T> std::panic::RefUnwindSafe for InlineMutex<T> {}
-
-// SAFETY: the wrapped lock is `Send` and `Sync` exactly when `T: Send`, as
-// `std::sync::Mutex` is. Stating it directly keeps the wrapper from adding
-// depth to every `Send` proof through frame and group storage.
-#[cfg(feature = "unsafe")]
-unsafe impl<T: Send> Send for InlineMutex<T> {}
-#[cfg(feature = "unsafe")]
-unsafe impl<T: Send> Sync for InlineMutex<T> {}
-
-#[cfg(test)]
-#[test]
-fn inline_mutex_has_no_storage_overhead() {
-	assert_eq!(
-		std::mem::size_of::<InlineMutex<()>>(),
-		std::mem::size_of::<parking_lot::Mutex<()>>()
-	);
-}
-
 mod by_id;
 mod cell;
 mod idle;

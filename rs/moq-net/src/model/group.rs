@@ -29,7 +29,6 @@ mod content;
 mod prefetch;
 use crate::cache;
 use crate::frame::{self, Cached, FrameBuf, Payload};
-use crate::util::InlineMutex;
 use crate::{
 	Timescale, stats, track,
 	util::{SendBox, SendCell},
@@ -200,7 +199,7 @@ enum Stored {
 
 /// A completed frame as a group stores it, with what egress needs beside it.
 pub(super) struct Entry {
-	owner: InlineMutex<Option<frame::Shared>>,
+	owner: kio::Mutex<Option<frame::Shared>>,
 	frame: Cached,
 	// The IETF object fields it arrived with, for a relay to forward.
 	fields: Option<Arc<super::object::Fields>>,
@@ -214,7 +213,7 @@ pub(super) struct Entry {
 impl Clone for Entry {
 	fn clone(&self) -> Self {
 		Self {
-			owner: InlineMutex::new(self.owner.lock().clone()),
+			owner: kio::Mutex::new(self.owner.lock().clone()),
 			frame: self.frame.clone(),
 			fields: self.fields.clone(),
 			inflated: self.inflated,
@@ -243,7 +242,7 @@ impl Entry {
 	/// A frame without object fields.
 	fn plain(frame: Cached, inflated: u64) -> Self {
 		Self {
-			owner: InlineMutex::new(None),
+			owner: kio::Mutex::new(None),
 			frame,
 			fields: None,
 			inflated,
@@ -661,7 +660,7 @@ struct Flate {
 }
 
 struct Release {
-	error: InlineMutex<Option<Error>>,
+	error: kio::Mutex<Option<Error>>,
 	bill: cache::Extra,
 }
 
@@ -669,7 +668,7 @@ impl Release {
 	fn new(bill: cache::Extra) -> Arc<Self> {
 		bill.add(Flate::RELEASE_HEAP);
 		Arc::new(Self {
-			error: InlineMutex::default(),
+			error: kio::Mutex::default(),
 			bill,
 		})
 	}
@@ -1002,7 +1001,7 @@ impl Inflate {
 				Ok(frame) => {
 					meter.inflated(frame.len() as u64);
 					let entry = Entry {
-						owner: InlineMutex::new(None),
+						owner: kio::Mutex::new(None),
 						frame: Cached {
 							payload: frame,
 							..slice.frame.clone()
@@ -3297,7 +3296,7 @@ impl Producer {
 		let owned = owner.is_some();
 		let fields = partial.and_then(|partial| partial.fields);
 		let mut entry = Entry {
-			owner: InlineMutex::new(owner),
+			owner: kio::Mutex::new(owner),
 			frame,
 			fields,
 			inflated,

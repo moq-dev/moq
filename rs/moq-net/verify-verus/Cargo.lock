@@ -263,6 +263,7 @@ dependencies = [
 name = "kio"
 version = "0.7.0"
 dependencies = [
+ "parking_lot",
  "crossbeam-epoch",
  "kio-macros",
  "libc",
@@ -330,7 +331,6 @@ dependencies = [
  "kio",
  "kixel-net",
  "num_enum",
- "parking_lot",
  "rand",
  "rangemap",
  "serde",

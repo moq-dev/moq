@@ -99,7 +99,7 @@ pub use kio_macros::{machine, wrapper};
 pub use bridge::Bridge;
 pub use channel::{Mut, Ref};
 pub use consumer::Consumer;
-pub use lock::{Lock, LockGuard};
+pub use lock::{Lock, LockGuard, Mutex, MutexGuard};
 pub use pending::Pending;
 pub use producer::{Producer, Unwanted};
 pub use queue::{PushError, Queue};
