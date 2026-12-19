@@ -87,7 +87,7 @@ pub enum TracksEvent {
 	/// relay's copy does on its moq-lite upstream's SYNCED. A copy of a moq-transport upstream
 	/// syncs at once with the tracks this hop already knows, since that upstream never signals a
 	/// complete list. Sent once by [`Tracks::poll_next`], and again after each
-	/// [`Self::Incomplete`] by [`Tracks::poll_next_update`].
+	/// [`Self::Incomplete`] by `Tracks::poll_next_update`.
 	Synced,
 	/// The inventory is no longer complete. Keep the listed tracks and apply
 	/// changes until [`Self::Synced`] confirms the reconciled inventory.
