@@ -72,13 +72,17 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Re
 	tracing::info!(%addr, %name, "RTMP listening (import)");
 	notify_ready();
 
-	loop {
-		match server.accept().await {
+	// Each session finishes its tracks once the ingest stops, so they are joined before returning.
+	let mut sessions = tokio::task::JoinSet::new();
+	while let Some(request) = crate::moq::until_stopped(&ingest.stop, server.accept()).await {
+		// Reaped as it goes, so a long-lived listener holds only its live sessions.
+		while sessions.try_join_next().is_some() {}
+		match request {
 			Request::Publish(publish) => {
 				let origin = origin.clone();
 				let name = name.clone();
 				let ingest = ingest.clone();
-				tokio::spawn(async move {
+				sessions.spawn(async move {
 					let mut import = Import::new(&origin, name.clone());
 					import.ingest = ingest;
 					if let Err(err) = publish.accept(import).await {
@@ -87,13 +91,15 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Re
 				});
 			}
 			Request::Play(play) => {
-				tokio::spawn(async move {
+				sessions.spawn(async move {
 					let _ = play.reject("this is an import listener; it does not serve plays").await;
 				});
 			}
 			_ => {}
 		}
 	}
+	sessions.join_all().await;
+	Ok(())
 }
 
 /// Serve RTMP plays of `name` from the Origin; reject publishes (export).
@@ -135,13 +141,17 @@ pub async fn listen_export(
 
 /// Dial a remote RTMP server and pull its play into the Origin under `target.name` (import).
 pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()> {
+	let stop = target.ingest.stop.clone();
 	let (connect, key) = parse_url(&url)?;
 	let name = moq_net::Path::new(&target.name)?;
 	// The stream key is the ingest credential, so log the URL without it instead.
 	tracing::info!(url = %connect.url, %name, "RTMP client pulling");
 	notify_ready();
 
-	let client = Client::connect(connect).await?;
+	let Some(client) = crate::moq::until_stopped(&stop, Client::connect(connect)).await else {
+		return Ok(());
+	};
+	let client = client?;
 	let mut pull = Pull::new(&key, &target.origin, name);
 	pull.ingest = target.ingest;
 	Ok(client.pull(pull).await?)

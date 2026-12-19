@@ -69,7 +69,7 @@ pub mod sync;
 
 pub use clock::Clock;
 pub use error::*;
-pub use ingest::Ingest;
+pub use ingest::{Ingest, Stop};
 pub use linger::Linger;
 pub use pace::Pacer;
 pub use source::{Binding, Source};

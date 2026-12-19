@@ -145,12 +145,16 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
-	while let Some(publish) = server.accept_publish(&name).await {
+	// Each session finishes its tracks once the ingest stops, so they are joined before returning.
+	let mut sessions = tokio::task::JoinSet::new();
+	while let Some(Some(publish)) = crate::moq::until_stopped(&ingest.stop, server.accept_publish(&name)).await {
+		// Reaped as it goes, so a long-lived listener holds only its live sessions.
+		while sessions.try_join_next().is_some() {}
 		let origin = origin.clone();
 		let name = name.clone();
 		let ingest = ingest.clone();
 		let passphrase = args.endpoint.passphrase.clone();
-		tokio::spawn(async move {
+		sessions.spawn(async move {
 			let mut import = Import::new(&origin, name.clone());
 			import.ingest = ingest;
 			import.program = program;
@@ -162,6 +166,7 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 			}
 		});
 	}
+	sessions.join_all().await;
 
 	Ok(())
 }
@@ -200,7 +205,11 @@ pub async fn listen_export(
 
 /// Dial a remote SRT server and pull its stream into the Origin under `target.name` (import).
 pub async fn connect_import(target: ImportTarget, url: Url, args: ImportArgs) -> anyhow::Result<()> {
-	let (addr, resource) = parse_url(&url).await?;
+	let stop = target.ingest.stop.clone();
+	let Some(parsed) = crate::moq::until_stopped(&stop, parse_url(&url)).await else {
+		return Ok(());
+	};
+	let (addr, resource) = parsed?;
 	let name = moq_net::Path::new(&target.name)?;
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pulling");
 	notify_ready();

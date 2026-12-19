@@ -496,7 +496,8 @@ impl Published {
 	///
 	/// Once the stream ends, the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
-	/// future ends the linger early. A socket or demux error, or a publisher past its
+	/// future ends the linger early. The ingest's [stop](moq_mux::Ingest::stop) ends the stream
+	/// there and skips the linger. A socket or demux error, or a publisher past its
 	/// [`Import::rate`] cap plus burst ([`Error::RateLimited`](crate::Error::RateLimited)),
 	/// closes the connection and the broadcast at once.
 	///
@@ -715,13 +716,15 @@ fn reject_log(request: Incoming, reason: Reject, peer: SocketAddr) {
 	}
 }
 
-/// Pump SRT payloads into the origin and keep the finished broadcast for its linger.
+/// Pump SRT payloads into the origin and keep the finished broadcast for its linger, unless
+/// the ingest's [stop](moq_mux::Ingest::stop) fires.
 ///
 /// A failed ingest, past its cap or with media that won't demux, aborts the connection rather
 /// than draining it, so a publisher that keeps sending can't hold the verdict back.
 pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) -> Result<()> {
 	let path = import.broadcast.clone();
 	let linger = import.ingest.linger;
+	let stop = import.ingest.stop.clone();
 	settled(socket.statistics(), import.wire.clone(), async move {
 		let publisher = match ingest(&mut socket, import).await {
 			Ok(publisher) => publisher,
@@ -733,14 +736,17 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 		drop(socket);
 		let publisher = publisher.finish(linger)?;
 		tracing::info!(%path, ?linger, "SRT ingest ended, serving the finished broadcast");
-		publisher.wait().await;
+		tokio::select! {
+			() = publisher.wait() => {}
+			() = stop.stopped() => {}
+		}
 		Ok(())
 	})
 	.await
 }
 
-/// Demux what the publisher sends into `import` until it ends the connection, failing past
-/// the cap or on media that won't demux.
+/// Demux what the publisher sends into `import` until it ends the connection or the ingest
+/// stops, failing past the cap or on media that won't demux.
 async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts::Publisher> {
 	let selection = import.selection()?;
 	let path = import.broadcast.as_str();
@@ -754,6 +760,7 @@ async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts
 				meter.set(cap, Instant::now());
 				continue;
 			}
+			() = import.ingest.stop.stopped() => return Ok(publisher),
 			next = socket.recv() => next,
 		};
 		let Some((sent, bytes)) = next else {

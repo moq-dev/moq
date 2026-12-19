@@ -35,3 +35,12 @@ pub fn notify_ready() {
 		let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 	}
 }
+
+/// Run `work` unless `stop` fires first, returning `None` then.
+pub async fn until_stopped<T>(stop: &moq_mux::Stop, work: impl std::future::Future<Output = T>) -> Option<T> {
+	tokio::select! {
+		biased;
+		() = stop.stopped() => None,
+		done = work => Some(done),
+	}
+}

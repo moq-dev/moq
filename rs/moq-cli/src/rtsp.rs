@@ -52,8 +52,17 @@ pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()
 			Err(Failure::Local(err)) => return Err(err),
 		}
 
+		// A stop ends the pull cleanly rather than redialing.
+		if target.ingest.stop.is_stopped() {
+			return Ok(());
+		}
 		tracing::info!(%url, ?backoff, "RTSP reconnecting");
-		kio::clock::sleep(backoff).await;
+		if crate::moq::until_stopped(&target.ingest.stop, kio::clock::sleep(backoff))
+			.await
+			.is_none()
+		{
+			return Ok(());
+		}
 		backoff = (backoff * 2).min(BACKOFF_MAX);
 	}
 }
@@ -103,6 +112,8 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 	let end = tokio::select! {
 		end = client.pull(route.broadcast(), &catalog) => end.map_err(Failure::Session),
 		err = announce => err.map_err(Failure::Local),
+		// Dropping the pull finishes its media tracks, so the catalog finishes below too.
+		() = target.ingest.stop.stopped() => Ok(moq_rtsp::End::Closed),
 	};
 	// Closed at once even after a clean end: the pull redials and publishes the next run under a
 	// new identity, so a run's end is not the content's, and a retained run's finished catalog

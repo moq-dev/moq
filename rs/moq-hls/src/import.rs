@@ -1038,7 +1038,8 @@ impl Import {
 	pub fn finish(mut self) -> Result<Finished> {
 		let mut failed = Vec::new();
 		for track in self.video.iter_mut().chain(self.audio.iter_mut()) {
-			if let Some(generation) = track.generation.take() {
+			if let Some(mut generation) = track.generation.take() {
+				generation.importer.truncate()?;
 				let finished = generation.importer.finish()?;
 				track.failed.extend_from_slice(finished.failed());
 				track.finished = Some(finished);
@@ -2151,6 +2152,27 @@ mod tests {
 		assert_eq!(snapshot.video.renditions.len(), 1);
 		assert_eq!(snapshot.audio.renditions.len(), 1);
 		assert_eq!(import.video[0].next_sequence, Some(2));
+	}
+
+	/// A cooperative stop may land in the middle of the current fMP4 fragment. The complete
+	/// fragments before it still finish the tracks and catalog cleanly.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_finishes_after_an_incomplete_fragment() {
+		let (init, fragments) = fmp4_parts(2);
+		let partial = &fragments[1][..fragments[1].len() - 1];
+		let mut resource = init.clone();
+		resource.extend_from_slice(&fragments[0]);
+		resource.extend_from_slice(partial);
+		let first = init.len();
+		let second = first + fragments[0].len();
+		let playlist = format!(
+			"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"{first}@0\"\n#EXTINF:1,\n#EXT-X-BYTERANGE:{}@{first}\nmedia.mp4\n#EXTINF:1,\n#EXT-X-BYTERANGE:{}@{second}\nmedia.mp4\n",
+			fragments[0].len(),
+			partial.len(),
+		);
+		let (mut import, _) = write_import(&temp_dir(), &resource, &playlist);
+		import.init().await.unwrap();
+		assert!(import.finish().is_ok());
 	}
 
 	/// One file holding the fixture's init and four complete fragments, and a playlist

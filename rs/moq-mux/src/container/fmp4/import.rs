@@ -481,6 +481,22 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(())
 	}
 
+	/// Discard an unfinished fragment so the import can finish at the last complete fragment.
+	///
+	/// This is intended for cooperative stops of segmented sources. Bytes already committed to
+	/// complete samples remain published, while a sample or box still arriving is abandoned.
+	pub fn truncate(&mut self) -> Result<()> {
+		self.input.check()?;
+		if let Some(Body::Media(mdat)) = &mut self.body {
+			mdat.abort(&mut self.tracks);
+		}
+		self.body = None;
+		self.buffer.clear();
+		self.moof = None;
+		self.moof_span = 0;
+		Ok(())
+	}
+
 	/// Shift this input's timestamps through `timebase`, a timestamp base of the catalog `reserved`
 	/// belongs to, instead of a fresh one: importers of one source share its offset.
 	///
