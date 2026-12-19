@@ -93,10 +93,10 @@ fn merge(target: Value, patch: Value) -> Value {
 	};
 	for (name, value) in patch {
 		if value.is_null() {
-			target.remove(&name);
+			target.retain(|k, _| k != &name);
 		} else {
-			let merged = merge(target.remove(&name).unwrap_or(Value::Null), value);
-			target.insert(name, merged);
+			let slot = target.entry(name).or_insert(Value::Null);
+			*slot = merge(slot.take(), value);
 		}
 	}
 	Value::Object(target)

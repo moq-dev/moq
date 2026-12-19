@@ -20,6 +20,10 @@ disallowed-methods = [
     { path = "tokio::time::interval", reason = "use the ambient clock: kio::clock::interval()", allow-invalid = true },
     { path = "tokio::time::interval_at", reason = "use the ambient clock: kio::clock::interval_at()", allow-invalid = true },
     { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99, use try_update instead" },
+    { path = "serde_json::Map::remove", reason = "serde_json/preserve_order makes remove swap-remove and reorder sibling keys; use Map::retain instead (shift_remove is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::Map::remove_entry", reason = "serde_json/preserve_order makes remove_entry swap-remove and reorder sibling keys; use Map::retain instead (shift_remove_entry is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::map::OccupiedEntry::remove", reason = "serde_json/preserve_order makes remove swap-remove and reorder sibling keys; use Map::retain instead (shift_remove is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::map::OccupiedEntry::remove_entry", reason = "serde_json/preserve_order makes remove_entry swap-remove and reorder sibling keys; use Map::retain instead (shift_remove_entry is preserve_order-only)", allow-invalid = true },
 ]
 
 disallowed-types = [

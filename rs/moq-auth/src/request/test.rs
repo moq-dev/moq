@@ -45,7 +45,7 @@ fn malformed_transports_are_refused() {
 		assert!(serde_json::from_value::<Request>(json).is_err());
 	}
 	let mut json = serde_json::to_value(request()).unwrap();
-	json.as_object_mut().unwrap().remove("transport");
+	json.as_object_mut().unwrap().retain(|k, _| k != "transport");
 	assert!(serde_json::from_value::<Request>(json).is_err());
 }
 
@@ -241,7 +241,7 @@ fn an_embedded_session_carries_its_verified_identity() {
 
 	// A relay that predates the field sends none.
 	let mut json = serde_json::to_value(&request).unwrap();
-	json.as_object_mut().unwrap().remove("identity");
+	json.as_object_mut().unwrap().retain(|k, _| k != "identity");
 	assert_eq!(serde_json::from_value::<Request>(json).unwrap().identity, None);
 }
 
@@ -267,7 +267,7 @@ fn a_forbidden_end_carries_the_refusal_detail() {
 
 	// A relay that predates the field sends none.
 	let mut json = serde_json::to_value(&request).unwrap();
-	json.as_object_mut().unwrap().remove("detail");
+	json.as_object_mut().unwrap().retain(|k, _| k != "detail");
 	assert_eq!(serde_json::from_value::<Request>(json).unwrap().detail, None);
 }
 

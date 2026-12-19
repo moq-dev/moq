@@ -1764,8 +1764,7 @@ mod test {
 		type Extra = serde_json::Map<String, serde_json::Value>;
 		let raw = include_str!("../fixtures/catalog-names.json");
 		let mut expected: Extra = serde_json::from_str(raw).unwrap();
-		expected.remove("version");
-		expected.remove("tracks");
+		expected.retain(|k, _| k != "version" && k != "tracks");
 		let catalog = Catalog::<Extra>::from_str(raw).unwrap();
 		assert_eq!(catalog.ext, expected);
 		let wire: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();

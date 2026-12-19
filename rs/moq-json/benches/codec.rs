@@ -118,7 +118,7 @@ fn merge_owned(target: &mut Value, patch: Value) {
 	let map = target.as_object_mut().unwrap();
 	for (key, value) in patch {
 		if value.is_null() {
-			map.remove(&key);
+			map.retain(|k, _| k != &key);
 		} else {
 			merge_owned(map.entry(key).or_insert(Value::Null), value);
 		}

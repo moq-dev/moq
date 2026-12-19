@@ -546,7 +546,7 @@ mod test {
 					.into_iter()
 					.map(|(key, value, remove, reset)| {
 						if remove {
-							current.remove(&key);
+							current.retain(|k, _| k != &key);
 						} else {
 							current.insert(key, value);
 						}
