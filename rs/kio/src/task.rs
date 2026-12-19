@@ -320,11 +320,6 @@ impl Wake for SlotWaker {
 }
 
 impl<T> Tasks<T> {
-	/// Whether a child or push has woken this set since its last poll.
-	pub fn is_woken(&self) -> bool {
-		self.shared.pending.load(Ordering::Acquire)
-	}
-
 	/// Create an empty set.
 	pub fn new() -> Self {
 		Self {
