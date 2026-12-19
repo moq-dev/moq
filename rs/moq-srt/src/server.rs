@@ -589,7 +589,6 @@ pub struct Played {
 	encrypted: bool,
 }
 
-#[expect(deprecated, reason = "retain the 0.22 compatibility fields until 0.23")]
 impl Played {
 	/// Resolve the [`Export`]'s broadcast in its subscriber and stream its MPEG-TS
 	/// down to the caller until either side ends.
