@@ -70,9 +70,9 @@ On moq-lite-07, a broadcast lists each track its publisher creates with its
 fixed properties, a synced mark, then changes. Subscribe separately for data.
 Tracks served only on request and paths under a prefix claim have no listing.
 A relay syncs when its upstream does. If you need a complete inventory, read
-with `next_update()` in Rust or `nextUpdate()` in JavaScript. On `incomplete`,
-keep applying changes and wait for the next synced mark. Every intervening
-hop must support track resync to report that gap. A moq-transport upstream
+with `next()` in Rust or the `broadcast.tracks()` async iterator in JavaScript.
+Apply each change as it arrives. Every intervening hop must support track
+resync to report an upstream gap. A moq-transport upstream
 never signals completeness, so a relay syncs with just the tracks it knows.
 
 Each route carries the chain of relay identities it passed through, which is

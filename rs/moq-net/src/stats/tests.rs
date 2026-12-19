@@ -390,6 +390,19 @@ fn default_tier_has_empty_label() {
 	assert_eq!(tier.to_string(), "");
 }
 
+#[test]
+fn traffic_add_includes_datagrams() {
+	let mut total = Traffic {
+		datagrams: u64::MAX - 1,
+		..Default::default()
+	};
+	total.add(Traffic {
+		datagrams: 2,
+		..Default::default()
+	});
+	assert_eq!(total.datagrams, u64::MAX);
+}
+
 /// Counters for `(path, tier)`, creating the tier slot if absent.
 fn tier_counters(stats: &Registry, path: &str, tier: &Tier) -> Arc<TierCounters> {
 	stats

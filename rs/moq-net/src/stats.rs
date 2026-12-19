@@ -695,6 +695,7 @@ impl Traffic {
 		self.bytes = self.bytes.saturating_add(other.bytes);
 		self.frames = self.frames.saturating_add(other.frames);
 		self.groups = self.groups.saturating_add(other.groups);
+		self.datagrams = self.datagrams.saturating_add(other.datagrams);
 		self.inflated = self.inflated.saturating_add(other.inflated);
 		self.stale.add(other.stale);
 		self.lag.add(&other.lag);

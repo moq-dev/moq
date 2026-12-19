@@ -32,8 +32,8 @@ async fn next(tracks: &mut moq_net::broadcast::Tracks) -> String {
 	describe(tracks.next()).await
 }
 
-async fn update(tracks: &mut moq_net::broadcast::Tracks) -> String {
-	describe(tracks.next_update()).await
+async fn next_complete(tracks: &mut moq_net::broadcast::Tracks) -> String {
+	describe(tracks.next()).await
 }
 
 async fn describe(read: impl Future<Output = Result<Option<TracksEvent>, moq_net::Error>>) -> String {
@@ -46,7 +46,6 @@ async fn describe(read: impl Future<Output = Result<Option<TracksEvent>, moq_net
 		Ok(Some(TracksEvent::Added { name, info, .. })) => format!("+{}", named(info.kind(), &name)),
 		Ok(Some(TracksEvent::Removed { kind, name, .. })) => format!("-{}", named(kind, &name)),
 		Ok(Some(TracksEvent::Finished { kind, name, .. })) => format!("~{}", named(kind, &name)),
-		Ok(Some(TracksEvent::Incomplete)) => "incomplete".into(),
 		Ok(Some(TracksEvent::Synced)) => "synced".into(),
 		Ok(Some(event)) => panic!("unexpected event {event:?}"),
 		Ok(None) => "end".into(),
@@ -443,20 +442,18 @@ async fn a_listing_survives_an_unroutable_primary_then_link_loss() {
 	let _downstream = link(lite07(), &relay, &subscriber).await;
 	settle().await;
 	let mut listing = resolve(&subscriber).await.tracks().unwrap();
-	assert_eq!(update(&mut listing).await, "+a");
-	assert_eq!(update(&mut listing).await, "synced");
+	assert_eq!(next_complete(&mut listing).await, "+a");
+	assert_eq!(next_complete(&mut listing).await, "synced");
 
 	lister.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	settle().await;
-	assert_eq!(update(&mut listing).await, "incomplete");
 	upstream
 		.server
 		.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
-	assert_eq!(update(&mut listing).await, "+b");
-	assert_eq!(update(&mut listing).await, "-a");
-	assert_eq!(update(&mut listing).await, "synced");
+	assert_eq!(next_complete(&mut listing).await, "+b");
+	assert_eq!(next_complete(&mut listing).await, "-a");
 	let _c = second.broadcast().create_track("c", None).unwrap();
-	assert_eq!(update(&mut listing).await, "+c");
+	assert_eq!(next_complete(&mut listing).await, "+c");
 }
 
 /// Losing a listing need not withdraw its route. The same readers must learn
@@ -479,31 +476,20 @@ async fn parked_listing_recovers_across_two_hops() {
 		resolve(&subscriber).await.tracks().unwrap(),
 	];
 	for reader in &mut readers {
-		assert_eq!(update(reader).await, "synced");
+		assert_eq!(next_complete(reader).await, "synced");
 	}
 	let mut legacy = resolve(&subscriber).await.tracks().unwrap();
 	assert_eq!(next(&mut legacy).await, "synced");
 
 	lister.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	settle().await;
-	for reader in &mut readers {
-		assert_eq!(update(reader).await, "incomplete");
-	}
 	assert!(legacy.poll_next(&kio::Waiter::noop()).is_pending());
 	let _late = source.broadcast().create_track("late", None).unwrap();
 	settle().await;
-	for reader in &mut readers {
-		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
-	}
 
 	source.set_cost(2).unwrap();
 	for reader in &mut readers {
-		assert_eq!(update(reader).await, "+late");
-		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
-	}
-	lister.synced();
-	for reader in &mut readers {
-		assert_eq!(update(reader).await, "synced");
+		assert_eq!(next_complete(reader).await, "+late");
 	}
 	assert_eq!(next(&mut legacy).await, "+late");
 	assert!(legacy.poll_next(&kio::Waiter::noop()).is_pending());
