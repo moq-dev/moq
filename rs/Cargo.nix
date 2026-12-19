@@ -16328,6 +16328,10 @@ rec {
             features = [ "std" ];
           }
           {
+            name = "siphasher";
+            packageId = "siphasher";
+          }
+          {
             name = "slab";
             packageId = "slab";
           }

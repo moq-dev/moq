@@ -179,8 +179,8 @@ address a second later. `idle` crashes silently with the default per-process
 reset key, so clients wait out their idle timeout; `close` closes every connection
 on the way down, so the fleet learns at once and only redial jitter spreads the
 herd, while redials landing in the outage wait on QUIC's handshake retransmission.
-A shared `listen.reset.secret` is not swept, since a restarted relay reissues
-connection IDs at random ([#12353](https://github.com/moq-dev/moq/issues/12353)).
+Shared `listen.reset.secret` restart behavior is covered by the reset-secret integration tests.
+This benchmark keeps its reconnect sweep on the default per-process reset key.
 A call ends once the new relay serves every client's broadcast at once, and
 reports, in simulated time, `detect_ms` (crash to the last client noticing),
 `recovery_ms` (the longest any client took from noticing to serving again),

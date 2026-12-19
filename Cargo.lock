@@ -3813,6 +3813,7 @@ dependencies = [
  "rind-rustls",
  "rustc-hash 2.1.5",
  "rustls",
+ "siphasher",
  "slab",
  "swole",
  "thiserror 2.0.21",

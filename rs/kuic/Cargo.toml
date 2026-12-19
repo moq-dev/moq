@@ -63,6 +63,7 @@ rustc-hash = { workspace = true }
 # 0.23.47 added `read_hs_in_space`, which refuses a handshake message split across spaces
 # (0.23.33 added the per-path packet key methods RFC 10069 multipath seals with).
 rustls = { version = "0.23.47", default-features = false, features = ["std"] }
+siphasher = { workspace = true }
 slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { version = "1.1", features = ["alloc"] }

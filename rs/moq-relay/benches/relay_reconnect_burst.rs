@@ -20,9 +20,8 @@
 //!   land in the outage wait on QUIC's handshake retransmission, which this exercises too, and
 //!   `recovery_ms` includes the outage.
 //!
-//! A shared `listen.reset.secret` is not swept: its restarted relay reissues connection IDs clients
-//! still use, leaving those clients to their idle timeout
-//! (<https://github.com/moq-dev/moq/issues/12353>).
+//! Shared `listen.reset.secret` restart behavior is covered by the reset-secret integration tests.
+//! This benchmark keeps its reconnect sweep on the default per-process reset key.
 //!
 //! Besides swole's own measures, each call reports in simulated time:
 //!

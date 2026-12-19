@@ -221,6 +221,7 @@ send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"
+siphasher = "1.0.5"
 slab = "0.4.12"
 socket2 = "0.6"
 # default-features off drops str0m's aws-lc-rs crypto provider; rind-str0m supplies rind's.
