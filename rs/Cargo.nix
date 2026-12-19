@@ -23110,7 +23110,10 @@ rec {
             "objc2-core-video/CVMetalTextureCache"
             "objc2-core-video/objc2-metal"
           ];
-          "v4l2" = [ "dep:kodecs-v4l" ];
+          "v4l2" = [
+            "dep:kodecs-v4l"
+            "dep:libloading"
+          ];
           "vaapi" = [ "dep:kodecs-vaapi" ];
           "vpx" = [ "dep:libvpx-native-sys" ];
           "vulkan-video" = [
