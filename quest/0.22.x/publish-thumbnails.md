@@ -12,7 +12,7 @@ Decided 2026-12-17 (maintainer, `/quest-import` of [moq-dev/moq#12290](https://g
 - ✅ Plan `@moq/publish` (camera and screen) plus `moq` CLI publish paths that already hold raw/decoded video frames (`import capture` and `transcode`) (rejected: `@moq/publish`-only, adding keyframe decoding to passthrough `moq import`, Close).
 - ✅ On by default (opt-out, e.g. `thumbnail: false` / `--no-thumbnail`), on-demand JPEG (~320px preserving aspect ratio, ~5 s interval) with zero encode cost unless a viewer subscribes (rejected: opt-in).
 
-`rs/moq-video/src/thumbnail.rs` already implements `moq_video::thumbnail::Producer` and `rs/hang/src/thumbnail.rs` implements `hang::thumbnail::Consumer`. The `#12268` JS preview surface (`@moq/hang` `Thumbnail.Consumer`, `@moq/watch` `Thumbnail`, and `watch.html` idle stills) is reverted by [cleanup-thumbnails](/quest/0.22.0/cleanup-thumbnails.md) and re-landed by [watch-thumbnail-preview](/quest/0.22.x/watch-thumbnail-preview.md), which requires this quest first.
+`rs/moq-video/src/thumbnail.rs` already implements `moq_video::thumbnail::Producer` and `rs/hang/src/thumbnail.rs` implements `hang::thumbnail::Consumer`. The `#12268` JS preview surface (`@moq/hang` `Thumbnail.Consumer`, `@moq/watch` `Thumbnail`, and `watch.html` idle stills) is reverted by cleanup-thumbnails and re-landed by [watch-thumbnail-preview](/quest/0.22.x/watch-thumbnail-preview.md), which requires this quest first.
 
 Implementation guidance:
 - **`@moq/publish` (`js/publish/src/`)**:
