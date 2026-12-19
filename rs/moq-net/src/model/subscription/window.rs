@@ -1389,6 +1389,11 @@ impl Window {
 		})
 	}
 
+	/// Whether any span is still looking up `time`.
+	pub fn looking_up(&self, time: u64) -> bool {
+		self.looking.range((time, 0)..=(time, u64::MAX)).next().is_some()
+	}
+
 	/// A live group arrived while a lookup was out. Keep asking if an intervening gap
 	/// could still hold a closer group.
 	pub fn found_live(&mut self, time: u64, start: u64, holdings: &impl Holdings) -> bool {

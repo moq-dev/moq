@@ -11,7 +11,7 @@
 //! reader wanting other frames of a group asks a fill of its own.
 
 use std::{
-	collections::{BTreeMap, HashMap, VecDeque, btree_map},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map},
 	ops,
 	sync::{
 		Arc,
@@ -54,6 +54,9 @@ pub(in crate::model) struct FillState {
 	// The fill each unresolved key waits on, so a second reader joins it rather than
 	// asking again.
 	covers: RangeMap<u64, u64>,
+	// Fills that still owe a key without a route in `covers`, as group boundaries and fill ids.
+	// The values remain ranges, so a wide fill does not expand into one entry per group.
+	unrouted: BTreeMap<u64, BTreeSet<u64>>,
 }
 
 /// Whether a track's [`Requests`](super::Requests) handlers serve its fills; each step replaces
@@ -733,7 +736,10 @@ impl FillState {
 	/// Whether no fill is pending, queued or taken.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn is_empty(&self) -> bool {
-		self.pending.is_empty() && self.queue.is_empty() && self.covers.is_empty()
+		self.pending.is_empty()
+			&& self.queue.is_empty()
+			&& self.covers.is_empty()
+			&& self.unrouted.values().all(BTreeSet::is_empty)
 	}
 
 	/// Join every fill covering `ask`, queueing a new one for each run none covers. Returns
@@ -786,6 +792,7 @@ impl FillState {
 				}
 				groups.start += 1;
 			}
+			let mut displaced = None;
 			let pending = self.pending.get_mut(&id).expect("a covered key names a pending fill");
 			if !groups.is_empty() && groups.end == pending.end {
 				let end = if groups.end == ask.end { ask.frame_end } else { None };
@@ -794,12 +801,17 @@ impl FillState {
 						pending.frame_end = end;
 					} else {
 						// The source already saw the cap: the missing suffix asks for its own copy.
-						gaps.push((groups.end - 1..groups.end, true));
+						let split = groups.end - 1..groups.end;
+						displaced = Some(split.clone());
+						gaps.push((split, true));
 						groups.end -= 1;
 					}
 				}
 			}
 			if groups.is_empty() {
+				if let Some(groups) = displaced {
+					self.mark_unrouted(id, groups);
+				}
 				continue;
 			}
 			pending.want(groups.clone());
@@ -819,6 +831,9 @@ impl FillState {
 				front: false,
 				alone,
 			});
+			if let Some(groups) = displaced {
+				self.mark_unrouted(id, groups);
+			}
 		}
 		// Queued in the reader's order, so a descending reader's newest fragment goes first.
 		gaps.sort_unstable_by_key(|(gap, _)| gap.start);
@@ -856,6 +871,9 @@ impl FillState {
 			if routes {
 				self.covers.insert(groups.clone(), id);
 			}
+			if !routes {
+				self.mark_unrouted(id, groups.clone());
+			}
 			self.pending.insert(
 				id,
 				Pending {
@@ -884,20 +902,91 @@ impl FillState {
 	/// routed for it. A taken fill must also reach `frame_end`, since its source already saw
 	/// its cap.
 	fn asking_from(&self, key: u64, frame: u64, frame_end: Option<u64>) -> Option<u64> {
-		self.pending.iter().find_map(|(id, pending)| {
-			let fits = !pending.flight
-				&& pending.floor.is_none()
-				&& (pending.start.group..pending.end).contains(&key)
-				&& pending.start.frame_in(key) == frame
-				&& pending.wants.contains_key(&key)
-				&& (pending.queued
-					|| key + 1 != pending.end
-					|| pending
-						.frame_end
-						.is_none_or(|cap| frame_end.is_some_and(|end| end <= cap)))
-				&& !pending.result.read().resolved.contains(&key);
-			fits.then_some(*id)
-		})
+		let ids = self.unrouted.range(..=key).next_back()?.1;
+		ids.iter()
+			.filter_map(|id| self.pending.get(id).map(|pending| (id, pending)))
+			.find_map(|(id, pending)| {
+				let fits = !pending.flight
+					&& pending.floor.is_none()
+					&& (pending.start.group..pending.end).contains(&key)
+					&& pending.start.frame_in(key) == frame
+					&& pending.wants.contains_key(&key)
+					&& (pending.queued
+						|| key + 1 != pending.end
+						|| pending
+							.frame_end
+							.is_none_or(|cap| frame_end.is_some_and(|end| end <= cap)))
+					&& !pending.result.read().resolved.contains(&key);
+				fits.then_some(*id)
+			})
+	}
+
+	fn mark_unrouted(&mut self, id: u64, groups: ops::Range<u64>) {
+		if groups.is_empty() {
+			return;
+		}
+		self.unrouted_boundary(groups.start);
+		self.unrouted_boundary(groups.end);
+		for ids in self.unrouted.range_mut(groups.start..groups.end).map(|(_, ids)| ids) {
+			ids.insert(id);
+		}
+		self.normalize_unrouted(groups);
+	}
+
+	fn clear_unrouted(&mut self, id: u64, groups: ops::Range<u64>) {
+		if groups.is_empty() {
+			return;
+		}
+		self.unrouted_boundary(groups.start);
+		self.unrouted_boundary(groups.end);
+		for ids in self.unrouted.range_mut(groups.start..groups.end).map(|(_, ids)| ids) {
+			ids.remove(&id);
+		}
+		self.normalize_unrouted(groups);
+	}
+
+	fn unrouted_boundary(&mut self, group: u64) {
+		if self.unrouted.contains_key(&group) {
+			return;
+		}
+		let ids = self
+			.unrouted
+			.range(..group)
+			.next_back()
+			.map_or_else(BTreeSet::new, |(_, ids)| ids.clone());
+		self.unrouted.insert(group, ids);
+	}
+
+	fn normalize_unrouted(&mut self, range: ops::Range<u64>) {
+		let mut keys: Vec<u64> = self
+			.unrouted
+			.range(range.start..)
+			.take_while(|(group, _)| **group <= range.end)
+			.map(|(group, _)| *group)
+			.collect();
+		if let Some(after) = range.end.checked_add(1)
+			&& let Some((&group, _)) = self.unrouted.range(after..).next()
+		{
+			keys.push(group);
+		}
+		let mut previous = self
+			.unrouted
+			.range(..range.start)
+			.next_back()
+			.map(|(_, ids)| ids.clone());
+		for group in keys {
+			let Some(ids) = self.unrouted.get(&group).cloned() else {
+				continue;
+			};
+			if previous.as_ref().is_some_and(|previous| *previous == ids) {
+				self.unrouted.remove(&group);
+			} else {
+				previous = Some(ids);
+			}
+		}
+		if self.unrouted.values().all(BTreeSet::is_empty) {
+			self.unrouted.clear();
+		}
 	}
 
 	/// Join or queue a flight of group `key` from `frame`: a fill answered with a copy
@@ -1071,6 +1160,7 @@ impl FillState {
 			for range in self.routed(id, &run) {
 				self.covers.remove(range);
 			}
+			self.clear_unrouted(id, run);
 		}
 	}
 
@@ -1146,11 +1236,15 @@ impl FillState {
 		let Some(pending) = self.pending.remove(&id) else {
 			return;
 		};
+		self.clear_unrouted(id, pending.start.group..pending.end);
 		for range in self.routed(id, &(pending.start.group..pending.end)) {
 			self.covers.remove(range);
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 /// The pieces of `gap` once `skip` is taken out of it.
 fn without(gap: ops::Range<u64>, skip: Option<u64>) -> impl Iterator<Item = ops::Range<u64>> {
@@ -1168,6 +1262,25 @@ fn uncover(fills: &kio::Shared<FillState>, id: u64, groups: ops::Range<u64>) {
 	let routed = fills.routed(id, &groups);
 	for range in routed {
 		fills.covers.remove(range);
+	}
+	fills.clear_unrouted(id, groups.clone());
+	let wanted = fills.pending.get(&id).map(|pending| {
+		let outcome = pending.result.read();
+		pending
+			.wants
+			.overlapping(&groups)
+			.flat_map(|(run, _)| {
+				outcome
+					.resolved
+					.gaps(&(run.start.max(groups.start)..run.end.min(groups.end)))
+					.collect::<Vec<_>>()
+			})
+			.collect::<Vec<_>>()
+	});
+	if let Some(wanted) = wanted {
+		for run in wanted {
+			fills.mark_unrouted(id, run);
+		}
 	}
 }
 
@@ -2097,6 +2210,7 @@ impl Inner {
 			for range in fills.routed(self.id, groups) {
 				fills.covers.remove(range);
 			}
+			fills.clear_unrouted(self.id, groups.clone());
 		}
 		!alone.is_empty()
 	}

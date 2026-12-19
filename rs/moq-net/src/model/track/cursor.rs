@@ -3203,7 +3203,7 @@ impl Cursor {
 			}
 			let state = self.state.read();
 			*moved |= self.filter.window.found(lookup.time, found, &*state);
-			again |= self.filter.window.lookups().any(|(time, _)| time == lookup.time);
+			again |= self.filter.window.looking_up(lookup.time);
 		}
 		again
 	}
