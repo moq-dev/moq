@@ -6412,7 +6412,7 @@ async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
 		.unwrap();
 		bytes
 	};
-	for parked in [false, true] {
+	for parked in [true, false] {
 		let session = crate::lite::test_transport::ScriptedSession::eof(Vec::new()).with_incoming_unis(vec![group(5)]);
 		session.close(crate::lite::test_transport::Close::Evicted);
 		let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
