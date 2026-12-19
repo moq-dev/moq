@@ -1550,6 +1550,7 @@ async fn passthrough_reanchors_after_an_encoder_pause() {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn passthrough_rejects_program_selection_before_dialing() {
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
@@ -1724,6 +1725,7 @@ async fn verdict(ingest: tokio::task::JoinHandle<Result<()>>, caller: &mut Conne
 /// publisher that never hears the shutdown and keeps sending: past its cap, or refused by its
 /// import after the handshake admitted it.
 #[tokio::test]
+#[expect(deprecated, reason = "exercise the 0.22 compatibility field")]
 async fn a_failed_ingest_ends_its_session_whatever_the_publisher_does() {
 	let cap = moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_bps(400_000))
 		.with_burst(Duration::from_millis(100));
