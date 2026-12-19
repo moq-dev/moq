@@ -580,6 +580,36 @@ it("keeps pending timestamps across timing toggles without resetting playback", 
 	}
 });
 
+it("omits timing for a reused timestamp after pending frame eviction", async () => {
+	const feeds = new Feeds();
+	const timestamps = Array.from({ length: 257 }, (_, i) => 1000 + i);
+	const playback = await guardedPlayback("legacy", [], timestamps, false, 0, { feeds, measureTiming: true });
+	try {
+		// Keep the first picture in the codec beyond the 256-entry tracking limit.
+		for (const timestamp of timestamps) feeds.push(0, sample(0n, timestamp));
+		await waitFor(
+			() => playback.submitted.length,
+			(count) => count === timestamps.length,
+		);
+		playback.owed.add(1000);
+		feeds.push(0, sample(0n, 1000.5));
+		await waitFor(
+			() => playback.submitted.length,
+			(count) => count === timestamps.length + 1,
+		);
+		playback.releaseOne();
+		await waitFor(playback.decoder.out.frame, (frame) => frame?.timestamp === 1000);
+		expect(playback.decoder.out.frameTiming.peek()).toBeUndefined();
+		playback.release();
+		feeds.push(0, sample(0n, 2000));
+		await waitFor(playback.decoder.out.frame, (frame) => frame?.timestamp === 2000);
+		expect(playback.decoder.out.frameTiming.peek()?.timestamp.asMicros()).toBe(2000);
+		expect(playback.resets).toBe(0);
+	} finally {
+		playback.close();
+	}
+});
+
 it("keeps frame timing when WebCodecs truncates fractional microseconds", async () => {
 	const feeds = new Feeds();
 	const playback = await guardedPlayback("legacy", [], [], false, 0, { feeds, measureTiming: true });

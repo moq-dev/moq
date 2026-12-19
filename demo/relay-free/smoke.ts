@@ -134,6 +134,17 @@ try {
 		console.log(`WASD, arrow keys, and mouse round trips passed. Latest input-to-canvas ${latency}`);
 		await page.close();
 
+		const blocked = await browser.newPage();
+		const remote = new URL(viewerUrl);
+		remote.searchParams.set("producer", "http://127.0.0.1.example.invalid:4444");
+		await blocked.goto(remote.href);
+		assert.equal(
+			await blocked.locator("#status").textContent(),
+			"The producer must use http://127.0.0.1 with an optional port.",
+		);
+		await blocked.close();
+		console.log("Viewer rejects a remote producer override.");
+
 		const unsupported = await browser.newPage();
 		await unsupported.addInitScript(() => {
 			VideoDecoder.isConfigSupported = async (config) => ({ supported: false, config });

@@ -764,6 +764,8 @@ class Rendition {
 	#submitted?: Duration;
 	// The codec can still emit pictures submitted before timing was enabled.
 	readonly #pendingTimestamps = new Map<number, "unique" | "ambiguous">();
+	// An evicted picture may still arrive. Omit timing for new submissions at or below this timestamp.
+	#evictedThrough?: number;
 	#decodeTiming?: Map<number, Pick<FrameTiming, "arrived" | "submitted">>;
 	// The group the publisher declared the media ends with. It stays in force through holes until a
 	// later group starts a new timeline.
@@ -987,8 +989,7 @@ class Rendition {
 			},
 		});
 		effect.cleanup(() => {
-			this.#pendingTimestamps.clear();
-			this.#decodeTiming?.clear();
+			this.#clearTiming();
 			if (decoder.state !== "closed") decoder.close();
 		});
 
@@ -1282,9 +1283,14 @@ class Rendition {
 		// A closed decoder throws on reset.
 		if (!frame.keyframe || decoder.state === "closed") return;
 		decoder.reset();
-		this.#pendingTimestamps.clear();
-		this.#decodeTiming?.clear();
+		this.#clearTiming();
 		this.#configure(decoder);
+	}
+
+	#clearTiming(): void {
+		this.#pendingTimestamps.clear();
+		this.#evictedThrough = undefined;
+		this.#decodeTiming?.clear();
 	}
 
 	// Feed `frame` to the codec, noting the newest timestamp it holds, and whether it shows from the start.
@@ -1292,17 +1298,20 @@ class Rendition {
 		this.#submitted = this.#submitted?.max(frame.timestamp) ?? frame.timestamp;
 		// Key timing entries by the integer timestamp WebCodecs returns.
 		const timestamp = Math.trunc(frame.timestamp.asMicros());
-		// A dropped or reordered duplicate makes the timestamp ambiguous until reset or eviction.
+		// A dropped or reordered duplicate makes the timestamp ambiguous until the codec resets.
 		if (this.#pendingTimestamps.has(timestamp)) {
 			this.#pendingTimestamps.set(timestamp, "ambiguous");
 			this.#decodeTiming?.delete(timestamp);
-		} else {
+		} else if (this.#evictedThrough === undefined || timestamp > this.#evictedThrough) {
 			this.#pendingTimestamps.set(timestamp, "unique");
 			this.#decodeTiming?.set(timestamp, { arrived: frame.arrival, submitted: now() });
 		}
 		if (this.#pendingTimestamps.size > 256) {
 			const oldest = this.#pendingTimestamps.keys().next();
 			if (!oldest.done) {
+				if (this.#evictedThrough === undefined || oldest.value > this.#evictedThrough) {
+					this.#evictedThrough = oldest.value;
+				}
 				this.#pendingTimestamps.delete(oldest.value);
 				this.#decodeTiming?.delete(oldest.value);
 			}

@@ -51,6 +51,10 @@ async function main() {
 	const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
 	if (!context) throw new Error("Canvas 2D is unavailable");
 	const url = new URL(new URLSearchParams(location.search).get("producer") ?? "http://127.0.0.1:4444");
+	// The smoke test varies the port. Keep controls on the Rust producer's loopback address.
+	if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.href !== `${url.origin}/`) {
+		throw new Error("The producer must use http://127.0.0.1 with an optional port.");
+	}
 	const outgoing = new Moq.Origin.Producer();
 	const incoming = new Moq.Origin.Producer();
 	const route = outgoing.route(Moq.Path.from("viewer/relay-free"));
