@@ -429,7 +429,6 @@ async fn unknown_control_types_reset_only_their_stream() {
 		(Version::Lite03, lite::ControlType::Fetch as u8),
 		(Version::Lite04, lite::ControlType::Fetch as u8),
 		(Version::Lite07, lite::ControlType::Fetch as u8),
-		(Version::Lite08, lite::ControlType::Fetch as u8),
 		(Version::Lite02, lite::ControlType::Probe as u8),
 		(Version::Lite03, lite::ControlType::Goaway as u8),
 		(Version::Lite04, lite::ControlType::Track as u8),

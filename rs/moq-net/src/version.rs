@@ -6,9 +6,8 @@ use crate::{coding, ietf, lite};
 /// ALPN strings for supported versions, most-preferred first. `ALPNS[0]` is the
 /// newest moq-lite ALPN that both sides converge on.
 ///
-/// The opt-in drafts are absent, so only a caller that names one offers it:
-/// `ALPN_LITE_08_WIP`, whose wire is still work in progress, and `ALPN_23`, whose port is
-/// a spike.
+/// `ALPN_23` is absent because its port is a spike, so it is only offered by a caller that
+/// names it.
 pub const ALPNS: &[&str] = &[
 	ALPN_LITE_07,
 	ALPN_LITE_06,
@@ -28,14 +27,12 @@ pub(crate) const ALPN_LITE_04: &str = "moq-lite-04";
 pub(crate) const ALPN_LITE_05: &str = "moq-lite-05";
 pub(crate) const ALPN_LITE_06: &str = "moq-lite-06";
 pub(crate) const ALPN_LITE_07: &str = "moq-lite-07";
-pub(crate) const ALPN_LITE_08_WIP: &str = "moq-lite-08-wip";
 pub(crate) const ALPN_18: &str = "moqt-18";
 pub(crate) const ALPN_20: &str = "moqt-20";
 pub(crate) const ALPN_22: &str = "moqt-22";
 pub(crate) const ALPN_23: &str = "moqt-23";
 
-const ALL: [Version; 12] = [
-	Version::lite(lite::Version::Lite08),
+const ALL: [Version; 11] = [
 	Version::lite(lite::Version::Lite07),
 	Version::lite(lite::Version::Lite06),
 	Version::lite(lite::Version::Lite05),
@@ -116,7 +113,6 @@ impl Version {
 			Draft::Lite(lite::Version::Lite05) => ("moq-lite-05", 0xff0dad05, ALPN_LITE_05),
 			Draft::Lite(lite::Version::Lite06) => ("moq-lite-06", 0xff0dad06, ALPN_LITE_06),
 			Draft::Lite(lite::Version::Lite07) => ("moq-lite-07", 0xff0dad07, ALPN_LITE_07),
-			Draft::Lite(lite::Version::Lite08) => ("moq-lite-08-wip", 0xff0dad08, ALPN_LITE_08_WIP),
 			Draft::Ietf(ietf::Version::Draft18) => ("moq-transport-18", 0xff000012, ALPN_18),
 			Draft::Ietf(ietf::Version::Draft20) => ("moq-transport-20", 0xff000014, ALPN_20),
 			Draft::Ietf(ietf::Version::Draft22) => ("moq-transport-22", 0xff000016, ALPN_22),
@@ -278,18 +274,12 @@ impl Versions {
 /// The stable versions, newest first.
 ///
 /// The opt-in drafts are excluded, so each is offered only when a caller names it:
-/// `moq-lite-08-wip`, whose wire is still work in progress, and `moq-transport-23`, whose
-/// port is incomplete. [`Version::ALL`] includes both.
+/// `moq-transport-23`, whose port is incomplete. [`Version::ALL`] includes it.
 impl Default for Versions {
 	fn default() -> Self {
 		Self(
 			ALL.iter()
-				.filter(|version| {
-					!matches!(
-						version.0,
-						Draft::Lite(lite::Version::Lite08) | Draft::Ietf(ietf::Version::Draft23)
-					)
-				})
+				.filter(|version| !matches!(version.0, Draft::Ietf(ietf::Version::Draft23)))
 				.copied()
 				.collect(),
 		)

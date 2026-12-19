@@ -93,7 +93,7 @@ async fn first(origin: &origin::Producer, path: &str) -> Result<String, Error> {
 /// everything or only about what the request watches.
 #[kio::test]
 async fn a_request_ranks_a_costly_local_claim_against_a_syncing_peer() {
-	for version in ["moq-lite-06", "moq-lite-07", "moq-lite-08-wip"] {
+	for version in ["moq-lite-06", "moq-lite-07"] {
 		for discovers_all in [false, true] {
 			for full in [true, false] {
 				let far = produce_origin(10);
@@ -134,7 +134,6 @@ async fn a_local_broadcast_waits_for_covering_announcements() {
 		"moq-lite-05",
 		"moq-lite-06",
 		"moq-lite-07",
-		"moq-lite-08-wip",
 		"moq-transport-18",
 		"moq-transport-23",
 	] {

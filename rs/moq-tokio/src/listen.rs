@@ -122,7 +122,7 @@ pub struct Config {
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
 	/// By default, the server accepts every supported version except the work-in-progress
-	/// `moq-lite-08-wip` and the partial `moq-transport-23`.
+	/// the partial `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -140,7 +140,6 @@ pub struct Config {
 			"moq-lite-05",
 			"moq-lite-06",
 			"moq-lite-07",
-			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",
