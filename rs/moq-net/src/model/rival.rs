@@ -97,8 +97,6 @@ pub(super) fn patience(widest: Duration, doublings: u32) -> Duration {
 /// The serving identity's progress on one probe as last seen.
 pub(super) struct Seen {
 	progress: Option<(u64, usize)>,
-	/// How many groups had arrived at the copy.
-	arrived: usize,
 }
 
 impl Seen {
@@ -106,7 +104,6 @@ impl Seen {
 	pub(super) fn new(copy: Option<&track::Consumer>) -> Self {
 		Self {
 			progress: copy.and_then(track::Consumer::progress),
-			arrived: copy.map_or(0, track::Consumer::arrived),
 		}
 	}
 
@@ -116,15 +113,7 @@ impl Seen {
 		let seen = copy.and_then(track::Consumer::progress);
 		let moved = seen != self.progress;
 		self.progress = seen;
-		self.arrived = copy.map_or(0, track::Consumer::arrived);
 		moved || owes
-	}
-
-	/// Ready once a group arrived at `copy` since last asked; registers `waiter` for one otherwise.
-	/// What a judge whose patience doubled wakes on, so the serving identity's return brings it back
-	/// to one budget at once.
-	pub(super) fn poll_arrived(&self, copy: Option<&track::Consumer>, waiter: &kio::Waiter) -> Poll<()> {
-		copy.map_or(Poll::Pending, |copy| copy.poll_arrived(self.arrived, waiter))
 	}
 }
 
@@ -134,6 +123,7 @@ pub(super) struct Watch {
 	budget: Duration,
 	/// When the feed began reporting, before which no window opens.
 	since: Option<Instant>,
+	reported: bool,
 }
 
 impl Watch {
@@ -144,6 +134,7 @@ impl Watch {
 			feed: Feed::open(meta.map(Some), budget),
 			budget,
 			since: None,
+			reported: false,
 		}
 	}
 
@@ -158,6 +149,7 @@ impl Watch {
 		now: Instant,
 		waiter: &kio::Waiter,
 	) -> Poll<()> {
+		self.reported = false;
 		if budget != self.budget {
 			self.budget = budget;
 			self.feed.update(budget);
@@ -166,6 +158,7 @@ impl Watch {
 		let mut reported = false;
 		self.feed.read(waiter, |_, _| reported = true);
 		if reported {
+			self.reported = true;
 			silence.active = now;
 		}
 		if !reading && self.feed.is_reading() {
@@ -175,6 +168,10 @@ impl Watch {
 			Some(since) if reported && since.max(silence.heard).saturating_add(budget) <= now => Poll::Ready(()),
 			_ => Poll::Pending,
 		}
+	}
+
+	pub(super) fn take_reported(&mut self) -> bool {
+		std::mem::take(&mut self.reported)
 	}
 }
 

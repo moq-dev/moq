@@ -5201,6 +5201,8 @@ impl Watching {
 /// while a reader reads their payload, and takes them with it when it goes.
 #[derive(Default)]
 struct Probes {
+	/// Monotonic change marker for wake-driven judge sampling.
+	generation: u64,
 	/// How many fronts joined, which numbers each, and how many probes registered, which numbers
 	/// each.
 	next: (u64, u64),
@@ -5271,7 +5273,8 @@ impl Judging {
 			return;
 		}
 		let Ok(mut state) = self.probes.write() else { return };
-		let Probes { next, fronts } = &mut *state;
+		state.generation = state.generation.wrapping_add(1);
+		let Probes { next, fronts, .. } = &mut *state;
 		let probes = fronts.entry(self.front).or_default();
 		match probe {
 			None => {
@@ -5368,8 +5371,6 @@ enum Judged {
 	Quiet,
 	/// The rival's route is to be asked.
 	Ask(u64),
-	/// Something changed while it looked: look again.
-	Again,
 	Waiting,
 }
 
@@ -5401,6 +5402,8 @@ struct JudgeTask {
 	rival: Option<RivalIo>,
 	/// The serving identity's progress on each probe as last seen, by the probe's id.
 	heard: HashMap<u64, super::rival::Seen>,
+	/// The last probe change included in a judge sample.
+	probes_seen: u64,
 	/// The sweep the judge asked of its silent probes' standbys, by probe id, and how many it
 	/// asked, which numbers each.
 	sweep: (Option<super::rival::Sweep<u64>>, u64),
@@ -5523,7 +5526,19 @@ impl JudgeTask {
 		}
 		let judged = {
 			// Woken by any probe registering, changing, or leaving, and by its readers' demand.
-			let _ = self.probes.poll(waiter, |_| Poll::<()>::Pending);
+			let probes_changed = match self.probes.poll(waiter, |state| {
+				if state.generation != self.probes_seen {
+					Poll::Ready(state.generation)
+				} else {
+					Poll::Pending
+				}
+			}) {
+				Poll::Ready(Ok(generation)) => {
+					self.probes_seen = generation;
+					true
+				}
+				_ => false,
+			};
 			let state = self.probes.read();
 			// The probes a reader reads the payload of, with their readers' budget.
 			let active: Vec<(&Arc<str>, &Probe, Duration)> = (state.fronts.values())
@@ -5564,7 +5579,7 @@ impl JudgeTask {
 						doublings: &mut self.doublings,
 						quiet: &mut self.quiet,
 					};
-					judge.judge(rival, &active, self.timers.now(), waiter)
+					judge.judge(rival, &active, self.timers.now(), waiter, probes_changed)
 				}
 			}
 		};
@@ -5603,7 +5618,6 @@ impl JudgeTask {
 				self.watch_rival(next);
 				Poll::Ready(())
 			}
-			Judged::Again => Poll::Ready(()),
 			Judged::Waiting => Poll::Pending,
 		}
 	}
@@ -5639,16 +5653,8 @@ impl Judge<'_> {
 		active: &[(&Arc<str>, &Probe, Duration)],
 		now: Instant,
 		waiter: &kio::Waiter,
+		mut probes_changed: bool,
 	) -> Judged {
-		let mut progress = false;
-		for (_, probe, _) in active {
-			let seen = (self.heard.entry(probe.id)).or_insert_with(|| super::rival::Seen::new(probe.copy.as_ref()));
-			progress |= seen.heard(probe.copy.as_ref(), probe.owes);
-		}
-		if progress {
-			rival.silence.hear(now);
-			end_sweep(&mut self.sweep.0, active);
-		}
 		let widest = (active.iter())
 			.map(|(_, _, budget)| *budget)
 			.max()
@@ -5677,9 +5683,23 @@ impl Judge<'_> {
 						)
 					});
 					ready |= (watch.poll(&mut rival.silence, *budget, now, waiter)).is_ready();
+					if watch.take_reported() {
+						probes_changed = true;
+					}
 				}
 			}
 			_ => rival.watches.clear(),
+		}
+		let mut progress = false;
+		if probes_changed {
+			for (_, probe, _) in active {
+				let seen = (self.heard.entry(probe.id)).or_insert_with(|| super::rival::Seen::new(probe.copy.as_ref()));
+				progress |= seen.heard(probe.copy.as_ref(), probe.owes);
+			}
+			if progress {
+				rival.silence.hear(now);
+				end_sweep(&mut self.sweep.0, active);
+			}
 		}
 		if progress || rival.silence.active() != before {
 			*self.doublings = 0;
@@ -5704,17 +5724,6 @@ impl Judge<'_> {
 						end_sweep(&mut self.sweep.0, active);
 						return Judged::Silent(rival.identity.clone());
 					}
-				}
-			}
-		}
-		// Backed off, the serving identity's return wakes the judge, so its patience comes back
-		// to one budget at once rather than once the doubled one runs out.
-		if *self.doublings > 0 {
-			for (_, probe, _) in active {
-				let returned = (self.heard.get(&probe.id))
-					.is_some_and(|seen| seen.poll_arrived(probe.copy.as_ref(), waiter).is_ready());
-				if returned {
-					return Judged::Again;
 				}
 			}
 		}
@@ -6494,6 +6503,7 @@ impl FrontServe {
 					doublings: 0,
 					rival: None,
 					heard: HashMap::new(),
+					probes_seen: 0,
 					sweep: (None, 0),
 					quiet: crate::clock::Deadline::new(&self.timers),
 				};
