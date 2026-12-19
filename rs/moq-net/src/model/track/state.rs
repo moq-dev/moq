@@ -415,17 +415,9 @@ impl TrackState {
 			.is_some_and(|slot| slot.copies().any(|copy| copy.is_copy(group)))
 	}
 
-	/// Remove a group without keeping its successor clock in a departure record.
+	/// Take group `key` out of the cache, raising the eviction watermark to its span, without
+	/// keeping its successor clock in a departure record.
 	pub(super) fn uncache(&mut self, key: u64) -> Option<Slot> {
-		let slot = self.take_slot(key)?;
-		if slot.succeeds() {
-			self.cache.group_loosened(key);
-		}
-		Some(slot)
-	}
-
-	/// Take group `key` out of the cache, raising the eviction watermark to its span.
-	fn take_slot(&mut self, key: u64) -> Option<Slot> {
 		// Judged while the slot still shows whether a copy of it finished.
 		self.retire_cut();
 		self.cache.spans().evict(key);
@@ -489,7 +481,7 @@ impl TrackState {
 	/// [`Self::uncache`] a servable group without failing it, recording it for the readers that
 	/// judged it cached to judge again: a reader holding it reads on.
 	fn let_go(&mut self, key: u64) -> Slot {
-		let slot = self.take_slot(key).expect("a cached group");
+		let slot = self.uncache(key).expect("a cached group");
 		self.depart(key, &slot);
 		if let Some(end) = slot.end()
 			&& let Some(from) = key.checked_add(1)
@@ -595,11 +587,8 @@ impl TrackState {
 	/// lowest one gone between two cached groups shadows any above it, keeping the lowest
 	/// start known among them, since any higher frame bounds the groups below.
 	pub(super) fn depart(&mut self, key: u64, slot: &Slot) {
+		// Taking its slot recorded `key`: only a departure record changing below it is left.
 		if !slot.is_shown() {
-			// A header starts the clock below it even when it leaves before its first frame.
-			if slot.succeeds() {
-				self.cache.group_loosened(key);
-			}
 			return;
 		}
 		if let Some(latest) = slot.group.latest()
@@ -614,8 +603,9 @@ impl TrackState {
 			.next_back()
 			.map_or(0, |(&below, _)| below + 1);
 		let first = self.started_at(slot).map(|stamp| (key, stamp));
-		if let Some((_, lower)) = self.data.eviction.departed.range_mut(below..key).next() {
+		if let Some((&lower_key, lower)) = self.data.eviction.departed.range_mut(below..key).next() {
 			lower.keep_lowest(first);
+			self.cache.record_change(lower_key);
 			return;
 		}
 		self.data.eviction.departed.insert(
@@ -644,8 +634,12 @@ impl TrackState {
 		};
 		let departed = &mut self.data.eviction.departed;
 		let gone = departed.remove(&shadowed).and_then(|gone| gone.first);
-		if let Some((_, shadow)) = departed.range_mut(..=key).next_back() {
-			shadow.keep_lowest(gone);
+		let shadow = departed.range_mut(..=key).next_back().map(|(&shadow, record)| {
+			record.keep_lowest(gone);
+			shadow
+		});
+		for changed in std::iter::once(shadowed).chain(shadow) {
+			self.cache.record_change(changed);
 		}
 	}
 
@@ -2439,39 +2433,73 @@ impl TrackState {
 		waiter: &kio::Waiter,
 		wall: impl FnOnce(crate::clock::Instant),
 	) -> bool {
+		let drifting = self.poll_drift(key, servable, budget, superseded, waiter, |reach, budget| {
+			self.cache.wakes().watch_deadline(reach, budget, waiter)
+		});
+		if let Some(at) = drifting.wall {
+			wall(at);
+		}
+		drifting.drifted
+	}
+
+	/// [`Self::poll_drifted_wall`], handing the media deadline to `media` instead of parking
+	/// `waiter` on it, before the edge is resolved: a caller judging many keys parks only on the
+	/// earliest, and resolves the edge again after, so a write crossing it is seen either way.
+	pub(super) fn poll_drift(
+		&self,
+		key: u64,
+		servable: &Servable,
+		budget: Duration,
+		superseded: Option<&Superseded>,
+		waiter: &kio::Waiter,
+		media: impl FnOnce(Timestamp, Duration),
+	) -> Drifting {
 		// Unbounded until a group lands above. Registered before judging, so a racing abort
 		// is observed or wakes us, and armed for whichever successor this pass selected, so
 		// re-selecting re-arms it.
 		let arrival = self.watch_abort(waiter, |state| state.arrival(key, servable));
-		let gone = self.departed_above(key, servable, arrival.map(|slot| slot.group.start));
+		let bound = arrival.map(|slot| slot.group.start);
+		let gone = self.departed_above(key, servable, bound);
+		// Every search below starts above `key` and stops at the first match, so the verdict
+		// reads no key past the arrival and the successor. Without an arrival, a group landing
+		// anywhere above can bound it.
+		let mut drifting = Drifting {
+			drifted: false,
+			wall: None,
+			read: bound,
+		};
 		let Some(arrived) = gone
 			.map(|(_, gone)| gone.arrived)
 			.or_else(|| self.superseded_at(arrival, servable, superseded))
 		else {
-			return false;
+			return drifting;
 		};
 		// A blocked publisher can keep polling an expired cap while earlier groups
 		// are fresh. Rearming a past deadline would wake it on every pool pass.
 		if self.aged(arrived, budget) {
-			return true;
+			drifting.drifted = true;
+			return drifting;
 		}
-		if let Some(deadline) = arrived.checked_add(budget) {
-			wall(deadline);
-		}
+		drifting.wall = arrived.checked_add(budget);
 		// A scale-less track ages by arrival alone.
 		if self.timescale().is_none() {
-			return false;
+			return drifting;
 		}
-		let Some(reach) = self
-			.own_end(key)
-			.or_else(|| self.successor(key, servable, Some(waiter)).map(|(_, stamp)| stamp))
-		else {
-			return false;
+		let reach = match self.own_end(key) {
+			Some(end) => end,
+			None => {
+				let successor = self.successor(key, servable, Some(waiter));
+				drifting.read = drifting.read.zip(successor).map(|(read, (at, _))| read.max(at));
+				let Some((_, stamp)) = successor else {
+					return drifting;
+				};
+				stamp
+			}
 		};
-		// Registered before the edge is resolved, so a write crossing the deadline is
-		// either seen here or wakes us.
-		self.cache.wakes().watch_deadline(reach, budget, waiter);
-		loop {
+		// Before the edge is resolved, so a write crossing the deadline is either seen here
+		// or wakes the caller.
+		media(reach, budget);
+		drifting.drifted = loop {
 			let edge = self.drift_edge(servable);
 			// The edge's abort presents nothing and never touches the track, yet hands the
 			// edge to a lower group that may already sit past the deadline. Watch it, and
@@ -2483,8 +2511,9 @@ impl TrackState {
 			{
 				continue;
 			}
-			return self.drifted(key, &edge, budget);
-		}
+			break self.drifted(key, &edge, budget);
+		};
+		drifting
 	}
 
 	/// Resolve a one-shot fetch from the track side: the cached group, or an [`Error`]
@@ -2947,6 +2976,7 @@ impl TrackState {
 	/// every unfinished copy, cached or not, to abort once the track lock is released, so a
 	/// reader that already pulled one ends with `err` too and its writer fails.
 	pub(super) fn tear_down(&mut self, err: Error) -> (Option<Position>, OpenGroups) {
+		self.cache.record_reset();
 		self.release_ingress();
 		// Nothing arrives after this to take a lent head.
 		*self.data.copies.lent.get_mut().unwrap_or_else(PoisonError::into_inner) = Lent::default();
@@ -2989,7 +3019,7 @@ impl TrackState {
 		c.lookup.retain(|&key, slot| {
 			let keep = slot.copies().any(group::Handle::is_finished);
 			if !keep && slot.succeeds() {
-				cache.group_loosened(key);
+				cache.record_change(key);
 			}
 			keep
 		});
@@ -3003,6 +3033,8 @@ impl TrackState {
 	pub(super) fn remove_slot(&mut self, key: u64) -> Option<Slot> {
 		let slot = self.data.lookup.remove(&key)?;
 		self.data.visible.remove(&key);
+		// Even a group that bounds nothing below it was a reader's own key to judge.
+		self.cache.record_change(key);
 		// The groups gone on either side of it now lie between the same two cached groups.
 		// At `key` too: a fetched copy keeps the departure of the live group it stands in for.
 		if self
@@ -3171,6 +3203,7 @@ impl TrackState {
 impl<B> State<B> {
 	/// A fill without publisher metadata needs provisional info for the cache only.
 	fn install(&mut self, info: Option<Info>) {
+		self.cache.record_reset();
 		#[cfg(debug_assertions)]
 		if let (Some(check), Some(info)) = (self.reuse.get(), &info) {
 			check.info(info);
@@ -3323,7 +3356,7 @@ impl TrackState {
 				first.get_or_insert(key);
 			}
 			if self.data.newest_produced.is_some_and(|newest| key <= newest) {
-				self.cache.group_loosened(key);
+				self.cache.record_change(key);
 			}
 			self.data.newest_produced = self.data.newest_produced.max(Some(key));
 		}
@@ -3377,8 +3410,10 @@ impl TrackState {
 				head: None,
 			},
 		);
-		if !visible && replaced.as_ref().is_some_and(|slot| slot.visible) {
-			self.cache.group_loosened(key);
+		// A fetched copy never moves the live feed's newest group, so nothing else tells a
+		// reader judging its own end, or the visible copy it replaced, that it landed.
+		if !visible {
+			self.cache.record_change(key);
 		}
 		match visible {
 			true => {
@@ -4740,6 +4775,7 @@ impl TrackState {
 			return Ok(());
 		}
 		let err = Error::MalformedTrack;
+		self.cache.record_reset();
 		let keys: Vec<u64> = self.data.lookup.keys().copied().collect();
 		for key in keys {
 			self.evict_group(key, err.clone());
@@ -5149,7 +5185,7 @@ impl TrackState {
 					false => group.handle().cache_demote(),
 				}
 				let head = slot.head.replace(Box::new(group.handle()));
-				self.cache.group_loosened(key);
+				self.cache.record_change(key);
 				if let Some(head) = head {
 					head.cache_leave_edge();
 					// Detached, nothing would clear its marks later.
@@ -5291,4 +5327,14 @@ struct Tally {
 	warm: u64,
 	/// Arrival gaps, lost groups, and stale hints.
 	other: u64,
+}
+
+/// A drift verdict on one key, and what can still move it: see [`TrackState::poll_drift`].
+pub(super) struct Drifting {
+	pub(super) drifted: bool,
+	/// When the wall clock convicts a fresh verdict: its successor's arrival plus the budget.
+	pub(super) wall: Option<crate::clock::Instant>,
+	/// The highest key the verdict read, `None` when nothing above it bounds the search, so a
+	/// group landing anywhere above can move it.
+	pub(super) read: Option<u64>,
 }

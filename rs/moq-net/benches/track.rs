@@ -1478,7 +1478,10 @@ impl Sparse {
 		// Fill beyond the cache queue's initial power-of-two capacity outside timing.
 		// Its amortized growth is independent of how many ledger gaps remain open.
 		if gaps != 0 {
-			sparse.advance();
+			// Leave the newest group live with a gap above it. The first-park setup
+			// must measure the transition into a pending expiry, not a clean memo.
+			sparse.hand_out(sparse.next);
+			sparse.next += 2;
 		}
 		sparse
 	}
@@ -1537,6 +1540,24 @@ mod track_sparse_read {
 	#[bench(args = GAPS, setup = timed_sparse, items = |_| 2)]
 	fn timed(sparse: &mut Sparse) {
 		sparse.read_pair();
+	}
+}
+
+mod track_sparse_first_park {
+	use swole::bench;
+
+	use super::{GAPS, Sparse, timed_sparse, untimed_sparse};
+
+	#[bench(args = GAPS, setup = untimed_sparse)]
+	fn untimed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
+	}
+
+	#[bench(args = GAPS, setup = timed_sparse)]
+	fn timed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
 	}
 }
 

@@ -896,13 +896,130 @@ fn a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key() {
 	let mut misses = Misses::default();
 	misses.wanted.insert(300..301);
 	misses.wanted.insert(1500..1501);
-	let (stale, _, _) = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None);
+	let (stale, _) = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut Fresh::default());
 	// 2000 bounds 1500 at 1 s behind the edge, inside the budget.
 	assert!(!stale.contains(&1500), "1500 is fresh: {stale:?}");
 	// Each wanted key judged alone agrees.
 	for key in [300, 1500] {
 		let alone = state.poll_drifted_wall(key, &servable, drift.budget.at(key), None, &kio::Waiter::noop(), |_| {});
 		assert_eq!(stale.contains(&key), alone, "{key} judged alone");
+	}
+}
+
+/// Each wanted key judged alone under its own budget, or arrived when the live feed cached it.
+fn each(misses: &Misses, state: &TrackState, drift: &Drift) -> (RangeSet<u64>, RangeSet<u64>) {
+	let waiter = kio::Waiter::noop();
+	let (mut stale, mut arrived) = (RangeSet::new(), RangeSet::new());
+	for key in misses.wanted.iter().flat_map(|run| run.clone()) {
+		let walked = (state.data.lookup.get(&key)).is_some_and(|slot| slot.is_walked());
+		if walked {
+			arrived.insert(key..key + 1);
+		} else if state.poll_drifted_wall(key, &drift.edge.servable, drift.budget.at(key), None, &waiter, |_| {}) {
+			stale.insert(key..key + 1);
+		}
+	}
+	(stale, arrived)
+}
+
+/// A group taking its first frame records no change, yet it can become the successor of a
+/// fresh stretch below it, nearer than the one its verdict was judged by. That stretch is
+/// judged again on every scan until its arrival starts.
+#[test]
+fn a_first_frame_under_a_fresh_stretch_judges_it_again() {
+	let broadcast = crate::broadcast::Info::default().produce();
+	let track = broadcast
+		.create_track(
+			"expire",
+			crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+		)
+		.unwrap();
+	let frame = |ms| Frame::new(crate::Timestamp::from_millis(ms).unwrap(), bytes::Bytes::new());
+	// Key 1's arrival holds no frame yet, so the group past it is its successor.
+	let mut arrival = track.create_empty(crate::group::Info { start: 2 }).unwrap();
+	let mut successor = track.create_empty(crate::group::Info { start: 6 }).unwrap();
+	successor.write_frame(frame(120)).unwrap();
+	let mut edge = track.create_empty(crate::group::Info { start: 10 }).unwrap();
+	edge.write_frame(frame(250)).unwrap();
+	let drift = Drift {
+		budget: Budget::uniform(Duration::from_millis(150)),
+		naming: None,
+		bound: None,
+		edge: track.state.read().drift_edge(&Servable::ALL),
+		coverage: None,
+	};
+	let mut misses = Misses::default();
+	misses.wanted.insert(1..2);
+	let (state, waiter) = (track.state.consume(), kio::Waiter::noop());
+	let mut given_up = Vec::new();
+	// 130 ms behind the edge.
+	misses.expire(&state, &drift, &mut given_up, &waiter);
+	assert!(given_up.is_empty(), "{given_up:?}");
+	// 210 ms behind it once its arrival starts at 40 ms.
+	arrival.write_frame(frame(40)).unwrap();
+	misses.expire(&state, &drift, &mut given_up, &waiter);
+	assert_eq!(given_up.first().map(|(run, _)| run.clone()), Some(1..2));
+}
+
+/// A sparse feed's hand-out judges again only the stretches it moved, however many gaps a fill
+/// still owes, on either clock, and gives up and keeps what judging each key alone would.
+#[test]
+fn a_hand_out_judges_only_the_stretches_it_moved() {
+	const GAPS: u64 = 512;
+	for timescale in [None, Some(crate::Timescale::MILLI)] {
+		let broadcast = crate::broadcast::Info::default().produce();
+		let info = crate::track::Info::default().with_timescale(timescale);
+		let track = broadcast.create_track("sparse", info).unwrap();
+		let publish = |key: u64| {
+			let mut group = track.create_empty(crate::group::Info { start: key }).unwrap();
+			let stamp = match timescale {
+				Some(_) => crate::Timestamp::from_millis(key).unwrap(),
+				None => crate::Timestamp::unscaled(key),
+			};
+			group.write_frame(Frame::new(stamp, bytes::Bytes::new())).unwrap();
+			drop(group.finish().unwrap());
+		};
+		let mut misses = Misses::default();
+		// Every odd key is missing and owed by a fill.
+		for gap in 0..GAPS {
+			publish(gap * 2);
+			misses.wanted.insert(gap * 2 + 1..gap * 2 + 2);
+		}
+		let drift = Drift {
+			budget: Budget::uniform(Duration::from_secs(3600)),
+			naming: None,
+			bound: None,
+			edge: track.state.read().drift_edge(&Servable::ALL),
+			coverage: None,
+		};
+		let (state, waiter) = (track.state.consume(), kio::Waiter::noop());
+		let mut given_up = Vec::new();
+		let judged = |misses: &Misses| misses.expiry.as_ref().map_or(0, |expiry| expiry.fresh.judged);
+		misses.expire(&state, &drift, &mut given_up, &waiter);
+		assert_eq!(judged(&misses), GAPS as usize, "the first scan judges every stretch");
+		for round in 0..8 {
+			// A new top group opens a gap below it, and the lowest missing group lands late.
+			let top = (GAPS + round) * 2;
+			publish(top);
+			misses.want(top - 1..top);
+			publish(round * 2 + 1);
+			let expected = {
+				let state = track.state.read();
+				let (stale, arrived) = each(&misses, &state, &drift);
+				let mut remaining = misses.wanted.clone();
+				for run in stale.iter().chain(arrived.iter()) {
+					remaining.remove(run.clone());
+				}
+				remaining
+			};
+			misses.expire(&state, &drift, &mut given_up, &waiter);
+			assert!(
+				judged(&misses) <= 4,
+				"round {round} judged {} stretches",
+				judged(&misses)
+			);
+			assert_eq!(misses.wanted, expected, "round {round}");
+		}
+		assert!(given_up.is_empty(), "{given_up:?}");
 	}
 }
 
@@ -915,21 +1032,6 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 	use super::super::super::subscription::{Cover, Joining, Unheld, Window};
 	use crate::Timestamp;
 	use crate::track::{Range, Start};
-
-	/// Each wanted key judged alone under its own budget, or arrived when the live feed cached it.
-	fn each(misses: &Misses, state: &TrackState, drift: &Drift) -> (RangeSet<u64>, RangeSet<u64>) {
-		let waiter = kio::Waiter::noop();
-		let (mut stale, mut arrived) = (RangeSet::new(), RangeSet::new());
-		for key in misses.wanted.iter().flat_map(|run| run.clone()) {
-			let walked = (state.data.lookup.get(&key)).is_some_and(|slot| slot.is_walked());
-			if walked {
-				arrived.insert(key..key + 1);
-			} else if state.poll_drifted_wall(key, &drift.edge.servable, drift.budget.at(key), None, &waiter, |_| {}) {
-				stale.insert(key..key + 1);
-			}
-		}
-		(stale, arrived)
-	}
 
 	let seed = std::cell::Cell::new(0x2545_f491_4f6c_dd1d_u64);
 	let next = |bound: u64| {
@@ -1038,6 +1140,8 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 						// Recorded for the groups below it, as the pool lets a group go.
 						_ if state.data.lookup.contains_key(&key) => {
 							state.evict_group(key, crate::group::Abort::Evicted);
+							// A producer dropping takes the track lock.
+							drop(state);
 							groups.retain(|group| group.start != key);
 						}
 						_ => {}
@@ -1051,7 +1155,12 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 							.unwrap();
 					}
 				}
-				_ => {}
+				// A fill owes more, inside or between what the parked reader already holds.
+				_ => {
+					let run = key..key + 1 + next(4);
+					misses.wanted.insert(run.clone());
+					parked.want(run);
+				}
 			}
 			let state = track.state.read();
 			let drift = Drift {
@@ -1062,7 +1171,7 @@ fn expiring_by_successor_matches_each_key_judged_alone() {
 				coverage: None,
 			};
 			let expected = each(&misses, &state, &drift);
-			let found = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut None);
+			let found = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut Fresh::default());
 			judged += expected.0.iter().count();
 			assert_eq!(
 				(

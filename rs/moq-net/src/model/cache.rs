@@ -1481,7 +1481,11 @@ pub(super) struct Track {
 	declared: AtomicBool,
 
 	// A failed successor can restart the clock below it without taking the track's write lock.
-	loosened: Mutex<Changes>,
+	changes: Mutex<Changes>,
+	// Readers parked until the next change, and whether any are, so a change with none skips
+	// their lock.
+	change_waiters: Mutex<kio::WaiterList>,
+	change_has_waiters: AtomicBool,
 
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
@@ -1562,13 +1566,13 @@ impl Largest {
 	}
 }
 
-/// Recent changes that can undo a ranked verdict. Keep a small batch inline so a
-/// relay can receive several streams between picks without storing a log per reader.
+/// Recent changes that can undo a ranked verdict or a fill's expiry. Keep a small batch inline
+/// so a relay can receive several streams between picks without storing a log per reader.
 /// A reader further behind simply judges its backlog again.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Changes {
 	pub(super) count: usize,
-	pub(super) keys: [u64; 8],
+	pub(super) keys: [u64; 16],
 }
 
 impl Track {
@@ -1713,7 +1717,9 @@ impl Track {
 			frames,
 			edges,
 			moves: AtomicU64::new(0),
-			loosened: Mutex::default(),
+			changes: Mutex::default(),
+			change_waiters: Mutex::default(),
+			change_has_waiters: AtomicBool::new(false),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1938,17 +1944,47 @@ impl Track {
 		self.moves.load(Ordering::Relaxed) == moves
 	}
 
-	/// Remember a key whose arrival, failure or removal can soften a ranked verdict.
-	pub(super) fn group_loosened(&self, key: u64) {
-		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
+	/// Remember a key whose arrival, failure, end or removal can move a verdict judged on it or
+	/// below it.
+	pub(super) fn record_change(&self, key: u64) {
+		let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
 		let at = changes.count % changes.keys.len();
 		changes.keys[at] = key;
 		changes.count = changes.count.wrapping_add(1);
+		drop(changes);
+		if self.change_has_waiters.swap(false, Ordering::AcqRel) {
+			self.change_waiters
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.wake();
+		}
+	}
+
+	/// Record a change to every key at once, such as new track info or a teardown: each reader
+	/// judges its backlog again.
+	pub(super) fn record_reset(&self) {
+		let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+		// Past every key the ring holds, so no reader takes the keys it holds for the change.
+		changes.count = changes.count.wrapping_add(changes.keys.len() + 1);
+		drop(changes);
+		if self.change_has_waiters.swap(false, Ordering::AcqRel) {
+			self.change_waiters
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.wake();
+		}
+	}
+
+	/// Wake `waiter` on the next recorded change. Registered before reading [`Self::changes`],
+	/// so a change after the read wakes it.
+	pub(super) fn watch_changes(&self, waiter: &kio::Waiter) {
+		self.change_has_waiters.store(true, Ordering::Release);
+		waiter.register(&mut self.change_waiters.lock().unwrap_or_else(PoisonError::into_inner));
 	}
 
 	/// Snapshot before judging, never holding this lock while consulting a group.
 	pub(super) fn changes(&self) -> Changes {
-		*self.loosened.lock().unwrap_or_else(PoisonError::into_inner)
+		*self.changes.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	/// The track's reads parked on their drift budget.

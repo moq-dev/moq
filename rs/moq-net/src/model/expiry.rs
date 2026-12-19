@@ -134,10 +134,9 @@ impl Wakes {
 	/// A frame write left its group presenting up to `latest`: wake the reads it expires.
 	pub(super) fn presented(&self, latest: Timestamp) {
 		// A group key presents nothing in time.
-		let Ok(at) = latest.as_micros() else {
+		let Some(at) = presented_micros(latest) else {
 			return;
 		};
-		let at = micros(at);
 		if at < self.earliest.load(Ordering::Relaxed) {
 			return;
 		}
@@ -158,14 +157,13 @@ impl Wakes {
 
 	/// Park `waiter` until the edge reaches `reach` plus `budget`.
 	pub(super) fn watch_deadline(&self, reach: Timestamp, budget: Duration, waiter: &kio::Waiter) {
-		let Ok(reach) = reach.as_micros() else {
-			return;
-		};
-		let deadline = micros(reach).saturating_add(micros(budget.as_micros()));
-		// No timestamp reaches it.
-		if deadline == u64::MAX {
-			return;
+		if let Some(deadline) = deadline(reach, budget) {
+			self.watch_micros(deadline, waiter);
 		}
+	}
+
+	/// Park `waiter` until the edge reaches `deadline`, as [`deadline`] floors it.
+	pub(super) fn watch_micros(&self, deadline: u64, waiter: &kio::Waiter) {
 		// A sweep may leave `earliest` below every deadline left, which only costs the next
 		// write the lock: `presented` recomputes it.
 		let mut parked = self.parked.lock();
@@ -325,6 +323,19 @@ impl Wakes {
 			list.wake();
 		}
 	}
+}
+
+/// Where the edge convicts a group reaching `reach` under `budget`, in floored micros: never
+/// later than the exact deadline. `None` when no timestamp reaches it.
+pub(super) fn deadline(reach: Timestamp, budget: Duration) -> Option<u64> {
+	let reach = reach.as_micros().ok()?;
+	let deadline = micros(reach).saturating_add(micros(budget.as_micros()));
+	(deadline != u64::MAX).then_some(deadline)
+}
+
+/// `timestamp` in floored micros, as [`Wakes::presented`] compares it with each deadline.
+pub(super) fn presented_micros(timestamp: Timestamp) -> Option<u64> {
+	timestamp.as_micros().ok().map(micros)
 }
 
 /// Saturate a microsecond count into a deadline key.

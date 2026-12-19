@@ -165,10 +165,127 @@ pub(super) struct Misses {
 struct Expiry {
 	track: kio::Watch<TrackState>,
 	budget: Budget,
-	presentation: Option<super::PresentationEdge>,
 	servable: super::Servable,
 	wall: Option<crate::clock::Instant>,
 	idle: kio::Bridge<Option<Box<Idle>>>,
+	fresh: Fresh,
+}
+
+/// The stretches the last scan found fresh, each judged from its start, by what can make one
+/// stale: a recorded change to a key it holds or its verdict read, a group landing above one
+/// nothing bounds, its successor's arrival plus its budget passing on the wall clock, or the
+/// edge presenting past its media deadline. A scan judges only those again, and the keys newly
+/// wanted, so a reader owed thousands of stretches pays for what moved, not for every one.
+///
+/// A stretch found stale gives up what it holds, so only fresh ones are kept. Each stretch is
+/// judged from its start alone (see [`Misses::stretch`]), whatever judged the ones below it: a
+/// verdict judges every key up to its successor alike, so it matches judging each key alone
+/// however the keys are cut into stretches.
+#[derive(Default)]
+struct Fresh {
+	/// The fresh stretches, by start.
+	stretches: BTreeMap<u64, Stretch>,
+	/// Fresh stretches by the wall-clock instant that convicts them.
+	wall: BTreeSet<(crate::clock::Instant, u64)>,
+	/// Fresh stretches by the media deadline, in floored micros, the edge convicts them at.
+	media: BTreeSet<(u64, u64)>,
+	/// Fresh stretches with nothing above them bounding what their verdict reads.
+	open: BTreeSet<u64>,
+	/// Fresh stretches whose verdict can move with no change recorded, judged on every scan.
+	volatile: BTreeSet<u64>,
+	/// Keys wanted since the last scan.
+	wanted: RangeSet<u64>,
+	/// What the stretches were judged under, `None` until the first scan.
+	seen: Option<Seen>,
+	/// How many stretches the last scan judged.
+	#[cfg(test)]
+	judged: usize,
+}
+
+/// What [`Fresh`] last caught up with.
+#[derive(Clone, Copy)]
+struct Seen {
+	/// The lowest key the scan judges by drift: a new one judges everything again.
+	floor: u64,
+	/// The track's change count.
+	changes: usize,
+	/// The track's cached count, which a group landing above every other one moves.
+	cached: u64,
+}
+
+/// One fresh stretch: what [`Misses::stretch`] judged from its start.
+#[derive(Clone, Copy, Debug)]
+struct Stretch {
+	/// Where the next stretch starts, `None` past the last one wanted.
+	next: Option<u64>,
+	/// The highest key its verdict read, `None` when a group landing anywhere above can move it.
+	read: Option<u64>,
+	wall: Option<crate::clock::Instant>,
+	media: Option<u64>,
+	/// Whether its verdict can move with no change recorded (see [`Misses::stretch`]).
+	volatile: bool,
+}
+
+impl Stretch {
+	/// Whether a change to `key`, at or above this stretch's start, can move its verdict.
+	fn moved_by(&self, key: u64) -> bool {
+		self.next.is_none_or(|next| key < next) || self.read.is_none_or(|read| key <= read)
+	}
+}
+
+impl Fresh {
+	fn insert(&mut self, from: u64, stretch: Stretch) {
+		if let Some(at) = stretch.wall {
+			self.wall.insert((at, from));
+		}
+		if let Some(at) = stretch.media {
+			self.media.insert((at, from));
+		}
+		if stretch.read.is_none() {
+			self.open.insert(from);
+		}
+		if stretch.volatile {
+			self.volatile.insert(from);
+		}
+		self.stretches.insert(from, stretch);
+	}
+
+	/// Forget the stretches starting in `starts`, judged again.
+	fn remove(&mut self, starts: ops::Range<u64>) {
+		let removed: Vec<u64> = self.stretches.range(starts).map(|(&from, _)| from).collect();
+		for from in removed {
+			let stretch = self.stretches.remove(&from).expect("a fresh stretch");
+			if let Some(at) = stretch.wall {
+				self.wall.remove(&(at, from));
+			}
+			if let Some(at) = stretch.media {
+				self.media.remove(&(at, from));
+			}
+			self.open.remove(&from);
+			self.volatile.remove(&from);
+		}
+	}
+
+	/// Where to judge again for a change to `dirty`: each stretch starting inside it, each
+	/// below it holding its first key or whose verdict read it, or its first key itself where
+	/// no stretch holds it. What a verdict reads rises with its start, as every search it makes
+	/// finds the first match above, so the stretches reading a key end at the first that does not.
+	fn moved(&self, dirty: &RangeSet<u64>, starts: &mut BTreeSet<u64>) {
+		for run in dirty.iter() {
+			starts.extend(self.stretches.range(run.clone()).map(|(&from, _)| from));
+			let mut below = self.stretches.range(..run.start).rev();
+			match below.next() {
+				Some((&from, stretch)) if stretch.moved_by(run.start) => {
+					starts.insert(from);
+					let reading = below.take_while(|(_, stretch)| stretch.read.is_none_or(|read| run.start <= read));
+					starts.extend(reading.map(|(&from, _)| from));
+				}
+				_ => {
+					starts.insert(run.start);
+				}
+			}
+		}
+	}
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -933,9 +1050,19 @@ impl Misses {
 	/// would have the source serve it again every time the cache lets it go.
 	fn lapse(&mut self, state: &TrackState, lost: RangeSet<u64>, unfit: RangeSet<u64>, given_up: &mut GivenUp) {
 		for run in self.holdable(state, lost, unfit, given_up).iter() {
-			self.wanted.insert(run.clone());
+			self.want(run.clone());
 			self.lapsed.insert(run.clone());
 		}
+	}
+
+	/// Owe `run` from a fill. The expiry scan never judged it, and nothing it parked on moves
+	/// for it, so the next one judges it; shrinking what is owed leaves every verdict standing.
+	fn want(&mut self, run: ops::Range<u64>) {
+		if let Some(expiry) = &mut self.expiry {
+			expiry.fresh.wanted.insert(run.clone());
+			expiry.track.reset();
+		}
+		self.wanted.insert(run);
 	}
 
 	/// The run of `lapsed` nearest the reader's front, up to the first group it still owes or
@@ -1776,10 +1903,9 @@ impl Misses {
 	/// a stalled one for good.
 	///
 	/// Each stretch of a wanted run between the groups the live feed cached inside it is
-	/// judged whole, from its start. Every stretch starting below the first group the live
-	/// feed has after a stretch shares its successors, so one check judges all of them:
-	/// thousands of runs a fill still owes below the live edge cost one, not one each, plus one
-	/// for each group the cache let go of among them, which a stretch ends below.
+	/// judged whole, from its start (see [`Self::stretch`]), and judged again only once
+	/// something its verdict rests on moves (see [`Fresh`]): a hand-out costs the stretches
+	/// it touched, however many more a fill still owes.
 	fn expire(
 		&mut self,
 		state: &kio::Consumer<TrackState>,
@@ -1787,24 +1913,20 @@ impl Misses {
 		given_up: &mut GivenUp,
 		waiter: &kio::Waiter,
 	) {
-		let presentation = drift.edge.presentation(&state.read());
 		let mut expiry = self.expiry.take().unwrap_or_else(|| {
 			Box::new(Expiry {
 				track: kio::Watch::new(state.clone()),
 				budget: drift.budget.clone(),
-				presentation,
 				servable: drift.edge.servable.clone(),
 				wall: None,
 				idle: kio::Bridge::default(),
+				fresh: Fresh::default(),
 			})
 		});
-		if expiry.budget != drift.budget
-			|| expiry.presentation != presentation
-			|| expiry.servable != drift.edge.servable
-		{
+		if expiry.budget != drift.budget || expiry.servable != drift.edge.servable {
 			expiry.budget = drift.budget.clone();
-			expiry.presentation = presentation;
 			expiry.servable = drift.edge.servable.clone();
+			expiry.fresh = Fresh::default();
 			expiry.track.reset();
 		}
 		// Group and drop reads share the scan. Either can park on it before the
@@ -1817,17 +1939,18 @@ impl Misses {
 				expiry.track.reset();
 			}
 			// The cursor already waits for the track changes it needs. Inspect its revision
-			// without waking it for unrelated writes. Groups and clocks notify the nested waiter.
+			// without waking it for unrelated writes. Recorded changes, edges and clocks notify
+			// the nested waiter.
 			let _ = expiry.track.poll(&kio::Waiter::noop(), |state| {
 				let mut idle = Idle::start(slot, &task);
-				expiry.wall = None;
 				let reusable = idle.with_waiter(|parked| {
-					let (stale, arrived, reusable) = self.expired(state, drift, parked, &mut expiry.wall);
+					let (stale, arrived) = self.expired(state, drift, parked, &mut expiry.fresh);
+					expiry.wall = expiry.fresh.wall.first().map(|(at, _)| *at);
 					if let Some(at) = expiry.wall {
 						state.cache.watch_wall(at, parked);
 					}
 					self.settle_expired(state, drift, given_up, stale, arrived);
-					reusable
+					expiry.fresh.volatile.is_empty()
 				});
 				idle.finish(slot, (), reusable);
 				Poll::<()>::Pending
@@ -1866,14 +1989,16 @@ impl Misses {
 		}
 	}
 
-	/// What [`Self::expire`] gives up as stale, and what arrived live, parking `waiter`.
+	/// What [`Self::expire`] gives up as stale, and what arrived live, judging again only the
+	/// stretches that moved since `fresh` last caught up, and parking `waiter` on what can move
+	/// the rest.
 	fn expired(
 		&self,
 		state: &TrackState,
 		drift: &Drift,
 		waiter: &kio::Waiter,
-		wall: &mut Option<crate::clock::Instant>,
-	) -> (RangeSet<u64>, RangeSet<u64>, bool) {
+		fresh: &mut Fresh,
+	) -> (RangeSet<u64>, RangeSet<u64>) {
 		let floor = drift.budget.floor(state.data.upstream.live_floor);
 		// A floor raised after this fill was asked can cut through its wanted run.
 		let mut stale: RangeSet<u64> = self
@@ -1883,47 +2008,182 @@ impl Misses {
 			.collect();
 		let mut arrived = RangeSet::new();
 		let servable = &drift.edge.servable;
-		let mut reusable = true;
-		let mut next = self
-			.wanted
-			.overlapping(&(floor..u64::MAX))
-			.next()
-			.map(|run| run.start.max(floor));
-		while let Some(from) = next {
-			let bound = state.arrival(from, servable).map(|slot| slot.group.start);
-			// An unfinished or hidden slot can change its own end or become a nearer
-			// presentation successor without a track write. Reuse only gaps with no slot
-			// before their already-started arrival, and keys this pass hands back to the feed.
-			let first = state.data.lookup.range(from..).next();
-			let own = first.is_some_and(|(&key, _)| key == from);
-			// A resumed group can adopt an earlier prefix without a track write.
-			let stable = first.is_none_or(|(&key, slot)| {
-				Some(key) == bound && slot.group.is_started() && slot.group.live_first_frame() == Some(0)
-			});
-			// A verdict holds only as far as the budget it was judged under.
-			let (budget, edge) = drift.budget.stretch(from);
-			let drifted = state.poll_drifted_wall(from, servable, budget, None, waiter, |at| {
-				*wall = Some(wall.map_or(at, |old| old.min(at)));
-			});
-			// A group the cache let go of ends the stretch below it, which its arrival bounds, so
-			// the keys above it start a stretch judged by their own successor. The stretch ends
-			// at the next live group or the budget's edge too, and the lookup stops there: past
-			// it the keys have another successor, found afresh from where the next stretch starts.
-			let ceiling = bound.into_iter().chain(edge).min();
-			let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
-			let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
-			// A group the cache holds that no walk hands out, such as one the publisher cut, is judged
-			// by its own end, which bounds none of the keys above it: it is a stretch of its own.
-			if own {
-				keys.end = keys.end.min(from.saturating_add(1));
-			}
-			next = self.stretches(state, keys, bound, drifted, &mut stale, &mut arrived);
-			// An abort before the drift check registered its watch can make it judge
-			// a different successor. Only the original one was checked for a fixed start.
-			reusable &=
-				(stable && first.is_none_or(|(_, slot)| !slot.group.is_aborted())) || (own && arrived.contains(&from));
+		let edge = |state: &TrackState| {
+			(state.live_edge(servable)).and_then(|edge| super::super::expiry::presented_micros(edge.timestamp))
+		};
+		// Before the changes are read, so one recorded after wakes the scan.
+		state.cache.watch_changes(waiter);
+		let changes = state.cache.changes();
+		let seen = Seen {
+			floor,
+			changes: changes.count,
+			cached: state.data.cached,
+		};
+		let mut edge_at = edge(state);
+		let mut starts = BTreeSet::new();
+		#[cfg(test)]
+		{
+			fresh.judged = 0;
 		}
-		(stale, arrived, reusable)
+		match fresh.seen {
+			Some(last) if last.floor == floor && changes.count.wrapping_sub(last.changes) <= changes.keys.len() => {
+				let mut dirty = std::mem::take(&mut fresh.wanted);
+				for n in 0..changes.count.wrapping_sub(last.changes) {
+					let key = changes.keys[last.changes.wrapping_add(n) % changes.keys.len()];
+					dirty.insert(key..key.saturating_add(1));
+				}
+				fresh.moved(&dirty, &mut starts);
+				if last.cached != seen.cached {
+					starts.extend(&fresh.open);
+				}
+				let now = state.cache.pool().now_wall();
+				let walled = fresh.wall.iter().take_while(|(at, _)| *at <= now);
+				starts.extend(walled.map(|(_, from)| *from));
+				if let Some(edge) = edge_at {
+					let crossed = fresh.media.iter().take_while(|(at, _)| *at <= edge);
+					starts.extend(crossed.map(|(_, from)| *from));
+				}
+				starts.extend(&fresh.volatile);
+			}
+			// Behind more changes than the track keeps, or judged under another floor.
+			_ => {
+				*fresh = Fresh::default();
+				starts.insert(floor);
+			}
+		}
+		fresh.seen = Some(seen);
+		loop {
+			self.rejudge(state, drift, waiter, fresh, floor, &starts, &mut stale, &mut arrived);
+			let Some(&(deadline, _)) = fresh.media.first() else {
+				break;
+			};
+			// Parked before the edge is resolved again, so a write crossing it is either seen
+			// here or wakes the scan.
+			state.cache.wakes().watch_micros(deadline, waiter);
+			let now = edge(state);
+			if now <= edge_at {
+				break;
+			}
+			let low = edge_at.map_or(0, |at| at.saturating_add(1));
+			let crossed = fresh.media.range((low, 0)..).take_while(|(at, _)| Some(*at) <= now);
+			starts = crossed.map(|(_, from)| *from).collect();
+			edge_at = now;
+			if starts.is_empty() {
+				break;
+			}
+		}
+		(stale, arrived)
+	}
+
+	/// Judge the stretches again from each of `starts` on, until one starts where `fresh` holds
+	/// a stretch no start moved, replacing what `fresh` held in between.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "one scan's inputs, borrowed apart from its index and verdicts"
+	)]
+	fn rejudge(
+		&self,
+		state: &TrackState,
+		drift: &Drift,
+		waiter: &kio::Waiter,
+		fresh: &mut Fresh,
+		floor: u64,
+		starts: &BTreeSet<u64>,
+		stale: &mut RangeSet<u64>,
+		arrived: &mut RangeSet<u64>,
+	) {
+		let wanted_from = |key: u64| (self.wanted.overlapping(&(key..u64::MAX)).next()).map(|run| run.start.max(key));
+		// The keys below this were judged already.
+		let mut judged = 0;
+		for &start in starts {
+			if start < judged {
+				continue;
+			}
+			let mut at = wanted_from(start.max(floor));
+			let mut found = Vec::new();
+			let until = loop {
+				let Some(from) = at else {
+					break None;
+				};
+				let (next, stretch) = self.stretch(state, drift, waiter, from, stale, arrived);
+				#[cfg(test)]
+				{
+					fresh.judged += 1;
+				}
+				at = next.and_then(wanted_from);
+				found.extend(stretch.map(|stretch| (from, Stretch { next: at, ..stretch })));
+				if let Some(next) = at
+					&& fresh.stretches.contains_key(&next)
+					&& !starts.contains(&next)
+				{
+					break Some(next);
+				}
+			};
+			fresh.remove(start..until.unwrap_or(u64::MAX));
+			for (from, stretch) in found {
+				fresh.insert(from, stretch);
+			}
+			let Some(until) = until else {
+				break;
+			};
+			judged = until;
+		}
+	}
+
+	/// Judge the stretch of the wanted runs from `from`, putting what it gives up in `stale`
+	/// and the groups the live feed cached inside it in `arrived`. Returns where the next
+	/// stretch starts, and while this one is fresh, what can move its verdict.
+	fn stretch(
+		&self,
+		state: &TrackState,
+		drift: &Drift,
+		waiter: &kio::Waiter,
+		from: u64,
+		stale: &mut RangeSet<u64>,
+		arrived: &mut RangeSet<u64>,
+	) -> (Option<u64>, Option<Stretch>) {
+		let servable = &drift.edge.servable;
+		let bound = state.arrival(from, servable).map(|slot| slot.group.start);
+		// An unfinished or hidden slot can change its own end or become a nearer
+		// presentation successor with no change recorded. Trust only gaps with no slot
+		// before their already-started arrival, and keys this pass hands back to the feed.
+		let first = state.data.lookup.range(from..).next();
+		let own = first.is_some_and(|(&key, _)| key == from);
+		// A resumed group can adopt an earlier prefix without a track write.
+		let stable = first.is_none_or(|(&key, slot)| {
+			Some(key) == bound && slot.group.is_started() && slot.group.live_first_frame() == Some(0)
+		});
+		// A verdict holds only as far as the budget it was judged under.
+		let (budget, edge) = drift.budget.stretch(from);
+		let mut media = None;
+		let drifting = state.poll_drift(from, servable, budget, None, waiter, |reach, budget| {
+			media = super::super::expiry::deadline(reach, budget);
+		});
+		// A group the cache let go of ends the stretch below it, which its arrival bounds, so
+		// the keys above it start a stretch judged by their own successor. The stretch ends
+		// at the next live group or the budget's edge too, and the lookup stops there: past
+		// it the keys have another successor, found afresh from where the next stretch starts.
+		let ceiling = bound.into_iter().chain(edge).min();
+		let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
+		let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
+		// A group the cache holds that no walk hands out, such as one the publisher cut, is judged
+		// by its own end, which bounds none of the keys above it: it is a stretch of its own.
+		if own {
+			keys.end = keys.end.min(from.saturating_add(1));
+		}
+		let next = self.stretches(state, keys, bound, drifting.drifted, stale, arrived);
+		// An abort before the drift check registered its watch can make it judge
+		// a different successor. Only the original one was checked for a fixed start.
+		let fixed =
+			(stable && first.is_none_or(|(_, slot)| !slot.group.is_aborted())) || (own && arrived.contains(&from));
+		let fresh = (!drifting.drifted).then_some(Stretch {
+			next,
+			read: drifting.read,
+			wall: drifting.wall,
+			media,
+			volatile: !fixed,
+		});
+		(next, fresh)
 	}
 
 	/// Visit the stretches of the wanted runs in `keys` starting below `bound`, all judged
@@ -2013,15 +2273,8 @@ impl Misses {
 		given_up: &mut GivenUp,
 	) {
 		self.update(asking);
-		// Shrinking the wanted set leaves the remaining verdicts valid. A newly
-		// wanted run has never been scanned.
-		if !runs.is_empty()
-			&& let Some(expiry) = &mut self.expiry
-		{
-			expiry.track.reset();
-		}
 		for run in runs.iter() {
-			self.wanted.insert(run.clone());
+			self.want(run.clone());
 			self.unasked.insert(run.clone());
 		}
 		self.promote(state, fills, asking, given_up);
