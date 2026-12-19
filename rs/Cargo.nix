@@ -65766,6 +65766,24 @@ rec {
             features = [ "handle-panics" ];
           }
           {
+            name = "quick-xml";
+            packageId = "quick-xml 0.41.0";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "overlapped-lists"
+              "serialize"
+            ];
+          }
+          {
+            name = "quick-xml";
+            packageId = "quick-xml 0.41.0";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "overlapped-lists"
+              "serialize"
+            ];
+          }
+          {
             name = "quote";
             packageId = "quote";
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
@@ -66364,16 +66382,6 @@ rec {
             packageId = "windows-core 0.62.2";
             rename = "windows-core-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-          }
-          {
-            name = "windows-sys";
-            packageId = "windows-sys 0.101.0";
-            rename = "windows-sys-26f2e2773eea2a46";
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "Win32_Networking_WinSock"
-              "Win32_System_IO"
-            ];
           }
           {
             name = "windows-sys";
@@ -67380,6 +67388,24 @@ rec {
             features = [ "handle-panics" ];
           }
           {
+            name = "quick-xml";
+            packageId = "quick-xml 0.41.0";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [
+              "overlapped-lists"
+              "serialize"
+            ];
+          }
+          {
+            name = "quick-xml";
+            packageId = "quick-xml 0.41.0";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [
+              "overlapped-lists"
+              "serialize"
+            ];
+          }
+          {
             name = "quote";
             packageId = "quote";
             target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
@@ -67976,16 +68002,6 @@ rec {
             packageId = "windows-core 0.62.2";
             rename = "windows-core-7625e418397b3a5d";
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-          }
-          {
-            name = "windows-sys";
-            packageId = "windows-sys 0.101.0";
-            rename = "windows-sys-26f2e2773eea2a46";
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "Win32_Networking_WinSock"
-              "Win32_System_IO"
-            ];
           }
           {
             name = "windows-sys";

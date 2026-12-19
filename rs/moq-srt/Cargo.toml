@@ -19,7 +19,6 @@ _fuzz = ["moq-mux/_fuzz"]
 # Pure library: the SRT <-> MoQ gateway. The CLI lives in `moq-cli` (the `srt`
 # subcommand); a relay can also embed `moq_srt::Server` against its own origin.
 [dependencies]
-rand = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 # The media max age an ingest declares by default.
@@ -31,6 +30,7 @@ kio = { workspace = true, features = ["runtime"] }
 kodecs-srt = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
+rand = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
