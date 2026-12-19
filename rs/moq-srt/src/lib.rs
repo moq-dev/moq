@@ -29,7 +29,7 @@
 //! `moq_net::stats::Session::wire` before accepting to count them in the relay's stats, and keep
 //! the guard it returns until the accepting future resolves: dropping it ends the registration.
 //!
-//! A connection encrypts with the [`Import::encryption`] or [`Export::encryption`] it was
+//! A connection encrypts with the `Import::encryption` or `Export::encryption` it was
 //! accepted with, which an embedder may pick per connection from its stream id. A caller whose
 //! encryption does not match is refused during the handshake with libsrt's reason, failing with
 //! [`Error::Refused`], and the listener keeps serving everyone else. To learn that outcome before
