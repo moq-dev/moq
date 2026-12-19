@@ -234,24 +234,32 @@ fn transport_error(conn: &mut Connection) -> TransportError {
 #[test]
 fn rejects_prohibited_frames() {
 	// PING, ACK, CRYPTO, HANDSHAKE_DONE
-	let frames: &[&[u8]] = &[&[0x01], &[0x02, 0x00, 0x00, 0x00, 0x00], &[0x06, 0x00, 0x00], &[0x1e]];
-	for frame in frames {
+	let frames: &[(&[u8], FrameType)] = &[
+		(&[0x01], FrameType::PING),
+		(&[0x02, 0x00, 0x00, 0x00, 0x00], FrameType::ACK),
+		(&[0x06, 0x00, 0x00], FrameType::CRYPTO),
+		(&[0x1e], FrameType::HANDSHAKE_DONE),
+	];
+	for &(frame, expected_ty) in frames {
 		let now = Instant::now();
 		let mut server = Connection::new(config(Version::QMux02), Side::Server, now);
 		server.handle_record(after_params(Version::QMux02, frame), now);
 		let err = transport_error(&mut server);
-		assert_eq!(err.code, TransportErrorCode::PROTOCOL_VIOLATION, "{frame:?}");
-		// The violation goes out as a CONNECTION_CLOSE after our parameters
+		assert_eq!(err.code, TransportErrorCode::FRAME_ENCODING_ERROR, "{frame:?}");
+		assert_eq!(err.frame, Some(expected_ty), "{frame:?}");
+		// The error goes out as a CONNECTION_CLOSE after our parameters
 		let record = server.transmit(now).unwrap();
 		let mut rest = record.clone();
 		assert!(matches!(
 			wire::next_frame(&mut rest).unwrap(),
 			Some(wire::Frame::TransportParameters(_))
 		));
-		assert!(matches!(
+		assert_matches::assert_matches!(
 			wire::next_frame(&mut rest).unwrap(),
-			Some(wire::Frame::Quic(frame::Frame::Close(Close::Connection(_))))
-		));
+			Some(wire::Frame::Quic(frame::Frame::Close(Close::Connection(close))))
+				if close.error_code == TransportErrorCode::FRAME_ENCODING_ERROR
+					&& close.frame_type == Some(expected_ty)
+		);
 		assert!(server.is_drained());
 	}
 }

@@ -942,7 +942,7 @@ impl Connection {
 			// ACK, PING, CRYPTO, NEW_TOKEN, connection ID and path management, ACK_FREQUENCY,
 			// IMMEDIATE_ACK, and HANDSHAKE_DONE have no place on a reliable transport
 			frame => {
-				let mut err = TransportError::PROTOCOL_VIOLATION("frame prohibited in QMux");
+				let mut err = TransportError::FRAME_ENCODING_ERROR("frame prohibited in QMux");
 				err.frame = Some(frame.ty());
 				return Err(err);
 			}
