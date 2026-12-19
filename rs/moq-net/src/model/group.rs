@@ -4944,6 +4944,33 @@ impl Handle {
 	}
 }
 
+/// Where a group ends, watched without reading it or keeping it wanted; see
+/// [`Consumer::end_watch`].
+#[cfg(feature = "async")]
+pub(crate) struct EndWatch {
+	state: kio::ConsumerPassive<ChannelState>,
+}
+
+#[cfg(feature = "async")]
+impl EndWatch {
+	/// Where the group ends once its outcome is final: `None` unless it finished whole with
+	/// an end (see [`Producer::finish_at`]).
+	pub(crate) fn poll_end(&self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
+		let end = |state: &ChannelState| match state.outcome {
+			Outcome::Finished(_, end) | Outcome::Released(_, end, _) => end,
+			Outcome::Open | Outcome::Aborted(_) => None,
+		};
+		let polled = self.state.poll(waiter, |state| match state.outcome {
+			Outcome::Open => Poll::Pending,
+			_ => Poll::Ready(end(state)),
+		});
+		Poll::Ready(match ready!(polled) {
+			Ok(end) => end,
+			Err(closed) => end(&closed),
+		})
+	}
+}
+
 /// The outcome of a group's state polled from a handle: the channel closing short of one
 /// (every writer gone without a finish or abort) reads as [`Error::Dropped`].
 fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, ChannelState>>>) -> Poll<Result<()>> {
@@ -5469,6 +5496,14 @@ impl Consumer {
 	/// finished, or the abort error.
 	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		self.cursor.poll(waiter, |state| state.poll_outcome())
+	}
+
+	/// Watch where the copy this cursor reads ends, without reading it or keeping it wanted.
+	#[cfg(feature = "async")]
+	pub(crate) fn end_watch(&self) -> EndWatch {
+		EndWatch {
+			state: self.cursor.state.passive(),
+		}
 	}
 
 	/// The index of the first frame the group holds (see `Producer::start_at`).

@@ -74,6 +74,39 @@ fn a_proven_tail_loses_proof_only_below_what_it_forgot() {
 	assert!(!lost(&tail, 0..4), "only 3 is owed, above what it forgot");
 }
 
+/// Lite-07: a group stream evicted before its GROUP_END took the proof of its span with it,
+/// so the start past its key is given up on, until the wire names it after all: a SKIP of
+/// the span, or the next group's own stream. An unproven tail waits out its grace instead.
+#[test]
+fn an_evicted_span_loses_only_the_proof_it_carried() {
+	let lost = |tail: &Tail, owed: Range<u64>| tail.lost(std::slice::from_ref(&owed));
+	let now = Instant::ZERO;
+	let evicted = || {
+		let mut tail = Tail::proven();
+		tail.account(0..6, now);
+		tail.forget_span(5);
+		tail
+	};
+	let mut tail = evicted();
+	assert!(lost(&tail, 6..7), "the span's next start went unread");
+	assert!(lost(&tail, 6..9), "reaches below what it forgot");
+	assert!(!lost(&tail, 5..6), "the evicted group's own key was accounted for");
+	assert!(!lost(&tail, 7..9), "above the span's first start, still waited for");
+
+	// A SKIP of the span names its starts after all.
+	let mut skipped = evicted();
+	skipped.account(6..9, now);
+	assert!(!lost(&skipped, 6..9));
+	// So does the next group's own stream, where the span held no other start.
+	tail.account(6..7, now);
+	assert!(!lost(&tail, 6..7));
+
+	let mut unproven = Tail::new(Duration::from_secs(1));
+	unproven.account(0..6, now);
+	unproven.forget_span(5);
+	assert!(!lost(&unproven, 6..7), "an unproven tail never loses proof");
+}
+
 /// A stream that outlives the grace still reaches `complete` once it finishes.
 #[kio::test]
 async fn completion_is_judged_after_the_grace() {

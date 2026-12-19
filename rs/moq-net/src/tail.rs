@@ -13,7 +13,12 @@
 //! on its own stream's FIN or reset, never because its track ended. A lost datagram is not
 //! owed: it leaves a hole that waits out the grace like a stream reset before its header.
 
-use std::{collections::BTreeMap, ops::Range, task::Poll, time::Duration};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	ops::Range,
+	task::Poll,
+	time::Duration,
+};
 
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
@@ -36,6 +41,8 @@ pub(crate) struct Tail {
 	first: Option<u64>,
 	// Streams whose header arrived and that are still being read.
 	active: u64,
+	// Group keys whose span proof was lost to receive eviction.
+	evicted: BTreeSet<u64>,
 	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
 	writers: BTreeMap<(u64, u64), group::Handle>,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
@@ -58,6 +65,7 @@ impl Tail {
 			streams: 0,
 			first: None,
 			active: 0,
+			evicted: BTreeSet::new(),
 			writers: BTreeMap::new(),
 			ended: false,
 		}
@@ -78,9 +86,13 @@ impl Tail {
 	/// it forgot was accounted for, and waiting could never settle. What it owes above that is still
 	/// waited for, since the wire can yet account for it.
 	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
-		self.ledger.forgotten().is_some_and(|below| {
-			owed.iter()
-				.any(|owed| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
+		owed.iter().any(|owed| {
+			self.evicted_gaps()
+				.any(|gap| owed.start < gap.end && gap.start < owed.end && !self.covers(gap.start..gap.end))
+				|| self
+					.ledger
+					.forgotten()
+					.is_some_and(|below| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
 		})
 	}
 
@@ -89,7 +101,17 @@ impl Tail {
 	/// whether proof was lost.
 	pub fn answered(&self, groups: Range<u64>) -> bool {
 		let below = self.ledger.forgotten().unwrap_or(0);
-		self.covers(groups.start.max(below)..groups.end)
+		let mut start = groups.start.max(below);
+		for gap in self.evicted_gaps() {
+			if gap.end <= start || gap.start >= groups.end {
+				continue;
+			}
+			if !self.covers(start..gap.start.min(groups.end)) {
+				return false;
+			}
+			start = start.max(gap.end);
+		}
+		self.covers(start..groups.end)
 	}
 
 	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
@@ -99,10 +121,39 @@ impl Tail {
 		let below = self.ledger.forgotten().unwrap_or(0);
 		let forgotten = groups.start..groups.end.min(below);
 		let rest = groups.start.max(below)..groups.end;
+		let marked = self.evicted_gaps().filter_map(move |gap| {
+			let start = gap.start.max(groups.start);
+			let end = gap.end.min(groups.end);
+			(start < end).then_some(start..end)
+		});
 		(!forgotten.is_empty())
 			.then_some(forgotten)
 			.into_iter()
+			.chain(marked)
 			.chain(self.accounted(rest))
+	}
+
+	/// Lite-07: a stream whose header named the group at `key` was evicted before its span was
+	/// accounted for, discarding the GROUP_END that proved it. The publisher may have seen the
+	/// stream's FIN acknowledged, so it never names those starts again: the tail stops vouching
+	/// for what it does not cover below the first of them, so [`Self::lost`] gives the
+	/// subscription up rather than wait for good, unless the wire accounts for that start yet.
+	pub fn forget_span(&mut self, key: u64) {
+		if self.ledger.is_proven() && !self.covers(key.saturating_add(1)..key.saturating_add(2)) {
+			self.evicted.insert(key);
+			while self.evicted.len() > crate::ledger::MAX_RUNS {
+				if let Some(key) = self.evicted.pop_first() {
+					self.ledger.forget_below(key.saturating_add(2));
+				}
+			}
+		}
+	}
+
+	fn evicted_gaps(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+		self.evicted.iter().map(|&key| {
+			let start = key.saturating_add(1);
+			start..start.saturating_add(1)
+		})
 	}
 
 	/// Record that the publisher's FIN ended the track.
@@ -153,6 +204,15 @@ impl Tail {
 			return;
 		}
 		self.ledger.account(groups, now);
+		let cleared: Vec<_> = self
+			.evicted
+			.iter()
+			.filter(|&&key| self.covers(key.saturating_add(1)..key.saturating_add(2)))
+			.copied()
+			.collect();
+		for key in cleared {
+			self.evicted.remove(&key);
+		}
 		self.expire(now);
 	}
 

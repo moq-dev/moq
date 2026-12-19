@@ -573,6 +573,13 @@ impl Subscriber {
 		serving.map_or(end, |serving| serving.span_end(end))
 	}
 
+	/// The span of the whole group the serving copy holds around `key`; see
+	/// [`track::Subscriber::whole_around`].
+	pub(in super::super) fn whole_around(&self, key: u64) -> Option<std::ops::Range<u64>> {
+		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
+		serving.and_then(|serving| serving.whole_around(key))
+	}
+
 	/// A nested front judges expiry on its serving copy.
 	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
 		self.reader()

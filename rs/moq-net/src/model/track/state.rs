@@ -811,6 +811,15 @@ impl TrackState {
 		}
 	}
 
+	/// The span of the group held whole that holds `key` strictly past its start, which no other
+	/// group starts inside: `None` when the group starting below `key` is not held whole or ends
+	/// at or before it.
+	pub(super) fn whole_around(&self, key: u64) -> Option<ops::Range<u64>> {
+		let (&start, slot) = self.data.lookup.range(..key).next_back()?;
+		let end = slot.end()?;
+		(end > key).then_some(start..end)
+	}
+
 	/// When the latest group cached at `keys` landed here, `None` when none is.
 	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		self.data.lookup.range(keys).map(|(_, slot)| slot.arrived).max()

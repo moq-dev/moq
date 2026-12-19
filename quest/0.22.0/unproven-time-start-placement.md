@@ -22,10 +22,6 @@ Guidance:
 
 Public API: none. Wire: none.
 
-## Related
-
-- [Unproven starts on lite-07](/quest/0.22.0/lite07-unproven-starts.md) - related timeline start boundary enforcement
-
 ## Closes
 
 - [#12272](https://github.com/moq-dev/moq/issues/12272)
