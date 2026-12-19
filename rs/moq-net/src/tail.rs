@@ -101,10 +101,17 @@ impl Tail {
 	/// whether proof was lost.
 	pub fn answered(&self, groups: Range<u64>) -> bool {
 		let below = self.ledger.forgotten().unwrap_or(0);
-		self.covers(groups.start.max(below)..groups.end)
-			|| self
-				.evicted_gaps()
-				.all(|gap| groups.start < gap.end && gap.start < groups.end && self.covers(gap.start..gap.end))
+		let mut start = groups.start.max(below);
+		for gap in self.evicted_gaps() {
+			if gap.end <= start || gap.start >= groups.end {
+				continue;
+			}
+			if !self.covers(start..gap.start.min(groups.end)) {
+				return false;
+			}
+			start = start.max(gap.end);
+		}
+		self.covers(start..groups.end)
 	}
 
 	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
