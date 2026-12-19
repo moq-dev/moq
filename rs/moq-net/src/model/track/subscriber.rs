@@ -2283,7 +2283,10 @@ impl Subscriber {
 			}
 			// The copies take the change now, not on the next read, so it reaches their
 			// sources even while nobody reads.
-			Inner::Resume(resume, _) => resume.mirror().sync(),
+			Inner::Resume(resume, logical) => {
+				resume.mirror().sync();
+				resume.rejudge(&mut logical.record);
+			}
 		}
 		// Retire the gaps the ranges left behind now, not on the next read.
 		self.settle_record(None);

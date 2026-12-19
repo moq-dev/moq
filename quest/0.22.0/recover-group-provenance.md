@@ -18,7 +18,3 @@ Accepted on [moq-dev/moq#9768](https://github.com/moq-dev/moq/pull/9768) by the 
 - Judge an OLD drop by the `Max Age` it carries rather than the copy's narrowest `judging`; resets still need `judging`.
 - Extend `rs/moq-net/verify/recover/StaleRecover.tla` with a second route and the delivering request, so the two cases above fail `AnswersAsUpstream` or `AsksOnlyWhenWider` without provenance and pass with it.
 - Add a failing-first Rust and JS test for each case, with mocked time.
-
-## Related
-
-- [A widened resumed ordered reader asks its copies' stale give-ups again](/quest/0.22.0/widened-front-reader-asks-stale-again.md) - also re-judges a copy's stale verdicts across route switches

@@ -849,6 +849,8 @@ export type SourceStart =
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
  */
 export interface ResumeSource {
+	/** Current widest max age in milliseconds for the logical reader. */
+	budget(): number;
 	/** Shared identity of the front's skip history across its subscribers. */
 	readonly route: object;
 	/** Observe a serving copy's abort, including delivery failures a resumable reader waits past. */
