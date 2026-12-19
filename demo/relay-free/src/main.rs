@@ -1,12 +1,20 @@
 mod scene;
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+	collections::VecDeque,
+	net::{Ipv4Addr, SocketAddr},
+	sync::Arc,
+	time::Duration,
+};
 
 use anyhow::Context;
 use kio::clock;
 use moq_net::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::{
+	io::{AsyncReadExt, AsyncWriteExt},
+	sync::{Semaphore, SemaphorePermit, watch},
+};
 
 const FPS: u32 = 25;
 // Each viewer owns a CPU renderer and software encoder.
@@ -85,13 +93,8 @@ impl Renderer for Grid {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-	let port = std::env::args()
-		.nth(1)
-		.map(|port| port.parse())
-		.transpose()?
-		.unwrap_or(4444);
-	anyhow::ensure!(port != 80, "Producer port 80 is not supported.");
-	let http = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+	let bind = parse_bind(std::env::args().nth(1).as_deref())?;
+	let http = tokio::net::TcpListener::bind(bind).await?;
 	let mut config = moq_tokio::server::Config::default();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(http.local_addr()?));
 	config.listen.tls.generate = vec!["localhost".into()];
@@ -103,17 +106,57 @@ async fn main() -> anyhow::Result<()> {
 		.into_iter()
 		.next()
 		.context("missing certificate")?;
-	let app = axum::Router::new().route(
-		"/certificate.sha256",
-		axum::routing::get(move || async move { ([("access-control-allow-origin", "*")], fingerprint) }),
-	);
 	println!("Relay-free producer listening on http://{addr}");
 
 	tokio::select! {
-		result = axum::serve(http, app) => result?,
+		result = serve_fingerprint(http, fingerprint) => result?,
 		result = accept(listener) => result?,
 	}
 	Ok(())
+}
+
+fn parse_bind(arg: Option<&str>) -> anyhow::Result<SocketAddr> {
+	let Some(arg) = arg else {
+		return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 4444)));
+	};
+	if let Ok(port) = arg.parse::<u16>() {
+		return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+	}
+	arg.parse::<SocketAddr>()
+		.with_context(|| format!("expected a port or socket address, got {arg:?}"))
+}
+
+async fn serve_fingerprint(listener: tokio::net::TcpListener, fingerprint: String) -> anyhow::Result<()> {
+	let body = fingerprint.into_bytes();
+	let headers = format!(
+		"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\naccess-control-allow-origin: *\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+		body.len()
+	);
+	let head: Arc<[u8]> = headers.as_bytes().into();
+	let get: Arc<[u8]> = [headers.as_bytes(), &body].concat().into();
+	let not_found: Arc<[u8]> = b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+		.as_slice()
+		.into();
+
+	loop {
+		let (mut stream, _) = listener.accept().await?;
+		let (head, get, not_found) = (head.clone(), get.clone(), not_found.clone());
+		tokio::spawn(async move {
+			let mut buf = [0_u8; 4096];
+			let Ok(Ok(n)) = clock::timeout(Duration::from_secs(5), stream.read(&mut buf)).await else {
+				return;
+			};
+			let line = buf[..n].split(|&b| b == b'\n').next().unwrap_or_default();
+			let reply = if line.starts_with(b"GET /certificate.sha256 ") {
+				&get[..]
+			} else if line.starts_with(b"HEAD /certificate.sha256 ") {
+				&head[..]
+			} else {
+				&not_found[..]
+			};
+			let _ = stream.write_all(reply).await;
+		});
+	}
 }
 
 async fn accept(mut listener: moq_tokio::server::Listener) -> anyhow::Result<()> {
@@ -131,7 +174,7 @@ async fn accept(mut listener: moq_tokio::server::Listener) -> anyhow::Result<()>
 	}
 }
 
-async fn serve(request: moq_tokio::server::Request, permit: SemaphorePermit<'static>) -> anyhow::Result<()> {
+async fn serve(request: moq_tokio::server::Request, _permit: SemaphorePermit<'static>) -> anyhow::Result<()> {
 	let publish = moq_tokio::origin::spawn();
 	let controls = moq_tokio::origin::spawn();
 	let incoming = controls.consume();
@@ -146,7 +189,7 @@ async fn serve(request: moq_tokio::server::Request, permit: SemaphorePermit<'sta
 	tokio::select! {
 		_ = session.closed() => Ok(()),
 		result = read_control(incoming, input_tx) => result,
-		result = run_video(permit, publish_video(route.broadcast().clone(), Grid::default(), input_rx, session.clone())) => result,
+		result = publish_video(route.broadcast().clone(), Grid::default(), input_rx, session.clone()) => result,
 	}
 }
 
@@ -176,30 +219,12 @@ async fn read_control(
 	Ok(())
 }
 
-// Dropping the select branch detaches this task. Keep the slot until the entire
-// pipeline stops: even a normal write can start a codec thread after an idle period.
-async fn run_video(
-	permit: SemaphorePermit<'static>,
-	video: impl Future<Output = anyhow::Result<()>> + Send + 'static,
-) -> anyhow::Result<()> {
-	tokio::spawn(async move {
-		let _permit = permit;
-		video.await
-	})
-	.await?
-}
-
 async fn publish_video(
 	mut broadcast: moq_net::broadcast::Producer,
 	mut renderer: impl Renderer + Send + 'static,
 	mut input: watch::Receiver<(Control, clock::Instant)>,
 	session: moq_net::Session,
 ) -> anyhow::Result<()> {
-	// The control reader owns the only sender. Once it goes away, finish the
-	// current operation without starting another render or encoder write.
-	if input.has_changed().is_err() {
-		return Ok(());
-	}
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
 	let timing_track = broadcast
 		.create_track(
@@ -237,9 +262,6 @@ async fn publish_video(
 	ticker.set_missed_tick_behavior(clock::MissedTickBehavior::Skip);
 	loop {
 		ticker.tick().await;
-		if input.has_changed().is_err() {
-			return Ok(());
-		}
 		let (control, received_at) = input.borrow_and_update().clone();
 		let frame_start = clock::now();
 		let timestamp_us = frame_start.saturating_duration_since(start).as_micros() as u64;
@@ -256,9 +278,6 @@ async fn publish_video(
 			(renderer, pixels, changed)
 		})
 		.await?;
-		if input.has_changed().is_err() {
-			return Ok(());
-		}
 		if changed && applied.is_none_or(|(applied, _)| applied != sequence) {
 			applied = Some((sequence, received_at));
 			remaining_samples = TIMING_FRAMES;
@@ -337,72 +356,18 @@ fn mark_frame(pixels: &mut [u32], sequence: u32) {
 mod tests {
 	use super::*;
 
-	#[tokio::test]
-	async fn disconnect_during_encoder_reopen_holds_slot_until_write_finishes() {
-		static SLOT: Semaphore = Semaphore::const_new(1);
-		let (input_tx, mut input_rx) = watch::channel(());
-		let (reopening, started) = tokio::sync::oneshot::channel();
-		let (finish, blocked) = tokio::sync::oneshot::channel();
-		let (finished, done) = tokio::sync::oneshot::channel();
-		let viewer = tokio::spawn(run_video(SLOT.try_acquire().unwrap(), async move {
-			// Simulate a later write waiting on codec readiness after an idle period.
-			input_rx.changed().await.unwrap();
-			reopening.send(()).unwrap();
-			blocked.await.unwrap();
-			assert!(input_rx.has_changed().is_err());
-			finished.send(()).unwrap();
-			Ok(())
-		}));
-		input_tx.send_replace(());
-		started.await.unwrap();
-		viewer.abort();
-		drop(input_tx);
-		assert!(viewer.await.is_err());
-		assert!(SLOT.try_acquire().is_err());
-		finish.send(()).unwrap();
-		done.await.unwrap();
-		let _replacement = SLOT.acquire().await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn disconnect_holds_slot_until_encoder_opens() {
-		static SLOT: Semaphore = Semaphore::const_new(1);
-		let permit = SLOT.try_acquire().unwrap();
-		let (started, running) = tokio::sync::oneshot::channel();
-		let (finish, blocked) = tokio::sync::oneshot::channel();
-		let viewer = tokio::spawn(run_video(permit, async move {
-			started.send(()).unwrap();
-			blocked.await.unwrap();
-			Ok(())
-		}));
-		running.await.unwrap();
-		viewer.abort();
-		assert!(viewer.await.is_err());
-		assert!(SLOT.try_acquire().is_err());
-		finish.send(()).unwrap();
-		let _replacement = SLOT.acquire().await.unwrap();
-	}
-
-	#[tokio::test]
-	async fn disconnect_holds_slot_until_render_finishes() {
-		static SLOT: Semaphore = Semaphore::const_new(1);
-		let permit = SLOT.try_acquire().unwrap();
-		let (started, running) = tokio::sync::oneshot::channel();
-		let (finish, blocked) = tokio::sync::oneshot::channel();
-		let viewer = tokio::spawn(run_video(permit, async move {
-			tokio::task::spawn_blocking(move || {
-				started.send(()).unwrap();
-				let _ = blocked.blocking_recv();
-			})
-			.await?;
-			Ok(())
-		}));
-		running.await.unwrap();
-		viewer.abort();
-		assert!(viewer.await.is_err());
-		assert!(SLOT.try_acquire().is_err());
-		finish.send(()).unwrap();
-		let _replacement = SLOT.acquire().await.unwrap();
+	#[test]
+	fn bind_accepts_default_port_and_socket_addr() {
+		assert_eq!(parse_bind(None).unwrap(), SocketAddr::from((Ipv4Addr::LOCALHOST, 4444)));
+		assert_eq!(
+			parse_bind(Some("0")).unwrap(),
+			SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+		);
+		assert_eq!(
+			parse_bind(Some("0.0.0.0:4444")).unwrap(),
+			SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4444))
+		);
+		assert!(parse_bind(Some("not-an-addr")).is_err());
 	}
 
 	#[test]

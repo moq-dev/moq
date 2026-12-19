@@ -51,12 +51,6 @@ async function main() {
 	const context = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
 	if (!context) throw new Error("Canvas 2D is unavailable");
 	const url = new URL(new URLSearchParams(location.search).get("producer") ?? "http://127.0.0.1:4444");
-	// The smoke test varies the port. Keep controls on the Rust producer's loopback address.
-	if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.href !== `${url.origin}/`) {
-		throw new Error("The producer must use http://127.0.0.1 with an explicit port.");
-	}
-	// URL normalizes :80 away, so the HTTPS upgrade would silently switch to 443.
-	if (!url.port) throw new Error("Producer port 80 is not supported.");
 	const outgoing = new Moq.Origin.Producer();
 	const incoming = new Moq.Origin.Producer();
 	const route = outgoing.route(Moq.Path.from("viewer/relay-free"));
@@ -70,23 +64,25 @@ async function main() {
 		websocket: { enabled: false },
 	}).catch((cause: unknown) => {
 		const detail = cause instanceof Error ? cause.message : String(cause);
-		const hint =
-			url.port === "4444"
-				? "Check that the producer is running."
-				: "Check the producer port. Browsers block some ports. Try the default port 4444 on both sides.";
-		throw new Error(`Could not connect to ${url.origin}. ${hint} (${detail})`, { cause });
+		throw new Error(`Could not connect to ${url.origin}. Check that the producer is running. (${detail})`, {
+			cause,
+		});
 	});
-	const decodeTiming = new Map<number, Watch.Video.FrameTiming>();
+	const arrived = new Map<number, Watch.Clock.Instant>();
+	const decoded = new Map<number, Watch.Clock.Instant>();
 	const producerTiming = new Map<number, ProducerTiming>();
 	const player = new Watch.Player({
 		origin: incoming,
 		name: Moq.Path.from("world.hang"),
 		delay: "instant",
-		video: { canvas, backend: "2d", visible: "always", measureTiming: true },
+		video: { canvas, backend: "2d", visible: "always" },
 	});
 
-	const stopDecodeTiming = player.video.out.frameTiming.subscribe((sample) => {
-		if (sample) remember(decodeTiming, sample.timestamp.asMicros(), sample);
+	const stopArrived = player.sync.out.timestamp.subscribe((ts) => {
+		if (ts) remember(arrived, Math.trunc(ts.asMicros()), Watch.Clock.now());
+	});
+	const stopDecoded = player.video.out.timestamp.subscribe((ts) => {
+		if (ts) remember(decoded, Math.trunc(ts.asMicros()), Watch.Clock.now());
 	});
 
 	let ready = false;
@@ -185,22 +181,18 @@ async function main() {
 			const totalMs = paintedAt.since(Watch.Clock.Instant.ZERO).asMillis() - sentAt;
 			latency.value = `${totalMs.toFixed(1)} ms`;
 			latency.dataset.sequence = String(applied);
-			const timestampUs = timestamp.asMicros();
-			const timing = decodeTiming.get(timestampUs);
-			const bufferMs = timing?.submitted.since(timing.arrived).add(timing.ready.since(timing.decoded)).asMillis();
-			const decodeMs = timing?.decoded.since(timing.submitted).asMillis();
-			const renderMs = timing && paintedAt.since(timing.ready).asMillis();
-			showTime("buffer-time", bufferMs);
+			const timestampUs = Math.trunc(timestamp.asMicros());
+			const arrivedAt = arrived.get(timestampUs);
+			const decodedAt = decoded.get(timestampUs);
+			const decodeMs = arrivedAt && decodedAt ? decodedAt.since(arrivedAt).asMillis() : undefined;
+			const renderMs = decodedAt ? paintedAt.since(decodedAt).asMillis() : undefined;
 			showTime("decode-time", decodeMs);
 			showTime("render-time", renderMs);
 			measured = {
 				sequence: applied,
 				timestamp: timestampUs,
 				totalMs,
-				browserMs:
-					bufferMs !== undefined && decodeMs !== undefined && renderMs !== undefined
-						? bufferMs + decodeMs + renderMs
-						: undefined,
+				browserMs: decodeMs !== undefined && renderMs !== undefined ? decodeMs + renderMs : undefined,
 			};
 			showProducerTiming();
 		}
@@ -265,7 +257,8 @@ async function main() {
 		timingTrack = undefined;
 		track?.close();
 		stopWatching();
-		stopDecodeTiming();
+		stopArrived();
+		stopDecoded();
 		for (const stop of stopPlaybackErrors) stop();
 		player.close();
 		outgoing.close();

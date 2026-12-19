@@ -70,15 +70,7 @@ try {
 		assert.equal(await page.locator("#timing-status").isHidden(), true);
 		const stages: string[] = [];
 		let stageTotal = 0;
-		for (const id of [
-			"frame-wait",
-			"scene-time",
-			"encode-time",
-			"buffer-time",
-			"decode-time",
-			"render-time",
-			"rtt",
-		]) {
+		for (const id of ["frame-wait", "scene-time", "encode-time", "decode-time", "render-time", "rtt"]) {
 			const value = (await page.locator(`#${id}`).textContent()) ?? "";
 			assert.match(value, /^\d+(\.\d+)? ms$/, id);
 			stages.push(`${id}=${value}`);
@@ -133,38 +125,6 @@ try {
 		assert.match(latency ?? "", /^\d+(\.\d+)? ms$/);
 		console.log(`WASD, arrow keys, and mouse round trips passed. Latest input-to-canvas ${latency}`);
 		await page.close();
-
-		const blocked = await browser.newPage();
-		const remote = new URL(viewerUrl);
-		remote.searchParams.set("producer", "http://127.0.0.1.example.invalid:4444");
-		await blocked.goto(remote.href);
-		assert.equal(
-			await blocked.locator("#status").textContent(),
-			"The producer must use http://127.0.0.1 with an explicit port.",
-		);
-		console.log("Viewer rejects a remote producer override.");
-
-		let bootstrap = false;
-		await blocked.route("http://127.0.0.1/certificate.sha256", (route) => {
-			bootstrap = true;
-			return route.abort();
-		});
-		for (const endpoint of ["http://127.0.0.1:80", "http://127.0.0.1"]) {
-			remote.searchParams.set("producer", endpoint);
-			await blocked.goto(remote.href);
-			assert.equal(await blocked.locator("#status").textContent(), "Producer port 80 is not supported.");
-			assert.equal(bootstrap, false);
-		}
-		// Chromium blocks Fetch on this port even if the producer can bind it.
-		remote.searchParams.set("producer", "http://127.0.0.1:10080");
-		await blocked.goto(remote.href);
-		await blocked.waitForFunction(() => document.querySelector("#status")?.textContent !== "Connecting…");
-		const message = await blocked.locator("#status").textContent();
-		assert.match(message ?? "", /10080/);
-		assert.match(message ?? "", /4444/);
-		console.log("Viewer suggests a usable port when Chromium blocks certificate bootstrap.");
-		await blocked.close();
-		console.log("Viewer rejects explicit and implicit port 80 before certificate bootstrap.");
 
 		const unsupported = await browser.newPage();
 		await unsupported.addInitScript(() => {

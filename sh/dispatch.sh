@@ -242,10 +242,10 @@ module carla_bridge '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-too
     tools='cargo jq' compiles='check fix' lane=rust fix memo
 # The relay-free producer and its transitive checkout dependencies.
 module relay_free_rust '^(\.cargo/config\.toml$|Cargo\.toml$|clippy\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/(Cargo\.(toml|lock)$|.*\.rs$|justfile$)|rs/)' \
-    tools='cargo clippy-driver jq' compiles='check fix' lane=rust fix memo
-# Keep the browser build alongside JS checks that recreate package dist directories.
-module relay_free_smoke '^(\.cargo/config\.toml$|Cargo\.toml$|rust-toolchain\.toml$|demo/justfile$|demo/relay-free/|sh/js/|js/(net|json|watch|hang|signals|clock|common|libav|msf)/|package\.json$|bun\.lock$|flake\.(nix|lock)$|rs/)' \
-    tools='cargo jq bun uv' lane=js_dist compiles=check
+    tools='cargo jq' compiles='check fix' lane=rust fix memo
+# Run the browser smoke when the demo itself changes; nightly runs it against all packages.
+module relay_free_smoke '^(demo/justfile$|demo/relay-free/)' \
+    tools='cargo bun uv' lane=rust compiles=check
 # Standalone demo workspaces use only their own path dependencies and the
 # transitive non-dev path dependencies of those crates. Replace the trailing
 # rs/ alternative in each demo selector with those dependency roots.
@@ -415,7 +415,7 @@ for module in "${modules[@]}"; do
         if [[ -z "$all" ]]; then
             case "$module" in
                 carla_bridge) manifest=demo/carla/bridge/Cargo.toml ;;
-                relay_free_rust | relay_free_smoke) manifest=demo/relay-free/Cargo.toml ;;
+                relay_free_rust) manifest=demo/relay-free/Cargo.toml ;;
                 *) manifest= ;;
             esac
             if [[ -n "$manifest" ]]; then

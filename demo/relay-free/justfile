@@ -10,25 +10,25 @@ default: dependencies
 dependencies:
     uv run --no-project python ../../sh/js/install.py update
 
-producer port="4444":
-    cargo run --locked --release -p moq-demo-relay-free -- {{ port }}
+producer bind="127.0.0.1:4444":
+    cargo run --locked --release -p moq-demo-relay-free -- {{ bind }}
 
 web:
     bun --bun vite --host 127.0.0.1 --open
 
-# Run the browser against a real local producer, reusing the Rust check build.
+# Run the browser against a real local producer.
 # Playwright Chromium must be installed.
 smoke:
     uv run --no-project python ../../sh/js/install.py frozen
-    cargo build --locked -p moq-demo-relay-free
+    bash ../../sh/local.sh cargo build --locked -p moq-demo-relay-free
     bun run smoke
 
 # Format-check, lint and test the independent producer workspace.
 rust-check:
     cargo fmt --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash ../../sh/local.sh cargo test --locked
+    [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash ../../sh/local.sh cargo doc --locked --no-deps
 
 rust-fix:
-    cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets
+    bash ../../sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets
     cargo fmt

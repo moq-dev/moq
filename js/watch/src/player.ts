@@ -54,8 +54,6 @@ export type PlayerInput = {
 		 * `-128..=127` with higher sent first.
 		 */
 		priority: Getter<number>;
-		/** Collect timing for pictures offered to the renderer. */
-		measureTiming: Getter<boolean>;
 	};
 	/** Audio rendition and speaker output. */
 	audio: {
@@ -166,7 +164,6 @@ export class Player {
 				canvas: getter(props.video?.canvas),
 				visible: getter(props.video?.visible ?? "20%"),
 				backend: getter<Video.Backend>(props.video?.backend ?? "auto"),
-				measureTiming: getter(props.video?.measureTiming ?? false),
 				priority: getter(props.video?.priority ?? Catalog.PRIORITY.video),
 			},
 			audio: {
@@ -227,7 +224,6 @@ export class Player {
 			sync: this.sync,
 			enabled: this.#videoEnabled,
 			priority: this.in.video.priority,
-			measureTiming: this.in.video.measureTiming,
 		});
 		this.audio = new Audio.Decoder({
 			source: audioSource,

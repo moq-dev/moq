@@ -195,8 +195,7 @@ class QueryTests(unittest.TestCase):
         for path, rust in (
             ("rs/moq-net/src/lib.rs", True),
             ("py/moq-rs/example.py", True),
-            ("js/net/src/index.ts", True),  # The relay-free smoke builds its Rust producer.
-            ("js/publish/src/index.ts", False),
+            ("js/net/src/index.ts", False),
             ("kt/example.kt", True),
             ("infra/moq-sh/install.sh", False),
             (".github/workflows/queue.yml", False),
@@ -391,14 +390,14 @@ class QueryTests(unittest.TestCase):
                 self.assertEqual("carla bridge-check" in self.run_ci(), checked)
                 (self.repo / path).unlink()
 
-    def test_relay_free_checks_follow_producer_and_viewer_changes(self):
+    def test_relay_free_checks_follow_producer_and_demo_changes(self):
         for path, rust, smoke in (
             ("demo/relay-free/src/main.rs", True, True),
+            ("demo/relay-free/src/main.ts", False, True),
             ("demo/justfile", True, True),
-            ("rs/deep/src/lib.rs", True, True),
+            ("rs/deep/src/lib.rs", True, False),
             ("rs/other/src/lib.rs", False, False),
-            ("js/watch/src/video/decoder.ts", False, True),
-            ("js/publish/src/index.ts", False, False),
+            ("js/watch/src/video/decoder.ts", False, False),
         ):
             with self.subTest(path=path):
                 self.change(path)
