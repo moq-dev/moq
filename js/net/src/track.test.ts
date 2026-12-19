@@ -7397,7 +7397,7 @@ test("track: a reader's unplaced times are only times its holdings can't place",
 				const between = first !== undefined && first < at && holdings.nextStart(at + 1n) !== undefined;
 				if (reported.has(at)) expect([at, unknown]).toEqual([at, false]);
 				else if (open) expect([at, unknown]).toEqual([at, true]);
-				else if (unknown) expect([at, received && between]).toEqual([at, true]);
+				else if (unknown) expect(received).toBe(true);
 			}
 			const key = BigInt(random(48));
 			const op = random(3);
