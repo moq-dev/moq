@@ -11,7 +11,7 @@
 //! but a failed final group fails the rendition instead of publishing an end list.
 //! These probes and the live index are unmetered. A segment request fetches and transmuxes
 //! its rendition's groups to CMAF. Playlists require the catalog's `sync.interval`, or
-//! [`Config::set_fallback_interval`] while it declares none.
+//! [`Config::fallback_interval`] while it declares none.
 //!
 //! Every rendition numbers its groups into segments on the grid the interval draws (see the
 //! `grid` module), so every edge and every rendition agree on segment numbers without
@@ -187,36 +187,14 @@ pub struct Config {
 	/// subscribed to.
 	pub catalog_format: Option<catalog::CatalogFormat>,
 
-	/// See [`set_fallback_interval`](Self::set_fallback_interval).
-	fallback_interval: Option<Duration>,
-}
-
-impl Config {
-	/// The interval [`set_fallback_interval`](Self::set_fallback_interval) set, if any.
-	pub fn fallback_interval(&self) -> Option<Duration> {
-		self.fallback_interval
-	}
-
-	/// Number segments on `interval` while the catalog declares no `sync.interval`.
+	/// Number segments on the fallback interval while the catalog declares no `sync.interval`.
 	///
 	/// `None` (the default) lists no rendition until the catalog declares one, so every edge
 	/// serving a broadcast numbers its segments alike. Set it only for a single-writer or VOD export,
 	/// where no other edge has to agree. With it set, the first grid a broadcaster numbers any
-	/// rendition on, its own or an include's, is kept for its life: the interval the catalog
-	/// declared by then, or else this one. A later catalog declaring another is ignored with a
-	/// warning, so no player's segment numbering shifts. A publisher that lists its media before it
-	/// measures an interval is numbered on this one instead, so choose it to match the source's
-	/// GOP.
-	///
-	/// Fails with [`InvalidFallbackInterval`](crate::Error::InvalidFallbackInterval) on zero,
-	/// which numbers no grid, leaving the previous value.
-	pub fn set_fallback_interval(&mut self, interval: Option<Duration>) -> crate::Result<()> {
-		if interval == Some(Duration::ZERO) {
-			return Err(crate::Error::InvalidFallbackInterval);
-		}
-		self.fallback_interval = interval;
-		Ok(())
-	}
+	/// rendition on, its own or an include's, is kept for its life. A zero interval numbers no grid and is
+	/// treated as unset.
+	pub fallback_interval: Option<Duration>,
 }
 
 impl Default for Config {
@@ -491,7 +469,7 @@ impl Broadcaster {
 
 	/// Look up a rendition by kind and name. Video and audio are separate axes, so a
 	/// video and an audio rendition may share a name without colliding. A rendition is found
-	/// only once the catalog declares its join interval, or [`Config::set_fallback_interval`] numbers
+	/// only once the catalog declares its join interval, or [`Config::fallback_interval`] numbers
 	/// it while the catalog declares none.
 	pub fn rendition(&self, kind: Kind, name: &str) -> Option<Arc<Rendition>> {
 		self.renditions.get(kind, name)
@@ -502,7 +480,7 @@ impl Broadcaster {
 	/// `Ok(None)` when the catalog finishes cleanly or another publisher takes over.
 	/// A rendition is added once the catalog declares its join interval, which an unhinted
 	/// publisher measures over its first second or group, or right away on
-	/// [`Config::set_fallback_interval`] while the catalog declares none.
+	/// [`Config::fallback_interval`] while the catalog declares none.
 	pub fn renditions(&self) -> renditions::Consumer {
 		self.renditions.subscribe()
 	}
@@ -803,7 +781,7 @@ enum Role {
 }
 
 /// The join interval a root broadcast and its includes number segments on (see
-/// [`Config::set_fallback_interval`]), shared by their catalog watchers so whichever numbers a
+/// [`Config::fallback_interval`]), shared by their catalog watchers so whichever numbers a
 /// rendition first pins it for all.
 #[derive(Clone)]
 struct Grid(Arc<Mutex<Interval>>);
@@ -822,7 +800,9 @@ enum Interval {
 impl Grid {
 	fn new(fallback: Option<Duration>) -> Self {
 		Self(Arc::new(Mutex::new(
-			fallback.map_or(Interval::Declared, Interval::Fallback),
+			fallback
+				.filter(|interval| !interval.is_zero())
+				.map_or(Interval::Declared, Interval::Fallback),
 		)))
 	}
 
@@ -1330,20 +1310,11 @@ mod tests {
 		drop(broadcast);
 	}
 
-	/// A zero fallback numbers no grid, so setting one fails and keeps the previous value; `None`
-	/// clears it.
 	#[test]
-	fn a_zero_fallback_interval_is_refused() {
-		let mut config = Config::default();
-		assert_eq!(config.fallback_interval, None);
-		config.set_fallback_interval(Some(INTERVAL)).unwrap();
-		assert!(matches!(
-			config.set_fallback_interval(Some(Duration::ZERO)),
-			Err(crate::Error::InvalidFallbackInterval)
-		));
-		assert_eq!(config.fallback_interval, Some(INTERVAL));
-		config.set_fallback_interval(None).unwrap();
-		assert_eq!(config.fallback_interval, None);
+	fn a_zero_fallback_interval_is_treated_as_unset() {
+		let grid = Grid::new(Some(Duration::ZERO));
+		assert_eq!(grid.resolve(None), None);
+		assert_eq!(grid.resolve(Some(INTERVAL)), Some(INTERVAL));
 	}
 
 	/// A catalog listing no media numbers nothing on the fallback grid, so the interval a later
@@ -1364,8 +1335,10 @@ mod tests {
 		let mut value = moq_mux::catalog::hang::Catalog::default();
 		catalog.update(&value, moq_net::Timestamp::ZERO).unwrap();
 		settle().await;
-		let mut config = Config::default();
-		config.set_fallback_interval(Some(Duration::from_secs(4))).unwrap();
+		let config = Config {
+			fallback_interval: Some(Duration::from_secs(4)),
+			..Config::default()
+		};
 		let broadcaster = Broadcaster::spawned(crate::resolved(&origin, "live").await, config);
 		// The paused clock only advances once the watcher has read the first catalog.
 		kio::clock::sleep(Duration::from_secs(1)).await;

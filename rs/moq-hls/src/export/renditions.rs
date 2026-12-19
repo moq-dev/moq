@@ -72,7 +72,7 @@ impl Discontinuities {
 #[non_exhaustive]
 pub enum Event {
 	/// A rendition appeared, once the catalog declares its join interval or
-	/// [`Config::set_fallback_interval`](super::Config::set_fallback_interval) supplies one (or was
+	/// [`Config::fallback_interval`](super::Config::fallback_interval) supplies one (or was
 	/// reconfigured: a `Removed` for the old one precedes it).
 	Added(Arc<Rendition>),
 	/// A rendition disappeared (removed from the catalog, or replaced by a reconfigure).
@@ -788,7 +788,7 @@ impl Producer {
 	///
 	/// Renditions join the set only once the catalog's `sync.interval` is known: declared, which a
 	/// publisher measures over its first second or group when it knows no GOP, or filled in by the
-	/// root watcher from [`Config::set_fallback_interval`](super::Config::set_fallback_interval).
+	/// root watcher from [`Config::fallback_interval`](super::Config::fallback_interval).
 	/// Without that grid nothing numbers their segments, so none is listed or reported as
 	/// [`Event::Added`]. The interval is fixed for a broadcast identity; should the one passed here
 	/// change anyway, every rendition is rebuilt on the new grid (a root watcher with a fallback

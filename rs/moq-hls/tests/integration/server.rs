@@ -414,7 +414,7 @@ async fn a_fallback_grid_outlives_a_later_declared_interval() {
 	let pair = Pair::connect().await;
 	let mut publisher = Publisher::measured(&pair.publisher, "live");
 	let mut config = moq_hls::export::Config::default();
-	config.set_fallback_interval(Some(Duration::from_secs(4))).unwrap();
+	config.fallback_interval = Some(Duration::from_secs(4));
 	let server = moq_hls::Server::new(pair.subscriber.consume(), config.into());
 	let app = server.router();
 

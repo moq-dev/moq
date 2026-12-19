@@ -527,9 +527,10 @@ async fn recorded(interval: Option<Duration>) -> Store<Counting> {
 
 /// An export numbering segments on `interval` while the catalog declares none.
 fn fallback(interval: Duration) -> Config {
-	let mut config = Config::default();
-	config.set_fallback_interval(Some(interval)).unwrap();
-	config
+	Config {
+		fallback_interval: Some(interval),
+		..Config::default()
+	}
 }
 
 /// Without a fallback, a recording whose catalog never declared a join interval lists nothing,

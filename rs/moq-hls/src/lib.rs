@@ -10,7 +10,7 @@
 //!   avc1/hvc1 video from track metadata and fetches media for requested segments. See
 //!   [`export`] for containers that need payloads and when the index probes a group.
 //!   Until the catalog declares `sync.interval`, unless
-//!   [`export::Config::set_fallback_interval`] supplies one, a non-lazy server also holds
+//!   [`export::Config::fallback_interval`] supplies one, a non-lazy server also holds
 //!   metadata subscriptions on its video and audio tracks, so an
 //!   on-demand publisher produces the media its interval is measured from.
 //!   It serves every request; gate access by layering your own middleware onto
