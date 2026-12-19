@@ -16,7 +16,7 @@ go get moq.dev/moq-ffi@latest
 import moqffi "moq.dev/moq-ffi/moq"
 ```
 
-Prebuilt static libraries for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` ship in nested modules, `moq.dev/moq-ffi/lib/<goos>_<goarch>`, which `moq.dev/moq-ffi` requires at its own version. The `moq` package imports only the host's through a build-tagged file, so `go build` downloads that platform's library alone (13-19 MiB compressed, instead of about 65 MiB for all four), while `go mod tidy` and `go mod download`, which ignore build tags, still fetch every platform's. `go mod vendor` works. The Darwin archive needs macOS 12.3+, since the video backend links ScreenCaptureKit. No `LD_LIBRARY_PATH` or extra setup needed. Building requires `CGO_ENABLED=1` (the default on Unix). Windows is experimental: cgo's default MinGW toolchain doesn't yet link the MSVC-built `moq_ffi.lib` ([#12345](https://github.com/moq-dev/moq/issues/12345)), so its release link test reports without blocking publish.
+Prebuilt static libraries for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` ship in nested modules, `moq.dev/moq-ffi/lib/<goos>_<goarch>`, which `moq.dev/moq-ffi` requires at its own version. The `moq` package imports only the host's through a build-tagged file, so `go build` downloads that platform's library alone (13-19 MiB compressed, instead of about 65 MiB for all four), while `go mod tidy` and `go mod download`, which ignore build tags, still fetch every platform's. `go mod vendor` works. The Darwin archive needs macOS 12.3+, since the video backend links ScreenCaptureKit. No `LD_LIBRARY_PATH` or extra setup needed. Building requires `CGO_ENABLED=1` (the default on Unix). Windows uses a MinGW-compatible GNU archive and its required runtime libraries.
 
 ## Local development
 
@@ -50,7 +50,7 @@ go/ffi/
   lib/<goos>_<goarch>/      Module moq.dev/moq-ffi/lib/<goos>_<goarch>
     go.mod
     lib.go                  cgo LDFLAGS: the archive, then the system libraries it needs
-    libmoq_ffi.a            moq_ffi.lib on Windows (staged at release time)
+    libmoq_ffi.a            staged at release time for every platform
 ```
 
 Compiled binaries never live in the source tree. `sh/go/check.sh` stages into the gitignored `dist/` working dir under the repo root; CI does the equivalent assembly into the published module zip.

@@ -8,6 +8,7 @@ type Job = {
 	if?: string;
 	uses?: string;
 	needs?: string[];
+	strategy?: Record<string, unknown>;
 	permissions?: Record<string, string>;
 	with?: Record<string, string | boolean>;
 	steps?: { name?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; run?: string }[];
@@ -44,6 +45,11 @@ test("wrapper releases queue both release pushes and FFI completions", async () 
 test("Go mirror writes serialize without dropping pending tags", async () => {
 	const go = await read("release-go-ffi");
 	expect(go.jobs.publish.concurrency).toEqual({ group: "release-go-ffi-publish", queue: "max" });
+	const targets = JSON.parse(go.jobs.ffi.with?.targets as string) as string[];
+	expect(targets).toContain("x86_64-pc-windows-gnu");
+	expect(targets).not.toContain("x86_64-pc-windows-msvc");
+	expect(go.jobs.link.strategy).toBeDefined();
+	expect(go.jobs.link.strategy).not.toHaveProperty("allow-failure");
 });
 
 test("shared default builds cover each consumer exactly once", async () => {

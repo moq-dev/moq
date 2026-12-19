@@ -11,7 +11,7 @@ def fixture(root, version):
     for name in [
         "go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.a",
         "go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.so",
-        "go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
+        "go-lib-x86_64-pc-windows-gnu/libmoq_ffi.a",
         "default-lib-aarch64-linux-android/libmoq_ffi.so",
         f"libmoq-aarch64-unknown-linux-gnu/moq-{version}-aarch64-unknown-linux-gnu.tar.gz",
         f"moq-c-generated-x86_64-pc-windows-msvc/moq-c-{version}-x86_64-pc-windows-msvc.zip",
@@ -41,7 +41,7 @@ class Release(unittest.TestCase):
                 sorted(sizes(a)),
                 [
                     "release/default-lib-aarch64-linux-android/libmoq_ffi.so.deflated",
-                    "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
+                    "release/go-lib-x86_64-pc-windows-gnu/libmoq_ffi.a",
                     "release/go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.a",
                     "release/kotlin-package/moq-ffi-android.aar",
                     "release/kotlin-package/moq-ffi-jvm.jar",

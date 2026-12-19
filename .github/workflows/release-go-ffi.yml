@@ -34,7 +34,7 @@ jobs:
           "x86_64-unknown-linux-gnu",
           "aarch64-unknown-linux-gnu",
           "aarch64-apple-darwin",
-          "x86_64-pc-windows-msvc"
+          "x86_64-pc-windows-gnu"
         ]
 
   package:
@@ -120,9 +120,7 @@ jobs:
 
   # A cgo library compiles without linking, so a missing system library in a
   # lib module's LDFLAGS only shows when a consumer links a binary on that
-  # platform. Link one on each before publishing. A Windows failure is reported
-  # but doesn't block it: Go's default MinGW toolchain can't yet link the
-  # MSVC-built moq_ffi.lib (https://github.com/moq-dev/moq/issues/12345).
+  # platform. Link one on each before publishing.
   link:
     name: Link (${{ matrix.platform }})
     needs: [ffi, package]
@@ -138,9 +136,7 @@ jobs:
             runner: macos-latest
           - platform: windows/amd64
             runner: windows-latest
-            allow-failure: true
     runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.allow-failure || false }}
     defaults:
       run:
         shell: bash

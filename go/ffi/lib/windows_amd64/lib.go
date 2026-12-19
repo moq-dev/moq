@@ -11,6 +11,6 @@ package lib
 // keep the two in step when moq-ffi gains a dependency.
 
 /*
-#cgo LDFLAGS: -L${SRCDIR} -lmoq_ffi -lws2_32 -luserenv -lbcrypt -lntdll
+#cgo LDFLAGS: -L${SRCDIR} -lmoq_ffi -lstdc++ -lwinpthread -lws2_32 -luserenv -lbcrypt -lntdll
 */
 import "C"

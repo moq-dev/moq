@@ -24,8 +24,9 @@ class Ffi(unittest.TestCase):
         self.env = dict(
             os.environ,
             BASH_ENV="/dev/null",
-            PATH=f"{self.bin}:{os.environ['PATH']}",
+            PATH=os.pathsep.join([str(self.bin), os.environ["PATH"]]),
             GITHUB_OUTPUT=str(self.root / "output"),
+            GH=str(self.bin / "gh.cmd") if os.name == "nt" else "gh",
             LIB_PREFIX="default",
             BUILD_TARGETS='["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]',
             GITHUB_EVENT_NAME="workflow_run",
@@ -42,6 +43,8 @@ class Ffi(unittest.TestCase):
         path = self.bin / name
         path.write_text("#!/usr/bin/env python3\n" + body)
         path.chmod(0o755)
+        if os.name == "nt":
+            (self.bin / f"{name}.cmd").write_text(f'@echo off\r\n"{sys.executable}" "%~dp0{name}" %*\r\n')
 
     def run_helper(self, *args, success=True):
         result = subprocess.run(
@@ -186,6 +189,7 @@ print((root / "jobs").read_text())
         # library carrying its C++ runtime.
         ndk = self.root / "ndk/bin"
         ndk.mkdir(parents=True)
+        self.tool("gcc", "pass\n")
         for name in ["llvm-nm", "llvm-readelf"]:
             (ndk / name).write_text("#!/bin/sh\n")
             (ndk / name).chmod(0o755)
@@ -194,6 +198,7 @@ print((root / "jobs").read_text())
             ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
             ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
             ("x86_64-unknown-linux-gnu", "aarch64-linux-android", False),
+            ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", False),
             ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", True),
             ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "wrong"),
         ]:
@@ -229,6 +234,7 @@ elif args[0] == "build-ffi":
     (root / "build").write_text(json.dumps({
         "target": target, "args": args,
         "linker": os.environ.get("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"),
+        "windows_linker": os.environ.get("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"),
     }))
     directory = pathlib.Path(args[args.index("--target-dir") + 1])
     effective = target or os.environ.get("CONFIGURED_TARGET")
@@ -237,9 +243,14 @@ elif args[0] == "build-ffi":
     directory.mkdir(parents=True, exist_ok=True)
     for name in ["libmoq_ffi.so", "libmoq_ffi.a"]:
         (directory / name).write_bytes(os.environ["BUILD_ID"].encode())
+    if effective and effective.endswith("-windows-gnu"):
+        (directory / "moq_ffi.dll").write_bytes(os.environ["BUILD_ID"].encode())
     if not ndk:
+        filenames = [directory / "libmoq_ffi.so", directory / "libmoq_ffi.a"]
+        if effective and effective.endswith("-windows-gnu"):
+            filenames.append(directory / "moq_ffi.dll")
         print(json.dumps({"reason": "compiler-artifact", "target": {"name": "moq_ffi"},
-                          "filenames": [str(directory / "libmoq_ffi.so"), str(directory / "libmoq_ffi.a")]}))
+                          "filenames": [str(path) for path in filenames]}))
 elif args[0] == "run":
     assert pathlib.Path(args[args.index("--library") + 1]).read_bytes() == os.environ["BUILD_ID"].encode()
 else: raise AssertionError(args)
@@ -269,11 +280,20 @@ else: raise AssertionError(args)
                     built["linker"],
                     "aarch64-linux-gnu-gcc" if target == "aarch64-unknown-linux-gnu" and target != host else None,
                 )
-                self.assertEqual(built["args"][built["args"].index("--target-dir") + 1], str(self.root / "target"))
+                self.assertEqual(
+                    built["windows_linker"],
+                    "gcc" if target == "x86_64-pc-windows-gnu" and target != host else None,
+                )
+                self.assertEqual(
+                    built["args"][built["args"].index("--target-dir") + 1].replace("\\", "/"),
+                    str(self.root / "target").replace("\\", "/"),
+                )
                 staged = self.root / f"dist/moq-ffi-1.2.3-{target}/lib"
-                if not target.endswith("-android"):
+                if target.endswith("-windows-gnu"):
                     self.assertEqual((staged / "libmoq_ffi.a").read_bytes(), payload)
-                self.assertEqual((staged / "libmoq_ffi.so").read_bytes(), payload)
+                elif not target.endswith("-android"):
+                    self.assertEqual((staged / "libmoq_ffi.a").read_bytes(), payload)
+                    self.assertEqual((staged / "libmoq_ffi.so").read_bytes(), payload)
 
     def test_bindings_from_existing_library_never_build_moq_ffi(self):
         library = self.root / "libmoq_ffi.so"
