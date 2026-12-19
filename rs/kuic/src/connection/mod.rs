@@ -5346,7 +5346,10 @@ impl<R: Route> Conn<R> {
 			let max_crypto_data_size = max_size
                 - buf.len()
                 - 1 // Frame Type
-                - VarInt::size(unsafe { VarInt::from_u64_unchecked(frame.offset) })
+				- {
+					debug_assert!(frame.offset <= VarInt::MAX.into_inner());
+					VarInt::size(unsafe { VarInt::from_u64_unchecked(frame.offset) })
+				}
                 - 2; // Maximum encoded length for frame size, given we send less than 2^14 bytes
 
 			let len = frame.data.len().min(2usize.pow(14) - 1).min(max_crypto_data_size);

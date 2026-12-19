@@ -109,7 +109,10 @@ impl Version {
 
 	/// The version a wire number names, if this crate speaks it
 	pub(crate) fn from_wire(version: u32) -> Option<Self> {
-		Self::ALL.iter().copied().find(|v| v.wire() == version)
+		match version {
+			1 => Some(Self::V1),
+			_ => None,
+		}
 	}
 }
 

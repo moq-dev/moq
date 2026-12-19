@@ -92,3 +92,20 @@ impl coding::Codec for Id {
 		VarInt::from_u64(self.0).unwrap().encode(buf);
 	}
 }
+
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	#[kani::proof]
+	fn stream_id_conversion_satisfies_varint_bounds() {
+		let index: u64 = kani::any_where(|&index| index <= (VarInt::MAX.into_inner() >> 2));
+		for side in [Side::Client, Side::Server] {
+			for dir in [Dir::Bi, Dir::Uni] {
+				let id = Id::new(side, dir, index);
+				let value: VarInt = id.into();
+				assert!(value.into_inner() <= VarInt::MAX.into_inner());
+			}
+		}
+	}
+}

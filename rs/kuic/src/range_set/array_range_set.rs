@@ -73,6 +73,12 @@ impl ArrayRangeSet {
 	}
 
 	pub(crate) fn insert_one(&mut self, x: u64) -> bool {
+		// A half-open range cannot represent the singleton `u64::MAX`: its exclusive
+		// end would overflow. Packet numbers are below this boundary, so reject it at
+		// the API boundary instead of allowing debug overflow or a wrapped range.
+		if x == u64::MAX {
+			return false;
+		}
 		self.insert(x..x + 1)
 	}
 
