@@ -403,10 +403,12 @@ impl<A: Item> Claim<A> {
 /// routes with. One naming `me`, or any relay twice, left the routing domain of that relay
 /// and came back to it, and one `me` would carry to the longest path is never taken, as a
 /// route past the metric is never used.
-fn takes(chain: &[Id], me: Id, forwards: bool) -> bool {
+pub fn takes(chain: &[Id], me: Id, forwards: bool) -> bool {
+	if chain.len() >= MAX_HOPS - usize::from(forwards) {
+		return false;
+	}
 	// At most 31 relays (`well_built`), so a quadratic scan beats allocating a set.
-	let once = (chain.iter().enumerate()).all(|(at, relay)| *relay != me && !chain[..at].contains(relay));
-	once && chain.len() + usize::from(forwards) < MAX_HOPS
+	(chain.iter().enumerate()).all(|(at, relay)| *relay != me && !chain[..at].contains(relay))
 }
 
 /// Name relay `me` at the end of a claim's chain as the claim enters or leaves its routing

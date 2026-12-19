@@ -162,10 +162,26 @@ export interface OriginConsumer {
 	demand(path: Path.Valid, identity?: Identity.Valid, signal?: AbortSignal): Promise<broadcast.Consumer | undefined>;
 	/** Whether the handle's scope admits everything beneath the root-relative `prefix`. */
 	covers(prefix: Path.Valid): boolean;
+	/**
+	 * Whether the handle's scope admits anything at or beneath the root-relative `prefix`: a claim
+	 * covering it from above is shown to a peer there only then. Given that `advertised` claim,
+	 * also whether it serves a path there the scope may ask for, when limited to exact paths.
+	 */
+	shows(prefix: Path.Valid, advertised?: Advertised): boolean;
 	/** The root-relative prefixes the handle's scope admits; unset for every path. */
 	readonly allowed?: Path.Prefixes;
 	/** The absolute path the handle's root-relative paths hang from. */
 	readonly root: Path.Valid;
+}
+
+/** The absolute paths an advertisement from a handle limited to exact paths serves. */
+export interface Exactly {
+	/** Whether the absolute `path` is one of them. */
+	admits(path: Path.Valid): boolean;
+	/** Whether one of them lies at or beneath the absolute `prefix`. */
+	reaches(prefix: Path.Valid): boolean;
+	/** Whether one of them at or beneath the absolute `prefix` passes `test`. */
+	some(prefix: Path.Valid, test: (path: Path.Valid) => boolean): boolean;
 }
 
 /** One originated advertisement exposed to the publishing wire. */
@@ -176,6 +192,10 @@ export interface Advertised {
 	readonly filed?: Path.Valid;
 	/** Whether it is a broadcast published here, which serves only the path it is filed at. */
 	readonly exact?: boolean;
+	/** The only paths it serves, when its handle is limited to exact paths; unset for all it covers. */
+	readonly only?: Exactly;
+	/** The absolute path it is filed at, when it serves only that one; see `Filing.alone` in ranking.ts. */
+	readonly alone?: Path.Valid;
 	/** Its place, newest first, among the claims filed with it; unset when that is its place in its row. */
 	readonly order?: number;
 }

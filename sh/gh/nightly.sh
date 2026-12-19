@@ -234,7 +234,7 @@ case "$1" in
         done
         ;;
     js)
-        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims initial-listing watches timed-joins; do
+        for benchmark in broadcasts requests fills fill-probe forward reader frames drift ledger bandwidth replay varint lite-varint track resume priority subscribe-drop drop-drain window-drop publisher-update refresh observed compression datagrams routed-claims consume-claims origin-claims exact-claims initial-listing watches timed-joins; do
             javascript "$benchmark" just js bench "$benchmark"
         done
         javascript catalog just js catalog-bench

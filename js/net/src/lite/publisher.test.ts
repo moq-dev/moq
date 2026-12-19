@@ -5923,6 +5923,301 @@ test("a lite-07 claim filed above the handle's root is no more above than the pa
 	}
 });
 
+// A handle limited to exact `room` shows a lite-07 peer the claim at `room`, never the one beneath it.
+test("a lite-07 answer through an exact scope shows no claim beneath its paths", async () => {
+	const origin = new OriginProducer();
+	const room = origin.claim(Path.from("room"));
+	const beneath = origin.claim(Path.from("room/private"));
+	const { next, ok, close } = routedAnswer(origin.scopeExact(Path.empty(), [Path.from("room")]));
+	try {
+		await ok();
+		const msgs: AnnounceBroadcast[] = [];
+		for (;;) {
+			const msg = await next();
+			msgs.push(msg);
+			if (msg.status === "synced") break;
+		}
+		const told = msgs.flatMap((msg) => (msg.status === "start" ? [`${msg.suffix} above ${msg.claim.above}`] : []));
+		expect(told).toEqual(["room above 0"]);
+	} finally {
+		room.close();
+		beneath.close();
+		close();
+		origin.close();
+	}
+});
+
+// The claim at exact `room` is not shown at a prefix asked beneath it, which the handle never
+// reaches, whatever the grant; between nested exact paths it is, since it serves the deeper one.
+test("a lite-07 answer through an exact scope shows no covering claim beneath its paths", async () => {
+	const cases: [string[], string, string | undefined, string[]][] = [
+		[["room"], "room/private", undefined, []],
+		[["room"], "room", undefined, ["room above 0"]],
+		[["room"], "", "room/private", []],
+		[["room", "room/a/b"], "room/a", undefined, ["room/a above 1"]],
+		[["room", "room/a/b"], "room/a/b/c", undefined, []],
+		[["room", "room/a/b"], "room/x", undefined, []],
+	];
+	for (const [paths, asked, granted, told] of cases) {
+		for (const published of [false, true]) {
+			const origin = new OriginProducer();
+			const room = published ? publish(origin, Path.from("room")) : origin.claim(Path.from("room"));
+			const grant = granted === undefined ? undefined : new Signal<Grant | undefined>(grantOf(granted));
+			const exact = origin.scopeExact(
+				Path.empty(),
+				paths.map((path) => Path.from(path)),
+			);
+			const { next, ok, close } = routedAnswer(exact, grant, Path.from(asked));
+			try {
+				await ok();
+				const starts: string[] = [];
+				for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
+					if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
+				}
+				expect([paths, asked, starts]).toEqual([paths, asked, told]);
+			} finally {
+				room.close();
+				close();
+				origin.close();
+			}
+		}
+	}
+});
+
+// The same before lite-07, for a prefix scope too.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a scope shows no covering claim where it reaches nothing (version %s)",
+	async (version) => {
+		using clock = manual();
+		const exact = (...paths: string[]) => ({ paths, exact: true });
+		const prefixes = (...paths: string[]) => ({ paths, exact: false });
+		const cases: [{ paths: string[]; exact: boolean }, string, boolean][] = [
+			[exact("room"), "room/private", false],
+			[exact("room"), "room", true],
+			[exact("room", "room/a/b"), "room/a", true],
+			[exact("room", "room/a/b"), "room/a/b/c", false],
+			[prefixes("room/a"), "room/private", false],
+			[prefixes("room/a"), "room/a/b", true],
+		];
+		for (const [scope, asked, told] of cases) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const room = origin.claim(Path.from("t/room"));
+			const paths = scope.paths.map((path) => Path.from(path));
+			const scoped = scope.exact
+				? origin.scopeExact(Path.from("t"), paths)
+				: origin.scope(Path.from("t"), Path.Prefixes.parse(paths));
+			const publisher = new Publisher(pair.server, version, randomHop(), scoped.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from(asked)), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			room.close();
+			await clock.advance(Duration.millis(1000));
+			expect([scope, asked, written > before]).toEqual([scope, asked, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
+// A claim from an exact scope covering the asked prefix from above is shown only when it serves a
+// path there that the publishing scope may ask for, as Rust's cursor rooted there shows it.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a covering exact claim is shown only where it serves the publishing scope (version %s)",
+	async (version) => {
+		using clock = manual();
+		// What the claim's scope and the publishing scope are limited to, and whether a peer asking
+		// for `room/a` is told the claim.
+		const cases: [string[], string[], boolean][] = [
+			[["room", "room/a"], ["room", "room/a/b"], false],
+			[["room", "room/a"], ["room", "room/a"], true],
+		];
+		for (const [claimed, publishing, told] of cases) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const room = origin
+				.scopeExact(
+					Path.from("t"),
+					claimed.map((path) => Path.from(path)),
+				)
+				.claim(Path.from("room"));
+			const scoped = origin.scopeExact(
+				Path.from("t"),
+				publishing.map((path) => Path.from(path)),
+			);
+			const publisher = new Publisher(pair.server, version, randomHop(), scoped.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from("room/a")), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			room.close();
+			await clock.advance(Duration.millis(1000));
+			expect([claimed, publishing, written > before]).toEqual([claimed, publishing, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
+// Claimed at `room` itself, the claim serves `room/a/b` too, and is filed at both.
+test.each([Version.DRAFT_05, Version.DRAFT_06])(
+	"a claim from an exact scope is shown at each exact path it serves (version %s)",
+	async (version) => {
+		using clock = manual();
+		for (const [root, asked, told] of [
+			["", "room/a/b", true],
+			["room/a", "b", true],
+			["", "room", true],
+			["", "room/a/x", false],
+			["room/a", "x", false],
+		] as const) {
+			const pair = createMockTransportPair(version === Version.DRAFT_06 ? ALPN_06 : ALPN_05);
+			const origin = new OriginProducer();
+			const claim = origin
+				.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+				.claim(Path.from("room"));
+			const served = origin.scope(Path.from(root), Path.Prefixes.all());
+			const publisher = new Publisher(pair.server, version, randomHop(), served.consume());
+			const messages = new TransformStream<Uint8Array, Uint8Array>(undefined, undefined, { highWaterMark: 64 });
+			const stream = new Stream({
+				version,
+				readable: new ReadableStream<Uint8Array>(),
+				writable: messages.writable,
+			});
+			const reader = messages.readable.getReader();
+			let written = 0;
+			void (async () => {
+				for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read())
+					written += chunk.value.length;
+			})();
+			const running = publisher.runAnnounce(new AnnounceRequest(Path.from(asked)), stream);
+			await clock.advance(Duration.ZERO);
+			const before = written;
+			// Withdrawing the claim writes its end, so only a peer that was told of it hears more.
+			claim.close();
+			await clock.advance(Duration.millis(1000));
+			expect([root, asked, written > before]).toEqual([root, asked, told]);
+			stream.close();
+			await running;
+			publisher.close();
+			origin.close();
+			pair.client.close();
+			pair.server.close();
+		}
+	},
+);
+
+// A broadcast from an exact scope claims nothing beneath its own path, so a peer asking there is
+// shown the broader claim its request resolves to.
+test("a lite-07 answer beneath a broadcast from an exact scope shows the broader claim", async () => {
+	for (const [limited, asked, shown] of [
+		[true, "room/x", "claim"],
+		[true, "room", "room"],
+		[false, "room/x", "room"],
+	] as const) {
+		const origin = new OriginProducer();
+		const claim = origin.claim(Path.empty());
+		const handle = limited ? origin.scopeExact(Path.empty(), [Path.from("room")]) : origin;
+		const room = handle.route(Path.from("room"));
+		const { next, ok, close } = routedAnswer(origin, undefined, Path.from(asked));
+		try {
+			await ok();
+			const { identity } = shown === "claim" ? claim : room;
+			expect(await next()).toMatchObject({ status: "start", suffix: asked, identity });
+			expect(await next()).toEqual({ status: "synced", prefix: 0n });
+		} finally {
+			room.close();
+			claim.close();
+			close();
+			origin.close();
+		}
+	}
+});
+
+// A claim from an exact scope is shown to a lite-07 peer at each exact path it is filed at, as
+// many segments above it as it lies beneath the claim's prefix, and only where it serves a path the
+// peer may ask for. Mirrors the Rust `a_claim_through_exact_paths_is_told_at_each_on_lite07`.
+test("a lite-07 answer shows a claim from an exact scope at each of its paths", async () => {
+	for (const [root, asked, told] of [
+		["", "", ["room above 0", "room/a/b above 2"]],
+		["", "room", ["room above 0", "room/a/b above 2"]],
+		["", "room/a", ["room/a/b above 2"]],
+		["", "room/a/b", ["room/a/b above 2"]],
+		["", "room/b", []],
+		// No more above than the path is beneath the handle's root.
+		["room/a", "", ["b above 1"]],
+		["room/a/b", "", [" above 0"]],
+	] as const) {
+		const origin = new OriginProducer();
+		const exact = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")]);
+		const claim = exact.claim(Path.from("room"));
+		const served = origin.scope(Path.from(root), Path.Prefixes.all());
+		const { next, ok, close } = routedAnswer(served, undefined, Path.from(asked));
+		try {
+			await ok();
+			const starts: string[] = [];
+			for (let msg = await next(); msg.status !== "synced"; msg = await next()) {
+				if (msg.status === "start") starts.push(`${msg.suffix} above ${msg.claim.above}`);
+			}
+			expect([root, asked, starts.sort()]).toEqual([root, asked, [...told]]);
+		} finally {
+			claim.close();
+			close();
+			origin.close();
+		}
+	}
+});
+
+// A peer answered through a scope limited to exact `room/y` is shown nothing of a claim through
+// exact `room`, which serves nothing it may ask for. Mirrors the Rust `disjoint` on lite-07.
+test("a lite-07 answer shows no claim from a disjoint exact scope", async () => {
+	const origin = new OriginProducer();
+	const claim = origin.scopeExact(Path.empty(), [Path.from("room")]).claim(Path.empty());
+	const answered = origin.scopeExact(Path.empty(), [Path.from("room/y")]);
+	const { next, ok, close } = routedAnswer(answered);
+	try {
+		await ok();
+		expect(await next()).toEqual({ status: "synced", prefix: 0n });
+	} finally {
+		claim.close();
+		close();
+		origin.close();
+	}
+});
+
 // Of claims filed at one grant, the most specific one is shown wherever they meet, however cheap
 // or deep the broader one is filed, as a request there resolves.
 test("a lite-07 answer shows the most specific of the claims filed at a grant", async () => {

@@ -191,7 +191,7 @@ function answer(
 	return new Answer({
 		version: Version.DRAFT_07,
 		advertised,
-		origin: { covers: () => true, allowed, root: Path.empty() },
+		origin: { covers: () => true, shows: () => true, allowed, root: Path.empty() },
 		grant,
 		ready: Promise.resolve(),
 		closing: new Once<true>(),

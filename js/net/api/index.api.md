@@ -609,6 +609,7 @@ export namespace Origin {
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
 		routes(prefix?: Path.Valid, options?: Announce.Options): Announce.Routes;
 		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
+		scopeExact(root: Path.Valid, paths: Iterable<Path.Valid>): Origin.Producer;
 		withPriority(priority: number): Origin.Producer;
 	}
 	export interface ProducerOptions {
