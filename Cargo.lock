@@ -4860,7 +4860,6 @@ dependencies = [
  "hang",
  "kio",
  "kodecs-srt",
- "kongest",
  "moq-mux",
  "moq-net",
  "rand 0.10.4",
