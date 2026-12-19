@@ -21,6 +21,98 @@ let
     || lib.hasSuffix ".toml" path
     || lib.hasSuffix ".ptx" path;
 
+  # What sh/notices.sh reads of the workspace: its manifests and lockfile, and the
+  # license files a clarification may name in a workspace crate, so a code edit
+  # leaves the notices, and the roots built on them, alone.
+  noticesSource = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../about.toml
+      ../LICENSE-APACHE
+      ../sh/notices.sh
+      ../notices
+      (lib.fileset.fileFilter (
+        file:
+        file.name == "Cargo.toml"
+        ||
+          builtins.match "(licen[cs]e|copying|copyright|notice|patents)([-._].*)?" (lib.toLower file.name)
+          != null
+      ) ../rs)
+    ];
+  };
+
+  # Every locked crate's source, as `cargo metadata` reads them offline: one
+  # directory for crates.io and one for git, as the uniffi fork shares its
+  # crates' versions with crates.io's. Registry tarballs share crate2nix's
+  # store paths, and git sources its pinned hashes.
+  vendor =
+    packages: outputHashes:
+    (pkgs.rustPlatform.importCargoLock.override {
+      fetchurl = args: pkgs.fetchurl (args // { name = lib.removePrefix "crate-" args.name; });
+    })
+      {
+        lockFileContents = lib.concatMapStrings (package: ''
+          [[package]]
+          name = "${package.name}"
+          version = "${package.version}"
+          source = "${package.source}"
+          ${lib.optionalString (package ? checksum) ''checksum = "${package.checksum}"''}
+        '') packages;
+        inherit outputHashes;
+      };
+  lockedFrom =
+    prefix:
+    lib.filter (package: lib.hasPrefix prefix (package.source or ""))
+      (lib.importTOML ../Cargo.lock).package;
+  registryVendor = vendor (lockedFrom "registry+") { };
+  gitVendor = vendor (lockedFrom "git+") (
+    lib.mapAttrs' (
+      _: crate: lib.nameValuePair "${crate.crateName}-${crate.version}" crate.src.outputHash
+    ) (lib.filterAttrs (_: crate: crate.src.rev or null != null) generated.internal.crates)
+  );
+
+  # The THIRD-PARTY-NOTICES of the crates a root links with its features, from
+  # cargo-about over the workspace.
+  notices =
+    crate: features:
+    pkgs.runCommand "${key crate}-notices"
+      {
+        nativeBuildInputs = [
+          pkgs.buildPackages.cargo-about
+          rustToolchain
+        ];
+      }
+      ''
+        cp -r ${noticesSource} source
+        chmod -R u+w source
+        for manifest in $(find source/rs -name Cargo.toml); do
+          # Notices resolve dependencies only. Remove target declarations whose
+          # source files are intentionally absent from the filtered source tree.
+          awk '
+            /^\[\[(bench|example|test|bin)\]\]$/ { skip = 1; next }
+            /^\[\[/ { skip = 0 }
+            /^\[[^[]/ { skip = 0 }
+            !skip { print }
+          ' "$manifest" >"$manifest.tmp"
+          mv "$manifest.tmp" "$manifest"
+          mkdir -p "$(dirname "$manifest")/src"
+          touch "$(dirname "$manifest")/src/lib.rs" "$(dirname "$manifest")/src/main.rs"
+        done
+        export CARGO_HOME=$PWD/cargo-home CARGO_NET_OFFLINE=true
+        mkdir -p "$CARGO_HOME"
+        {
+          sed 's|^directory = "cargo-vendor-dir"$|directory = "${registryVendor}"|' ${registryVendor}/.cargo/config.toml
+          # Its own crates-io section would point crates.io at the git directory.
+          sed -e '/^\[source\.crates-io\]$/,/^$/d' -e 's|vendored-sources|vendored-git|' \
+            -e 's|^directory = "cargo-vendor-dir"$|directory = "${gitVendor}"|' ${gitVendor}/.cargo/config.toml
+        } >"$CARGO_HOME/config.toml"
+        bash source/sh/notices.sh generate --crate ${crate.crateName} \
+          --features ${lib.escapeShellArg (lib.concatStringsSep "," features)} \
+          --target ${rustTarget} --output $out
+      '';
+
   buildRustCrate = pkgs.buildRustCrate.override {
     rustc = rustToolchain;
     cargo = rustToolchain;
@@ -220,6 +312,10 @@ let
         type = lib.filter (t: t == "lib" || t == "rlib") crate.type;
       }
       // lib.optionalAttrs isRoot (
+        let
+          # The root's resolved features, as its build enables them.
+          rootNotices = notices crate features;
+        in
         {
           # Named like the package, not buildRustCrate's rust_<crate>.
           pname = crate.crateName;
@@ -232,6 +328,15 @@ let
           '';
         }
         // rootAttrs
+        // {
+          # Binary redistributions must carry the notices of the third-party
+          # code they link.
+          postInstall = ''
+            install -Dm644 ${rootNotices} "$out/share/doc/${crate.crateName}/THIRD-PARTY-NOTICES"
+          ''
+          + rootAttrs.postInstall or "";
+          passthru = (crate.passthru or { }) // (rootAttrs.passthru or { }) // { notices = rootNotices; };
+        }
       )
     );
 

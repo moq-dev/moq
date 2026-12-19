@@ -589,10 +589,16 @@ tags = ["tooling"]
 paths = ["sh/gh/publish.test.ts", ".github/workflows/", "sh/gh/trigger-repo-publish.sh"]
 run = "bun test ./sh/gh/publish.test.ts"
 
+[tests.tooling-notices]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/notices.test.py", "sh/notices.sh", "about.toml", "notices/", "LICENSE-APACHE", "Cargo.toml", "Cargo.lock"]
+run = "python3 sh/notices.test.py"
+
 [tests.tooling-package-rename]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/", "LICENSE-OPUS", "LICENSE-IJG"]
+paths = ["sh/rs/package-rename.test.py", "sh/rs/package-nfpm.sh", "packaging/"]
 run = "python3 sh/rs/package-rename.test.py"
 
 [tests.tooling-gradle]

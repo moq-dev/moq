@@ -122,7 +122,7 @@ kodecs-h265 = "0.3.0"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
 kodecs-nvenc = "0.5.0"
-# Opus, published from moq-dev/kodecs; its notice ships as LICENSE-OPUS.
+# Opus, published from moq-dev/kodecs.
 kodecs-opus = "0.2.0"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
 kodecs-rtmp = "0.4.0"

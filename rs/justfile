@@ -723,6 +723,11 @@ package-windows *args:
 package-nfpm *args:
     sh/rs/package-nfpm.sh "$@"
 
+# Generate the THIRD-PARTY-NOTICES a native artifact ships with cargo-about (see sh/notices.sh).
+[positional-arguments]
+notices *args:
+    sh/notices.sh "$@"
+
 # Build and package the moq-ffi native libraries, or only its bindings.
 [positional-arguments]
 package-ffi *args:

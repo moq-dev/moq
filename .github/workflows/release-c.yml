@@ -48,6 +48,9 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
+      # A native input released before it staged notices regenerates them.
+      - uses: ./.github/actions/cargo-about
+
       # openh264 assembles its x86_64 kernels with NASM, or falls back to slower C.
       - uses: ./.github/actions/nasm
         if: runner.os == 'Windows'

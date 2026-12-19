@@ -106,11 +106,10 @@ for f in "$SOURCE_DIR"/moq/*.go; do
     cp "$f" "$PKG_STAGE/moq/"
 done
 
-# Dual-license files lifted from the workspace root, plus the notices of Opus
-# (kodecs-opus) and jpeg-encoder's IJG code that moq-ffi links, which binary
-# redistributions must carry. Every lib module carries them too, since each is a
-# separate module zip.
-LICENSES=(LICENSE-MIT LICENSE-APACHE LICENSE-OPUS LICENSE-IJG)
+# Dual-license files lifted from the workspace root. Every lib module carries them
+# too, since each is a separate module zip. Only the lib modules redistribute
+# third-party code, so each also carries the notices of the library it holds.
+LICENSES=(LICENSE-MIT LICENSE-APACHE)
 for license in "${LICENSES[@]}"; do
     [[ -f "$WORKSPACE_DIR/$license" ]] || {
         echo "Error: missing $WORKSPACE_DIR/$license" >&2
@@ -226,6 +225,10 @@ for entry in "${GO_LIBS[@]}"; do
         size=$(wc -c <"$dest/$libname")
         echo "  go lib $goarch <- $target ($((size / 1024 / 1024)) MiB)"
         STAGED_ANY=true
+        # The notices of the third-party code this library links, which
+        # rs/moq-ffi/build.sh staged beside it.
+        "$WORKSPACE_DIR/sh/notices.sh" collect --version "$VERSION" \
+            --output "$dest/THIRD-PARTY-NOTICES" "$target=$LIB_DIR/$target"
     elif [[ "$ARCHIVE" == true ]]; then
         echo "Error: $src missing; a release ships every platform's library" >&2
         exit 1
@@ -259,7 +262,7 @@ Prebuilt native libraries for \`linux/amd64\`, \`linux/arm64\`, \`darwin/arm64\`
 
 See [moq-dev/moq/go/ffi/README.md](https://github.com/moq-dev/moq/blob/main/go/ffi/README.md) for usage and the release process.
 
-Licensed under MIT OR Apache-2.0.
+Licensed under MIT OR Apache-2.0. Each lib module also carries the \`THIRD-PARTY-NOTICES\` of the code its library links.
 EOF
 
 echo ""

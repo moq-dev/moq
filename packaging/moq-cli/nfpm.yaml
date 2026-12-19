@@ -1,6 +1,6 @@
 # The moq-cli crate ships as the moq system package.
 # Produces both .deb and .rpm from one definition.
-# Driven by env vars set in CI: VERSION, ARCH, BINARY_PATH.
+# Driven by env vars set in CI: VERSION, ARCH, BINARY_PATH, NOTICES_PATH.
 
 name: moq
 arch: ${ARCH}
@@ -22,14 +22,9 @@ contents:
     dst: /usr/bin/moq
     file_info:
       mode: 0755
-  # moq links Opus (kodecs-opus) and jpeg-encoder's IJG code, whose notices binary
-  # redistributions must carry. Paths are relative to the workspace root.
-  - src: LICENSE-OPUS
-    dst: /usr/share/doc/moq/LICENSE-OPUS
-    file_info:
-      mode: 0644
-  - src: LICENSE-IJG
-    dst: /usr/share/doc/moq/LICENSE-IJG
+  # Binary redistributions must carry the notices of the third-party code it links.
+  - src: ${NOTICES_PATH}
+    dst: /usr/share/doc/moq/THIRD-PARTY-NOTICES
     file_info:
       mode: 0644
 

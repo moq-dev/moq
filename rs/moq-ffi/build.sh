@@ -275,6 +275,11 @@ else
     cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
 fi
 
+# The notices of what this target's library links travel with it, so each binding's
+# packager ships those of the libraries it bundles. `openh264` is `cargo build-ffi`'s.
+"$WORKSPACE_DIR/sh/notices.sh" generate --crate moq-ffi --features openh264 --target "$TARGET" \
+    --output "$PACKAGE_DIR/lib/THIRD-PARTY-NOTICES"
+
 echo ""
 echo "Staged: $PACKAGE_DIR"
 
