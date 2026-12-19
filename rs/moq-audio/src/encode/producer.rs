@@ -56,8 +56,9 @@ pub struct Options {
 	/// across a pause or [`Producer::reanchor`] until the next write; use
 	/// [`Producer::discontinuity`] to close it when capture stops.
 	pub join: std::time::Duration,
-	/// Which clock stamps the published audio. Defaults to [`Clock::Samples`].
-	pub clock: Clock,
+	/// Which clock stamps the published audio. `None` uses [`Clock::Samples`] for a
+	/// regular producer and [`Clock::Host`] for `publish_capture`.
+	pub clock: Option<Clock>,
 }
 
 /// The clock an encode follows when it stamps the audio it publishes, set by [`Options::clock`].
@@ -88,7 +89,7 @@ impl Default for Options {
 			config: Config::default(),
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			join: moq_mux::container::Join::DEFAULT,
-			clock: Clock::default(),
+			clock: None,
 		}
 	}
 }
@@ -277,7 +278,8 @@ impl Registered {
 	/// so a layout the codec rejects fails before a request is accepted or a track created. A
 	/// [`Clock::Host`] encode always resamples, so its ratio can follow the input's timestamps.
 	fn new(input: Input, options: &Options) -> Result<Self, Error> {
-		let drift = (options.clock == Clock::Host).then(Drift::new);
+		let clock = options.clock.unwrap_or_default();
+		let drift = (clock == Clock::Host).then(Drift::new);
 		if options.join.is_zero() {
 			return Err(Error::Unsupported("a join of zero opens no group".to_owned()));
 		}
@@ -1377,7 +1379,7 @@ mod tests {
 			let input = Input::default();
 			let options = Options {
 				config: Config::from_input(super::super::Codec::Pcm, &input),
-				clock,
+				clock: Some(clock),
 				..Options::default()
 			};
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3615,7 +3617,7 @@ mod tests {
 		let options = Options {
 			track: Some("audio".into()),
 			config,
-			clock: Clock::Host,
+			clock: Some(Clock::Host),
 			..Options::default()
 		};
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3736,7 +3738,7 @@ mod tests {
 			let options = Options {
 				track: Some("audio".to_string()),
 				config: Config::from_input(crate::encode::Codec::Aac, &input),
-				clock: Clock::Host,
+				clock: Some(Clock::Host),
 				..Options::default()
 			};
 			let _stub = crate::encode::backend::stub::install();

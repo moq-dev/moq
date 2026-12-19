@@ -6,7 +6,7 @@ use nnnoiseless::DenoiseState;
 use sonora::config::{MaxProcessingRate, NoiseSuppression, NoiseSuppressionLevel, Pipeline};
 use sonora::{AudioProcessing, StreamConfig};
 
-use super::{Filter, Reporter, Stage};
+use super::{Filter, Stage};
 use crate::Error;
 use crate::resample::Resampler;
 
@@ -186,7 +186,7 @@ impl Stage for SuppressStage {
 		self.algorithmic + self.held
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		matches!(filter, Filter::Suppress(_))
 	}
 }

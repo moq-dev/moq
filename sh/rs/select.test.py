@@ -374,10 +374,6 @@ class SelectTest(unittest.TestCase):
         self.assertIn(" --exclude moq-gst ", call)
         (call,) = test_calls(self.selected("rs/moq-gst/src/lib.rs", action="test"))
         self.assertNotIn("moq-gst", call.split(" -E ", 1)[0])
-        # The plugin host's tests load an example library, built only when they run.
-        calls = self.selected("rs/moq-audio/src/lib.rs", action="test")
-        self.assertEqual(calls[0], "rs test-plugins", calls)
-        self.assertNotIn("rs test-plugins", self.selected("rs/moq-cli/src/main.rs", action="test"))
 
     def test_sweep_reuses_the_test_build_and_probes_both_schedules(self):
         path = "rs/moq-relay/tests/integration/drain.rs"

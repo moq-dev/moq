@@ -2,12 +2,8 @@
 //!
 //! A [`Chain`] is an ordered list of [`Filter`]s that one capture source runs
 //! before its samples fan out, so a bus channel and the source's own encoded
-//! track both carry the filtered sound. Hand it to `capture::Config::filters`
-//! (with the `capture` feature) and change it at any time with [`Chain::set`]:
-//! a filter whose kind stays at the same place in the list keeps its state and
-//! takes the new settings, so dragging a threshold does not reset anything. A
-//! running [`Plugin`] keeps its own tuning over a new
-//! [`initial_state`](Plugin::initial_state).
+//! track both carry the filtered sound. Change it at any time with [`Chain::set`].
+//! Enable both `capture` and `filter` to attach it to a capture source.
 //!
 //! The chain has no gain or mute of its own: those stay in the bus
 //! `bus::Strip`, after the split, and a [`Compressor`]'s makeup gain covers a
@@ -31,10 +27,6 @@
 //! # Ok::<(), moq_audio::Error>(())
 //! ```
 //!
-//! Third-party CLAP and VST3 plugins load through [`Plugin`], each in its own
-//! host process so that a plugin that crashes or hangs costs only its filter.
-//! [`Chain::editor`] opens one's editor window to tune it, and [`Chain::state`]
-//! reads what it was tuned to, which a [`Plugin`] loads again.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -47,11 +39,9 @@ use crate::Error;
 use crate::encode::Input;
 
 mod dynamics;
-pub mod plugin;
 mod suppress;
 
 pub use dynamics::{Compressor, Duck, Gate, Limiter};
-pub use plugin::Plugin;
 pub use suppress::Suppress;
 
 /// The longest attack, hold, or release any filter accepts.
@@ -71,14 +61,12 @@ pub enum Filter {
 	Limiter(Limiter),
 	/// Turn this source down while another one is active.
 	Duck(Duck),
-	/// A third-party CLAP or VST3 plugin, hosted in its own process.
-	Plugin(Plugin),
 }
 
 impl Filter {
 	fn validate(&self) -> Result<(), Error> {
 		match self {
-			Self::Suppress(_) | Self::Plugin(_) => Ok(()),
+			Self::Suppress(_) => Ok(()),
 			Self::Gate(gate) => gate.validate(),
 			Self::Compressor(compressor) => compressor.validate(),
 			Self::Limiter(limiter) => limiter.validate(),
@@ -93,16 +81,15 @@ impl Filter {
 pub enum Status {
 	/// The chain is not attached to a running source.
 	Idle,
-	/// The filter is starting, such as a plugin whose host process is loading
+	/// The filter is starting, while the source is picking up a new chain
 	/// it, and audio passes it unfiltered until it is ready.
 	Loading,
 	/// The filter is processing audio.
 	Running,
 	/// The filter could not load or stopped working, and audio now passes it unfiltered.
 	///
-	/// A plugin that crashed, hung, or kept missing its deadline lands here, as
-	/// does a filter the source's format does not support. Setting the chain
-	/// with different settings for that filter retries it.
+	/// A filter the source's format does not support lands here. Setting the chain
+	/// with different settings retries it.
 	Failed(String),
 }
 
@@ -164,17 +151,10 @@ struct State {
 	/// What every filter shows until the source publishes the latest
 	/// generation: loading, or idle with no source to load it.
 	waiting: Status,
-	/// The stages the source last built, for generation
-	/// [`published`](Self::published), each with its status and plugin.
-	///
-	/// Kept until the source publishes their replacements, so it can tell
-	/// which plugins were running when the chain was set, however many sets
-	/// came since. Their statuses stop changing once the chain is set again,
-	/// and callers see them only while they are the latest.
+	/// The stages the source last built, for generation [`published`](Self::published),
+	/// each with its status.
 	slots: Vec<Slot>,
-	/// The generation [`slots`](Self::slots) were built for, if any. A filter
-	/// reports only into the latest published one, so a status never shows
-	/// before its plugin's handle does.
+	/// The generation [`slots`](Self::slots) were built for, if any.
 	published: Option<u64>,
 	/// Bumped by every status change.
 	revision: u64,
@@ -199,50 +179,23 @@ impl State {
 		self.published == Some(self.generation)
 	}
 
-	/// Each filter's status and its plugin, if running.
-	fn status(&self, index: usize) -> (Status, Option<&plugin::Handle>) {
+	/// Each filter's status.
+	fn status(&self, index: usize) -> Status {
 		match self.current() {
-			true => self
-				.slots
-				.get(index)
-				.map_or((Status::Idle, None), |slot| (slot.status.clone(), slot.plugin.as_ref())),
-			false => (self.waiting.clone(), None),
+			true => self.slots.get(index).map_or(Status::Idle, |slot| slot.status.clone()),
+			false => self.waiting.clone(),
 		}
 	}
 
 	fn statuses(&self) -> Vec<Status> {
-		(0..self.filters.len()).map(|index| self.status(index).0).collect()
-	}
-
-	/// The plugin at `index` that the source keeps for the latest filters
-	/// before it publishes them: one running when the chain was set, still the
-	/// same plugin at the same place.
-	fn kept(&self, index: usize) -> Option<&plugin::Handle> {
-		let slot = self.slots.get(index)?;
-		let handle = slot.running()?;
-		match (&slot.filter, self.filters.get(index)?) {
-			(Filter::Plugin(published), Filter::Plugin(latest)) if published.same(latest) => Some(handle),
-			_ => None,
-		}
+		(0..self.filters.len()).map(|index| self.status(index)).collect()
 	}
 }
 
 /// One stage the source built.
 #[derive(Clone, Debug)]
 struct Slot {
-	/// The filter the stage was built or last updated for.
-	filter: Filter,
 	status: Status,
-	/// The plugin this stage hosts, if it is one.
-	plugin: Option<plugin::Handle>,
-}
-
-impl Slot {
-	/// The plugin this stage hosts, if it was running when the chain was set
-	/// again, which a stage for the same plugin keeps.
-	fn running(&self) -> Option<&plugin::Handle> {
-		self.plugin.as_ref().filter(|_| self.status == Status::Running)
-	}
 }
 
 impl Default for Chain {
@@ -262,18 +215,19 @@ impl Default for Chain {
 impl Chain {
 	/// Replace the filters, in processing order.
 	///
-	/// A filter whose kind is unchanged at the same position keeps its state
-	/// (a running [`Plugin`] keeps its tuning over a new
-	/// [`initial_state`](Plugin::initial_state)); any other is rebuilt, and
-	/// audio that the replaced filters were holding is lost, which the source
-	/// reports as a gap. A plugin is matched by its position and which plugin
-	/// it is, never by its tuning: removing the first of two copies of one
-	/// plugin keeps the first copy's host, and its tuning, at that position. So
-	/// a plugin moved to another position starts again from its
-	/// `initial_state`: read its [`state`](Self::state) first to keep its
-	/// tuning. Invalid settings are
-	/// refused and leave the chain as it was. A plugin that cannot load is not
-	/// an error here: it shows as [`Status::Failed`] and passes audio through.
+	/// A filter whose kind stays at the same position keeps its state. Any other
+	/// filter is rebuilt, and audio held by the replaced filters is reported as a gap.
+	/// Invalid settings are refused and leave the chain unchanged.
+	/// The filters, in processing order, as last set.
+	pub fn filters(&self) -> Vec<Filter> {
+		self.shared.state.read().filters.clone()
+	}
+
+	/// Each filter's status, in the same order as [`filters`](Self::filters).
+	pub fn status(&self) -> Vec<Status> {
+		self.shared.state.read().statuses()
+	}
+
 	pub fn set(&self, filters: Vec<Filter>) -> Result<(), Error> {
 		for filter in &filters {
 			filter.validate()?;
@@ -296,72 +250,6 @@ impl Chain {
 		state.revision += 1;
 		self.shared.generation.store(state.generation, Ordering::Release);
 		Ok(())
-	}
-
-	/// The filters, in processing order, as last set.
-	///
-	/// A plugin's [`Plugin::initial_state`] here is the one last set, which a
-	/// plugin already running kept its own tuning over; [`state`](Self::state)
-	/// reads what it runs with.
-	pub fn filters(&self) -> Vec<Filter> {
-		self.shared.state.read().filters.clone()
-	}
-
-	/// Each filter's status, in the same order as [`filters`](Self::filters).
-	pub fn status(&self) -> Vec<Status> {
-		self.shared.state.read().statuses()
-	}
-
-	/// The settings of the plugin at `index` in [`filters`](Self::filters), to
-	/// keep in a scene file and load again through [`Plugin::initial_state`].
-	///
-	/// Asks the plugin's host, so they include every edit made so far in its
-	/// [`editor`](Self::editor), even one the user is still making. Fails
-	/// unless the plugin is running, when it keeps no settings or cannot save
-	/// them, and when its host stops or the chain replaces it first.
-	pub async fn state(&self, index: usize) -> Result<plugin::State, Error> {
-		let plugin = self.plugin(index)?;
-		plugin.state().await
-	}
-
-	/// Open the editor window of the plugin at `index` in [`filters`](Self::filters),
-	/// resolving once its host has.
-	///
-	/// The window runs in the plugin's host process, so a crashing editor
-	/// costs only that filter, and closes when the returned [`plugin::Editor`]
-	/// drops, or when this future drops first. Fails unless the plugin is
-	/// running, with [`Error::Busy`] while its editor is already open or
-	/// opening, when the plugin has no editor or its host cannot open it, and
-	/// when the host stops or the chain replaces the plugin first.
-	pub async fn editor(&self, index: usize) -> Result<plugin::Editor, Error> {
-		let plugin = self.plugin(index)?;
-		plugin.editor().await
-	}
-
-	fn plugin(&self, index: usize) -> Result<plugin::Handle, Error> {
-		let state = self.shared.state.read();
-		match state.filters.get(index) {
-			Some(Filter::Plugin(_)) => {}
-			Some(_) => return Err(Error::Unsupported(format!("filter {index} is not a plugin"))),
-			None => {
-				return Err(Error::Unsupported(format!(
-					"the chain has {} filters, not {}",
-					state.filters.len(),
-					index + 1
-				)));
-			}
-		}
-		let (status, plugin) = state.status(index);
-		// A set the source has yet to pick up keeps a running plugin it does
-		// not replace, so it stays reachable through unrelated changes.
-		if let Some(plugin) = plugin.or_else(|| state.kept(index)) {
-			return Ok(plugin.clone());
-		}
-		Err(match status {
-			Status::Failed(error) => Error::Plugin(error),
-			Status::Idle => Error::Plugin("the chain is not attached to a running source".into()),
-			_ => Error::Plugin("the plugin is still loading".into()),
-		})
 	}
 
 	/// This chain's output activity, for a [`Duck`] on another chain.
@@ -407,45 +295,6 @@ impl Chain {
 	}
 }
 
-/// Updates one filter's [`Status`], unless the chain has since been set again.
-#[derive(Clone)]
-pub(crate) struct Reporter {
-	shared: Arc<Shared>,
-	generation: u64,
-	index: usize,
-}
-
-impl Reporter {
-	pub(crate) fn set(&self, status: Status) {
-		let Ok(mut state) = self.shared.state.write() else {
-			return;
-		};
-		// Before the source publishes this generation, it reads the stage's
-		// status itself when it does; once the chain is set again, the status
-		// stays as it was then, which tells the next refresh what was running.
-		if state.generation != self.generation || !state.current() {
-			return;
-		}
-		let Some(slot) = state.slots.get_mut(self.index) else {
-			return;
-		};
-		if slot.status == status {
-			return;
-		}
-		slot.status = status;
-		state.revision += 1;
-	}
-}
-
-impl std::fmt::Debug for Reporter {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Reporter")
-			.field("generation", &self.generation)
-			.field("index", &self.index)
-			.finish()
-	}
-}
-
 /// One filter running on a source's samples.
 /// `Any` lets a test reach a stage's own state through a [`Runner`].
 pub(crate) trait Stage: Send + std::any::Any {
@@ -459,22 +308,14 @@ pub(crate) trait Stage: Send + std::any::Any {
 	fn latency(&self) -> usize;
 
 	/// Take new settings for the same kind of filter, keeping the state, and
-	/// report through `reporter` from now on.
 	///
 	/// Returns false when the filter must be rebuilt instead.
 	///
-	/// `kept` says the plugin this stage hosts was running when the chain was
-	/// set, so it keeps its tuning over a new initial state.
-	fn update(&mut self, filter: &Filter, reporter: &Reporter, kept: bool) -> bool;
+	fn update(&mut self, filter: &Filter) -> bool;
 
-	/// How the stage is doing. Only a plugin changes this on its own, through its reporter.
+	/// How the stage is doing.
 	fn status(&self) -> Status {
 		Status::Running
-	}
-
-	/// The plugin this stage hosts, if it is one.
-	fn plugin(&self) -> Option<plugin::Handle> {
-		None
 	}
 }
 
@@ -548,29 +389,19 @@ impl Runner {
 		if self.generation == Some(generation) {
 			return false;
 		}
-		// Together, so a set landing while the stages update cannot change
-		// which plugins were running when these filters were set.
-		let (filters, running, generation) = {
+		// Read the filters and generation together so a concurrent set is handled on the next refresh.
+		let (filters, generation) = {
 			let state = self.shared.state.read();
-			let running: Vec<_> = state.slots.iter().map(|slot| slot.running().cloned()).collect();
-			(state.filters.clone(), running, state.generation)
+			(state.filters.clone(), state.generation)
 		};
 		let mut stages = std::mem::take(&mut self.stages).into_iter();
 		// Delay that replaced and new stages hold or start with, which breaks continuity.
 		let mut lost = 0;
 		// Delay the kept stages still hold.
 		let mut kept_latency = 0;
-		for (index, filter) in filters.iter().enumerate() {
-			let reporter = Reporter {
-				shared: self.shared.clone(),
-				generation,
-				index,
-			};
+		for filter in &filters {
 			let kept = stages.next().and_then(|mut stage| {
-				let running = running.get(index).and_then(Option::as_ref);
-				let was_running =
-					running.is_some_and(|running| stage.plugin().is_some_and(|plugin| plugin.is(running)));
-				if stage.update(filter, &reporter, was_running) {
+				if stage.update(filter) {
 					return Some(stage);
 				}
 				lost += stage.latency();
@@ -582,7 +413,7 @@ impl Runner {
 					stage
 				}
 				None => {
-					let stage = self.build(filter, reporter);
+					let stage = self.build(filter);
 					lost += stage.latency();
 					stage
 				}
@@ -595,16 +426,12 @@ impl Runner {
 		if let Ok(mut state) = self.shared.state.write()
 			&& state.generation == generation
 		{
-			// Each status with its handle, so a plugin shows running only once it can be asked.
+			// Publish each stage status after the new generation is built.
 			state.slots = self
 				.stages
 				.iter()
 				.zip(&filters)
-				.map(|(stage, filter)| Slot {
-					filter: filter.clone(),
-					status: stage.status(),
-					plugin: stage.plugin(),
-				})
+				.map(|(stage, _filter)| Slot { status: stage.status() })
 				.collect();
 			state.published = Some(generation);
 			state.revision += 1;
@@ -614,14 +441,13 @@ impl Runner {
 		!first && lost > 0
 	}
 
-	fn build(&self, filter: &Filter, reporter: Reporter) -> Box<dyn Stage> {
+	fn build(&self, filter: &Filter) -> Box<dyn Stage> {
 		let built: Result<Box<dyn Stage>, Error> = match filter {
 			Filter::Suppress(suppress) => suppress.build(self.sample_rate, self.channels),
 			Filter::Gate(gate) => Ok(Box::new(gate.build(self.sample_rate, self.channels))),
 			Filter::Compressor(compressor) => Ok(Box::new(compressor.build(self.sample_rate, self.channels))),
 			Filter::Limiter(limiter) => Ok(Box::new(limiter.build(self.sample_rate, self.channels))),
 			Filter::Duck(duck) => Ok(Box::new(duck.build(self.sample_rate, self.channels))),
-			Filter::Plugin(plugin) => Ok(Box::new(plugin.build(self.sample_rate, self.channels, reporter))),
 		};
 		built.unwrap_or_else(|error| {
 			Box::new(Bypass {
@@ -634,12 +460,11 @@ impl Runner {
 
 impl Drop for Runner {
 	fn drop(&mut self) {
-		// Stop the stages (and any plugin hosts) before another source may attach.
+		// Stop the stages before another source may attach.
 		self.stages.clear();
 		self.shared.key.set(0.0);
 		let mut state = self.shared.state.write().ok();
 		if let Some(state) = state.as_mut() {
-			// Also lets go of the plugin handles, which hold their reporters and so this state.
 			state.slots.clear();
 			state.published = None;
 			state.waiting = Status::Idle;
@@ -665,7 +490,7 @@ impl Stage for Bypass {
 		0
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		// The same settings would fail the same way, so only a change retries.
 		*filter == self.filter
 	}
