@@ -478,7 +478,7 @@ export class Listing {
  * @internal
  */
 export let listTracks: (listing: Listing, owner?: object) => Tracks;
-export let nextTracksUpdate: (tracks: Tracks) => Promise<TracksUpdate | undefined>;
+let nextTracksUpdate: (tracks: Tracks) => Promise<TracksUpdate | undefined>;
 
 /**
  * The tracks a broadcast lists, from its consumer's `tracks()`.

@@ -408,7 +408,6 @@ export class Connection {
 		return list(this.wireRoutes(prefix, options));
 	}
 
-
 	/**
 	 * {@link routes} with each route as the origin and sessions carry it.
 	 *

@@ -3,11 +3,11 @@ import { yieldNow } from "@moq/clock";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
+import { hooks } from "./internal.ts";
 import type { Tracks } from "./listing.ts";
 import { Timestamp } from "./time.ts";
 import type { Info } from "./track.ts";
 import { wireOf } from "./wire.ts";
-import { hooks } from "./internal.ts";
 
 const INFO: Info = {
 	compression: "none",

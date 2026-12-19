@@ -3144,7 +3144,10 @@ export class Publisher {
 			for (;;) {
 				// Pull an event only once the last is written, so a stalled requester's changes
 				// collapse in the listing's queue rather than pile up here.
-				const event = await untilAborted(resync ? hooks.nextTracksUpdate(tracks) : tracks.next(), cancel.signal);
+				const event = await untilAborted(
+					resync ? hooks.nextTracksUpdate(tracks) : tracks.next(),
+					cancel.signal,
+				);
 				if (!event) break;
 				await untilAborted(
 					encodeTracksEvent(stream.writer, tracksEvent(event, this.version), this.version),
