@@ -3388,6 +3388,11 @@ impl Scope {
 		let Some(Target::Report { counters, .. }) = resolved.target.as_deref() else {
 			return scope;
 		};
+		tagged.activity_name = inner
+			.registry
+			.full()
+			.is_some_and(|shared| shared.windows.is_some())
+			.then(|| name.into());
 		if let Some(tracks) = &inner.tracks {
 			let account = inner.carry(tracks, &self.path, name);
 			resolved.target = Some(Arc::new(Target::Report {
