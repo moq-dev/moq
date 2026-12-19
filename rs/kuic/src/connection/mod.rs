@@ -3039,7 +3039,11 @@ impl<R: Route> Conn<R> {
 		// Determine which PN space to arm PTO for.
 		// Calculate PTO duration
 		if let Some((timeout, _)) = self.pto_time_and_space(now, path) {
-			self.paths[path].timers.set(PathTimer::LossDetection, timeout);
+			// A re-armed PTO must never remain due, even when its duration is zero.
+			self.paths[path].timers.set(
+				PathTimer::LossDetection,
+				timeout.max(now.saturating_add(TIMER_GRANULARITY)),
+			);
 		} else {
 			self.paths[path].timers.stop(PathTimer::LossDetection);
 		}
