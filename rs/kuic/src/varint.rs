@@ -186,3 +186,6 @@ impl Codec for VarInt {
 		}
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

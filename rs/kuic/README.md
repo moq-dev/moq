@@ -63,6 +63,9 @@ Changes on top of the upstream commit, besides the renames:
   of connection-ID entropy. Validation temporarily accepts the previous 3-byte nonce and 5-byte
   FxHasher tag during rolling upgrades; the legacy branch is removed at the next version bump.
 - **Stateless resets** use `rind::constant_time::verify` for both token equality and packet suffix checks. This fork already depends on `rind` for cryptography.
+- **Packet number bounds** follow RFC 9000 Appendix A.3. Three-byte numbers retain only their low 24 bits.
+  Expansion stays in the final legal window even when the expected number reaches 2^62.
+  `ArrayRangeSet::insert_one` rejects `u64::MAX` because a half-open singleton would overflow.
 - **QUIC v1 only**: `Version` names the one version spoken; drafts 29 to 34, their initial salts, and their retry keys are gone, since no MoQ peer speaks them.
 - **Plain configs**: `transport`, `client`, `server`, and `endpoint` configs are structs with public fields instead of setters, validated when an endpoint is built or dials. `Limits` is the one spelling of the windows and stream count, at construction and on a live connection, where it also changes the stream receive window.
 - **Close reasons**: a local close reports `connection::Error::LocallyClosed` with its code and reason from `poll_closed` and `error()`, a handshake that idles out reports `HandshakeTimeout`, and close reasons are strings, lossily decoded.
