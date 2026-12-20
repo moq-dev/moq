@@ -1794,6 +1794,53 @@ test("lite draft-07: an edit moves the in-flight groups it covers", async () => 
 	}
 });
 
+test("lite draft-07: a frame places a measured join", async () => {
+	using clock = manual();
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		received: {},
+		reported: 4000n,
+		ranges: [
+			{ start: { time: 0n }, priority: 2 },
+			{ start: { live: { min: 1000, max: 10_000 } }, priority: 7 },
+		],
+	});
+	const frame = (ms: number) => textFrame("x", Timestamp.fromMillis(ms));
+	const older = sub.track.appendGroup(frame(0));
+	const reader = sub.track.subscribe({ ranges: [{ start: { live: { min: Duration.millis(1000), max: null } } }] });
+	try {
+		expect(await sub.servedHeader()).toBe(0n);
+		const newest = sub.track.appendGroup(frame(2000));
+		expect(await sub.servedHeader()).toBe(2000n);
+		let read: bigint | undefined;
+		const pending = reader.recvGroup().then((group) => {
+			read = group?.start;
+			group?.close();
+		});
+		await clock.advance(Duration.ZERO);
+		const stream = sub.quic.sendStreams.uni[0];
+		expect(stream.sendOrder).toBe(sendOrder({ priority: 7, position: 1 }));
+		expect(read).toBeUndefined();
+		newest.writeFrame(frame(3000));
+		await clock.advance(Duration.ZERO);
+		expect([stream.sendOrder, read]).toEqual([sendOrder({ priority: 2 }), 2000n]);
+		await pending;
+		let woke = false;
+		const dispose = hooks.groupChanged(reader, () => {
+			woke = true;
+		});
+		newest.writeFrame(frame(3100));
+		await clock.advance(Duration.ZERO);
+		dispose();
+		expect(woke).toBe(false);
+		newest.finish();
+	} finally {
+		reader.close();
+		older.finish();
+		await sub.close();
+	}
+});
+
 // A live join waiting on its upstream's answer covers a history group in flight; once the upstream
 // places it past that group, the group falls to the history range's priority with no update.
 // Mirrors the Rust `lite07_a_placed_join_reranks_in_flight_history_without_an_edit`.

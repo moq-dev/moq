@@ -1788,11 +1788,16 @@ impl TrackState {
 		}
 	}
 
-	/// Wake `waiter` once a live group held starts: a group starting wakes no reader parked on
-	/// the track, and a live join's reach back waits on one to measure the live edge by.
-	pub(super) fn watch_starts(&self, waiter: &kio::Waiter) {
-		for (_, slot) in self.walked(..) {
-			let _ = slot.group.poll_started(waiter);
+	/// The newest started live group's writes are the track's edge signal. A newer group
+	/// arriving or starting switches the watch, without any forwarding work on frame writes.
+	pub(super) fn watch_join(&self, waiter: &kio::Waiter) {
+		let mut measuring = !self.joins_answered() && self.timescale().is_some();
+		for (_, slot) in self.walked(..).rev() {
+			if slot.group.poll_started(waiter).is_ready() && measuring && slot.group.latest().is_some() {
+				// While open, every write wakes a poll on the group's state.
+				let _ = slot.group.poll_closed(waiter);
+				measuring = false;
+			}
 		}
 	}
 

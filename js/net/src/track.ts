@@ -6369,7 +6369,10 @@ export class Subscriber {
 		// The live feed had no group when the ranges resolved, so the newest one then was the first.
 		const latest = this.#window.pending ? this.#state.first : this.#latestGroup();
 		// Settling may add a lookup. Only the lookup can place its start.
+		const reaching = this.#window.reaching;
 		let moved = this.#window.settle(latest, this.#holdings());
+		// In-flight streams follow placements even when no group or upstream answer arrived.
+		if (moved && reaching) this.#state.startChanged.update((revision) => revision + 1);
 		if (this.#lookUp()) moved = true;
 		if (moved) this.#moved();
 		// Whether the copy is fed over a lite-07 wire may have changed since the window last moved.
@@ -8919,6 +8922,20 @@ export class Subscriber {
 			this.#state.owed.changed(fn),
 			...finished,
 		];
+		// Use the newest timed live group's writes as the track's edge signal. A new group
+		// or first frame switches the watch without forwarding writes to settled windows.
+		if (
+			this.#window.reaching &&
+			producer &&
+			this.#state.info.peek()?.timescale &&
+			!timeAnchors(producer).answersJoins
+		) {
+			const edge = this.#state.timeline.findLast(
+				(group) => !hooks.groupFailed(group) && hooks.groupMinimum(group) !== undefined,
+			);
+			const source = edge && cachedSource(producer, edge.start);
+			if (source) dispose.push(hooks.groupWrites(source).changed(fn));
+		}
 		if (this.#state.waitingOrdered)
 			dispose.push(this.#state.timelineChanged.changed(fn), this.#wall.revision.changed(fn));
 		// A bounded window ends once the feed stops owing its last hole, which only time decides,

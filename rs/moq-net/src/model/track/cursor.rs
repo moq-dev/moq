@@ -2460,7 +2460,7 @@ impl Cursor {
 				// The end can settle with no write: when the grace for a missing group passes.
 				state.watch_tail(waiter);
 				if self.filter.window.is_reaching() {
-					state.watch_starts(waiter);
+					state.watch_join(waiter);
 				}
 				state.watch_places(self.filter.window.asks(), waiter);
 			}

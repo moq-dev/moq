@@ -7989,6 +7989,55 @@ async fn lite07_live_lookup_joins_streaming_history() {
 	assert_eq!(run.children.iter().next().unwrap().policy.priority, 7);
 }
 
+#[kio::test]
+async fn lite07_a_frame_places_a_measured_join() {
+	let track = track_producer("test");
+	track.received();
+	track.anchored();
+	track.report_edge(4000);
+	track.report_largest(track::Position::group(4000), false);
+	let join = lite::Range {
+		start: Some(lite::Anchor::Live {
+			min: Some(Duration::from_secs(1)),
+			max: Some(Duration::from_secs(10)),
+		}),
+		..history_at(7, Order::Descending)
+	};
+	let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+	let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[history_at(2, Order::Descending), join]);
+	let frame = |ms| Frame::new(Timestamp::from_millis(ms).unwrap(), b"x".as_slice());
+	let _older = track.create_group(frame(0)).unwrap();
+	let mut newest = track.create_group(frame(2000)).unwrap();
+	let waiter = kio::Waiter::noop();
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	let priorities = |run: &TrackRun| {
+		run.children
+			.iter()
+			.map(|child| (child.key, child.policy.priority))
+			.collect::<BTreeMap<_, _>>()
+	};
+	assert_eq!(priorities(&run), BTreeMap::from([(0, 7), (2000, 7)]));
+	let mut reader = track.subscribe(Bounds::new(&[join], None).groups());
+	let woken = Arc::new(Woken::default());
+	let read = kio::Waiter::new(std::task::Waker::from(woken.clone()));
+	assert!(reader.poll_recv_group(&read).is_pending());
+	woken.0.store(false, Ordering::Relaxed);
+	newest.write_frame(frame(3000)).unwrap();
+	while run.poll_step(&mut writer, &waiter).is_ready() {}
+	assert_eq!(
+		(priorities(&run), woken.0.load(Ordering::Relaxed)),
+		(BTreeMap::from([(0, 2), (2000, 7)]), true)
+	);
+	assert!(matches!(reader.poll_recv_group(&read), Poll::Ready(Ok(Some(group))) if group.start == 2000));
+	assert!(reader.poll_recv_group(&read).is_pending());
+	woken.0.store(false, Ordering::Relaxed);
+	newest.write_frame(frame(3100)).unwrap();
+	assert!(
+		!woken.0.load(Ordering::Relaxed),
+		"a placed join no longer follows frames"
+	);
+}
+
 /// A live join waiting on its upstream's answer covers a history group in flight; once the
 /// upstream places it past that group, the group falls to the history range's priority with
 /// no SUBSCRIBE_UPDATE, woken by the placement itself.

@@ -1246,7 +1246,7 @@ impl Subscriber {
 			let window = &cursor.filter.window;
 			let _ = cursor.state.poll(waiter, |state| {
 				if window.is_reaching() {
-					state.watch_starts(waiter);
+					state.watch_join(waiter);
 				}
 				state.watch_places(window.asks(), waiter);
 				Poll::<()>::Pending
@@ -1317,7 +1317,7 @@ impl Subscriber {
 						true => Poll::Ready(()),
 						false => {
 							if window.is_reaching() {
-								state.watch_starts(waiter);
+								state.watch_join(waiter);
 							}
 							state.watch_places(window.asks(), waiter);
 							Poll::Pending
@@ -1476,7 +1476,9 @@ impl Subscriber {
 			let closed = cursor
 				.state
 				.poll(waiter, |state| {
-					state.watch_starts(waiter);
+					if window.is_reaching() {
+						state.watch_join(waiter);
+					}
 					state.watch_places(window.asks(), waiter);
 					Poll::<()>::Pending
 				})
