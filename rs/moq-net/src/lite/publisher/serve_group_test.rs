@@ -4750,6 +4750,66 @@ async fn lite07_a_join_at_the_first_group_names_the_skip_below_it() {
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 0..5)]);
 }
 
+/// A relay learns its upstream's skip below the track's first group on the subscribe stream,
+/// which can land after the group's own stream: a join already placed at that group still
+/// names the skip once it arrives, as a live join from a viewer does.
+#[kio::test]
+async fn lite07_a_skip_below_the_first_group_learned_after_the_join_is_named() {
+	let live = lite::Range {
+		start: Some(lite::Anchor::Live {
+			min: Some(Duration::ZERO),
+			max: None,
+		}),
+		..lite::Range::OPEN
+	};
+	for ranges in [None, Some(live)] {
+		let mut track = track_producer("test");
+		let (mut run, mut writer, log, session) = match ranges {
+			None => {
+				let session = Log::default();
+				let (run, writer, log) = lite07_run(SinkSession::new(session.clone()), track.subscribe(None));
+				(run, writer, log, session)
+			}
+			Some(range) => {
+				let bounds = Bounds::new(&[range], None);
+				let subscriber =
+					track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
+				let session = Log::default();
+				let (mut run, writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+				asked(&mut run, &bounds.ranges);
+				(run, writer, log, session)
+			}
+		};
+		settle_run(&mut run, &mut writer).await;
+		write_group(&mut track, 5, 5);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(
+			run.answer.from(),
+			Some(5),
+			"{ranges:?}: the join resolved at the first group"
+		);
+		assert_eq!(group_headers(&session, Version::Lite07), [5]);
+		track.skip_groups(0..5);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(holes(&mut writer, &log).await, [("skip", 0..5)], "{ranges:?}");
+	}
+}
+
+/// A skip learned after the join that leaves a key below it unaccounted for proves nothing
+/// about the first group, so it stays untold, as at the join.
+#[kio::test]
+async fn lite07_a_late_skip_short_of_key_zero_stays_untold() {
+	let mut track = track_producer("test");
+	let session = Log::default();
+	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), track.subscribe(None));
+	settle_run(&mut run, &mut writer).await;
+	write_group(&mut track, 5, 5);
+	settle_run(&mut run, &mut writer).await;
+	track.skip_groups(1..5);
+	settle_run(&mut run, &mut writer).await;
+	assert_eq!(holes(&mut writer, &log).await, []);
+}
+
 /// Appending skips the starts between groups, but a whole group's GROUP_END names those in
 /// its span first, so the SKIP names only the pause from its end to the next start, and
 /// contiguous groups send none, even when each finishes as the next is appended.

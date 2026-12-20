@@ -6215,6 +6215,9 @@ impl TrackRun {
 		if !self.answer.emits_range() {
 			return Ok(false);
 		}
+		if probe && self.name_track_start(writer)? {
+			return Ok(true);
+		}
 		let mut taken = false;
 		for _ in 0..QUIET_RUNS {
 			// The live edge is judged once a step; the rest are what that judgement gave up.
@@ -6258,6 +6261,34 @@ impl TrackRun {
 			}
 		}
 		Ok(taken)
+	}
+
+	/// On lite-07, once delivery resolved at `from`, name what the wire has yet to hear of
+	/// `[0, from)` when the track skipped all of it, as [`Self::name_skipped`] does at the join.
+	/// A relay learns that skip from its upstream's subscribe stream, which can land after the
+	/// first group's own stream resolved the join, and the cursor never yields it, since a join
+	/// placed there starts its window at `from`. The skip is final, so naming it late contradicts
+	/// nothing. Returns whether any was buffered.
+	fn name_track_start(
+		&mut self,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+	) -> Result<bool, Error> {
+		let Some(from) = self
+			.answer
+			.from()
+			.filter(|from| *from > 0 && self.ctx.version.has_skip())
+		else {
+			return Ok(false);
+		};
+		// The record first, which is local: once named, nothing below `from` is left untold, and only
+		// then the track's runs, under its lock.
+		if self.track.record().first_untold(0..from).is_none() || self.track.skipped_below(from) != from {
+			return Ok(false);
+		}
+		while let Some(gap) = self.track.record().first_untold(0..from) {
+			self.forward_range(gap, Hole::Skip, writer)?;
+		}
+		Ok(true)
 	}
 
 	/// Record `groups` as served, for [`Self::drop_unserved`]: a group's own start, or the
