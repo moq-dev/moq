@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { Duration, now } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
@@ -9,6 +9,16 @@ import { Errors as NetError, Origin, Path, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
 import { serveCatalog } from "./catalog.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Effects and signal writes coalesce onto microtasks, so a chain of registration -> config -> catalog
 // needs a few flushes to settle.
@@ -106,8 +116,6 @@ test("shared Rust stats names survive the publisher's report builder", async () 
 	const fixture = Stats.SnapshotSchema.parse(
 		await Bun.file(new URL("../../../rs/hang/fixtures/stats-snapshot.json", import.meta.url)).json(),
 	);
-	const clock = new Manual();
-	const installed = clock.install();
 	const origin = new Origin.Producer();
 	const broadcast = new Broadcast({ origin, name: Path.from("stats-names.hang"), stats: true });
 	try {
@@ -135,7 +143,6 @@ test("shared Rust stats names survive the publisher's report builder", async () 
 	} finally {
 		broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -660,9 +667,6 @@ test("the catalog track stays fresh as long as the media", async () => {
 });
 
 test("keeps the current catalog snapshot for a reconnecting viewer", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-
 	try {
 		const broadcast = new Broadcast({
 			enabled: true,
@@ -688,7 +692,6 @@ test("keeps the current catalog snapshot for a reconnecting viewer", async () =>
 
 		broadcast.close();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -1010,8 +1013,6 @@ test("identity changes before the first announce take a fresh track name", async
 });
 
 test("stats names a track in the catalog and reports each listed rendition while subscribed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const stats = new Signal(false);
 	const probe = new Signal({ rtt: Duration.millis(12.7) });
 	const broadcast = new Broadcast({
@@ -1063,13 +1064,10 @@ test("stats names a track in the catalog and reports each listed rendition while
 		expect((await readCatalog(broadcast))?.stats).toBeUndefined();
 	} finally {
 		broadcast.close();
-		installed.close();
 	}
 });
 
 test("an unsubscribed stats track writes nothing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		enabled: true,
 		origin: new Origin.Producer(),
@@ -1093,7 +1091,6 @@ test("an unsubscribed stats track writes nothing", async () => {
 		subscriber.close();
 	} finally {
 		broadcast.close();
-		installed.close();
 	}
 });
 

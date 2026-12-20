@@ -2,10 +2,11 @@
 // Ports the Rust `track::Ordered` item tests, so both read the same.
 import { expect, test } from "bun:test";
 import { Duration, now, sleep } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
+import { useManualClock } from "./clock.test-util.ts";
 import { ProtocolViolation, Skipped, StreamCode, StreamError } from "./error.ts";
 import { hooks, staleHole } from "./internal.ts";
-import { manual, settlesWithin, textFrame } from "./mock.ts";
+import { settlesWithin, textFrame } from "./mock.ts";
 import { withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { type Ordered, Producer as TrackProducer } from "./track.ts";
@@ -59,14 +60,10 @@ function items(ordered: Ordered): string[] {
 	}
 }
 
+const manual = useManualClock();
+
 function withClock(fn: (clock: Manual) => void) {
-	const clock = new Manual();
-	const installed = clock.install();
-	try {
-		fn(clock);
-	} finally {
-		installed.close();
-	}
+	fn(manual());
 }
 
 test("an ordered read reports what it gives up, in key order, but no skip", () => {

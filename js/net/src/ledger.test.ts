@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration, Instant } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Ledger, MAX_RUNS } from "./ledger.ts";
 import { Tail } from "./tail.ts";
 
@@ -132,6 +133,7 @@ test("caps run count at MAX_RUNS when disjoint ranges accumulate without expiry"
 // Mirrors the Rust `a_proven_ledger_forgets_its_lowest_run_past_max_runs_without_folding` and
 // `a_proven_tail_loses_proof_only_below_what_it_forgot`.
 test("a proven ledger forgets its lowest run past MAX_RUNS without folding", () => {
+	onTestFinished(new Manual().install().close);
 	const ledger = new Ledger({ proven: true });
 	const cap = BigInt(MAX_RUNS);
 	for (let i = 0n; i < cap; i++) ledger.account(i * 2n, i * 2n + 1n, at(0));

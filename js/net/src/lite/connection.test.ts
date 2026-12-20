@@ -1,14 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Session as Qmux } from "@moq/qmux";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept } from "../connection/accept.ts";
 import { connect } from "../connection/connect.ts";
 import { inspect } from "../connection/stats.ts";
 import { defined } from "../defined.test-util.ts";
 import { fromTransport, SessionCode, SessionError, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, frameText, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
+import { createMockTransportPair, frameText, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
 import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { acceptBudget, Stream, Writer } from "../stream.ts";
@@ -44,6 +44,8 @@ import {
 	Version,
 	versionName,
 } from "./version.ts";
+
+const manual = useManualClock();
 
 /** A transport whose `getStats` behaves as described, or is absent entirely. */
 function transport(getStats?: () => Promise<unknown>): WebTransport {
@@ -335,10 +337,10 @@ function qmuxPair(): { client: WebTransport; server: WebTransport } {
 
 // Holds the one-second close deadline on a manual clock, so a test fires it by hand instead of waiting.
 function mockDeadline() {
-	const clock = new Manual();
+	const clock = manual();
 	return {
 		expire: () => clock.advance(Duration.millis(1000)),
-		installed: clock.install(),
+		installed: { close() {} },
 	};
 }
 

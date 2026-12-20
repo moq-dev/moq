@@ -104,13 +104,13 @@ one exists, wait on the event.
 In this repository, every workspace whose scripts run `bun test` and whose
 workspace dependencies reach `@moq/clock` loads a preload
 (`js/clock/src/preload.ts`) from its `bunfig.toml`, and `bun js/common/deps.ts`
-fails a workspace that doesn't. The preload fails a test when a timer it armed
-through `@moq/clock` fires on the host clock, so a test can't prove that nothing
-happened by waiting in real time; lint bans the native timers in test files. A
-timer already due when armed, such as `sleep(Duration.ZERO)`, or a `timeout()` whose
-operation settles first never waits, and a timer firing after its test ended
-fails nothing. A test on real sockets, devices, or processes calls `hostTime()`
-from `@moq/clock/test` first; without the preload it does nothing.
+fails a workspace that doesn't. Install a `Manual` clock before capturing a clock or
+reading time. The preload rejects host-clock reads immediately, even when
+`sleep(Duration.ZERO)` or a `timeout()` on a settled promise would never wait.
+A host timer that fires during the test that armed it also fails that test.
+Tests driving real sockets, devices, or processes can call `hostTime()` from
+`@moq/clock/test` first to allow both reads and timers. Without the preload
+it does nothing.
 
 Every `@moq/*` package reads time and arms timers through this package, so
 installing a `Manual` clock also drives their timeouts and retention. See the [source API](https://github.com/moq-dev/moq/tree/main/js/clock/src)

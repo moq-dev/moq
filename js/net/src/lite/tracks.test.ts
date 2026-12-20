@@ -1,5 +1,6 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer, type Tracks } from "../broadcast.ts";
@@ -24,6 +25,14 @@ import { Subscriber } from "./subscriber.ts";
 import { TrackInfo } from "./track.ts";
 import { decodeTracksEventMaybe, encodeTracksEvent, type TracksEvent, Tracks as TracksMessage } from "./tracks.ts";
 import { ALPN_06, ALPN_07, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const url = new URL("https://localhost:4443/test");
 const version = Version.DRAFT_07;

@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import * as Net from "@moq/net";
@@ -82,6 +82,7 @@ test("metadata cannot restart on the same live broadcast after close", async () 
 });
 
 test("metadata clears when entries disappear or broadcast becomes inactive", async () => {
+	onTestFinished(new Manual().install().close);
 	const net = new Net.Broadcast.Producer();
 	const catalog = new Signal<ExtendedCatalog | undefined>({
 		hang: { user: { track: TRACK.user }, preview: { track: TRACK.preview } },
@@ -116,6 +117,7 @@ test("metadata clears when entries disappear or broadcast becomes inactive", asy
 });
 
 test("a value that does not match its schema ends that track's subscription only", async () => {
+	onTestFinished(new Manual().install().close);
 	const net = new Net.Broadcast.Producer();
 	const catalog = new Signal<ExtendedCatalog | undefined>({
 		hang: { user: { track: TRACK.user }, preview: { track: TRACK.preview } },
@@ -160,6 +162,7 @@ test("a value that does not match its schema ends that track's subscription only
 });
 
 test("an unrelated catalog update keeps the metadata subscriptions", async () => {
+	onTestFinished(new Manual().install().close);
 	const net = new Net.Broadcast.Producer();
 	const hang = { user: { track: TRACK.user }, preview: { track: TRACK.preview } };
 	const catalog = new Signal<ExtendedCatalog | undefined>({ hang });

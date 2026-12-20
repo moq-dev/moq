@@ -1,4 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { SessionCode, StreamCode, StreamError } from "../error.ts";
 import { toHop } from "../hop.ts";
 import { createMockTransportPair } from "../mock.ts";
@@ -13,6 +15,14 @@ import { Subscribe, SubscribeOk } from "./subscribe.ts";
 import { SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
 import { Subscriber } from "./subscriber.ts";
 import { ALPN, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const versions = [
 	[Version.DRAFT_18, ALPN.DRAFT_18],

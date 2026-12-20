@@ -1,5 +1,5 @@
-import { describe, expect, mock, spyOn, test } from "bun:test";
-import { Duration, Instant, now } from "@moq/clock";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, Instant, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -12,13 +12,21 @@ import type { AudioFrame, Format } from "./capture.ts";
 import { type Codec, Encoder, groupSpacing, resolve, toEncoderConfig } from "./encoder.ts";
 import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
-/** Install a Manual clock reading `ms`, set forward the way a mocked `performance.now()` was. */
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
+/** Set the test's Manual clock to `ms`, moved forward the way a mocked `performance.now()` was. */
 function manualAt(ms: number) {
-	const clock = new Manual();
-	const installed = clock.install();
 	const set = (to: number) => clock.jump(Duration.millis(to).sub(clock.now().since(Instant.ZERO)));
 	set(ms);
-	return { set, close: () => installed.close(), [Symbol.dispose]: () => installed.close() };
+	return { set, close: () => {}, [Symbol.dispose]: () => {} };
 }
 
 // Bun does not load Vite's worklet URL imports from the public audio entrypoint.
@@ -1842,8 +1850,6 @@ test("a backlog encode refusal aborts its rendition when demand arrives", async 
 // and forces the on-demand transition to replay history even before another live quantum arrives.
 test("default audio replays the last second after three seconds without a subscriber", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("raw.hang"),
@@ -1891,7 +1897,6 @@ test("default audio replays the last second after three seconds without a subscr
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -1909,8 +1914,6 @@ for (const [name, subscription] of [
 ] as [string, Moq.Track.Subscription][]) {
 	test(`demand replays only the retained audio ${name} still wants`, async () => {
 		using _webcodecs = installFakeWebCodecs();
-		const clock = new Manual();
-		const installed = clock.install();
 		const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("rejoin.hang") });
 		const feed = new Feed();
 		const configuring = configured();
@@ -1940,7 +1943,6 @@ for (const [name, subscription] of [
 			late?.close();
 			encoder.close();
 			broadcast.close();
-			installed.close();
 		}
 	});
 }
@@ -1956,8 +1958,6 @@ for (const [name, subscription] of [
 ] as [string, Moq.Track.Subscription][]) {
 	test(`${name} replays the whole retention`, async () => {
 		using _webcodecs = installFakeWebCodecs();
-		const clock = new Manual();
-		const installed = clock.install();
 		const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("history.hang") });
 		const feed = new Feed();
 		const configuring = configured();
@@ -1980,7 +1980,6 @@ for (const [name, subscription] of [
 			late?.close();
 			encoder.close();
 			broadcast.close();
-			installed.close();
 		}
 	});
 }
@@ -1990,8 +1989,6 @@ for (const [name, subscription] of [
 // it reaches, instead of the whole retention arriving as fresh groups ahead of the live edge.
 test("demand without a subscription keeps the retention for the subscription that follows", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("fetch.hang") });
 	const feed = new Feed();
 	const configuring = configured();
@@ -2031,7 +2028,6 @@ test("demand without a subscription keeps the retention for the subscription tha
 		fetched?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2042,8 +2038,6 @@ test("demand without a subscription keeps the retention for the subscription tha
 test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (codec lag %p)", async (lag) => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.LAG = lag;
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("stop.hang") });
 	const feed = new Feed();
 	const configuring = configured();
@@ -2097,7 +2091,6 @@ test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (c
 		fetched?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2106,8 +2099,6 @@ test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (c
 test("subscription churn with no new audio owes one group end", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	FakeAudioEncoder.LAG = 1;
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({ origin: new Moq.Origin.Producer(), name: Moq.Path.from("churn.hang") });
 	const feed = new Feed();
 	const configuring = configured();
@@ -2155,7 +2146,6 @@ test("subscription churn with no new audio owes one group end", async () => {
 		viewer?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2163,8 +2153,6 @@ test("subscription churn with no new audio owes one group end", async () => {
 // `delay` would buffer playback by the retention for the rest of the broadcast.
 test("replayed raw audio raises no catalog delay", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("history.hang"),
@@ -2199,7 +2187,6 @@ test("replayed raw audio raises no catalog delay", async () => {
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2207,8 +2194,6 @@ test("replayed raw audio raises no catalog delay", async () => {
 // before it must not read as lasting until the replay resumes.
 test("expired raw audio ends the epoch before the replay resumes", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("evicted.hang"),
@@ -2252,7 +2237,6 @@ test("expired raw audio ends the epoch before the replay resumes", async () => {
 		subscriber?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2446,8 +2430,6 @@ test.each(
 // arriving while disabled still gets it encoded, and otherwise it expires on its own.
 test.each([false, true])("audio retained before a disable is encoded on demand (expired: %p)", async (expire) => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2497,7 +2479,6 @@ test.each([false, true])("audio retained before a disable is encoded on demand (
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2506,8 +2487,6 @@ test.each([false, true])("audio retained before a disable is encoded on demand (
 // re-enabled after its linger hands out a fresh origin for the same audience.
 test.each([false, true])("audio retained across an origin switch (discard: %p)", async (discard) => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const first = new Moq.Origin.Producer();
 	const second = new Moq.Origin.Producer();
 	const origin = new Signal<Moq.Origin.Producer | undefined>(first);
@@ -2563,7 +2542,6 @@ test.each([false, true])("audio retained across an origin switch (discard: %p)",
 		broadcast.close();
 		first.close();
 		second.close();
-		installed.close();
 	}
 });
 
@@ -2571,8 +2549,6 @@ test.each([false, true])("audio retained across an origin switch (discard: %p)",
 // encoded before the marker, then the resumed audio starts a fresh epoch.
 test("audio retained across a disable and re-enable is served before the break", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2648,7 +2624,6 @@ test("audio retained across a disable and re-enable is served before the break",
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2656,8 +2631,6 @@ test("audio retained across a disable and re-enable is served before the break",
 // dropping any frame of that drain still owed by the codec.
 test("a capture gap inside replayed audio keeps every frame on both sides of it", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("gap.hang"),
@@ -2728,7 +2701,6 @@ test("a capture gap inside replayed audio keeps every frame on both sides of it"
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2736,8 +2708,6 @@ test("a capture gap inside replayed audio keeps every frame on both sides of it"
 // frame after it would wait forever.
 test("a capture gap without retention resumes the audio after it", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
 		name: Moq.Path.from("unretained.hang"),
@@ -2780,15 +2750,12 @@ test("a capture gap without retention resumes the audio after it", async () => {
 		subscriber?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
 // Two disables before anyone listens leave two breaks in the backlog: each follows the audio before it.
 test("every disable retained before demand gets its own break", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2836,7 +2803,6 @@ test("every disable retained before demand gets its own break", async () => {
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2844,8 +2810,6 @@ test("every disable retained before demand gets its own break", async () => {
 // the audio resumed after it.
 test("a break after expired history keeps the resumed audio flowing", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2888,7 +2852,6 @@ test("a break after expired history keeps the resumed audio flowing", async () =
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });
 
@@ -2896,8 +2859,6 @@ test("a break after expired history keeps the resumed audio flowing", async () =
 // so the break follows it rather than cutting it off with the codec mid-flight.
 test("demand between a re-enable and the resumed audio still breaks after the retained audio", async () => {
 	using _webcodecs = installFakeWebCodecs();
-	const clock = new Manual();
-	const installed = clock.install();
 	const enabled = new Signal(true);
 	const broadcast = new Broadcast({
 		origin: new Moq.Origin.Producer(),
@@ -2943,6 +2904,5 @@ test("demand between a re-enable and the resumed audio still breaks after the re
 		late?.close();
 		encoder.close();
 		broadcast.close();
-		installed.close();
 	}
 });

@@ -1,12 +1,12 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, Elapsed, Instant, timeout, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { RouteOptions } from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
 import { GrantView, Tally } from "../auth_tally.ts";
 import { Viewers } from "../bandwidth.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import type { Probe as ProbeStats } from "../connection/stats.ts";
 import { answered } from "../demand.ts";
 import {
@@ -72,6 +72,8 @@ import {
 import { fittedReasks, joinProbes, Minted, Subscriber, wantedProbes } from "./subscriber.ts";
 import { Track, TrackInfo } from "./track.ts";
 import { hasLengthFirst, hasRanges, hasTrackStream, Version, versionName } from "./version.ts";
+
+const manual = useManualClock();
 
 /**
  * The SUBSCRIBE_START answering range `id` at `start`: on lite-07 with `largest`, by default that
@@ -1606,8 +1608,7 @@ test.each([
 	["lite-06 subscribe waiting on the TRACK_INFO", Version.DRAFT_06],
 	["lite-07 subscribe waiting on the TRACK_INFO", Version.DRAFT_07],
 ] as const)("a %s abandoned before its answer leaves nothing behind", async (_, version) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -1637,15 +1638,13 @@ test.each([
 	} finally {
 		subscriber.close();
 		warn.mockRestore();
-		installed.close();
 	}
 });
 
 // Waiting for a stream slot is waiting its turn: the SUBSCRIBE goes out once credit returns,
 // however long that takes.
 test("a lite subscribe waiting on a stream slot for the SUBSCRIBE outlasts the deadline", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession([1]);
 	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
@@ -1665,7 +1664,6 @@ test("a lite subscribe waiting on a stream slot for the SUBSCRIBE outlasts the d
 	} finally {
 		subscriber.close();
 		warn.mockRestore();
-		installed.close();
 	}
 });
 
@@ -1760,8 +1758,7 @@ test("a lite subscribe whose readers leave while it waits for a stream gives up 
 // A SUBSCRIBE write blocked on flow control may never let the setup settle, so abandonment
 // lets go of the held TRACK stream without waiting for it.
 test("a lite subscribe abandoned while its SUBSCRIBE write stalls closes its TRACK stream", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	const { quic, streams, opened } = fakeSession([], [1]);
 	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
@@ -1779,7 +1776,6 @@ test("a lite subscribe abandoned while its SUBSCRIBE write stalls closes its TRA
 	} finally {
 		subscriber.close();
 		warn.mockRestore();
-		installed.close();
 	}
 });
 
@@ -2078,8 +2074,6 @@ test.each([
 // delivers accounts for the group. The subscription's end then waits on nothing, not even the grace.
 // Mirrors the Rust `lite07_a_reset_after_the_header_delivers_it_and_names_nothing`.
 test("lite-07: a group reset after its header settles the end without a drop", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2113,7 +2107,6 @@ test("lite-07: a group reset after its header settles the end without a drop", a
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2122,8 +2115,7 @@ test("lite-07: a group reset after its header settles the end without a drop", a
 // grace passed with the stream delivering nothing, the group ends with an error a reader can fetch
 // from, and the subscription ends; a stream still delivering within each grace is waited for.
 test("lite-06: a group stream silent for the grace after the end is ended with an error", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const version = Version.DRAFT_06;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2181,15 +2173,12 @@ test("lite-06: a group stream silent for the grace after the end is ended with a
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
 // Lite-05 specified an inclusive SUBSCRIBE_END, which @moq/net 0.1.3 to 0.1.9 sent, so a recovery there
 // keeps owing its end group, which may still be in flight.
 test("lite-05: a recovery keeps owing its inclusive end group", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_05;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2218,15 +2207,13 @@ test("lite-05: a recovery keeps owing its inclusive end group", async () => {
 		expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
 	} finally {
 		subscriber.close();
-		installed.close();
 	}
 });
 
 // Lite-06: a Group Stream still delivering past the subscription's end, each frame within the grace of
 // the one before, is waited for and finishes whole.
 test("lite-06: a group stream still delivering after the end finishes whole", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const version = Version.DRAFT_06;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2266,7 +2253,6 @@ test("lite-06: a group stream still delivering after the end finishes whole", as
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2440,8 +2426,6 @@ test.each([
 	["final", "before"],
 	["final", "after"],
 ] as const)("a drop lets go of a stream whose reset was lost (%s drop %s its header)", async (kind, order) => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2493,7 +2477,6 @@ test.each([
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2501,8 +2484,6 @@ test.each([
 // on the copy its subscription shares. A drop that lands during that wait lets go of the stream,
 // whose reset the browser may lose, so the subscription's end waits out no timer.
 test("a drop during a duplicate wait lets go of a stream whose reset was lost", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2545,7 +2526,6 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -2628,8 +2608,7 @@ test("a duplicate wait does not hold the end", async () => {
 // Lite-07: a header that arrives after the grace gave up on its gap is covered by the tail, but
 // no drop accounts for it, so its stream is still delivering and holds the end until it is read.
 test("a stream whose gap the grace gave up on still holds the end", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const version = Version.DRAFT_07;
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
@@ -2668,7 +2647,6 @@ test("a stream whose gap the grace gave up on still holds the end", async () => 
 	} finally {
 		track.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -4801,8 +4779,7 @@ test("an empty fill START leaves the same keys owed to the demand range", async 
 test.each(
 	[Version.DRAFT_01, Version.DRAFT_02, Version.DRAFT_03, Version.DRAFT_04].map((v) => [versionName(v), v] as const),
 )("a %s publisher FIN finishes the track", async (_, version) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { quic, streams, opened, closes } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -4828,7 +4805,6 @@ test.each(
 		track.close();
 		broadcast.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -4875,7 +4851,6 @@ test.each([
 	["lite-05 ends clean with its last group finished", Version.DRAFT_05, true],
 	["lite-05 aborts with its last group still owed", Version.DRAFT_05, false],
 ] as const)("a session death before the tail settles: %s", async (_, version, settled) => {
-	const installed = new Manual().install();
 	const { quic, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -4914,7 +4889,6 @@ test.each([
 		track.close();
 		broadcast.close();
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -5144,8 +5118,7 @@ test("announce init is the initial set", async () => {
 
 // A FETCH waits for its answer, or a slot a transport queued it for, until its caller leaves.
 test.each(["answer", "credit"] as const)("FETCH waiting for %s ends with its caller", async (stage) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { quic, streams, opened } = fakeSession(stage === "credit" ? [1] : []);
 	const subscriber = new Subscriber(quic, Version.DRAFT_07, toHop(1n));
 	const cancel = new AbortController();
@@ -5180,7 +5153,6 @@ test.each(["answer", "credit"] as const)("FETCH waiting for %s ends with its cal
 		}
 	} finally {
 		subscriber.close();
-		installed.close();
 	}
 });
 
@@ -5247,9 +5219,7 @@ function probeTargetHarness(level: ProbeLevel, options?: { failTarget?: boolean;
 // The viewers' sum reaches the peer as its PROBE target: only once nonzero, on every change,
 // and retracted with a zero, while an opt-out sends nothing at all.
 test("the PROBE stream sends the viewers' target to an Increase peer", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	using _clock = { [Symbol.dispose]: () => installed.close() };
+	const clock = manual();
 	const { subscriber, sent, version, finish } = probeTargetHarness(ProbeLevel.Increase);
 	const viewers = new Viewers();
 	viewers.setTarget(0);
@@ -5318,9 +5288,7 @@ test("ending the probe resets a stalled PROBE target write", async () => {
 // A peer that stops reading holds one target: the changes made meanwhile queue nothing
 // behind it, and only the latest is sent once the write drains.
 test("a stalled PROBE writer sends only the latest target once it drains", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	using _clock = { [Symbol.dispose]: () => installed.close() };
+	const clock = manual();
 	const { subscriber, sent, version, stalled, release, finish } = probeTargetHarness(ProbeLevel.Increase, {
 		stallTarget: true,
 	});

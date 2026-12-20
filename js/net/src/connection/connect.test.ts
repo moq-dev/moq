@@ -1,6 +1,6 @@
 import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
-import { hostTime, type Manual } from "@moq/clock/test";
+import { hostTime, Manual } from "@moq/clock/test";
 import { selectSubprotocol } from "@moq/qmux";
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
@@ -85,6 +85,7 @@ async function offered(alpn: string, props: DialOptions = {}) {
 }
 
 test("WebTransport offers lite-07 first by default, falling back to lite-06", async () => {
+	onTestFinished(new Manual().install().close);
 	const { protocols, version } = await offered(ALPN_07);
 	expect(protocols?.slice(0, 2)).toEqual(["moq-lite-07", "moq-lite-06"]);
 	expect(version).toBe("moq-lite-07");
@@ -94,6 +95,7 @@ test("WebTransport offers lite-07 first by default, falling back to lite-06", as
 });
 
 test("a default offer negotiates lite-06 with an older server", async () => {
+	onTestFinished(new Manual().install().close);
 	const { version } = await offered(ALPN_06);
 	expect(version).toBe("moq-lite-06");
 });
@@ -105,6 +107,7 @@ test("the wip lite-07 identifier is refused", async () => {
 });
 
 test("a raw QUIC URL dials WebTransport over https", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_06);
 	let dialed: string | undefined;
 
@@ -140,6 +143,7 @@ function fingerprintServer(respond: (request: Request) => Response | Promise<Res
 }
 
 test("an http:// URL pins the fetched fingerprint and dials https", async () => {
+	onTestFinished(new Manual().install().close);
 	const fingerprint = "ab".repeat(32);
 	const server = fingerprintServer(() => new Response(fingerprint));
 	const pair = createMockTransportPair(ALPN_06);
@@ -206,6 +210,7 @@ test("a fingerprint fetch slower than the hedge starts no second dial", async ()
 });
 
 test("an http:// fingerprint longer than a SHA-256 is refused without reading the rest", async () => {
+	onTestFinished(new Manual().install().close);
 	// A chunked body with no Content-Length that never ends: only a bounded read can refuse it.
 	const chunk = new TextEncoder().encode("a".repeat(1024));
 	const server = fingerprintServer(
@@ -236,6 +241,7 @@ test("an http:// fingerprint longer than a SHA-256 is refused without reading th
 });
 
 test("an http:// fingerprint of the wrong length or status is refused", async () => {
+	onTestFinished(new Manual().install().close);
 	stubTransport(function Unused(this: unknown): never {
 		throw new Error("unexpected dial");
 	});
@@ -295,6 +301,7 @@ test("aborting connect aborts a pending http:// fingerprint fetch", async () => 
 });
 
 test("a failed connect names why the transport failed", async () => {
+	onTestFinished(new Manual().install().close);
 	function FailingWebTransport(this: unknown): never {
 		throw new Error("handshake refused");
 	}
@@ -304,6 +311,7 @@ test("a failed connect names why the transport failed", async () => {
 });
 
 test("connect logs the relay URL without its credentials", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_05);
 	stubWebTransport(pair.client);
 	const captured = captureConsole();
@@ -354,6 +362,7 @@ test("already-aborted signal rejects without connecting", async () => {
 });
 
 test("abort mid-connect rejects with the reason and closes the transport", async () => {
+	onTestFinished(new Manual().install().close);
 	let closes = 0;
 
 	class PendingWebTransport {
@@ -386,6 +395,7 @@ test("abort mid-connect rejects with the reason and closes the transport", async
 });
 
 test("abort after a successful connect does nothing", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_05);
 
 	// Biome forbids returning a value from a class constructor.
@@ -410,6 +420,7 @@ test("abort after a successful connect does nothing", async () => {
 });
 
 test("abort race never returns a closed connection", async () => {
+	onTestFinished(new Manual().install().close);
 	// Sweep the microtask window between winning the transport race and returning its connection.
 	for (let hops = 0; hops < 12; hops++) {
 		const pair = createMockTransportPair(ALPN_05);
@@ -445,6 +456,7 @@ test("abort race never returns a closed connection", async () => {
 });
 
 test("connect without a signal still works", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_05);
 
 	const connection = await connect(url, { transport: pair.client });
@@ -488,6 +500,7 @@ test("SETUP preserves a delayed session close code", async () => {
 });
 
 test("versions map to WebTransport ALPNs in order", async () => {
+	onTestFinished(new Manual().install().close);
 	const versions = ["moq-lite-07", "moq-lite-06", "moq-transport-22", "moq-lite-02", "moq-lite-01"];
 	expect((await offered(ALPN_07, { versions })).protocols).toEqual([ALPN_07, ALPN_06, Ietf.ALPN.DRAFT_22, ALPN]);
 });
@@ -513,6 +526,7 @@ test("the removed per-transport protocols fail loudly", async () => {
 });
 
 test("a supplied transport warns that it ignores the dial's transport options", async () => {
+	onTestFinished(new Manual().install().close);
 	const warn = spyOn(console, "warn").mockImplementation(() => {});
 	onTestFinished(() => warn.mockRestore());
 	const pair = createMockTransportPair(ALPN_06);
@@ -534,6 +548,7 @@ test("a supplied transport refuses a spread credential or version list at runtim
 });
 
 test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_06);
 	const [server, client] = await Promise.all([
 		accept({ url, transport: pair.server }),
@@ -546,6 +561,7 @@ test("a supplied WebTransport, which can't probe its peer, has no liveness", asy
 });
 
 test("accept reads a qmux session's protocol once its liveness waits for its parameters", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_06);
 	// The server side as a probing qmux session whose parameters have not arrived: no protocol yet.
 	let ready = false;
@@ -570,6 +586,7 @@ test("accept reads a qmux session's protocol once its liveness waits for its par
 });
 
 test("a peer cannot select outside the explicit versions", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(ALPN_05);
 	stubWebTransport(pair.client);
 	await expect(connect(url, { versions: ["moq-lite-06"], websocket: { enabled: false } })).rejects.toThrow(
@@ -578,6 +595,7 @@ test("a peer cannot select outside the explicit versions", async () => {
 });
 
 test("an IETF version name negotiates its ALPN", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair(Ietf.ALPN.DRAFT_22);
 	stubWebTransport(pair.client);
 	const [client, server] = await Promise.all([
@@ -592,6 +610,7 @@ test("an IETF version name negotiates its ALPN", async () => {
 // Firefox before 155 reports no subprotocol at all, so `protocol` is undefined rather than "".
 for (const protocol of ["", undefined]) {
 	test(`SETUP negotiates the named versions with a peer whose protocol is ${JSON.stringify(protocol)}`, async () => {
+		onTestFinished(new Manual().install().close);
 		for (const [versions, want] of [
 			[["moq-lite-07", "moq-lite-06"], "moq-lite-07"],
 			[["moq-lite-06", "moq-lite-02"], "moq-lite-06"],
@@ -634,6 +653,7 @@ test("SETUP refuses a version the client did not name", async () => {
 });
 
 test("a server pinned to a version the client did not offer refuses the SETUP", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair("");
 	const accepting = accept({ url, transport: pair.server, versions: ["moq-lite-05"] });
 	// Handled now, since the refusal can land while the write below yields.
@@ -673,6 +693,7 @@ test.each(IETF_VERSIONS)("a client refuses %s selected in the moql SETUP", async
 });
 
 test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql SETUP", async (_, version) => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair("");
 	const accepting = accept({ url, transport: pair.server });
 	// Handled now, since the refusal can land while the write below yields.
@@ -731,6 +752,7 @@ function websocketOffer(props: DialOptions): Promise<string[]> {
 }
 
 test("the WebSocket fallback offers the same versions", async () => {
+	onTestFinished(new Manual().install().close);
 	const defaults = await websocketOffer({});
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_06))).toBe(true);
 	expect(defaults.some((protocol) => protocol.endsWith(ALPN_07))).toBe(true);
@@ -790,6 +812,7 @@ function websocketStreamLimits(props: DialOptions) {
 }
 
 test("the WebSocket fallback grants stream limits and receive windows", async () => {
+	onTestFinished(new Manual().install().close);
 	const defaults = await websocketStreamLimits({});
 	expect(defaults).toMatchObject({
 		initialMaxStreamsBidi: 10_000n,
@@ -1258,6 +1281,7 @@ test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 		// The WebSocket's SETUP is never answered.
 		controller.abort();
 		await pending.catch(() => undefined);
+		await clock.advance(Duration.ZERO);
 	} finally {
 		native.WebSocketStream = originalStream;
 		plan.restore();
@@ -1302,6 +1326,7 @@ test("when WebTransport and WebSocket open in the same turn, the one not chosen 
 		controller.abort();
 		const connection = await pending.catch(() => undefined);
 		connection?.abort();
+		await clock.advance(Duration.ZERO);
 	} finally {
 		native.WebSocketStream = originalStream;
 		plan.restore();
@@ -1448,6 +1473,7 @@ test("a WebSocket dial still unopened after 2 s is closed and dialed again", asy
 		// The second dial opened; its SETUP is never answered.
 		controller.abort();
 		await pending.catch(() => undefined);
+		await clock.advance(Duration.ZERO);
 	} finally {
 		plan.restore();
 	}
@@ -1495,6 +1521,7 @@ test("a WebSocket dial that opens within 2 s is not redialed", async () => {
 
 		controller.abort();
 		await pending.catch(() => undefined);
+		await clock.advance(Duration.ZERO);
 	} finally {
 		plan.restore();
 	}
@@ -1536,6 +1563,7 @@ async function raceOnce(
 		controller.abort();
 		const connection = await pending.catch(() => undefined);
 		connection?.abort();
+		await clock.advance(Duration.ZERO);
 		return sockets.dials.map((dial) => dial.at - start);
 	} finally {
 		transports.restore();

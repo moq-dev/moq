@@ -10,21 +10,14 @@ import { ConnectTimeout, SessionCode, SessionError, StreamCode, toTransport } fr
 import { WireRoute } from "../hop.ts";
 // Loaded up front: a session imports it on first use, which takes host turns a Manual clock cannot wait out.
 import "../ietf/connection.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { defined } from "../defined.test-util.ts";
 import { ALPN as IetfALPN } from "../ietf/version.ts";
 import { hooks } from "../internal.ts";
 import { AnnounceStream } from "../lite/announce_stream.ts";
 import { announceWriter } from "../lite/announce_writer.test-util.ts";
 import * as Lite from "../lite/index.ts";
-import {
-	createMockTransportPair,
-	frameText,
-	type MockTransport,
-	manual,
-	settlesWithin,
-	textFrame,
-	waitFor,
-} from "../mock.ts";
+import { createMockTransportPair, frameText, type MockTransport, settlesWithin, textFrame, waitFor } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream } from "../stream.ts";
@@ -35,6 +28,8 @@ import { type AcceptProps, accept as acceptSession } from "./index.ts";
 import { Connection, resetShared } from "./pool.ts";
 import { type Backoff, pumpAnnounced, Redirects, Reload, type ReloadProps } from "./reload.ts";
 import type { Session } from "./session.ts";
+
+const manual = useManualClock();
 
 afterEach(() => mock.restore());
 

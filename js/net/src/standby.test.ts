@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Duration, Instant, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
@@ -25,12 +25,7 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-function manual(): Manual {
-	const clock = new Manual();
-	const installed = clock.install();
-	cleanups.push(() => installed.close());
-	return clock;
-}
+const manual = useManualClock();
 
 /** Run `standby` against `copy`, reporting quiet no sooner than `settle`, reading its verdict so far. */
 function judge(

@@ -1,5 +1,6 @@
 import { backend } from "./ambient.ts";
 import type { Backend } from "./backend.ts";
+import { guard, host, hostNow, type TestGuard } from "./host.ts";
 import { type Duration, type Instant, instantNanos, instantOf } from "./types.ts";
 
 function aborted(): DOMException {
@@ -155,11 +156,16 @@ export type MissedTickBehavior = (typeof MissedTickBehavior)[keyof typeof Missed
 /** An owned repeating timer, bound to the clock it was created on. */
 export class Interval {
 	#clock = backend();
-	#next = this.#clock.now();
+	#owner: TestGuard | undefined = this.#clock === host ? guard.test : undefined;
+	#next = this.#readNow();
 	#period: Duration;
 	#missed: MissedTickBehavior = MissedTickBehavior.Burst;
 	#abort = new AbortController();
 	#pending = false;
+
+	#readNow(): number {
+		return this.#clock === host ? hostNow(this.#owner) : this.#clock.now();
+	}
 
 	/** Start a positive-period interval whose first tick is ready at once. */
 	constructor(period: Duration) {
@@ -174,7 +180,7 @@ export class Interval {
 		try {
 			await wait(this.#clock, this.#next, { signal: this.#abort.signal }).promise;
 			const scheduled = this.#next;
-			const now = this.#clock.now();
+			const now = this.#readNow();
 			const period = this.#period.asNanos();
 			let next = scheduled + period;
 			if (next <= now) {

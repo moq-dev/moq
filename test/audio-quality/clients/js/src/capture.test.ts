@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Legacy } from "@moq/hang/container";
@@ -9,6 +9,16 @@ import { Broadcast } from "../../../../../js/watch/src/broadcast.ts";
 import { arrivals, Capture, format } from "./capture.ts";
 import type { Arrival } from "./schema.ts";
 
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 const config = Catalog.AudioConfigSchema.parse({
 	codec: "opus",
 	sampleRate: 48000,
@@ -17,8 +27,6 @@ const config = Catalog.AudioConfigSchema.parse({
 });
 
 test("arrival capture stamps a later group before a stalled earlier group", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.millis(10));
 	const early = new Group.Producer(0n);
 	const late = new Group.Producer(1n);
@@ -50,13 +58,10 @@ test("arrival capture stamps a later group before a stalled earlier group", asyn
 	} finally {
 		early.finish();
 		late.finish();
-		installed.close();
 	}
 });
 
 test("arrival capture keeps a declared end apart from frames", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.millis(5));
 	const group = new Group.Producer(7n);
 	group.writeFrame({
@@ -69,7 +74,6 @@ test("arrival capture keeps a declared end apart from frames", async () => {
 		for await (const arrival of arrivals(group.consume(), { decoder: new Legacy.Format("audio"), config }))
 			captured.push(arrival);
 	} finally {
-		installed.close();
 	}
 	expect(captured).toEqual([[5, 100, 7, 0, true]]);
 });

@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
@@ -8,6 +8,16 @@ import { applyKeys, REST } from "./input.ts";
 import { driverPath } from "./paths.ts";
 import type { TruckStatus } from "./schemas.ts";
 import { shiftGear, Truck } from "./truck.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // The status track is scale-less, so each write names a group key; keys only have to increase.
 let keys = 0n;
@@ -273,8 +283,6 @@ describe("Truck control", () => {
 
 	/** A truck on a connection lending `origin`, where the test plays the simulator and the clock. */
 	function setup() {
-		const clock = new Manual();
-		const installed = clock.install();
 		const origin = new Moq.Origin.Producer();
 		// The truck reads only the origin, which a real connection lends while it has a relay.
 		const connection = {
@@ -310,7 +318,6 @@ describe("Truck control", () => {
 			producer.finish();
 			camera.close();
 			origin.close();
-			installed.close();
 		};
 		return { truck, driving, origin, clock, echo, close };
 	}

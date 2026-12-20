@@ -1,14 +1,17 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
+import { useManualClock } from "./clock.test-util.ts";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
 import { Encoder } from "./flate/encoder.ts";
 import { Producer } from "./group.ts";
 import { timestampObjectId } from "./ietf/object.ts";
 import { hooks, type Replacement } from "./internal.ts";
-import { frameText, manual, textFrame } from "./mock.ts";
+import { frameText, textFrame } from "./mock.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, Producer as TrackProducer } from "./track.ts";
+
+const manual = useManualClock();
 
 const dec = new TextDecoder();
 

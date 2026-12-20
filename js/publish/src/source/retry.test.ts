@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
@@ -513,6 +513,7 @@ test("a camera re-opens when its track dies", async () => {
 });
 
 test("a camera reports the turn a portrait screen needs", async () => {
+	onTestFinished(new Manual().install().close);
 	using _media = install(new FakeMediaDevices());
 	using display = installOrientation("portrait-primary");
 	const turn = (type: OrientationType) => {
@@ -575,6 +576,7 @@ test("running out of retries clears the source instead of publishing a corpse", 
 });
 
 test("a track that arrives dead is not published", async () => {
+	onTestFinished(new Manual().install().close);
 	using media = install(new FakeMediaDevices());
 	media.bornDead = true;
 
@@ -672,6 +674,7 @@ test("changing the constraints revives a capture whose retries all failed", asyn
 });
 
 test("unrelated device churn does not disturb a healthy capture", async () => {
+	onTestFinished(new Manual().install().close);
 	using media = install(new FakeMediaDevices());
 
 	const camera = new Camera({ enabled: true });

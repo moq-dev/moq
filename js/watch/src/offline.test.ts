@@ -1,7 +1,9 @@
 // The OfflineMeansOffline and RefusalIsExplained paths in `flow.test.ts`: the player reads
 // "connecting" rather than "offline" until a session could have announced the broadcast, so the
 // viewer is never told OFFLINE about its own connection, and a refused token says why.
-import { expect, test } from "bun:test";
+
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Origin, Path } from "@moq/net";
@@ -22,6 +24,7 @@ import { waitFor } from "./wait-for.test-util.ts";
 const url = new URL("https://relay.example/room");
 
 test("a live broadcast reads connecting until connected and again once the connection drops", async () => {
+	onTestFinished(new Manual().install().close);
 	// The publisher is live on the relay until the end.
 	const relay = new Origin.Producer();
 	const name = Path.from("live.hang");

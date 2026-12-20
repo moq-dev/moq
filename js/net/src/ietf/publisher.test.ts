@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
 import { Once, Signal } from "@moq/signals";
 import type { Credential, Grant } from "../auth.ts";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { countReads } from "../claim.test-util.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import {
@@ -21,7 +22,7 @@ import { type Hop, toHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks } from "../internal.ts";
 import { ALPN_07 } from "../lite/version.ts";
-import { createMockTransportPair, manual, SessionBroadcast, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, SessionBroadcast, settlesWithin } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Front } from "../resume.ts";
@@ -50,6 +51,8 @@ import { GroupOrder, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 function publish(origin: OriginProducer, path: Path.Valid) {
 	const broadcastRoute = origin.route(path);
@@ -1004,8 +1007,7 @@ test("a blocked group header is reset when the group expires", async () => {
 test.each([false, true])(
 	"a group stream whose FIN never completes resets at expiry only with bytes unacknowledged (bytes acked=%p)",
 	async (acked) => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const pair = createMockTransportPair(ALPN.DRAFT_18);
 		acknowledging(pair.server);
 
@@ -1090,7 +1092,6 @@ test.each([false, true])(
 			client.close();
 			broadcast.close();
 			origin.close();
-			installed.close();
 		}
 	},
 );
@@ -1118,8 +1119,7 @@ function withAcks(stream: WritableStream<Uint8Array>, acked: boolean, asked: Pro
 // arrival plus the budget, not for whichever newer group the cache holds, and PUBLISH_DONE
 // follows the reset.
 test("a group stream whose FIN never completes is reset after the cache evicts it", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 
 	let closing!: () => void;
@@ -1199,7 +1199,6 @@ test("a group stream whose FIN never completes is reset after the cache evicts i
 		client.close();
 		broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -2002,8 +2001,7 @@ async function readUpdate(stream: Stream): Promise<Cluster.Update> {
 
 /** A clustered publisher on a manual clock, with every stream it opens collected. */
 function clustered(requiresSolicitation = false, auth?: Tokens) {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const self: Hop = toHop(7n);
 	const peer: Hop = toHop(9n);
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
@@ -2011,7 +2009,6 @@ function clustered(requiresSolicitation = false, auth?: Tokens) {
 	const streams = accepted(pair.client);
 	const close = () => {
 		origin.close();
-		installed.close();
 	};
 	return { clock, self, pair, pub, origin, streams, close };
 }
@@ -5489,7 +5486,10 @@ test.each([
 			await RequestOk.decode(client.reader, fx.version);
 		}
 		expect(await reading).toMatchObject({ code: StreamCode.Cancel });
-		open.writeFrame({ payload: new TextEncoder().encode("1.1"), timestamp: Timestamp.now() });
+		open.writeFrame({
+			payload: new TextEncoder().encode("1.1"),
+			timestamp: Timestamp.fromMillis(Number(open.start) + 1),
+		});
 		open.finish();
 		expect((await readServed(fx.uni, 2)).sort()).toEqual(["1.0", "1.1"]);
 	} finally {

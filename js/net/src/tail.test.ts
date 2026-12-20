@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, onTestFinished, test } from "bun:test";
 import { Duration, type Installed, Instant, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
@@ -66,6 +66,7 @@ async function readAll(reader: Ordered): Promise<string[]> {
 test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	"%s: an end declared ahead of the live edge reaches the subscriber",
 	async (alpn) => {
+		onTestFinished(new Manual().install().close);
 		const { video, reader, close } = await session(alpn);
 		try {
 			video.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
@@ -414,6 +415,7 @@ describe("Tail", () => {
 // still land, and only then refuses the part below. Mirrors the Rust
 // `a_recovery_that_lost_proof_waits_for_the_groups_above_it`.
 test("a proven tail that lost proof still drains what lies above what it forgot", async () => {
+	onTestFinished(new Manual().install().close);
 	const t = new Tail({ grace: () => undefined, proven: true });
 	// Group 2 lands, then enough disjoint runs from 6 on that the tail forgets 2.
 	t.account(2n, 3n);
@@ -439,6 +441,7 @@ test("a proven tail that lost proof still drains what lies above what it forgot"
 // A gap below newer drops still holds an earlier range open. A drop can beat its header by
 // the whole lifetime of the subscription, even when every intervening key is accounted for.
 test("a live range retains its drop past the run limit", () => {
+	onTestFinished(new Manual().install().close);
 	const tail = new Tail({ grace: () => undefined, proven: true });
 	tail.drop(1n, 3n, StreamCode.Old);
 	for (let i = 0n; i <= BigInt(MAX_RUNS); i++) {

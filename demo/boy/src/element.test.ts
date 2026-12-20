@@ -1,5 +1,14 @@
-import { expect, mock, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // The UI renders into a shadow root, which the test runner has no DOM for.
 mock.module("./ui/element.tsx", () => ({ mount: () => () => {} }));

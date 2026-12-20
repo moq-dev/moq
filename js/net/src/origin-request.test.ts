@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error";
@@ -394,6 +395,7 @@ test("a hidden job route's broadcast cannot announce itself", async () => {
 });
 
 test("an application serves held content without an exact route", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const claim = origin.claim(Path.from("room"));
 	const requests = claim.requested();
@@ -620,6 +622,7 @@ test("a throwing handler disposes its job route and leaves the claim answerable"
 });
 
 test("announcing a job route again keeps it answering under one identity", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("room/alice");
 	const claim = origin.claim(Path.from("room"));
@@ -647,6 +650,7 @@ test("announcing a job route again keeps it answering under one identity", async
 
 for (const cleanup of ["close", "dispose", "broadcast", "announce"] as const) {
 	test(`an old job route's ${cleanup} cannot refuse the next request for its path`, async () => {
+		onTestFinished(new Manual().install().close);
 		const origin = new Producer();
 		const path = Path.from("room/alice");
 		const claim = origin.claim(Path.from("room"));
@@ -1167,6 +1171,7 @@ test("a peer's pin to the claim survives a sibling job's end", async () => {
 test.each(["request", "follow"] as const)(
 	"a %s through a claim reads its job under the job's identity",
 	async (method) => {
+		onTestFinished(new Manual().install().close);
 		const origin = new Producer();
 		const path = Path.from("room/alice");
 		const claim = origin.claim(Path.from("room"));
@@ -1425,6 +1430,7 @@ test("named identities stay named", async () => {
 // A job's end leaves the answers its claim served from held broadcasts: a reader of one keeps it,
 // and a later request for its path is answered again without asking the handler.
 test("a job's end keeps the claim's held answers", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const claim = origin.claim(Path.from("room"));
 	const routing = claim.identity;
@@ -1604,6 +1610,7 @@ const epochClaim = (epoch: bigint, above = 0n): Partial<WireRoute> => ({
 // unavailable before it answers, the request waits on that epoch and fails with its refusal, as
 // `a_superseded_epoch_never_answers_a_fresh_request` in Rust.
 test("a superseded epoch never answers a fresh request", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("src/a/b");
 	// A claim of `src` filed at `src/a`, shown a level beneath its prefix.
@@ -1641,6 +1648,7 @@ test("a superseded epoch never answers a fresh request", async () => {
 // A request that moved onto a newer epoch asks it again once its answer closes while the claim
 // still serves, as one that never switched epochs does.
 test("a request that moved epochs re-requests a closed answer", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("src/a/b");
 	const filed = wireOf(origin).receive(Path.from("src/a"), epochClaim(1n, 1n));
@@ -1679,6 +1687,7 @@ test("a request that moved epochs re-requests a closed answer", async () => {
 // A pinned request is held to the same rule: while its identity's newer epoch has yet to answer,
 // a fresh request pinned to it never joins the slot still serving the older one.
 test("a superseded epoch never answers a fresh pinned request", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("room/audio");
 	const pinned = Identity.random();

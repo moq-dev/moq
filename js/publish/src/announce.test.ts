@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Origin, Path, Time } from "@moq/net";
@@ -7,6 +9,14 @@ import * as Announce from "./announce.ts";
 import { Broadcast } from "./broadcast.ts";
 import type { AnnounceMode, SourceType } from "./element.ts";
 import type { State } from "./source/types.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const flush = () => new Promise<void>((resolve) => queueMicrotask(resolve));
 async function settle(times = 5): Promise<void> {

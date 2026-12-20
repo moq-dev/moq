@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { SessionCode, SessionError, StreamCredit } from "./error.ts";
@@ -238,6 +238,7 @@ for (const protocol of ["lite", "ietf"] as const) {
 
 for (const protocol of ["lite", "ietf"] as const) {
 	test(`${protocol}: a create the closed session fails reports the session`, async () => {
+		onTestFinished(new Manual().install().close);
 		const quic = fakeTransport({
 			closed: Promise.resolve({ closeCode: SessionCode.Unauthorized, reason: "bye" }),
 			createBidirectionalStream: () =>

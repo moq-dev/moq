@@ -1,5 +1,5 @@
-import { beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
@@ -9,7 +9,16 @@ import { Consumer } from "./consumer.ts";
 import { Encoder } from "./encoder.ts";
 import { Producer } from "./producer.ts";
 
-beforeEach(resetKeys);
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	resetKeys();
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 type Value = Record<string, unknown>;
 
@@ -250,8 +259,6 @@ test("updates a snapshot consumer's live delay window", () => {
 // reader of the track, such as the caller's own, asks for.
 test("reads skip a group the subscription still owes", async () => {
 	// Time never moves, so a read that waited on the owed group would hang the test.
-	const clock = new Manual();
-	const installed = clock.install();
 	try {
 		for (const max of [Duration.ZERO, Duration.millis(1_000), null]) {
 			const track = new Track.Producer("test", { maxAge: null });
@@ -285,7 +292,6 @@ test("reads skip a group the subscription still owes", async () => {
 			track.close();
 		}
 	} finally {
-		installed.close();
 	}
 });
 
@@ -529,8 +535,6 @@ test("a joiner over the ratio gets a fresh snapshot", async () => {
 // An interval caps how often readers make the producer restate: a subscriber's refresh waits for
 // the newest group to age, then restates without a ratio to outweigh.
 test("a subscriber's refresh restates the value once the interval passes", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	try {
 		const refresh = { interval: Duration.secs(5) };
 		const track = new Track.Producer("test", { timescale: Time.Timescale.MILLI, refresh, maxAge: null });
@@ -550,7 +554,6 @@ test("a subscriber's refresh restates the value once the interval passes", async
 
 		expect(await structure(track.subscribe(HISTORY).ordered())).toEqual([4, 1]);
 	} finally {
-		installed.close();
 	}
 });
 

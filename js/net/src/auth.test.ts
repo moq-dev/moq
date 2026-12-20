@@ -1,6 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import {
 	type Credential,
 	Duplicate,
@@ -11,6 +10,7 @@ import {
 	type Requests,
 	Unsupported,
 } from "./auth.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { establish } from "./connection/connect.ts";
 import { accept as acceptSession, connect as connectSession, type Session } from "./connection/index.ts";
 import type { Opened } from "./connection/session.ts";
@@ -21,13 +21,15 @@ import * as Ietf from "./ietf/index.ts";
 import { AuthMessage as LiteAuthMessage, LiteAuthWire } from "./lite/auth.ts";
 import * as Lite from "./lite/index.ts";
 import * as LiteMessage from "./lite/message.ts";
-import { createMockTransportPair, type MockTransport, manual, settlesWithin, waitFor } from "./mock.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin, waitFor } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream, Writer } from "./stream.ts";
 import { abandoned } from "./util/demand.ts";
 import { withTimeout } from "./util/timeout.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 /** Wait for a token's first answer, returning it as `add` returned it. */
 async function answered<T extends Credential>(token: T): Promise<T> {
@@ -141,8 +143,7 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 	});
 
 	test("a shared handle presents a token whose stream is lost again on the same session", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const warned = spyOn(console, "warn").mockImplementation(() => {});
 		// The server's side of each AUTH stream carrying our token, in arrival order.
 		const Wire = LiteAuthWire;
@@ -176,13 +177,11 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			warned.mockRestore();
 			client.abort();
 			server.abort();
-			installed.close();
 		}
 	});
 
 	test("a token whose peer resets only its sending half ends that stream before presenting again", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const warned = spyOn(console, "warn").mockImplementation(() => {});
 		const Wire = LiteAuthWire;
 		const original = Wire.prototype.accept;
@@ -224,7 +223,6 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			warned.mockRestore();
 			client.abort();
 			server.abort();
-			installed.close();
 		}
 	});
 
@@ -584,8 +582,7 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 	});
 
 	test("a request waits for its token and survives union renewal", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const logged = spyOn(console, "debug");
 		const origin = new OriginProducer();
 		const broadcastRoute = origin.route(Path.from("room/x"));
@@ -637,7 +634,6 @@ describe.each([Lite.ALPN_07])("%s", (protocol) => {
 			server.abort();
 			await adding.catch(() => void 0);
 			logged.mockRestore();
-			installed.close();
 		}
 	});
 
@@ -839,8 +835,7 @@ test("closing a session settles its unanswered setup token", async () => {
 
 // moq-transport's AUTH_ERROR carries no code that may pass, so only lite retries.
 test("lite-07 presents a transiently refused token again after a backoff", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	using warned = nextLog("warn");
 	const { client, server } = await connect({ publish: new OriginProducer(), protocol: Lite.ALPN_07 });
 	const requests = server.auth.requests();
@@ -893,15 +888,13 @@ test("lite-07 presents a transiently refused token again after a backoff", async
 	} finally {
 		client.abort();
 		server.abort();
-		installed.close();
 	}
 });
 
 // The peer replied to the first presentation, so it knows AUTH: a reset is a lost stream,
 // presented again after the doubled backoff.
 test("lite-07 presents a shared token again when its retry stream is reset", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	using warned = nextLog("warn");
 	const handle = new Handle();
 	const { client, server } = await connect({
@@ -940,7 +933,6 @@ test("lite-07 presents a shared token again when its retry stream is reset", asy
 		read?.mockRestore();
 		client.abort();
 		server.abort();
-		installed.close();
 	}
 });
 
@@ -1078,8 +1070,7 @@ test("lite-07 ignores a draining session's late refusal once its successor grant
 });
 
 test("lite-07 ignores a draining session's late refusal while its successor retries", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	using warned = nextLog("warn");
 	const protocol = Lite.ALPN_07;
 	const handle = new Handle();
@@ -1136,7 +1127,6 @@ test("lite-07 ignores a draining session's late refusal while its successor retr
 		server.abort();
 		next.client.abort();
 		next.server.abort();
-		installed.close();
 	}
 });
 

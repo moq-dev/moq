@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, now } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Container } from "@moq/hang";
@@ -15,7 +15,7 @@ beforeEach(() => {
 	const clock = new Manual();
 	const effect = new Effect();
 	const installed = clock.install();
-	effect.cleanup(() => installed.close());
+	onTestFinished(installed.close);
 	fixture = { clock, effect };
 });
 afterEach(() => {

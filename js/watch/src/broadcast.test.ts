@@ -1,5 +1,6 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it, onTestFinished, spyOn } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
@@ -110,6 +111,7 @@ describe("unsupported catalog", () => {
 
 	for (const compress of [false, true]) {
 		it(`reports a fetched catalog (compress=${compress}) needing a newer player and clears stale media`, async () => {
+			onTestFinished(new Manual().install().close);
 			const logged = spyOn(console, "error").mockImplementation(() => {});
 			const owner = new Origin.Producer();
 			const name = Path.from("room/live.hang");
@@ -153,6 +155,7 @@ describe("unsupported catalog", () => {
 // Without a `tail` to say so, as for a broadcast no player drives, it stays live until it closes.
 for (const driven of [true, false]) {
 	it(`keeps playing a finished catalog until the broadcast ends${driven ? ", and reads offline once the tail played" : " without a tail input"}`, async () => {
+		onTestFinished(new Manual().install().close);
 		const owner = new Origin.Producer();
 		// A session that could announce the broadcast, so its absence reads offline.
 		wireOf(owner).attach(true);
@@ -211,6 +214,7 @@ for (const driven of [true, false]) {
 
 // A catalog track that ends before its first snapshot has nothing to play, so it reads as offline.
 it("reports a catalog that ends empty as offline", async () => {
+	onTestFinished(new Manual().install().close);
 	const owner = new Origin.Producer();
 	wireOf(owner).attach(true);
 	const name = Path.from("room/live.hang");
@@ -838,6 +842,7 @@ describe("cross-broadcast renditions", () => {
 	});
 
 	it("isolates a refused rendition from playable media", async () => {
+		onTestFinished(new Manual().install().close);
 		using _support = stubSupport({ video: () => true });
 		const owner = new Origin.Producer();
 		const scoped = owner.scope(Path.empty(), Path.Prefixes.parse(["room"]));
@@ -1193,6 +1198,7 @@ describe("wildcard renditions", () => {
 		});
 
 	it("lists and demands a rendition only a wildcard covers", async () => {
+		onTestFinished(new Manual().install().close);
 		const owner = new Origin.Producer();
 		const main = publish(owner, name);
 		const source = watch(owner);
@@ -1337,6 +1343,7 @@ describe("manual catalog", () => {
 });
 
 it("subscribes a cross-broadcast MSF rendition on its namespace", async () => {
+	onTestFinished(new Manual().install().close);
 	const owner = new Origin.Producer();
 	const catalogBroadcast = publish(owner, Path.from("room/catalog.msf"));
 	const referenced = publish(owner, Path.from("room/left"));

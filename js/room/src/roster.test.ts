@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as Net from "@moq/net";
 import { Signal } from "@moq/signals";
 import { wireOf } from "../../net/src/wire.ts";
@@ -46,6 +47,7 @@ test("roster keeps the first live alias per kind without opening players", async
 });
 
 test("roster discovers the same identity afresh on a replaced origin", async () => {
+	onTestFinished(new Manual().install().close);
 	const before = new Net.Origin.Producer();
 	const after = new Net.Origin.Producer();
 	const origin = new Signal<Net.Origin.Reader | undefined>(before.consume());

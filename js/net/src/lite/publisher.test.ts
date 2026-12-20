@@ -1,11 +1,12 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import type { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { DEFAULT_EXPIRY } from "../cache.ts";
 import { askedFirst, countReads } from "../claim.test-util.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import {
@@ -21,7 +22,7 @@ import { Consumer as GroupConsumer, type Producer as GroupProducer } from "../gr
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
 import { hooks, NO_MAX_DELAY, staleHole } from "../internal.ts";
-import { createMockTransportPair, type MockTransport, manual, settlesWithin, textFrame } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin, textFrame } from "../mock.ts";
 import { lines } from "../open.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -57,6 +58,8 @@ import {
 	Version,
 	versionName,
 } from "./version.ts";
+
+const manual = useManualClock();
 
 function publish(origin: OriginProducer, path: Path.Valid) {
 	const broadcastRoute = origin.route(path);
@@ -1607,8 +1610,7 @@ for (const compression of [undefined, "deflate"] as const) {
 // a metadata subscription still sends that header before the stream resets. Mirrors the Rust
 // `lite07_meta_serves_an_open_deflate_header_before_judging_the_stall`.
 test("lite-07 serves an open DEFLATE header before judging the stall", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const sub = await servedSubscription({
 		version: Version.DRAFT_07,
@@ -1636,7 +1638,6 @@ test("lite-07 serves an open DEFLATE header before judging the stall", async () 
 		}
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2201,8 +2202,7 @@ test.each([
 	["draft-06", Version.DRAFT_06],
 	["draft-07", Version.DRAFT_07],
 ])("lite %s: a group stream that never completes is reset once the group goes stale", async (_, version) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	// The track's max age caps the subscription's budget.
 	const sub = await servedSubscription({
@@ -2236,7 +2236,6 @@ test.each([
 		expect(given(resp)).toEqual(["drop", 1n, 2n]);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2260,8 +2259,7 @@ test.each([
 	["still arriving", true],
 	["sent whole", false],
 ])("lite draft-07: an expired stream %s resets and is dropped once", async (_, arriving) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	// Replaces Range ID `id` with a live join reaching back to the oldest group, whose groups expire
 	// `max` milliseconds behind the live edge.
@@ -2304,14 +2302,12 @@ test.each([
 		expect(await holesToEnd(sub.client.reader)).toEqual([["old", 1n, 2n]]);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
 // A reliable reset preserves the header, so neither path owes a drop.
 test.each([true, false])("lite draft-07: expiry with FIN pending and payload acknowledged=%s", async (acked) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({ version, startGroup: 0n, reliable: true });
@@ -2348,7 +2344,6 @@ test.each([true, false])("lite draft-07: expiry with FIN pending and payload ack
 		expect(await holesToEnd(sub.client.reader)).toEqual([]);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2356,8 +2351,7 @@ test.each([true, false])("lite draft-07: expiry with FIN pending and payload ack
 // the starts it accounted for are named again, with a skip. Mirrors the Rust
 // `lite07_a_cut_group_end_is_named_again`.
 test("lite draft-07: a reset that cut a GROUP_END names its span's starts again", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const version = Version.DRAFT_07;
 	const sub = await servedSubscription({ version, startGroup: 0n, reliable: true });
@@ -2393,7 +2387,6 @@ test("lite draft-07: a reset that cut a GROUP_END names its span's starts again"
 		});
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -2459,8 +2452,7 @@ test.each([
 // A lite-07 stream whose group expires mid-frame resets with OLD at once rather than wait for the
 // frame, as the Rust `GroupServe` does.
 test("lite draft-07: a stream expiring mid-frame resets at once", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const budget = 1_000;
 	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 0n });
 	try {
@@ -2491,7 +2483,6 @@ test("lite draft-07: a stream expiring mid-frame resets at once", async () => {
 		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -4516,7 +4507,6 @@ for (const routed of [false, true, "nested"] as const) {
 		const on = `${routed === "nested" ? " on a front of a front" : routed ? " on a front" : ""}${widen ? " widened" : ""}`;
 		test(`lite draft-06: a join names no gap past a skipped group${on}`, async () => {
 			// Frozen, so no group goes stale by its arrival while the test runs.
-			const installed = new Manual().install();
 			const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 			const sub = await servedSubscription({
 				version: Version.DRAFT_06,
@@ -4582,7 +4572,6 @@ for (const routed of [false, true, "nested"] as const) {
 				expect(await drop()).toEqual([1041n, 1060n]);
 			} finally {
 				await sub.close();
-				installed.close();
 			}
 		});
 	}
@@ -4623,7 +4612,6 @@ test("lite draft-06: a narrowed budget leaves cached history for a later widenin
 for (const stale of [false, true]) {
 	test(`lite draft-06: a drop reaching the start after it resolved is named${stale ? " unless stale" : ""}`, async () => {
 		// Frozen, so no group goes stale by its arrival while the test runs.
-		const installed = new Manual().install();
 		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -4648,7 +4636,6 @@ for (const stale of [false, true]) {
 			expect(await drop()).toEqual([1001n, 1020n]);
 		} finally {
 			await sub.close();
-			installed.close();
 		}
 	});
 }
@@ -4659,7 +4646,6 @@ for (const stale of [false, true]) {
 for (const routed of [false, true] as const) {
 	test(`lite draft-06: a lowered start names only the drops within its end${routed ? " on a front" : ""}`, async () => {
 		// Frozen, so no group goes stale by its arrival while the test runs.
-		const installed = new Manual().install();
 		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -4701,7 +4687,6 @@ for (const routed of [false, true] as const) {
 			]);
 		} finally {
 			await sub.close();
-			installed.close();
 		}
 	});
 }
@@ -4712,7 +4697,6 @@ for (const routed of [false, true] as const) {
 // `a_lowered_start_names_a_stale_verdict_it_passes`.
 test("lite draft-06: a lowered start names a stale verdict it passes", async () => {
 	// Frozen, so no group goes stale by its arrival while the test runs.
-	const installed = new Manual().install();
 	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 	const sub = await servedSubscription({
 		version: Version.DRAFT_06,
@@ -4741,7 +4725,6 @@ test("lite draft-06: a lowered start names a stale verdict it passes", async () 
 		expect(named).toContain(stale);
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -4751,7 +4734,6 @@ test("lite draft-06: a lowered start names a stale verdict it passes", async () 
 // `a_lowered_start_judges_its_drops_within_the_raised_end`.
 test("lite draft-06: a lowered start judges its drops within the raised end", async () => {
 	// Frozen, so no group goes stale by its arrival while the test runs.
-	const installed = new Manual().install();
 	const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 	const sub = await servedSubscription({
 		version: Version.DRAFT_06,
@@ -4791,7 +4773,6 @@ test("lite draft-06: a lowered start judges its drops within the raised end", as
 		expect(named).not.toContain(String([key, key + 1n]));
 	} finally {
 		await sub.close();
-		installed.close();
 	}
 });
 
@@ -4804,7 +4785,6 @@ test("lite draft-06: a lowered start judges its drops within the raised end", as
 for (const restated of [false, true]) {
 	test(`lite draft-06: a widened budget names no history below a copy's feed${restated ? " restated" : ""}`, async () => {
 		// Frozen, so no group goes stale by its arrival while the test runs.
-		const installed = new Manual().install();
 		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
 		const sub = await servedSubscription({
 			version: Version.DRAFT_06,
@@ -4843,7 +4823,6 @@ for (const restated of [false, true]) {
 			expect(await drop()).toEqual([1001n, 1020n]);
 		} finally {
 			await sub.close();
-			installed.close();
 		}
 	});
 }
@@ -5410,8 +5389,7 @@ test.each(["open", "ended", "skipped"])(
 
 for (const version of [Version.DRAFT_03, Version.DRAFT_04, Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 	test(`Report consumes PROBE targets and observes their FIN (${version})`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const pair = createMockTransportPair(ALPN_05, { stats: { estimatedSendRate: 1_000_000, smoothedRtt: 12 } });
 		const publisher = new Publisher(pair.server, version, randomHop());
 		const client = await Stream.open(pair.client, { version });
@@ -5436,15 +5414,13 @@ for (const version of [Version.DRAFT_03, Version.DRAFT_04, Version.DRAFT_05, Ver
 			await serving;
 			reset.mockRestore();
 			close.mockRestore();
-			installed.close();
 		}
 	});
 }
 
 for (const version of [Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 	test(`malformed SUBSCRIBE_UPDATE closes the session after request setup (${version})`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const pair = createMockTransportPair(ALPN_05);
 		const origin = new OriginProducer();
 		const broadcast = publish(origin, Path.from("test"));
@@ -5475,7 +5451,6 @@ for (const version of [Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07]) {
 			pair.client.close();
 			await serving;
 			close.mockRestore();
-			installed.close();
 		}
 	});
 }

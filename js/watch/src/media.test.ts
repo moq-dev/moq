@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
 import { Derived, Effect, Once, Signal } from "@moq/signals";
@@ -134,6 +135,7 @@ for (const end of [
 	new Error("decoder failed"),
 ]) {
 	test(`media subscription end: ${end}`, async () => {
+		onTestFinished(new Manual().install().close);
 		const track = new Moq.Track.Producer("test", {});
 		const consumer = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 		try {
@@ -150,6 +152,7 @@ for (const end of [
 
 // Only the publisher's clean finish says the media ended; its owner closing the reader does not.
 test("media reads a clean finish, but not its own close, as the end", async () => {
+	onTestFinished(new Manual().install().close);
 	const track = new Moq.Track.Producer("test", {});
 	const finished = new Container.Consumer(track.subscribe(), { format: new Container.Legacy.Format("data") });
 	const owner = new AbortController();

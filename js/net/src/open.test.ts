@@ -1,13 +1,15 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Session as Qmux } from "@moq/qmux";
+import { useManualClock } from "./clock.test-util.ts";
 import { StreamCredit } from "./error.ts";
 import { Version } from "./lite/version.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { lines } from "./open.ts";
 import { Writer } from "./stream.ts";
 import { fakeTransport } from "./transport.test-util.ts";
+
+const manual = useManualClock();
 
 const version = Version.DRAFT_07;
 const never = new Promise<void>(() => {});
@@ -87,8 +89,7 @@ test("a qmux group stream reports what the peer has acknowledged", async () => {
 });
 
 test("an open waiting a round trip resets the lowest stream below it, one per waiting open", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { client, server } = qmuxPair(2);
 	try {
 		const low = await openGroup(client, 1);
@@ -127,13 +128,11 @@ test("an open waiting a round trip resets the lowest stream below it, one per wa
 	} finally {
 		client.close();
 		server.close();
-		installed.close();
 	}
 });
 
 test("an open makes room only once it has waited a round trip itself", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { client, server } = qmuxPair(1);
 	try {
 		const low = await openGroup(client, 1);
@@ -158,13 +157,11 @@ test("an open makes room only once it has waited a round trip itself", async () 
 	} finally {
 		client.close();
 		server.close();
-		installed.close();
 	}
 });
 
 test("an open ranked above an impatient one makes room for it at once", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { client, server } = qmuxPair(2);
 	try {
 		const low = await openGroup(client, 1);
@@ -192,13 +189,11 @@ test("an open ranked above an impatient one makes room for it at once", async ()
 	} finally {
 		client.close();
 		server.close();
-		installed.close();
 	}
 });
 
 test("an RTT of 0 reads as no sample, so an open still waits 100 ms", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { client, server } = qmuxPair(1);
 	// A transport may report a zero smoothed RTT before its first sample.
 	Object.assign(client, { getStats: async () => ({ smoothedRtt: 0 }) });
@@ -219,7 +214,6 @@ test("an RTT of 0 reads as no sample, so an open still waits 100 ms", async () =
 	} finally {
 		client.close();
 		server.close();
-		installed.close();
 	}
 });
 
@@ -235,8 +229,7 @@ function granted(): { quic: WebTransport; grant: () => void } {
 }
 
 test("an open watching for a stall waits while credit returns, and fails once it stops", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const { quic, grant } = granted();
 	const cancel = new AbortController();
 	const bi = lines(quic).bi;
@@ -261,6 +254,5 @@ test("an open watching for a stall waits while credit returns, and fails once it
 		expect(await plain).toBeDefined();
 	} finally {
 		cancel.abort();
-		installed.close();
 	}
 });

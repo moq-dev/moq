@@ -9,9 +9,9 @@
 // the case's expected items.
 import { expect, test } from "bun:test";
 import { Duration, Elapsed, timeout } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
@@ -24,6 +24,8 @@ import { everyRange, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Finished, Item, Producer, Requests, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const TIMEOUT = Duration.millis(10_000);
 // Long enough for every reader to park on whatever it still waits for, past a relay's arrival
@@ -214,8 +216,7 @@ function relay(serve: () => BroadcastConsumer, cleanup: (() => void)[]): OriginP
 
 // The ordered reads before and after `after`, and the arrival reader's groups.
 async function read(c: Case, links: number, warm: boolean): Promise<[string[], string[], string[]]> {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const cleanup: (() => void)[] = [];
 	const origin = new OriginProducer();
 	const route = origin.route(path);
@@ -300,7 +301,6 @@ async function read(c: Case, links: number, warm: boolean): Promise<[string[], s
 		for (const close of cleanup.reverse()) close();
 		route.broadcast.close();
 		origin.close();
-		installed.close();
 	}
 }
 
@@ -692,8 +692,7 @@ test.each([0, 1, 2])("publisher accounting: forgotten gap stays not found after 
 // scattered fill miss per reader and letting the pool expire each drop: the forgotten drops stay in
 // its one dropped span, so its settled state does not grow with the misses.
 test("publisher accounting: scattered fill drops a pool forgets keep bounded state", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const origin = new OriginProducer();
 	const route = origin.route(path);
 	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
@@ -724,7 +723,6 @@ test("publisher accounting: scattered fill drops a pool forgets keep bounded sta
 		source.close();
 		route.broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -732,8 +730,7 @@ test("publisher accounting: scattered fill drops a pool forgets keep bounded sta
 // releases every `Requests` handle and lets the pool expire the drop: no handler is left to create
 // the key, so a fresh bounded read of it still learns it is gone before ending.
 test("publisher accounting: a released fill drop the pool forgot is still not found", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const origin = new OriginProducer();
 	const route = origin.route(path);
 	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
@@ -767,6 +764,5 @@ test("publisher accounting: a released fill drop the pool forgot is still not fo
 		source.close();
 		route.broadcast.close();
 		origin.close();
-		installed.close();
 	}
 });

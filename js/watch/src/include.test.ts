@@ -1,5 +1,6 @@
-import { expect, it } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, it } from "bun:test";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Identity, Origin, Path, Time, type Track } from "@moq/net";
@@ -13,6 +14,14 @@ import * as Text from "./text/index.ts";
 import { Source } from "./video/source.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 function publish(origin: Origin.Producer, path: string, identity?: Identity.Valid) {
 	const publication = origin.route(Path.from(path), { identity: identity && { id: identity, epoch: 0n } });

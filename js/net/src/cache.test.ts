@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as cache from "./cache.ts";
@@ -642,6 +642,7 @@ test("a kept local skip expires once the edge passes it, but not once a live-onl
 // A final drop ends a group still arriving, but leaves one that finished here to every reader, as a
 // group arriving after its drop replaces it. Mirrors Rust `a_final_drop_leaves_a_finished_group`.
 test("a final drop leaves a finished group", async () => {
+	onTestFinished(new Manual().install().close);
 	const producer = pooled(new cache.Pool());
 	hooks.receiveTrack(producer);
 	hooks.createEmpty(producer, 0n).finish();
@@ -933,6 +934,7 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 // A failed fill answer a reader still holds stays readable, and reclaimable by the pool: it leaves
 // delivery, not the cache, as Rust keeps a spent fetch-only slot until its scan reclaims it.
 test("a held failed fill answer stays readable", async () => {
+	onTestFinished(new Manual().install().close);
 	const pool = new cache.Pool({});
 	const producer = pooled(pool);
 	hooks.receiveTrack(producer);

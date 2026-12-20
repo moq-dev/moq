@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { ProtocolViolation, SessionCode, StreamCode } from "./error.ts";
 import { hooks } from "./internal.ts";
@@ -15,6 +15,8 @@ import { Writer } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 for (const release of [false, true]) {
 	test(`${release ? "releasing" : "closing"} a track preserves finished groups and aborts its unfinished tail`, async () => {
@@ -44,8 +46,7 @@ for (const release of [false, true]) {
 
 test("dropping a createTrack ends held groups and the track reader", async () => {
 	for (const replace of [false, true]) {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const origin = new OriginProducer();
 		const route = origin.route(Path.from("room"));
 		const following = origin.follow(Path.from("room"));
@@ -86,15 +87,13 @@ test("dropping a createTrack ends held groups and the track reader", async () =>
 			replacement?.close();
 			route.broadcast.close();
 			origin.close();
-			installed.close();
 		}
 	}
 });
 
 test("dropping a createTrack drains retained finished history before ending and isolates fetched groups", async () => {
 	for (const replace of [false, true]) {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const origin = new OriginProducer();
 		const route = origin.route(Path.from("room"));
 		const following = origin.follow(Path.from("room"));
@@ -143,7 +142,6 @@ test("dropping a createTrack drains retained finished history before ending and 
 			replacement?.close();
 			route.broadcast.close();
 			origin.close();
-			installed.close();
 		}
 	}
 });

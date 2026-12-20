@@ -1,7 +1,16 @@
-import { expect, mock, test } from "bun:test";
-import { Instant, now, origin } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { type Installed, Instant, now } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as MediaClock from "../media-clock.ts";
 import type { FromWorker, ToWorker } from "./capture-worker.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Whether the fake worker claims a native MediaStreamTrackProcessor, how much its source clock
 // advances per frame (WebKit's canvas tracks don't advance at all), and every worker spawned so far.
@@ -45,7 +54,8 @@ class FakeWorker {
 		this.#emit({
 			type: "frame",
 			frame: new FakeVideoFrame(this.#timestamp) as unknown as VideoFrame,
-			at: origin().asUnixMillis() + this.#at + this.#frames * arrivalStep,
+			// biome-ignore lint/style/noRestrictedGlobals: the worker uses the realm's actual time origin.
+			at: performance.timeOrigin + this.#at + this.#frames * arrivalStep,
 		});
 		this.#timestamp += advance;
 		this.#frames += 1;

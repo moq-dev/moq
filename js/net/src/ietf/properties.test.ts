@@ -1,8 +1,18 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import { decode, encode, type Properties } from "./properties.ts";
 import { type IetfVersion, Version, versionName } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const VERSIONS = Object.values(Version) as IetfVersion[];
 

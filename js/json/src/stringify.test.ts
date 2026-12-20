@@ -1,4 +1,5 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Errors as NetError, Track } from "@moq/net";
 import fc from "fast-check";
 import { key, resetKeys } from "./key.test-util.ts";
@@ -148,6 +149,7 @@ test("the deepest record each encoder accepts decodes", () => {
 });
 
 test("producers publish only records their consumers read", async () => {
+	onTestFinished(new Manual().install().close);
 	for (const [name, value] of refused) {
 		// A snapshot keeps its last value and takes the next one.
 		const snapshotTrack = new Track.Producer("snapshot", {});

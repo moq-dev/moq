@@ -1,13 +1,15 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Effect } from "@moq/signals";
+import { useManualClock } from "../clock.test-util.ts";
 import * as Ietf from "../ietf/index.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, type MockTransport, manual } from "../mock.ts";
+import { createMockTransportPair, type MockTransport } from "../mock.ts";
 import { type AcceptProps, accept as acceptSession, type ConnectProps, connect as connectSession } from "./index.ts";
 import { Reload } from "./reload.ts";
 import { canEstimate, estimates, type TransportStats, transportStats } from "./stats.ts";
+
+const manual = useManualClock();
 
 function connect(url: URL, props: Omit<ConnectProps, "url"> = {}) {
 	return connectSession({ url, ...props });
@@ -235,8 +237,7 @@ test("Reload exposes its established session stats and probe only while connecte
 });
 
 test("a lite connection probes only while its estimate is observed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const drain = () => clock.advance(Duration.ZERO);
 	const pair = createMockTransportPair(Lite.ALPN_06, { stats: { estimatedSendRate: 1_000_000 } });
 	const open = pair.client.createBidirectionalStream.bind(pair.client);
@@ -293,6 +294,5 @@ test("a lite connection probes only while its estimate is observed", async () =>
 		client.abort();
 		server.abort();
 		opening.mockRestore();
-		installed.close();
 	}
 });

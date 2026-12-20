@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Track } from "@moq/net";
 
 import { Snapshot, Stream, Window } from "./index.ts";
@@ -51,6 +52,7 @@ test("consumer options omit producer-only knobs", () => {
 });
 
 test("object literals reject producer knobs and positional tracks", () => {
+	onTestFinished(new Manual().install().close);
 	const source = new Track.Producer("test", {});
 	const track = source.subscribe();
 	const reject = () => {

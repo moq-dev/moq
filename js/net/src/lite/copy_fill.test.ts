@@ -5,9 +5,9 @@
 
 import { expect, spyOn, test } from "bun:test";
 import { Duration, sleep, timeout } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { DEFAULT_EXPIRY } from "../cache.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { StreamCode, StreamError } from "../error.ts";
@@ -26,6 +26,8 @@ import type { FillGroups, Producer, Subscriber, Subscription } from "../track.ts
 import { wireOf } from "../wire.ts";
 import * as Lite from "./index.ts";
 import { Subscriber as LiteSubscriber } from "./subscriber.ts";
+
+const manual = useManualClock();
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -304,8 +306,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 	"copy fill: %s fills what the copy evicted from the publisher's archive",
 	async (alpn) => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const peer = await peers(alpn);
 		try {
 			const history: Subscription = withMax({
@@ -339,7 +340,6 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 			again.close();
 		} finally {
 			peer.close();
-			installed.close();
 		}
 	},
 );
@@ -348,8 +348,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 // on its own subscription while a different recovery is still out. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_asks_for_a_time_it_cannot_place`.
 test("copy fill: a finished lite-07 copy asks for a time it cannot place", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	let answer = () => {};
 	const peer = await peers(
 		Lite.ALPN_07,
@@ -393,7 +392,6 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 		third.close();
 	} finally {
 		peer.close();
-		installed.close();
 	}
 });
 
@@ -402,8 +400,7 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 // owed, not this, so the run still goes upstream. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
 test.each([Lite.ALPN_07])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const peer = await peers(alpn);
 	try {
 		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
@@ -429,7 +426,6 @@ test.each([Lite.ALPN_07])("copy fill: %s reads back what a finished copy evicted
 		again.close();
 	} finally {
 		peer.close();
-		installed.close();
 	}
 });
 
@@ -508,8 +504,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 });
 
 test("copy fill: a filled group nobody holds any more stops downloading", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
@@ -574,15 +569,13 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 		client.abort();
 		server.abort();
 		origin.close();
-		installed.close();
 	}
 });
 
 // Lite-07: a filled group whose stream the session reset to make room ends with TOO_FAR_BEHIND, which
 // the drop on the copy's subscription, which the fill rides, names too.
 test("copy fill: a group reset to make room ends", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(Lite.ALPN_07);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
@@ -652,7 +645,6 @@ test("copy fill: a group reset to make room ends", async () => {
 		client.abort();
 		server.abort();
 		origin.close();
-		installed.close();
 	}
 });
 
@@ -850,8 +842,7 @@ test.each([
 	const FRAMES = 30;
 	const GROUPS = 8;
 	const RESET = 3;
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
@@ -916,7 +907,6 @@ test.each([
 		client.abort();
 		server.abort();
 		origin.close();
-		installed.close();
 	}
 });
 

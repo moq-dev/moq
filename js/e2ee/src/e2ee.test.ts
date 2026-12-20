@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import type { Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import {
 	Broadcast,
@@ -69,13 +70,16 @@ function subscribe(net: NetTrack.Producer): NetTrack.Subscriber {
 
 // A datagram track ages what it holds for 20 ms on the clock it captured when created: a frozen
 // one here, so sealing and opening never outlast that age on a slow host.
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 function netDatagrams(name: string, timed = true): NetDatagram.Producer {
-	const frozen = new Manual().install();
-	try {
-		return new NetDatagram.Producer(name, { timescale: timed ? Time.Timescale.MILLI : undefined });
-	} finally {
-		frozen.close();
-	}
+	return new NetDatagram.Producer(name, { timescale: timed ? Time.Timescale.MILLI : undefined });
 }
 
 interface Pair {

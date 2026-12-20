@@ -1,5 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
-import { Duration, Elapsed, Instant, timeout } from "@moq/clock";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Duration, Elapsed, type Installed, Instant, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Time, Track } from "@moq/net";
 import { hooks } from "../../../net/src/internal.ts";
@@ -47,6 +47,16 @@ async function readAll(consumer: Consumer, format: Counting, bounded?: number): 
 		if (bounded !== undefined) expect(format.decoded - delivered).toBeLessThanOrEqual(maxHeld(bounded));
 	}
 }
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 function timestamps(reads: Read[]): number[] {
 	return reads.flatMap((read) => (read.kind === "frame" ? [read.frame.timestamp.asMicros()] : []));
@@ -260,8 +270,6 @@ test("Consumer charges a small view of a large wire frame the wire frame", async
 });
 
 test("Consumer stamps frames the max buffer held back with when they landed, not when they decoded", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
@@ -290,13 +298,10 @@ test("Consumer stamps frames the max buffer held back with when they landed, not
 	} finally {
 		consumer.close();
 		track.close();
-		installed.close();
 	}
 });
 
 test("Consumer expires a hole behind a full max buffer from when the group past it landed", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const track = new Track.Producer("test", { timescale: Time.Timescale.MICRO, maxAge: null });
 	const consumer = new Consumer(track.subscribe({ ranges: [{}] }), {
 		format: new Format("data"),
@@ -323,7 +328,6 @@ test("Consumer expires a hole behind a full max buffer from when the group past 
 	} finally {
 		consumer.close();
 		track.close();
-		installed.close();
 	}
 });
 

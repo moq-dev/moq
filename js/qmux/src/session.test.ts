@@ -14,6 +14,16 @@ import * as Stream from "./stream.ts";
 import { VarInt } from "./varint.ts";
 import type { WebSocketLike, WebSocketStreamLike } from "./web-socket-stream.ts";
 
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 // A scripted peer standing in for the `WebSocketStream` transport. The test
 // plays the remote end: it injects frames into the Session's readable and
 // captures frames the Session writes. Installed as `globalThis.WebSocketStream`
@@ -449,8 +459,6 @@ describe("Session integration (scripted peer)", () => {
 	}
 
 	test("MAX_DATA stalls span overlapping writers and end at grant, last abort or close", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const { session, peer } = connect();
 		try {
 			peer.send({ type: "transport_parameters", params: peerParams({ initialMaxData: 0n }) });
@@ -495,7 +503,6 @@ describe("Session integration (scripted peer)", () => {
 			expect(await session.getStats()).toMatchObject({ creditStalls: 3, creditStalled: Duration.millis(14) });
 		} finally {
 			session.close();
-			installed.close();
 		}
 	});
 
@@ -981,8 +988,6 @@ describe("Session integration (scripted peer)", () => {
 	});
 
 	test("keep-alives don't pile up behind a wedged socket", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			// Probes every 300 ms.
 			const { session, peer } = connect({ idleTimeout: Duration.secs(1) });
@@ -1006,13 +1011,10 @@ describe("Session integration (scripted peer)", () => {
 			expect(peer.has("connection_close")).toBe(false);
 			session.close();
 		} finally {
-			installed.close();
 		}
 	});
 
 	test("a silent peer draws a probe, turns stale at twice its interval, and only idles out", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			// Probes a peer unheard for 3 s, 3/10 of the idle timeout, and reports it stale at 6 s.
 			const { session, peer } = connect({ idleTimeout: Duration.secs(10) });
@@ -1073,13 +1075,10 @@ describe("Session integration (scripted peer)", () => {
 			await settle();
 			expect(settled).toBe(true);
 		} finally {
-			installed.close();
 		}
 	});
 
 	test("a probe answered late, but within the next interval, leaves the peer live", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			// Probes every 3 s, stale at 6 s unheard.
 			const { session, peer } = connect({ idleTimeout: Duration.secs(10) });
@@ -1104,13 +1103,10 @@ describe("Session integration (scripted peer)", () => {
 			expect(peer.has("connection_close")).toBe(false);
 			session.close();
 		} finally {
-			installed.close();
 		}
 	});
 
 	test("a peer advertising a 1 ms idle timeout can't raise the probe rate", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			const { session, peer } = connect();
 			await started(peer);
@@ -1134,13 +1130,10 @@ describe("Session integration (scripted peer)", () => {
 			expect(peer.count("ping_request")).toBeLessThanOrEqual(34);
 			session.close();
 		} finally {
-			installed.close();
 		}
 	});
 
 	test("with neither side's idle timeout a quiet session sends nothing", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			const { session, peer } = connect({ idleTimeout: null });
 			await started(peer);
@@ -1158,13 +1151,10 @@ describe("Session integration (scripted peer)", () => {
 			expect(peer.has("connection_close")).toBe(false);
 			session.close();
 		} finally {
-			installed.close();
 		}
 	});
 
 	test("our idle timeout off still probes at 3/10 of the peer's", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			const { session, peer } = connect({ idleTimeout: null });
 			await started(peer);
@@ -1177,13 +1167,10 @@ describe("Session integration (scripted peer)", () => {
 			expect(peer.count("ping_request")).toBe(1);
 			session.close();
 		} finally {
-			installed.close();
 		}
 	});
 
 	test("qmux-00, which has no QX_PING, never probes or turns stale", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			const { session, peer } = accept({ protocol: "qmux-00.moq-lite-04" });
 			peer.send({ type: "transport_parameters", params: peerParams() });
@@ -1195,7 +1182,6 @@ describe("Session integration (scripted peer)", () => {
 			expect(session.stale).toBe(false);
 			session.close();
 		} finally {
-			installed.close();
 		}
 	});
 
@@ -1545,14 +1531,6 @@ describe("Session integration (scripted peer)", () => {
 	// A close never waits on the peer to read: the socket closes once the close frame
 	// is handed to it, or at the close deadline if the socket is still wedged then.
 	describe("close behind a wedged socket", () => {
-		let clock: Manual;
-		let installed: Installed;
-		beforeEach(() => {
-			clock = new Manual();
-			installed = clock.install();
-		});
-		afterEach(() => installed.close());
-
 		/** Wedge the socket with a write in flight, a stream write and a RESET_STREAM
 		 *  queued behind it, and return how many chunks reached the wire before. */
 		async function wedge(session: Session, peer: FakePeer): Promise<number> {
@@ -1709,8 +1687,6 @@ describe("Session integration (scripted peer)", () => {
 			// reason: "idle timeout" }, while a graceful close() with no args resolves
 			// with { closeCode: 0, reason: "" }. A dead peer and a clean shutdown differed
 			// only by a free-text string.
-			const clock = new Manual();
-			const installed = clock.install();
 			try {
 				const { session, peer } = connect({ idleTimeout: Duration.millis(1_500) });
 				await started(peer);
@@ -1742,13 +1718,10 @@ describe("Session integration (scripted peer)", () => {
 				expect(err.message).toContain("idle timeout");
 				peer.unblockWrites();
 			} finally {
-				installed.close();
 			}
 		});
 
 		test("a peer that never sends its parameters still idles out", async () => {
-			const clock = new Manual();
-			const installed = clock.install();
 			try {
 				const { session, peer } = connect({ idleTimeout: Duration.millis(1_500) });
 				await started(peer);
@@ -1759,15 +1732,12 @@ describe("Session integration (scripted peer)", () => {
 				expect(err.message).toContain("idle timeout");
 				expect(peer.has("ping_request")).toBe(false);
 			} finally {
-				installed.close();
 			}
 		});
 
 		test("the idle deadline starts when the socket opens", async () => {
 			// A WebSocket that takes longer to open than the idle timeout still gets the whole
 			// window to exchange parameters.
-			const clock = new Manual();
-			const installed = clock.install();
 			FakePeer.deferOpen = true;
 			try {
 				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
@@ -1783,13 +1753,10 @@ describe("Session integration (scripted peer)", () => {
 				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
 			} finally {
 				FakePeer.deferOpen = false;
-				installed.close();
 			}
 		});
 
 		test("outbound frame activity resets the idle timeout", async () => {
-			const clock = new Manual();
-			const installed = clock.install();
 			try {
 				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
 				peer.send({ type: "transport_parameters", params: peerParams() });
@@ -1813,15 +1780,12 @@ describe("Session integration (scripted peer)", () => {
 				session.close();
 				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
 			} finally {
-				installed.close();
 			}
 		});
 
 		test("a one-way sender draws answers before its idle timeout", async () => {
 			// We send steadily and the peer never speaks unprompted, as a receiver with
 			// nothing to say does: only our keep-alive draws proof of life from it.
-			const clock = new Manual();
-			const installed = clock.install();
 			try {
 				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
 				peer.send({ type: "transport_parameters", params: peerParams() });
@@ -1847,7 +1811,6 @@ describe("Session integration (scripted peer)", () => {
 				session.close();
 				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
 			} finally {
-				installed.close();
 			}
 		});
 
@@ -1856,8 +1819,6 @@ describe("Session integration (scripted peer)", () => {
 			// 700 ms late. Our one write, the first send after the peer's last frame, comes 40 ms in
 			// and sets the deadline to 1040 ms: only a probe sent right at 3/10 of the timeout gets
 			// its answer back by then.
-			const clock = new Manual();
-			const installed = clock.install();
 			try {
 				const { session, peer } = connect({ idleTimeout: Duration.secs(4) });
 				peer.send({ type: "transport_parameters", params: peerParams({ maxIdleTimeout: 1_000n }) });
@@ -1891,7 +1852,6 @@ describe("Session integration (scripted peer)", () => {
 				session.close();
 				expect(await session.closed).toEqual({ closeCode: 0, reason: "" });
 			} finally {
-				installed.close();
 			}
 		});
 
@@ -1900,8 +1860,6 @@ describe("Session integration (scripted peer)", () => {
 			// accepts everything we send. Our own keep-alive pings advance the send
 			// clock, so counting every send as activity left the deadline permanently
 			// in the future and the session never closed.
-			const clock = new Manual();
-			const installed = clock.install();
 			try {
 				const { session, peer } = connect({ idleTimeout: Duration.millis(1_200) });
 				peer.send({ type: "transport_parameters", params: peerParams() });
@@ -1922,7 +1880,6 @@ describe("Session integration (scripted peer)", () => {
 				const err = await expectSessionFailure(session);
 				expect(err.message).toContain("idle timeout");
 			} finally {
-				installed.close();
 			}
 		});
 
@@ -3244,8 +3201,6 @@ describe("Session.accept (server role)", () => {
 	});
 
 	test("a write during WebSocket CLOSING preserves the session's peer close reason", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			const ws = new FakeServerSocket("wss://example/test", "qmux-01");
 			const session = Session.accept(ws, { config: { idleTimeout: null } });
@@ -3264,7 +3219,6 @@ describe("Session.accept (server role)", () => {
 			const error = await expectSessionFailure(session);
 			expect(error.message).toBe("Connection closed: 1001 going away");
 		} finally {
-			installed.close();
 		}
 	});
 });
@@ -3322,8 +3276,6 @@ describe("STREAM frame size", () => {
 
 	test("a qmux-00 peer that never sends its parameters fails ready at the handshake deadline", async () => {
 		// qmux-00 has no idle timer, so only the handshake deadline bounds `ready`.
-		const clock = new Manual();
-		const installed = clock.install();
 		try {
 			const { session, peer } = accept({
 				protocol: "qmux-00",
@@ -3341,7 +3293,6 @@ describe("STREAM frame size", () => {
 			expect(err.message).toContain("handshake timeout");
 			expect(await ready).toBeInstanceOf(Error);
 		} finally {
-			installed.close();
 		}
 	});
 

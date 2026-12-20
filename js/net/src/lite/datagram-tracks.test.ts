@@ -3,11 +3,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import * as clock from "@moq/clock";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { SessionCode } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, type MockTransport, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, type MockTransport, settlesWithin } from "../mock.ts";
 import { Producer as Origin } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
@@ -17,6 +18,8 @@ import { Budget } from "../util/yield.ts";
 import { wireOf } from "../wire.ts";
 import { DataType } from "./stream.ts";
 import { ALPN_04, ALPN_05, ALPN_06, ALPN_07, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost/datagrams");
 const path = Path.from("live");

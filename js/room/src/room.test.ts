@@ -1,13 +1,25 @@
-import { expect, mock, onTestFinished, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, onTestFinished, test } from "bun:test";
+import { Duration, type Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Net from "@moq/net";
 import { type Getter, getter, Signal } from "@moq/signals";
 import { accept } from "../../net/src/connection/index.ts";
 import { AnnounceStream } from "../../net/src/lite/announce_stream.ts";
 import { announceWriter } from "../../net/src/lite/announce_writer.test-util.ts";
 import * as Lite from "../../net/src/lite/index.ts";
-import { createMockTransportPair, manual, waitFor } from "../../net/src/mock.ts";
+import { createMockTransportPair, waitFor } from "../../net/src/mock.ts";
 import { defined } from "./defined.test-util.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 import type { RemoteProps } from "./remote.ts";
 
 // Stands in for a Remote, which would start a player on each path, and records what Room feeds it.
@@ -214,7 +226,6 @@ function dial(relay: Net.Origin.Producer, leaving: number[] = []) {
 // closes it and reconnects.
 for (const drop of ["abort", "close", "finish"] as const) {
 	test(`remotes still live survive a reconnect after a session ${drop}; one withdrawn meanwhile leaves`, async () => {
-		using clock = manual();
 		const relay = new Net.Origin.Producer();
 		const { connection, sessions } = dial(relay);
 		const room = new Room({ origin: connection.origin, identity: Net.Path.from("alice") });
@@ -258,7 +269,6 @@ for (const drop of ["abort", "close", "finish"] as const) {
 }
 
 test("a remote withdrawn while the local connection stays up leaves at once", async () => {
-	using clock = manual();
 	const relay = new Net.Origin.Producer();
 	const { connection } = dial(relay);
 	const room = new Room({ origin: connection.origin, identity: Net.Path.from("alice") });
@@ -280,7 +290,6 @@ test("a remote withdrawn while the local connection stays up leaves at once", as
 });
 
 test("remotes survive a replacement session whose relay leaves before announcing anything", async () => {
-	using clock = manual();
 	const relay = new Net.Origin.Producer();
 	const { connection, sessions } = dial(relay, [1]);
 	const room = new Room({ origin: connection.origin, identity: Net.Path.from("alice") });

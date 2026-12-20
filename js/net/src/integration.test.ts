@@ -6,6 +6,7 @@ import { Signal } from "@moq/signals";
 import type * as Announce from "./announced.ts";
 import { Allocator } from "./bandwidth.ts";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import {
 	type AcceptProps,
 	accept as acceptSession,
@@ -32,7 +33,7 @@ import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
 import { Routed } from "./lite/routed.ts";
-import { createMockTransportPair, frameText, manual, settlesWithin, textFrame, waitFor } from "./mock.ts";
+import { createMockTransportPair, frameText, settlesWithin, textFrame, waitFor } from "./mock.ts";
 import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
@@ -45,6 +46,8 @@ import { unwanted } from "./util/demand.ts";
 import { MAX_FRAME_BYTES, SEGMENT_BYTES } from "./util/limits.ts";
 import { withTimeout } from "./util/timeout.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 function publish(origin: OriginProducer, path: Path.Valid) {
 	const broadcastRoute = origin.route(path);
@@ -2978,7 +2981,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 				await yieldNow();
 			}
 			const group = frame.finish();
-			group.writeFrame(textFrame("after"));
+			group.writeFrame(textFrame("after", Timestamp.fromMillis(6)));
 			group.finish();
 		})();
 

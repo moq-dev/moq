@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { decodeProtectedHeader } from "jose";
 import { Key } from "./key.ts";
 import { KeySet } from "./set.ts";
@@ -24,6 +25,7 @@ test("parse - rejects invalid JSON and invalid keys", () => {
 });
 
 test("sign / verify - round trip selects the key by kid", async () => {
+	onTestFinished(new Manual().install().close);
 	const set = await keySet("key-1", "key-2");
 
 	const token = await KeySet.sign(set, CLAIMS);
@@ -51,6 +53,7 @@ test("verify - a token signed by a key outside the set is rejected", async () =>
 });
 
 test("verify - a kid-less token is accepted only when the set holds one key", async () => {
+	onTestFinished(new Manual().install().close);
 	const key = await Key.generate("HS256");
 	key.kid = undefined;
 	const token = await Key.sign(key, CLAIMS);
@@ -63,6 +66,7 @@ test("verify - a kid-less token is accepted only when the set holds one key", as
 });
 
 test("verify - a set holding a private key verifies with its public half", async () => {
+	onTestFinished(new Manual().install().close);
 	const set: KeySet = { keys: [await Key.generate("ES256", "key-1"), await Key.generate("EdDSA", "key-2")] };
 	for (const key of set.keys) {
 		const token = await Key.sign(key, CLAIMS);

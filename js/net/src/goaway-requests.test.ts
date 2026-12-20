@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration, now, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept } from "./connection/accept.ts";
 import { connect } from "./connection/connect.ts";
 import type { Goaway as Received } from "./connection/goaway.ts";
@@ -19,6 +19,8 @@ import { Stream, Writer } from "./stream.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://relay.example/room");
 
@@ -285,9 +287,7 @@ test("announcing and subscribing after GOAWAY still open streams", async () => {
  * The old session closes either before the `restart` reaches the viewer or after.
  */
 async function routeDeath(kind: "lite" | "ietf", after: boolean): Promise<void> {
-	const clock = new Manual();
-	const installed = clock.install();
-	using _clock = { [Symbol.dispose]: () => installed.close() };
+	const clock = manual();
 	const protocol = kind === "lite" ? ALPN_06 : ALPN.DRAFT_22;
 	const pair = createMockTransportPair(protocol);
 	const inject = kind === "ietf" ? captureFirstUni(pair.server) : undefined;

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { type Dispose, Once } from "@moq/signals";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { Dropped, NotFound, StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
@@ -13,6 +13,8 @@ import { Timescale, Timestamp } from "./time.ts";
 import { Producer as TrackProducer, type Request as TrackRequest } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 // The public API mints consumers internally (Producer.consume, the wire layers); tests act
 // as a wire layer by subclassing, the same way lite's ConsumeBroadcast does.
@@ -614,8 +616,7 @@ test("a read skips a group whose front was shed, as it does any failed group", a
 });
 
 test("a stalled consumer does not pin evicted groups", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	try {
 		clock.jump(Duration.millis(10_000));
 
@@ -643,7 +644,6 @@ test("a stalled consumer does not pin evicted groups", async () => {
 		const next = await Promise.race([stalled.recvGroup(), Promise.resolve(pending)]);
 		expect(next).toBe(pending);
 	} finally {
-		installed.close();
 	}
 });
 
@@ -843,8 +843,7 @@ test("a subscription naming no ranges joins live, so a released track's name goe
 });
 
 test("a released track is let go once the pool reclaims its last group, not only at its next lookup", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	try {
 		const broadcast = new BroadcastProducer();
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
@@ -860,7 +859,6 @@ test("a released track is let go once the pool reclaims its last group, not only
 		expect(unkept).toBe(true);
 		broadcast.close();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -1132,8 +1130,7 @@ test("a pending track info query is answered by its request, and closing rejects
 // A failed group's consumer settles `closed` with frames still unread; the fetch keeps its mirror
 // registered until the caller lets go, so the pool can still reclaim those frames.
 test("a fetch of a failed group leaves its unread frames to the pool's expiry", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	try {
 		const broadcast = new BroadcastProducer();
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
@@ -1152,7 +1149,6 @@ test("a fetch of a failed group leaves its unread frames to the pool's expiry", 
 		await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Evicted });
 		broadcast.close();
 	} finally {
-		installed.close();
 	}
 });
 

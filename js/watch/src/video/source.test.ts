@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { Duration, type Installed, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Path } from "@moq/net";
@@ -8,6 +8,16 @@ import { Broadcast } from "../broadcast.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Source, type Target } from "./source.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.
@@ -309,8 +319,8 @@ describe("Source disabled rendition selection", () => {
 		source.close();
 	});
 
-	it("repeats the support probe when a decoder field changes", async () =>
-		withoutWarnings(async () => {
+	it("repeats the support probe when a decoder field changes", async () => {
+		return withoutWarnings(async () => {
 			const state = mutableBroadcast({ high: config("avc1.640028") });
 			let probes = 0;
 			answer = (probed) => {
@@ -329,7 +339,8 @@ describe("Source disabled rendition selection", () => {
 			expect(probes).toBe(2);
 			expect(source.out.available.peek()).toEqual({});
 			source.close();
-		}));
+		});
+	});
 });
 
 describe("Source rendition rank", () => {
@@ -756,8 +767,6 @@ describe("Source viewer ceiling", () => {
 });
 
 it("keeps the rate-selected track as slower probes raise its ceiling", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const low = Promise.withResolvers<boolean>();
 	const high = Promise.withResolvers<boolean>();
 	const probes: string[] = [];
@@ -793,7 +802,6 @@ it("keeps the rate-selected track as slower probes raise its ceiling", async () 
 	} finally {
 		unsubscribe();
 		source.close();
-		installed.close();
 	}
 });
 
@@ -816,8 +824,6 @@ it("releases shared startup once only disabled probes remain, without declaring 
 });
 
 it("starts a fallback even if the initial preference hangs", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const preferred = Promise.withResolvers<boolean>();
 	const calls: string[] = [];
 	answer = ({ codec }) => {
@@ -848,13 +854,10 @@ it("starts a fallback even if the initial preference hangs", async () => {
 		expect(calls).toEqual(["avc1.640028", "vp8"]);
 	} finally {
 		source.close();
-		installed.close();
 	}
 });
 
 it.each([true, false])("starts directly on the best supported 1080p track (AV1 supported: %s)", async (av1) => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const preferred = Promise.withResolvers<boolean>();
 	const second = Promise.withResolvers<boolean>();
 	answer = ({ codec }) => {
@@ -884,15 +887,12 @@ it.each([true, false])("starts directly on the best supported 1080p track (AV1 s
 	} finally {
 		unsubscribe();
 		source.close();
-		installed.close();
 	}
 });
 
 it.each([true, false])(
 	"ranks slow answers for 200 ms after the first playable result (best within grace: %s)",
 	async (early) => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const low = Promise.withResolvers<boolean>();
 		const mid = Promise.withResolvers<boolean>();
 		const high = Promise.withResolvers<boolean>();
@@ -926,14 +926,11 @@ it.each([true, false])(
 		} finally {
 			unsubscribe();
 			source.close();
-			installed.close();
 		}
 	},
 );
 
 it("rechecks conflicting limits against the supported subset before publishing", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const over = Promise.withResolvers<boolean>();
 	const large = Promise.withResolvers<boolean>();
 	answer = ({ codec }) => (codec === "vp8" ? over.promise : codec === "avc1.640028" ? large.promise : true);
@@ -955,6 +952,5 @@ it("rechecks conflicting limits against the supported subset before publishing",
 		expect(source.out.track.peek()).toBe("small");
 	} finally {
 		source.close();
-		installed.close();
 	}
 });

@@ -3242,10 +3242,9 @@ export class Producer {
 	// asked for while it is past every key written, which is the next free key once a pending
 	// refresh is due. A deferred one arms a wakeup to report again when it comes due.
 	#reportWanted(): void {
-		const current = now();
 		const request = this.#pending;
 		const pending = request?.at;
-		const due = pending?.le(current) === true;
+		const due = pending?.le(now()) === true;
 		const start = due ? max(this.#received, this.#floor) : this.#floor;
 		const asked = start >= this.#received ? start : undefined;
 		this.#asked.set(asked);

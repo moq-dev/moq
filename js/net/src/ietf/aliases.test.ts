@@ -1,9 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { DuplicateTrackAlias, RetiredTrackAlias, SharedTrackAlias, TrackAliases } from "./aliases.ts";
 
 test("waits for the control message that establishes an alias", async () => {
+	onTestFinished(new Manual().install().close);
 	const aliases = new TrackAliases<object>();
 	const track = {};
 	const pending = aliases.get(7n);
@@ -14,6 +15,7 @@ test("waits for the control message that establishes an alias", async () => {
 });
 
 test("resolves every subgroup waiting for the same alias", async () => {
+	onTestFinished(new Manual().install().close);
 	const aliases = new TrackAliases<object>();
 	const track = {};
 	const pending = [aliases.get(7n), aliases.get(7n)];
@@ -86,6 +88,7 @@ test("a retired alias rejects late groups immediately", async () => {
 // refusal rejects them and later ones at once, so a reuse of the alias never inherits them, while
 // a binding another subscription holds stays.
 test("a refused alias rejects waiting and late groups, but keeps a live binding", async () => {
+	onTestFinished(new Manual().install().close);
 	const aliases = new TrackAliases<object>();
 	const track = { broadcast: "cam", name: "video" };
 	const waiting = aliases.get(7n);
@@ -117,6 +120,7 @@ test("a later subscribe reclaims a retired alias", async () => {
 // (draft-22 section 3.1.3) can have its first group beat the SUBSCRIBE_OK. Another track's
 // tombstone still drops its stragglers at once.
 test("a resubscribe lets a reused alias beat its SUBSCRIBE_OK", async () => {
+	onTestFinished(new Manual().install().close);
 	const aliases = new TrackAliases<object>();
 	const catalog = { broadcast: "demo", name: "catalog.json" };
 	const old = {};

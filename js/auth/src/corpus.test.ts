@@ -1,6 +1,8 @@
 // Replays rs/moq-auth/tests/corpus.json, which the Rust crate replays too, so the two
 // parsers cannot disagree on a token, key, key set, grant, signable root, refusal detail, or wire field name without both failing.
-import { describe, expect, test } from "bun:test";
+
+import { describe, expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as jose from "jose";
 import { type Access, type Claims, ClaimsWireSchema, prefixes, ScopeWireSchema } from "./claims.ts";
 import { GrantSchema, RefusalDetailSchema, RefusalSchema } from "./contract.ts";
@@ -42,6 +44,7 @@ function canonical(claims: Claims): unknown {
 describe("tokens", () => {
 	for (const c of corpus.tokens) {
 		test(c.name, async () => {
+			onTestFinished(new Manual().install().close);
 			const key = Key.parse(JSON.stringify(corpus.keys[c.key]));
 			if ((c.token === undefined) === (c.payload === undefined))
 				throw new Error("give exactly one of token or payload");

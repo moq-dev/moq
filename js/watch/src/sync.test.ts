@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,7 @@ import { waitFor } from "./wait-for.test-util.ts";
 
 describe("delay and lookahead", () => {
 	it("holds no lookahead by default", async () => {
+		onTestFinished(new Manual().install().close);
 		const sync = new Sync();
 		const track = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(100)) });
 		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(100)));
@@ -24,6 +25,7 @@ describe("delay and lookahead", () => {
 	});
 
 	it("caps maxDelay at the delay when no lookahead is configured", async () => {
+		onTestFinished(new Manual().install().close);
 		const sync = new Sync({ delay: Duration.millis(100) });
 		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(100)));
 		expect(sync.out.buffered.peek()).toBe(false);
@@ -33,6 +35,7 @@ describe("delay and lookahead", () => {
 	});
 
 	it("adds the lookahead on top of the delay", async () => {
+		onTestFinished(new Manual().install().close);
 		// The lookahead is measured from the live edge, so it does not swallow the delay: a frame may
 		// sit `delay + lookahead` ahead of the playhead before playback skips forward.
 		const sync = new Sync({ delay: Duration.millis(100), lookahead: Duration.millis(30_000) });
@@ -43,6 +46,7 @@ describe("delay and lookahead", () => {
 	});
 
 	it("stays unbuffered for a zero lookahead", async () => {
+		onTestFinished(new Manual().install().close);
 		const sync = new Sync({ delay: Duration.millis(200), lookahead: Duration.millis(0) });
 		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(200)));
 		expect(sync.out.buffered.peek()).toBe(false);
@@ -51,6 +55,7 @@ describe("delay and lookahead", () => {
 	});
 
 	it("reacts to a lookahead set after construction", async () => {
+		onTestFinished(new Manual().install().close);
 		const lookahead = new Signal<Duration>(Duration.millis(0));
 		const sync = new Sync({ delay: Duration.millis(100), lookahead });
 		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(100)));
@@ -64,6 +69,7 @@ describe("delay and lookahead", () => {
 	});
 
 	it("holds nothing when instant, whatever the lookahead says", async () => {
+		onTestFinished(new Manual().install().close);
 		const delay = new Signal<Delay>("instant");
 		const sync = new Sync({ delay, lookahead: Duration.millis(30_000) });
 		const video = sync.track({ target: new Signal(Duration.millis(100)) });
@@ -82,6 +88,7 @@ describe("delay and lookahead", () => {
 
 describe("auto delay", () => {
 	it("holds nothing until a decoder registers", async () => {
+		onTestFinished(new Manual().install().close);
 		const sync = new Sync();
 		// An empty track registry should leave the delay at its initial zero.
 		await yieldNow();
@@ -90,6 +97,7 @@ describe("auto delay", () => {
 	});
 
 	it("follows the deepest registered target until it unregisters", async () => {
+		onTestFinished(new Manual().install().close);
 		const audio = new Signal<Duration | undefined>(Duration.millis(120));
 		const video = new Signal<Duration | undefined>(Duration.millis(40));
 		const sync = new Sync();
@@ -110,6 +118,7 @@ describe("auto delay", () => {
 	});
 
 	it("unregisters duplicate targets independently", async () => {
+		onTestFinished(new Manual().install().close);
 		const media = new Signal<Duration | undefined>(Duration.millis(20));
 		const sync = new Sync();
 		const unregisterFirst = sync.track({ target: media });
@@ -126,6 +135,7 @@ describe("auto delay", () => {
 	});
 
 	it("caps an auto delay that a catalog advertises past the ceiling", async () => {
+		onTestFinished(new Manual().install().close);
 		// An hour of advertised jitter and catalog delay, through the audio target the decoder builds.
 		const hour = Duration.secs(3600);
 		const audio = new Signal<Duration | undefined>(
@@ -140,6 +150,7 @@ describe("auto delay", () => {
 	});
 
 	it("takes a fixed delay past the ceiling literally, since the viewer chose it", async () => {
+		onTestFinished(new Manual().install().close);
 		const sync = new Sync({ delay: Duration.secs(20) });
 		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(20_000)));
 		expect(sync.out.delay.peek()).toEqual(Duration.secs(20));
@@ -147,6 +158,7 @@ describe("auto delay", () => {
 	});
 
 	it("takes a fixed delay literally, ignoring the measured targets", async () => {
+		onTestFinished(new Manual().install().close);
 		const media = new Signal<Duration | undefined>(Duration.millis(250));
 		const sync = new Sync({ delay: Duration.millis(100) });
 		sync.track({ target: media });
@@ -1037,6 +1049,7 @@ describe("clock corpus", () => {
 
 	for (const { name, delay, audio, video, runs } of cases) {
 		it(`follows the corpus reference: ${name}`, async () => {
+			onTestFinished(new Manual().install().close);
 			const sync = new Sync({ delay: audio || video ? "auto" : Duration.millis(delay) });
 			const held = (target?: Target) =>
 				sync.track({

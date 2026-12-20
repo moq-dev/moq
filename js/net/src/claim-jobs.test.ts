@@ -3,14 +3,17 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, frameText, manual, textFrame } from "./mock.ts";
+import { createMockTransportPair, frameText, textFrame } from "./mock.ts";
 import { Producer as OriginProducer, type Route } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Timescale, Timestamp } from "./time.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 

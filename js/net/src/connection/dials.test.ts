@@ -1,13 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { useManualClock } from "../clock.test-util.ts";
 import { SessionCode, SessionError } from "../error.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, manual, waitFor } from "../mock.ts";
+import { createMockTransportPair, waitFor } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
 import { Dials } from "./dials.ts";
 import { Reload } from "./reload.ts";
+
+const manual = useManualClock();
 
 const original = globalThis.WebTransport;
 afterEach(() => {

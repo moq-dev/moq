@@ -3,9 +3,10 @@
 
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -13,6 +14,8 @@ import { Timescale, Timestamp } from "../time.ts";
 import type { Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { ALPN_06, ALPN_07, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 

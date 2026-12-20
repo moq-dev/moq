@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { SessionCode, SessionError } from "./error.ts";
 import { toHop } from "./hop.ts";
 import { RequestOk } from "./ietf/request.ts";
@@ -17,6 +18,7 @@ import { LIMITS, type Limits } from "./util/limits.ts";
 const limits: Limits = { ...LIMITS, announces: 8 };
 
 test.each(["lite", "ietf"] as const)("%s closes on the first advertisement beyond its cap", async (protocol) => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair();
 	const closing = spyOn(pair.server, "close");
 	const warnings = spyOn(console, "warn").mockImplementation(() => {});

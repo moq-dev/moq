@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Broadcast, Errors as NetError, Time } from "@moq/net";
@@ -38,6 +38,7 @@ test("chat expires ten-second history and late readers only see retained message
 });
 
 test("chat rejects non-string window records and propagates track failures", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new Broadcast.Producer();
 	const track = defined(broadcast.createTrack(TRACK, info()));
 	const consumer = Consumer.subscribe(broadcast.consume());

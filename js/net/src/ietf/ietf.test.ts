@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 
 import { ProtocolViolation } from "../error.ts";
 import * as Path from "../path.ts";
@@ -27,6 +29,14 @@ import * as Subscribe from "./subscribe.ts";
 import * as SubscribeNamespace from "./subscribe_namespace.ts";
 import * as Track from "./track.ts";
 import { type IetfVersion, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Helper to create a writable stream that captures written data
 function createTestWritableStream(): { stream: WritableStream<Uint8Array>; written: Uint8Array[] } {

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { Duration, type Installed } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { Duration } from "@moq/clock";
+import { useManualClock } from "../clock.test-util.ts";
 import * as Ietf from "../ietf/index.ts";
 import * as Lite from "../lite/index.ts";
 import { createMockTransportPair, type MockTransport } from "../mock.ts";
@@ -8,6 +8,8 @@ import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { accept } from "./accept.ts";
 import { connect } from "./connect.ts";
+
+const manual = useManualClock();
 
 // Hold FIN acknowledgements after delivering the bytes and FIN to the peer.
 function holdFin(transport: MockTransport) {
@@ -69,7 +71,6 @@ for (const protocol of [Lite.ALPN_07, Ietf.ALPN.DRAFT_18]) {
 				accept({ url, transport: pair.server, publish: source.consume() }),
 			]);
 			const announced = destination.wireRoutes();
-			let installed: Installed | undefined;
 			try {
 				expect((await announced.next())?.kind).toBe("start");
 				fin.enable();
@@ -77,9 +78,7 @@ for (const protocol of [Lite.ALPN_07, Ietf.ALPN.DRAFT_18]) {
 				void pair.server.closed.then(() => {
 					closed = true;
 				});
-				// Only the close's own deadline is armed on the manual clock.
-				const clock = new Manual();
-				if (outcome === "timeout") installed = clock.install();
+				const clock = manual();
 				const closing = server.close();
 				await fin.reached;
 				expect(closed).toBe(false);
@@ -98,7 +97,6 @@ for (const protocol of [Lite.ALPN_07, Ietf.ALPN.DRAFT_18]) {
 				await pair.server.closed;
 				expect(closed).toBe(true);
 			} finally {
-				installed?.close();
 				fin.release();
 				client.abort();
 				server.abort();

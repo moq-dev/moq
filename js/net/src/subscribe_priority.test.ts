@@ -4,7 +4,7 @@
 
 import { expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept, connect, type Session } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import * as Ietf from "./ietf/index.ts";
@@ -20,6 +20,8 @@ import { everyRange, topPolicy } from "./subscription.test-util.ts";
 import { Timescale } from "./time.ts";
 import type { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("test");
@@ -96,8 +98,7 @@ test.each([Lite.ALPN_07, ...Object.values(Ietf.ALPN)])(
 // subscribers leaving while an update is answered must leave only whole messages on the stream:
 // a torn one closes the session as malformed.
 test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a torn message", async (protocol) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const write = Writer.prototype.write;
 	const yielding = spyOn(Writer.prototype, "write").mockImplementation(async function (this: Writer, chunk) {
 		await write.call(this, chunk);
@@ -157,7 +158,6 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 		broadcast.close();
 		client.abort();
 		server.abort();
-		installed.close();
 	}
 });
 

@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Player } from "../player.ts";
@@ -15,6 +16,7 @@ function connection(error?: Error) {
 
 // A lent connection swapped in while the broadcast stays put must still move the notices.
 test("indicators follow a swapped connection while the broadcast is unchanged", async () => {
+	onTestFinished(new Manual().install().close);
 	const refusing = connection(new Error("unauthorized"));
 	const healthy = connection();
 	const active = new Signal(refusing);

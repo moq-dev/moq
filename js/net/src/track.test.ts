@@ -1,9 +1,9 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed, Instant, Wall, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { expect, spyOn, test } from "bun:test";
+import { Duration, Instant, Wall, yieldNow } from "@moq/clock";
 import { race } from "@moq/signals";
 import fc from "fast-check";
 import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { Delivered } from "./delivered.ts";
 import { joinTick } from "./demand.ts";
 import { Runs } from "./drops.ts";
@@ -57,11 +57,7 @@ test("a cached transport tail covers only positions it actually holds", async ()
 	producer.close();
 });
 
-// Clocks a test installed, closed after it in reverse order.
-const installs: Installed[] = [];
-afterEach(() => {
-	for (const installed of installs.splice(0).reverse()) installed.close();
-});
+const manual = useManualClock();
 
 /** Let every pending microtask and timer callback run, so a parked read gets a turn. */
 function settle(): Promise<void> {
@@ -72,9 +68,8 @@ function settle(): Promise<void> {
 // what came due; `advanceTo` also drains what those timers schedule. Both take an absolute time,
 // never a step, so a time behind the clock throws rather than silently leaving it in place.
 function manualTime(initial: number) {
-	const clock = new Manual();
-	const installed = clock.install();
-	installs.push(installed);
+	const clock = manual();
+	const installed = { close() {} };
 	const to = (ms: number) => {
 		const at = Instant.ZERO.saturatingAdd(Duration.millis(ms));
 		if (at.lt(clock.now())) throw new Error(`clock is past ${ms} ms`);
@@ -621,8 +616,7 @@ test("a refresh without an interval is judged by the ratio", () => {
 });
 
 test("a refresh without opting in asks nothing", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("test", {});
 	const subscriber = producer.subscribe();
 	refreshGroup(producer, 0);
@@ -636,8 +630,7 @@ test("a refresh without opting in asks nothing", async () => {
 // newest group is old enough, and otherwise waits until it is, then asks once however many
 // readers asked meanwhile. A group landing first answers it.
 test("an interval defers a refresh until the newest group is old enough", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const interval = Duration.secs(5);
 	const producer = new TrackProducer("test", { refresh: { interval } });
 	const subscriber = producer.subscribe();
@@ -674,8 +667,7 @@ test("an interval defers a refresh until the newest group is old enough", async 
 });
 
 test("a deferred refresh wakes the publisher", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("test", { refresh: { interval: Duration.secs(5) } });
 	const subscriber = producer.subscribe();
 	refreshGroup(producer, 0);
@@ -697,8 +689,7 @@ test("a deferred refresh wakes the publisher", async () => {
 
 // With both, a join must outweigh the ratio, while a refresh needs only the interval.
 test("a refresh skips the ratio when an interval is declared", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("test", { refresh: { ratio: 1, interval: Duration.secs(1) } });
 	const subscriber = producer.subscribe();
 	refreshGroup(producer, 0);
@@ -743,8 +734,7 @@ function intervalTrack(): { producer: TrackProducer; subscriber: ReturnType<Trac
 // A refresh resolves once it is sent: after the interval, when the publisher reads it. Every
 // caller in one interval window shares the one request and resolves with it.
 test("concurrent refreshes resolve once the request is sent", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const { producer, subscriber } = intervalTrack();
 	const first = watch(subscriber.refresh());
 	await clock.advance(Duration.secs(2));
@@ -796,8 +786,7 @@ test("a refresh made right after one is answered still reaches the publisher", a
 // Aborting the last caller's refresh before it is sent withdraws the request, but not one another
 // caller still waits on, one a join also made, or one already sent.
 test("aborting a refresh withdraws an unsent request", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const { producer, subscriber } = intervalTrack();
 	const deferred = new AbortController();
 	const withdrawn = watch(subscriber.refresh({ signal: deferred.signal }));
@@ -845,8 +834,6 @@ test("aborting a refresh withdraws an unsent request", async () => {
 // A refresh resolves without sending anything when there is nothing to send or a group answers it
 // first, and rejects when the track closes first.
 test("a refresh ends with the group or the track", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
 	const plain = new TrackProducer("plain", {});
 	const reader = plain.subscribe();
 	refreshGroup(plain, 0);
@@ -7692,8 +7679,7 @@ test("an ordered lite-07 reader names the gap when it ages out a deferred fill r
 });
 
 test.each(["the range moves", "the feed ends"] as const)("a kept-out fill is withdrawn when %s", async (stop) => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test", {});
 	hooks.poolTrack(unpooled, pool);
@@ -7744,8 +7730,7 @@ test.each(["the range moves", "the feed ends"] as const)("a kept-out fill is wit
 
 // A read that ended once a fill refused its kept-out keys stays ended: polled again, it asks nothing.
 test("a kept-out key a fill refused stays given up once the read ends", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test", {});
 	hooks.poolTrack(unpooled, pool);
@@ -7790,8 +7775,7 @@ test("a kept-out key a fill refused stays given up once the read ends", async ()
 // A forgotten kept-out run spanning a history range and a live join is judged per budget: the live
 // part gone stale is given up, while the history part, which never goes stale, stays asked.
 test("a forgotten kept-out run is judged by each range's budget", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test", {});
 	hooks.poolTrack(unpooled, pool);
@@ -7857,8 +7841,7 @@ test("a forgotten kept-out run is judged by each range's budget", async () => {
 // Rust `a_local_skip_between_held_groups_outlives_its_expiry` covers a live-only track instead,
 // which keeps its skips.
 test("a local skip between held groups outlives its expiry", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test", {});
 	hooks.poolTrack(unpooled, pool);
@@ -7926,8 +7909,7 @@ test("a local skip between held groups outlives its expiry", async () => {
 // rather than wait for good, and ends on the upstream's answer. Mirrors the Rust
 // `a_bounded_read_asks_again_for_a_kept_out_skip_its_track_forgot`.
 test("a bounded read asks again for a kept-out skip its track forgot", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const pool = new Pool({ expiry: Duration.millis(10_000) });
 	const unpooled = new TrackProducer("test", {});
 	hooks.poolTrack(unpooled, pool);
@@ -8133,8 +8115,7 @@ test("disjoint ranges on a proven copy settle at end without waiting on unasked 
 });
 
 test("local group finishAt skips its span while cached and preserves it on eviction", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const pool = new Pool({ expiry: Duration.millis(100) });
 	const producer = new TrackProducer("test", { maxAge: null });
 	hooks.poolTrack(producer, pool);
@@ -8181,8 +8162,7 @@ test("local group finishAt skips its span while cached and preserves it on evict
 });
 
 test("a sparse live track coalesces reported runs and keeps bounded records", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const spacing = 17n;
 	const base = 1_000_003n;
 	const producer = new TrackProducer("sparse", { timescale: Timescale.MILLI, maxAge: null });
@@ -8257,8 +8237,7 @@ function putWhole(producer: TrackProducer, key: bigint, millis: number) {
 // stretch above it is judged by its own, older successor.
 test("a departed late group keeps its stretch of a stalled fill", async () => {
 	for (const when of ["before", "asked", "after"] as const) {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 		hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(15_000) }));
 		hooks.receiveTrack(producer);
@@ -8290,7 +8269,6 @@ test("a departed late group keeps its stretch of a stalled fill", async () => {
 		} finally {
 			requests.close();
 			producer.close();
-			installed.close();
 		}
 	}
 });
@@ -8298,8 +8276,7 @@ test("a departed late group keeps its stretch of a stalled fill", async () => {
 // A read by arrival never raises its key cursor. An old skip must not pin
 // the delivery floor or the fill verdicts above it, even with no max age.
 test("an arrival read holds fill verdicts only within its budget", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	const requests = producer.requests();
@@ -8345,8 +8322,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 // and an arrival read lets go of each refusal once it stops reading those keys, so a stale run per
 // stretch, each one wider than the verdict's budget so it settles nothing, keeps it bounded too.
 test("an arrival read of a handler-less copy holds refusals only within its budget", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	try {
@@ -8373,8 +8349,7 @@ test("an arrival read of a handler-less copy holds refusals only within its budg
 });
 
 test("a late empty group does not reopen fills already past the media budget", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	const requests = producer.requests();
@@ -8458,8 +8433,7 @@ test("an arrival read's fill floor walks to where each key judged alone puts it"
 	);
 	await fc.assert(
 		fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 40 }), async (ops) => {
-			const clock = new Manual();
-			const installed = clock.install();
+			const clock = manual();
 			const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 			hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(3_000) }));
 			hooks.receiveTrack(producer);
@@ -8511,7 +8485,6 @@ test("an arrival read's fill floor walks to where each key judged alone puts it"
 			} finally {
 				requests.close();
 				producer.close();
-				installed.close();
 			}
 		}),
 		{ numRuns: 300 },
@@ -8522,8 +8495,7 @@ test("an arrival read's fill floor walks to where each key judged alone puts it"
 // probe judges them again under unchanged terms: once stale by a successor's old arrival, a key is
 // asked for again by an empty group's arrival below it.
 test("an arrival read judges the keys below a late group again", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	hooks.receiveTrack(producer);
 	const requests = producer.requests();
@@ -8559,8 +8531,7 @@ test("an arrival read judges the keys below a late group again", async () => {
 // above it, restarts the wall clock while the media age is only 190 ms, so the keys below it stay owed
 // after the group above goes stale, as a reader that never folded judges them.
 test("an arrival read keeps the gap below a late empty group it handed out", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	try {
 		putGroup(producer, 0n, 0);
@@ -8587,8 +8558,7 @@ test("an arrival read keeps the gap below a late empty group it handed out", asy
 // A closed reader judges a gap by the arrivals it kept: a group that landed late inside the gap still
 // bounds the keys below it, so a fold under the group above leaves them owed.
 test("a closed reader's fold keeps the keys below a late group it kept the arrival of", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	try {
 		const reader = producer.subscribe(latest(Duration.millis(200)));
@@ -8612,8 +8582,7 @@ test("a closed reader's fold keeps the keys below a late group it kept the arriv
 // A cached group outside the reader's window, ended by its own end at a gap's top, judges no key
 // below it: their wall clock starts at 40 and their media bound is 60. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
 test("a fold keeps the keys below a group outside the window ended at a gap's top", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	try {
 		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 40n }] });
@@ -8641,8 +8610,7 @@ test("a fold keeps the keys below a group outside the window ended at a gap's to
 // frames may start before that end: copies received from past their first frame, never checked
 // against their neighbors. Mirrors the Rust `a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh`.
 test("a fold keeps a group outside the window its own end keeps fresh", async () => {
-	const clock = new Manual();
-	installs.push(clock.install());
+	const clock = manual();
 	const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 	try {
 		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 200n }] });
@@ -8678,8 +8646,7 @@ test("a fold finds the successor of the groups outside the window once", async (
 	const failed = spyOn(hooks, "groupFailed");
 	// How many groups the fold looks at over a gap of `count` groups outside the window.
 	const scans = async (count: bigint) => {
-		const clock = new Manual();
-		const installed = clock.install();
+		const clock = manual();
 		const producer = new TrackProducer("audio", { timescale: Timescale.MILLI, maxAge: null });
 		try {
 			const reader = producer.subscribe({ ranges: [{ start: 0n, end: 0n }, { start: count + 1n }] });
@@ -8702,7 +8669,6 @@ test("a fold finds the successor of the groups outside the window once", async (
 			return looked;
 		} finally {
 			producer.close();
-			installed.close();
 		}
 	};
 	try {
@@ -8756,8 +8722,7 @@ test("a fold writes off only keys stale by their own successor", async () => {
 			fc.constantFrom(150, 400),
 			fc.array(op, { minLength: 40, maxLength: 80 }),
 			async (maxAge, expiry, ops) => {
-				const clock = new Manual();
-				const installed = clock.install();
+				const clock = manual();
 				const producer = new TrackProducer("audio", {
 					timescale: Timescale.MILLI,
 					maxAge: maxAge === null ? null : Duration.millis(maxAge),
@@ -8812,7 +8777,6 @@ test("a fold writes off only keys stale by their own successor", async () => {
 					fold.mockRestore();
 					reader.close();
 					producer.close();
-					installed.close();
 				}
 			},
 		),

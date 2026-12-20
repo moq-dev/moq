@@ -1,11 +1,20 @@
-import { expect, mock, test } from "bun:test";
-import { Duration, Wall, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { Duration, type Installed, Wall, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Echo } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { waitFor } from "./wait-for.test-util.ts";
 import { stubSupport } from "./webcodecs.test-util.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Bun does not run Vite's worklet loader; these tests never create an AudioContext.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));

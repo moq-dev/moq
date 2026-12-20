@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
@@ -7,6 +7,16 @@ import type { Broadcast } from "../broadcast.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Source, type Target } from "./source.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.
@@ -232,8 +242,8 @@ async function quietly(fn: () => Promise<void>): Promise<void> {
 	}
 }
 
-test("reports NotSupportedError when no rendition is supported", () =>
-	quietly(async () => {
+test("reports NotSupportedError when no rendition is supported", () => {
+	return quietly(async () => {
 		const state = broadcast({ mic: config("opus") });
 		answer = () => false;
 		const source = new Source({ broadcast: state.broadcast });
@@ -248,10 +258,11 @@ test("reports NotSupportedError when no rendition is supported", () =>
 		} finally {
 			source.close();
 		}
-	}));
+	});
+});
 
-test("a rejecting probe alone is unsupported", () =>
-	quietly(async () => {
+test("a rejecting probe alone is unsupported", () => {
+	return quietly(async () => {
 		answer = () => {
 			throw new TypeError("probe failed");
 		};
@@ -263,7 +274,8 @@ test("a rejecting probe alone is unsupported", () =>
 		} finally {
 			source.close();
 		}
-	}));
+	});
+});
 
 test("does not wedge the effect when a support probe never settles", async () => {
 	let asked = false;
@@ -384,8 +396,6 @@ test("probes the requested language first and starts audio without waiting for a
 });
 
 test("a channel change stays on the selected language even when its first choice is unsupported", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	answer = ({ codec }) => codec !== "unsupported";
 	const other = config("mp4a.40.2", { lang: "en" });
 	const preferred = config("unsupported", { lang: "es" });
@@ -405,13 +415,10 @@ test("a channel change stays on the selected language even when its first choice
 	} finally {
 		unsubscribe();
 		source.close();
-		installed.close();
 	}
 });
 
 test("an unsupported Spanish AAC track gives way directly to Spanish Opus", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const opus = Promise.withResolvers<boolean>();
 	const calls: string[] = [];
 	answer = ({ codec }) => {
@@ -441,6 +448,5 @@ test("an unsupported Spanish AAC track gives way directly to Spanish Opus", asyn
 	} finally {
 		unsubscribe();
 		source.close();
-		installed.close();
 	}
 });

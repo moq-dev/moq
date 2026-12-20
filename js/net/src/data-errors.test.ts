@@ -1,6 +1,8 @@
 // A malformed Group Stream at one JS hop, or a violation on the track it forwards, ends only that
 // group or track downstream: the session that carries it, and every other broadcast on it, go on.
-import { expect, test } from "bun:test";
+
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
@@ -143,6 +145,7 @@ function malformedTrack(err: unknown) {
 test.each([Lite.ALPN_05, Ietf.ALPN.DRAFT_23])(
 	"%s: a violation on a forwarded track ends only that track downstream",
 	async (protocol) => {
+		onTestFinished(new Manual().install().close);
 		const c = await chain(protocol);
 		try {
 			// A group through the hop proves its copy exists.
@@ -160,6 +163,7 @@ test.each([Lite.ALPN_05, Ietf.ALPN.DRAFT_23])(
 );
 
 test("lite-07: an upstream violation resets only the served datagram track", async () => {
+	onTestFinished(new Manual().install().close);
 	const c = await chain(Lite.ALPN_07);
 	try {
 		await c.badReader.info();

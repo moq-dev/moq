@@ -1,9 +1,9 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { Duration, type Installed, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
+import { Duration, yieldNow } from "@moq/clock";
 import { race, Signal } from "@moq/signals";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { Dropped, NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import type { FillGroups } from "./fill.ts";
@@ -58,17 +58,11 @@ function defer(cleanup: () => void): void {
 	cleanups.push(cleanup);
 }
 
-/** Install `clock` until the test ends, or until the returned handle closes. */
-function install(clock: Manual): Installed {
-	const installed = clock.install();
-	defer(() => installed.close());
-	return installed;
-}
+const useClock = useManualClock();
 
-/** A manual clock, installed until `installed` closes. */
+/** A manual clock installed for the current test. */
 function manual() {
-	const clock = new Manual();
-	return { clock, installed: install(clock) };
+	return { clock: useClock(), installed: { close() {} } };
 }
 
 async function settle() {
@@ -5376,7 +5370,6 @@ for (const [switched, widened] of [
 	[false, false],
 ] as const) {
 	test(`a front's ordered read returns a gap held behind an owed group (switched=${switched} widened=${widened})`, async () => {
-		install(new Manual());
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const b = new BroadcastProducer();
@@ -5445,7 +5438,6 @@ for (const [switched, widened] of [
 // Mirrors the Rust `a_fronts_held_group_waits_for_a_time_start_that_may_place_at_it`.
 for (const placed of [2n, 4n]) {
 	test(`a front's held group waits for a time start that may place at it (placed at ${placed})`, async () => {
-		install(new Manual());
 		const front = new Front();
 		const a = new BroadcastProducer();
 		const ta = defined(a.createTrack("seq", { ...INFO, timescale: Timescale.MILLI }));

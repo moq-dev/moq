@@ -1,7 +1,17 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { Signal } from "@moq/signals";
 import { Device } from "./device.ts";
 import { Microphone } from "./microphone.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Android's Chromium enumerates communication devices (output routes) as audioinput, and lists the
 // earpiece first. The "default" alias carries a groupId of its own, matching nothing.

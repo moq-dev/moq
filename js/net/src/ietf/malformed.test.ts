@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
+import { useManualClock } from "../clock.test-util.ts";
 import { exchangeSetup } from "../connection/handshake.ts";
 import { defined } from "../defined.test-util.ts";
 import { ProtocolViolation, SessionCode, StreamCode, StreamError } from "../error.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream, Writer } from "../stream.ts";
@@ -18,6 +19,8 @@ import { SetupOption, SetupOptions } from "./setup_options.ts";
 import { SubscribeOk } from "./subscribe.ts";
 import { SubscribeNamespace } from "./subscribe_namespace.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 // Malformed control input the draft says ends the session must end it, with the draft's code.
 

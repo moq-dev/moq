@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import type { Handle } from "../auth.ts";
 import type { Pending } from "../auth_session.ts";
 import * as Ietf from "../ietf/index.ts";
@@ -188,6 +189,7 @@ test("sessions sharing an auth handle present each configured token once", async
 });
 
 test("an IETF client presents its token in SETUP", async () => {
+	onTestFinished(new Manual().install().close);
 	const version = Ietf.Version.DRAFT_18;
 	const pair = createMockTransportPair(Ietf.ALPN.DRAFT_18);
 	const token = new TextEncoder().encode("credential");

@@ -1,19 +1,47 @@
 import type { Backend } from "./backend.ts";
 
-// The bun test preload sets `test` while each test runs; `real` is its hostTime() opt-out.
-export const guard: { test?: { real: boolean } } = {};
+// The bun test preload sets `test` while each test runs; `real` is its hostTime() opt-out,
+// and `denied` latches the first blocked read so swallowed errors (such as inside effects) still fail the test.
+export type TestGuard = { real: boolean; denied?: string };
+export const guard: { test?: TestGuard } = {};
+
+function denyHostRead(owner?: TestGuard): void {
+	const test = guard.test;
+	// A read on an object captured during an earlier test does not belong to the test running now.
+	if (!test || test.real || (owner !== undefined && owner !== test)) return;
+	const error = new Error("read from the host clock: install a Manual clock or call hostTime()");
+	// Capture the stack eagerly so rethrowing in afterEach preserves the offending read's call site.
+	test.denied ??= error.stack ?? error.message;
+	throw error;
+}
+
+/** Read the host monotonic clock, attributing any read-guard failure to `owner` when given. */
+export function hostNow(owner?: TestGuard): number {
+	denyHostRead(owner);
+	return readNow();
+}
+
+const readNow = () => performance.now() * 1_000_000;
 
 // DOM-only builds see numeric IDs, while Bun and Node return timer handles.
 function unref(timer: number | { unref(): void }): void {
 	if (typeof timer !== "number") timer.unref();
 }
-
 // The origin is the realm's performance time origin, so DOM timestamps (rAF, events, media
 // callbacks) convert to an instant by unit alone.
 export const host: Backend = {
-	now: () => performance.now() * 1_000_000,
-	wall: () => Date.now(),
-	origin: () => performance.timeOrigin,
+	now: () => {
+		denyHostRead();
+		return readNow();
+	},
+	wall: () => {
+		denyHostRead();
+		return Date.now();
+	},
+	origin: () => {
+		denyHostRead();
+		return performance.timeOrigin;
+	},
 	arm(at, ready, ref) {
 		// A timer fails only the test that armed it, and only while that test runs: one firing
 		// after its test ended didn't make the test wait.
@@ -24,7 +52,7 @@ export const host: Backend = {
 		let active = true;
 		const check = () => {
 			if (!active) return;
-			const left = at - host.now();
+			const left = at - readNow();
 			if (left <= 0) {
 				active = false;
 				ready();

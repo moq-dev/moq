@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration, type Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation } from "../error.ts";
 import { NO_MAX_DELAY } from "../internal.ts";
 import { GRACE, grace } from "../ledger.ts";
@@ -40,6 +41,14 @@ import {
 	type WireRange,
 	withPolicy,
 } from "./subscribe.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 /** A retune of a live join's max alone, at the default policy. */
 const max = (max: number | null): Retune => ({ priority: 0, order: "descending", max });

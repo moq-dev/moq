@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { Duration, Instant, now, sleepUntil, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { type Dispose, type Getter, Signal } from "@moq/signals";
 import type * as broadcast from "./broadcast.ts";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
@@ -30,12 +30,7 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-function manual(): Manual {
-	const clock = new Manual();
-	const installed = clock.install();
-	cleanups.push(() => installed.close());
-	return clock;
-}
+const manual = useManualClock();
 
 /** One publisher's copy of the track `name` in `broadcast` and the groups it is writing. */
 class Copy {

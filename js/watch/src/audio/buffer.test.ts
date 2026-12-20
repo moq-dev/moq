@@ -1,5 +1,5 @@
-import { describe, expect, it } from "bun:test";
-import { Duration, Instant, now, yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import { STRETCH, Sync } from "../sync.ts";
@@ -8,14 +8,22 @@ import { target } from "./latency.ts";
 import type { Init, Message, State } from "./render.ts";
 import { AudioRingBuffer } from "./ring-buffer.ts";
 
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
+
 const HOUR = 60 * 60 * 1000;
 
 // A manual clock moved past the page's origin, where a performance time of zero means none.
 function started(): { close(): void } {
-	const manual = new Manual();
-	const installed = manual.install();
-	manual.jump(Duration.secs(1));
-	return installed;
+	clock.jump(Duration.secs(1));
+	return { close() {} };
 }
 
 // A context that reports its output position as sounding `sounding` now, or nothing until it is set.
@@ -85,8 +93,6 @@ function open(): {
 }
 
 it("unmutes onto a slow output without freezing video or skipping the audio opening", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	clock.jump(Duration.secs(1));
 	const sync = new Sync();
 	const video = sync.track({ target: new Signal(Duration.millis(33)) });
@@ -145,7 +151,6 @@ it("unmutes onto a slow output without freezing video or skipping the audio open
 		channel.port1.close();
 		channel.port2.close();
 		sync.close();
-		installed.close();
 	}
 });
 

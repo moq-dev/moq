@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
-import { Duration, now, yieldNow } from "@moq/clock";
+import { Duration, type Installed, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -19,6 +19,16 @@ import type { Message, State, Terms } from "./render.ts";
 import { AudioRingBuffer } from "./ring-buffer.ts";
 import { Source } from "./source.ts";
 import { Terminal } from "./terminal.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // Bun cannot load the blob-URL worklet import.
 mock.module("./render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
@@ -539,8 +549,6 @@ for (const description of [undefined, "1190"]) {
 }
 
 it("flushes held audio when an unfinished track closes", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const playback = await play(Duration.millis(100), true);
 	try {
 		await playback.play(1);
@@ -556,14 +564,11 @@ it("flushes held audio when an unfinished track closes", async () => {
 		expect(playback.inserted()).toHaveLength(1);
 	} finally {
 		playback.close();
-		installed.close();
 	}
 });
 
 for (const cmaf of [false, true]) {
 	it(`a ${cmaf ? "CMAF" : "legacy"} gap lands the codec outputs still pending before restarting it`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		deferAudioOutput = true;
 		const playback = await play(Duration.millis(100), true, cmaf);
 		try {
@@ -582,7 +587,6 @@ for (const cmaf of [false, true]) {
 			expect(playback.sync.playing.peek()).toBe(true);
 		} finally {
 			playback.close();
-			installed.close();
 		}
 	});
 }
@@ -1234,8 +1238,6 @@ describe("Decoder across a rendition's absence", () => {
 
 	// A publisher that stops cleanly finishes the track instead of declaring an end.
 	it("runs dry into silence at a finished track's end, and ends once the clock reaches it", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		deferAudioOutput = true;
 		const playback = await play(Duration.millis(100));
 		try {
@@ -1279,7 +1281,6 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.stalled()).toBe(true);
 		} finally {
 			playback.close();
-			installed.close();
 		}
 	});
 
@@ -1342,8 +1343,6 @@ describe("Decoder across a rendition's absence", () => {
 	// A finished track past the decoded floor yet short of the delay: decoding stops at the floor, so
 	// startup has to learn of the finish from the subscription, not from the decode loop reaching it.
 	it("starts buffered audio on a finished track past its floor and short of its delay, and ends", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const playback = await play(Duration.millis(1000), true);
 		try {
 			await playback.play(30);
@@ -1358,7 +1357,6 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.ended()).toBe(true);
 		} finally {
 			playback.close();
-			installed.close();
 		}
 	});
 
@@ -1425,8 +1423,6 @@ describe("Decoder across a rendition's absence", () => {
 		codec: { codec: "mp4a.40.2" },
 	})) {
 		it(`keeps compatible PCM and Sync when the ${name} changes on the same identity`, async () => {
-			const clock = new Manual();
-			const installed = clock.install();
 			const playback = await play(Duration.millis(100), true);
 			const reset = spyOn(playback.sync, "reset");
 			try {
@@ -1451,7 +1447,6 @@ describe("Decoder across a rendition's absence", () => {
 				expect(reset).not.toHaveBeenCalled();
 			} finally {
 				playback.close();
-				installed.close();
 			}
 		});
 	}
@@ -1482,8 +1477,6 @@ describe("Decoder across a rendition's absence", () => {
 	}
 
 	it("keeps buffered audio when the replacement has only caught up with the speaker", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play();
@@ -1507,7 +1500,6 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.truncates()).toBe(1);
 		} finally {
 			playback.close();
-			installed.close();
 		}
 	});
 
@@ -1550,8 +1542,6 @@ describe("Decoder across a rendition's absence", () => {
 	});
 
 	it("decodes the outgoing audio held above the ring floor before switching", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const playback = await play(Duration.millis(1000), true);
 		try {
 			const timestamps = await playback.play(50);
@@ -1572,7 +1562,6 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.inserted().slice(0, 46)).toEqual(timestamps.slice(0, 46));
 		} finally {
 			playback.close();
-			installed.close();
 		}
 	});
 
@@ -1605,8 +1594,6 @@ describe("Decoder across a rendition's absence", () => {
 		// A joining subscription's group opens up to its join span behind live, so the replacement's
 		// first frames land behind the outgoing tail, just ahead of the playhead.
 		it(`keeps the outgoing tail when a ${label} switch opens behind it`, async () => {
-			const clock = new Manual();
-			const installed = clock.install();
 			const playback = await play(Duration.millis(100));
 			try {
 				await playback.play(8);
@@ -1623,7 +1610,6 @@ describe("Decoder across a rendition's absence", () => {
 				expect(ring.length).toBe(held);
 			} finally {
 				playback.close();
-				installed.close();
 			}
 		});
 	}
@@ -1631,8 +1617,6 @@ describe("Decoder across a rendition's absence", () => {
 	// A publisher that idled the rendition while nobody watched left its newest group ended, so a
 	// switch back reads that stale end before the frames of the group that resumed it.
 	it("keeps the outgoing tail when a switch back opens with a stale end", async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play(8);
@@ -1650,7 +1634,6 @@ describe("Decoder across a rendition's absence", () => {
 			expect(playback.stalled()).toBe(false);
 		} finally {
 			playback.close();
-			installed.close();
 		}
 	});
 
@@ -2047,9 +2030,8 @@ describe("fatal decoder errors", () => {
 
 // A manual clock installed at `ms`, so arrivals are stamped only as fast as a test advances it.
 function manualAt(ms: number) {
-	const clock = new Manual();
 	clock.jump(Duration.millis(ms));
-	return { advance: (by: number) => clock.advance(Duration.millis(by)), installed: clock.install() };
+	return { advance: (by: number) => clock.advance(Duration.millis(by)), installed: { close() {} } };
 }
 
 // A legacy container frame: the media timestamp, then one payload byte.
@@ -2452,8 +2434,6 @@ describe("Decoder across a rename or a pause", () => {
 });
 
 it("keeps audio's opening buffered while an enabled video track fills", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const playback = await play(Duration.millis(100), true);
 	const video = new Signal<{ start: Duration; end: Duration } | null>(null);
 	const remove = playback.sync.track({ target: new Signal(Duration.millis(100)), startup: video });
@@ -2473,13 +2453,10 @@ it("keeps audio's opening buffered while an enabled video track fills", async ()
 	} finally {
 		remove.close();
 		playback.close();
-		installed.close();
 	}
 });
 
 it("starts above the decoded audio floor without expanding PCM storage", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const playback = await play(Duration.millis(1000), true);
 	const video = new Signal<{ start: Duration; end: Duration } | null>(null);
 	const remove = playback.sync.track({ target: new Signal(Duration.millis(1000)), startup: video });
@@ -2501,13 +2478,10 @@ it("starts above the decoded audio floor without expanding PCM storage", async (
 	} finally {
 		remove.close();
 		playback.close();
-		installed.close();
 	}
 });
 
 it("waits for video support before allowing audio-only startup", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const playback = await play(Duration.millis(100), true);
 	let resolve!: (supported: boolean) => void;
 	using _decoder = stubSupport({
@@ -2549,14 +2523,11 @@ it("waits for video support before allowing audio-only startup", async () => {
 		video.close();
 		source.close();
 		playback.close();
-		installed.close();
 	}
 });
 
 for (const cmaf of [false, true]) {
 	it(`a ${cmaf ? "CMAF" : "legacy"} hole re-primes the codec while keeping PCM and the clock`, async () => {
-		const clock = new Manual();
-		const installed = clock.install();
 		const playback = await play(Duration.millis(100), true, cmaf);
 		const reset = spyOn(playback.sync, "reset");
 		const video = playback.sync.track({ target: new Signal<Duration | undefined>(undefined) });
@@ -2593,7 +2564,6 @@ for (const cmaf of [false, true]) {
 			expect(await parked).toBe(true);
 		} finally {
 			playback.close();
-			installed.close();
 		}
 	});
 }
@@ -2691,8 +2661,6 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 });
 
 it.each([false, true])("releases shared startup across a hole in queued audio (CMAF=%s)", async (cmaf) => {
-	const clock = new Manual();
-	const installed = clock.install();
 	const playback = await play(Duration.millis(1500), true, cmaf);
 	const video = new Signal<{ start: Duration; end: Duration } | null>({
 		start: Duration.millis(20),
@@ -2727,7 +2695,6 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 	} finally {
 		remove.close();
 		playback.close();
-		installed.close();
 	}
 });
 

@@ -1,4 +1,5 @@
-import { beforeEach, expect, spyOn, test } from "bun:test";
+import { beforeEach, expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Group, Errors as NetError, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
@@ -39,6 +40,7 @@ test("a record JSON cannot represent is rejected", () => {
 // A record the encoder rejects must not have published a group first: a live consumer would advance
 // into it and wait there even though nothing was ever appended.
 test("a rejected record ends the track without opening a group", async () => {
+	onTestFinished(new Manual().install().close);
 	const track = new Track.Producer("test", {});
 	const subscriber = track.subscribe().ordered();
 	const producer = new Producer<unknown>({ track });
@@ -53,6 +55,7 @@ test("a rejected record ends the track without opening a group", async () => {
 });
 
 test("a failed write on the very first record still ends the track", async () => {
+	onTestFinished(new Manual().install().close);
 	// The first append opens group 0 and then fails its write, which is as terminal as any later
 	// one: the group is live, so leaving the track writable would let a second group present the
 	// missing record as a complete log, and leave a consumer waiting in the empty group 0.

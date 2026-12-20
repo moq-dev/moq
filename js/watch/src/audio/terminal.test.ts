@@ -1,5 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
@@ -436,6 +437,7 @@ async function firstPacket(before: boolean): Promise<DecodedSpan> {
 // pre-skip, so the audio plays from its first sample. One joining mid-stream still trims the warmup
 // its decoder converges over.
 test("a viewer subscribed before the first packet plays it whole, a mid-stream join trims the warmup", async () => {
+	onTestFinished(new Manual().install().close);
 	expect(await firstPacket(true)).toEqual({ timestamp: START, frameOffset: PRE_SKIP, frames: 960 - PRE_SKIP });
 	expect((await firstPacket(false)).frames).toBe(0);
 });

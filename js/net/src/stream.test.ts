@@ -1,6 +1,7 @@
 import { heapStats } from "bun:jsc";
-import { expect, spyOn, test } from "bun:test";
-import { yieldNow } from "@moq/clock";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { type Installed, yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import {
 	FrameTooLarge,
 	GroupTooLarge,
@@ -19,6 +20,14 @@ import { acceptBudget, type Cursor, Reader, Readers, Stream, type StreamVersion,
 import { TimeoutError } from "./util/timeout.ts";
 import { U64 } from "./util/u64.ts";
 import { Budget } from "./util/yield.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // The generic tests below read and write QUIC varints on the moq-lite stream code registry.
 const QUIC = Lite.DRAFT_06;

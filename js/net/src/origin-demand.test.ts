@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Producer as Broadcast } from "./broadcast.ts";
 import { StreamCode } from "./error.ts";
 import { randomHop } from "./hop.ts";
@@ -22,6 +23,7 @@ const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 const path = Path.from("room/video");
 
 test.each(["lite", "ietf", "track"] as const)("%s cancellation withdraws unanswered origin requests", async (kind) => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair();
 	const origin = new Producer();
 	const dynamic = origin.claim(Path.from("room"));
@@ -96,6 +98,7 @@ test.each(["lite", "ietf", "track"] as const)("%s cancellation withdraws unanswe
 });
 
 test("a cancelled lite subscribe leaves the held request unwanted", async () => {
+	onTestFinished(new Manual().install().close);
 	const pair = createMockTransportPair();
 	const origin = new Producer();
 	const claim = origin.claim(Path.from("room"));

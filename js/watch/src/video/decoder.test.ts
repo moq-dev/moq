@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
-import { Duration, Instant, now, yieldNow } from "@moq/clock";
+import { Duration, type Installed, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
@@ -16,6 +16,16 @@ import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
 import { Decoder } from "./decoder.ts";
 import { Source } from "./source.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 function config(fields: Record<string, unknown>): Catalog.VideoConfig {
 	return Catalog.VideoConfigSchema.parse({
@@ -185,13 +195,11 @@ type Read = Container.Read;
 
 // A manual clock installed at `ms`, so parked sleeps only wake when a test advances it.
 function manualAt(ms: number) {
-	const clock = new Manual();
 	clock.jump(Duration.millis(ms));
-	const installed = clock.install();
 	return {
 		advance: (by: number) => clock.advance(Duration.millis(by)),
-		installed,
-		[Symbol.dispose]: installed.close,
+		installed: { close() {} },
+		[Symbol.dispose]() {},
 	};
 }
 function sample(group: bigint, timestamp: number, keyframe = true): Read {

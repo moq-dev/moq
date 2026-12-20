@@ -1,5 +1,6 @@
-import { afterAll, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { FakeElement, Registry, stubGlobals } from "@moq/common/test";
 import { FakeConnection } from "../../net/src/connection/fake.test-util.ts";
 
@@ -59,6 +60,7 @@ test("only an explicit DVR mode starts in history", () => {
 });
 
 test("a lent connection suspends the element's own and is followed, never configured or closed", async () => {
+	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");
 	const el = new MoqWatch();
 	const own = el.connection;
@@ -122,6 +124,7 @@ test("a lent connection suspends the element's own and is followed, never config
 });
 
 test("one lent connection drives several elements, and closing one leaves it to the rest", async () => {
+	onTestFinished(new Manual().install().close);
 	const { default: MoqWatch } = await import("./element.ts");
 	using shared = new FakeConnection();
 	const a = new MoqWatch();

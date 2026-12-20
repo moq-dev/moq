@@ -1,4 +1,5 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import { Broadcast } from "../broadcast.ts";
 
 // Capture pulls the worker in as an inlined blob URL, which the bun test loader can't resolve. Stub
@@ -14,6 +15,7 @@ async function settle(times = 5): Promise<void> {
 }
 
 test("an encoder registers its rendition on the broadcast", async () => {
+	onTestFinished(new Manual().install().close);
 	const broadcast = new Broadcast({ enabled: true });
 	const encoder = new Encoder("video/hd", { broadcast });
 	await settle();

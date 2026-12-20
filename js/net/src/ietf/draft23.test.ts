@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { ProtocolViolation } from "../error.ts";
 import * as Path from "../path.ts";
 import { Cursor, Reader, Writer } from "../stream.ts";
@@ -13,6 +15,14 @@ import { Setup } from "./setup.ts";
 import { Subscribe, SubscribeUpdate } from "./subscribe.ts";
 import { SubscribeNamespaceEntry } from "./subscribe_namespace.ts";
 import { type IetfVersion, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const OLD = [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22] as const;
 const NEW = Version.DRAFT_23;

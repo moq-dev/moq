@@ -6,11 +6,12 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { Duration, Elapsed, timeout } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import * as cache from "../cache.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { StreamCode, toStreamCode } from "../error.ts";
 import { holeError, hooks, type Recv, staleHole } from "../internal.ts";
-import { createMockTransportPair, manual } from "../mock.ts";
+import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import type { Reader } from "../stream.ts";
@@ -20,6 +21,8 @@ import type { Subscription, Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
 import { SubscribeDrop, SubscribeOld, SubscribeSkip, SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
 import { ALPN_06, ALPN_07, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");

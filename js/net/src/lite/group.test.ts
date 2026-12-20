@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { Installed } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError } from "../error.ts";
 import { Encoder } from "../flate/encoder.ts";
 import { Producer } from "../group.ts";
@@ -11,6 +13,14 @@ import * as Varint from "../varint.ts";
 import { frameDecoder, Group, readFrames, type WireFrame } from "./group.ts";
 import { frameHeader } from "./publisher.ts";
 import { hasLengthFirst, Version } from "./version.ts";
+
+let installed: Installed;
+beforeEach(() => {
+	installed = new Manual().install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 const SCALE = 1000;
 

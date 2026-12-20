@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
+import { useManualClock } from "../clock.test-util.ts";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { fromTransport, ProtocolViolation, StreamCode, type StreamError } from "../error.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, manual, textFrame } from "../mock.ts";
+import { createMockTransportPair, textFrame } from "../mock.ts";
 import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
@@ -17,6 +18,8 @@ import { Fetch } from "./fetch.ts";
 import { StreamId } from "./stream.ts";
 import { Subscribe } from "./subscribe.ts";
 import { ALPN_05, ALPN_06, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 async function encode(version: Version, fetch: Fetch): Promise<Uint8Array> {
 	const written: Uint8Array[] = [];

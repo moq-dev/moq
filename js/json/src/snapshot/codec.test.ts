@@ -1,4 +1,5 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import * as z from "zod/mini";
 import { DuplicateKey, MissingSnapshot } from "../error.ts";
 import { key, resetKeys } from "../key.test-util.ts";
@@ -324,6 +325,7 @@ test("the decoder does not expose its live reconstruction", () => {
 // no longer exists. A later update has to surface the closed track rather than a delta with nowhere
 // to put it. (Mirrors the Rust `update_after_finish_errors_instead_of_panicking`.)
 test("update after finish reports the closed track", async () => {
+	onTestFinished(new Manual().install().close);
 	const { Track } = await import("@moq/net");
 	const { Producer } = await import("./producer.ts");
 

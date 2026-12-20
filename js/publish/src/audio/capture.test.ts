@@ -1,11 +1,21 @@
-import { expect, mock, spyOn, test } from "bun:test";
-import { Duration, wall } from "@moq/clock";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { Duration, type Installed, wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
 import { Order } from "../order.ts";
 import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 // The capture pulls its processor in as a `?worklet` blob URL, which the bun test loader can't
 // resolve. Stub it so the module imports; the value is only ever passed to our fake addModule.
@@ -372,8 +382,6 @@ function installGatedWebAudio(addModule: () => Promise<void> = () => Promise.res
 // format and with it the audio catalog never appeared, even after the user clicked.
 test("captures once a gesture resumes a context built before one", async () => {
 	// On a manual clock, so no host pause between reads can move the stamp.
-	const clock = new Manual();
-	const installed = clock.install();
 	try {
 		using webaudio = installGatedWebAudio();
 
@@ -412,7 +420,6 @@ test("captures once a gesture resumes a context built before one", async () => {
 		capture.close();
 		await settle();
 	} finally {
-		installed.close();
 	}
 });
 
@@ -733,8 +740,6 @@ test("a failed encoder stays failed until the capture source changes", async () 
 // backlog as it arrives.
 test("microphone audio takes the media clock's suspend jumps", async () => {
 	// On a manual clock, so the sleep is the only time that passes between the reads.
-	const clock = new Manual();
-	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
@@ -770,7 +775,6 @@ test("microphone audio takes the media clock's suspend jumps", async () => {
 		effect.close();
 		capture.close();
 		await settle();
-		installed.close();
 		// The suspend left the media timeline an hour ahead, and the next Manual clock has the same
 		// origin, so it would continue it: a read on the host clock's own origin starts a new one.
 		MediaClock.now();
@@ -781,8 +785,6 @@ test("microphone audio takes the media clock's suspend jumps", async () => {
 // carries when it was rendered, so the backlog keeps its timeline: neither re-anchored as time no
 // sample covers, nor dropped as audio that ran ahead.
 test("a stalled page keeps the microphone's timeline", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
@@ -822,7 +824,6 @@ test("a stalled page keeps the microphone's timeline", async () => {
 		effect.close();
 		capture.close();
 		await settle();
-		installed.close();
 	}
 });
 
@@ -830,8 +831,6 @@ test("a stalled page keeps the microphone's timeline", async () => {
 // rendered from the moment the host woke, so the timeline takes the jump on the first quantum
 // rendered after the sleep, not on whichever reaches the page first.
 test("a page stalled past a suspend takes the jump where the audio thread woke", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
 	using webaudio = installGatedWebAudio();
 	webaudio.gesture();
 	const capture = new Capture({ enabled: true, source: new Signal(fakeSource()) as never });
@@ -880,7 +879,6 @@ test("a page stalled past a suspend takes the jump where the audio thread woke",
 		effect.close();
 		capture.close();
 		await settle();
-		installed.close();
 		// The suspend left the media timeline an hour ahead, and the next Manual clock has the same
 		// origin, so it would continue it: a read on the host clock's own origin starts a new one.
 		MediaClock.now();

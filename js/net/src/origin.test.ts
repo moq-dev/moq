@@ -1,5 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import { getter, Once, race, Signal } from "@moq/signals";
 import fc from "fast-check";
 import { announcedView } from "./announced.test-util";
@@ -67,6 +68,7 @@ for (const via of ["direct", "request", "follow"] as const) {
 	test.each([new Error("publisher aborted"), new StreamError(StreamCode.FrameTooLarge)])(
 		`a ${via} group's pending frame read receives its track's abort: %s`,
 		async (cause) => {
+			onTestFinished(new Manual().install().close);
 			const origin = new Producer();
 			const path = Path.from("live");
 			const broadcast = publish(origin, path);
@@ -248,6 +250,7 @@ test("a covering listing shows a broadcast that shadows a broader claim", async 
 });
 
 test("a published broadcast resolves by path", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 
@@ -309,6 +312,7 @@ test("a stale broadcast closing does not unpublish a republished path", async ()
 });
 
 test("a superseded broadcast closes, and its subscribers keep reading", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -522,6 +526,7 @@ test("announced keeps a broader covering route at its prefix", async () => {
 });
 
 test("a local publish shadows a remote entry", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -650,6 +655,7 @@ test("a request closed and retaken in the same tick keeps its answer", async () 
 });
 
 test("disposing the newest remote route promotes the fallback", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("redundant");
@@ -1169,6 +1175,7 @@ test("closing an exact route closes its broadcast", () => {
 });
 
 test("a request prefers a cheaper received route over an announced local broadcast", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1211,6 +1218,7 @@ test("a request prefers a cheaper received route over an announced local broadca
 });
 
 test.each([0n, 1n])("an announced local broadcast shadows a cheaper broader claim of epoch %s", async (epoch) => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1238,6 +1246,7 @@ test.each([0n, 1n])("an announced local broadcast shadows a cheaper broader clai
 });
 
 test("a broader claim shown at a path never supersedes the local broadcast against an exact route", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1320,6 +1329,7 @@ test("the cheapest received route competes with the local broadcast, not the new
 });
 
 test("a handle serves a request under live", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const handle = origin.claim(Path.from("live"));
@@ -1367,6 +1377,7 @@ test("an originated route serves held content a session delivered", async () => 
 });
 
 test("a received route still serves a broadcast a session delivered", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("room");
 	const upstream = new BroadcastProducer();
@@ -1399,6 +1410,7 @@ test("a re-priced route is delivered as an update", async () => {
 });
 
 test("an accepted dynamic broadcast is retired when it closes, and its handle resumes", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const handle = origin.claim(Path.from("live"));
 	const path = Path.from("live/cam");
@@ -1567,6 +1579,7 @@ test("a rejected request is not asked of the same route again", async () => {
 // A relay migration lands the replacement session's route next to the draining one's. Under
 // one identity the request must hand over to it, not drop to nothing while the new session answers.
 test("an outranked route keeps serving until its replacement answers", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("migrating");
@@ -1684,6 +1697,7 @@ test("a request on a replaced identity ends once its source goes", async () => {
 test.each(["remote", "local"] as const)(
 	"a request on a replaced identity fails over to its %s replica",
 	async (kind) => {
+		onTestFinished(new Manual().install().close);
 		const origin = new Producer();
 		const consumer = origin.consume();
 		const path = Path.from("replicated");
@@ -1743,6 +1757,7 @@ test.each(["remote", "local"] as const)(
 // A claim filed at nested exact paths shares one server across its filings, so a failover held
 // on one filing keeps the request the claim's handler is asked, though another filing covers it too.
 test("a request on a replaced identity fails over to its exact claim", async () => {
+	onTestFinished(new Manual().install().close);
 	for (const at of ["", "room"]) {
 		const origin = new Producer();
 		const consumer = origin.consume();
@@ -2922,6 +2937,7 @@ test("broadcast handles carry the path they were created or requested at", async
 });
 
 test("a higher epoch of a dynamic route supersedes a cheaper local broadcast of its identity", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("camera");
 	const identity = Identity.random();
@@ -2944,6 +2960,7 @@ test("a higher epoch of a dynamic route supersedes a cheaper local broadcast of 
 });
 
 test("a higher epoch that is not the best route still supersedes a local broadcast", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("camera");
 	const stale = Identity.random();
@@ -3101,6 +3118,7 @@ for (const superseding of [false, true]) {
 // resolves to the identity a covering announcement presents for its path, or is refused when that
 // is a broadcast above it.
 test("a request resolves to the identity its covering announcement presents", async () => {
+	onTestFinished(new Manual().install().close);
 	const root = Path.from("a/b/c");
 	const prefixes = [Path.empty(), Path.from("a"), Path.from("a/b"), root];
 	const identities = [Identity.random(), Identity.random()];
@@ -3563,6 +3581,7 @@ test("a resolution matches its route incarnation", async () => {
 });
 
 test("demand held across an identity change asks again, unless it named the old identity", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("live/cam");
@@ -3613,6 +3632,7 @@ test("a demand refused across an identity change does not lose the carried deman
 });
 
 test("demand held across an identity round trip still asks again", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const path = Path.from("live/cam");
 	const handle = origin.claim(Path.from("live"), { identity: { id: IDENTITY, epoch: 0n } });
@@ -3741,6 +3761,7 @@ test.each([
 	["named", IDENTITY],
 	["minted", undefined],
 ])("an identity update from a %s one restarts the claim, while a re-price keeps every handle", async (_, named) => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const prefix = Path.from("live");
 	const path = Path.from("live/cam");
@@ -3877,6 +3898,7 @@ test("an unread resolved request retains its broadcast until its last handle clo
 });
 
 test("an update does not override route selection: another claim at the identity keeps it", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const prefix = Path.from("live");
 	const path = Path.from("live/cam");
@@ -4123,6 +4145,7 @@ test("a `*` is refused everywhere a path is named", async () => {
 });
 
 test("a minted lite-07 claim uses a logical front and recovers after unroutable on a table move", async () => {
+	onTestFinished(new Manual().install().close);
 	const origin = new Producer();
 	const upstream = new BroadcastProducer();
 	const path = Path.from("room/live");

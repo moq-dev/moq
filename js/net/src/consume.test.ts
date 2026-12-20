@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import fc from "fast-check";
 import { Producer } from "./broadcast.ts";
 import { BroadcastCache } from "./consume.ts";
@@ -12,6 +13,7 @@ import { SessionBroadcast } from "./mock.ts";
 import * as Path from "./path.ts";
 
 test("cache identity follows the serving announcement, preserving held tracks", async () => {
+	onTestFinished(new Manual().install().close);
 	const cache = new BroadcastCache();
 	const pool = Path.from("pool");
 	const job = Path.from("pool/job");

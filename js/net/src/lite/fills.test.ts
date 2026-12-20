@@ -1,14 +1,15 @@
 // The rules a lite-07 copy's `RangeFills` settles its fills by. Mirrors the tests in the Rust
 // `lite/subscriber/fills.rs`.
+
 import { expect, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { defined } from "../defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "../error.ts";
 import { hooks, type Run } from "../internal.ts";
 import { GRACE, MAX_RUNS } from "../ledger.ts";
-import { manual } from "../mock.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timestamp } from "../time.ts";
@@ -25,6 +26,8 @@ import {
 	stale,
 } from "./fills.ts";
 import { Version } from "./version.ts";
+
+const manual = useManualClock();
 
 test("recovery FIN preserves an OLD the proven tail forgot", () => {
 	const tail = new Tail({ proven: true });

@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
+import { Manual } from "@moq/clock/test";
 import fc from "fast-check";
 import { Computed, Derived, Effect, Once, race, Signal } from "./index.ts";
 
@@ -352,6 +353,7 @@ test("Once settles exactly once and losing races stay settled", async () => {
 });
 
 test("stale async cleanup, reentrant close and queued reruns", async () => {
+	onTestFinished(new Manual().install().close);
 	await fc.assert(
 		fc.asyncProperty(
 			fc.constantFrom("cleanup", "pending", "resumed", "rerun"),

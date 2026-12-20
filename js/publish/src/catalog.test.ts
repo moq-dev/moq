@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Duration, type Installed, Wall } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
@@ -7,6 +7,16 @@ import { Time, Track } from "@moq/net";
 import { Effect } from "@moq/signals";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
 import { identity } from "./publication.ts";
+
+let clock: Manual;
+let installed: Installed;
+beforeEach(() => {
+	clock = new Manual();
+	installed = clock.install();
+});
+afterEach(() => {
+	installed.close();
+});
 
 test("catalog producer seeds subscribers and fans out edits", async () => {
 	const catalog = new CatalogProducer();
@@ -146,9 +156,7 @@ test("catalog producer publishes every update as a snapshot group", async () => 
 });
 
 test("catalog producer advertises the page clock from the first snapshot", async () => {
-	const clock = new Manual();
 	clock.jump(Duration.millis(5000));
-	const installed = clock.install();
 	const catalog = new CatalogProducer();
 
 	const effect = new Effect();
@@ -176,32 +184,25 @@ test("catalog producer advertises the page clock from the first snapshot", async
 	expect(second.sync?.clock).toEqual(mapping);
 
 	effect.close();
-	installed.close();
 });
 
 test("catalog producer omits the clock when the page's wall clock is unset", async () => {
 	// A device booted before it synced its clock: the page began in 1970.
-	const clock = new Manual();
 	clock.stepWall(Wall.unixMillis(86_400_000));
-	const installed = clock.install();
-	try {
-		const catalog = new CatalogProducer();
-		catalog.mutate((c) => {
-			c.video = { renditions: {} };
-		});
+	const catalog = new CatalogProducer();
+	catalog.mutate((c) => {
+		c.video = { renditions: {} };
+	});
 
-		const effect = new Effect();
-		const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
-		serveCatalog(catalog, track, effect);
-		const subscriber = track.subscribe().ordered();
-		const group = await subscriber.nextGroup();
-		expect(
-			await group?.readFrame().then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload))),
-		).toEqual({ video: { renditions: {} } });
-		effect.close();
-	} finally {
-		installed.close();
-	}
+	const effect = new Effect();
+	const track = new Track.Producer("catalog.json", { timescale: Time.Timescale.MILLI });
+	serveCatalog(catalog, track, effect);
+	const subscriber = track.subscribe().ordered();
+	const group = await subscriber.nextGroup();
+	expect(
+		await group?.readFrame().then((frame) => frame && JSON.parse(new TextDecoder().decode(frame.payload))),
+	).toEqual({ video: { renditions: {} } });
+	effect.close();
 });
 
 test("a reconnecting subscriber is seeded with the full current catalog", async () => {
@@ -362,17 +363,12 @@ for (const section of ["json", "binary"] as const) {
 }
 
 describe("estimate publication window", () => {
-	let clock = new Manual();
-	let installed: Installed | undefined;
 	const scopes: Effect[] = [];
 	const advance = (ms: number) => clock.advance(Duration.millis(ms));
 	afterEach(() => {
 		for (const scope of scopes.splice(0)) scope.close();
-		installed?.close();
 	});
 	function fixture() {
-		clock = new Manual();
-		installed = clock.install();
 		const producer = new CatalogProducer();
 		producer.mutate((catalog) => {
 			catalog.video = { renditions: { v: { codec: "avc1.640028", container: { kind: "legacy" } } } };

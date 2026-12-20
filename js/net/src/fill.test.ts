@@ -3,6 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Once } from "@moq/signals";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
+import { useManualClock } from "./clock.test-util.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
@@ -11,7 +12,7 @@ import { checkFlight } from "./flight.test-util.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
-import { createMockTransportPair, manual, settlesWithin } from "./mock.ts";
+import { createMockTransportPair, settlesWithin } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
@@ -25,6 +26,8 @@ import {
 	Producer as TrackProducer,
 } from "./track.ts";
 import { wireOf } from "./wire.ts";
+
+const manual = useManualClock();
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

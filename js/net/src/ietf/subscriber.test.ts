@@ -1,14 +1,14 @@
 import { expect, jest, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
-import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
 import { AuthSession, Handle } from "../auth_session.ts";
+import { useManualClock } from "../clock.test-util.ts";
 import { Held } from "../connection/tokens.ts";
 import { ProtocolViolation, SessionCode, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
-import { createMockTransportPair, frameText, manual, settlesWithin } from "../mock.ts";
+import { createMockTransportPair, frameText, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { encodeVarint, Reader, Stream } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
@@ -33,6 +33,8 @@ import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDon
 import { Subscriber } from "./subscriber.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
+
+const manual = useManualClock();
 
 const VERSION = Version.DRAFT_18;
 /** Every draft, for behavior that must not depend on the draft. */
@@ -1164,8 +1166,7 @@ test.each([
 });
 
 test.each(["acceptance", "refusal"])("returning demand preserves pending setup until %s", async (outcome) => {
-	const clock = new Manual();
-	const installed = clock.install();
+	const clock = manual();
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const session = new NativeSession(pair.server, VERSION, true);
 	const subscriber = new Subscriber({ session });
@@ -1214,7 +1215,6 @@ test.each(["acceptance", "refusal"])("returning demand preserves pending setup u
 		returned?.close();
 		broadcast.close();
 		session.close();
-		installed.close();
 	});
 	const peer = await nextStream(pair.client);
 	expect(await peer.reader.u53()).toBe(Subscribe.id);
