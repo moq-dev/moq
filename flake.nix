@@ -1,8 +1,8 @@
 {
   description = "MoQ - Media over QUIC";
 
-  # nix.moq.dev caches the default branch's dev shells, along with moq-relay
-  # and moq on x86 Linux, with a 14-day expiry:
+  # nix.moq.dev caches the default branch's dev shells, along with moq-relay,
+  # moq, moq-boy and moq-shaper on x86_64 and aarch64 Linux, with a 14-day expiry:
   #   nix run github:moq-dev/moq#moq-relay --accept-flake-config
   # Release Nix retains tagged packages permanently once a release cut
   # carries that workflow from main; earlier tags still build from source.

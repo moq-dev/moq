@@ -1,6 +1,7 @@
 // Cache publishes the Smoke pins on every push; Cache warm publishes the dev shells only when their inputs change.
 import { expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 type Job = { needs?: unknown; strategy?: { matrix: { runner: string[] } } };
 
@@ -9,10 +10,21 @@ const cache = await read("cache");
 const warm = await read("cache-warm");
 
 test("every push to main builds the runtime closures Smoke pins", () => {
-	// `just gh cache-rev` takes the newest successful Cache run as one whose runtime closures are published.
 	expect(Object.keys(cache.jobs)).toEqual(["runtime"]);
 	expect(cache.on.push.paths).toBeUndefined();
 	expect(cache.on.workflow_dispatch).toBeDefined();
+	const job = cache.jobs.runtime as Job & { concurrency: unknown; "runs-on": string };
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression.
+	expect(job["runs-on"]).toBe("${{ matrix.runner }}");
+	expect(job.strategy).toEqual({
+		"fail-fast": false,
+		matrix: { runner: ["ubuntu-24.04", "ubuntu-24.04-arm"] },
+	});
+	expect(job.concurrency).toEqual({
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: a GitHub Actions expression.
+		group: "cache-runtime-${{ matrix.runner }}-${{ github.ref }}",
+		"cancel-in-progress": false,
+	});
 });
 
 test("the dev shells warm only for their inputs, one pending run per runner", () => {
@@ -33,7 +45,7 @@ test("the dev shells warm only for their inputs, one pending run per runner", ()
 	expect(warm.on.push.paths).toContain(".github/workflows/cache-warm.yml");
 });
 
-test("the Linux benchmark runner is published and kept live with the dev shells", () => {
+function publish(scriptName: string, system: string) {
 	// Give each requested package a separate output link as nix build does.
 	const script = `
 		nix() {
@@ -52,28 +64,75 @@ test("the Linux benchmark runner is published and kept live with the dev shells"
 			esac
 		}
 		just() {
+			if [[ $3 == roots || $3 == refresh ]]; then echo "$3 $6"; fi
 			for path in "$@"; do
 				if [[ -L $path ]]; then echo "$3 $(readlink "$path")"; fi
 			done
 		}
-		source sh/gh/cache.sh
+		source "sh/gh/$SCRIPT.sh"
 	`;
+
+	const result = Bun.spawnSync(["bash", "-c", script], {
+		env: {
+			PATH: process.env.PATH,
+			SCRIPT: scriptName,
+			SYSTEM: system,
+			GITHUB_SHA: "test",
+			NIX_SIGNING_KEY: "test",
+			AWS_ACCESS_KEY_ID: "test",
+			AWS_SECRET_ACCESS_KEY: "test",
+		},
+	});
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	return result.stdout.toString().trim().split("\n");
+}
+
+test("each Linux runtime publishes and refreshes its own packages and dependencies", () => {
+	for (const system of ["x86_64-linux", "aarch64-linux"]) {
+		const lines = publish("cache-runtime", system);
+		expect(lines).toContain(`roots runtime-${system}`);
+		expect(lines).toContain(`refresh runtime-${system}`);
+		for (const action of ["push", "roots"]) {
+			for (const pkg of ["moq-relay", "moq", "moq-boy", "moq-shaper"]) {
+				expect(lines).toContain(`${action} .#${pkg}`);
+				expect(lines).toContain(`${action} .#${pkg}.deps`);
+			}
+		}
+	}
+});
+
+test("the Linux benchmark runner is published and kept live with the dev shells", () => {
 	for (const system of ["x86_64-linux", "aarch64-linux", "aarch64-darwin"]) {
-		const result = Bun.spawnSync(["bash", "-c", script], {
-			env: {
-				PATH: process.env.PATH,
-				SYSTEM: system,
-				GITHUB_SHA: "test",
-				NIX_SIGNING_KEY: "test",
-				AWS_ACCESS_KEY_ID: "test",
-				AWS_SECRET_ACCESS_KEY: "test",
-			},
-		});
-		expect(result.exitCode, result.stderr.toString()).toBe(0);
-		const lines = result.stdout.toString().trim().split("\n");
+		const lines = publish("cache", system);
+		expect(lines).toContain(`refresh dev-${system}`);
 		for (const action of ["push", "roots"]) {
 			expect(lines).toContain(`${action} .#moq-libav`);
 			expect(lines.includes(`${action} .#swole`), system).toBe(system.endsWith("-linux"));
 		}
+	}
+});
+
+test("Smoke pins the newest successful x86 upload even when ARM fails", () => {
+	const dir = mkdtempSync(`${tmpdir()}/cache-rev-`);
+	try {
+		writeFileSync(
+			`${dir}/gh`,
+			`#!/usr/bin/env bash
+set -euo pipefail
+case "$2" in
+	*/workflows/cache.yml/runs?"branch=main&event=push&"*page=1)
+		echo '{"workflow_runs":[{"id":3,"head_sha":"new"},{"id":2,"head_sha":"pin"},{"id":1,"head_sha":"old"}]}' ;;
+	*/runs/3/jobs) echo '{"jobs":[{"name":"Runtime (ubuntu-24.04-arm)","conclusion":"success"}]}' ;;
+	*/runs/2/jobs) echo '{"jobs":[{"name":"Runtime (ubuntu-24.04)","conclusion":"success"},{"name":"Runtime (ubuntu-24.04-arm)","conclusion":"failure"}]}' ;;
+	*) exit 1 ;;
+esac | jq -r "$4"
+`,
+		);
+		chmodSync(`${dir}/gh`, 0o755);
+		const result = Bun.spawnSync(["just", "gh", "cache-rev"], { env: { PATH: `${dir}:${process.env.PATH}` } });
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(result.stdout.toString()).toBe("pin\n");
+	} finally {
+		rmSync(dir, { recursive: true });
 	}
 });

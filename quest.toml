@@ -479,6 +479,7 @@ tags = ["tooling"]
 paths = [
     "sh/gh/cache.test.ts",
     "sh/gh/cache.sh",
+    "sh/gh/cache-runtime.sh",
     ".github/workflows/cache.yml",
     ".github/workflows/cache-warm.yml",
     ".github/actions/nix/",

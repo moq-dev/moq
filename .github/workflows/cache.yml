@@ -13,18 +13,18 @@ on:
 
 jobs:
   runtime:
-    name: Runtime (ubuntu-24.04)
+    name: Runtime (${{ matrix.runner }})
     if: github.ref == 'refs/heads/main'
-    # The only nix platform Smoke and deploys pin. Keep their Rust builds
-    # independent of the dev-shell matrix and use Smoke's cold-build budget.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     environment: cache-write
-    # Finish the active publication; new pushes replace only the pending run.
-    # Canceling active builds could starve cold dependency uploads on busy main.
     concurrency:
-      group: cache-runtime-${{ github.ref }}
+      group: cache-runtime-${{ matrix.runner }}-${{ github.ref }}
       cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

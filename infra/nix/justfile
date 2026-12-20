@@ -64,8 +64,8 @@ roots bucket rev name +paths:
     PATH="$(nix build --no-link --print-out-paths --inputs-from {{ quote(source_directory() / "../..") }} nixpkgs#rclone^out)/bin:$PATH"
     readlink -f {{ paths }} | rclone rcat "b2:{{ bucket }}/roots/{{ rev }}/{{ name }}"
 
-# Restart the upload age of every object in a commit's recorded closures older than a week.
-refresh bucket rev:
+# Restart the upload age of one runner's recorded closure objects older than a week.
+refresh bucket rev name:
     #!/usr/bin/env bash
     # The bucket expires objects by upload age, and `nix copy` never rewrites
     # one it already has, so a path every commit reuses keeps its first upload's
@@ -80,13 +80,13 @@ refresh bucket rev:
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
 
-    rclone lsf --files-only "${remote}roots/{{ rev }}/" | sed 's|^|roots/{{ rev }}/|' >"$work/roots"
-    if [[ ! -s "$work/roots" ]]; then
-        echo "no closures recorded for {{ rev }}; a Cache push run records them" >&2
+    root="roots/{{ rev }}/{{ name }}"
+    paths=$(rclone cat "${remote}${root}")
+    if [[ -z "$paths" ]]; then
+        echo "no closure recorded for {{ rev }} {{ name }}; a Cache push run records it" >&2
         exit 1
     fi
     # Store paths hold no whitespace. No mapfile: macOS runners ship Bash 3.2.
-    paths=$(rclone cat "${remote}roots/{{ rev }}/")
 
     # Every narinfo in the closures and the NAR each points to, from one walk
     # instead of two, which saves a local pass over the closure. A path missing
@@ -95,7 +95,7 @@ refresh bucket rev:
     # by basename, so read the hash off either.
     nix path-info {{ nix_retry }} --recursive --json --store "$store" $paths |
         jq -r '((.info // .) | keys[] | select(test("^(/nix/store/)?[0-9a-df-np-sv-z]{32}-")) | sub("^(/nix/store/)?(?<h>.{32}).*$"; "\(.h).narinfo")), (.. | objects | select(has("url")) | .url)' >"$work/keys"
-    cat "$work/roots" >>"$work/keys"
+    printf '%s\n' "$root" >>"$work/keys"
     sort -u -o "$work/keys" "$work/keys"
 
     # Ages come from the server's upload time, which the bucket's expiry counts,
@@ -106,11 +106,11 @@ refresh bucket rev:
     # Touching an S3 object copies it onto itself as a new version, which
     # restarts its age; the lifecycle deletes the superseded version a day later.
     rclone touch -R --files-from "$work/stale" "$remote"
-    echo "refreshed $(wc -l <"$work/stale") of $(wc -l <"$work/keys") objects for {{ rev }}"
+    echo "refreshed $(wc -l <"$work/stale") of $(wc -l <"$work/keys") objects for {{ rev }} {{ name }}"
 
     list >"$work/after"
     if [[ $(wc -l <"$work/after") -ne $(wc -l <"$work/keys") ]]; then
-        echo "objects missing from {{ bucket }} for {{ rev }}:" >&2
+        echo "objects missing from {{ bucket }} for {{ rev }} {{ name }}:" >&2
         cut -d';' -f2 "$work/after" | sort | comm -23 "$work/keys" - >&2
         exit 1
     fi
