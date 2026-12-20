@@ -1,6 +1,7 @@
 //! On-demand PNG and JPEG renditions of a live source.
 
 use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
 use std::task::{Poll, ready};
 use std::time::Duration;
 use std::{fmt, str::FromStr};
@@ -12,6 +13,7 @@ use fast_image_resize::{
 use hang::catalog::{CatalogExt, ThumbnailConfig};
 use moq_mux::container::{self, Kind, raw};
 use moq_net::Timestamp;
+use sync_wrapper::SyncWrapper;
 
 use crate::{Error, Frame, Size};
 
@@ -88,6 +90,7 @@ pub struct Producer {
 	encoder: Encoder,
 	latest: Option<Arc<Frame>>,
 	state: State,
+	worker: Worker,
 }
 
 enum State {
@@ -128,6 +131,7 @@ impl Producer {
 			encoder,
 			latest: None,
 			state: State::Idle,
+			worker: Worker::default(),
 		})
 	}
 
@@ -170,15 +174,12 @@ impl Producer {
 					let encoder = self.encoder;
 					let reply = kio::Producer::new(None);
 					let result = reply.consume();
-					std::thread::Builder::new()
-						.name("moq-thumbnail".into())
-						.spawn(move || {
-							let encoded = encoder.encode(&frame).map_err(Error::codec);
-							if let Ok(mut slot) = reply.write() {
-								*slot = Some(encoded);
-							}
-						})
-						.map_err(|err| Error::CodecGone(format!("failed to spawn thumbnail thread: {err}")))?;
+					self.worker.send(move || {
+						let encoded = encoder.encode(&frame).map_err(Error::codec);
+						if let Ok(mut slot) = reply.write() {
+							*slot = Some(encoded);
+						}
+					})?;
 					self.state = State::Encoding { timestamp, result };
 				}
 
@@ -201,6 +202,37 @@ impl Producer {
 		Ok(Finished {
 			track: self.track.finish()?,
 		})
+	}
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Worker {
+	tx: Option<SyncWrapper<Sender<Job>>>,
+}
+
+impl Worker {
+	fn send(&mut self, job: impl FnOnce() + Send + 'static) -> Result<(), Error> {
+		let tx = match &mut self.tx {
+			Some(tx) => tx,
+			None => {
+				let (tx, rx) = mpsc::channel::<Job>();
+				// Closing the sender lets the worker exit after the active encode without blocking finish.
+				std::thread::Builder::new()
+					.name("moq-thumbnail".into())
+					.spawn(move || {
+						for job in rx {
+							job();
+						}
+					})
+					.map_err(|err| Error::CodecGone(format!("failed to spawn thumbnail thread: {err}")))?;
+				self.tx.insert(SyncWrapper::new(tx))
+			}
+		};
+		tx.get_mut()
+			.send(Box::new(job))
+			.map_err(|_| Error::CodecGone("thumbnail thread exited".into()))
 	}
 }
 

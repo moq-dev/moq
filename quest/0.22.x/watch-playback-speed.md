@@ -11,7 +11,7 @@ Decided 2026-12-15 (maintainer, `/quest-import` of [moq-dev/moq#11966](https://g
 
 Verified state on `main` (`841ee16fd6`):
 - `js/watch/src/sync.ts:383-420` (`Sync`) advances playback at fixed 1x real time only (`wall() - reference - presentation`), with no playback-rate multiplier.
-- `js/hang/src/catalog/root.ts:56` and `js/hang/src/catalog/thumbnail.ts` already carry the Hang catalog's `thumbnail` section (`thumbnail.renditions`). The `#12268` live-only JS thumbnail reader was reverted in [cleanup-thumbnails](/quest/0.22.0/cleanup-thumbnails.md); [watch-thumbnail-preview](/quest/0.22.x/watch-thumbnail-preview.md) re-lands `@moq/hang`'s `Thumbnail.Consumer` with both live and DVR time-ranged reads and `@moq/watch`'s thumbnail preview.
+- `js/hang/src/catalog/root.ts:56` and `js/hang/src/catalog/thumbnail.ts` already carry the Hang catalog's `thumbnail` section (`thumbnail.renditions`). The `#12268` live-only JS thumbnail reader is deferred to [watch-thumbnail-preview](/quest/0.22.x/watch-thumbnail-preview.md), which re-lands `@moq/hang`'s `Thumbnail.Consumer` with both live and DVR time-ranged reads and `@moq/watch`'s thumbnail preview.
 - `js/net/src/track.ts:361-401` (`Range`) delivers whole groups (`Range.end` includes its group); no partial-group or frame-end API will be added to `moq-net` or `@moq/net`.
 
 Implementation guidance:

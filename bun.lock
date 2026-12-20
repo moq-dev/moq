@@ -91,7 +91,6 @@
         "@moq/common": "workspace:*",
         "@tailwindcss/typography": "^0.5.20",
         "@tailwindcss/vite": "^4.3.5",
-        "@types/bun": "^1.4.5",
         "highlight.js": "^11.13.0",
         "open": "^11.0.4",
         "tailwindcss": "^4.1.13",

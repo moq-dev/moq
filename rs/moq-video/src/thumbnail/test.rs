@@ -31,8 +31,20 @@ fn png_pixels(bytes: &[u8]) -> Vec<u8> {
 	pixels
 }
 
+fn worker_id(producer: &mut Producer) -> std::thread::ThreadId {
+	let (tx, rx) = mpsc::channel();
+	producer
+		.worker
+		.send(move || tx.send(std::thread::current().id()).unwrap())
+		.unwrap();
+	rx.recv().unwrap()
+}
+
 #[tokio::test(start_paused = true)]
 async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
+	fn assert_sync<T: Sync>() {}
+	assert_sync::<Producer>();
+
 	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
@@ -66,6 +78,7 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 		"encoded before the first reader"
 	);
 	let first = still(&mut producer, &mut reader, catalog.clock().now()).await;
+	let worker_thread = worker_id(&mut producer);
 	assert_eq!(
 		png_pixels(&first),
 		red.surface.to_rgba(&Default::default()).unwrap().data()
@@ -76,6 +89,7 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 	let _again = reader.refresh();
 	clock.advance(interval).unwrap();
 	let same = still(&mut producer, &mut reader, catalog.clock().now()).await;
+	assert_eq!(worker_id(&mut producer), worker_thread);
 	assert_eq!(png_pixels(&same), png_pixels(&first));
 
 	// A second live join requests a new sample after the interval. Intermediate
@@ -93,7 +107,19 @@ async fn refresh_samples_the_latest_picture_on_the_catalog_clock() {
 		png_pixels(&last),
 		blue.surface.to_rgba(&Default::default()).unwrap().data()
 	);
+	// The active job cannot complete until finish returns.
+	let (started, active) = mpsc::channel();
+	let (release, wait) = mpsc::channel();
+	producer
+		.worker
+		.send(move || {
+			started.send(()).unwrap();
+			wait.recv().unwrap();
+		})
+		.unwrap();
+	active.recv().unwrap();
 	drop(producer.finish().unwrap());
+	release.send(()).unwrap();
 	assert!(reader.recv_group().await.unwrap().is_none());
 	assert!(catalog.snapshot().thumbnail.is_empty());
 }
