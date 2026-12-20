@@ -11,11 +11,6 @@ use crate::subscribe::{CatalogFormatArg, Mode, SelectArgs};
 
 use moq_mux::container::DELAY_MAX;
 
-/// How far past the shared delay auto playback observes late audio: the
-/// arrival estimate's 2 s ceiling, so every frame late enough to move the
-/// target is measured. `--stretch` does not size it.
-pub(super) const REACH: Duration = Duration::from_secs(2);
-
 /// How far playback trails the live edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delay {
@@ -127,25 +122,36 @@ impl Args {
 	}
 
 	/// The fixed playout delay, or `None` to estimate it.
-	pub(super) fn fixed_delay(&self) -> Option<Duration> {
+	fn fixed_delay(&self) -> Option<Duration> {
 		match self.delay {
 			Delay::Auto => None,
 			Delay::Fixed(delay) => Some(delay),
 		}
 	}
 
-	/// How long a stalled audio group is waited on before it is skipped: the arrival estimator's
-	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay.
-	pub(super) fn max_delay(&self) -> Duration {
-		match self.delay {
-			Delay::Auto => REACH,
-			Delay::Fixed(delay) => delay.saturating_add(self.stretch()),
-		}
-	}
-
-	/// How far audio may trail the clock before it skips onto it; zero turns the time stretch off.
-	pub(super) fn stretch(&self) -> Duration {
-		self.stretch.into()
+	/// The player these flags ask for, decoding video as `output` asks and playing audio
+	/// through `speaker`, within `viewers`' slice of the receive estimate.
+	#[cfg(feature = "play")]
+	pub(super) fn config(
+		&self,
+		output: moq_video::Output,
+		speaker: moq_watch::audio::Speaker,
+		viewers: Option<moq_net::bandwidth::Viewers>,
+	) -> moq_watch::Config {
+		let mut config = moq_watch::Config::new(moq_watch::audio::Output::Speaker(speaker));
+		config.delay = match self.delay {
+			Delay::Auto => moq_watch::Delay::Auto,
+			Delay::Fixed(delay) => moq_watch::Delay::Fixed(delay),
+		};
+		config.stretch = self.stretch.into();
+		config.catalog = self.catalog_format.map(Into::into);
+		config.select = self.select.selection(None);
+		// A renderer refuses a GPU surface it cannot import, so the decoder downloads
+		// those instead, all of them on a device that imports none.
+		config.video.output = output;
+		config.video.device = crate::device(&self.vaapi_device, &self.v4l2_decoder);
+		config.viewers = viewers;
+		config
 	}
 
 	pub(crate) fn terminal(&self) -> bool {

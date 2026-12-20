@@ -1,7 +1,12 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use tinyvec::TinyVec;
+// Three points have at most two disjoint runs. Use TinyVec's actual inline
+// storage for Kani so a spill fails the proof instead of modeling the allocator.
+#[cfg(kani)]
+use tinyvec::ArrayVec as Storage;
+#[cfg(not(kani))]
+use tinyvec::TinyVec as Storage;
 
 /// A set of u64 values optimized for long runs and random insert/delete/contains
 ///
@@ -18,13 +23,15 @@ use tinyvec::TinyVec;
 /// of ranges is usually very low (since ACK numbers are in consecutive fashion
 /// unless reordering or packet loss occur).
 #[derive(Debug, Default)]
-pub(crate) struct ArrayRangeSet(TinyVec<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPACITY]>);
+#[cfg_attr(kani, derive(Clone))]
+pub(crate) struct ArrayRangeSet(Storage<[Range<u64>; ARRAY_RANGE_SET_INLINE_CAPACITY]>);
 
 /// The capacity of elements directly stored in [`ArrayRangeSet`]
 ///
 /// An inline capacity of 2 is chosen to keep `SentFrame` below 128 bytes.
 const ARRAY_RANGE_SET_INLINE_CAPACITY: usize = 2;
 
+#[cfg(not(kani))]
 impl Clone for ArrayRangeSet {
 	fn clone(&self) -> Self {
 		// tinyvec keeps the heap representation after clones.
@@ -34,7 +41,7 @@ impl Clone for ArrayRangeSet {
 			return Self(self.0.clone());
 		}
 
-		let mut vec = TinyVec::new();
+		let mut vec = Storage::new();
 		vec.extend_from_slice(self.0.as_slice());
 		Self(vec)
 	}
@@ -73,6 +80,12 @@ impl ArrayRangeSet {
 	}
 
 	pub(crate) fn insert_one(&mut self, x: u64) -> bool {
+		// A half-open range cannot represent the singleton `u64::MAX`: its exclusive
+		// end would overflow. Packet numbers are below this boundary, so reject it at
+		// the API boundary instead of allowing debug overflow or a wrapped range.
+		if x == u64::MAX {
+			return false;
+		}
 		self.insert(x..x + 1)
 	}
 

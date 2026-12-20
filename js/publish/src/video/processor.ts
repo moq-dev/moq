@@ -118,9 +118,7 @@ async function workerProcessor(source: StreamTrack): Promise<ReadableStream<Vide
 	const track = source.clone();
 
 	try {
-		// MediaStreamTrack is transferable wherever MediaStreamTrackProcessor is, but the DOM lib
-		// doesn't say so yet.
-		worker.post({ type: "start", track }, [track as unknown as Transferable]);
+		worker.post({ type: "start", track });
 	} catch (err) {
 		// Nothing was detached, so the clone is still ours to release.
 		console.warn("moq-publish: MediaStreamTrack is not transferable", err);
@@ -173,7 +171,7 @@ async function workerProcessor(source: StreamTrack): Promise<ReadableStream<Vide
 
 // A live capture worker, one request in flight at a time.
 type Handle = {
-	post(msg: ToWorker, transfer?: Transferable[]): void;
+	post(msg: ToWorker): void;
 	next(): Promise<FromWorker>;
 	close(): void;
 };
@@ -226,8 +224,10 @@ function handle(worker: Worker): Handle {
 	worker.onmessageerror = () => push({ type: "error", message: "failed to deserialize message" });
 
 	return {
-		post: (msg, transfer) => {
-			worker.postMessage(msg, transfer ?? []);
+		post: (msg) => {
+			// The DOM lib omits transferable tracks on browsers with worker capture.
+			const capture = worker as Worker & { postMessage(message: ToWorker, transfer: MediaStreamTrack[]): void };
+			capture.postMessage(msg, msg.type === "start" ? [msg.track] : []);
 		},
 		// One request is in flight at a time (the stream serializes pulls), so a single slot is enough.
 		next: () => {

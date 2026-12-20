@@ -1,10 +1,7 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Mutex;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures::FutureExt;
 use moq_net::Timestamp;
 use moq_video::{Frame, I420, Size, Surface};
 use vt100::Color;
@@ -199,61 +196,4 @@ fn kitty_chunks_rgb_and_places_the_capped_image_in_cells() {
 	assert!(resized.contains("c=48,r=24"));
 	drop(display);
 	assert!(output.take().contains(DELETE));
-}
-
-#[tokio::test(start_paused = true)]
-async fn presentation_paces_skips_reports_and_drains_the_tail() {
-	let output = Capture::default();
-	let display = Display::enter(output.clone(), Pane::new(2, 1, 0, 0), false).unwrap();
-	output.take();
-	let schedule = Presentation::new(Duration::from_millis(40));
-	let track = schedule.track(moq_mux::container::Kind::Video);
-	let start = Instant::now();
-	track.received(Timestamp::from_millis(0).unwrap(), start);
-	use super::super::video::Picture;
-	let video = Arc::new(Mutex::new(VecDeque::from([
-		Picture::First(frame(0, 2, 2, 16)),
-		Picture::Next(frame(20, 2, 2, 128)),
-		Picture::Next(frame(40, 2, 2, 235)),
-		Picture::Next(frame(1000, 2, 2, 16)),
-	])));
-	let drained = Arc::new(Notify::new());
-	let pictures = Pictures::new(video.clone(), schedule.consume(), drained.clone());
-	let (events, received) = watch::channel(Event::Wake);
-	let remote = Remote {
-		events,
-		wake: Arc::default(),
-	};
-	let mut playback = Playback {
-		pictures,
-		display,
-		received,
-		wake: remote.wake.clone(),
-	};
-	let report = Arc::new(moq_mux::report::Received::default());
-	remote.send(Event::VideoReport(Some(report.clone())));
-	assert!(playback.next().await.unwrap());
-	assert!(output.take().contains('▀'));
-	assert_eq!(start.elapsed(), Duration::ZERO);
-	assert!(drained.notified().now_or_never().is_none());
-	assert!(playback.next().await.unwrap());
-	assert_eq!(start.elapsed(), Duration::from_millis(40));
-	assert!(drained.notified().now_or_never().is_some());
-	assert!(output.take().is_empty());
-	tokio::time::advance(Duration::from_millis(50)).await;
-	assert!(playback.next().await.unwrap());
-	assert_eq!(report.stats().late, 1);
-	assert_eq!(video.lock().unwrap().len(), 1);
-	assert!(output.take().contains("255;255;255"));
-	remote.send(Event::Ended);
-	// A cancelled video's guard can drop after the media task has exited.
-	remote.send(Event::VideoReport(None));
-	drop(remote);
-	assert!(playback.next().await.unwrap());
-	assert!(playback.next().await.unwrap());
-	assert_eq!(start.elapsed(), Duration::from_millis(590));
-	assert!(!playback.next().await.unwrap());
-	assert!(video.lock().unwrap().is_empty());
-	assert_eq!(report.stats().stalls, 1);
-	assert_eq!(report.stats().stalled, Duration::from_millis(450));
 }

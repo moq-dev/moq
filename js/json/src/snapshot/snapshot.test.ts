@@ -1,5 +1,5 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
@@ -64,6 +64,23 @@ test("a cut makes the next update a snapshot group", async () => {
 	// opens with a full snapshot, so it is one frame rather than a delta appended to the first group.
 	expect(await structure(track.subscribe(HISTORY).ordered())).toEqual([2, 1]);
 	expect(await drain(track)).toEqual([{ a: 1, b: 3 }]);
+});
+
+test("a snapshot consumer ends when its producer closes unfinished", async () => {
+	const track = new Track.Producer("test", { maxAge: null });
+	const producer = new Producer<Value>({ track, deltas: true });
+	producer.update({ value: 1 }, key());
+	const consumer = new Consumer<Value>({ track });
+	try {
+		expect((await consumer.next())?.value).toEqual({ value: 1 });
+		const pending = consumer.next();
+		await yieldNow();
+		producer.close();
+		await expect(pending).rejects.toBeInstanceOf(NetError.Dropped);
+	} finally {
+		consumer.close();
+		producer.close();
+	}
 });
 
 test("a cut republishes an unchanged value", async () => {
@@ -205,6 +222,27 @@ test("next skips every superseded group, whatever budget another reader asks for
 		expect(await drain(track)).toEqual([{ n: 3 }]);
 		other.close();
 	}
+});
+
+test("updates a snapshot consumer's live delay window", () => {
+	const track = new Track.Producer("test", { maxAge: null });
+	const consumer = new Consumer<Value>({ track, delay: Duration.millis(100), priority: 3 });
+	const range = () => track.subscription.peek()?.ranges?.[0];
+	expect(range()).toEqual({
+		start: { live: { min: Duration.millis(100), max: Duration.millis(100) } },
+		priority: 3,
+	});
+	consumer.setDelay({ min: Duration.millis(250), max: Duration.millis(1_000) });
+	expect(range()).toEqual({
+		start: { live: { min: Duration.millis(250), max: Duration.millis(1_000) } },
+		priority: 3,
+	});
+	consumer.setDelay({ min: Duration.millis(25), max: Duration.millis(75) });
+	expect(range()).toEqual({
+		start: { live: { min: Duration.millis(25), max: Duration.millis(75) } },
+		priority: 3,
+	});
+	consumer.close();
 });
 
 // A session-fed track owes the groups between its arrivals. A snapshot reader never waits on one:
@@ -565,7 +603,7 @@ test("a failed refresh stops publishing and releases the track", async () => {
 	}
 	expect(() => producer.update({ n: 4 }, Time.Timestamp.fromMillis(40))).toThrow(failure);
 	expect(() => producer.finish()).toThrow(failure);
-	expect(track.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	expect(track.closed.peek()).toBeInstanceOf(NetError.Dropped);
 
 	// Closing after the failure changes nothing, and later calls still report the cause.
 	producer.close();
@@ -991,5 +1029,5 @@ test("closing a producer ends readers short, and a later finish changes nothing"
 
 	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(consumer.next()).rejects.toBeInstanceOf(NetError.Dropped);
 });

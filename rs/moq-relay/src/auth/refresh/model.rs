@@ -4,7 +4,7 @@
 
 use super::{Grant, Role, lease, tests};
 use crate::auth::Lease;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_auth::Prefix;
 use std::rc::{Rc, Weak};
 use std::sync::{
@@ -231,7 +231,7 @@ fn lease_changes_propagate() {
 	);
 	kio::clock::Manual::new().install(runtime.handle());
 	RUNTIME.set(Rc::downgrade(&runtime));
-	let check = || kla::checker(Watch::default()).exact();
+	let check = || klaw::checker(Watch::default()).exact();
 	check()
 		.live(&[
 			Property::<Watch>::leads_to(

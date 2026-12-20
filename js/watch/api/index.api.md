@@ -112,6 +112,7 @@ export class Broadcast {
 	readonly in: Readonlys<BroadcastInput>;
 	include(effect: Effect, id: string): Broadcast;
 	readonly out: Readonlys<BroadcastOutput>;
+	relativeBroadcast(effect: Effect, rel: Path.Relative | undefined): import("@moq/net").Broadcast.Consumer | undefined;
 }
 
 export type BroadcastInput = {
@@ -227,6 +228,7 @@ export class Sync {
 	readonly out: Readonlys<SyncOutput>;
 	reset(): void;
 	seek(timestamp: Duration): void;
+	wait(timestamp: Duration, signal?: AbortSignal): Promise<boolean>;
 }
 
 export type SyncInput = {

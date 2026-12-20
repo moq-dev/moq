@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { StreamError as QmuxStreamError } from "@moq/qmux";
 import {
 	controlTimeout,
+	Dropped,
 	FrameTooLarge,
 	fromClose,
 	fromTransport,
@@ -109,6 +110,7 @@ test("retry separates a failed delivery from a verdict", () => {
 		new StreamError(StreamCode.SessionClosed),
 		new StreamError(StreamCode.Cancel),
 		new StreamError(StreamCode.ControlTimeout),
+		new Dropped(),
 		Object.assign(new Error("closed"), { source: "session" }),
 	]) {
 		expect([err.message, retry(err)]).toEqual([err.message, Retry.Same]);

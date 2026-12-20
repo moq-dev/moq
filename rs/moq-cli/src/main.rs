@@ -618,7 +618,8 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		name,
 		connection: connection.as_ref().map(moq_tokio::Connecting::monitor),
 	});
-	let result = play::run(origin.consume(), name, args, echo, tasks).await;
+	let viewers = connection.as_ref().map(moq_tokio::Connecting::viewers);
+	let result = play::run(origin.consume(), name, args, echo, tasks, viewers).await;
 	detach(connection, client, &cluster).await;
 	result
 }

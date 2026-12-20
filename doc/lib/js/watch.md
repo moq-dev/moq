@@ -189,10 +189,17 @@ other. Subscribe to the track it names off `broadcast.out.active`, the live
 broadcast consumer, and decode JSON with
 [`@moq/json`](https://www.npmjs.com/package/@moq/json).
 
+For a custom track entry with a relative `broadcast` field, call
+`broadcast.relativeBroadcast(effect, Net.Path.normalizeRelative(entry.broadcast))`.
+It shares the parent broadcast's origin request, announcement gate, and refusal
+handling. The returned consumer is undefined until the referenced broadcast is
+available or when the reference escapes the root.
+
 ```ts
+import { Duration } from "@moq/clock";
 import * as Json from "@moq/json";
 import "@moq/watch/element";
-import { Hang } from "@moq/watch";
+import { Hang, Net } from "@moq/watch";
 
 // Run after the element module has loaded and the node has mounted.
 const el = document.querySelector("moq-watch");
@@ -217,13 +224,21 @@ const dispose = el.signals.run((effect) => {
     effect.cleanup(() => consumer.close());
     effect.spawn(async () => {
         for (;;) {
-            const state = await effect.race([consumer.latest()]);
+            const state = await effect.race([consumer.next()]);
             if (state === undefined) break;
+            if (state.at.scale === undefined) continue;
+            if (!(await el.sync.wait(Duration.millis(state.at.asMillis()), effect.abort))) continue;
             console.log("metadata", state.value);
         }
     });
 });
 ```
+
+For timed metadata that follows media playout, use `consumer.next()` and await `el.sync.wait()` with
+the frame timestamp converted to a duration before applying each state. Discard a state when the
+wait returns `false`, because the timestamp was skipped or its timeline ended. Call
+`consumer.setDelay({ min, max })` as the playback window changes. The update retunes the consumer's
+live join without recreating its decoder, while `latest()` remains appropriate for untimed metadata.
 
 Call `dispose()` on unmount. The effect re-runs when the catalog or the
 active broadcast changes, so a reconnect resubscribes on its own: the

@@ -1022,11 +1022,11 @@ fn log_drained(phase: Option<&str>, drained: shutdown::Drained) {
 	match (phase, drained.forced) {
 		(Some(phase), 0) => tracing::info!(phase, elapsed = ?drained.elapsed, "drain ended with every session gone"),
 		(Some(phase), forced) => {
-			tracing::warn!(phase, elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions")
+			tracing::warn!(phase, elapsed = ?drained.elapsed, forced, forced_links = drained.forced_links, "drain deadline force-closed sessions")
 		}
 		(None, 0) => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
 		(None, forced) => {
-			tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting")
+			tracing::warn!(elapsed = ?drained.elapsed, forced, forced_links = drained.forced_links, "drain deadline force-closed sessions; exiting")
 		}
 	}
 }

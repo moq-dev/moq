@@ -108,6 +108,7 @@ pub(crate) struct VideoDecoder {
 	// A decoder can hold cached pictures until a later input or flush.
 	cached: usize,
 	latest: Option<decoded::Writer>,
+	decoded: crate::active::Decoded,
 }
 
 /// How a video feed decodes, and where it leaves the newest picture.
@@ -115,6 +116,7 @@ pub(crate) struct VideoOptions {
 	pub(crate) decoder: moq_video::decode::Config,
 	/// Only once a pull handle was asked for, so a transcoder without one does no slot work.
 	pub(crate) latest: Option<decoded::Writer>,
+	pub(crate) decoded: crate::active::Decoded,
 }
 
 impl Source for VideoConfig {
@@ -133,6 +135,7 @@ impl Source for VideoConfig {
 			sink: moq_video::decode::Sink::open(self, &options.decoder).await?,
 			cached: 0,
 			latest: options.latest.clone(),
+			decoded: options.decoded.clone(),
 		})
 	}
 
@@ -183,6 +186,7 @@ fn pictures(decoder: &mut VideoDecoder, sender: &broadcast::Sender<Item<Arc<moq_
 		if let Some(latest) = &decoder.latest {
 			latest.write(&frame);
 		}
+		decoder.decoded.record(frame.size());
 		let _ = sender.send(Item::Frame {
 			frame,
 			ready: (decoder.cached == 0).then(kio::clock::now),

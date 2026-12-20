@@ -4,7 +4,7 @@
 
 Prove by differential randomized simulation that `moq-net`'s relay caching obeys the `AGENTS.md` cache rule: a warm relay never serves a group past `max_age` from its arrival at the relay, never invents content, skips, or ends, and otherwise answers as a cold relay does. The arrival deadline covers only groups the relay cannot judge otherwise: a finished group, whole or not, with no live feed past it and no known successor. A live feed or successor judges `max_age` against the publisher's edge instead, so a live-fed relay may serve its current group from cache however long it has held it. Instrument key `moq-net`/`moq-relay`/`kuic` recovery branches using `kio::sim_sometimes!` so sweeps fail if a declared edge case or recovery path stops firing.
 
-Non-goals: replacing exhaustive `kla` state-machine proofs ([formal-invariants](/quest/0.22.0/formal-invariants/README.md)), altering production wire behavior, adding persistent `.patch` mutation files for the sim oracle, or running `sim_sometimes!` overhead in release builds.
+Non-goals: replacing exhaustive `klaw` state-machine proofs ([formal-invariants](/quest/0.22.0/formal-invariants/README.md)), altering production wire behavior, adding persistent `.patch` mutation files for the sim oracle, or running `sim_sometimes!` overhead in release builds.
 
 ## Plan
 

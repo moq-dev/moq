@@ -1,6 +1,6 @@
 # Relay and grant invariants
 
-Run the four `kla` machines with `just rs test -p moq-relay --features test-support --lib -E 'test(::model::)'`.
+Run the four `klaw` machines with `just rs test -p moq-relay --features test-support --lib -E 'test(::model::)'`.
 They replay each schedule on independent handles with a simulated clock. Each search
 uses exact state equality and requires concrete witnesses.
 

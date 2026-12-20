@@ -3,6 +3,7 @@
 import { Jitter } from "../js/hang/src/container/jitter.ts";
 import { AudioRingBuffer } from "../js/watch/src/audio/ring-buffer.ts";
 import { decide, Stretch } from "../js/watch/src/audio/stretch.ts";
+import { Detector } from "./audio-quality/clients/js/src/clicks.ts";
 
 function bits(value: number): string {
 	return new BigUint64Array(new Float64Array([value]).buffer)[0].toString();
@@ -76,4 +77,11 @@ function trace(seed: number) {
 	});
 	return { seed, steps, samples: Array.from(samples) };
 }
-console.log(JSON.stringify([1, 42, 0xdeadbeef, 0x80000000].map(trace)));
+if (Bun.argv[2] === "clicks") {
+	const samples = new Float32Array(await Bun.stdin.arrayBuffer());
+	const detector = new Detector({ rate: 48000 });
+	detector.push([samples]);
+	if (!samples.length || detector.clicks) throw new Error(JSON.stringify(detector.clickEvents));
+} else {
+	console.log(JSON.stringify([1, 42, 0xdeadbeef, 0x80000000].map(trace)));
+}

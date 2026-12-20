@@ -336,6 +336,133 @@ describe("wait", () => {
 		sync.close();
 	});
 
+	it("waits on the shared playout clock without a track handle", async () => {
+		const sync = new Sync({ delay: Duration.millis(100) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
+		video.received(Duration.millis(nowMs()), at(nowMs()));
+		const waiting = sync.wait(Duration.millis(nowMs()));
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
+		await clock.advance(Duration.millis(100));
+		expect(await waiting).toBe(true);
+		video.close();
+		sync.close();
+	});
+
+	it("resolves a public wait false when a skip passes its timestamp", async () => {
+		const sync = new Sync({ delay: Duration.millis(100) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
+		const timestamp = nowMs();
+		video.received(Duration.millis(timestamp));
+		const controller = new AbortController();
+		const waiting = sync.wait(Duration.millis(timestamp), controller.signal);
+		await clock.advance(Duration.ZERO);
+		video.received(Duration.millis(timestamp + 10_000));
+		expect(await waiting).toBe(false);
+		video.close();
+		sync.close();
+	});
+
+	it("parks a public wait while paused and resumes it afterward", async () => {
+		const sync = new Sync({ delay: Duration.millis(100) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
+		const timestamp = nowMs();
+		video.received(Duration.millis(timestamp));
+		const controller = new AbortController();
+		const waiting = sync.wait(Duration.millis(timestamp), controller.signal);
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
+		sync.pause(true);
+		await clock.advance(Duration.secs(10));
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
+		sync.pause(false);
+		video.received(Duration.millis(timestamp + 1));
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
+		controller.abort();
+		expect(await waiting).toBe(false);
+		video.close();
+		sync.close();
+	});
+
+	it("wakes a public wait when the delay changes", async () => {
+		const delay = new Signal<Delay>(Duration.secs(10));
+		const sync = new Sync({ delay });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.secs(10)));
+		const timestamp = nowMs();
+		video.received(Duration.millis(timestamp));
+		const waiting = sync.wait(Duration.millis(timestamp));
+		await clock.advance(Duration.ZERO);
+		expect(Bun.peek.status(waiting)).toBe("pending");
+		delay.set("instant");
+		expect(await waiting).toBe(true);
+		video.close();
+		sync.close();
+	});
+
+	it("resolves a public wait false when a DVR seek re-anchors the clock", async () => {
+		const sync = new Sync({ mode: "dvr", delay: Duration.millis(100) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
+		const timestamp = nowMs();
+		video.received(Duration.millis(timestamp));
+		const waiting = sync.wait(Duration.millis(timestamp));
+		await clock.advance(Duration.ZERO);
+		sync.seek(Duration.ZERO);
+		expect(await waiting).toBe(false);
+		video.close();
+		sync.close();
+	});
+
+	it("resolves a public wait false when its signal aborts", async () => {
+		const sync = new Sync({ delay: Duration.secs(10) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.secs(10)));
+		const timestamp = nowMs();
+		video.received(Duration.millis(timestamp));
+		const controller = new AbortController();
+		const waiting = sync.wait(Duration.millis(timestamp), controller.signal);
+		await clock.advance(Duration.ZERO);
+		controller.abort();
+		expect(await waiting).toBe(false);
+		video.close();
+		sync.close();
+	});
+
+	it("resolves a public wait false when closed", async () => {
+		const sync = new Sync({ delay: Duration.secs(10) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.secs(10)));
+		const timestamp = nowMs();
+		video.received(Duration.millis(timestamp));
+		const waiting = sync.wait(Duration.millis(timestamp));
+		await clock.advance(Duration.ZERO);
+		sync.close();
+		expect(await waiting).toBe(false);
+		video.close();
+	});
+
+	it("resolves the public wait on reset while the internal window wait stays parked", async () => {
+		const sync = new Sync({ delay: Duration.millis(100) });
+		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
+		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
+		video.received(Duration.millis(nowMs()), at(nowMs()));
+		const publicWait = sync.wait(Duration.millis(nowMs()));
+		const internalWait = sync.waitForWindow(Duration.millis(nowMs()), new AbortController().signal);
+		await clock.advance(Duration.ZERO);
+		sync.reset();
+		expect(await publicWait).toBe(false);
+		expect(Bun.peek.status(internalWait)).toBe("pending");
+		video.close();
+		sync.close();
+		expect(await internalWait).toBe(false);
+	});
+
 	it("drops an unanchored frame", async () => {
 		const sync = new Sync({ delay: "instant" });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });

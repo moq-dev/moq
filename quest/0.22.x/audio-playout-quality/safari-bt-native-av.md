@@ -39,11 +39,6 @@ Public API: none. Wire: none.
 
 - moq-dev/moq: [moq-dev/moq#11914](https://github.com/moq-dev/moq/pull/11914) merges (`Browser.Resampler` / `Browser.remix`); check `gh pr view 11914 --repo moq-dev/moq --json state`
 
-## Required
-
-- [Fix browser audio playout correctness, clicks, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - browser fixes verified on Safari
-- [Complete native Rust audio playout backlog, transitions, and click fixtures](/quest/0.22.0/audio-playout-fixes/native-playout.md) - native fixes verified here
-
 ## Related
 
 - [Enforce the A/V bufferbloat budgets and the native pulse rows](/quest/0.22.0/audio-bufferbloat-av.md) - existing Chromium A/V and native Pulse budgets

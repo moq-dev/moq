@@ -8,7 +8,7 @@ mod handoff;
 use super::{Cluster, Options};
 use crate::{Size, auth, cache, session};
 use futures::FutureExt;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use moq_auth::{Algorithm, Claims, Key, KeySet, Prefix, Prefixes, Request, Token, Transport, lease, serve};
 use moq_net::frame::Frame;
 use std::time::Duration;
@@ -172,7 +172,7 @@ impl Explore for Tenants {
 
 #[kio::test]
 async fn session_limits_do_not_add_up_to_a_tenant_limit() {
-	let check = || kla::checker(Tenants::default()).exact();
+	let check = || klaw::checker(Tenants::default()).exact();
 	check().check().unwrap();
 	assert!(check().find(|s, _| s.live(0) && s.live(1)).unwrap().is_some());
 	assert!(check().find(|s, _| s.0.len() == 4).unwrap().is_some());

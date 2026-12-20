@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 # Download versions of moq.dev/moq-ffi, and the lib/<goos>_<goarch> modules
 # each requires, through a module proxy from a clean module cache, so the go

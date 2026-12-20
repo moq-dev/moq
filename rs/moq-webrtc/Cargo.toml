@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.4"
 edition = "2024"
 rust-version.workspace = true
 
@@ -55,7 +55,7 @@ uuid = { workspace = true, features = ["v4"] }
 windows-sys = { version = "0.101", features = ["Win32_System_IO", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
-kla = { workspace = true }
+klaw = { workspace = true }
 # The fuzz tests replay each target under its heap bound.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # Signs the tests' STUN requests as str0m does.

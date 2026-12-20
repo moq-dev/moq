@@ -1263,23 +1263,23 @@ fn encode(encoded: moq_video::encode::Encoded) -> Result<bytes::Bytes, Error> {
 
 /// Decode -> resize -> encode for one fetched group of one rung.
 ///
-/// Unless CPU output is forced, the decoder is asked to emit frames at the
-/// rung's resolution (`decode::Config::scale_hint`). A decoder with a hardware
-/// scaler (NVDEC) does, and its GPU frames feed the encoder in place: the NVDEC
-/// -> NVENC path never touches the CPU. Frames that come back at any other size
-/// are resized by the encoder, on its own thread.
+/// The decoder keeps native source dimensions so the decoded-source meter is
+/// exact. The encoder resizes each frame on its own thread, keeping GPU-backed
+/// frames on the device for the NVDEC -> NVENC path.
 struct Pipeline {
 	decoder: moq_video::decode::Sink,
 	encoder: Encoder,
 	rung: Rung,
 	/// Counts the one group this pipeline transcodes, as the live path counts each of its groups.
 	decimate: Decimate,
+	decoded: crate::active::Decoded,
 }
 
 impl Pipeline {
 	async fn new(rung: &Rung, session: Option<tokio::sync::OwnedSemaphorePermit>) -> Result<Self, Error> {
 		let mut decode = rung.media.transcode.decoder();
-		decode.scale_hint = scale_hint(rung.media.info.size, rung.media.transcode.output);
+		// Keep native source dimensions so the decoded-source meter remains exact.
+		decode.scale_hint = None;
 		// A `Sink` for the same reason as the encoder above: a fetch task holds this
 		// pipeline across a group read, so the codec must own its thread.
 		let decoder = moq_video::decode::Sink::open(&rung.media.config, &decode).await?;
@@ -1289,6 +1289,7 @@ impl Pipeline {
 			encoder: Encoder::new(session),
 			rung: rung.clone(),
 			decimate: Decimate::new(rung.media.info.cadence, rung.media.anchor.clone()),
+			decoded: rung.media.active.decoded(),
 		})
 	}
 
@@ -1317,6 +1318,7 @@ impl Pipeline {
 	/// Fetches produce billable frames, but have no live deadline.
 	async fn transfer(&mut self) -> Result<(), Error> {
 		while let Some(raw) = self.decoder.receive()? {
+			self.decoded.record(raw.size());
 			if self.decimate.keep(raw.timestamp)? {
 				self.encoder.encode(&self.rung, raw, None).await?;
 			}
@@ -1613,11 +1615,6 @@ impl Encoder {
 			.and_then(|(_, ready)| ready);
 		Encoded { frame, ready }
 	}
-}
-
-/// Let a hardware decoder scale only when the caller has not forced the CPU.
-fn scale_hint(size: moq_video::Size, output: moq_video::Output) -> Option<moq_video::Size> {
-	(output != moq_video::Output::Cpu).then_some(size)
 }
 
 #[cfg(test)]

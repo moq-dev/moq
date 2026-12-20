@@ -327,3 +327,45 @@ async fn overlapping_dials_only_publish_visible_changes() {
 	drop(nodes);
 	assert!(peers.changed().await.is_none());
 }
+
+#[kio::test]
+async fn an_overlapping_replacement_does_not_replay_disconnects() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let mut old = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(1, &old);
+
+	// The old leg drops after the replacement is serving, then the replacement drains.
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	let replacement = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(2, &replacement);
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	old.disconnects += 2;
+	old.last_disconnected = Some(kio::clock::now());
+	dial.retired(2);
+	old.phase = observation(None).phase;
+	dial.observe(1, &old);
+
+	assert_eq!(history(&nodes).1, 0, "overlapping replacement is not a reconnect");
+	assert!(history(&nodes).2.is_some(), "the final drop still reports an outage");
+}
+
+#[kio::test]
+async fn reconnects_before_a_replacement_remain_visible() {
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let mut old = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(1, &old);
+
+	// Two drops and returns complete before the replacement connects.
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	old.disconnects += 2;
+	old.last_disconnected = Some(kio::clock::now());
+	kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+	let replacement = observation(Some(moq_tokio::Transport::Quic));
+	dial.observe(2, &replacement);
+	dial.retired(2);
+	dial.observe(1, &old);
+
+	assert_eq!(history(&nodes).1, 2, "pre-handoff reconnects remain visible");
+}

@@ -40,6 +40,7 @@ async fn a_pull_handle_alone_drives_the_decode() {
 	let transcoder = Transcoder::new(source.broadcast.consume(), output, config()).unwrap();
 	let mut decoded = transcoder.decoded();
 	let mut active = transcoder.active();
+	let counters = active.decoded();
 	let task = tokio::spawn(transcoder.run());
 
 	rung::until_wanted(&wanted, true).await.unwrap();
@@ -52,6 +53,8 @@ async fn a_pull_handle_alone_drives_the_decode() {
 		.finish()
 		.unwrap();
 	pull_until(&mut decoded, 9).await;
+	assert_eq!(counters.frames(), 10);
+	assert_eq!(counters.pixels(), 10 * 320 * 240);
 
 	// The meter counts every frame any pipeline encoded, not only the edges a cursor saw.
 	assert_eq!(rendition.frames(), 0, "a rung encoded for the pull handle");

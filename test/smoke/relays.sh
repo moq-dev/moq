@@ -15,6 +15,8 @@
 # of their http(s) endpoints also runs as ws(s), its own column. Every other relay
 # is dialed only on the transports it registered.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 

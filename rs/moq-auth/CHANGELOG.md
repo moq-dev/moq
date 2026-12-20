@@ -18,6 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Client` ignores `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`: requests carry a credential, so they go straight to the configured auth URL rather than through a proxy that could read or answer them.
 
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-auth-v0.22.2...moq-auth-v0.22.3) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-auth-v0.22.1...moq-auth-v0.22.2) - 2026-12-11
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-auth-v0.22.0...moq-auth-v0.22.1) - 2026-12-08
+
+### Other
+
+- head the shipped 0.22.0 changelog entries under their versions
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-auth-v0.2.4...moq-auth-v0.22.0) - 2026-12-06
 
 ### Added
@@ -30,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [**breaking**] Removed the unvalidated public `Key::decode`.
 - [**breaking**] A grant with a field this reader does not know is refused, as an unknown claim is, and a 2xx the client cannot read is `Error::InvalidGrant`, final rather than an outage. A grant's `link` (`Link::Peer` or `Link::Upstream`) replaces `peer` and `upstream`; `peer: true` is still read and written beside it for relays before 0.22. `serve::Link` moved to `Link`, `serve::Rule` holds an `Access` per role, and `Event` and `Role` are `#[non_exhaustive]`.
+
 - Auth requests distinguish `webtransport` from native `quic`. Upgrade auth servers before relays: older servers reject the new value. Rust and JavaScript auth parsers now map future transport names to `unknown`.
 - `moq auth serve` refuses a query carrying more than one `jwt`, even an empty or escaped one, with `serve::Refusal::DuplicateJwt` instead of believing the last. The value is percent-decoded once.
 - `Client::connect` no longer times out on its own: the caller's deadline bounds it, and dropping the future drops the request. `attach`, revalidate, and end keep a ten-second bound, reported as `Error::Unavailable`.

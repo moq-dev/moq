@@ -29,7 +29,7 @@ impl Open {
 		self.0.extend_from_slice(src);
 	}
 
-	pub(super) fn slice(&self, range: Range<usize>, _published: impl FnOnce() -> usize) -> Bytes {
+	pub(super) fn slice(&self, range: Range<usize>, _written: usize, _base: usize) -> Bytes {
 		Bytes::copy_from_slice(&self.0[range])
 	}
 

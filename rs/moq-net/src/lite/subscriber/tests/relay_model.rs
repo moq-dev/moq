@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -297,7 +297,7 @@ impl Fair for Relay {
 #[test]
 #[cfg_attr(miri, ignore = "replays relay histories")]
 fn relay_settles_every_reader() {
-	let search = || kla::checker(Relay::default());
+	let search = || klaw::checker(Relay::default());
 	search()
 		.live(&[Property::settles("Settled", |m: &Relay| m.owed == 0)])
 		.unwrap();

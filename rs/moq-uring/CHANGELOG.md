@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `quic::Connection::set_congestion` swaps a live connection's congestion controller, and a QUIC session offers moq-net a probe target according to the controller running it at the time.
 
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.2...moq-uring-v0.22.3) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, kuic
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.1...moq-uring-v0.22.2) - 2026-12-11
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.0...moq-uring-v0.22.1) - 2026-12-08
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.0.26](https://github.com/moq-dev/moq/compare/moq-uring-v0.0.25...moq-uring-v0.0.26) - 2026-11-23
 
 ### Other

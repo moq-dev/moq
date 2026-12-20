@@ -22,7 +22,7 @@ import { Connection } from "./connection.ts";
 import { Fetch } from "./fetch.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
-import { type GroupFlags, Group as GroupMessage } from "./object.ts";
+import { type GroupFlags, Group as GroupMessage, ObjectIdGap } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import type { Properties } from "./properties.ts";
 import { PublishNamespace, PublishNamespaceUpdate } from "./publish_namespace.ts";
@@ -1772,12 +1772,11 @@ test("a group that claims its first object must start at zero", async () => {
 
 	const flags = groupFlags(true);
 	const header = new GroupMessage({ trackAlias: ALIAS, groupId: 3n, subGroupId: 0n, publisherPriority: 0, flags });
-	await subscriber.handleGroup(header, new Reader(undefined, encodeObjects([5, 0, 0]), VERSION));
-
-	const group = await track.ordered().nextGroup();
-	expect(group).toBeDefined();
-	if (!group) return;
-	await expect(group.readFrameIndex()).rejects.toThrow(/object IDs must start at 0/);
+	const stream = new Reader(undefined, encodeObjects([5, 0, 0]), VERSION);
+	const stop = spyOn(stream, "stop");
+	await subscriber.handleGroup(header, stream);
+	expect(stop).toHaveBeenCalledWith(expect.any(ObjectIdGap));
+	expect(track.tryRecvGroup()).toBeUndefined();
 
 	track.close();
 });

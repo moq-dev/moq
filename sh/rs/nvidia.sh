@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run the NVIDIA tests with the host's matching kernel and userspace driver.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 fail() {
     echo "NVIDIA tests: $*" >&2

@@ -141,6 +141,27 @@ impl Args {
 				println!("{}", serde_json::to_string_pretty(&payload)?);
 			}
 
+			Command::Public { key, out } => {
+				let private = read_key(&key)?;
+				let public = private
+					.public()
+					.context("failed to derive public key (symmetric keys have no public key)")?;
+				let out = out.unwrap_or_else(|| PathBuf::from("-"));
+				let output = Output::create(&out, false)?;
+				let input = if is_dash(&key) {
+					same_file::Handle::stdin()?
+				} else {
+					same_file::Handle::from_path(&key)?
+				};
+				let aliases = output.handle.as_ref().is_some_and(|output| {
+					output.as_file().metadata().is_ok_and(|meta| meta.is_file()) && output == &input
+				});
+				if aliases {
+					anyhow::bail!("--out must not name the private key from --key");
+				}
+				output.write(&public)?;
+			}
+
 			Command::Sessions(filter) => filter.get("/sessions").await?,
 			Command::Revalidate(filter) => filter.post("/sessions/revalidate").await?,
 		}
@@ -250,6 +271,17 @@ enum Command {
 		/// Path to read the token from. Use `-` for stdin.
 		#[usage(long = "in", default = "-", value_hint = usage_rs::ValueHint::FilePath)]
 		token: PathBuf,
+	},
+
+	/// Derive and write the public half of a private key.
+	Public {
+		/// Path to the private key file. Use `-` for stdin.
+		#[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("jwk", "json"))]
+		key: PathBuf,
+
+		/// Write the public key to a file path. Use `-` for stdout.
+		#[usage(long, default = "-", value_hint = usage_rs::ValueHint::FilePath, extensions("jwk", "json"))]
+		out: Option<PathBuf>,
 	},
 }
 
@@ -1515,6 +1547,81 @@ link = "none"
 		let key = moq_auth::Key::from_file(&written[0]).unwrap();
 		let kid = key.kid.as_ref().expect("generate assigns a kid");
 		assert_eq!(written[0].file_name().unwrap().to_str().unwrap(), format!("{kid}.jwk"));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn public_derives_a_verification_key_and_refuses_aliasing() {
+		let dir = tempfile::tempdir().unwrap();
+		let private = dir.path().join("private.jwk");
+		let public = dir.path().join("public.jwk");
+
+		run(&[
+			"moq",
+			"auth",
+			"generate",
+			"--algorithm",
+			"ES256",
+			"--out",
+			private.to_str().unwrap(),
+		])
+		.await
+		.unwrap();
+		run(&[
+			"moq",
+			"auth",
+			"public",
+			"--key",
+			private.to_str().unwrap(),
+			"--out",
+			public.to_str().unwrap(),
+		])
+		.await
+		.unwrap();
+
+		let token = moq_auth::Key::from_file(&private)
+			.unwrap()
+			.sign(
+				&moq_auth::Claims::default()
+					.with_root("demo")
+					.with_publish(["alice".parse().unwrap()]),
+			)
+			.unwrap();
+		moq_auth::Key::from_file(&public).unwrap().verify(&token).unwrap();
+
+		let err = run(&[
+			"moq",
+			"auth",
+			"public",
+			"--key",
+			private.to_str().unwrap(),
+			"--out",
+			private.to_str().unwrap(),
+		])
+		.await
+		.unwrap_err();
+		assert!(err.to_string().contains("must not name the private key"), "{err:#}");
+		assert!(moq_auth::Key::from_file(&private).is_ok());
+	}
+
+	#[tokio::test]
+	async fn public_rejects_symmetric_keys() {
+		let dir = tempfile::tempdir().unwrap();
+		let private = dir.path().join("private.jwk");
+		run(&[
+			"moq",
+			"auth",
+			"generate",
+			"--algorithm",
+			"HS256",
+			"--out",
+			private.to_str().unwrap(),
+		])
+		.await
+		.unwrap();
+		let err = run(&["moq", "auth", "public", "--key", private.to_str().unwrap()])
+			.await
+			.unwrap_err();
+		assert!(err.to_string().contains("symmetric keys have no public key"), "{err:#}");
 	}
 
 	// Both halves in one place would interleave on stdout, or leave the private key in the

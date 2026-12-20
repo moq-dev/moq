@@ -1764,6 +1764,8 @@ interface Hooks {
 	staleAt: (subscriber: Subscriber, key: bigint, fetched?: boolean, within?: Within) => Expiry;
 	/** Whether a successor below the copy's cap starts this reader's wall clock for `key`. */
 	hasSuccessor: (subscriber: Subscriber, key: bigint, cap: bigint) => boolean;
+	/** Failed live keys still in the track cache, for recovery from another route. */
+	failedLive: (subscriber: Subscriber) => ReadonlySet<bigint>;
 	/** A group the subscriber's track still caches, as a fresh read handle. */
 	cachedGroup: (subscriber: Subscriber, key: bigint, from?: number) => GroupConsumer | undefined;
 	/**

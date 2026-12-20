@@ -571,6 +571,9 @@ pub fn supervise(
 	if let Some(registration) = &registration {
 		registration.established(&session, &lease);
 	}
+	if lease.granted().link.is_some() {
+		serving.accepted_link();
+	}
 	let mut lease = lease.authorizing(&session);
 	let mut shutdown = serving.shutdown.clone();
 	// An async block, not an async fn: an async fn stores each argument twice, as a capture and

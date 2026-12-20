@@ -1,16 +1,37 @@
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    impl MaxFilter {
+        pub(crate) open spec fn uninitialized(&self) -> bool {
+            self.samples[0].value.is_none() && self.samples[1].value.is_none() && self.samples[2].value.is_none()
+        }
+        pub(crate) open spec fn inv(&self) -> bool {
+            self.samples[0].value.is_some() && self.samples[1].value.is_some() && self.samples[2].value.is_some()
+                && self.samples[0].value.unwrap() >= self.samples[1].value.unwrap()
+                && self.samples[1].value.unwrap() >= self.samples[2].value.unwrap()
+                && self.samples[0].round <= self.samples[1].round && self.samples[1].round <= self.samples[2].round
+        }
+    }
+}
+
 use std::fmt::Debug;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const MAX_FILTER_LEN: usize = 3;
 
 /// Tracks the maximum value of a data stream over a fixed time window
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Copy, Clone, Debug)]
-pub(super) struct MaxFilter {
-    window: u64,
+pub(crate) struct MaxFilter {
+    pub(crate) window: u64,
     // sample on index 0 has the maximum value followed in descending order
     // by samples on index 1 and then 2
-    samples: [MaxSample; MAX_FILTER_LEN],
+    pub(crate) samples: [MaxSample; MAX_FILTER_LEN],
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl MaxFilter {
     pub(super) fn new(window: u64) -> Self {
         Self {
@@ -26,6 +47,16 @@ impl MaxFilter {
     ///
     /// `current_round` represents a sequence number counting upwards from 0 monotonically
     /// `measurement` is what is tracked as the max values over time
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            self.uninitialized() || (self.inv() && current_round >= self.samples[2].round),
+        ensures
+            final(self).inv(),
+            final(self).window == old(self).window,
+            final(self).samples[2].round <= current_round,
+            current_round - final(self).samples[0].round <= final(self).window,
+    ))]
     pub(super) fn update_max(&mut self, current_round: u64, measurement: u64) {
         let sample = MaxSample {
             round: current_round,
@@ -37,21 +68,34 @@ impl MaxFilter {
             ||  sample.round.saturating_sub(self.samples[2].round) > self.window
         // nothing left in window?
         {
-            self.samples.fill(sample); // forget earlier samples
+            self.samples = [sample, sample, sample];
             return;
         }
 
         if sample.value >= self.samples[1].value {
-            self.samples[1] = sample;
-            self.samples[2] = sample;
+            self.samples = [self.samples[0], sample, sample];
         } else if sample.value >= self.samples[2].value {
-            self.samples[2] = sample;
+            self.samples = [self.samples[0], self.samples[1], sample];
         }
 
         self.subwin_update(sample);
     }
 
     /// As time advances, update the 1st, 2nd, and 3rd choices
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires
+            self.inv()
+                && sample.value.is_some()
+                && self.samples[2].value.unwrap() >= sample.value.unwrap()
+                && sample.round >= self.samples[2].round
+                && sample.round - self.samples[2].round <= self.window,
+        ensures
+            final(self).inv(),
+            final(self).window == old(self).window,
+            final(self).samples[2].round <= sample.round,
+            sample.round - final(self).samples[0].round <= final(self).window,
+    ))]
     fn subwin_update(&mut self, sample: MaxSample) {
         let dt = sample.round.saturating_sub(self.samples[0].round);
         if dt > self.window {
@@ -62,27 +106,22 @@ impl MaxFilter {
              * may also be outside the window (we checked on entry
              * that the third choice was in the window).
              */
-            self.samples[0] = self.samples[1];
-            self.samples[1] = self.samples[2];
-            self.samples[2] = sample;
+            self.samples = [self.samples[1], self.samples[2], sample];
             if sample.round.saturating_sub(self.samples[0].round) > self.window {
-                self.samples[0] = self.samples[1];
-                self.samples[1] = self.samples[2];
-                self.samples[2] = sample;
+                self.samples = [self.samples[1], self.samples[2], sample];
             }
         } else if self.samples[1].round == self.samples[0].round && dt > self.window / 4 {
             /*
              * We've passed a quarter of the window without a new sample
              * so take a 2nd choice from the 2nd quarter of the window.
              */
-            self.samples[2] = sample;
-            self.samples[1] = sample;
+            self.samples = [self.samples[0], sample, sample];
         } else if self.samples[2].round == self.samples[1].round && dt > self.window / 2 {
             /*
              * We've passed half the window without finding a new sample
              * so take a 3rd choice from the last half of the window
              */
-            self.samples[2] = sample;
+            self.samples = [self.samples[0], self.samples[1], sample];
         }
     }
 }
@@ -96,12 +135,13 @@ impl Default for MaxFilter {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Copy, Clone, Default)]
-struct MaxSample {
+pub(crate) struct MaxSample {
     /// `round` count, not a timestamp as per <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.1>
     /// can also be a count of cycle as per <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.6>
-    round: u64,
-    value: Option<u64>,
+    pub(crate) round: u64,
+    pub(crate) value: Option<u64>,
 }
 
 // Based on Linux kernel code released here

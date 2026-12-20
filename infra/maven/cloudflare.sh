@@ -9,6 +9,8 @@
 # Environment:
 #   CLOUDFLARE_API_TOKEN  DNS, Transform Rules, and Config Rules edit on moq.dev
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 ZONE=6e4171f84c4faa5bb2c9549723eda5d7 # moq.dev
 HOST=maven.moq.dev

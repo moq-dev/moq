@@ -42,14 +42,16 @@ stands unread, so its frames are never observed. When it is
 [backlog](#the-joins-backlog), they report its arrival instead, which ends the
 join as late as its observed backlog would.
 
-Natively that holds only as far as the caller lets it. The container consumer
+A standalone native decoder uses a single container consumer. It
 reads groups in sequence order and applies its age budget inside `read()`, so a
 group skipped for age is never observed, and a frame queued behind a stalled
 group is observed when the stall clears. A missing group, one that has delivered
 no frame, is given up by the live join's `max` alone, like any stale
 group; its `min` only sets where the join starts. Each frame is timed by when it
 landed in the node's cache, not when the read reached it, so the frames a hole
-holds back read as on time rather than as jitter. The browser player leaves the hole to the transport: it reads its audio
+holds back read as on time rather than as jitter.
+
+The browser player and `moq play` leave the hole to the transport. Each reads audio
 through an ordered track reader whose own live join's `max` is what the ring holds of
 the delay plus the stretch threshold, past which the ring would skip the hole's
 audio anyway, and plays each gap that reader reports as the hole. The reader
@@ -60,9 +62,7 @@ past it lands still plays it, and a viewer resuming behind a replayed backlog
 does not hold the live audio for the backlog's oldest group. That reader's
 budget is its own: a second subscription to the same track, read in arrival
 order, observes every frame its own wider budget receives, so the late groups
-the reader gives up on are still measured. A caller that estimates keeps the budget past the target, which is why
-`moq play` waits on a stalled audio group for the delay plus the estimate's 2 s
-ceiling. The observation is also only as honest as
+the reader gives up on are still measured. The observation is also only as honest as
 the caller is prompt: `read()` is timed when it resolves, so a player drains it
 as packets come and lets the playback buffer hold the target, rather than
 pacing reads to the speaker.
@@ -73,10 +73,8 @@ before any container sees them, at the relay and in the receiver's own transport
 subscriber, so a subscription cut to the target hides every frame later than
 the target: the estimate creeps up one bucket at a time while the frames it
 should have measured go unplayed. In automatic mode both implementations subscribe with the delay
-plus the estimate's own 2 s ceiling, whatever the player's `stretch` setting:
-`moq play` through its age budget, and the browser through the audio
-subscription it observes arrivals on, beside the narrower ordered one it plays. So any lateness the estimator can measure is
-observed at once. A buffered browser player keeps its subscription at least the
+plus the estimate's own 2 s ceiling on the arrival reader, whatever the player's
+`stretch` setting. The ordered reader uses the shorter playback budget. A buffered browser player keeps its subscription at least the
 delay plus its lookahead.
 Browser video keeps the shared budget, because a longer one fetches whole stale
 groups, so a broadcast with no audio measures only the lateness that budget
@@ -1080,7 +1078,9 @@ them apart: it plays up to about a span longer than received.
 `depth` counts everything received ahead of the playhead, decoded or still
 encoded, in the browser. The browser holds the part of the target above its
 ring's floor encoded, and a buffered player its whole lookahead. Native
-playback decodes everything at once and counts only decoded PCM. The browser's
+playback counts only decoded PCM. It holds excess delay encoded once the
+ring can cover its opening latency, configured minimum and stretch window,
+within the available room. The browser's
 decode gate releases a playing ring's next frame while what it was given,
 landed or still decoding, reaches less than its floor and one window past the
 playhead, so the ring always holds a full window to stretch, and a hole in the

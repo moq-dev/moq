@@ -400,6 +400,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-watch" = rec {
+      packageId = "moq-watch";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-watch";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-webrtc" = rec {
       packageId = "moq-webrtc";
       build = internal.buildRustCrateWithFeatures {
@@ -411,9 +421,9 @@ rec {
       debug = internal.debugCrate { inherit packageId; };
     };
     "qmux" = rec {
-      packageId = "qmux 0.8.0";
+      packageId = "qmux 0.8.3";
       build = internal.buildRustCrateWithFeatures {
-        packageId = "qmux 0.8.0";
+        packageId = "qmux 0.8.3";
       };
 
       # Debug support which might change between releases.
@@ -11877,7 +11887,7 @@ rec {
       };
       "hang" = rec {
         crateName = "hang";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -15307,7 +15317,7 @@ rec {
       };
       "kio" = rec {
         crateName = "kio";
-        version = "0.7.0";
+        version = "0.7.2";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -15581,8 +15591,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "serde_json";
@@ -15614,11 +15624,11 @@ rec {
           "unsafe"
         ];
       };
-      "kla" = rec {
-        crateName = "kla";
-        version = "0.4.0";
+      "klaw" = rec {
+        crateName = "klaw";
+        version = "0.6.0";
         edition = "2024";
-        sha256 = "1lypy906gas1f55209r14a81wa7n4pmgisxgarssx8xqcq4icx3g";
+        sha256 = "050cv297rk7dzayihwaiavr924siyla6lwklmp5la86ya5ffmbrz";
         dependencies = [
           {
             name = "hashbrown";
@@ -15635,9 +15645,9 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.5.0";
+        version = "0.5.1";
         edition = "2024";
-        sha256 = "0896xivzjf0h718ky4laz6hxy2zwbrhpii5j9736yfa1gjcddhm3";
+        sha256 = "0as541xky2pgfvwdmvb7157pvhi15qpl3k94v07b5wv8150c33wj";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15936,7 +15946,7 @@ rec {
       };
       "kongest" = rec {
         crateName = "kongest";
-        version = "0.1.0";
+        version = "0.1.2";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16059,7 +16069,7 @@ rec {
       };
       "kuic" = rec {
         crateName = "kuic";
-        version = "0.1.0";
+        version = "0.1.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16174,8 +16184,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "kongest";
@@ -16261,7 +16271,7 @@ rec {
       };
       "kuic-sock" = rec {
         crateName = "kuic-sock";
-        version = "0.1.0";
+        version = "0.1.1";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -16534,7 +16544,7 @@ rec {
       };
       "libmoq" = rec {
         crateName = "libmoq";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -17710,7 +17720,7 @@ rec {
       };
       "moq-archive" = rec {
         crateName = "moq-archive";
-        version = "0.0.26";
+        version = "0.0.29";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -17800,8 +17810,8 @@ rec {
             features = [ "manual" ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-crypto";
@@ -17863,7 +17873,7 @@ rec {
       };
       "moq-audio" = rec {
         crateName = "moq-audio";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18164,7 +18174,7 @@ rec {
       };
       "moq-auth" = rec {
         crateName = "moq-auth";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -18651,7 +18661,7 @@ rec {
       };
       "moq-cli" = rec {
         crateName = "moq-cli";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         crateBin = [
           {
@@ -18796,6 +18806,12 @@ rec {
           {
             name = "moq-video";
             packageId = "moq-video";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "moq-watch";
+            packageId = "moq-watch";
             optional = true;
             usesDefaultFeatures = false;
           }
@@ -18954,10 +18970,6 @@ rec {
             packageId = "mpeg2ts";
           }
           {
-            name = "swole";
-            packageId = "swole";
-          }
-          {
             name = "tempfile";
             packageId = "tempfile";
           }
@@ -19008,10 +19020,12 @@ rec {
           "nvidia" = [
             "moq-video?/nvidia"
             "moq-transcode?/nvidia"
+            "moq-watch?/nvidia"
           ];
           "openh264" = [
             "moq-video?/openh264"
             "moq-transcode?/openh264"
+            "moq-watch?/openh264"
           ];
           "pipewire" = [
             "moq-video?/pipewire"
@@ -19022,6 +19036,8 @@ rec {
             "moq-video/render"
             "dep:moq-audio"
             "moq-audio/playback"
+            "dep:moq-watch"
+            "moq-watch/speaker"
             "dep:pollster"
             "dep:wgpu"
             "dep:winit"
@@ -19041,12 +19057,17 @@ rec {
           "v4l2" = [
             "moq-video?/v4l2"
             "moq-transcode?/v4l2"
+            "moq-watch?/v4l2"
           ];
           "vaapi" = [
             "moq-video?/vaapi"
             "moq-transcode?/vaapi"
+            "moq-watch?/vaapi"
           ];
-          "vpx" = [ "moq-video?/vpx" ];
+          "vpx" = [
+            "moq-video?/vpx"
+            "moq-watch?/vpx"
+          ];
         };
         resolvedDefaultFeatures = [
           "azure"
@@ -19274,7 +19295,7 @@ rec {
       };
       "moq-e2ee" = rec {
         crateName = "moq-e2ee";
-        version = "0.0.27";
+        version = "0.0.30";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19371,7 +19392,7 @@ rec {
       };
       "moq-ffi" = rec {
         crateName = "moq-ffi";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19531,7 +19552,7 @@ rec {
       };
       "moq-gst" = rec {
         crateName = "moq-gst";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19652,7 +19673,7 @@ rec {
       };
       "moq-hls" = rec {
         crateName = "moq-hls";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -19784,8 +19805,8 @@ rec {
             packageId = "async-trait";
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-archive";
@@ -19968,7 +19989,7 @@ rec {
       };
       "moq-json" = rec {
         crateName = "moq-json";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20025,8 +20046,8 @@ rec {
             packageId = "json-patch";
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-json";
@@ -20117,7 +20138,7 @@ rec {
       };
       "moq-mux" = rec {
         crateName = "moq-mux";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20342,7 +20363,7 @@ rec {
       };
       "moq-net" = rec {
         crateName = "moq-net";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -20454,8 +20475,8 @@ rec {
             features = [ "test-support" ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-net";
@@ -20579,7 +20600,7 @@ rec {
       };
       "moq-relay" = rec {
         crateName = "moq-relay";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         crateBin = [
           {
@@ -20740,7 +20761,7 @@ rec {
           }
           {
             name = "qmux";
-            packageId = "qmux 0.8.0";
+            packageId = "qmux 0.8.3";
             usesDefaultFeatures = false;
           }
           {
@@ -20863,8 +20884,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "kongest";
@@ -20992,7 +21013,7 @@ rec {
       };
       "moq-rtmp" = rec {
         crateName = "moq-rtmp";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21130,7 +21151,7 @@ rec {
       };
       "moq-rtsp" = rec {
         crateName = "moq-rtsp";
-        version = "0.0.1";
+        version = "0.0.5";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21350,7 +21371,7 @@ rec {
       };
       "moq-srt" = rec {
         crateName = "moq-srt";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21446,7 +21467,7 @@ rec {
       };
       "moq-stats" = rec {
         crateName = "moq-stats";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21557,7 +21578,7 @@ rec {
       };
       "moq-tokio" = rec {
         crateName = "moq-tokio";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -21649,7 +21670,7 @@ rec {
           }
           {
             name = "qmux";
-            packageId = "qmux 0.8.0";
+            packageId = "qmux 0.8.3";
             usesDefaultFeatures = false;
           }
           {
@@ -21783,8 +21804,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "kuic";
@@ -21906,7 +21927,7 @@ rec {
       };
       "moq-transcode" = rec {
         crateName = "moq-transcode";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -22054,7 +22075,7 @@ rec {
       };
       "moq-uring" = rec {
         crateName = "moq-uring";
-        version = "0.22.0";
+        version = "0.22.3";
         edition = "2024";
         crateBin = [
           {
@@ -22199,8 +22220,8 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -22340,7 +22361,7 @@ rec {
       };
       "moq-video" = rec {
         crateName = "moq-video";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -22439,6 +22460,10 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
+            features = [
+              "decode"
+              "encode"
+            ];
           }
           {
             name = "kodecs-h265";
@@ -22838,9 +22863,148 @@ rec {
           "vulkan-video"
         ];
       };
+      "moq-watch" = rec {
+        crateName = "moq-watch";
+        version = "0.0.1";
+        edition = "2024";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ./moq-watch;
+        };
+        libName = "moq_watch";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
+            name = "hang";
+            packageId = "hang";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            usesDefaultFeatures = false;
+            features = [
+              "async"
+              "runtime"
+            ];
+          }
+          {
+            name = "moq-audio";
+            packageId = "moq-audio";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+          }
+          {
+            name = "moq-video";
+            packageId = "moq-video";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "macros"
+              "sync"
+            ];
+          }
+          {
+            name = "tokio-util";
+            packageId = "tokio-util";
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "moq-shaper";
+            packageId = "moq-shaper";
+          }
+          {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+          }
+          {
+            name = "rind-rustls";
+            packageId = "rind-rustls";
+          }
+          {
+            name = "swole";
+            packageId = "swole";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "rt-multi-thread"
+              "test-util"
+              "time"
+            ];
+          }
+          {
+            name = "url";
+            packageId = "url";
+          }
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+        features = {
+          "default" = [
+            "mediacodec"
+            "nvidia"
+            "v4l2"
+            "vaapi"
+          ];
+          "mediacodec" = [ "moq-video/mediacodec" ];
+          "nvidia" = [ "moq-video/nvidia" ];
+          "openh264" = [ "moq-video/openh264" ];
+          "speaker" = [ "moq-audio/playback" ];
+          "v4l2" = [ "moq-video/v4l2" ];
+          "vaapi" = [ "moq-video/vaapi" ];
+          "vpx" = [ "moq-video/vpx" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "mediacodec"
+          "nvidia"
+          "openh264"
+          "speaker"
+          "v4l2"
+          "vaapi"
+          "vpx"
+        ];
+      };
       "moq-webrtc" = rec {
         crateName = "moq-webrtc";
-        version = "0.22.0";
+        version = "0.22.4";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -22965,8 +23129,8 @@ rec {
         ];
         devDependencies = [
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-mux";
@@ -41804,9 +41968,9 @@ rec {
           "ws"
         ];
       };
-      "qmux 0.8.0" = rec {
+      "qmux 0.8.3" = rec {
         crateName = "qmux";
-        version = "0.8.0";
+        version = "0.8.3";
         edition = "2024";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
@@ -50408,8 +50572,8 @@ rec {
         ];
         dependencies = [
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
         ];
         devDependencies = [

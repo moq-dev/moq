@@ -4,7 +4,7 @@
 //! end commits the source never continues it (that would revoke the end).
 use super::{Config, Held, Seal, resume, seal, track};
 use crate::layout::{self, At, End};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use object_store::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -206,7 +206,7 @@ impl Fair for Archive {
 #[test]
 fn committed_end_survives_crash() {
 	let check = |assumption| {
-		kla::checker(Archive {
+		klaw::checker(Archive {
 			durable: Prefix::Empty,
 			listed: Prefix::Empty,
 			running: true,
@@ -226,11 +226,11 @@ fn committed_end_survives_crash() {
 		.map_err(Box::new)
 	};
 	check(Assumption::Normal).unwrap();
-	let kla::Error::Violation(hidden) = *check(Assumption::HiddenMedia).unwrap_err() else {
+	let klaw::Error::Violation(hidden) = *check(Assumption::HiddenMedia).unwrap_err() else {
 		panic!("missed hidden media")
 	};
 	assert_eq!(hidden.rule, "EndCoversMedia");
-	let kla::Error::Violation(v) = *check(Assumption::Overwrite).unwrap_err() else {
+	let klaw::Error::Violation(v) = *check(Assumption::Overwrite).unwrap_err() else {
 		panic!("missed lost end")
 	};
 	assert_eq!(v.rule, "CommittedEndPreserved");

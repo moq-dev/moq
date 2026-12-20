@@ -2,7 +2,7 @@
 //! the budget of a hole held for placement or for the first START.
 
 use super::*;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct Shed {
@@ -109,6 +109,6 @@ impl Explore for Shed {
 
 #[test]
 fn lite07_a_held_unjudged_drop_keeps_the_narrowest_max_age() {
-	let stats = kla::checker(Shed::default()).check().unwrap();
+	let stats = klaw::checker(Shed::default()).check().unwrap();
 	assert_eq!(stats.distinct, 1 + 6 * (1 + 3 + 9));
 }

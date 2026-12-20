@@ -5503,10 +5503,9 @@ pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
 /// first frames go out late. No min, unlike [`subscribed`], so a live start begins at the newest
 /// group rather than reach back the delay.
 pub(super) fn skipping(source: ExportSource, delay: Duration) -> ExportSource {
-	// Keep fresh groups ahead of a growing backlog, even on resume. Oldest first, a path
-	// narrower than the media feeds the release clock ever later frames; the clock now survives
-	// that at the cost of the pictures the relay expires, and whether oldest first then loses
-	// less is #12300.
+	// Keep fresh groups ahead of a growing backlog, even on resume. Oldest first saved
+	// remuxed video at 8 Mb/s but lost the passthrough tail at 6 Mb/s and failed to
+	// recover passthrough after a 9 s outage at 2 s delay. See moq-dev/moq#12601.
 	source.delivery(
 		crate::container::Delay::default().with_min(None).with_max(delay),
 		moq_net::track::Order::Descending,

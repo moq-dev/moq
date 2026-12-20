@@ -78,6 +78,7 @@ async function load(base: URL | undefined, native: typeof AudioDecoder | undefin
 			return { supported, config };
 		}
 	}
-	globalThis.AudioDecoder = AudioDecoder as unknown as typeof globalThis.AudioDecoder;
+	const codecs: { AudioDecoder: typeof globalThis.AudioDecoder | typeof libav.AudioDecoder } = globalThis;
+	codecs.AudioDecoder = AudioDecoder;
 	return true;
 }

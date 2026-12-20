@@ -681,8 +681,11 @@ impl MoqTrackRequests {
 	/// newest group or not.
 	///
 	/// Readers waiting on them move past without ending, and a relay forwards the skip. A skip is
-	/// final: creating a group there is then refused. A group already finished keeps what it is,
-	/// and one still being written ends skipped.
+	/// protected while fresh by the publisher's finite Max Age, then up to 1,024 retired skip runs
+	/// are retained. Once both indexes forget it, creating a group there may succeed again. A group
+	/// already finished keeps what it is, and one still being written ends skipped. Keep a
+	/// sufficiently long history handler authoritative for retired read verdicts and preserve
+	/// skipped keys across replay.
 	pub fn skip_groups(&self, start: u64, end: u64) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		self.with_requests(|requests| requests.skip_groups(start..end))
@@ -1386,8 +1389,11 @@ impl MoqGroupProducer {
 	}
 
 	/// Give up the group for good: it will never be produced. Its readers end with a skip, and
-	/// creating it again is refused. A finished group was produced after all, so it is refused
-	/// with `Closed`.
+	/// creating it again is refused while fresh Max Age and the bounded retired skip history retain
+	/// the verdict. Once both indexes forget it, an old group may be admitted again. Keep a
+	/// sufficiently long history handler authoritative for retired read verdicts and preserve
+	/// skipped keys across replay. A finished group was produced after all, so it is refused with
+	/// `Closed`.
 	pub fn skip(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		// Taken before ending it, so a call the skip wakes inline can lock the phase.

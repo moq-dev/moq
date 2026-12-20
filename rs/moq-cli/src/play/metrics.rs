@@ -22,8 +22,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use moq_mux::sync::Consumer;
-
-use super::timeline::Playhead;
+use moq_watch::audio::Playhead;
 
 /// How often a sample is taken, the browser probe's interval.
 const INTERVAL: Duration = Duration::from_millis(250);
@@ -190,11 +189,11 @@ impl Metrics {
 		});
 	}
 
-	/// Count received audio the player discarded rather than handed to the
-	/// speaker, and the skips that started.
-	pub(super) fn trimmed(&mut self, audio: Duration, skips: u64) {
-		self.trimmed += audio;
-		self.skips += skips;
+	/// Take the player's count of received audio it discarded rather than handed to
+	/// the speaker, and of the skips that did it.
+	pub(super) fn trimmed(&mut self, stats: &moq_watch::Stats) {
+		self.trimmed = stats.trimmed;
+		self.skips = stats.skips;
 	}
 
 	/// End the measurement: close any gap still open and write one last sample.

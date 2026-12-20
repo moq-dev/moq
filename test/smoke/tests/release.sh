@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise release discovery without registry access or client toolchains.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../sh/jq.sh"
 script=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/release.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

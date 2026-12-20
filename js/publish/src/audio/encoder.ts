@@ -19,6 +19,9 @@ const OPUS_BITRATE_PER_CHANNEL = 32_000;
 const OPUS_FRAME_DURATION = Duration.millis(20);
 // The only frame durations libopus (and so WebCodecs) will encode, in ms.
 const OPUS_FRAME_DURATIONS = [2.5, 5, 10, 20, 40, 60];
+// Absorb roughly 640 ms of a short Opus encoder stall before cutting. The bound still prevents an
+// encoder that never makes progress from retaining unbounded PCM and encoded chunks.
+const ENCODE_QUEUE = 32;
 const AAC_BITRATE_PER_CHANNEL = 64_000;
 const AAC_FRAME_SAMPLES = 1024; // AAC-LC encodes a fixed 1024 samples per frame.
 // Long enough that a volume change doesn't click, short enough that a mute is silent almost at once.
@@ -906,7 +909,10 @@ export class Encoder {
 				// Allow a default group's worth of short packets and enough inputs for codec lookahead
 				// (AAC can prime over four packets) plus a burst of capture. Count from admission through
 				// output: encodeQueueSize misses both a pending AAC drain and callbacks waiting on the page.
-				const limit = Math.max(8, Math.ceil(Container.JOIN.asMicros() / duration.asMicros()));
+				const limit = Math.max(
+					config.codec === "opus" ? ENCODE_QUEUE : 8,
+					Math.ceil(Container.JOIN.asMicros() / duration.asMicros()),
+				);
 				let outstanding = 0;
 				// The prefix of outstanding live inputs already in flight at the last drop.
 				let stale = 0;
@@ -1098,6 +1104,11 @@ export class Encoder {
 					const timestamp = Duration.micros(stamp(data.timestamp));
 					if (!history) {
 						if (outstanding >= limit) {
+							if (!stale) {
+								console.warn("moq-publish: audio encoder overloaded, dropping captured frames", {
+									limit,
+								});
+							}
 							stale = outstanding;
 							this.#estimator.restart();
 							cut();

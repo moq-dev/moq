@@ -5,7 +5,7 @@ import { type Dispose, Once } from "@moq/signals";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, StreamCode, StreamError } from "./error.ts";
+import { Dropped, NotFound, StreamCode, StreamError } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
@@ -699,13 +699,13 @@ test("an unfinished track becomes unroutable when its broadcast closes first", a
 	await expect(reader.recvGroup()).rejects.toMatchObject({ code: StreamCode.Unroutable });
 });
 
-test("an unfinished track cancels readers while its broadcast is open", async () => {
+test("an unfinished track drops readers while its broadcast is open", async () => {
 	const broadcast = new BroadcastProducer();
 	const track = defined(broadcast.createTrack("video"));
 	const reader = broadcast.track("video").subscribe();
 
 	track.close();
-	await expect(reader.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(reader.recvGroup()).rejects.toBeInstanceOf(Dropped);
 });
 
 test("a finished track drains after its broadcast closes", async () => {
@@ -753,7 +753,7 @@ test("a track released unfinished stays readable below its cut while it holds a 
 	// it was left, while one past every group it holds finds nothing.
 	const live = broadcast.track("video").subscribe();
 	expect((await live.recvGroup())?.start).toBe(1n);
-	await expect(live.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(live.recvGroup()).rejects.toBeInstanceOf(Dropped);
 	const past = broadcast.track("video").subscribe({ ranges: [{ start: 2n }] });
 	await expect(past.recvGroup()).rejects.toBeInstanceOf(NotFound);
 });
@@ -770,7 +770,7 @@ test("a late time start inside a released track's newest finished span drains th
 	// from that key on.
 	const inside = broadcast.track("video").subscribe({ ranges: [{ start: 1200n }] });
 	expect((await inside.recvGroup())?.start).toBe(1000n);
-	await expect(inside.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(inside.recvGroup()).rejects.toBeInstanceOf(Dropped);
 	const past = broadcast.track("video").subscribe({ ranges: [{ start: 1400n }] });
 	await expect(past.recvGroup()).rejects.toBeInstanceOf(NotFound);
 	const placed = broadcast.track("video").subscribe({ ranges: [{ start: 1200n }], placed: new Map([[0, 1200n]]) });
@@ -791,7 +791,7 @@ test("a released track's history ends a read bounded below its cut cleanly, and 
 
 	const live = broadcast.track("video").subscribe();
 	expect((await live.recvGroup())?.start).toBe(1n);
-	await expect(live.recvGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(live.recvGroup()).rejects.toBeInstanceOf(Dropped);
 	requests.close();
 });
 
@@ -808,8 +808,8 @@ test("a reader waiting when its track is released wakes for the cut while the ha
 	const largest = live.largest();
 	track.close();
 	const [parkedEnd, finishedEnd, largestEnd] = await Promise.allSettled([parked, finished, largest]);
-	expect(parkedEnd).toMatchObject({ status: "rejected", reason: { code: StreamCode.Cancel } });
-	expect(finishedEnd).toMatchObject({ status: "rejected", reason: { code: StreamCode.Cancel } });
+	expect(parkedEnd).toMatchObject({ status: "rejected", reason: expect.any(Dropped) });
+	expect(finishedEnd).toMatchObject({ status: "rejected", reason: expect.any(Dropped) });
 	expect(largestEnd).toEqual({ status: "fulfilled", value: undefined });
 	requests.close();
 	broadcast.close();
@@ -986,7 +986,7 @@ test("a released track's readers see it closed while its history is still served
 	track.close();
 	const late = broadcast.track("video").subscribe();
 	const bounded = broadcast.track("video").subscribe({ ranges: [{ start: 0n, end: 0n }] });
-	for (const reader of [live, ordered, late]) expect(reader.closed.peek()).toMatchObject({ code: StreamCode.Cancel });
+	for (const reader of [live, ordered, late]) expect(reader.closed.peek()).toBeInstanceOf(Dropped);
 	expect(bounded.closed.peek()).toBeNull();
 	expect(await Promise.race([ordered.nextSkip(), yieldNow().then(() => "pending")])).toBeUndefined();
 	// Still open for the history below the cut.

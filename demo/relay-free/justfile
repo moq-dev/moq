@@ -1,0 +1,34 @@
+set fallback
+
+# Start the producer and browser viewer.
+default: dependencies
+    bun run concurrently --kill-others --names producer,web \
+        "just producer" \
+        "../../sh/demo/wait.sh http://127.0.0.1:4444/certificate.sha256 && just web"
+
+[private]
+dependencies:
+    uv run --no-project python ../../sh/js/install.py update
+
+producer bind="127.0.0.1:4444":
+    cargo run --locked --release -p moq-demo-relay-free -- {{ bind }}
+
+web:
+    bun --bun vite --host 127.0.0.1 --open
+
+# Run the browser against a real local producer.
+# Playwright Chromium must be installed.
+smoke:
+    uv run --no-project python ../../sh/js/install.py frozen
+    bash ../../sh/local.sh cargo build --locked -p moq-demo-relay-free
+    bun run smoke
+
+# Format-check, lint and test the independent producer workspace.
+rust-check:
+    cargo fmt --check
+    CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash ../../sh/local.sh cargo test --locked
+    [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash ../../sh/local.sh cargo doc --locked --no-deps
+
+rust-fix:
+    bash ../../sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets
+    cargo fmt

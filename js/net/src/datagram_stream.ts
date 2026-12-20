@@ -10,7 +10,7 @@ interface DatagramDuplex {
 }
 
 function datagrams(quic: WebTransport): DatagramDuplex | undefined {
-	return (quic as unknown as { datagrams?: DatagramDuplex }).datagrams;
+	return quic.datagrams;
 }
 
 /** The max outgoing datagram payload size, or 0 when this transport cannot send datagrams. */

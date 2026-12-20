@@ -56,6 +56,9 @@ class FeaturesTest(unittest.TestCase):
                         for crate in json.loads(os.environ['FEATURE_LEAKS']):
                             print(crate + ' v1.0.0')
                         features = args[args.index('--features') + 1].split(',') if '--features' in args else []
+                        # The default features a contract pins, by package.
+                        if '--no-default-features' not in args:
+                            features += {'moq-watch': ['nvidia']}.get(args[args.index('-p') + 1], [])
                         for feature, crates in {
                             'openh264': ['openh264', 'openh264-sys2'], 'nvidia': ['kodecs-nvenc'],
                             'render': ['wgpu'], 'vpx': ['libvpx-native-sys'], 'capture': ['cpal'],

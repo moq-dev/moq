@@ -2240,6 +2240,21 @@ export class Publisher {
 			return true;
 		};
 
+		// On lite-07, once delivery resolved, what the wire has yet to hear of `[0, from)` when the
+		// track skipped all of it, to name as `nameSkipped` does at the join. A relay learns that skip
+		// from its upstream's subscribe stream, which can land after the first group's own stream
+		// resolved the join, and the cursor never yields it, since a join placed there starts its window
+		// at `from`. The skip is final, so naming it late contradicts nothing. Synchronous, so a pass
+		// owing nothing yields no turn. Mirrors the Rust `TrackRun::name_track_start`.
+		const trackStartOwed = (): Run[] | undefined => {
+			const from = answerFrom(answer);
+			if (!record || from === undefined || from === 0n || !hasSkip(this.version)) return undefined;
+			// The record first: once named, nothing below `from` is left untold, and only then the track's runs.
+			if (record.firstUntold(0n, from) === undefined || hooks.skippedBelow(track, from) !== from)
+				return undefined;
+			return record.untold(0n, from);
+		};
+
 		// While the source has yet to say where its whole feed starts, `position` the newest this hop
 		// saw: whether a range still unanswered, one the SUBSCRIBE carried or an update added since,
 		// names a group the copy placed as its upstream answered (see `perRange`), so `resolveStart`
@@ -2722,6 +2737,11 @@ export class Publisher {
 					const resolved = await resolveServed(largest);
 					if (resolved === false) return false;
 					if (resolved) continue;
+				}
+				const trackStart = trackStartOwed();
+				if (trackStart) {
+					for (const gap of trackStart) if (!(await forward(gap.start, gap.end, skipHole()))) return false;
+					continue;
 				}
 				if (answer.kind === "waiting") answer.first = undefined;
 				const recv = held

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use super::{Discontinuities, Key};
 use crate::export::Kind;
@@ -194,11 +194,11 @@ impl Explore for Model {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive rendition search")]
 fn discontinuities_never_go_back() {
-	let stats = kla::checker(Model::new()).check().unwrap();
+	let stats = klaw::checker(Model::new()).check().unwrap();
 	assert!(stats.distinct > 1_000, "{stats:?}");
 	// A predecessor a cursor holds stamps after its replacement did, and a replacement stamps
 	// after a restart.
-	let found = kla::checker(Model::new())
+	let found = klaw::checker(Model::new())
 		.find(|m, _| {
 			m.identities.len() >= 2
 				&& m.identities[0].held

@@ -175,6 +175,8 @@ pub(super) struct Mixer {
 	step: f32,
 	/// Accumulator for one chunk, in the device's layout.
 	bus: Vec<f32>,
+	/// Sum of the remaining fades of removed sinks, independent of registration slots.
+	tail: Vec<f32>,
 	/// Scratch for the sink being read, in the device's layout.
 	scratch: Vec<f32>,
 	/// Counts what the mix played, for an [`Observer`](super::Observer).
@@ -222,6 +224,7 @@ impl Mixer {
 			step: 1.0 / (rate as f32 * RAMP),
 			bus: vec![0.0; CHUNK * channels],
 			scratch: vec![0.0; CHUNK * channels],
+			tail: vec![0.; ring::fade::length(rate) * channels],
 			ledger: Ledger::new(observe, rate),
 			heard: 0,
 			#[cfg(all(feature = "capture", feature = "playback"))]
@@ -314,6 +317,9 @@ impl Mixer {
 				Ok(Command::Remove { id }) => {
 					if let Some(index) = self.entries.iter().position(|e| e.id == id) {
 						let entry = self.entries.swap_remove(index);
+						if let Some(fade) = &entry.cons.fade {
+							fade.remove(&mut self.tail, entry.applied);
+						}
 						self.retire(Retired::Sink(entry));
 					}
 				}
@@ -359,7 +365,12 @@ impl Mixer {
 			let samples = frames * channels;
 			let now = start + Duration::from_secs_f64(done as f64 / *rate as f64);
 
-			bus[..samples].fill(0.0);
+			let fading = samples.min(self.tail.len());
+			bus[..fading].copy_from_slice(&self.tail[..fading]);
+			bus[fading..samples].fill(0.);
+			self.tail.copy_within(fading.., 0);
+			let remaining = self.tail.len() - fading;
+			self.tail[remaining..].fill(0.);
 
 			// What the observer counts: frames every sink still being written
 			// supplied, and whether any of them is readable at all. A finished
@@ -530,7 +541,7 @@ mod tests {
 
 		/// [`add`](Self::add) a sink corrected as `correction` says.
 		fn add_corrected(&mut self, gain: Arc<Gain>, correction: ring::Correction) -> (u64, ring::Producer) {
-			let (prod, cons) = ring::channel(
+			let (prod, mut cons) = ring::channel(
 				self.channels,
 				RATE,
 				RATE,
@@ -542,6 +553,7 @@ mod tests {
 				},
 			);
 
+			cons.smooth();
 			let id = self.next;
 			self.next += 1;
 			self.commands
@@ -819,7 +831,10 @@ mod tests {
 
 		harness.commands.send(Command::Remove { id }).unwrap();
 		harness.fill(&mut out);
-		assert!(out.iter().all(|s| *s == 0.0), "removed sink still audible");
+		assert!(out[0] > 0.99);
+		assert!(out.windows(2).all(|pair| pair[0] >= pair[1]));
+		assert!(out[ring::fade::length(RATE) * STEREO..].iter().all(|s| *s == 0.0));
+		assert!(harness.mixer.entries.is_empty());
 	}
 
 	/// A removed sink owns a heap-backed ring buffer. Dropping it in the
@@ -1041,8 +1056,8 @@ mod tests {
 
 		let observation = observer.read().unwrap();
 		assert!(observation.gaps.is_empty(), "{observation:?}");
-		let loud = out.iter().rposition(|sample| sample.abs() > 0.01).unwrap() / STEREO;
-		let played = 4096 - 1 - loud;
+		// Noise starts under the outgoing fade.
+		let played = 4096 - (RATE as usize / 100 + 960);
 		let expected = played as f64 / RATE as f64;
 		assert!(
 			(observation.comfort.as_secs_f64() - expected).abs() < 1e-6,

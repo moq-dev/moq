@@ -705,14 +705,30 @@ It counts the packets on each audio PID and the PCR-only packets on each PID,
 scaling the capture's counts by how much of the source's elementary stream on the
 PID it carries, and fails when their total exceeds the source's.
 
-## Impaired path (`--rate`)
+## Impaired path (`--rate`, `--outage`)
 
-`--rate` puts [`moq-shaper`](../../rs/moq-shaper/README.md) between
-the relay and the subscriber, with 25 ms each way. Unlike `netem` in two network
+`--rate` or `--outage` puts [`moq-shaper`](../../rs/moq-shaper/README.md) between
+the relay and the subscriber, with 25 ms each way by default.
+`--rtt 100ms` sets the total round trip on each shaped link. Unlike `netem` in two network
 namespaces, the shaper needs no privileges and
 leaves the host's network alone. The run prints the shaper's counters beside the
 exporter's `dropped` (missed their deadline), `trimmed` (before the output began)
 and `gaps` (skipped upstream).
+
+`--outage 9s` drops every downstream datagram for nine seconds starting
+halfway through the configured duration on the shaper clock. Recovery is
+unlimited in bandwidth unless you also set `--rate`. The restore must fall
+before the clip ends. The capture deadline remains the clip duration plus 20 s. The shaper must report lost datagrams.
+With `--srt`, the subscriber dials through this independent QUIC shaper
+while the SRT ingest retains its own shaper. An impaired SRT capture is
+graded for media or packet gaps instead of clean-path arrival timing.
+Use the negotiated 1 s latency for SRT and omit `--delay` and `--squeeze`.
+
+For the [delivery-order comparison](https://github.com/moq-dev/moq/pull/12601),
+use this harness on [newest-first](https://github.com/moq-dev/moq/commit/6b7e4e562d3d36a80d7dd482e10755912ffc3e32)
+and [oldest-first](https://github.com/moq-dev/moq/commit/d69ea96160fd1ade7dd12e39b324eeda72761be7).
+The latter uses the playback budget for ordering even on a live join.
+The PR lists the commands, measurements and failures for both builds.
 
 ### Congested path (`--rate`, `--queue`)
 
@@ -738,8 +754,9 @@ unit, so it does not run, and `--open-gop`, which owes every leading picture, is
 refused. A passthrough grades its packets in place and reports its gaps
 (`passthrough.py --loss-ok`), but must still end on the source's last packet.
 
-The run fails unless the rate limit held datagrams back and the export shed
-something: a rate above the media's never narrows the path.
+The rate limit must hold datagrams back. Default-delay TS congestion tests
+also require the export to shed media. Delay sweeps, outages and shaped SRT
+runs report loss even when the playback buffer absorbs the entire backlog.
 
 The default queue is twice the export's delay, so a sender that kept it full
 would make every unit late. The delay-based default (BBRv3) does not: it keeps
@@ -822,7 +839,7 @@ The raw lane retains the unchanged-packet loss contract below.
 the pinned Nix FFmpeg (`-f data` makes it a raw byte pipe, so FFmpeg carries
 the transport stream untouched). `moq import srt --listen` and `moq export srt
 --listen` are the endpoints, both at a 1 s latency. The publish leg goes through
-`moq-shaper`: 25 ms each way, with an uplink token bucket at 110 % of the media
+`moq-shaper`: 25 ms each way by default, with an uplink token bucket at 110 % of the media
 rate behind a 250 ms queue, so the encoder's bursts queue against the round
 trip. The bucket must throttle, so the shaper is proved to be in the path. The
 capture is then graded as the default round trip's is, `decode.py` and `gst.py`

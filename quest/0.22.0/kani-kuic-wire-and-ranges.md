@@ -11,20 +11,20 @@ Non-goals: proving `kuic` stream/loss/congestion state machines (owned by [moq-d
 Decided 2026-12-15 (maintainer, `/quest-plan` on core formal proofs):
 - ✅ Prove `kuic`'s hostile wire parsers and `range_set` implementations with Kani directly on the Rust code, running as its own Nightly matrix leg (`just rs kani kuic`) rather than adding EverParse/C FFI or leaving wire decoders to fuzzing alone (rejected: EverParse/Low\*; leaving `kuic` wire parsers out of Kani).
 
-Implementation guidance:
+Remaining work after [the first bounded proofs](https://github.com/moq-dev/moq/pull/12596):
 
-- Add `#[cfg(kani)]` proof harnesses (`rs/kuic/Cargo.toml`'s own `[lints.rust]` already allows `cfg(kani)`) covering:
-  1. **VarInt & unchecked preconditions (`rs/kuic/src/varint.rs`, `rs/kuic/src/stream.rs`, `rs/kuic/src/connection/send_buffer.rs`, `rs/kuic/src/connection/mod.rs:5231`):** Every `u64 <= VarInt::MAX` roundtrips through `VarInt::encode` / `VarInt::decode` with exact byte length `VarInt::size`; every symbolic byte slice up to 8 bytes decodes without panicking or reading past EOF; every `VarInt::from_u64_unchecked` call site (including `CRYPTO` `frame.offset` at `rs/kuic/src/connection/mod.rs:5231`) satisfies `x <= VarInt::MAX`.
-  2. **Packet headers, frames, transport parameters, and token payload helpers (`rs/kuic/src/{packet,frame,transport_parameters,token}.rs`):** Over every symbolic byte buffer up to a practical bound (matching `moq-net`'s Kani harness budget of minutes), packet header decode, frame decode (all QUIC + extension frame types including `RESET_STREAM_AT`, `ACK_FREQUENCY`, `DATAGRAM`, `ACK` ranges), and transport parameter decode never panic, overflow, or leave cursor advances out of bounds; structured roundtrip checks where deterministic encoding applies. For `rs/kuic/src/token.rs` (where `Token::decode` authenticates via `aead_key.open` first), prove the post-decrypt helpers (`decode_addr`, `decode_ip`, `decode_unix_secs`, and payload decode with a stub `HandshakeTokenKey`) as defense in depth rather than modeling AEAD.
-  3. **Range sets (`rs/kuic/src/range_set/{array_range_set,btree_range_set}.rs`):** Prove across arbitrary bounded sequences of the real operations (`ArrayRangeSet`: `insert`, `insert_one`, `remove`, `contains`, `min`, `max`, `pop_min`; `RangeSet`: `insert`, `remove`, `contains`, `min`, `max`, `pop_min`, `overlapping`) over a small universe (plus boundary values near `0` and `u64::MAX`) that:
-     - Both `ArrayRangeSet` and `RangeSet` preserve sorted, disjoint, non-adjacent, non-empty ranges and match an exact finite bitset reference model.
-     - Explicitly verify or guard `insert_one(u64::MAX)` (`x..x + 1` in `array_range_set.rs:76`) and fix any reachable overflow/panic inline (or document/enforce the exact precondition if `u64::MAX` is unreachable).
-- `kuic` already has its own Nightly matrix job (`just rs kani kuic`); keep its total runtime comfortably within minutes (narrow bounds rather than raising timeouts).
-- Verify each harness catches a scratch broken variant before trusting it.
+- Prove the caller-side bounds for every unchecked VarInt conversion. The stream ID and send-buffer proofs assume legal stream indices and offsets. Establish those assumptions from stream limits and flow-control credit. Track CRYPTO offsets from creation through queueing, splitting and retransmission to the conversion in `connection/mod.rs`. The debug assertion only checks executed paths.
+- Exercise the full frame iterator with symbolic payloads across QUIC and extension frame families, including RESET_STREAM_AT, ACK_FREQUENCY, DATAGRAM, CRYPTO, CLOSE, multipath and ACK ranges. Current checks cover frame type decoding and the ACK and receive timestamp scanners and iterators.
+- Prove `TransportParameters::read` over arbitrary bounded inputs on both sides, including multiple and duplicate parameters. Current coverage is limited to idle timeout and preferred address. Check deterministic round trips for frames, packet headers and parameters.
+- Prove complete post-decryption payload decoding through `Token::decode` with a stub `HandshakeTokenKey`, including trailing bytes. Keep the address, IP and Unix time helper checks.
+- Extend both range sets to arbitrary bounded operation sequences against an exact bitset near zero and the upper u64 boundary. Include insert, remove, contains, min, max and pop_min, plus ArrayRangeSet insert_one and RangeSet overlapping. Check sorted, disjoint, non-adjacent, non-empty runs after each operation. Expose the test-only extrema to Kani.
+- The current ArrayRangeSet proof checks three symbolic insert/remove operations over three points with TinyVec's inline storage. The singleton check covers all u64 values separately. RangeSet checks one run with symbolic membership and overlap queries. Cover heap promotion, reuse and compaction on production storage without forcing unrelated Kani harnesses to use fixed capacity.
+- Keep the existing nightly job within minutes. Verify each new harness catches a broken variant.
 
-Public API: none. Wire: none.
+Public API and wire format stay unchanged.
 
 ## Related
 
+- [Remaining proof coverage](https://github.com/moq-dev/moq/issues/12648)
 - [Prove implicit invariants in kuic and kongest, and retire ReceiveCredit.tla](https://github.com/moq-dev/moq/pull/11620) - covers `kuic` stream/recovery/lease state machines and `kongest` arithmetic
 - [Prove Linux cmsg bounds and termination in kuic-sock and moq-uring with Kani](https://github.com/moq-dev/moq/pull/12504) - sibling Kani proof on the UDP control-message boundary

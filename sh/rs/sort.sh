@@ -2,6 +2,8 @@
 # cargo sort over the workspace root and each crate but workspace-hack, one argument per
 # directory so paths with spaces survive. Extra arguments (such as --check) pass through.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 cd "$(dirname "$0")/../.."
 metadata=$(cargo metadata --locked --no-deps --format-version 1)
 # Windows reports manifest paths with backslashes, and its jq ends lines with CRLF.

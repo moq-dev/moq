@@ -21,6 +21,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A legacy, LOC, or raw AC-3 or E-AC-3 track's frames state their duration from each syncframe header, as FLV import already did, so a decoder that releases two periods together no longer stretches the second one's timing.
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.3...moq-mux-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.2...moq-mux-v0.22.3) - 2026-12-11
+
+### Added
+
+- *(net)* cap compressed frames like plain ones and inflate as a bounded stream ([#10884](https://github.com/moq-dev/moq/pull/10884))
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.1...moq-mux-v0.22.2) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, kio, moq-json
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.0...moq-mux-v0.22.1) - 2026-12-07
+
+### Fixed
+
+- *(mux)* seed the fuzz module from fixtures inside the crate
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-mux-v0.10.25...moq-mux-v0.22.0) - 2026-12-06
 
 ### Added

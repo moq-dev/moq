@@ -21,6 +21,7 @@ import {
 } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
 import {
+	Dropped,
 	NotFound,
 	ProtocolViolation,
 	Skipped,
@@ -964,6 +965,8 @@ class TrackState {
 	// erase a disposition a downstream publisher still has to forward, and as runs so a wide
 	// DROP costs one entry. A sink shares its producer's, which the pool's idle window forgets.
 	drops = new DropSet();
+	// Shared like drops, but only until the failed slot is replaced or evicted.
+	failedLive = new Set<bigint>();
 	// The runs this sink's own fills refused, which it reads as given up beside `drops`.
 	refused = new Signal<readonly DropRun[]>([]);
 	// Every group still in the producer's replay cache, including groups this
@@ -3290,6 +3293,7 @@ export class Producer {
 		sink.producer = this;
 		sink.opened = now();
 		sink.drops = this.#state.drops;
+		sink.failedLive = this.#state.failedLive;
 		const info = this.#state.info.peek();
 		if (info) sink.info.set(info);
 		sink.largest.set(this.#state.largest.peek());
@@ -3585,10 +3589,8 @@ export class Producer {
 		for (const mirror of mirrors) mirror.close();
 	}
 
-	// Take a failed fill answer out of every sink that has not read it, as Rust serves no failed
-	// fetch-only slot; #mirror gives it to no new sink either. The entry stays cached and
-	// reclaimable, as Rust keeps a spent slot until its scan reclaims it, so a reader already
-	// holding it keeps its frames and the fill's own failure.
+	// Only readers that already took the group keep its prefix and terminal error. The
+	// cache retains the failed slot until replacement or eviction.
 	#withhold(entry: CachedGroup): void {
 		for (const [sink, mirror] of entry.mirrors) {
 			// A fetch's own outcome.
@@ -3631,6 +3633,7 @@ export class Producer {
 		const key = entry.group.start;
 		if (this.#cached.get(key) === entry) {
 			this.#cached.delete(key);
+			this.#state.failedLive.delete(key);
 			sortedRemove(this.#keys, key);
 			// The groups gone on either side of it now lie between the same two cached groups.
 			// At `key` too: a fetched copy keeps the departure of the live group it stands in for.
@@ -3870,10 +3873,10 @@ export class Producer {
 			// Skipped, by its producer or a relay's upstream: the key never existed, for good, which
 			// any copy says.
 			if (toStreamCode(error) === StreamCode.Skip) this.#skipCopy(entry);
-			// No reader is handed a failed fill answer (see #withhold), withheld as it aborts so a
-			// read that follows at once cannot take it: its key is unknown again, owed while the
-			// feed owes it, else judged by budget or filled again.
-			else if (fetched) this.#withhold(entry);
+			else {
+				if (!fetched) this.#state.failedLive.add(group.start);
+				this.#withhold(entry);
+			}
 		});
 		void group.closed.then((closed) => {
 			// An aborted live edge is no longer protected, so it may expire like any other.
@@ -4634,18 +4637,21 @@ export class Producer {
 	 * Release this producer. Idempotent.
 	 *
 	 * With an end declared ({@link finish} or {@link finishAt}), the track ends
-	 * there and its subscribers drain to it. Without one, subscribers get an `Unroutable`
-	 * {@link StreamError} if the broadcast already closed, or `Cancel` otherwise.
-	 * This is the only way to stop a track, mirroring a dropped
-	 * Rust `track::Producer`; refuse a request with an error through `Request.reject` instead.
+	 * there and its subscribers drain to it. Without one, subscribers get a terminal `Dropped`
+	 * error, or `Unroutable` if the broadcast already closed. A replacement `createTrack` does not
+	 * continue a dropped track. This is the only way to stop a track, mirroring a dropped Rust
+	 * `track::Producer`; refuse a request with an error through `Request.reject` instead.
 	 */
 	close(): void {
 		if (this.#state.end.peek() !== undefined) {
 			this.#close(undefined, true);
 			return;
 		}
-		const code = this.#broadcastClosed?.peek() === null ? StreamCode.Unroutable : StreamCode.Cancel;
-		this.#close(new StreamError(code, { message: `track ${this.name} closed without finish` }), true);
+		const abort =
+			this.#broadcastClosed?.peek() === null
+				? new StreamError(StreamCode.Unroutable, { message: `track ${this.name} closed without finish` })
+				: new Dropped(`track ${this.name} dropped without finishing`);
+		this.#close(abort, true);
 	}
 
 	// `abort` is undefined for a clean close, which keeps whatever end was declared. A received
@@ -4702,9 +4708,8 @@ export class Producer {
 			this.#unlink(entry);
 			this.#uncache(entry);
 		}
-		// A group still buffered for a subscriber is left to it: the abort above already ended an
-		// unfinished one, a finished one stays readable, and a front that takes either continues it
-		// from another copy. Releasing it here would end that continuation at its next short close.
+		// Finished groups stay buffered. A front can continue a short close on another copy,
+		// which releasing the reader here would prevent.
 		// One its history still serves is kept open, as one subscribing later is (see #addSink), until
 		// its read or that history ends, waking on this release (see `Subscriber.#groupChanged`). Any
 		// other ends as one subscribing later would on a release (see #readEnd), and with the abort
@@ -7810,6 +7815,7 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer && cachedLanded(producer, start, end);
 		};
+		hooks.failedLive = (subscriber) => subscriber.#state.failedLive;
 		hooks.holdsGroup = (subscriber, key, whole) => {
 			const producer = subscriber.#state.producer;
 			return producer !== undefined && cachedHolds(producer, key, whole);
@@ -8380,7 +8386,7 @@ export class Subscriber {
 	// control state, popping the group, and positioning its frames are one JavaScript turn.
 	#tryRecvGroup(dispositions: Dispositions = false): Recv {
 		// A front never reports a failed group as a drop, whatever the mode: it reads its own copies
-		// for budget skips only, and continues a failed group through its recovery.
+		// for budget skips only. Another route may still have the group.
 		if (this.#resume) return this.#tryResumed(false, dispositions !== false);
 		const refused = this.#settle();
 		if (refused) return { kind: "error", error: refused, refused: true };

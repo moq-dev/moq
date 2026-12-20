@@ -1,7 +1,7 @@
 //! Two ordered streams race around a common remote hop. Keep a copy at
 //! session 1 on the second stream while the first names session 2 dead.
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use super::*;
 
@@ -143,10 +143,10 @@ impl Explore for Race {
 fn remote_floor_drain_and_limits() {
 	let init = Race::default();
 	for prefix in [&[Dead, Drain, Reopen][..], &[Drain, Longest, TooLong, Short]] {
-		kla::checker(init.clone())
+		klaw::checker(init.clone())
 			.find(|s, _| s.0 == prefix)
 			.unwrap()
 			.expect("boundary reached");
 	}
-	kla::checker(init).check().unwrap();
+	klaw::checker(init).check().unwrap();
 }

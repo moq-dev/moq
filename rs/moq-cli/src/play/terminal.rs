@@ -2,17 +2,13 @@
 //! the decoder and speaker keep running on the runtime's worker threads.
 
 use std::io::{self, IsTerminal, Write};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use kio::clock::{self, Instant};
-use moq_mux::sync::Producer as Presentation;
-use tokio::sync::{Notify, watch};
+use kio::clock;
 
-use super::args::{Args, Render};
-use super::media::Media;
-use super::output::{Event, Output, Pictures};
+use super::args::Render;
+use super::{Feedback, Start, over};
 
 mod draw;
 use draw::{Display, Pane};
@@ -25,47 +21,9 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-#[derive(Clone)]
-struct Remote {
-	events: watch::Sender<Event>,
-	wake: Arc<Notify>,
-}
-
-impl Output for Remote {
-	type Speaker = moq_audio::playback::Engine;
-
-	async fn speaker(&self) -> anyhow::Result<Self::Speaker> {
-		Ok(Self::Speaker::open(Default::default()).await?)
-	}
-
-	fn send(&self, event: Event) {
-		match event {
-			Event::Wake => self.wake.notify_one(),
-			Event::Trimmed { .. } | Event::Utterance(_) => {}
-			Event::VideoReport(_) | Event::Ended | Event::Finished | Event::Failed(_) => {
-				// A cancelled video task can drop its report guard after Media
-				// exits. Coalesce reports, but never overwrite the final verdict.
-				self.events.send_if_modified(|current| {
-					if matches!(current, Event::Ended | Event::Finished | Event::Failed(_)) {
-						return false;
-					}
-					*current = event;
-					true
-				});
-			}
-		}
-	}
-
-	async fn render(&self) -> moq_video::Output {
-		moq_video::Output::Cpu
-	}
-}
-
 pub(super) async fn run(
-	origin: moq_net::origin::Consumer,
-	broadcast: String,
-	args: Args,
-	echo: Option<crate::report::EchoTarget>,
+	start: Start,
+	feedback: &mut Feedback,
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
 	let mut signals = crate::Signals::new()?;
@@ -76,11 +34,8 @@ pub(super) async fn run(
 	let console = platform::Console::open()?;
 	let mut pane = platform::size()?;
 	let mut stdout = io::stdout().lock();
-	let kitty = if probe(
-		args.render,
-		io::stdin().is_terminal(),
-		std::env::var_os("TMUX").is_some(),
-	) {
+	let render = start.args.render;
+	let kitty = if probe(render, io::stdin().is_terminal(), std::env::var_os("TMUX").is_some()) {
 		stdout.write_all(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")?;
 		stdout.flush()?;
 		match query(async |buf| Ok(console.read(buf).await?)).await? {
@@ -88,44 +43,18 @@ pub(super) async fn run(
 			None => return Ok(()),
 		}
 	} else {
-		args.render == Render::Kitty
+		render == Render::Kitty
 	};
 	let display = Display::enter(stdout, pane, kitty)?;
 
-	let presentation = Presentation::new(args.fixed_delay().unwrap_or_default());
-	let video = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-	let drained = Arc::new(Notify::new());
-	let pictures = Pictures::new(video.clone(), presentation.consume(), drained.clone());
-	let (viewport, viewed) = watch::channel(pane.orientation());
-	let (events, received) = watch::channel(Event::Wake);
-	let wake = Arc::new(Notify::new());
-	let stop = tokio_util::sync::CancellationToken::new();
-	let mut media = tokio::task::JoinSet::new();
-	media.spawn(
-		Media {
-			echo,
-			origin,
-			broadcast,
-			args,
-			video,
-			presentation,
-			playhead: Default::default(),
-			drained,
-			output: Remote {
-				events,
-				wake: wake.clone(),
-			},
-			viewport: viewed,
-			stop: stop.clone(),
-		}
-		.run(),
-	);
-
+	// The terminal draws from system memory.
+	let (mut player, _speaker) = start.player(moq_video::Output::Cpu)?;
+	player.set_video_target(moq_watch::video::Target::new(pane.orientation()));
+	let frames = player.frames();
 	let mut playback = Playback {
-		pictures,
+		wake: frames.wake(),
+		frames,
 		display,
-		received,
-		wake,
 	};
 	let quit = keys(&console);
 	tokio::pin!(quit);
@@ -134,7 +63,6 @@ pub(super) async fn run(
 			() = signals.recv() => break Ok(()),
 			result = &mut quit => break result,
 			result = network.join_next(), if !network.is_empty() => {
-				stop.cancel();
 				break result.expect("nonempty").context("MoQ transport task failed")?.context("MoQ transport failed");
 			}
 			_ = async {
@@ -146,48 +74,52 @@ pub(super) async fn run(
 				let new = platform::size()?;
 				if new != pane {
 					pane = new;
-					let orientation = pane.orientation();
-					viewport.send_if_modified(|held| std::mem::replace(held,orientation) != orientation);
+					player.set_video_target(moq_watch::video::Target::new(pane.orientation()));
 					playback.display.resize(pane)?;
 				}
 			}
-			result = playback.next() => if !result? {break Ok(());}
+			() = player.changed() => {
+				let status = player.status();
+				feedback.follow(&status);
+				if let Some(Err(err)) = over(&status) {
+					break Err(err);
+				}
+			}
+			result = playback.next() => if !result? {
+				break over(&player.status()).unwrap_or(Ok(()));
+			}
 		}
 	};
 	drop(playback);
-	media.shutdown().await;
+	drop(player);
 	result
 }
 
 struct Playback<W: Write> {
-	pictures: Pictures,
+	frames: moq_watch::video::Frames,
 	display: Display<W>,
-	received: watch::Receiver<Event>,
-	wake: Arc<Notify>,
+	wake: moq_watch::video::Wake,
 }
 
 impl<W: Write> Playback<W> {
-	/// One media event or clock deadline, including the final queued pictures.
+	/// Wait for new media or the next deadline, then draw what is due. `false` once
+	/// playback is over and every picture was handed out.
 	async fn next(&mut self) -> anyhow::Result<bool> {
-		let deadline = self.pictures.deadline(Instant::now());
+		let deadline = self.frames.deadline();
 		tokio::select! {
 			biased;
-			event = self.received.changed(), if !self.pictures.ending => {
-				event.context("video playback task closed without a final event")?;
-				if !self.pictures.event(self.received.borrow_and_update().clone())? {return Ok(false);}
-			}
-			_ = self.wake.notified() => {}
-			_ = async {clock::sleep_until(deadline.expect("guarded")).await}, if deadline.is_some() => {}
+			_ = self.wake.changed() => {}
+			_ = async { clock::sleep_until(deadline.expect("guarded")).await }, if deadline.is_some() => {}
 		}
-		if let Some(frame) = self.pictures.select()
+		if let Some(frame) = self.frames.select()
 			&& !self.display.show(frame)?
 		{
-			self.pictures.discard();
+			self.frames.discard();
 		} else {
 			// A poster reaches its scheduled turn without another draw.
-			self.pictures.shown();
+			self.frames.shown();
 		}
-		Ok(!self.pictures.ended(true))
+		Ok(!self.frames.ended())
 	}
 }
 

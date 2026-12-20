@@ -1,5 +1,5 @@
 use super::{Event::*, *};
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 impl Machine for Model {
 	type Event = Event;
@@ -21,7 +21,7 @@ impl Explore for Model {
 /// timeout must leave the serving session in place and permit another probe.
 #[test]
 fn a_failed_probe_signature_can_be_retried() {
-	let trace = kla::checker(Model::new(Restart::Redial, true))
+	let trace = klaw::checker(Model::new(Restart::Redial, true))
 		.find(|m, _| {
 			matches!(
 				m.live().and_then(|l| l.probe.as_ref()).map(|p| &p.state),

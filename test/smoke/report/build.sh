@@ -10,6 +10,8 @@
 # history.json URL and this run is appended to it (last 60 runs kept). A history
 # that can't be fetched starts a new one; one that fetches but doesn't parse fails.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../sh/jq.sh"
 
 results="$1"
 logs="$2"

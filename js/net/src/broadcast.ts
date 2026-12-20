@@ -51,9 +51,8 @@ class BroadcastState {
 	// The tracks the broadcast lists, and the readers listing them.
 	listing = new Listing(this.closed);
 	// The tracks the application inserted. A finished one stays and keeps serving its cache, as a Rust
-	// producer finished but held does; an unfinished one released stays while its history is served
-	// or its cache holds a group, for the reads it answers (see `hooks.trackAnswers`), as a Rust
-	// broadcast keeps a dropped track. removeTrack drops either.
+	// producer finished but held does. An unfinished one is terminal for its readers, while retained
+	// history may remain for independent fetches until the cache releases it. removeTrack drops either.
 	tracks = new Map<string, track.Producer>();
 	// The on-demand producer for each name, shared by every subscription and info lookup until it closes.
 	requests = new Map<string, track.Producer>();
@@ -581,7 +580,8 @@ export class Producer {
 	 * An append on the track throws if it would reuse a key an earlier track of the name
 	 * wrote in this broadcast, so a replacement writes its first group explicitly. Throws if the
 	 * broadcast is closed, or if the name holds a lone surrogate, which UTF-8 cannot carry. An omitted
-	 * `maxAge` in `info` is zero, the live edge only.
+	 * `maxAge` in `info` is zero, the live edge only. Closing without {@link track.Producer.finish}
+	 * drops the track terminally, so readers do not continue onto a replacement with the same name.
 	 */
 	createTrack(name: string, info: track.InfoInit = {}): track.Producer | undefined {
 		if (this.#state.closed.peek() !== undefined) {

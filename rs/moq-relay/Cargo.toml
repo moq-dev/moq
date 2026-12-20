@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -103,7 +103,7 @@ sd-notify = { workspace = true }
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
 kio = { path = "../kio", features = ["manual", "sim"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 kongest = { path = "../kongest" }
 # relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
 kuic = { path = "../kuic", features = ["_retransmits"] }

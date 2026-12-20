@@ -1,0 +1,46 @@
+:root {
+	color-scheme: dark;
+	font-family: system-ui, sans-serif;
+	background: #111922;
+	color: #e5ecf2;
+}
+
+main {
+	width: min(48rem, calc(100% - 2rem));
+	margin: 3rem auto;
+}
+
+canvas {
+	display: block;
+	width: 100%;
+	height: auto;
+	image-rendering: pixelated;
+	background: #28394c;
+}
+
+canvas:focus-visible {
+	outline: 2px solid #72e3ae;
+	outline-offset: 3px;
+}
+
+#video-info {
+	color: #b4c3d2;
+	font-variant-numeric: tabular-nums;
+}
+
+output {
+	margin-inline-start: 0.5rem;
+	color: #72e3ae;
+	font-variant-numeric: tabular-nums;
+}
+
+#timings {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+	gap: 0.9rem 1.25rem;
+}
+
+#timings dd {
+	margin: 0.25rem 0 0;
+	font-variant-numeric: tabular-nums;
+}

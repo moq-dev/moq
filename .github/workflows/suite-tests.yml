@@ -31,6 +31,7 @@ jobs:
         # `rs quic-sim` sweeps kuic's simulated workloads from a fresh seed; PRs run a fixed 64.
         # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
+        # `rs watch-shaped` proves moq-watch switches its video down and back up on a bufferbloated downlink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.
         # `test hang-fuzz` fuzzes js/hang's binary parsers from a fresh seed; PRs run a fixed 2,000 cases.
         # `test route-sweep` checks random lite-07 meshes against the route rules, and that a withdrawal retracts once, from a fresh seed; PRs run a fixed 8 and 25.
@@ -74,6 +75,8 @@ jobs:
           - recipe: rs quic-sim
             shell: .#rs
           - recipe: rs rung-disable
+            shell: .#rs
+          - recipe: rs watch-shaped
             shell: .#rs
           - recipe: test drill impaired
             shell: .#rs

@@ -63,34 +63,35 @@ fn metrics_need_audio_only_playback() {
 	}
 }
 
-/// A fixed delay skips the estimator's 2 s reach,
-/// sizing audio's staleness budget to `delay + stretch`.
+/// The flags reach the player: a fixed delay, the stretch, and the selection.
+#[cfg(feature = "play")]
 #[test]
-fn a_fixed_delay_sets_the_staleness_budget() {
-	let args = parse(&["--delay", "500ms"]);
-	assert_eq!(args.fixed_delay(), Some(Duration::from_millis(500)));
-	assert_eq!(args.max_delay(), Duration::from_millis(700));
+fn the_flags_configure_the_player() {
+	let args = parse(&["--delay", "500ms", "--stretch", "0", "--video", "off"]);
+	let speaker = moq_watch::audio::Speaker::new(Default::default());
+	let config = args.config(moq_video::Output::Cpu, speaker, None);
+	assert_eq!(config.delay, moq_watch::Delay::Fixed(Duration::from_millis(500)));
+	assert_eq!(config.stretch, Duration::ZERO);
+	assert!(!config.select.has_video());
+	assert!(config.select.has_audio());
 
-	for (stretch, expected) in [
-		("0", Duration::from_millis(500)),
-		("200ms", Duration::from_millis(700)),
-		("5s", Duration::from_millis(5500)),
-	] {
-		let args = parse(&["--delay", "500ms", "--stretch", stretch]);
-		assert_eq!(args.max_delay(), expected, "{stretch}");
-	}
+	let config = parse(&[]).config(
+		moq_video::Output::Cpu,
+		moq_watch::audio::Speaker::new(Default::default()),
+		None,
+	);
+	assert_eq!(config.delay, moq_watch::Delay::Auto);
+	assert_eq!(config.stretch, moq_audio::playout::DEFAULT_STRETCH);
 }
 
-/// The default measures the delay, skips audio past the library's default
-/// stretch onto the clock, and waits on a stalled audio group for the
-/// estimator's ceiling.
+/// The default measures the delay and skips audio past the library's default stretch
+/// onto the clock.
 #[test]
 fn the_delay_defaults_to_the_estimate() {
 	let args = parse(&[]);
 	assert_eq!(args.delay, Delay::Auto);
 	assert_eq!(args.fixed_delay(), None);
-	assert_eq!(args.stretch(), moq_audio::playout::DEFAULT_STRETCH);
-	assert_eq!(args.max_delay(), Duration::from_secs(2));
+	assert_eq!(Duration::from(args.stretch), moq_audio::playout::DEFAULT_STRETCH);
 	assert_eq!(parse(&["--delay", "auto"]).delay, Delay::Auto);
 	assert_eq!(Delay::Auto.to_string(), "auto");
 	assert_eq!(Delay::Fixed(Duration::from_millis(250)).to_string(), "250ms");

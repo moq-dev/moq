@@ -3,6 +3,8 @@
 # pyproject.toml's license-files only takes a path in this tree. Each copy must match the
 # resolved crate's file.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jq.sh"
 cd "$(dirname "$0")/.."
 metadata=$(cargo metadata --locked --format-version 1)
 status=0

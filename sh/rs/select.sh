@@ -10,6 +10,8 @@
 # root Cargo.toml or Cargo.lock change selects the crates it reaches when
 # CHANGED_BASE names the commit the list is diffed from, else everything.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 usage="usage: sh/rs/select.sh check|check-test|lint|fix|test|sweep|platform|cross|nvidia LISTFILE|--all"
 action=${1:?$usage}

@@ -1,119 +1,60 @@
 //! Audio-only playback through the real speaker, without a display event loop.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-
 use anyhow::Context;
-use moq_net::origin;
-use tokio::sync::{Notify, mpsc};
 
-use moq_audio::playback::Observer;
-
-use super::args::Args;
-use super::media::Media;
 use super::metrics::Metrics;
-use super::output::Event;
-use super::output::Output;
-use super::timeline::Playhead;
-use moq_mux::sync::Producer as Presentation;
+use super::{Feedback, Start, over};
 
-/// The speaker and the run loop's events, plus `--metrics`' observer feed.
-#[derive(Clone)]
-struct Headless {
-	events: mpsc::UnboundedSender<Event>,
-	observe: Option<mpsc::UnboundedSender<Observer>>,
-}
-
-impl Output for Headless {
-	type Speaker = moq_audio::playback::Engine;
-
-	async fn speaker(&self) -> anyhow::Result<Self::Speaker> {
-		let engine = moq_audio::playback::Engine::open(Default::default()).await?;
-		if let Some(observe) = &self.observe {
-			let _ = observe.send(engine.observe()?);
-		}
-		Ok(engine)
-	}
-
-	fn send(&self, event: Event) {
-		let _ = self.events.send(event);
-	}
-
-	/// Never asked: headless playback decodes no video.
-	async fn render(&self) -> moq_video::Output {
-		moq_video::Output::Cpu
-	}
-}
-
-pub(crate) async fn run(
-	origin: origin::Consumer,
-	broadcast: String,
-	args: Args,
-	echo: Option<crate::report::EchoTarget>,
+pub(super) async fn run(
+	start: Start,
+	feedback: &mut Feedback,
 	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-	let (events, mut received) = mpsc::unbounded_channel();
-	let presentation = Presentation::new(args.fixed_delay().unwrap_or_default());
-	let playhead = Playhead::default();
-	let (mut metrics, observe) = match &args.metrics {
+	let path = start.args.metrics.clone();
+	// Audio only, so nothing decodes video.
+	let (mut player, speaker) = start.player(moq_video::Output::Cpu)?;
+	let (mut metrics, observe) = match &path {
 		Some(path) => {
-			let (metrics, observe) = Metrics::create(path, presentation.consume(), playhead.clone())?;
+			let (metrics, observe) = Metrics::create(path, player.clock(), player.playhead())?;
 			(Some(metrics), Some(observe))
 		}
 		None => (None, None),
 	};
-	let output = Headless { events, observe };
-	let stop = tokio_util::sync::CancellationToken::new();
-	let mut media = tokio::spawn(
-		Media {
-			echo,
-			origin,
-			broadcast,
-			presentation,
-			playhead,
-			args,
-			video: Arc::new(Mutex::new(VecDeque::new())),
-			drained: Arc::new(Notify::new()),
-			output,
-			// No window, so the catalog's ranking decides.
-			viewport: tokio::sync::watch::channel(None).1,
-			stop: stop.clone(),
-		}
-		.run(),
-	);
+	let mut utterances = player.utterances();
+	// The player opens the speaker once, when audio first plays, and keeps it.
+	let mut observing = observe.is_some();
 
 	// One listener for the whole run: a fresh `ctrl_c()` per iteration misses a signal sent between polls.
 	let ctrl_c = tokio::signal::ctrl_c();
 	tokio::pin!(ctrl_c);
-	let mut completed = false;
 	let result = loop {
 		tokio::select! {
-			event = received.recv() => match event {
-				Some(Event::Wake | Event::VideoReport(_)) => {}
-				Some(Event::Ended | Event::Finished) => break Ok(()),
-				Some(Event::Failed(error)) => break Err(anyhow::anyhow!(error)),
-				Some(Event::Utterance(utterance)) => {
-					if let Some(metrics) = &mut metrics {
-						metrics.utterance(utterance);
-					}
+			() = player.changed() => {
+				let status = player.status();
+				feedback.follow(&status);
+				if let Some(metrics) = &mut metrics {
+					metrics.trimmed(&player.stats());
 				}
-				Some(Event::Trimmed { audio, skips }) => {
-					if let Some(metrics) = &mut metrics {
-						metrics.trimmed(audio, skips);
-					}
+				if let Some(result) = over(&status) {
+					break result;
 				}
-				None => break Err(anyhow::anyhow!("audio playback event channel closed")),
-			},
-			result = &mut media, if !completed => {
-				completed = true;
-				if let Err(error) = result {
-					break Err(error).context("audio playback task failed");
+			}
+			Some(utterance) = utterances.next() => {
+				if let Some(metrics) = &mut metrics {
+					metrics.utterance(utterance);
 				}
-				// Read the queued final event before reporting successful task completion.
-			},
+			}
+			engine = speaker.opened(), if observing => {
+				observing = false;
+				let observer = match engine.observe() {
+					Ok(observer) => observer,
+					Err(err) => break Err(err).context("failed to observe the speaker"),
+				};
+				if let Some(observe) = &observe {
+					let _ = observe.send(observer);
+				}
+			}
 			result = network.join_next(), if !network.is_empty() => {
-				// The origin may be closing with it, which would fail every wait for the broadcast.
-				stop.cancel();
 				break match result {
 					Some(Ok(result)) => result.context("MoQ transport failed"),
 					Some(Err(error)) => Err(error).context("MoQ transport task failed"),
@@ -133,18 +74,14 @@ pub(crate) async fn run(
 		Some(metrics) if result.is_ok() => metrics.finish().await,
 		_ => result,
 	};
-	media.abort();
-	// A completed handle must not be polled twice.
-	if !completed {
-		let _ = media.await;
-	}
+	drop(player);
 	network.shutdown().await;
 	result
 }
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use super::super::Args;
 
 	#[tokio::test]
 	async fn audio_only_needs_no_display_event_loop() {
@@ -165,7 +102,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { Ok(()) });
-		super::super::run(producer.consume(), "audio".into(), args, None, network)
+		super::super::run(producer.consume(), "audio".into(), args, None, network, None)
 			.await
 			.unwrap();
 	}
@@ -193,7 +130,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { Ok(()) });
-		super::super::run(producer.consume(), "audio".into(), args, None, network)
+		super::super::run(producer.consume(), "audio".into(), args, None, network, None)
 			.await
 			.unwrap();
 
@@ -224,7 +161,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { anyhow::bail!("transport test failure") });
-		let error = super::super::run(producer.consume(), "audio".into(), args, None, network)
+		let error = super::super::run(producer.consume(), "audio".into(), args, None, network, None)
 			.await
 			.unwrap_err();
 		assert!(format!("{error:#}").contains("transport test failure"));

@@ -686,3 +686,20 @@ async fn settle_even(writer: &track::Requests, runs: u64, stale: Option<Duration
 		}
 	}
 }
+
+/// A viewer's live join placed at the track's first group learns the skip below it, though the
+/// relay learns that skip only after serving the group: a skip rides the subscribe stream and a
+/// group its own, so either may land first. The viewer tells the track's first group by it.
+#[kio::test]
+async fn a_skip_below_the_first_group_learned_after_the_join_reaches_the_viewer() {
+	let chain = Chain::new([LITE07, LITE07], [forever(), forever(), forever()]).await;
+	let mut viewer = chain.subscribe(Subscription::default()).await;
+	let writer = chain.source.requests();
+	create(&writer, 5);
+	assert_eq!(received(&mut viewer).await, [5].into());
+	assert!(!viewer.is_skipped(0..5), "nothing declared the skip yet");
+	writer.skip_groups(0..5);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(viewer.is_skipped(0..5), "the viewer learned the skip");
+	chain.assert_open("late skip");
+}

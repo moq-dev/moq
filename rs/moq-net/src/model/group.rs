@@ -3371,7 +3371,7 @@ impl Producer {
 	/// still be read or aborted.
 	///
 	/// Once superseded, the group ages in media time from `end` (see
-	/// [`track::Info::max_age`]). Its span, from its start to `end`, holds no other group's
+	/// [`crate::track::Info::max_age`]). Its span, from its start to `end`, holds no other group's
 	/// start, so no successor may start before `end`. An `end` below the group's start, below
 	/// any of its frames' timestamps, or past the start of a group above it on its track is
 	/// [`StreamError::TimestampMismatch`], which aborts the group; one equal to either of the
@@ -3394,7 +3394,12 @@ impl Producer {
 				return Err(err);
 			}
 		};
-		self.end(Some((end, spans, bind)))
+		let changed = (self.handle.cache.clone(), self.start);
+		let result = self.end(Some((end, spans, bind)));
+		if result.is_ok() {
+			changed.0.record_change(changed.1);
+		}
+		result
 	}
 
 	/// End the group without saying where it ends, returning the [`Finished`] group: every
@@ -3461,8 +3466,12 @@ impl Producer {
 	/// Give up the group for good: it will never be produced. Its readers end with
 	/// [`StreamError::Skip`], its cached frames are freed, and the track records its start
 	/// skipped, as [`track::Requests::skip_groups`] does: creating it again is refused with
-	/// [`Error::Skipped`], and a relay serving the track forwards the skip. A no-op once the copy
-	/// already ended, such as by eviction, as in JS.
+	/// [`Error::Skipped`], and a relay serving the track forwards the skip. Admission is bounded:
+	/// a fresh skip is protected through the publisher's original finite [`crate::track::Info::max_age`],
+	/// then up to 1,024 retired skip runs are retained. Once both indexes forget it, an old group
+	/// may be admitted again, so keep a sufficiently long history handler authoritative for
+	/// retired read verdicts and preserve skipped keys across replay. A no-op once the copy already
+	/// ended, such as by eviction, as in JS.
 	pub fn skip(self) {
 		if self.handle.abort_unfinished(Error::Stream(StreamError::Skip))
 			&& let Some(track) = self.handle.cache.track()
@@ -4116,6 +4125,7 @@ impl Handle {
 	pub(super) fn adopt_head(&self, head: &Head) {
 		if let Some(adopted) = self.take_head(head) {
 			self.settle_head(adopted);
+			self.cache.record_change(self.start);
 		}
 	}
 
@@ -4337,6 +4347,7 @@ impl Handle {
 		}
 		guard.release(salvage);
 		guard.close();
+		self.cache.record_change(self.start);
 	}
 
 	/// Whether the group has been aborted (including pool eviction). The track's
@@ -4409,6 +4420,8 @@ impl Handle {
 			&& state.range_end.is_none()
 		{
 			state.range_end = Some(state.next_index);
+			drop(state);
+			self.cache.record_change(self.start);
 		}
 	}
 

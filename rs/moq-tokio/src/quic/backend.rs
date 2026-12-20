@@ -8,6 +8,7 @@ use crate::quic::Resolved;
 use crate::quic::ServerId;
 use futures::future::BoxFuture;
 use moq_crypto::tls::FingerprintVerifier;
+use std::collections::HashMap;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -808,6 +809,68 @@ pub(crate) struct Server {
 	pub(crate) tls: crate::tls::Serve,
 	/// Reloads the QUIC-LB peers for as long as the server runs.
 	_peers: Option<crate::util::Watcher>,
+	pre_handshake: Option<PreHandshakeAdmission>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreHandshakeAdmission {
+	max_per_source: usize,
+	active: Arc<Mutex<HashMap<net::IpAddr, usize>>>,
+}
+
+pub(crate) struct PreHandshakePermit {
+	admission: PreHandshakeAdmission,
+	source: net::IpAddr,
+}
+
+/// Group IPv6 sources by routed /64 while keeping IPv4 addresses canonical.
+fn source_key(ip: net::IpAddr) -> net::IpAddr {
+	match ip.to_canonical() {
+		net::IpAddr::V4(ip) => net::IpAddr::V4(ip),
+		net::IpAddr::V6(ip) => {
+			let segments = ip.segments();
+			net::IpAddr::V6(net::Ipv6Addr::new(
+				segments[0],
+				segments[1],
+				segments[2],
+				segments[3],
+				0,
+				0,
+				0,
+				0,
+			))
+		}
+	}
+}
+
+impl Drop for PreHandshakePermit {
+	fn drop(&mut self) {
+		let Ok(mut active) = self.admission.active.lock() else {
+			return;
+		};
+		let Some(count) = active.get_mut(&self.source) else {
+			return;
+		};
+		*count -= 1;
+		if *count == 0 {
+			active.remove(&self.source);
+		}
+	}
+}
+
+impl PreHandshakeAdmission {
+	fn enter(&self, source: net::IpAddr) -> Option<PreHandshakePermit> {
+		let mut active = self.active.lock().ok()?;
+		let count = active.entry(source).or_default();
+		if *count >= self.max_per_source {
+			return None;
+		}
+		*count += 1;
+		Some(PreHandshakePermit {
+			admission: self.clone(),
+			source,
+		})
+	}
 }
 
 pub(crate) struct Options {
@@ -967,6 +1030,13 @@ impl Server {
 		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| demux.wrap(socket))
 			.map_err(endpoint_error)?;
 		demux.attach(&quic);
+		#[cfg(any(feature = "_relay", test))]
+		let pre_handshake = config.pre_handshake.map(|policy| PreHandshakeAdmission {
+			max_per_source: policy.max_per_source.get(),
+			active: Arc::new(Mutex::new(HashMap::new())),
+		});
+		#[cfg(not(any(feature = "_relay", test)))]
+		let pre_handshake = None;
 
 		Ok(Self {
 			quic,
@@ -975,6 +1045,7 @@ impl Server {
 			simulated: on_sim,
 			tls: served,
 			_peers: peers,
+			pre_handshake,
 		})
 	}
 
@@ -988,8 +1059,28 @@ impl Server {
 		}
 	}
 
+	#[cfg(test)]
 	pub fn accept(&self) -> impl std::future::Future<Output = Option<driver::endpoint::Incoming>> + '_ {
 		self.quic.accept()
+	}
+
+	pub(crate) async fn accept_with_admission(
+		&self,
+	) -> Option<(driver::endpoint::Incoming, Option<PreHandshakePermit>)> {
+		loop {
+			let incoming = self.quic.accept().await?;
+			let Some(admission) = &self.pre_handshake else {
+				return Some((incoming, None));
+			};
+			let Some(incoming) = incoming.validate_address() else {
+				continue;
+			};
+			let Some(permit) = admission.enter(source_key(incoming.remote_address().ip())) else {
+				incoming.refuse();
+				continue;
+			};
+			return Some((incoming, Some(permit)));
+		}
 	}
 
 	pub fn certificates(&self) -> crate::tls::Certificates {
@@ -1222,6 +1313,415 @@ mod tests {
 	use super::*;
 	use url::Url;
 
+	#[test]
+	fn pre_handshake_admission_is_bounded_per_source_and_independent() {
+		let admission = PreHandshakeAdmission {
+			max_per_source: 1,
+			active: Arc::new(Mutex::new(HashMap::new())),
+		};
+		let first = admission
+			.enter("192.0.2.1".parse().unwrap())
+			.expect("first source slot");
+		assert!(
+			admission.enter("192.0.2.1".parse().unwrap()).is_none(),
+			"a source exceeds its budget"
+		);
+		let second = admission
+			.enter("192.0.2.2".parse().unwrap())
+			.expect("second source is independent");
+		drop(first);
+		assert!(
+			admission.enter("192.0.2.1".parse().unwrap()).is_some(),
+			"the slot is released"
+		);
+		drop(second);
+	}
+
+	#[test]
+	fn ipv6_sources_share_a_slash_sixty_four_budget() {
+		let admission = PreHandshakeAdmission {
+			max_per_source: 1,
+			active: Arc::new(Mutex::new(HashMap::new())),
+		};
+		let first = admission
+			.enter(source_key("2001:db8:1:2:3::1".parse().unwrap()))
+			.unwrap();
+		assert!(
+			admission
+				.enter(source_key("2001:db8:1:2:4::1".parse().unwrap()))
+				.is_none()
+		);
+		drop(first);
+	}
+
+	#[cfg(feature = "test-support")]
+	fn sim_server(
+		network: &driver::sim::Network,
+		addr: net::SocketAddr,
+		pre_handshake: Option<listen::PreHandshake>,
+	) -> Server {
+		let config = listen::Config {
+			bind: Some(listen::Bind::Addr(addr)),
+			tls: crate::tls::generated(),
+			pre_handshake,
+			..Default::default()
+		};
+		let tls = config.tls.load().unwrap();
+		Server::new(Options {
+			config,
+			quic: Default::default(),
+			member: None,
+			tls,
+			demux: Default::default(),
+			sim: Some(network.host(addr.ip())),
+		})
+		.expect("sim server init")
+	}
+
+	#[cfg(feature = "test-support")]
+	fn sim_client(
+		network: &driver::sim::Network,
+		bind: net::SocketAddr,
+		fingerprints: Vec<String>,
+	) -> (Client, rustls::ClientConfig) {
+		let mut tls_config = crate::tls::Connect::default();
+		tls_config.fingerprint = fingerprints;
+		let config = connect::Config {
+			bind: Some(bind),
+			tls: tls_config,
+			..Default::default()
+		};
+		let tls = config.tls.build().expect("tls config");
+		let client = Client::simulated(
+			&config,
+			&crate::quic::Config::default(),
+			tls.crypto_provider().clone(),
+			network.host(bind.ip()),
+		)
+		.expect("sim client init");
+		(client, tls)
+	}
+
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn pre_handshake_validates_unvalidated_and_admits_validated_sources() {
+		const LATENCY: Duration = Duration::from_millis(50);
+		const RTT: Duration = Duration::from_millis(100);
+
+		kio::clock::sim::run(async {
+			let network = driver::sim::Network::new(1);
+			let protected_addr: net::SocketAddr = "10.0.0.1:4443".parse().unwrap();
+			let public_addr: net::SocketAddr = "10.0.0.1:443".parse().unwrap();
+			let client_addr: net::SocketAddr = "10.0.0.2:4433".parse().unwrap();
+			let public_client_addr: net::SocketAddr = "10.0.0.2:4434".parse().unwrap();
+
+			let protected = sim_server(
+				&network,
+				protected_addr,
+				Some(listen::PreHandshake {
+					max_per_source: std::num::NonZeroUsize::new(1).unwrap(),
+				}),
+			);
+			let public = sim_server(&network, public_addr, None);
+
+			let path = driver::sim::Path {
+				latency: LATENCY,
+				link: driver::sim::Link::default(),
+			};
+			for (a, b) in [(client_addr, protected_addr), (public_client_addr, public_addr)] {
+				network.path(a, b, |p| *p = path.clone());
+				network.path(b, a, |p| *p = path.clone());
+			}
+
+			let versions = moq_net::Versions::default();
+			let alpns: Vec<Vec<u8>> = versions.alpns().iter().map(|a| a.as_bytes().to_vec()).collect();
+
+			let mut protected_tls = crate::tls::Connect::default();
+			protected_tls.fingerprint = protected.certificates().fingerprints();
+			let mut protected_rustls = protected_tls.build().expect("protected tls");
+			protected_rustls.alpn_protocols = alpns.clone();
+			let protected_cfg = driver::client::Config::new(Arc::new(protected_rustls));
+			let client_ep = network
+				.endpoint(client_addr, driver::endpoint::Config::default())
+				.expect("client endpoint");
+
+			// 1. An unvalidated source dialing the protected listener pays a Retry round-trip.
+			let start = kio::clock::Instant::now();
+			let dial1 = client_ep.connect(&protected_cfg, protected_addr, "localhost").unwrap();
+			let accept1 = async {
+				let (incoming, permit) = protected.accept_with_admission().await.expect("incoming");
+				assert!(permit.is_some(), "protected listener issues a pre-handshake permit");
+				let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+				drop(permit);
+				accepted
+			};
+			let (_conn1, _srv1) = kio::clock::timeout(Duration::from_secs(5), async {
+				tokio::try_join!(
+					async { dial1.await.map_err(|e| Error::Establish(e.to_string())) },
+					accept1
+				)
+			})
+			.await
+			.expect("unvalidated handshake timed out")
+			.expect("unvalidated handshake failed");
+			let unvalidated_elapsed = kio::clock::Instant::now() - start;
+
+			// 2. The public listener does not require Retry, so a fresh source completes one RTT sooner.
+			let mut public_tls = crate::tls::Connect::default();
+			public_tls.fingerprint = public.certificates().fingerprints();
+			let mut public_rustls = public_tls.build().expect("public tls");
+			public_rustls.alpn_protocols = alpns;
+			let public_cfg = driver::client::Config::new(Arc::new(public_rustls));
+			let public_ep = network
+				.endpoint(public_client_addr, driver::endpoint::Config::default())
+				.expect("public client endpoint");
+
+			let start = kio::clock::Instant::now();
+			let dial_pub = public_ep.connect(&public_cfg, public_addr, "localhost").unwrap();
+			let accept_pub = async {
+				let (incoming, permit) = public.accept_with_admission().await.expect("public incoming");
+				assert!(permit.is_none(), "public listener has no pre-handshake permit");
+				super::accept(incoming, versions.alpns(), public.tls.clone()).await
+			};
+			let (_pub_conn, _pub_srv) = kio::clock::timeout(Duration::from_secs(5), async {
+				tokio::try_join!(
+					async { dial_pub.await.map_err(|e| Error::Establish(e.to_string())) },
+					accept_pub
+				)
+			})
+			.await
+			.expect("public handshake timed out")
+			.expect("public handshake failed");
+			let public_elapsed = kio::clock::Instant::now() - start;
+
+			assert!(
+				unvalidated_elapsed.saturating_sub(public_elapsed) > RTT / 2,
+				"protected listener should add a Retry RTT (unvalidated={unvalidated_elapsed:?}, public={public_elapsed:?})"
+			);
+
+			// 3. Once the server's NEW_TOKEN reaches the client's TokenMemoryCache, a subsequent
+			// dial from the same validated address skips Retry.
+			kio::clock::sleep(RTT).await;
+			let start = kio::clock::Instant::now();
+			let dial2 = client_ep.connect(&protected_cfg, protected_addr, "localhost").unwrap();
+			let accept2 = async {
+				let (incoming, permit) = protected.accept_with_admission().await.expect("validated incoming");
+				assert!(permit.is_some());
+				let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+				drop(permit);
+				accepted
+			};
+			let (_conn2, _srv2) = kio::clock::timeout(Duration::from_secs(5), async {
+				tokio::try_join!(
+					async { dial2.await.map_err(|e| Error::Establish(e.to_string())) },
+					accept2
+				)
+			})
+			.await
+			.expect("validated handshake timed out")
+			.expect("validated handshake failed");
+			let validated_elapsed = kio::clock::Instant::now() - start;
+
+			assert!(
+				unvalidated_elapsed.saturating_sub(validated_elapsed) > RTT / 2,
+				"validated source should skip Retry (unvalidated={unvalidated_elapsed:?}, validated={validated_elapsed:?})"
+			);
+
+			protected.shutdown().await;
+			public.shutdown().await;
+		});
+	}
+
+	#[cfg(feature = "test-support")]
+	#[test]
+	fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials_or_public_listener() {
+		kio::clock::sim::run(async {
+			let network = driver::sim::Network::new(2);
+			let protected_addr: net::SocketAddr = "10.0.0.1:4443".parse().unwrap();
+			let public_addr: net::SocketAddr = "10.0.0.1:443".parse().unwrap();
+			let remote_addr: net::SocketAddr = "10.0.0.3:4443".parse().unwrap();
+			let source_a: net::IpAddr = "10.0.0.2".parse().unwrap();
+			let source_b: net::IpAddr = "10.0.0.4".parse().unwrap();
+
+			let protected = sim_server(
+				&network,
+				protected_addr,
+				Some(listen::PreHandshake {
+					max_per_source: std::num::NonZeroUsize::new(1).unwrap(),
+				}),
+			);
+			let public = sim_server(&network, public_addr, None);
+			let remote = sim_server(&network, remote_addr, None);
+
+			let versions = moq_net::Versions::default();
+			let protected_url: Url = format!("moqt://{protected_addr}/.cluster/test").parse().unwrap();
+			let public_url: Url = format!("moqt://{public_addr}/public").parse().unwrap();
+			let remote_url: Url = format!("moqt://{remote_addr}/remote").parse().unwrap();
+
+			// 1. Establish an existing session from source A before saturation.
+			let (client_a0, tls_a0) = sim_client(
+				&network,
+				net::SocketAddr::new(source_a, 0),
+				protected.certificates().fingerprints(),
+			);
+			let (existing_client, existing_server) = kio::clock::timeout(Duration::from_secs(5), async {
+				let dial = client_a0.connect(&tls_a0, protected_url.clone().into(), &versions);
+				let accept = async {
+					let (incoming, permit) = protected.accept_with_admission().await.expect("existing incoming");
+					let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+					drop(permit);
+					accepted
+				};
+				tokio::try_join!(dial, accept)
+			})
+			.await
+			.expect("existing session timed out")
+			.expect("existing session failed");
+
+			// 2. Saturate source A's pre-handshake budget (max_per_source = 1) by holding an admitted
+			// incoming attempt before its TLS handshake completes.
+			let (client_a1, tls_a1) = sim_client(
+				&network,
+				net::SocketAddr::new(source_a, 0),
+				protected.certificates().fingerprints(),
+			);
+			let versions_a1 = versions.clone();
+			let url_a1 = protected_url.clone();
+			let _in_flight_a1 = kio::clock::sim::spawn(async move {
+				let _ = client_a1.connect(&tls_a1, url_a1.into(), &versions_a1).await;
+			});
+			let (held_incoming, held_permit) =
+				kio::clock::timeout(Duration::from_secs(5), protected.accept_with_admission())
+					.await
+					.expect("saturating dial timed out")
+					.expect("saturating incoming");
+			assert!(held_permit.is_some());
+
+			// 3a. While source A's slot is held, another dial from source A is refused.
+			let (client_a2, tls_a2) = sim_client(
+				&network,
+				net::SocketAddr::new(source_a, 0),
+				protected.certificates().fingerprints(),
+			);
+			let res_a2 = kio::clock::timeout(Duration::from_secs(5), async {
+				let dial = client_a2.connect(&tls_a2, protected_url.clone().into(), &versions);
+				let accept = protected.accept_with_admission();
+				tokio::select! {
+					res = dial => res,
+					admitted = accept => panic!("saturated source A must not be admitted: {}", admitted.is_some()),
+				}
+			})
+			.await
+			.expect("saturated dial timed out");
+			assert!(res_a2.is_err(), "saturated source A's excess dial must be refused");
+
+			// 3b. Still while source A's slot is held, a second peer (source B) connects independently.
+			let (client_b, tls_b) = sim_client(
+				&network,
+				net::SocketAddr::new(source_b, 0),
+				protected.certificates().fingerprints(),
+			);
+			kio::clock::timeout(Duration::from_secs(5), async {
+				let dial = client_b.connect(&tls_b, protected_url.clone().into(), &versions);
+				let accept = async {
+					let (incoming, permit) = protected.accept_with_admission().await.expect("second peer incoming");
+					assert_eq!(incoming.remote_address().ip(), source_b);
+					assert!(permit.is_some());
+					let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+					drop(permit);
+					accepted
+				};
+				tokio::try_join!(dial, accept)
+			})
+			.await
+			.expect("second peer dial timed out")
+			.expect("independent second peer must connect");
+
+			// 4. The public listener remains unaffected even for saturated source A.
+			let (client_pub, tls_pub) = sim_client(
+				&network,
+				net::SocketAddr::new(source_a, 0),
+				public.certificates().fingerprints(),
+			);
+			kio::clock::timeout(Duration::from_secs(5), async {
+				let dial = client_pub.connect(&tls_pub, public_url.into(), &versions);
+				let accept = async {
+					let (incoming, permit) = public.accept_with_admission().await.expect("public incoming");
+					assert!(permit.is_none());
+					super::accept(incoming, versions.alpns(), public.tls.clone()).await
+				};
+				tokio::try_join!(dial, accept)
+			})
+			.await
+			.expect("public dial timed out")
+			.expect("public listener must remain independent");
+
+			// 5. Outbound dials from the server's host remain independent.
+			let (outbound, outbound_tls) = sim_client(
+				&network,
+				net::SocketAddr::new(protected_addr.ip(), 0),
+				remote.certificates().fingerprints(),
+			);
+			kio::clock::timeout(Duration::from_secs(5), async {
+				let dial = outbound.connect(&outbound_tls, remote_url.into(), &versions);
+				let accept = async {
+					let (incoming, _) = remote.accept_with_admission().await.expect("remote incoming");
+					super::accept(incoming, versions.alpns(), remote.tls.clone()).await
+				};
+				tokio::try_join!(dial, accept)
+			})
+			.await
+			.expect("outbound dial timed out")
+			.expect("outbound dial must remain independent");
+
+			// 6. Existing established sessions remain independent.
+			let send = async {
+				let mut stream = existing_client
+					.session
+					.open_uni(Default::default())
+					.await
+					.expect("open uni");
+				stream.write_all(&b"still-open"[..]).await.expect("write");
+				let _finished = stream.finish();
+			};
+			let recv = async {
+				let mut stream = existing_server.session.accept_uni().await.expect("accept uni");
+				let data = stream.read_to_end(64).await.expect("read");
+				assert_eq!(data, b"still-open");
+			};
+			kio::clock::timeout(Duration::from_secs(5), async { tokio::join!(send, recv) })
+				.await
+				.expect("existing session traffic timed out");
+
+			// 7. Releasing source A's held pre-handshake permit allows source A to connect again.
+			drop(held_incoming);
+			drop(held_permit);
+			let (client_a3, tls_a3) = sim_client(
+				&network,
+				net::SocketAddr::new(source_a, 0),
+				protected.certificates().fingerprints(),
+			);
+			kio::clock::timeout(Duration::from_secs(5), async {
+				let dial = client_a3.connect(&tls_a3, protected_url.into(), &versions);
+				let accept = async {
+					let (incoming, permit) = protected.accept_with_admission().await.expect("post-release incoming");
+					assert!(permit.is_some());
+					let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
+					drop(permit);
+					accepted
+				};
+				tokio::try_join!(dial, accept)
+			})
+			.await
+			.expect("post-release dial timed out")
+			.expect("source A must connect once its slot is released");
+
+			protected.shutdown().await;
+			public.shutdown().await;
+			remote.shutdown().await;
+		});
+	}
+
 	#[tokio::test]
 	async fn pinned_ipv6_connection() {
 		pinned_connection("[::1]:0", None).await;
@@ -1376,6 +1876,9 @@ mod tests {
 		let config = listen::Config {
 			bind: Some(bind.parse().unwrap()),
 			tls: crate::tls::generated(),
+			pre_handshake: Some(listen::PreHandshake {
+				max_per_source: std::num::NonZeroUsize::new(4).unwrap(),
+			}),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1405,7 +1908,7 @@ mod tests {
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
 		let accept = async {
-			let incoming = server.accept().await.expect("incoming connection");
+			let (incoming, _permit) = server.accept_with_admission().await.expect("incoming connection");
 			super::accept(incoming, versions.alpns(), server.tls.clone()).await
 		};
 		let result = kio::clock::timeout(Duration::from_secs(5), async { tokio::try_join!(dial, accept) })

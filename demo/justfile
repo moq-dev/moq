@@ -529,6 +529,11 @@ relay-key:
 relay-token: relay-key
     ../../sh/demo/token.sh
 
+# Run the direct-connection demo or one of its checks.
+[positional-arguments]
+relay-free *args:
+    just --justfile relay-free/justfile "$@"
+
 # Run the web server targeting the default relay.
 [working-directory("web")]
 web-default:

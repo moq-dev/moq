@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Print the newest stable MoQ release with the requested tag prefix as JSON.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 case "${1:-}" in
     libmoq-v | moq-ffi-v | moq-gst-v | moq-relay-v) prefix=$1 ;;

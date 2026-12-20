@@ -1,7 +1,7 @@
 //! Give each flush to an uncoalesced reference reader and a slow writer.
 //! The latter may send any prefix before the next flush or mute.
 
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::*;
 
@@ -346,7 +346,7 @@ fn coalesced_snapshots() {
 		};
 		use Event::{Flush, Mute, Pop};
 		let witness = |prefix: &[Event]| {
-			kla::checker(init.clone())
+			klaw::checker(init.clone())
 				.find(|s, _| s.trace == prefix)
 				.unwrap()
 				.expect("interleaved writer")
@@ -363,11 +363,11 @@ fn coalesced_snapshots() {
 			// The peer already holds epoch 1. Send its end before epoch 2.
 			assert!(witness(&[Flush(1), Pop, Flush(2), Pop]).pending);
 		}
-		kla::checker(init.clone())
+		klaw::checker(init.clone())
 			.find(|s, _| s.sent == script.len() && !s.pending && !s.trace.contains(&Mute))
 			.unwrap()
 			.expect("unmuted writer caught up");
-		kla::checker(init)
+		klaw::checker(init)
 			.live(&[Property::settles("Drains", |s: &Model| !s.pending)])
 			.unwrap();
 	}

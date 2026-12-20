@@ -1,5 +1,5 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
-import { Group, StreamCode, Track } from "@moq/net";
+import { Group, Errors as NetError, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
 import { Decoder } from "./decoder.ts";
@@ -49,7 +49,7 @@ test("a rejected record ends the track without opening a group", async () => {
 
 	// And the log is missing a record, so the track closes unfinished rather than staying writable:
 	// a later append would present that gap as a complete log. Only the caller sees the cause.
-	await expect(subscriber.nextGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(subscriber.nextGroup()).rejects.toBeInstanceOf(NetError.Dropped);
 });
 
 test("a failed write on the very first record still ends the track", async () => {
@@ -72,11 +72,8 @@ test("a failed write on the very first record still ends the track", async () =>
 		write.mockRestore();
 	}
 
-	// The consumer is handed the group that was already published, and reading it surfaces the
-	// abort. Without ending the track that group stays open and empty, so this read hangs instead.
-	const group = await subscriber.nextGroup();
-	expect(group).toBeDefined();
-	await expect(group?.readFrame()).rejects.toThrow(failure);
+	// The failed first group is withheld. The consumer sees the unfinished track close.
+	await expect(subscriber.nextGroup()).rejects.toBeInstanceOf(NetError.Dropped);
 });
 
 test("stream schema validates on both sides", () => {

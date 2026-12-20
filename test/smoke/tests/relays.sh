@@ -5,8 +5,10 @@ unset FAIL_URL GITHUB_STEP_SUMMARY GITHUB_RUN_ID
 script=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/relays.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp "$script" "$work/relays.sh"
-cat >"$work/smoke.sh" <<'SMOKE'
+mkdir -p "$work/test/smoke" "$work/sh"
+cp "$script" "$work/test/smoke/relays.sh"
+cp "$(cd "$(dirname "$script")/../.." && pwd)/sh/jq.sh" "$work/sh/jq.sh"
+cat >"$work/test/smoke/smoke.sh" <<'SMOKE'
 #!/usr/bin/env bash
 set -euo pipefail
 urls=()
@@ -24,7 +26,7 @@ for url in "${urls[@]}"; do
     printf '%s\trust\trust\t%s\n%s\tDONE\n' "$url" "$status" "$url" >>"$results"
 done
 SMOKE
-chmod +x "$work/smoke.sh"
+chmod +x "$work/test/smoke/smoke.sh"
 cat >"$work/registry.json" <<'JSON'
 {"implementations": {
   "moq-dev-rs": {"roles": {"relay": {"remote": [{"url": "https://moq.example"}]}}},
@@ -38,7 +40,7 @@ cat >"$work/registry.json" <<'JSON'
 }}
 JSON
 
-bash "$work/relays.sh" --registry "$work/registry.json" --json "$work/results.json" >"$work/log" 2>&1
+bash "$work/test/smoke/relays.sh" --registry "$work/registry.json" --json "$work/results.json" >"$work/log" 2>&1
 if [[ $(<"$work/log") == *$'\r'* ]]; then
     echo 'unexpected CR in relay report' >&2
     exit 1
@@ -52,9 +54,9 @@ jq -e '[.endpoints[].url] == [
 echo 'ok: WebSocket twins preserve publish paths, deduplicate URLs, and stay opt-in'
 
 export FAIL_URL=wss://stitcher.example/moq-test
-bash "$work/relays.sh" --registry "$work/registry.json" --json "$work/results.json" >"$work/log" 2>&1
+bash "$work/test/smoke/relays.sh" --registry "$work/registry.json" --json "$work/results.json" >"$work/log" 2>&1
 jq -e '.endpoints[] | select(.url == env.FAIL_URL) | .ok == false and .required == false' "$work/results.json" >/dev/null
-if bash "$work/relays.sh" --registry "$work/registry.json" --required stitcher-moq >"$work/log" 2>&1; then
+if bash "$work/test/smoke/relays.sh" --registry "$work/registry.json" --required stitcher-moq >"$work/log" 2>&1; then
     echo 'expected the required WebSocket endpoint to fail the run' >&2
     exit 1
 fi

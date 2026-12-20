@@ -411,10 +411,9 @@ test("a whole group for a headed sequence is refused, with its head", async () =
 	await accept(fetching);
 
 	await subscriber.handleFetch(await head(fetch.requestId, ["h0", "h1"]));
-	await subscriber.handleGroup(...liveStream(GROUP, 0, ["w0"]));
-
 	const group = await consumer.ordered().nextGroup();
 	expect(group?.start).toBe(GROUP);
+	await subscriber.handleGroup(...liveStream(GROUP, 0, ["w0"]));
 	expect(await group?.closed).toBeInstanceOf(Error);
 });
 
@@ -424,9 +423,9 @@ test("a head that does not meet its tail is refused", async () => {
 
 	await subscriber.handleFetch(await head(fetch.requestId, ["h0", "h1"]));
 	// Object 2 is missing.
-	await subscriber.handleGroup(...liveStream(GROUP, 3, ["t3"]));
-
 	const group = await consumer.ordered().nextGroup();
+	expect(group?.start).toBe(GROUP);
+	await subscriber.handleGroup(...liveStream(GROUP, 3, ["t3"]));
 	expect(await group?.closed).toBeInstanceOf(Error);
 });
 
@@ -467,8 +466,9 @@ test("a head that repeats an Object ID is dropped", async () => {
 
 	await subscriber.handleFetch(await deltaHead(fetch.requestId, ["h0", "h0"], 0));
 
-	const group = await consumer.ordered().nextGroup();
-	expect(await group?.closed).toBeInstanceOf(Error);
+	expect(consumer.tryRecvGroup()).toBeUndefined();
+	await subscriber.handleGroup(...liveStream(GROUP + 1n, 0, ["next"]));
+	expect(await frames(await consumer.recvGroup())).toEqual(["next"]);
 });
 
 test("a tail that is only an End of Group finishes the head", async () => {
@@ -505,8 +505,9 @@ test("a joining FETCH spanning another group drops the head", async () => {
 	});
 	await subscriber.handleFetch(new Reader(undefined, bytes, VERSION));
 
-	const group = await consumer.ordered().nextGroup();
-	expect(await group?.closed).toBeInstanceOf(Error);
+	expect(consumer.tryRecvGroup()).toBeUndefined();
+	await subscriber.handleGroup(...liveStream(GROUP + 1n, 0, ["next"]));
+	expect(await frames(await consumer.recvGroup())).toEqual(["next"]);
 });
 
 // Drafts 20 and 22 fill the current group; only draft 18 sends a joining FETCH.

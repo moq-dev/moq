@@ -26,8 +26,8 @@ Nothing is encoded until someone asks, Cloudflare-style just-in-time per rung:
 The codec work is [`moq-video`](../moq-video): hardware where available (NVDEC +
 NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), openh264 as
 the H.264 software fallback. H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
-are eligible when a matching decoder is available. NVDEC can decode and scale in
-hardware and pass CUDA frames directly to NVENC. macOS also resizes on the GPU. Windows
+are eligible when a matching decoder is available. NVDEC decodes to CUDA frames
+and NVENC scales them on the device. macOS also resizes on the GPU. Windows
 uses the Direct3D11 video processor by default; set
 `Config::output` to `Output::Cpu` to decode to CPU pixels and resize
 there.

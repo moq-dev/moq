@@ -719,7 +719,7 @@ impl PacketNumber {
 		} else if distance < 1 << 15 {
 			Self::U16(n as u16)
 		} else if distance < 1 << 23 {
-			Self::U24(n as u32)
+			Self::U24(n as u32 & 0xff_ffff)
 		} else if distance < 1 << 31 {
 			Self::U32(n as u32)
 		} else {
@@ -774,7 +774,6 @@ impl PacketNumber {
 	}
 
 	pub(crate) fn expand(self, expected: u64) -> u64 {
-		// From Appendix A
 		use PacketNumber::*;
 		let truncated = match self {
 			U8(x) => u64::from(x),
@@ -786,18 +785,14 @@ impl PacketNumber {
 		let win = 1 << nbits;
 		let hwin = win / 2;
 		let mask = win - 1;
-		// The incoming packet number should be greater than expected - hwin and less than or equal
-		// to expected + hwin
-		//
-		// This means we can't just strip the trailing bits from expected and add the truncated
-		// because that might yield a value outside the window.
-		//
-		// The following code calculates a candidate value and makes sure it's within the packet
-		// number window.
+		// RFC 9000 Appendix A.3. After the last legal packet, the nearest
+		// representable value must still be in the final window.
+		const LIMIT: u64 = 1 << 62;
+		let expected = expected.min(LIMIT - 1);
 		let candidate = (expected & !mask) | truncated;
-		if expected.checked_sub(hwin).is_some_and(|x| candidate <= x) {
+		if candidate + hwin <= expected && candidate < LIMIT - win {
 			candidate + win
-		} else if candidate > expected + hwin && candidate > win {
+		} else if candidate > expected + hwin && candidate >= win {
 			candidate - win
 		} else {
 			candidate
@@ -928,3 +923,6 @@ impl SpaceId {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(kani)]
+mod proofs;

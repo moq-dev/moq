@@ -1,6 +1,6 @@
 //! Explore short, finite schedules against the actual locks, futures and wakers.
 //!
-//! Cloning a future or a channel would share state across branches. Instead kla
+//! Cloning a future or a channel would share state across branches. Instead klaw
 //! keeps the exact history and replays it on fresh objects for each successor.
 //! Offer each external input a bounded number of times and only offer a parked
 //! task another poll when its own waker fired.
@@ -15,7 +15,7 @@ use std::{
 	task::{Wake, Waker},
 };
 
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 /// One coalescing executor notification.
 #[derive(Default)]
@@ -54,7 +54,7 @@ pub trait Scenario: Copy + Debug + Eq + Hash {
 			done: false,
 		};
 		initial.done = Self::replay(&[], &mut initial.enabled);
-		kla::checker(initial.clone())
+		klaw::checker(initial.clone())
 			.exact()
 			.live(&[Property::settles("Completes", |s: &Schedule<Self>| s.done)])
 			.unwrap();

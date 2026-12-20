@@ -9,12 +9,14 @@ import type { Goaway } from "./goaway.ts";
 export type Liveness = "live" | "stale";
 
 /** The part of a qmux session that probes its peer, read without loading `@moq/qmux`. */
-interface Probing {
-	readonly ready: Promise<void>;
+interface Probing extends WebTransport {
 	readonly probes: boolean;
 	readonly stale: boolean;
 	staleChanged(): Promise<void>;
-	readonly closed: Promise<unknown>;
+}
+
+function canProbe(quic: WebTransport): quic is Probing {
+	return "probes" in quic && "stale" in quic && "staleChanged" in quic && typeof quic.staleChanged === "function";
 }
 
 /**
@@ -23,23 +25,22 @@ interface Probing {
  * QX_PING.
  */
 export async function watch(quic: WebTransport): Promise<Getter<Liveness> | undefined> {
-	if (!("probes" in quic)) return undefined;
-	const probing = quic as unknown as Probing;
+	if (!canProbe(quic)) return undefined;
 	// The probe starts with the peer's parameters, which also settle the version.
-	await probing.ready;
-	if (!probing.probes) return undefined;
+	await quic.ready;
+	if (!quic.probes) return undefined;
 
-	const liveness = new Signal<Liveness>(probing.stale ? "stale" : "live");
+	const liveness = new Signal<Liveness>(quic.stale ? "stale" : "live");
 	let closed = false;
 	const end = () => {
 		closed = true;
 	};
-	probing.closed.then(end, end);
+	quic.closed.then(end, end);
 	void (async () => {
 		// The session settles `closed` before its last `staleChanged`, so this ends with it.
 		while (!closed) {
-			await probing.staleChanged();
-			liveness.set(probing.stale ? "stale" : "live");
+			await quic.staleChanged();
+			liveness.set(quic.stale ? "stale" : "live");
 		}
 	})();
 	return liveness;

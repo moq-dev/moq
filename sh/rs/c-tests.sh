@@ -9,6 +9,8 @@
 # with no staticlib, link, or run: the merge gate's second-long check that a
 # libmoq signature change updated every caller.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 syntax=
 case "${1:-}" in

@@ -1963,6 +1963,42 @@ test("lite-07 names the skip below a live join placed at the track's first group
 	}
 });
 
+// A relay learns its upstream's skip below the track's first group on the subscribe stream, which
+// can land after the group's own stream: a join already placed at that group still names the skip
+// once it arrives. One short of key 0 proves nothing about the first group and stays untold.
+// Mirrors the Rust `lite07_a_skip_below_the_first_group_learned_after_the_join_is_named` and
+// `lite07_a_late_skip_short_of_key_zero_stays_untold`.
+test("lite-07 names a skip below the track's first group learned after the join", async () => {
+	const cases: [boolean, bigint, [string, bigint, bigint][]][] = [
+		[false, 0n, [["skip", 0n, 5n]]],
+		[true, 0n, [["skip", 0n, 5n]]],
+		[false, 1n, []],
+	];
+	for (const [routed, from, expected] of cases) {
+		const sub = await servedSubscription({
+			version: Version.DRAFT_07,
+			ranges: [{ start: { live: { min: 0, max: null } } }],
+			routed,
+		});
+		try {
+			const group = hooks.createEmpty(sub.track, 5n);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(5)));
+			group.finish();
+			expect((await sub.servedGroup())?.key).toBe(5n);
+			// Held open, since closing the last handle skips every key the producer never made.
+			using requests = sub.track.requests();
+			requests.skipGroups(from, 5n);
+			// Read before the track ends, whose end would wake the loop on its own.
+			const named = expected.length > 0 ? await holesToFinish(sub.client.reader, expected.length) : [];
+			sub.track.finish();
+			sub.track.close();
+			expect([...named, ...(await holesToFinish(sub.client.reader))]).toEqual(expected);
+		} finally {
+			await sub.close();
+		}
+	}
+});
+
 // Appending names the starts between one group's End and the next group's start with
 // SUBSCRIBE_SKIP: a pause, or a sparse data track's gaps. Contiguous groups, each starting at the
 // previous End, skip nothing, and the starts inside each span are accounted for by its GROUP_END.

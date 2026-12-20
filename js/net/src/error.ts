@@ -217,6 +217,14 @@ export class Stream extends Error {
 	}
 }
 
+/** A producer was dropped without finishing its track. @public */
+export class Dropped extends Error {
+	constructor(message = "producer dropped without finishing") {
+		super(message);
+		this.name = "Dropped";
+	}
+}
+
 /**
  * The reader asked for a frame the group never held, so the stream has a gap.
  *
@@ -517,6 +525,7 @@ const DELIVERY_FAILURES: ReadonlySet<number> = new Set([
  * @public
  */
 export function retry(err: unknown): Retry {
+	if (err instanceof Dropped) return Retry.Same;
 	if (err instanceof Stream) {
 		if (err.code === StreamCode.Unroutable) return Retry.Reroute;
 		return DELIVERY_FAILURES.has(err.code) ? Retry.Same : Retry.Never;
@@ -631,10 +640,10 @@ const legacyWebTransportErrors = new WeakSet<object>();
  * @internal
  */
 export function toTransport(code: StreamCode, message: string): Error {
-	const Native = (globalThis as { WebTransportError?: typeof WebTransportError }).WebTransportError;
+	type Legacy = new (init: { message: string; streamErrorCode: number }) => Error;
+	const Native = globalThis.WebTransportError as (typeof WebTransportError & Legacy) | undefined;
 	if (Native) {
-		const Legacy = Native as unknown as new (init: { message: string; streamErrorCode: number }) => Error;
-		if (legacyWebTransportErrors.has(Native)) return new Legacy({ message, streamErrorCode: code });
+		if (legacyWebTransportErrors.has(Native)) return new Native({ message, streamErrorCode: code });
 
 		try {
 			return new Native(message, { source: "stream", streamErrorCode: code });
@@ -642,7 +651,7 @@ export function toTransport(code: StreamCode, message: string): Error {
 			// Chromium still implements the previous single-dictionary constructor.
 			if (!(err instanceof TypeError)) throw err;
 			legacyWebTransportErrors.add(Native);
-			return new Legacy({ message, streamErrorCode: code });
+			return new Native({ message, streamErrorCode: code });
 		}
 	}
 

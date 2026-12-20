@@ -4070,8 +4070,11 @@ pub unsafe extern "C" fn moq_publish_requests_create_group(
 /// that its track will never produce groups `start` up to the exclusive `end`, below the newest
 /// group or not.
 ///
-/// Readers waiting on them move past without ending. The skip is final: creating a group there
-/// with [moq_publish_requests_create_group] then fails, though a group already written stays.
+/// Readers waiting on them move past without ending. A fresh skip is protected through the
+/// publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both indexes
+/// forget it, an old group may be admitted again. Keep a sufficiently long history handler
+/// authoritative for retired read verdicts and preserve skipped keys across replay. A group already
+/// written stays.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
@@ -4464,7 +4467,10 @@ pub extern "C" fn moq_publish_group_abort(group: u32) -> i32 {
 }
 
 /// Give up a raw group for good: it will never be produced. Its readers end with a skip, and
-/// creating it again fails. Consumes the handle.
+/// creating it again fails while fresh Max Age and the bounded retired skip history retain the
+/// verdict. Once both indexes forget it, an old group may be admitted again. Keep a sufficiently
+/// long history handler authoritative for retired read verdicts and preserve skipped keys across
+/// replay. Consumes the handle.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]

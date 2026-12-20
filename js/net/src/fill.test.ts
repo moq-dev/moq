@@ -520,7 +520,7 @@ test("fill: a gap below a group that fails after a probe is asked", async () => 
 	await yieldNow();
 	const next = ordered.nextGroup();
 	const fill = await Promise.race([requests.requestedFill(), yieldNow().then(() => undefined)]);
-	expect(fill && [fill.start, fill.end]).toEqual([0n, 2n]);
+	expect(fill && [fill.start, fill.end]).toEqual([0n, 5n]);
 
 	fill?.close();
 	reader.close();

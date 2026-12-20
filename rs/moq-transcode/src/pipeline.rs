@@ -180,7 +180,14 @@ impl Pipeline {
 	) -> Result<Self, Error> {
 		// One shared live decode for every rung of this source: N active rungs
 		// share one subscription and one decoder instead of N.
-		let (feed, latest) = video_feed(&source, &config, outputs.decoded.as_ref(), &name, &rendition);
+		let (feed, latest) = video_feed(
+			&source,
+			&config,
+			&outputs.active,
+			outputs.decoded.as_ref(),
+			&name,
+			&rendition,
+		);
 
 		let mut ladder = Self {
 			source,
@@ -522,7 +529,14 @@ impl Pipeline {
 				let _ = retired.send(true);
 			}
 			self.serving.clear();
-			let (feed, latest) = video_feed(&self.source, &self.config, self.decoded.as_ref(), &name, &rendition);
+			let (feed, latest) = video_feed(
+				&self.source,
+				&self.config,
+				&self.active,
+				self.decoded.as_ref(),
+				&name,
+				&rendition,
+			);
 			self.feed = feed;
 			// The old feed may keep decoding for a retiring rung's last group, but the
 			// pull handles take only this one's pictures from here on.
@@ -564,6 +578,7 @@ impl Pipeline {
 fn video_feed(
 	source: &moq_net::broadcast::Consumer,
 	config: &Config,
+	active: &active::Producer,
 	decoded: Option<&decoded::Producer>,
 	name: &str,
 	rendition: &VideoConfig,
@@ -572,6 +587,7 @@ fn video_feed(
 	let options = feed::VideoOptions {
 		decoder: config.decoder(),
 		latest: latest.clone(),
+		decoded: active.decoded(),
 	};
 	let feed = Feed::new(
 		source.clone(),

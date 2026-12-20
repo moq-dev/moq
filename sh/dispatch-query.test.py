@@ -64,7 +64,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py", "jq.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
         # The stubs belong in the base so they do not widen every test's diff.
@@ -377,6 +377,7 @@ class QueryTests(unittest.TestCase):
     def test_carla_bridge_follows_the_rs_crates_it_builds(self):
         for path, checked in (
             ("demo/carla/bridge/src/main.rs", True),
+            ("demo/justfile", True),
             ("rs/dep/src/lib.rs", True),
             ("rs/deep/src/lib.rs", True),
             ("rs/dev/src/lib.rs", False),
@@ -387,6 +388,22 @@ class QueryTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.change(path)
                 self.assertEqual("carla bridge-check" in self.run_ci(), checked)
+                (self.repo / path).unlink()
+
+    def test_relay_free_checks_follow_producer_and_demo_changes(self):
+        for path, rust, smoke in (
+            ("demo/relay-free/src/main.rs", True, True),
+            ("demo/relay-free/src/main.ts", False, True),
+            ("demo/justfile", True, True),
+            ("rs/deep/src/lib.rs", True, False),
+            ("rs/other/src/lib.rs", False, False),
+            ("js/watch/src/video/decoder.ts", False, False),
+        ):
+            with self.subTest(path=path):
+                self.change(path)
+                calls = self.run_ci()
+                self.assertEqual("relay-free rust-check" in calls, rust)
+                self.assertEqual("relay-free smoke" in calls, smoke)
                 (self.repo / path).unlink()
 
     def test_python_demos_follow_the_moq_wrapper_they_type_check_against(self):

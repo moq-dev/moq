@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "bytes",
  "derive_more",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.7.0"
+version = "0.7.2"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -907,9 +907,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3c2d6987c41396fc649b2c478615efc0bdfa1f98a123f51381038f977ec2621"
+checksum = "928fc1400968f3b20ed824cd412f2e21c27d4f0967eddaf876ef0a3f7b20452b"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "bytes",
  "kio",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.22.0"
+version = "0.22.4"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.22.0"
+version = "0.22.3"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.22.0"
+version = "0.22.4"
 dependencies = [
  "anyhow",
  "ash",

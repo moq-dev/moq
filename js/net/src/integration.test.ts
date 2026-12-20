@@ -37,7 +37,7 @@ import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Front } from "./resume.ts";
-import { Stream } from "./stream.ts";
+import { Reader, Stream } from "./stream.ts";
 import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Position, Producer as TrackProducer } from "./track.ts";
@@ -3035,9 +3035,23 @@ test.each([Lite.ALPN_06, Lite.ALPN_07, Ietf.ALPN.DRAFT_22])(
 		const remote = wireOf(client).consume(Path.from("test"));
 		const subscriber = remote.track("video").subscribe();
 		expect(await (await subscriber.recvGroup())?.readFrame().then(frameText)).toBe("head");
-		live.resolve();
-		const group = await subscriber.recvGroup();
-		await expect(Promise.resolve(group?.readFrame())).rejects.toBeInstanceOf(FrameTooLarge);
+		// The IETF header fails before a reader can take the group. Observe the
+		// receiver stopping that stream while the payload is still incomplete.
+		if (protocol === Ietf.ALPN.DRAFT_22) {
+			const stopped = Promise.withResolvers<unknown>();
+			const stop = Reader.prototype.stop;
+			spyOn(Reader.prototype, "stop").mockImplementation(function (this: Reader, reason) {
+				if (reason instanceof FrameTooLarge) stopped.resolve(reason);
+				stop.call(this, reason);
+			});
+			live.resolve();
+			expect(await stopped.promise).toBeInstanceOf(FrameTooLarge);
+			expect(subscriber.tryRecvGroup()).toBeUndefined();
+		} else {
+			live.resolve();
+			const group = await subscriber.recvGroup();
+			await expect(Promise.resolve(group?.readFrame())).rejects.toBeInstanceOf(FrameTooLarge);
+		}
 
 		await serving;
 		subscriber.close();

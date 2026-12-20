@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.0"
+version = "0.22.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -72,7 +72,7 @@ futures = { workspace = true }
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
 kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
 # The exhaustive model checker for the state-machine tests.
-kla = { workspace = true }
+klaw = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
 moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
 proptest = { workspace = true }
@@ -297,7 +297,8 @@ name = "canonical_charge"
 required-features = ["_fuzz"]
 
 # Not the workspace's lints: Verus sets the `verus_*` cfgs below when it proves the timestamp
-# arithmetic (see verify-verus/), and `cargo kani` sets `kani` for the proofs. The clippy lints repeat the workspace's.
+# arithmetic and frame-storage contracts (see verify-verus/), and `cargo kani` sets `kani`
+# for the proofs. The clippy lints repeat the workspace's.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
 

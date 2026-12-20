@@ -4,7 +4,7 @@ description = "Sans-IO QUIC state machine for MoQ, forked from quinn-proto"
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.1.0"
+version = "0.1.3"
 edition = "2024"
 rust-version.workspace = true
 
@@ -76,7 +76,7 @@ cpu-time = "1.0.0"
 hex-literal = "1"
 # The tests and benches read time through the runtime, as the drivers do.
 kio = { path = "../kio", features = ["runtime", "sim"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run, and the
 # ablations the probe suite's nightly guards hold KBR against.
 kongest = { path = "../kongest", features = ["lab", "_ablation"] }

@@ -2317,3 +2317,6 @@ mod test {
 		assert_eq!(Datagram::max_payload(1200), Some(1197));
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

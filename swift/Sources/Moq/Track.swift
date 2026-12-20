@@ -358,7 +358,10 @@ public final class GroupProducer: Sendable {
     }
 
     /// Give up the group for good: it will never be produced. Its readers end with a skip, and
-    /// creating it again throws. A finished group was produced after all, so it throws `closed`.
+    /// creating it again throws while fresh Max Age and the bounded retired skip history retain
+    /// the verdict. Once both indexes forget it, an old group may be admitted again. Keep a
+    /// sufficiently long history handler authoritative for retired read verdicts and preserve
+    /// skipped keys across replay. A finished group was produced after all, so it throws `closed`.
     public func skip() throws {
         try ffi.skip()
     }

@@ -910,6 +910,7 @@ class MetadataTest(unittest.TestCase):
             'count_file="$TEST_METADATA.count"\nlock_dir="$TEST_METADATA.lock"\n'
             # Pipeline stages (e.g. reads.sh | jq) invoke this wrapper concurrently;
             # serialize counter updates with an atomic mkdir lock before exec.
+            f'if [[ "$*" == "--binary -n null" ]]; then exec "{shutil.which("jq")}" "$@"; fi\n'
             'while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.005; done\n'
             "count=0\n"
             'if [[ -f "$count_file" ]]; then read -r count <"$count_file"; fi\n'
@@ -1078,8 +1079,8 @@ class FeatureTest(unittest.TestCase):
     def test_media_keeps_dependency_contracts_and_vpx_tests(self):
         boundary = self.trace("media-features")
         exhaustive = self.trace("media-features", "--all")
-        self.assertEqual(sum(call.startswith("check ") for call in boundary), 4)
-        self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 10)
+        self.assertEqual(sum(call.startswith("check ") for call in boundary), 5)
+        self.assertEqual(sum(call.startswith("check ") for call in exhaustive), 11)
         self.assertFalse(any(" --all-targets " in call for call in boundary))
         self.assertTrue(any(" --all-targets " in call for call in exhaustive))
         self.assertEqual(
@@ -1103,6 +1104,10 @@ elif [[ $1 == tree ]]; then
   exit 0
  fi
  echo 'root v1'
+ # The default features a contract pins, by package.
+ if [[ "$*" == *'-p moq-watch'* && "$*" != *'--no-default-features'* ]]; then
+  echo 'kodecs-nvenc v1'
+ fi
  case "$*" in
   *'--features openh264'*) printf 'openh264 v1\nopenh264-sys2 v1\n' ;;
   *'--features nvidia'*) echo 'kodecs-nvenc v1' ;;

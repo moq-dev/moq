@@ -558,6 +558,8 @@ where
 	/// Publish or replace this track's catalog config.
 	///
 	/// Unset jitter and delay keep their published floor; explicitly lowering either is refused.
+	/// If an identity field changes, this returns [`crate::Error::IdentityChanged`]. Use
+	/// [`Self::reconfigure`] to rotate to a fresh track in that case.
 	pub fn set(&mut self, config: R) -> crate::Result<()> {
 		self.rendition.as_mut().ok_or(crate::Error::NotPublished)?.set(config)
 	}
@@ -602,7 +604,38 @@ where
 
 impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 	/// Publish a decoder change under a fresh raw track name.
-	pub(crate) fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
+	///
+	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
+	/// field changes, the current track is finished and a numbered successor is created with the
+	/// same measured group interval and buffering configuration.
+	pub fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
+		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
+		let previous = match rendition.config() {
+			Ok(previous) => previous,
+			Err(crate::Error::NotPublished) => return self.set(config),
+			Err(err) => return Err(err),
+		};
+		if previous.same_identity(&config) {
+			return self.set(config);
+		}
+		let container = crate::catalog::hang::Wire::try_from(&config)?;
+		let interval = self.member.as_ref().and_then(|member| member.interval());
+		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
+		next.buffer_duration = self.buffer_duration;
+		next.set(config)?;
+		self.finish_in_place()?;
+		*self = next;
+		Ok(())
+	}
+}
+
+impl Producer<crate::catalog::hang::Wire, hang::catalog::AudioConfig> {
+	/// Publish a decoder change under a fresh raw track name.
+	///
+	/// Identity-preserving changes are published in place, like [`Self::set`]. When an identity
+	/// field changes, the current track is finished and a numbered successor is created with the
+	/// same measured group interval and buffering configuration.
+	pub fn reconfigure(&mut self, config: hang::catalog::AudioConfig) -> crate::Result<()> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
 		let previous = match rendition.config() {
 			Ok(previous) => previous,

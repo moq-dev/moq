@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{Side, VarInt, transport_parameters::TransportParameters};
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -140,9 +140,9 @@ impl Explore for Sender {
 #[test]
 fn final_size_outlives_reliable_prefix() {
 	use Event::*;
-	kla::checker(Sender::default()).check().unwrap();
+	klaw::checker(Sender::default()).check().unwrap();
 	assert!(
-		kla::checker(Sender::default())
+		klaw::checker(Sender::default())
 			.find(|s, _| s.0 == [Write, Connection, Stream, Write, Reset, Stop])
 			.unwrap()
 			.is_some()

@@ -401,7 +401,7 @@ export class Renderer {
 				let opened = false;
 				for (;;) {
 					const group = await sub.recvGroup().catch((err) => {
-						if (!(err instanceof NetError.Stream)) throw err;
+						if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
 						console.debug("captions subscription ended", err);
 						return undefined;
 					});
@@ -417,7 +417,7 @@ export class Renderer {
 							for (;;) {
 								// A stream error is the group ending, as routine as a clean end.
 								const frame = await group.readFrame().catch((err) => {
-									if (!(err instanceof NetError.Stream)) throw err;
+									if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
 									return undefined;
 								});
 								if (!frame) break;
