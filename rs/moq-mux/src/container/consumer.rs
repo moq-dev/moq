@@ -1970,6 +1970,9 @@ impl<F: Container> std::ops::Deref for GroupBuffer<F> {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
 	use super::Container as ContainerTrait;
 	use super::*;

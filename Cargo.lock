@@ -4591,6 +4591,7 @@ dependencies = [
  "hang",
  "isolang",
  "kio",
+ "klaw",
  "kodecs-h264",
  "kodecs-h265",
  "libc",

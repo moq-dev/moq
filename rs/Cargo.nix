@@ -20294,6 +20294,10 @@ rec {
             features = [ "sim" ];
           }
           {
+            name = "klaw";
+            packageId = "klaw";
+          }
+          {
             name = "libc";
             packageId = "libc";
             target =

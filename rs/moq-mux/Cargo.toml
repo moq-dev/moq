@@ -59,6 +59,7 @@ futures = { workspace = true }
 # The tests await hang's catalog subscription.
 hang = { path = "../hang", features = ["async"] }
 kio = { path = "../kio", features = ["sim"] }
+klaw = { workspace = true }
 # The report tests await the stats track's snapshots.
 moq-json = { path = "../moq-json", features = ["async"] }
 # Compile the async API used by the tests, benches, and examples.
