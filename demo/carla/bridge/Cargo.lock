@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "hang"
-version = "0.22.3"
+version = "0.22.4"
 dependencies = [
  "bytes",
  "derive_more",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "kio"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "moq-json"
-version = "0.22.3"
+version = "0.22.4"
 dependencies = [
  "bytes",
  "kio",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "moq-msf"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "moq-mux"
-version = "0.22.4"
+version = "0.22.5"
 dependencies = [
  "base64",
  "bitstream-io",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "moq-net"
-version = "0.22.3"
+version = "0.22.4"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "moq-video"
-version = "0.22.4"
+version = "0.22.5"
 dependencies = [
  "anyhow",
  "ash",

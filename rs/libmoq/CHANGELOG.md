@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/libmoq-v0.22.4...libmoq-v0.22.5) - 2026-12-20
+
 ### Changed
 
 - A metadata reader also reads in start order and reports the groups it skipped as gaps, as a raw reader does.

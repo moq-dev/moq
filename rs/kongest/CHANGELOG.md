@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/moq-dev/moq/compare/kongest-v0.1.2...kongest-v0.1.3) - 2026-12-20
+
+### Added
+
+- `bbr3::Config::kbr()` enables an RTT-based rate reduction when a live stream loses bandwidth without packet loss.
+
+### Fixed
+
+- BBR3 recovers from a collapsed pacing rate. GoogCC uses packet feedback for pacing from startup.
+
 ## [0.1.2](https://github.com/moq-dev/moq/compare/kongest-v0.1.1...kongest-v0.1.2) - 2026-12-11
 
 ### Fixed

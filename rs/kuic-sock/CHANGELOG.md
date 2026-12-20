@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/moq-dev/moq/compare/kuic-sock-v0.1.1...kuic-sock-v0.1.2) - 2026-12-20
+
+### Added
+
+- `DialPolicy` lets clients restrict outgoing connections to public IP addresses.
+
+### Fixed
+
+- Dual-stack sockets can obtain an ephemeral port even when IPv6 sockets occupy a run of ports.
+
 ## [0.1.1](https://github.com/moq-dev/moq/compare/kuic-sock-v0.1.0...kuic-sock-v0.1.1) - 2026-12-08
 
 ### Other

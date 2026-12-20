@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.3...moq-tokio-v0.22.4) - 2026-12-20
+
 ### Added
 
 - Congestion control per connection: `server::Request::with_congestion` switches an accepted QUIC connection's controller before SETUP is answered, `Client::with_congestion` picks the controller every QUIC dial of that client starts on, and `quic::CongestionControl::custom` builds an application's own controller from a closure, which can capture per-session state.

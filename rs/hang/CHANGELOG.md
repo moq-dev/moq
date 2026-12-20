@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/hang-v0.22.3...hang-v0.22.4) - 2026-12-20
+
+### Added
+
+- Catalogs can describe audio rendition languages, CEA-608 captions and thumbnail previews.
+
+### Fixed
+
+- Reject invalid VP9 range flags and PCM metadata.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/hang-v0.22.2...hang-v0.22.3) - 2026-12-13
 
 ### Other

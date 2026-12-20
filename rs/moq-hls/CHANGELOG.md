@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.4...moq-hls-v0.22.5) - 2026-12-20
+
+### Added
+
+- Export byte-range parts while a segment is still open.
+- Export MSF catalogs using the broadcast name and `maxGroupDuration`. An optional fallback interval supports catalogs missing `sync.interval`.
+
+### Fixed
+
+- Wait for included catalogs and audio before serving the first master playlist. Preserve recording media across long pauses.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-hls-v0.22.3...moq-hls-v0.22.4) - 2026-12-13
 
 ### Other

@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-20
+
+### Added
+
+- Initial release with network paths, poll-based transport traits and a sans-IO path-vector router.
+- The default `unsafe` feature enables fast inline path reads and `kio`'s lock-free log. The optional `async` feature adds runtime helpers and async wrappers.

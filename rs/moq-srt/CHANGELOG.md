@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.4...moq-srt-v0.22.5) - 2026-12-20
+
+### Added
+
+- Expose the handshake result before running the session and allow live publisher rate changes.
+
+### Changed
+
+- Use the `kodecs-srt` driver and pace MPEG-TS export with the negotiated send latency.
+
+### Fixed
+
+- Keep credentials out of request logs and start the broadcast clock at the send time.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.3...moq-srt-v0.22.4) - 2026-12-13
 
 ### Other

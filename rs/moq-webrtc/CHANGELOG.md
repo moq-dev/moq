@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.4...moq-webrtc-v0.22.5) - 2026-12-20
+
+### Added
+
+- Negotiate DTLS 1.3, pace WHEP media and retransmissions per viewer, and report WHIP and WHEP wire bytes.
+
+### Fixed
+
+- Complete ICE answers for FFmpeg WHIP clients and finish ingests on clean peer close.
+- Follow publisher replacements on a shared RTP timeline and reply from the address reached on wildcard sockets.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-webrtc-v0.22.3...moq-webrtc-v0.22.4) - 2026-12-13
 
 ### Other

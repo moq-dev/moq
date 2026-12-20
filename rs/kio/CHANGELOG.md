@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3](https://github.com/moq-dev/moq/compare/kio-v0.7.2...kio-v0.7.3) - 2026-12-20
+
 ### Added
 
+- The default `unsafe` feature enables lock-free log storage and the Linux exact-replay hook. Disable it for safe storage and seeded simulation without exact replay.
 - `Mutex` is an inline, non-poisoning mutex, and `Lock` now uses `parking_lot` for its
   cloneable shared storage. Both preserve unwind safety and participate in lock-order checks.
 - `clock::LiveDeadlines` lets an event loop enter the live host clock, park a waiter for earlier deadlines, and fire due sleeps without enabling Tokio.

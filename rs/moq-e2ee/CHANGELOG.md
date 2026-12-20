@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.31](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.30...moq-e2ee-v0.0.31) - 2026-12-20
+
+### Fixed
+
+- Allow the last frame in the 32-bit sequence space to be sealed.
+
 ## [0.0.30](https://github.com/moq-dev/moq/compare/moq-e2ee-v0.0.29...moq-e2ee-v0.0.30) - 2026-12-13
 
 ### Other
