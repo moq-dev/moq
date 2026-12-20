@@ -11,6 +11,9 @@ Follow-up from [moq-dev/moq#11817](https://github.com/moq-dev/moq/pull/11817): [
 Decided during `/quest-import` triage (maintainer, for `0.23` `phase = "breaking"`): ✅ upgrade workspace `mdns-sd` from `0.22` to `0.23` and remove `impl From<mdns_sd::Error> for moq_tokio::mdns::Error` so future `mdns-sd` bumps never break `moq-tokio`'s public API again (rejected: keeping the public `From<mdns_sd::Error>` impl and breaking callers on every `mdns-sd` 0.x upgrade).
 
 Steps:
+- Keep Dependabot from proposing this breaking dependency bump during the
+  additive phase. Remove the `mdns-sd >=0.23` ignore in `.github/dependabot.yml`
+  when this quest lands.
 - Upgrade `mdns-sd` from `"0.22"` to `"0.23"` in root `Cargo.toml:144` and regenerate `Cargo.lock` and `rs/Cargo.nix`.
 - Remove `impl From<mdns_sd::Error> for Error` in `rs/moq-tokio/src/mdns.rs:95-99`, keeping `ErrorKind::Mdns` private and converting internal `mdns_sd::Error` values explicitly inside `mdns.rs`.
 - Keep browsing the application's subtype directly. Verify same-app discovery, isolation from other subtypes, and withdrawal in `moq-tokio`'s mDNS tests (including old and new responder compatibility where applicable).

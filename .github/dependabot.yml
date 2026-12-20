@@ -104,6 +104,11 @@ updates:
       # the moq-boy demo. Lift this once a release allows idna_adapter 1.2.
       - dependency-name: "boytacean"
         versions: [">=0.14"]
+      # mdns-sd 0.23 changes the public error type exposed by moq-tokio.
+      # Lift this once the 0.23 breaking-phase quest removes that dependency
+      # from the public API; see quest/0.23/mdns-sd-023-hide-error.md.
+      - dependency-name: "mdns-sd"
+        versions: [">=0.23"]
       # moq-video's render API exposes wgpu types, so a wgpu major is a public
       # API break that waits for the breaking phase (quest/0.23/wgpu-31.md).
       - dependency-name: "wgpu"

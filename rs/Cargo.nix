@@ -3638,11 +3638,11 @@ rec {
         ];
 
       };
-      "block-buffer 0.12.1" = rec {
+      "block-buffer 0.12.3" = rec {
         crateName = "block-buffer";
-        version = "0.12.1";
+        version = "0.12.3";
         edition = "2024";
-        sha256 = "1ak0cvmxz3yifqmzv6aba9606brsz7d5g3piv5xdcvjsx7dwgxnj";
+        sha256 = "122yigwlqbd76zf6qqcl92y77wq9cwy7p6zz4731inn4gfyymrs3";
         libName = "block_buffer";
         authors = [
           "RustCrypto Developers"
@@ -4511,9 +4511,9 @@ rec {
       };
       "cc" = rec {
         crateName = "cc";
-        version = "1.14.0";
+        version = "1.15.0";
         edition = "2021";
-        sha256 = "1jczkyxhhxcziakj06cjjzira10k9lpncdsfcj3mbjwvgw23pj72";
+        sha256 = "05gr4p5ibr6rv42p3553hg53ia1pjs30ppa811wq2nkaxbb43k3b";
         dependencies = [
           {
             name = "find-msvc-tools";
@@ -4783,7 +4783,7 @@ rec {
         dependencies = [
           {
             name = "block-buffer";
-            packageId = "block-buffer 0.12.1";
+            packageId = "block-buffer 0.12.3";
             optional = true;
           }
           {
@@ -6584,9 +6584,9 @@ rec {
       };
       "ctor" = rec {
         crateName = "ctor";
-        version = "1.0.14";
+        version = "1.0.15";
         edition = "2021";
-        sha256 = "1x70wiws6i947v3phh8b70hrdn17xyijp2wv863x12b4ygciwsga";
+        sha256 = "14k353yz8b1pmx6h4j7qz1v7wy4cza8imxgffnqj14yxxz9dskv3";
         authors = [
           "Matt Mastracci <matthew@mastracci.com>"
         ];
@@ -7657,7 +7657,7 @@ rec {
         dependencies = [
           {
             name = "block-buffer";
-            packageId = "block-buffer 0.12.1";
+            packageId = "block-buffer 0.12.3";
             optional = true;
           }
           {
@@ -12829,9 +12829,9 @@ rec {
       };
       "hybrid-array" = rec {
         crateName = "hybrid-array";
-        version = "0.4.15";
+        version = "0.4.16";
         edition = "2024";
-        sha256 = "05wsyp2n5gyf49qk51mblj9qyb15aay74m6fwmf74mpv1pqn9y17";
+        sha256 = "129a0wbr6pj1197zdc7m1j8ndwdk4nisaxn9np4c58mq515vbnmx";
         libName = "hybrid_array";
         authors = [
           "RustCrypto Developers"
@@ -15645,9 +15645,9 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.5.1";
+        version = "0.5.2";
         edition = "2024";
-        sha256 = "0as541xky2pgfvwdmvb7157pvhi15qpl3k94v07b5wv8150c33wj";
+        sha256 = "0b7j3rdwmb8fiqpmr81jj5h260rnjydazkdr2icc5h1jn48rdh8g";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15674,9 +15674,9 @@ rec {
       };
       "kodecs-h265" = rec {
         crateName = "kodecs-h265";
-        version = "0.3.0";
+        version = "0.4.0";
         edition = "2024";
-        sha256 = "102h60xnadaryh6nw9ddrsc3ypihhfc1jgmr3lj1wffzn9zdk1hm";
+        sha256 = "06ar5szk1s3n6xcjab3zcirix0f7rw68b6cfbg7dszb5aq9hy43j";
         libName = "kodecs_h265";
         authors = [
           "The ChromiumOS Authors"
@@ -15726,9 +15726,9 @@ rec {
       };
       "kodecs-opus" = rec {
         crateName = "kodecs-opus";
-        version = "0.2.0";
+        version = "0.2.1";
         edition = "2024";
-        sha256 = "18ycfpwxinlm4xhi530plk6hjbc0r4qi594w0glyz403vmqd1dmw";
+        sha256 = "04x69p2p6hbvrr8x2kd9ahrwdwlnn1afy160pvs0cn4jf6f2vrlj";
         libName = "kodecs_opus";
         dependencies = [
           {
@@ -15741,9 +15741,9 @@ rec {
       };
       "kodecs-rtmp" = rec {
         crateName = "kodecs-rtmp";
-        version = "0.4.0";
+        version = "0.4.1";
         edition = "2024";
-        sha256 = "11dxblx9l3mwgqz0v2xrpms2dn6ivgjw12a74j6j2bpbl5ib6al7";
+        sha256 = "0mzi05bgg32xad5v0apynwa72kvhkiqnqxjsb3gr4zyb9j0sjd55";
         libName = "kodecs_rtmp";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15776,9 +15776,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2024";
-        sha256 = "023986cpansik4drwg3ss1yx9v2g90nrrxqhd8b6d9xdq2brbg3h";
+        sha256 = "0if9ajrkl1ij169zh1imgmp28y3xn0dcgc1q8n0ddjavk5cysr57";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -15895,9 +15895,9 @@ rec {
       };
       "kodecs-vaapi" = rec {
         crateName = "kodecs-vaapi";
-        version = "0.5.0";
+        version = "0.6.0";
         edition = "2021";
-        sha256 = "1vbkr2hdhz4wjzcj90ayp0p4drnv14zk1zbq4qrzhi1wpalillpl";
+        sha256 = "1gpa8dxw1q67646mrlydvx6v1sa8vj42li2xl3q5az2sb885k5mc";
         libName = "kodecs_vaapi";
         authors = [
           "The ChromiumOS Authors"
@@ -16885,9 +16885,9 @@ rec {
       };
       "link-section" = rec {
         crateName = "link-section";
-        version = "0.19.4";
+        version = "0.19.5";
         edition = "2021";
-        sha256 = "0g5xcvjhjs6v5ink84rv7syhw8gkab8p8ykp958j66iwcxbsx6jd";
+        sha256 = "01sk2miam9ga9vpqqhjhrl74ziv4gvg0lbv8yjz9xaqni29cglwi";
         libName = "link_section";
         authors = [
           "Matt Mastracci <matthew@mastracci.com>"
@@ -24131,9 +24131,9 @@ rec {
       };
       "notify" = rec {
         crateName = "notify";
-        version = "9.0.0";
+        version = "9.0.1";
         edition = "2024";
-        sha256 = "0knwb68xdazhmafhj5y2nk7xqnqizr95s3lq45sk66mr26yxb0jl";
+        sha256 = "0zr5rqkr3kvv3jdp8k35fjmji0hhyxly39vnd9srhk1i3g7zb0g8";
         authors = [
           "Félix Saparelli <me@passcod.name>"
           "Daniel Faust <hessijames@gmail.com>"
@@ -24260,7 +24260,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
+            packageId = "windows-sys 0.101.0";
             target = { target, features }: (target."windows" or false);
             features = [
               "Win32_System_Threading"
@@ -41901,16 +41901,18 @@ rec {
       };
       "qlog" = rec {
         crateName = "qlog";
-        version = "0.18.2";
+        version = "0.18.3";
         edition = "2021";
-        sha256 = "10f367xma2hpjkimzsp7v2c99cipg9ybr33z4ab9kdp2j5738ahs";
+        sha256 = "0f4pgcyy5li59j4xzgpc9cxd6r0b3235zzqxpiv08sdaxhlflbrz";
         authors = [
           "Lucas Pardue <lucas@lucaspardue.com>"
         ];
         dependencies = [
           {
-            name = "humantime";
-            packageId = "humantime";
+            name = "jiff";
+            packageId = "jiff 1.0.3";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
           }
           {
             name = "serde";
@@ -42719,9 +42721,9 @@ rec {
       };
       "rangemap" = rec {
         crateName = "rangemap";
-        version = "1.9.0";
+        version = "1.10.0";
         edition = "2018";
-        sha256 = "025bxbx3c77hj38lgrrrj3gisk9pvzhgss20294641blij63mm7j";
+        sha256 = "1zdz9ph8kxcq38p02s2w49am849ylgazkkf985pljbfbmgy2vh19";
         authors = [
           "Jeff Parsons <jeff@parsons.io>"
         ];
@@ -48842,9 +48844,9 @@ rec {
       };
       "smallvec" = rec {
         crateName = "smallvec";
-        version = "1.16.6";
+        version = "1.16.7";
         edition = "2018";
-        sha256 = "0nbvgy2346gisl3kj8hh2dxvplhgzysx2mgcj2frbpnm6ljm8i1j";
+        sha256 = "0sxmdj8yx0p82jh2zyfdq3g4c37vj6pykghrdmyszqjkycvrnp54";
         authors = [
           "The Servo Project Developers"
         ];
@@ -53510,9 +53512,9 @@ rec {
       };
       "trybuild" = rec {
         crateName = "trybuild";
-        version = "1.0.127";
+        version = "1.0.128";
         edition = "2024";
-        sha256 = "0ng2izbmlp7jm87fqgg6663pa3ial1sv2i8jkpr6rpn4p4pxdzsc";
+        sha256 = "1ccdsdrj4kgvgx8m5ycpsd4q7sw212qax40mvyx8dh82pilcrmqb";
         authors = [
           "David Tolnay <dtolnay@gmail.com>"
         ];
@@ -53955,9 +53957,9 @@ rec {
       };
       "usage-argv" = rec {
         crateName = "usage-argv";
-        version = "7.6.0";
+        version = "7.7.0";
         edition = "2024";
-        sha256 = "164fqzfjwv6xsqkfhc2b8ihbyrl9r3z1jcjakr87xz4pmyg4jvij";
+        sha256 = "0244g66j0y44ggx0j5np2lzzifxnhq5qyycv8vfc7cyjb9pfcr5f";
         libName = "usage_argv";
         authors = [
           "Jeff Dickey @jdx"
@@ -53976,9 +53978,9 @@ rec {
       };
       "usage-config" = rec {
         crateName = "usage-config";
-        version = "7.6.0";
+        version = "7.7.0";
         edition = "2024";
-        sha256 = "0mwgc6dkzklb1zsnrmc2lqp8lflzcsm3mz0xgnzrr6965rm1vsp2";
+        sha256 = "0igwpmrzkwg6m2z4kd9q4qanib1iilx4wxvjigz4d5sxwqhnbswx";
         libName = "usage_config";
         authors = [
           "Jeff Dickey @jdx"
@@ -53993,9 +53995,9 @@ rec {
       };
       "usage-derive" = rec {
         crateName = "usage-derive";
-        version = "7.6.0";
+        version = "7.7.0";
         edition = "2024";
-        sha256 = "0zgpq1iv0alxfqxmms3rgxh9yhk6g3aia0ml7ldgalzrvrg2wdmn";
+        sha256 = "1fa5dfj9al8kp24ihhx9i2kckk3yzshiaya6dp0qrkzgj1hj2g7b";
         procMacro = true;
         libName = "usage_derive";
         authors = [
@@ -54020,9 +54022,9 @@ rec {
       };
       "usage-rs" = rec {
         crateName = "usage-rs";
-        version = "7.6.0";
+        version = "7.6.1";
         edition = "2024";
-        sha256 = "0gdb3f4ix89ncl9qgf9r9mriiaj9r6il5svhcdpjmxcidhz6dqhx";
+        sha256 = "1v1y2m381lx3zvk5i681vkyqngm9q9pf4dchbcp8m8g3bi238420";
         libName = "usage_rs";
         authors = [
           "Jeff Dickey @jdx"
@@ -54099,9 +54101,9 @@ rec {
       };
       "usage-test" = rec {
         crateName = "usage-test";
-        version = "7.6.0";
+        version = "7.7.0";
         edition = "2024";
-        sha256 = "0s5xd5p686xrkm8b3q2fp2639vg8rqjp49bq712ri5rw3nadcdpd";
+        sha256 = "0m0n9daq0v88i5vmpqif3185m4jhp5w0byqf7k0ksl0zm8mq9dgz";
         libName = "usage_test";
         authors = [
           "Jeff Dickey @jdx"
@@ -60737,8 +60739,14 @@ rec {
           "Win32_Foundation"
           "Win32_Networking"
           "Win32_Networking_WinSock"
+          "Win32_Security"
+          "Win32_Storage"
+          "Win32_Storage_FileSystem"
           "Win32_System"
           "Win32_System_IO"
+          "Win32_System_LibraryLoader"
+          "Win32_System_Threading"
+          "Win32_System_WindowsProgramming"
           "default"
         ];
       };
@@ -62560,7 +62568,7 @@ rec {
           }
           {
             name = "block-buffer";
-            packageId = "block-buffer 0.12.1";
+            packageId = "block-buffer 0.12.3";
             usesDefaultFeatures = false;
             features = [ "zeroize" ];
           }
@@ -63925,7 +63933,12 @@ rec {
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
               "Win32_Networking_WinSock"
+              "Win32_Security"
+              "Win32_Storage_FileSystem"
               "Win32_System_IO"
+              "Win32_System_LibraryLoader"
+              "Win32_System_Threading"
+              "Win32_System_WindowsProgramming"
             ];
           }
           {
@@ -63978,7 +63991,6 @@ rec {
               "Win32_Storage_FileSystem"
               "Win32_System_Console"
               "Win32_System_IO"
-              "Win32_System_LibraryLoader"
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
@@ -64082,7 +64094,7 @@ rec {
           }
           {
             name = "block-buffer";
-            packageId = "block-buffer 0.12.1";
+            packageId = "block-buffer 0.12.3";
             usesDefaultFeatures = false;
             features = [ "zeroize" ];
           }
@@ -65469,7 +65481,12 @@ rec {
             target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
             features = [
               "Win32_Networking_WinSock"
+              "Win32_Security"
+              "Win32_Storage_FileSystem"
               "Win32_System_IO"
+              "Win32_System_LibraryLoader"
+              "Win32_System_Threading"
+              "Win32_System_WindowsProgramming"
             ];
           }
           {
@@ -65522,7 +65539,6 @@ rec {
               "Win32_Storage_FileSystem"
               "Win32_System_Console"
               "Win32_System_IO"
-              "Win32_System_LibraryLoader"
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
@@ -67217,9 +67233,9 @@ rec {
       };
       "zune-core" = rec {
         crateName = "zune-core";
-        version = "0.5.3";
+        version = "0.5.5";
         edition = "2021";
-        sha256 = "12v5zdwcmjwzlfz61ajchzdaab75cxasqnmwf2hq929n8vypfqym";
+        sha256 = "0ls4vbhrpxjpsz20d6wi0p1mc5g9004dpqxs773jns8wdzyya51m";
         libName = "zune_core";
         features = {
           "log" = [ "dep:log" ];
@@ -67229,9 +67245,9 @@ rec {
       };
       "zune-jpeg" = rec {
         crateName = "zune-jpeg";
-        version = "0.5.15";
+        version = "0.5.17";
         edition = "2021";
-        sha256 = "15kjpn6pywxlwb8w5irfd68x31wi3mb4y1da8bqh7havh5drvg17";
+        sha256 = "0rci90a30s0j2rmdbpi35fka6h1aywgy8iss53dgch131bjcxcbf";
         libName = "zune_jpeg";
         authors = [
           "caleb <etemesicaleb@gmail.com>"

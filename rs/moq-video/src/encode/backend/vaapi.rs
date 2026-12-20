@@ -104,7 +104,7 @@ impl Vaapi {
 			framerate: config.framerate.rounded(),
 			bitrate,
 			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-			qp: min_qp..=max_qp,
+			qp: Some(min_qp..=max_qp),
 			device: vaapi::device(codec, config.device.render()),
 			color: vaapi::color(color)?,
 		};
@@ -232,7 +232,12 @@ impl Backend for Vaapi {
 			RateControl::Variable => "VBR",
 			RateControl::Constant => "CBR",
 		};
-		let qp = &self.encoder.config().qp;
+		let qp = self
+			.encoder
+			.config()
+			.qp
+			.as_ref()
+			.expect("Vaapi::new sets an explicit QP range");
 		Applied::new(
 			Preset::LowLatency,
 			format!(
