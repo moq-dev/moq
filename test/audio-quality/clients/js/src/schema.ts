@@ -691,4 +691,6 @@ export type Budgets = {
 	/** How the ceilings were arrived at. */
 	note: string;
 	rows: Budget[];
+	/** Optional listening row MOS-LQO floors, always advisory. */
+	mosFloors?: Record<string, number>;
 };

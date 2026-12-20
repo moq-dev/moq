@@ -30,7 +30,7 @@ just infra nix push nix-ci-moq-dev "${profiles[@]}"
 tools=(.#moq-libav .#moq-libav.wasm .#moq-libav.sources)
 # Instructions counts on x86_64 Linux and the weekly benchmarks time on ARM Linux.
 if [[ $system == *-linux ]]; then
-    tools+=(.#swole)
+    tools+=(.#swole .#visqol)
 fi
 nix build "${tools[@]}" --out-link "$roots/tools"
 just infra nix push nix-ci-moq-dev "$roots"/tools*

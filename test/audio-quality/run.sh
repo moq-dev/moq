@@ -128,7 +128,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --listen)
-            # Real speech and music instead of the tone, recorded rather than graded. --profiles picks
+            # Real speech and music instead of the tone, recorded with advisory scores. --profiles picks
             # among the listening profiles.
             LISTEN=1
             shift
@@ -335,6 +335,7 @@ if [[ $LIST -eq 1 ]]; then
 fi
 
 tools=(bun)
+[[ $LISTEN -eq 0 ]] || tools+=(nix)
 [[ ${#ROWS[@]} -eq 0 ]] || tools+=(cargo ffmpeg)
 [[ $NATIVE -eq 0 ]] || tools+=(python3 pulseaudio)
 for tool in "${tools[@]}"; do
@@ -343,6 +344,11 @@ for tool in "${tools[@]}"; do
         exit 1
     }
 done
+
+# Resolve the scorer before spending a listening run recording the matrix.
+if [[ $LISTEN -eq 1 ]]; then
+    visqol=$(nix build --no-link --print-out-paths "$WORKSPACE#visqol")
+fi
 
 harness_begin audio-quality "$RERUN"
 
@@ -626,13 +632,15 @@ fi
 # click detector's counts, under listen/.
 if [[ $LISTEN -eq 1 ]]; then
     echo ""
-    bun "$CLIENT/listen.ts" --run "$HARNESS_RUN" --clips "$AQ_DIR/clips" --out "$HARNESS_RUN/listen" \
+    bun "$CLIENT/listen.ts" --visqol "$visqol" --run "$HARNESS_RUN" --clips "$AQ_DIR/clips" --out "$HARNESS_RUN/listen" \
         --rows "$(joined ${LISTENED[@]+"${LISTENED[@]}"})" || failed=1
 fi
 
 # ── grade ───────────────────────────────────────────────────────────────────
-# A listening run has nothing to grade: its rows are for ears.
-if [[ $LISTEN -eq 0 ]]; then
+# MOS floors are advisory even when the tone budgets are enforced.
+if [[ $LISTEN -eq 1 ]]; then
+    bun "$CLIENT/grade.ts" --listen --run "$HARNESS_RUN" --budgets "$AQ_DIR/budgets.json" || failed=1
+else
     echo ""
     grade=(bun "$CLIENT/grade.ts" --run "$HARNESS_RUN" --budgets "$AQ_DIR/budgets.json")
     [[ $ENFORCE -eq 0 ]] || grade+=(--enforce)

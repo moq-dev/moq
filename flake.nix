@@ -730,6 +730,9 @@
           # C++ dependency build out of the default shell and flake checks.
           moxygen = pkgs.callPackage ./nix/moxygen.nix { };
 
+          # Only audio-quality --listen needs the full-band scorer.
+          visqol = pkgs.callPackage ./nix/visqol.nix { };
+
           runner-userns-profile = import ./nix/runner/unshare.nix { inherit pkgs; };
 
           # The runner VM's NixOS tests boot QEMU guests and build a repart image,

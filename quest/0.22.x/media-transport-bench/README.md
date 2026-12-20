@@ -89,5 +89,4 @@ none.
 ## Related
 
 - [Enforce the A/V bufferbloat budgets and the native pulse rows](/quest/0.22.0/audio-bufferbloat-av.md) - internal MoQ-only A/V regression gate
-- [Report-only ViSQOL v3 perceptual scoring on real speech and music](/quest/0.22.x/audio-playout-quality/visqol.md) - internal perceptual audio scoring
 - [Realtime uplink congestion control](/quest/0.24/quic-realtime.md) - future `gcc`/`scream` native uplink rows for `moq-dev/bench`
