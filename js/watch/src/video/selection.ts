@@ -1,8 +1,15 @@
 import * as Catalog from "@moq/hang/catalog";
 import { rotateDimensions } from "@moq/video";
 import type { Target } from "./source.ts";
-// Automatic selection spends at most this share of the receive rate, to avoid oscillation.
+// Automatic selection requires a replacement rendition to fit within this share of the receive rate;
+// the playing rendition holds up to the full rate, creating a [bitrate, bitrate / MARGIN] deadband.
 export const MARGIN = 0.8;
+
+/** Bitrate cap for rendition selection, with an optional higher hold limit for the active rendition. */
+type BitrateBudget = {
+	limit: number;
+	hold?: { name: string; limit: number };
+};
 
 /**
  * A filter that returns matching renditions sorted by preference (most preferred first).
@@ -96,17 +103,20 @@ function byDimensions(width: number | undefined, height: number | undefined, rot
  * Filter and rank renditions by a maximum bitrate budget.
  * Returns renditions within budget (highest bitrate first for best quality).
  * Over-budget and unknown-bitrate renditions are excluded.
+ * When `budget.hold` is set, that rendition fits up to its hold limit while replacements must fit `budget.limit`.
  * If nothing is within budget, falls back to the single lowest-bitrate rendition.
  */
-function byBitrate(target: number): RenditionFilter {
+function byBitrate(budget: BitrateBudget): RenditionFilter {
 	return (entries) => {
 		const within: { name: string; bitrate: number }[] = [];
 		const rest: { name: string; bitrate: number }[] = [];
 
 		for (const [name, config] of entries) {
-			if (config.bitrate != null && config.bitrate <= target) {
+			if (config.bitrate == null) continue;
+			const limit = budget.hold?.name === name ? budget.hold.limit : budget.limit;
+			if (config.bitrate <= limit) {
 				within.push({ name, bitrate: config.bitrate });
-			} else if (config.bitrate != null) {
+			} else {
 				rest.push({ name, bitrate: config.bitrate });
 			}
 		}
@@ -169,23 +179,35 @@ export function steers(available: Record<string, Catalog.VideoConfig>, target: T
 	return !(target?.name && Object.hasOwn(available, target.name)) && target?.bitrate === undefined;
 }
 
-// Pick among the enabled renditions, given the receive rate if known.
+// Pick among the enabled renditions, given the receive rate and currently playing rendition if known.
 export function choose(
 	section: Catalog.Video | undefined,
 	available: Record<string, Catalog.VideoConfig>,
 	target: Target | undefined,
 	rate: number | undefined,
+	current?: string,
 ): string | undefined {
 	if (target?.name && Object.hasOwn(available, target.name)) return target.name;
 	if (Object.keys(available).length === 0) return undefined;
 
-	if (rate != null && steers(available, target)) {
-		target = { ...target, bitrate: Math.round(rate * MARGIN) };
+	let bitrate: BitrateBudget | undefined;
+	if (target?.bitrate != null) {
+		bitrate = { limit: target.bitrate };
+	} else if (rate != null && steers(available, target)) {
+		bitrate = {
+			limit: Math.round(rate * MARGIN),
+			hold: current !== undefined ? { name: current, limit: rate } : undefined,
+		};
 	}
 
 	// Orientation first, so a lower preference ranks a broadcast's secondary orientation
 	// rather than dropping it as a decode fallback.
-	return select(preferredRenditions(orientedRenditions(section, available, target)), target, section?.rotation);
+	return select(
+		preferredRenditions(orientedRenditions(section, available, target)),
+		target,
+		bitrate,
+		section?.rotation,
+	);
 }
 
 /**
@@ -198,6 +220,7 @@ export function choose(
 function select(
 	renditions: Record<string, Catalog.VideoConfig>,
 	target: Target | undefined,
+	bitrate: BitrateBudget | undefined,
 	rotation: number | undefined,
 ): string | undefined {
 	const entries = Object.entries(renditions);
@@ -213,8 +236,8 @@ function select(
 	if (target?.width != null || target?.height != null) {
 		filters.push(byDimensions(target.width, target.height, rotation));
 	}
-	if (target?.bitrate != null) {
-		filters.push(byBitrate(target.bitrate));
+	if (bitrate != null) {
+		filters.push(byBitrate(bitrate));
 	}
 
 	// No cap: the same rank as Rust's single-rendition egresses.

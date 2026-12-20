@@ -617,18 +617,74 @@ describe("Source viewer ceiling", () => {
 		}
 	});
 
-	it("is a rate that selects that rendition", async () => {
-		const rate = new Signal<number | undefined>(undefined);
-		const source = new Source({ broadcast: mockBroadcast(ladder()), rate });
+	it("is a rate that selects that rendition, and holds it down to its bitrate", async () => {
+		const renditions = ladder();
+		const bitrate = renditions["1080p"].bitrate ?? 0;
+		const rate = new Signal<number | undefined>(bitrate);
+		const source = new Source({ broadcast: mockBroadcast(renditions), rate });
 		try {
 			await waitFor(source.out.ceiling, (value) => value !== undefined);
 			const ceiling = source.out.ceiling.peek() ?? 0;
+
+			// Before 1080p is playing, even ceiling - 1 does not switch up to it.
+			await waitFor(source.out.track, (value) => value === "720p");
+			rate.set(ceiling - 1);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			// Reaching the ceiling selects 1080p.
 			rate.set(ceiling);
 			await waitFor(source.out.track, (value) => value === "1080p");
 			expect(source.out.track.peek()).toBe("1080p");
+
+			// Once playing, 1080p holds across the deadband [bitrate, ceiling] down to its bitrate.
 			rate.set(ceiling - 1);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("1080p");
+
+			rate.set(bitrate);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("1080p");
+
+			// Dropping below its bitrate switches down, and staying below the ceiling does not flap back.
+			rate.set(bitrate - 1);
 			await waitFor(source.out.track, (value) => value === "720p");
 			expect(source.out.track.peek()).toBe("720p");
+
+			rate.set(ceiling - 1);
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			rate.set(ceiling);
+			await waitFor(source.out.track, (value) => value === "1080p");
+			expect(source.out.track.peek()).toBe("1080p");
+		} finally {
+			source.close();
+		}
+	});
+
+	it("keeps an explicit target bitrate cap strict without rate hysteresis", async () => {
+		const renditions = ladder();
+		const target = new Signal<Target | undefined>(undefined);
+		const rate = new Signal<number | undefined>(5_000_000);
+		const source = new Source({ broadcast: mockBroadcast(renditions), target, rate });
+		try {
+			await waitFor(source.out.track, (value) => value === "1080p");
+			expect(source.out.track.peek()).toBe("1080p");
+
+			// Even with a full receive rate and 1080p playing, an explicit cap below 1080p's bitrate switches down immediately.
+			target.set({ bitrate: (renditions["1080p"].bitrate ?? 0) - 1 });
+			await waitFor(source.out.track, (value) => value === "720p");
+			expect(source.out.track.peek()).toBe("720p");
+
+			// Explicit cap matches rendition bitrate strictly with no MARGIN discount.
+			target.set({ bitrate: renditions["720p"].bitrate });
+			await yieldNow();
+			expect(source.out.track.peek()).toBe("720p");
+
+			target.set({ bitrate: (renditions["720p"].bitrate ?? 0) - 1 });
+			await waitFor(source.out.track, (value) => value === "360p");
+			expect(source.out.track.peek()).toBe("360p");
 		} finally {
 			source.close();
 		}

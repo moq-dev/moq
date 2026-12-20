@@ -117,6 +117,10 @@ export class Source {
 
 	// The last defined `rate`, held while it is unknown, such as across a reconnect.
 	#rate: number | undefined;
+	// The last broadcast seen by #runSupported, so switching broadcasts resets selection hysteresis.
+	#broadcast: Broadcast | undefined;
+	// The last selected rendition, held up to the full rate before rate-steered selection switches down.
+	#track: string | undefined;
 
 	#signals = new Effect();
 
@@ -146,6 +150,10 @@ export class Source {
 	#runSupported(effect: Effect): void {
 		// Read the catalog from the broadcast itself, so the probe result is tagged with the right one.
 		const broadcast = effect.get(this.in.broadcast);
+		if (broadcast !== this.#broadcast) {
+			this.#broadcast = broadcast;
+			this.#track = undefined;
+		}
 		const section = broadcast && effect.get(broadcast.out.catalog)?.video;
 		const renditions = section?.renditions ?? {};
 		// Snapshot the initial ranking. Rate and target changes steer selection without restarting probes.
@@ -162,7 +170,8 @@ export class Source {
 		const target = effect.get(this.in.target);
 		// Read the rate only when it steers selection, so a pinned choice doesn't rerun with it.
 		if (steers(available, target)) this.#rate = effect.get(this.in.rate) ?? this.#rate;
-		const selected = choose(effect.get(this.#out.catalog), available, target, this.#rate);
+		const selected = choose(effect.get(this.#out.catalog), available, target, this.#rate, this.#track);
+		this.#track = selected;
 		// Even an empty selection belongs to its catalog, so a seek to it can clear the picture.
 		effect.set(this.#origin, origin);
 		effect.set(this.#snapshot, snapshot);
