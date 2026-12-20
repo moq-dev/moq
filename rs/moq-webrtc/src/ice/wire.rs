@@ -61,7 +61,7 @@ struct Meter {
 /// and the host candidates it is reachable at.
 pub struct Socket {
 	/// Remote addresses the agent may exchange datagrams with.
-	pub(crate) policy: moq_net::DialPolicy,
+	pub(crate) policy: kuic_sock::DialPolicy,
 	pub(super) sender: Sender,
 	/// The host candidates advertised to the peer, not the socket's bind address.
 	/// Must not be empty.

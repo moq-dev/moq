@@ -10,7 +10,7 @@ async fn dial_policy_refuses_before_tcp() {
 		for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "127.1", "0x7f000001"] {
 			let url = format!("{scheme}://{host}:{port}/live").parse().unwrap();
 			let mut config = Connect::new(url).with_tls(tls.clone());
-			config.policy = moq_net::DialPolicy::public();
+			config.policy = kuic_sock::DialPolicy::public();
 			tokio::select! {
 				result = Client::connect(config) => {
 					assert!(matches!(result, Err(crate::Error::DialRefused)), "{scheme} {host}: {:?}", result.err());

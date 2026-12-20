@@ -21031,6 +21031,10 @@ rec {
             packageId = "kodecs-rtmp";
           }
           {
+            name = "kuic-sock";
+            packageId = "kuic-sock";
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -63272,12 +63276,6 @@ rec {
             ];
           }
           {
-            name = "socket2";
-            packageId = "socket2 0.6.7";
-            usesDefaultFeatures = false;
-            features = [ "all" ];
-          }
-          {
             name = "spki";
             packageId = "spki";
             usesDefaultFeatures = false;
@@ -64816,12 +64814,6 @@ rec {
               "union"
               "write"
             ];
-          }
-          {
-            name = "socket2";
-            packageId = "socket2 0.6.7";
-            usesDefaultFeatures = false;
-            features = [ "all" ];
           }
           {
             name = "spki";

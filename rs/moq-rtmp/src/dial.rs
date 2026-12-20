@@ -79,7 +79,7 @@ pub struct Connect {
 	pub url: Url,
 
 	/// Which resolved destinations to dial. Defaults to every address.
-	pub policy: moq_net::DialPolicy,
+	pub policy: kuic_sock::DialPolicy,
 
 	/// The TLS client configuration for `rtmps://`, which requires one.
 	pub tls: Option<std::sync::Arc<rustls::ClientConfig>>,

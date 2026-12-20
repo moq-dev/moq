@@ -16,7 +16,7 @@ fn pick_local_matches_address_family() {
 
 /// An agent on a fresh socket, which tokio reports unwritable until the runtime
 /// polls it, so every send waits in the outbox until the test yields.
-fn unpolled(policy: moq_net::DialPolicy) -> Agent {
+fn unpolled(policy: kuic_sock::DialPolicy) -> Agent {
 	let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	socket.set_nonblocking(true).unwrap();
 	let socket = Arc::new(UdpSocket::from_std(socket).unwrap());
@@ -356,7 +356,7 @@ async fn dial_policy_guards_immediate_and_queued_sends() {
 	let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	peer.set_nonblocking(true).unwrap();
 	let dst = peer.local_addr().unwrap();
-	let mut agent = unpolled(moq_net::DialPolicy::public());
+	let mut agent = unpolled(kuic_sock::DialPolicy::public());
 	agent.send(&[1], dst, None);
 	assert!(agent.driver.outbox.is_empty());
 	agent.socket.sender.udp.writable().await.unwrap();

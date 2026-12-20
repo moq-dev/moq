@@ -1016,7 +1016,7 @@ pub fn rtc_with_codecs(codecs: &[str0m::format::Codec]) -> Rtc {
 ///
 /// The client paths are 1:1 (one socket per dialed session, no demux); the
 /// server paths share one socket via `crate::server::mux` instead.
-pub async fn bind_udp(policy: moq_net::DialPolicy) -> Result<crate::ice::Socket> {
+pub async fn bind_udp(policy: kuic_sock::DialPolicy) -> Result<crate::ice::Socket> {
 	let udp = UdpSocket::bind(("0.0.0.0", 0)).await?;
 	#[cfg(windows)]
 	ignore_icmp_unreachable(&udp)?;

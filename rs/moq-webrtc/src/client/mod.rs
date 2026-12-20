@@ -10,7 +10,7 @@ mod test;
 mod whep;
 mod whip;
 
-use moq_net::DialPolicy;
+use kuic_sock::DialPolicy;
 use reqwest::{dns, redirect};
 use str0m::change::{SdpAnswer, SdpOffer};
 use url::Url;

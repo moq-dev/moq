@@ -93,7 +93,6 @@ simd-adler32 = { version = "0.3" }
 siphasher = { version = "1" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
-socket2 = { version = "0.6", default-features = false, features = ["all"] }
 spki = { version = "0.8", default-features = false, features = ["pem"] }
 subtle = { version = "2" }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
@@ -189,7 +188,6 @@ simd-adler32 = { version = "0.3" }
 siphasher = { version = "1" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
-socket2 = { version = "0.6", default-features = false, features = ["all"] }
 spki = { version = "0.8", default-features = false, features = ["pem"] }
 subtle = { version = "2" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }

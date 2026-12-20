@@ -118,7 +118,6 @@ mod auth;
 #[cfg(feature = "async")]
 mod client;
 mod coding;
-mod dial;
 #[cfg(feature = "async")]
 mod discovery;
 #[cfg(feature = "async")]
@@ -170,7 +169,6 @@ pub mod transport;
 #[cfg(feature = "async")]
 pub use client::*;
 pub use coding::{BoundsExceeded, DecodeError, EncodeError, varint};
-pub use dial::DialPolicy;
 #[cfg(feature = "async")]
 pub use driver::Driver;
 pub use error::*;
