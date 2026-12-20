@@ -21,7 +21,11 @@ A TTS model emits a whole sentence in a burst with timestamps in the future.
 WebRTC keeps buffering and playout inside its media engine; MoQ exposes the
 timestamped burst to the application, and the player paces it. In the browser,
 set a `lookahead` on [`<moq-watch>`](/lib/js/watch#buffered-playback) to
-play ahead of the live edge and call `reset()` on an interruption. The
+play ahead of the live edge and call `reset()` on an interruption. A
+buffered player joins each track `delay + lookahead` behind its newest frame
+and asks for it oldest group first, so a reply published as a fresh track plays
+from its first word, even when it lands all at once, as long as it fits in the
+lookahead and the publisher still holds its opening. The
 [Pipecat](https://github.com/pipecat-ai/pipecat) voice-agent framework ships
 a MoQ transport built on this.
 

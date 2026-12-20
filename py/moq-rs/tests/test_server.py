@@ -131,7 +131,7 @@ async def test_client_reconnects_and_resumes_announcements():
                 f"https://{server.local_addr}",
                 tls=moq.ClientTls(insecure=True),
                 bind="127.0.0.1:0",
-                # Fast retries so the test doesn't wait out the default 1s backoff.
+                # Fast retries so the test doesn't wait out the default backoff.
                 backoff=moq.Backoff(
                     initial=timedelta(milliseconds=50),
                     multiplier=2,
@@ -673,7 +673,11 @@ async def test_session_auth_reads_the_grant():
         accept_task = asyncio.create_task(accept_loop())
         try:
             async with moq.Client(
-                f"https://{server.local_addr}", tls=moq.ClientTls(insecure=True), bind="127.0.0.1:0", versions=version
+                f"https://{server.local_addr}",
+                tls=moq.ClientTls(insecure=True),
+                bind="127.0.0.1:0",
+                versions=version,
+                tokens=["setup"],
             ) as client:
                 session = client.session
                 assert session is not None
@@ -685,10 +689,36 @@ async def test_session_auth_reads_the_grant():
 
                 tokens = session.tokens()
                 assert tokens is not None
-                tokens.set(["extra"])
+                with pytest.raises(moq.Error.Config):
+                    tokens.watch("")
+                extra = tokens.watch("extra")
+                late = tokens.watch("extra")
+                initial = await anext(extra)
+                assert isinstance(initial.verdict, moq.TokenVerdict.PENDING)
+                assert initial.grant is None
+                tokens.set(["setup", "extra"])
                 with pytest.raises(moq.Error.Unsupported):
                     await asyncio.wait_for(tokens.answered(), timeout=5.0)
                 assert session.grants().grant() == everything
+                denied = await asyncio.wait_for(anext(extra), timeout=5.0)
+                assert isinstance(denied.verdict, moq.TokenVerdict.REFUSED)
+                assert isinstance(denied.verdict.error, moq.Error.Unsupported)
+                assert denied.grant is None
+                # Iteration starts after the answer. It must not replay it at shutdown.
+                assert isinstance((await late.changed()).verdict, moq.TokenVerdict.REFUSED)
+                async with tokens.watch("setup") as setup:
+                    assert isinstance(setup.status().verdict, moq.TokenVerdict.GRANTED)
+                assert setup.status().grant == everything
+                with pytest.raises(moq.Error.Cancelled):
+                    await setup.changed()
+                idle = tokens.watch("idle")
+                assert isinstance(idle.status().verdict, moq.TokenVerdict.PENDING)
+            with pytest.raises(moq.Error.Closed):
+                await asyncio.wait_for(idle.changed(), timeout=5.0)
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(extra), timeout=5.0)
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(late), timeout=5.0)
         finally:
             accept_task.cancel()
             try:

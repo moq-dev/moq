@@ -50,25 +50,6 @@ impl Container for Wire {
 		self.0
 	}
 
-	fn finish_group(
-		&self,
-		group: &mut crate::container::Writer<'_>,
-		end: Option<moq_net::Timestamp>,
-	) -> Result<(), Self::Error> {
-		if self.0 == Kind::Video
-			&& let Some(timestamp) = end
-		{
-			Self::write_frame(
-				group,
-				hang::container::Frame {
-					timestamp,
-					payload: bytes::Bytes::new(),
-				},
-			)?;
-		}
-		Ok(())
-	}
-
 	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 		for frame in frames {
 			let hang_frame = hang::container::Frame {
@@ -117,9 +98,19 @@ enum Packets {
 	Opus,
 	/// The same number of samples in every packet, at the codec's rate: AAC's core may run below
 	/// the track's.
-	Fixed { samples: u32, rate: u32 },
+	Fixed {
+		samples: u32,
+		rate: u32,
+	},
 	/// Interleaved 32-bit samples, so the payload's length says.
-	Pcm { frame_bytes: u32, rate: u32 },
+	Pcm {
+		frame_bytes: u32,
+		rate: u32,
+	},
+	/// Read from the leading syncframe's header: AC-3 codes 1536 samples, and E-AC-3 256 per
+	/// audio block, which a stream may vary.
+	Ac3,
+	Ec3,
 }
 
 impl Audio {
@@ -144,6 +135,8 @@ impl Audio {
 			}
 			// Layer II codes 1152 samples per frame.
 			hang::catalog::AudioCodec::Mp2 => Packets::Fixed { samples: 1152, rate },
+			hang::catalog::AudioCodec::Ac3 => Packets::Ac3,
+			hang::catalog::AudioCodec::Ec3 => Packets::Ec3,
 			hang::catalog::AudioCodec::Pcm => Packets::Pcm {
 				frame_bytes: config.channel_count.checked_mul(4).filter(|bytes| *bytes > 0)?,
 				rate,
@@ -167,6 +160,14 @@ impl Audio {
 					return None;
 				}
 				(u32::try_from(payload.len() / frame_bytes).ok()?, rate)
+			}
+			Packets::Ac3 | Packets::Ec3 => {
+				let header = match self.0 {
+					Packets::Ac3 => crate::codec::ac3::parse_header(payload),
+					_ => crate::codec::eac3::carried_header(payload),
+				}
+				.ok()?;
+				(u32::try_from(header.samples).ok()?, header.sample_rate)
 			}
 		};
 		moq_net::Timestamp::from_scale(samples.into(), rate.into()).ok()
@@ -210,6 +211,25 @@ mod tests {
 		// Ten stereo frames of 32-bit samples are 10 ms at 1 kHz.
 		assert_eq!(micros(audio.duration(&[0; 80])), Some(10_000));
 		assert_eq!(audio.duration(&[0; 81]), None, "a partial sample frame");
+	}
+
+	/// Each syncframe's header states its own length, which E-AC-3 varies by audio block.
+	#[test]
+	fn dolby_states_each_syncframe_in_its_header() {
+		// AC-3 at 48 kHz, 384 kbps, 3/2 with LFE.
+		let ac3 = [0x0B, 0x77, 0x00, 0x00, 0x1C, 0x40, 0xE1];
+		let audio = Audio::new(&config(hang::catalog::AudioCodec::Ac3, 48_000, 6)).unwrap();
+		assert_eq!(micros(audio.duration(&ac3)), Some(32_000));
+		assert_eq!(audio.duration(&ac3[..6]), None, "a truncated header");
+
+		let audio = Audio::new(&config(hang::catalog::AudioCodec::Ec3, 48_000, 2)).unwrap();
+		// E-AC-3 independent substream 0, 48 kHz 2/0, with numblkscod 0 to 3.
+		for (numblkscod, duration) in [(0, 5_333), (1, 10_666), (2, 16_000), (3, 32_000)] {
+			let eac3 = [0x0B, 0x77, 0x00, 0xFF, (numblkscod << 4) | 0x04, 16 << 3, 0];
+			assert_eq!(micros(audio.duration(&eac3)), Some(duration), "numblkscod {numblkscod}");
+		}
+		// An E-AC-3 track may carry an AC-3 syncframe as its independent substream.
+		assert_eq!(micros(audio.duration(&ac3)), Some(32_000));
 	}
 
 	#[test]

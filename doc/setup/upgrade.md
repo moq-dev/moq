@@ -25,8 +25,8 @@ replaces it.
 
 ## Migration guides
 
-- **Binaries:** [moq-relay](https://github.com/moq-dev/moq/blob/main/rs/moq-relay/MIGRATE.md), [moq-cli (`moq`)](https://github.com/moq-dev/moq/blob/main/rs/moq-cli/MIGRATE.md), [moq-gst](https://github.com/moq-dev/moq/blob/main/rs/moq-gst/MIGRATE.md), [obs-moq](https://github.com/moq-dev/moq/blob/main/cpp/obs/MIGRATE.md)
-- **Bindings:** [moq-ffi (UniFFI)](https://github.com/moq-dev/moq/blob/main/rs/moq-ffi/MIGRATE.md), [libmoq (C)](https://github.com/moq-dev/moq/blob/main/rs/libmoq/MIGRATE.md), [Python](https://github.com/moq-dev/moq/blob/main/py/moq-rs/MIGRATE.md), [Go](https://github.com/moq-dev/moq/blob/main/go/wrapper/MIGRATE.md), [Swift](https://github.com/moq-dev/moq/blob/main/swift/MIGRATE.md), [Kotlin](https://github.com/moq-dev/moq/blob/main/kt/moq/MIGRATE.md), [Dart](https://github.com/moq-dev/moq/blob/main/dart/moq/MIGRATE.md), [C++](https://github.com/moq-dev/moq/blob/main/cpp/moq/MIGRATE.md)
+- **Binaries:** [moq-relay](https://github.com/moq-dev/moq/blob/main/rs/moq-relay/MIGRATE.md), [moq-cli (`moq`)](https://github.com/moq-dev/moq/blob/main/rs/moq-cli/MIGRATE.md), [moq-gst](https://github.com/moq-dev/moq/blob/main/rs/moq-gst/MIGRATE.md), [obs-moq](https://github.com/moq-dev/obs/blob/main/plugin/MIGRATE.md)
+- **Bindings:** [moq-ffi (UniFFI)](https://github.com/moq-dev/moq/blob/main/rs/moq-ffi/MIGRATE.md), [libmoq (C)](https://github.com/moq-dev/moq/blob/main/rs/libmoq/MIGRATE.md), [Python](https://github.com/moq-dev/moq/blob/main/py/moq-rs/MIGRATE.md), [Go](https://github.com/moq-dev/moq/blob/main/go/wrapper/MIGRATE.md), [Swift](https://github.com/moq-dev/moq/blob/main/swift/MIGRATE.md), [Kotlin](https://github.com/moq-dev/moq/blob/main/kt/moq/MIGRATE.md), [C++](https://github.com/moq-dev/moq/blob/main/cpp/moq/MIGRATE.md)
 - **Rust:** [hang](https://github.com/moq-dev/moq/blob/main/rs/hang/MIGRATE.md), [kio](https://github.com/moq-dev/moq/blob/main/rs/kio/MIGRATE.md), [kio-macros](https://github.com/moq-dev/moq/blob/main/rs/kio/macros/MIGRATE.md), [kodecs-nvenc (was moq-nvenc)](https://github.com/moq-dev/kodecs/blob/main/kodecs-nvenc/MIGRATE.md), [kodecs-v4l (was moq-v4l)](https://github.com/moq-dev/kodecs/blob/main/kodecs-v4l/MIGRATE.md), [kodecs-vaapi (was moq-vaapi)](https://github.com/moq-dev/kodecs/blob/main/kodecs-vaapi/MIGRATE.md), [kuic-sock (was moq-sock)](https://github.com/moq-dev/moq/blob/main/rs/kuic-sock/MIGRATE.md), [moq-archive](https://github.com/moq-dev/moq/blob/main/rs/moq-archive/MIGRATE.md), [moq-audio](https://github.com/moq-dev/moq/blob/main/rs/moq-audio/MIGRATE.md), [moq-auth](https://github.com/moq-dev/moq/blob/main/rs/moq-auth/MIGRATE.md), [moq-e2ee](https://github.com/moq-dev/moq/blob/main/rs/moq-e2ee/MIGRATE.md), [moq-hls](https://github.com/moq-dev/moq/blob/main/rs/moq-hls/MIGRATE.md), [moq-json](https://github.com/moq-dev/moq/blob/main/rs/moq-json/MIGRATE.md), [moq-msf](https://github.com/moq-dev/moq/blob/main/rs/moq-msf/MIGRATE.md), [moq-mux](https://github.com/moq-dev/moq/blob/main/rs/moq-mux/MIGRATE.md), [moq-net](https://github.com/moq-dev/moq/blob/main/rs/moq-net/MIGRATE.md), [moq-rtmp](https://github.com/moq-dev/moq/blob/main/rs/moq-rtmp/MIGRATE.md), [moq-srt](https://github.com/moq-dev/moq/blob/main/rs/moq-srt/MIGRATE.md), [moq-stats](https://github.com/moq-dev/moq/blob/main/rs/moq-stats/MIGRATE.md), [moq-tokio](https://github.com/moq-dev/moq/blob/main/rs/moq-tokio/MIGRATE.md), [moq-transcode](https://github.com/moq-dev/moq/blob/main/rs/moq-transcode/MIGRATE.md), [moq-uring](https://github.com/moq-dev/moq/blob/main/rs/moq-uring/MIGRATE.md), [moq-video](https://github.com/moq-dev/moq/blob/main/rs/moq-video/MIGRATE.md), [moq-webrtc (was moq-rtc)](https://github.com/moq-dev/moq/blob/main/rs/moq-webrtc/MIGRATE.md), [qmux](https://github.com/moq-dev/moq/blob/main/rs/qmux/MIGRATE.md)
 - **JavaScript:** [`@moq/auth`](https://github.com/moq-dev/moq/blob/main/js/auth/MIGRATE.md), [`@moq/clock`](https://github.com/moq-dev/moq/blob/main/js/clock/MIGRATE.md), [`@moq/hang`](https://github.com/moq-dev/moq/blob/main/js/hang/MIGRATE.md), [`@moq/json`](https://github.com/moq-dev/moq/blob/main/js/json/MIGRATE.md), [`@moq/msf`](https://github.com/moq-dev/moq/blob/main/js/msf/MIGRATE.md), [`@moq/net`](https://github.com/moq-dev/moq/blob/main/js/net/MIGRATE.md), [`@moq/publish`](https://github.com/moq-dev/moq/blob/main/js/publish/MIGRATE.md), [`@moq/qmux`](https://github.com/moq-dev/moq/blob/main/js/qmux/MIGRATE.md), [`@moq/room`](https://github.com/moq-dev/moq/blob/main/js/room/MIGRATE.md), [`@moq/signals`](https://github.com/moq-dev/moq/blob/main/js/signals/MIGRATE.md), [`@moq/watch`](https://github.com/moq-dev/moq/blob/main/js/watch/MIGRATE.md)
 
@@ -46,10 +46,10 @@ mostly be upgraded in any order, apart from these:
   `put`/`get` and those subtree patterns alike. Any other wildcard, such as
   `*/chat`, is refused, so re-mint those tokens first. The next breaking
   release writes bare prefixes, which only this release onward reads. Released verifiers refuse a role with a `rate` cap or an `exclude_hidden`
-  list, and a relay refuses a cap on a session with no QUIC pacer, such as
-  WebSocket: upgrade verifiers first, send either field only to a relay whose
-  auth request names its version (`Request::relay`), and issue capped grants
-  only to QUIC clients. A released relay also reads an
+  list. Upgrade verifiers first and send either field only to a relay whose
+  auth request names its version (`Request::relay`). QUIC and WebTransport
+  enforce [caps](/bin/relay/auth#bitrate-caps) from 0.22.0. Upgrade past
+  0.22.0 before issuing capped grants to WebSocket clients. A released relay also reads an
   [`upstream` link](/bin/relay/cluster#upstream-links) as a plain peer, which
   can carry traffic between two upstreams: where that matters, refuse a relay
   whose request names no version ([relay auth](/bin/relay/auth#the-contract)).
@@ -69,7 +69,7 @@ mostly be upgraded in any order, apart from these:
   on crates.io. Nothing changes on the wire.
 
 - **Sockets move to `kuic-sock`.** The `moq-sock` crate is renamed
-  `kuic-sock`, on its own `0.1` version line beside `kuic`: replace
+  `kuic-sock`, sharing `kuic`'s `0.1` minor: replace
   `moq_sock::` with `kuic_sock::`. Its last release stays on crates.io.
   Nothing changes on the wire.
 
@@ -142,12 +142,9 @@ mostly be upgraded in any order, apart from these:
   Location. Relays interconnect over moq-lite, so upgrade moq-transport
   publishers and subscribers together with the relays they use.
 
-- **moq-lite 05 and 06 drop FETCH** (#10590). Upgraded Rust and JavaScript
-  endpoints refuse a moq-lite 05 or 06 `FETCH` with `NOT_SUPPORTED` and never
-  send one: over those versions an upgraded client asks a SUBSCRIBE instead, which released relays serve too. Unlike FETCH, that SUBSCRIBE is bounded by the track's max age, so a superseded group older than that is no longer served over moq-lite 05 or 06. A released client that fetches over them,
-  such as `moq fetch`, moq-ffi's `fetch_group`, or `@moq/net`'s `fetchGroup`,
-  is refused by an upgraded relay or publisher, so upgrade such clients before
-  relays.
+- **moq-lite 05 and 06 no longer send FETCH** (#10590). Upgraded Rust and
+  JavaScript endpoints never send a moq-lite 05 or 06 `FETCH`: over those
+  versions an upgraded client asks a SUBSCRIBE instead, which released relays serve too. Unlike FETCH, that SUBSCRIBE is bounded by the track's max age, so a superseded group older than that is no longer served over moq-lite 05 or 06. They still serve a `FETCH` from a released client, such as `moq fetch`, moq-ffi's `fetch_group`, or `@moq/net`'s `fetchGroup`, from their cache or upstream, so those clients keep working through upgraded relays and publishers. A `FETCH` ending partway through a group the relay has not cached is refused when the relay's upstream also speaks moq-lite 05 or 06.
 
 - **Datagrams are keyed by timestamp** (#9965, #7752, #7846, #7959, #4982). A
   datagram track is a track kind apart from a stream track of the same name,
@@ -157,7 +154,9 @@ mostly be upgraded in any order, apart from these:
   with its timestamp value as the moq-lite sequence or moq-transport Group ID;
   a relayed one keeps the sequence it arrived with. So a subscriber of a name
   with both kinds can see a datagram and a group with the same sequence, and
-  datagram sequences are sparse. A subscriber's group range bounds the stream
+  datagram sequences are sparse. Over moq-transport, a 0.22 publisher holding
+  both kinds of one name answers with the stream track alone, so give a
+  datagram track its own name when moq-transport readers need it. A subscriber's group range bounds the stream
   groups only, so a peer needing the same bounds on datagrams filters them
   itself. A FETCH never returns a datagram, and moq-lite 01 to 04 refuse
   datagram requests.

@@ -76,6 +76,8 @@ const COLUMNS: [string, string][] = [
 	["gap ms/min", "underrun_ms_per_min"],
 	["trimmed ms/min", "trimmed_ms_per_min"],
 	["accelerated ms/min", "accelerated_ms_per_min"],
+	["clicks/min", "clicks_per_min"],
+	["buzz ms", "buzz_ms_total"],
 	["stalled", "stalled_share"],
 	["silence", "silence_share"],
 	["A/V lag p50", "av_lag_ms_p50"],
@@ -85,13 +87,38 @@ const COLUMNS: [string, string][] = [
 	["converge ms", "converge_ms_last"],
 ];
 
-const lines = [
-	`| row | ${COLUMNS.map(([label]) => label).join(" | ")} | void |`,
-	`|---|${COLUMNS.map(() => "---|").join("")}---|`,
-	...summaries.map(
+/** What a viewer of the A/V rows saw of the picture, and how the ladder followed the rate. */
+const VIDEO_COLUMNS: [string, string][] = [
+	["freezes/min", "video_freezes_per_min"],
+	["freeze ms", "video_freeze_ms_total"],
+	["longest freeze ms", "video_freeze_ms_max"],
+	["cadence p95", "video_cadence_ms_p95"],
+	["cadence max", "video_cadence_ms_max"],
+	["bursts/min", "video_bursts_per_min"],
+	["late/min", "video_late_per_min"],
+	["video skew p50", "video_skew_ms_p50"],
+	["video skew p95", "video_skew_ms_p95"],
+	["video recover ms", "video_recover_ms_max"],
+	["downgrade ms", "video_downgrade_ms_max"],
+	["upgrade ms", "video_upgrade_ms_max"],
+	["switches", "video_switches_total"],
+	["reversals/step", "video_reversals_max"],
+];
+
+const table = (columns: [string, string][], rows: Summary[]) => [
+	`| row | ${columns.map(([label]) => label).join(" | ")} | void |`,
+	`|---|${columns.map(() => "---|").join("")}---|`,
+	...rows.map(
 		(s) =>
-			`| ${rowKey(s.row)} | ${COLUMNS.map(([, k]) => s.metrics[k] ?? "n/a").join(" | ")} | ${s.voids.map((v) => v.assertion).join(",") || "-"} |`,
+			`| ${rowKey(s.row)} | ${columns.map(([, k]) => s.metrics[k] ?? "n/a").join(" | ")} | ${s.voids.map((v) => v.assertion).join(",") || "-"} |`,
 	),
+];
+
+// Only the rows that put up a picture get the video table.
+const pictured = summaries.filter((s) => s.metrics.video_freezes_total !== null);
+const lines = [
+	...table(COLUMNS, summaries),
+	...(pictured.length > 0 ? ["", ...table(VIDEO_COLUMNS, pictured)] : []),
 	"",
 	...(failures.length > 0 ? ["failures:", ...failures.map((f) => `- ${f}`)] : ["within budget"]),
 ];

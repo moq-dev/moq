@@ -24,6 +24,8 @@
 	allow(dead_code, reason = "only playback flushes a ring or reads its depth")
 )]
 
+pub(crate) mod fade;
+use fade::Source;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -111,6 +113,8 @@ pub(crate) enum Read {
 /// before it exists.
 #[derive(Default)]
 struct Shared {
+	/// The measured background RMS for a replacement device queue.
+	background: AtomicU64,
 	/// Frames the device delays a read by before it sounds. Reads are placed
 	/// where they are heard, so the queue holds the target less this.
 	heard: AtomicUsize,
@@ -133,7 +137,7 @@ struct Shared {
 	/// stretch removed since: the level the stretch decides on.
 	level: AtomicUsize,
 	/// The writer's clock, once [`clocked`](Self::clocked): the writer's end
-	/// less the frames from [`Producer::base`] to when it is due, as an `i32`
+	/// less the frames from [`Producer::base`] to when it is due, modulo 2^32
 	/// in the low half, and how far the reader may trail it before it skips
 	/// ahead in the high half, zero turning the stretch off. One word, so the reader never pairs one anchor's
 	/// clock with another's bound. Adding the frames to now less `consumed` to
@@ -216,6 +220,7 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 	let base = host();
 	let producer = Producer {
 		ring: prod,
+		holes: None,
 		channels,
 		rate: output_rate,
 		base,
@@ -229,16 +234,20 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 	};
 	let consumer = Consumer {
 		ring: cons,
+		holes: None,
+
+		fade: None,
 		channels,
 		rate: output_rate,
 		base,
 		now: 0,
 		played: 0,
 		stretch,
-		staged_prime: false,
+		staged: Staged::Media,
 		refill: false,
 		prime: latency,
 		demand: 0,
+		period: 0,
 		position: 0,
 		cleared: 0,
 		cushioned: 0,
@@ -258,6 +267,7 @@ pub(crate) fn channel(channels: usize, input_rate: u32, output_rate: u32, config
 /// The writing end of a queue.
 pub(crate) struct Producer {
 	ring: HeapProd<f32>,
+	holes: Option<HeapProd<bool>>,
 	channels: usize,
 	/// The reader's rate, which every queued frame is at.
 	rate: u32,
@@ -280,7 +290,31 @@ pub(crate) struct Producer {
 	shared: Arc<Shared>,
 }
 
+fn clock_frames(duration: Duration, rate: u32) -> usize {
+	((duration.as_nanos() * u128::from(rate) + 500_000_000) / 1_000_000_000) as usize
+}
+
+// Device queues publish the classification before the corresponding PCM. Only
+// the PCM ring grants credit, so the two cursors cannot race past one another.
+fn mark(holes: &mut Option<HeapProd<bool>>, frames: usize, hole: bool) {
+	if let Some(tags) = holes {
+		let written = tags.push_iter(std::iter::repeat_n(hole, frames));
+		debug_assert_eq!(written, frames);
+	}
+}
+
 impl Producer {
+	pub(crate) fn tag_device(&mut self, reader: &mut Consumer) {
+		let delay = self.convert.as_ref().map_or(0, |c| c.resampler.output_delay());
+		let block = self.convert.as_ref().map_or(0, |c| c.resampler.output_frames_max());
+		// Tags may lead PCM by one partially filled resampler block and its filter delay.
+		let (tx, rx) = HeapRb::new(self.ring.capacity().get() / self.channels + block + delay).split();
+		self.holes = Some(tx);
+		reader.holes = Some(rx);
+		mark(&mut self.holes, self.written, false);
+		mark(&mut self.holes, delay, true);
+	}
+
 	/// Declare that what was pushed so far is followed by a silence the writer
 	/// announced. Once it has played, the reader fills with comfort noise rather
 	/// than underflowing, until the utterance [`resume`](Self::resume) starts plays.
@@ -298,7 +332,10 @@ impl Producer {
 	}
 
 	/// Carry a declared silence over from the queue this one replaces.
-	pub(crate) fn carry(&mut self, from: &Producer) {
+	pub(crate) fn carry(&mut self, from: &Producer, reader: &mut Consumer) {
+		let background = from.shared.background.load(Ordering::Relaxed);
+		reader.comfort.restore(f64::from_bits(background));
+		self.shared.background.store(background, Ordering::Relaxed);
 		if from.declared {
 			self.silence();
 		}
@@ -311,15 +348,21 @@ impl Producer {
 		// The resampler's tail belongs to the audio before the silence.
 		if let Some(convert) = &mut self.convert {
 			let before = convert.emitted;
-			convert.flush(&mut self.ring);
+			convert.flush(&mut self.ring, &mut self.holes);
 			self.written = self.written.wrapping_add((convert.emitted - before) as usize);
 		}
 		self.declared = false;
-		let queued = self.written.wrapping_sub(self.shared.consumed.load(Ordering::Relaxed));
-		let frames = self.shared.queue().saturating_sub(queued);
+
 		let ends = self.shared.ends.load(Ordering::Relaxed);
-		let mut state = self.shared.resume.load(Ordering::Acquire);
-		while state & PENDING != 0 {
+		// Snapshot the pending marker before the playhead. If the callback
+		// clears it during the update, recompute the remaining cushion.
+		let frames = loop {
+			let state = self.shared.resume.load(Ordering::Acquire);
+			let queued = self.written.wrapping_sub(self.shared.consumed.load(Ordering::Acquire));
+			let frames = self.shared.queue().saturating_sub(queued);
+			if state & PENDING == 0 {
+				break frames;
+			}
 			// The reader has yet to reach the previous resume, so two declared
 			// silences fall within one latency. That resume clears this end too,
 			// and it already topped the queue up to the latency, so only a target
@@ -331,13 +374,15 @@ impl Producer {
 				.compare_exchange(state, PENDING | ends, Ordering::AcqRel, Ordering::Acquire)
 			{
 				Ok(_) => {
+					let frames = frames.min(self.ring.vacant_len() / self.channels);
+					mark(&mut self.holes, frames, true);
 					let samples = self.ring.push_iter(std::iter::repeat_n(0.0, frames * self.channels));
 					self.written = self.written.wrapping_add(samples / self.channels);
 					return;
 				}
-				Err(current) => state = current,
+				Err(_) => continue,
 			}
-		}
+		};
 		self.shared.resume_at.store(self.written, Ordering::Relaxed);
 		self.shared.resume_frames.store(frames, Ordering::Relaxed);
 		self.shared.resume.store(PENDING | ends, Ordering::Release);
@@ -349,17 +394,21 @@ impl Producer {
 	/// Input frames are admitted only while their output has room, so a full
 	/// queue drops the newest audio rather than overwriting what is queued.
 	pub(crate) fn push(&mut self, input: &[f32]) -> Push {
-		self.shared.pushed.store(true, Ordering::Relaxed);
+		self.push_pcm(input, false)
+	}
+
+	pub(crate) fn push_pcm(&mut self, input: &[f32], hole: bool) -> Push {
 		if !self.shared.read.load(Ordering::Relaxed) {
 			return Push::NotReady;
 		}
-		let push = self.queue(input);
+		let push = self.queue(input, hole);
+		self.shared.pushed.store(true, Ordering::Release);
 		let level = self.head().wrapping_sub(self.shared.played.load(Ordering::Relaxed));
 		self.shared.level.store(level, Ordering::Relaxed);
 		push
 	}
 
-	fn queue(&mut self, input: &[f32]) -> Push {
+	fn queue(&mut self, input: &[f32], hole: bool) -> Push {
 		if input.len() >= self.channels && std::mem::take(&mut self.resuming) {
 			self.schedule();
 		}
@@ -369,12 +418,13 @@ impl Producer {
 		let accepted = match &mut self.convert {
 			Some(convert) => {
 				let before = convert.emitted;
-				let accepted = convert.push(&mut self.ring, input);
+				let accepted = convert.push(&mut self.ring, input, &mut self.holes, hole);
 				self.written = self.written.wrapping_add((convert.emitted - before) as usize);
 				accepted
 			}
 			None => {
 				let accepted = frames.min(self.ring.vacant_len() / self.channels);
+				mark(&mut self.holes, accepted, hole);
 				self.ring.push_slice(&input[..accepted * self.channels]);
 				self.written = self.written.wrapping_add(accepted);
 				accepted
@@ -412,7 +462,7 @@ impl Producer {
 	/// `stretch` turns the stretch off. Without an anchor, the latency is the
 	/// clock.
 	pub(crate) fn due(&mut self, at: Instant, stretch: Duration) {
-		let frames = |duration: Duration| (duration.as_secs_f64() * self.rate as f64).round() as usize;
+		let frames = |duration| clock_frames(duration, self.rate);
 		let at = match at.checked_duration_since(self.base) {
 			Some(since) => frames(since),
 			None => frames(self.base - at).wrapping_neg(),
@@ -425,12 +475,12 @@ impl Producer {
 	pub(crate) fn due_frame(&mut self, at: usize, stretch: usize) {
 		// Within a few seconds of the writer's end, unless the caller's clock is
 		// off by hours, which saturates rather than wraps.
-		let clock = (self.head().wrapping_sub(at) as isize).clamp(i32::MIN as isize, i32::MAX as isize) as i32;
+		let clock = self.head().wrapping_sub(at) as u32;
 		let stretch = u32::try_from(stretch).unwrap_or(u32::MAX);
 		// Released, so a reader that sees it also sees the target set before it.
 		self.shared
 			.anchor
-			.store(u64::from(stretch) << 32 | u64::from(clock as u32), Ordering::Release);
+			.store(u64::from(stretch) << 32 | u64::from(clock), Ordering::Release);
 		self.shared.clocked.store(true, Ordering::Release);
 	}
 
@@ -443,7 +493,7 @@ impl Producer {
 		let flushed = match &mut self.convert {
 			Some(convert) if self.shared.read.load(Ordering::Relaxed) => {
 				let before = convert.emitted;
-				let flushed = convert.flush(&mut self.ring);
+				let flushed = convert.flush(&mut self.ring, &mut self.holes);
 				self.written = self.written.wrapping_add((convert.emitted - before) as usize);
 				flushed
 			}
@@ -496,8 +546,8 @@ impl Producer {
 	/// placed at the instant its first frame is heard.
 	pub(crate) fn heard_in(&self, now: Instant) -> Duration {
 		let drained = self.shared.drained.load(Ordering::Relaxed);
-		let queued = (self.written as u32).wrapping_sub(drained as u32);
-		let now = (now.saturating_duration_since(self.base).as_secs_f64() * self.rate as f64).round() as usize;
+		let queued = (self.head() as u32).wrapping_sub(drained as u32);
+		let now = clock_frames(now.saturating_duration_since(self.base), self.rate);
 		let sounding = ((drained >> 32) as u32).wrapping_sub(now as u32) as i32;
 		Duration::from_secs_f64((queued as f64 + sounding.max(0) as f64) / self.rate as f64)
 	}
@@ -528,14 +578,20 @@ impl Convert {
 		// At most 20 ms of input, so one chunk's output stays bounded by the
 		// reader's rate however low the input's rate is.
 		let chunk = (input_rate as usize / 50).clamp(1, CHUNK);
-		let resampler = Async::new_poly(
-			output_rate as f64 / input_rate as f64,
-			1.0,
-			PolynomialDegree::Cubic,
-			chunk,
-			channels,
-			FixedAsync::Input,
-		)
+		// At sub-audio rates a 128-tap filter can hold minutes of output.
+		// Interpolation alone suffices for those upsampling ratios.
+		let resampler = if chunk < crate::resample::SINC_LEN && input_rate < output_rate {
+			Async::new_poly(
+				output_rate as f64 / input_rate as f64,
+				1.0,
+				PolynomialDegree::Linear,
+				chunk,
+				channels,
+				FixedAsync::Input,
+			)
+		} else {
+			crate::resample::Resampler::sinc(input_rate, output_rate, channels as u32, chunk, 1.0)
+		}
 		.expect("nonzero rates and chunk");
 		let output = vec![0.0; resampler.output_frames_max() * channels];
 
@@ -559,7 +615,13 @@ impl Convert {
 	/// A chunk is completed only when the ring has room for exactly what
 	/// converting it will produce, so admission never outruns the ring in
 	/// either direction of conversion.
-	fn push(&mut self, ring: &mut HeapProd<f32>, input: &[f32]) -> usize {
+	fn push(
+		&mut self,
+		ring: &mut HeapProd<f32>,
+		input: &[f32],
+		holes: &mut Option<HeapProd<bool>>,
+		hole: bool,
+	) -> usize {
 		let channels = self.channels;
 		let frames = input.len() / channels;
 		let mut accepted = 0;
@@ -571,6 +633,7 @@ impl Convert {
 
 			self.input[self.pending * channels..(self.pending + take) * channels]
 				.copy_from_slice(&input[accepted * channels..(accepted + take) * channels]);
+			self.tag(holes, take, hole);
 			self.pending += take;
 			accepted += take;
 
@@ -578,7 +641,7 @@ impl Convert {
 				self.convert(ring);
 			}
 		}
-		self.fed += accepted as u64;
+
 		accepted
 	}
 
@@ -593,7 +656,7 @@ impl Convert {
 	/// Pad with silence a chunk at a time until the output covers the filter's
 	/// lag and the input's whole duration, returning false if the ring filled
 	/// first.
-	fn flush(&mut self, ring: &mut HeapProd<f32>) -> bool {
+	fn flush(&mut self, ring: &mut HeapProd<f32>, holes: &mut Option<HeapProd<bool>>) -> bool {
 		// A stream that never started owes no tail, not even the filter's lag.
 		if self.fed == 0 {
 			return true;
@@ -608,10 +671,17 @@ impl Convert {
 			self.input[self.pending * self.channels..].fill(0.0);
 			// The padding is input too, so a later flush, after the next utterance,
 			// owes that utterance's tail rather than counting this padding against it.
-			self.fed += (self.chunk - self.pending) as u64;
+			self.tag(holes, self.chunk - self.pending, true);
 			self.convert(ring);
 		}
 		true
+	}
+
+	fn tag(&mut self, holes: &mut Option<HeapProd<bool>>, frames: usize, hole: bool) {
+		let scale = |fed: u64| (fed as u128 * self.output_rate as u128).div_ceil(self.input_rate as u128) as usize;
+		let before = scale(self.fed);
+		self.fed += frames as u64;
+		mark(holes, scale(self.fed).wrapping_sub(before), hole);
 	}
 
 	fn convert(&mut self, ring: &mut HeapProd<f32>) {
@@ -632,9 +702,20 @@ impl Convert {
 	}
 }
 
+/// A stretch window never spans two of these regions.
+#[derive(Clone, Copy, PartialEq)]
+enum Staged {
+	Prime,
+	Hole,
+	Media,
+}
+
 /// The reading end of a queue.
 pub(crate) struct Consumer {
+	pub(crate) fade: Option<fade::Fade>,
 	ring: HeapCons<f32>,
+	holes: Option<HeapCons<bool>>,
+
 	channels: usize,
 	rate: u32,
 	/// Where both ends count time from.
@@ -644,9 +725,8 @@ pub(crate) struct Consumer {
 	/// See [`Shared::played`].
 	played: usize,
 	stretch: Option<Box<crate::stretch::Stretch>>,
-	/// Whether what the stretch holds is startup cushion rather than received
-	/// audio. It holds one or the other, never both.
-	staged_prime: bool,
+	/// What the stretch currently holds.
+	staged: Staged,
 	/// An actual underrun waits for one window of received PCM and the read
 	/// that plays it, emitting emergency silence directly rather than putting
 	/// it through the stretch.
@@ -655,6 +735,7 @@ pub(crate) struct Consumer {
 	prime: usize,
 	/// Frames left in the device's callback as of the current read.
 	demand: usize,
+	period: usize,
 	/// Frames taken off the ring plus the comfort noise of each resume played
 	/// out: the writer's `written`, as far as the reader has reached.
 	position: usize,
@@ -670,9 +751,9 @@ pub(crate) struct Consumer {
 	/// Whether the last read padded silence toward the clock, which continues
 	/// until the clock reaches the reader.
 	padding: bool,
-	/// Whether received audio has played on the clock. Until it has, nothing
-	/// trailing the clock was heard, so a join lands on it past one hop either
-	/// way rather than at the bound.
+	/// Whether received audio has played on the clock, or been snapped through
+	/// onto it. Until then, nothing trailing the clock was heard, so a join
+	/// lands on it past one hop either way rather than at the bound.
 	joined: bool,
 	/// Times [`Read::Trimmed`] was returned, ever.
 	skips: u64,
@@ -684,6 +765,17 @@ pub(crate) struct Consumer {
 }
 
 impl Consumer {
+	pub(crate) fn smooth(&mut self) {
+		self.fade
+			.get_or_insert_with(|| fade::Fade::new(self.rate, self.channels));
+	}
+
+	fn render(&mut self, source: Source, samples: &mut [f32]) {
+		if let Some(fade) = &mut self.fade {
+			fade.render(source, samples);
+		}
+	}
+
 	/// Note that the device sounds what is read `frames` after the read, which
 	/// the target counts and the queue therefore does not hold.
 	pub(crate) fn heard(&mut self, frames: usize) {
@@ -693,20 +785,29 @@ impl Consumer {
 	/// Fill `output` with queued interleaved frames, and silence past them.
 	pub(crate) fn read(&mut self, output: &mut [f32]) -> Read {
 		let demand = output.len() / self.channels;
-		self.read_at(output, host(), demand)
+		self.read_at(output, host(), demand, demand)
 	}
 
 	/// [`read`](Self::read), starting at `now`, with `demand` frames left in
 	/// the device's callback from there, which may outlast `output`: a refill
 	/// after an underrun waits until they are queued.
-	pub(crate) fn read_at(&mut self, output: &mut [f32], now: Instant, demand: usize) -> Read {
-		let now = (now.saturating_duration_since(self.base).as_secs_f64() * self.rate as f64).round() as usize;
-		self.read_at_frame(output, now, demand)
+	pub(crate) fn read_at(&mut self, output: &mut [f32], now: Instant, demand: usize, period: usize) -> Read {
+		let now = clock_frames(now.saturating_duration_since(self.base), self.rate);
+		self.read_at_frame(output, now, demand, period)
 	}
 
 	/// [`read_at`](Self::read_at) on the frame clock [`Producer::due_frame`] counts.
-	pub(crate) fn read_at_frame(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
+	pub(crate) fn read_at_frame(&mut self, output: &mut [f32], now: usize, demand: usize, period: usize) -> Read {
+		self.period = period;
+		self.read_period(output, now, demand)
+	}
+	fn read_period(&mut self, output: &mut [f32], now: usize, demand: usize) -> Read {
 		let read = self.read_frames(output, now, demand);
+		if self.holes.is_some() {
+			self.shared
+				.background
+				.store(self.comfort.background().to_bits(), Ordering::Relaxed);
+		}
 		// Published once the whole read is done: what it consumed sounds by its end.
 		let end = now.wrapping_add(output.len() / self.channels);
 		let drained = (end as u32 as u64) << 32 | self.playhead() as u32 as u64;
@@ -720,10 +821,11 @@ impl Consumer {
 		self.now = now;
 		let whole = output.len() - output.len() % self.channels;
 		output[whole..].fill(0.0);
-		if !self.shared.pushed.load(Ordering::Relaxed) {
+		if !self.shared.pushed.load(Ordering::Acquire) {
 			// A silence declared before any audio, as for a listener joining a muted talker.
 			if self.declared() {
 				self.comfort.fill(&mut output[..whole]);
+				self.render(Source::Comfort, &mut output[..whole]);
 				return Read::Comfort { frames: 0 };
 			}
 			output.fill(0.0);
@@ -732,20 +834,27 @@ impl Consumer {
 
 		// Nothing was heard off the clock before a join, so a join snaps onto it
 		// past the hop the stretch leaves alone, whichever way it is off.
-		let clocked = self.shared.clocked.load(Ordering::Acquire);
 		let joined = self.joined;
-		self.joined |= clocked && self.prime == 0;
 		let skipped = self.skip(joined);
+		if skipped > 0
+			&& let Some(fade) = &mut self.fade
+		{
+			fade.cut();
+		}
 		let padded = self.pad(joined, &mut output[..whole]);
-		let read = padded + self.fill(&mut output[padded..whole]);
+		self.render(Source::Quiet, &mut output[..padded]);
+		let read = padded + self.fill(&mut output[padded..whole], padded / self.channels);
 		if read < whole {
 			if self.declared() {
 				self.comfort.fill(&mut output[read..whole]);
+				self.render(Source::Comfort, &mut output[read..whole]);
 				return Read::Comfort {
 					frames: read / self.channels,
 				};
 			}
 			output[read..whole].fill(0.0);
+			self.render(Source::Quiet, &mut output[read..whole]);
+			self.forget();
 			self.refill = self.stretch.is_some();
 			return Read::Underflow {
 				frames: read / self.channels,
@@ -789,8 +898,11 @@ impl Consumer {
 		let playhead = self.playhead();
 		if self.shared.clocked.load(Ordering::Acquire) {
 			let anchor = self.shared.anchor.load(Ordering::Acquire);
-			let clock = anchor as u32 as i32 as isize as usize;
-			let lag = clock.wrapping_add(self.now + elapsed).wrapping_sub(playhead) as isize;
+			// Only the difference is signed. Both absolute clocks can wrap many times.
+			let clock = anchor as u32;
+			let lag = clock
+				.wrapping_add(self.now.wrapping_add(elapsed) as u32)
+				.wrapping_sub(playhead as u32) as i32;
 			return (lag as i64, (anchor >> 32) as i64);
 		}
 		// The target counts the device's delay, which the queue does not hold,
@@ -857,6 +969,9 @@ impl Consumer {
 		if pushed == 0 {
 			return 0;
 		}
+		// Snapping through received audio lands on the clock, even if nothing is
+		// left to play: what arrives late next is the stretch's, not another snap.
+		self.join(true);
 		self.skips += 1;
 		self.trimmed += pushed as u64;
 		available - self.available()
@@ -921,13 +1036,19 @@ impl Consumer {
 		let frames = frames.min(left);
 		if let Some(output) = output {
 			self.comfort.fill(&mut output[..frames * self.channels]);
+			self.render(Source::Comfort, &mut output[..frames * self.channels]);
 			self.played = self.played.wrapping_add(frames);
 		}
 		self.cushioned += frames;
 		if frames == left {
 			self.position = self.position.wrapping_add(self.cushioned);
 			self.cushioned = 0;
+			self.shared.consumed.store(self.position, Ordering::Release);
 			self.cleared = self.shared.resume.swap(0, Ordering::AcqRel) & !PENDING;
+			// A skipped or empty cushion can put two utterances directly adjacent.
+			if let Some(fade) = &mut self.fade {
+				fade.cut();
+			}
 			// The next utterance follows, which no splice reaches back across.
 			if let Some(stretch) = &mut self.stretch {
 				stretch.forget();
@@ -937,7 +1058,7 @@ impl Consumer {
 	}
 
 	/// Fill `output` from the queue, returning the samples written.
-	fn fill(&mut self, output: &mut [f32]) -> usize {
+	fn fill(&mut self, output: &mut [f32], padded: usize) -> usize {
 		if self.refill && !self.shared.finished.load(Ordering::Relaxed) {
 			// One window for the stretch and what is left of the device's
 			// callback: the least that resumes without running dry again at
@@ -972,9 +1093,12 @@ impl Consumer {
 				debug_assert_eq!(read, frames * channels);
 				let prime = frames.min(self.prime);
 				self.prime -= prime;
+				self.join(frames > prime);
 				if self.measure {
 					self.comfort.played(&output[done + prime * channels..done + read]);
 				}
+				self.render(Source::Quiet, &mut output[done..done + prime * channels]);
+				self.render(Source::Media, &mut output[done + prime * channels..done + read]);
 				self.position = self.position.wrapping_add(frames);
 				self.played = self.played.wrapping_add(frames);
 				done += read;
@@ -983,7 +1107,7 @@ impl Consumer {
 
 			self.feed((output.len() - done) / channels);
 			if self.stretch.as_ref().is_some_and(|stretch| stretch.due()) {
-				let decision = self.decision(done / channels);
+				let decision = self.decision(padded + done / channels);
 				let stretch = self.stretch.as_mut().expect("checked above");
 				self.accelerated += stretch.next(decision).max(0) as u64;
 			}
@@ -992,15 +1116,37 @@ impl Consumer {
 			if frames == 0 {
 				// What precedes a resume has played, so its comfort noise is next.
 				if let Some((0, _)) = self.resume() {
+					// The previous tail must play, but its wait need not delay an
+					// utterance already due on the shared clock.
+					if self.shared.clocked.load(Ordering::Acquire) {
+						let late = self.lag(padded + done / channels).0.max(0) as usize;
+						if late > 0 {
+							self.cushion(None, late);
+							continue;
+						}
+					}
 					let room = (output.len() - done) / channels;
 					done += self.cushion(Some(&mut output[done..]), room) * channels;
 					continue;
 				}
 				break;
 			}
-			if self.measure && !self.staged_prime {
+			if self.staged == Staged::Hole {
+				// Remove filter ringing in a hole before blending across its edges.
+				output[done..done + frames * channels].fill(0.);
+			}
+			self.join(self.staged == Staged::Media);
+			if self.measure && self.staged == Staged::Media {
 				self.comfort.played(&output[done..done + frames * channels]);
 			}
+			self.render(
+				if self.staged != Staged::Media {
+					Source::Quiet
+				} else {
+					Source::Media
+				},
+				&mut output[done..done + frames * channels],
+			);
 			done += frames * channels;
 			self.played = self.played.wrapping_add(frames);
 		}
@@ -1009,20 +1155,34 @@ impl Consumer {
 		done
 	}
 
+	/// Note whether received audio just played or was snapped through, which
+	/// joins the clock once one is set: a later read must not snap again over
+	/// what was heard.
+	fn join(&mut self, received: bool) {
+		self.joined |= received && self.shared.clocked.load(Ordering::Acquire);
+	}
+
 	/// What the hop starting `elapsed` frames into this read decides: hold for
 	/// startup cushion, a finished or declared tail, or a stretch turned off.
-	fn decision(&self, elapsed: usize) -> crate::stretch::Decision {
-		if self.staged_prime || self.shared.finished.load(Ordering::Relaxed) || self.declared() || !self.stretching() {
+	fn decision(&mut self, elapsed: usize) -> crate::stretch::Decision {
+		if self.staged != Staged::Media
+			|| self.shared.finished.load(Ordering::Relaxed)
+			|| self.declared()
+			|| !self.stretching()
+		{
 			return crate::stretch::HOLD;
 		}
 		let (lag, bound) = self.lag(elapsed);
+		let depth = self.depth() as f64;
+		let trough = self.stretch.as_mut().expect("deciding a stretch").trough(depth);
 		crate::stretch::decide(
 			self.rate,
 			crate::stretch::Inputs {
 				lag: lag as f64,
-				depth: self.depth() as f64,
+				depth,
+				trough,
 				bound: bound as f64,
-				read: self.demand as f64,
+				read: self.period as f64,
 			},
 		)
 	}
@@ -1041,14 +1201,22 @@ impl Consumer {
 		let occupied = self.ring.occupied_len() / channels;
 		let resume = self.resume().map(|(ahead, _)| ahead);
 		let stretch = self.stretch.as_mut().expect("feeding the stretch");
-		if primed != self.staged_prime {
+		let hole = occupied > 0 && self.holes.as_ref().is_some_and(|tags| tags.first() == Some(&true));
+		let region = if primed {
+			Staged::Prime
+		} else if hole {
+			Staged::Hole
+		} else {
+			Staged::Media
+		};
+		if region != self.staged {
 			if stretch.available() > 0 {
 				return;
 			}
 			stretch.forget();
-			self.staged_prime = primed;
+			self.staged = region;
 		}
-		let want = if stretching { stretch.window } else { need };
+		let want = if stretching && !hole { stretch.window } else { need };
 		let mut frames = occupied.min(want.saturating_sub(stretch.queued())).min(stretch.room());
 		if primed {
 			frames = frames.min(self.prime);
@@ -1058,6 +1226,10 @@ impl Consumer {
 		}
 		if frames == 0 {
 			return;
+		}
+		if let Some(tags) = &mut self.holes {
+			frames = tags.iter().take(frames).take_while(|&&tag| tag == hole).count();
+			tags.skip(frames);
 		}
 		let read = self.ring.pop_slice(stretch.spare(frames));
 		debug_assert_eq!(read, frames * channels);
@@ -1110,7 +1282,7 @@ impl Consumer {
 
 	/// Frames ready to read, or zero before the writer's first push.
 	pub(crate) fn available(&self) -> usize {
-		if !self.shared.pushed.load(Ordering::Relaxed) {
+		if !self.shared.pushed.load(Ordering::Acquire) {
 			return 0;
 		}
 		let buffered = self.ring.occupied_len() / self.channels;
@@ -1123,7 +1295,7 @@ impl Consumer {
 	pub(crate) fn discard(&mut self, frames: usize) -> usize {
 		// Skipped audio leaves `played` behind, so the level drops with it.
 		let staged = self.stretch.as_mut().map_or(0, |stretch| stretch.discard(frames));
-		let mut pushed = if self.staged_prime { 0 } else { staged };
+		let mut pushed = if self.staged == Staged::Prime { 0 } else { staged };
 		let mut left = frames - staged;
 		if left > 0 {
 			// Whatever follows is no longer contiguous with what the stretch held.
@@ -1140,6 +1312,9 @@ impl Consumer {
 					continue;
 				}
 				take = take.min(ahead);
+			}
+			if let Some(tags) = &mut self.holes {
+				tags.skip(take);
 			}
 			let skipped = self.ring.skip(take * self.channels) / self.channels;
 			if skipped == 0 {
@@ -1158,1103 +1333,4 @@ impl Consumer {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const STEREO: usize = 2;
-
-	/// A read whose device callback is `out` alone.
-	fn pull(cons: &mut Consumer, out: &mut [f32], now: Instant) -> Read {
-		let frames = out.len() / STEREO;
-		cons.read_at(out, now, frames)
-	}
-
-	fn queue(input_rate: u32, output_rate: u32, capacity: Duration) -> (Producer, Consumer) {
-		let (prod, cons) = channel(
-			STEREO,
-			input_rate,
-			output_rate,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity,
-				correction: Correction::Fixed {
-					pad: false,
-					trim: false,
-				},
-				comfort: true,
-			},
-		);
-		cons.start();
-		(prod, cons)
-	}
-
-	/// Output frames the next chunk needs, or one frame when nothing converts.
-	fn next_chunk(prod: &Producer) -> usize {
-		prod.convert
-			.as_ref()
-			.map_or(1, |convert| convert.resampler.output_frames_next())
-	}
-
-	/// A write far larger than the queue fills it as far as whole chunks fit and
-	/// drops the rest, whichever way the rate converts. Counting free output as
-	/// input frames gets this wrong one way or the other.
-	#[test]
-	fn a_large_write_fills_the_queue_in_either_direction() {
-		for (input_rate, output_rate) in [(44_100, 48_000), (48_000, 44_100), (8_000, 48_000), (96_000, 48_000)] {
-			let (mut prod, _cons) = queue(input_rate, output_rate, Duration::from_secs(1));
-			let frames = input_rate as usize * 4;
-			let push = prod.push(&vec![0.25; frames * STEREO]);
-			let Push::Overflow { accepted } = push else {
-				panic!("{input_rate}->{output_rate}: {push:?}");
-			};
-
-			let room = prod.ring.vacant_len() / STEREO;
-			assert!(
-				room < next_chunk(&prod),
-				"{input_rate}->{output_rate}: {room} frames left free"
-			);
-			// The queue holds a second of output, so it admits about a second of
-			// input, whatever the input's rate.
-			let admitted = accepted as f64 / input_rate as f64;
-			assert!(
-				(0.9..=1.0).contains(&admitted),
-				"{input_rate}->{output_rate}: {admitted} s"
-			);
-		}
-	}
-
-	/// Rates a catalog can declare, far from the reader's, still convert:
-	/// one input frame can be a second of output, and a second of output can
-	/// take millions of input frames.
-	#[test]
-	fn extreme_ratios_convert_in_either_direction() {
-		for (input_rate, frames) in [(1, 8), (49, 200), (4_000_000_000, 4_000_000)] {
-			let (mut prod, mut cons) = queue(input_rate, 48_000, Duration::from_secs(20));
-			assert_eq!(prod.push(&vec![0.25; frames * STEREO]), Push::Ok, "{input_rate} Hz");
-			assert!(prod.flush(), "{input_rate} Hz");
-
-			// Count frames past half amplitude, where the resampled edges cross,
-			// so the count is the input's duration at the output rate.
-			let want = frames as u64 * 48_000 / input_rate as u64;
-			let mut out = vec![0.0; cons.available() * STEREO];
-			assert_eq!(cons.read(&mut out), Read::Ok);
-			let heard = out
-				.as_chunks::<STEREO>()
-				.0
-				.iter()
-				.filter(|frame| frame[0] > 0.125)
-				.count() as u64;
-			assert!(
-				heard.abs_diff(want) <= 1,
-				"{input_rate} Hz: heard {heard} of {want} frames"
-			);
-		}
-	}
-
-	/// A queue shorter than one chunk's output grows to admit it, rather than
-	/// dropping every chunk of an input too slow to fill one in 20 ms.
-	#[test]
-	fn a_chunk_longer_than_the_capacity_is_heard() {
-		let (mut prod, mut cons) = channel(
-			STEREO,
-			1,
-			48_000,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity: Duration::from_millis(200),
-				correction: Correction::Fixed { pad: false, trim: true },
-				comfort: true,
-			},
-		);
-		cons.start();
-		// The cubic filter lags its input by a few frames, which at 1 Hz is
-		// seconds, so only the last second is past it.
-		let mut out = vec![0.0; 48_000 * STEREO];
-		for second in 0..6 {
-			assert_eq!(prod.push(&[0.25; STEREO]), Push::Ok, "second {second}");
-			let read = cons.read(&mut out);
-			assert!(!matches!(read, Read::Trimmed { .. }), "second {second}: {read:?}");
-		}
-		assert!(out.iter().all(|&sample| sample > 0.125), "the last second is silent");
-	}
-
-	/// Writes before the reader starts are dropped rather than played late, and
-	/// a reader sees silence until the writer starts.
-	#[test]
-	fn neither_end_queues_for_an_absent_other() {
-		let (mut prod, mut cons) = channel(
-			STEREO,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(10),
-				capacity: Duration::from_millis(100),
-				correction: Correction::Fixed {
-					pad: false,
-					trim: false,
-				},
-				comfort: true,
-			},
-		);
-		assert_eq!(prod.push(&[0.5; 2 * STEREO]), Push::NotReady);
-		let mut out = [1.0; 4 * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert_eq!(out, [0.0; 4 * STEREO], "primed with silence");
-
-		let (mut prod, mut cons) = queue(48_000, 48_000, Duration::from_millis(100));
-		assert_eq!(cons.available(), 0);
-		assert_eq!(cons.read(&mut out), Read::NotReady);
-		assert_eq!(prod.push(&[0.5; 2 * STEREO]), Push::Ok);
-		assert_eq!(cons.available(), 2400 + 2);
-	}
-
-	/// Padding refills a queue that ran low to its latency, and trimming drains
-	/// one that ran high back down to it.
-	#[test]
-	fn corrections_return_to_the_latency() {
-		let (mut prod, mut cons) = channel(
-			STEREO,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(10),
-				capacity: Duration::from_millis(100),
-				correction: Correction::Fixed { pad: true, trim: true },
-				comfort: true,
-			},
-		);
-		cons.start();
-		assert_eq!(prod.push(&[]), Push::Ok);
-		let mut out = vec![0.0; 400 * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert_eq!(prod.push(&[0.5; STEREO]), Push::Padded { frames: 480 - 81 });
-		assert_eq!(cons.available(), 480);
-
-		assert_eq!(prod.push(&vec![0.5; 3800 * STEREO]), Push::Ok);
-		assert_eq!(cons.read(&mut out), Read::Trimmed { frames: 3880 - 480 });
-		assert_eq!(cons.trimmed(), 3880 - 480);
-		assert_eq!(cons.skips(), 1);
-		assert_eq!(cons.available(), 480);
-	}
-
-	/// A trim that reaches into the startup silence counts only what was pushed.
-	#[test]
-	fn a_trim_counts_no_startup_silence() {
-		let (mut prod, mut cons) = channel(
-			STEREO,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(10),
-				capacity: Duration::from_millis(100),
-				correction: Correction::Fixed { pad: false, trim: true },
-				comfort: true,
-			},
-		);
-		cons.start();
-		assert_eq!(prod.push(&vec![0.5; 4000 * STEREO]), Push::Ok);
-		let mut out = vec![0.0; 128 * STEREO];
-		// 352 of the 480 startup frames are left behind the 128 read.
-		assert_eq!(cons.read(&mut out), Read::Trimmed { frames: 4352 - 480 });
-		assert_eq!(cons.trimmed(), 4352 - 480 - 352);
-	}
-
-	/// Construction allocates for the reader's rate and the queue's channels,
-	/// never for a declared input rate.
-	#[test]
-	fn allocation_follows_the_output_rate() {
-		let second = 48_000 * STEREO * size_of::<f32>();
-		let mut baseline = None;
-		for input_rate in [44_100, 1, 49, 8_000, 96_000, 4_000_000_000] {
-			let (_, stats) = crate::allocation::measure(|| queue(input_rate, 48_000, Duration::from_secs(1)));
-			let baseline = *baseline.get_or_insert(stats.bytes);
-			// One chunk is at most 20 ms of input, or one frame below 50 Hz, which
-			// is at most a second of output: held once to convert into, and twice
-			// in the room the queue keeps for it.
-			assert!(
-				stats.bytes <= baseline + 3 * second,
-				"{input_rate} Hz allocated {} bytes, baseline {baseline}",
-				stats.bytes
-			);
-		}
-	}
-
-	/// A stretching queue fed 20 ms of a 200 Hz tone every `interval`
-	/// microseconds against a 10 ms device period.
-	fn tone(rate: u32, latency: Duration) -> (Producer, Consumer, Vec<f32>) {
-		let (prod, cons) = channel(
-			2,
-			rate,
-			rate,
-			Config {
-				latency,
-				capacity: Duration::from_secs(3),
-				correction: Correction::Stretch,
-				comfort: true,
-			},
-		);
-		cons.start();
-		let mut pcm = vec![0.0; rate as usize / 50 * 2];
-		for (i, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-			frame.fill((i as f32 * std::f32::consts::TAU * 200.0 / rate as f32).sin() * 0.25);
-		}
-		(prod, cons, pcm)
-	}
-
-	/// Packets on a clock that drifts from the device's, each due one target
-	/// after it arrives. The queue plays onto that clock, in either direction
-	/// of drift, and onto it again after the target rises (slowing down rather
-	/// than parking) or falls (speeding up rather than skipping). Without a
-	/// clock, the target alone is where it settles.
-	#[test]
-	fn stretch_plays_onto_the_clock_through_drift_and_target_changes() {
-		for clocked in [true, false] {
-			for rate in [8_000, 44_100, 48_000, 96_000] {
-				for interval in [19_960u64, 20_040] {
-					let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(80));
-					let base = prod.base;
-					let mut out = vec![0.0; rate as usize / 100 * 2];
-					let mut arrival = 0;
-					let mut target = Duration::from_millis(80);
-					for tick in 0..9000u64 {
-						if tick == 3000 || tick == 6000 {
-							target = Duration::from_millis(if tick == 3000 { 120 } else { 60 });
-							assert!(prod.set_latency(target));
-						}
-						while arrival <= tick * 10_000 {
-							assert_eq!(prod.push(&pcm), Push::Ok);
-							if clocked {
-								prod.due(base + Duration::from_micros(arrival) + target, Duration::from_secs(2));
-							}
-							arrival += interval;
-						}
-						let now = base + Duration::from_millis(tick * 10);
-						let (status, allocations) = crate::allocation::measure(|| pull(&mut cons, &mut out, now));
-						assert_eq!(allocations.operations, 0, "callback allocated");
-						assert_eq!(status, Read::Ok, "{rate} Hz, {interval} us, tick {tick}");
-						if tick % 3000 > 500 {
-							let target = target.as_secs_f64() * 1000.0;
-							let buffered = prod.buffered().as_secs_f64() * 1000.0;
-							assert!(
-								(target - 40.0..=target + 40.0).contains(&buffered),
-								"{rate} Hz tick {tick}: {buffered} ms, target {target}"
-							);
-							if clocked {
-								let lag = cons.lag(0).0 as f64 * 1000.0 / rate as f64;
-								assert!(
-									lag.abs() <= 20.0,
-									"{rate} Hz {interval} us tick {tick}: {lag} ms behind"
-								);
-							}
-						}
-					}
-					assert_eq!(cons.skips(), 0);
-				}
-			}
-		}
-	}
-
-	/// A 300 ms stall runs the queue dry. It resumes on one window and a device
-	/// period rather than its target, then slows down to rebuild the target,
-	/// falling behind the clock without running dry again. Media that keeps
-	/// arriving that late leaves it there; media that arrives in a burst once
-	/// the stall clears lets it speed back onto the clock.
-	#[test]
-	fn a_stall_resumes_early_and_catches_up_once_the_buffer_returns() {
-		for burst in [false, true] {
-			let rate = 48_000;
-			let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(80));
-			let base = prod.base;
-			let target = Duration::from_millis(80);
-			let mut out = vec![0.0; 480 * 2];
-			let mut underruns = Vec::new();
-			let mut lag = 0.0;
-			let mut sent = 0;
-			for tick in 0..1500u64 {
-				let now = tick * 10;
-				// Packets sent every 20 ms, each due one target after it is sent.
-				// From 1000 ms they arrive 300 ms late, or all at 1300 ms and
-				// on time after.
-				let arrival = |sent: u64| match sent {
-					..1000 => sent,
-					_ if burst => sent.max(1300),
-					_ => sent + 300,
-				};
-				while arrival(sent) <= now {
-					assert_eq!(prod.push(&pcm), Push::Ok);
-					prod.due(base + Duration::from_millis(sent) + target, Duration::from_secs(2));
-					sent += 20;
-				}
-				let read = pull(&mut cons, &mut out, base + Duration::from_millis(now));
-				if matches!(read, Read::Underflow { .. }) {
-					underruns.push(now);
-				}
-				lag = cons.lag(0).0 as f64 * 1000.0 / rate as f64;
-			}
-			// Running dry once the buffer drains, until a cushion arrives: two
-			// packets rather than the four of the target.
-			assert!(
-				underruns.iter().all(|&at| (1040..1330).contains(&at)),
-				"{burst}: {underruns:?}"
-			);
-			if burst {
-				assert!(lag.abs() <= 20.0, "back on the clock, {lag} ms behind");
-			} else {
-				assert!(
-					(250.0..1000.0).contains(&lag),
-					"settled behind the clock, {lag} ms behind"
-				);
-			}
-			assert_eq!(cons.skips(), 0);
-		}
-	}
-
-	/// Audio trailing the clock by more than its bound skips onto it; less than
-	/// that is the stretch's to catch up.
-	#[test]
-	fn only_audio_past_the_bound_skips() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
-		let base = prod.base;
-		let mut out = vec![0.0; 480 * 2];
-		// Two seconds queued behind the 10 ms prime, played on time through the
-		// prime and the first 10 ms of audio, which joins the clock.
-		for _ in 0..100 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		let bound = Duration::from_millis(300);
-		prod.due(base + Duration::from_millis(2010), bound);
-		assert_eq!(pull(&mut cons, &mut out, base), Read::Ok);
-		assert_eq!(pull(&mut cons, &mut out, base + Duration::from_millis(10)), Read::Ok);
-		// Now due 500 ms earlier: the reader trails by 500 ms.
-		let due = base + Duration::from_millis(1510);
-		prod.due(due, Duration::from_millis(510));
-		assert_eq!(pull(&mut cons, &mut out, base + Duration::from_millis(20)), Read::Ok);
-		assert_eq!(cons.skips(), 0, "within the bound is the stretch's");
-		prod.due(due, Duration::from_millis(490));
-		let read = pull(&mut cons, &mut out, base + Duration::from_millis(30));
-		let Read::Trimmed { frames } = read else {
-			panic!("{read:?}");
-		};
-		// Onto the clock, not back to the bound.
-		assert!((23_520..=24_480).contains(&frames), "{frames} frames trimmed");
-		assert!(cons.lag(0).0.abs() <= 480, "lag {}", cons.lag(0).0);
-		// A zero stretch has no bound: whatever trails the clock goes, here
-		// what is due before the second the end is due at.
-		prod.due(base + Duration::from_secs(1), Duration::ZERO);
-		let read = pull(&mut cons, &mut out, base + Duration::from_millis(40));
-		assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
-		assert!(cons.lag(0).0 <= 0);
-		assert_eq!(cons.skips(), 2);
-		let left = cons.available() as f64 * 1000.0 / rate as f64;
-		assert!((940.0..960.0).contains(&left), "{left} ms left");
-	}
-
-	/// Right after a splice repeats audio, the stretch holds more than a window
-	/// past the playhead, and the crossfade may still be playing, so a snap past
-	/// a short bound can start inside it: it still lands on the clock.
-	#[test]
-	fn a_snap_lands_on_the_clock_from_inside_a_crossfade() {
-		let rate = 48_000;
-		let read = 128;
-		for jump in 0..150 {
-			let (mut prod, mut cons, _) = tone(rate, Duration::from_millis(10));
-			// A 50 Hz tone, whose 20 ms period is one packet and where a
-			// slowdown splices.
-			let pcm: Vec<f32> = (0..960)
-				.flat_map(|i| [(i as f32 * std::f32::consts::TAU * 50.0 / rate as f32).sin() * 0.25; 2])
-				.collect();
-			for _ in 0..100 {
-				assert_eq!(prod.push(&pcm), Push::Ok);
-			}
-			let base = prod.base;
-			let bound = Duration::from_millis(30);
-			let mut out = vec![0.0; read * 2];
-			let mut due = base + Duration::from_millis(2010);
-			prod.due(due, bound);
-			let mut now = base;
-			let step = Duration::from_secs_f64(read as f64 / rate as f64);
-			// Through the prime, which joins the clock.
-			while now < base + Duration::from_millis(20) {
-				assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-				now += step;
-			}
-			// 25 ms ahead of the clock: slowing down, under the snap.
-			due += Duration::from_millis(25);
-			prod.due(due, bound);
-			for _ in 0..jump {
-				assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-				now += step;
-			}
-			// Then 35 ms behind it: past the 30 ms bound and window.
-			let lag = cons.lag(0).0;
-			due -= Duration::from_secs_f64((35 * rate as i64 / 1000 - lag) as f64 / rate as f64);
-			prod.due(due, bound);
-			let read = pull(&mut cons, &mut out, now);
-			assert!(matches!(read, Read::Trimmed { .. }), "jump {jump}: {read:?}");
-			let lag = cons.lag(0).0 + 128;
-			assert!(lag.abs() <= 2, "jump {jump}: {lag} frames off the clock");
-		}
-	}
-
-	/// Without a clock, a level up to a window past the bound is the stretch's
-	/// to play down; past that it skips back to the bound, so a writer hovering
-	/// at the bound never skips a few frames every callback.
-	#[test]
-	fn without_a_clock_only_a_window_past_the_bound_skips() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
-		let base = prod.base;
-		let window = cons.stretch.as_ref().unwrap().window;
-		let mut out = vec![0.0; 480 * 2];
-		// Fill to `lag` frames past the target, in slices of the tone.
-		let fill = |prod: &mut Producer, cons: &Consumer, lag: i64| {
-			let mut left = (lag - cons.lag(0).0) as usize;
-			while left > 0 {
-				let frames = left.min(pcm.len() / 2);
-				assert_eq!(prod.push(&pcm[..frames * 2]), Push::Ok);
-				left -= frames;
-			}
-		};
-		let bound = cons.lag(0).1;
-		fill(&mut prod, &cons, bound + window as i64 / 2);
-		assert_eq!(pull(&mut cons, &mut out, base), Read::Ok);
-		assert_eq!(cons.skips(), 0, "within a window past the bound is the stretch's");
-
-		fill(&mut prod, &cons, bound + 2 * window as i64);
-		let read = pull(&mut cons, &mut out, base + Duration::from_millis(10));
-		assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
-		assert_eq!(cons.skips(), 1);
-		let lag = cons.lag(0).0;
-		assert!(
-			(bound - 480..=bound).contains(&lag),
-			"back to the bound {bound}, at {lag}"
-		);
-	}
-
-	/// A reader ahead of the clock within its bound is the stretch's to slow
-	/// down onto; past it, as a target rise leaves it, it pads silence until the
-	/// clock reaches it, dropping nothing.
-	#[test]
-	fn audio_ahead_past_the_bound_pads_onto_the_clock() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
-		let base = prod.base;
-		let mut out = vec![0.0; 480 * 2];
-		for _ in 0..100 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		let bound = Duration::from_millis(200);
-		prod.due(base + Duration::from_millis(2010), bound);
-		assert_eq!(pull(&mut cons, &mut out, base), Read::Ok);
-		assert_eq!(pull(&mut cons, &mut out, base + Duration::from_millis(10)), Read::Ok);
-		let mut now = base + Duration::from_millis(20);
-
-		// 100 ms ahead: within the bound, so audio keeps playing.
-		prod.due(base + Duration::from_millis(2110), bound);
-		assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-		assert!(out.iter().any(|sample| *sample != 0.0));
-		now += Duration::from_millis(10);
-
-		// 300 ms ahead: silence until the clock reaches the reader.
-		prod.due(base + Duration::from_millis(2310), bound);
-		let available = cons.available();
-		let lead = -cons.lag(0).0;
-		// The 10 ms it played since add to the 300.
-		assert!((14_400..=15_360).contains(&lead), "{lead} frames ahead");
-		let mut padded = 0;
-		loop {
-			assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-			now += Duration::from_millis(10);
-			if out.iter().any(|sample| *sample != 0.0) {
-				break;
-			}
-			padded += 1;
-			assert!(padded <= 32, "never caught up");
-		}
-		assert!(padded >= 30, "padded {padded} reads");
-		assert!(cons.available() <= available, "padding plays nothing written");
-		assert_eq!(cons.skips(), 0);
-		assert!(cons.lag(0).0.abs() <= 480, "lag {}", cons.lag(0).0);
-	}
-
-	/// A finished queue plays out its whole tail, but a tail ahead of the clock
-	/// still waits for it in silence rather than playing early.
-	#[test]
-	fn a_finished_tail_ahead_of_the_clock_pads_onto_it() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
-		let base = prod.base;
-		let mut out = vec![0.0; 480 * 2];
-		for _ in 0..100 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		prod.flush();
-		let bound = Duration::from_millis(200);
-		prod.due(base + Duration::from_millis(2010), bound);
-		assert_eq!(pull(&mut cons, &mut out, base), Read::Ok);
-		let mut now = base + Duration::from_millis(10);
-
-		prod.due(base + Duration::from_millis(2310), bound);
-		let mut padded = 0;
-		loop {
-			assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-			now += Duration::from_millis(10);
-			if out.iter().any(|sample| *sample != 0.0) {
-				break;
-			}
-			padded += 1;
-			assert!(padded <= 32, "never caught up");
-		}
-		assert!(padded >= 29, "padded {padded} reads");
-		assert_eq!(cons.skips(), 0);
-	}
-
-	/// An underrun leaves a refill pending that a finished queue never runs, so
-	/// its final burst must still wait for the clock.
-	#[test]
-	fn a_finished_tail_after_an_underrun_pads_onto_the_clock() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
-		let base = prod.base;
-		let mut out = vec![0.0; 480 * 2];
-		// 20 ms pushes: 600 ms due from 10 ms on.
-		for _ in 0..30 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		let bound = Duration::from_millis(200);
-		prod.due(base + Duration::from_millis(610), bound);
-		let mut now = base;
-		let mut underran = false;
-		for _ in 0..90 {
-			let read = pull(&mut cons, &mut out, now);
-			now += Duration::from_millis(10);
-			if matches!(read, Read::Underflow { .. }) {
-				underran = true;
-				break;
-			}
-		}
-		assert!(underran, "never ran dry");
-
-		// The final 600 ms burst starts 300 ms past the reader.
-		for _ in 0..30 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		prod.flush();
-		prod.due(now + Duration::from_millis(900), bound);
-		let mut padded = 0;
-		loop {
-			pull(&mut cons, &mut out, now);
-			now += Duration::from_millis(10);
-			if out.iter().any(|sample| *sample != 0.0) {
-				break;
-			}
-			padded += 1;
-			assert!(padded <= 40, "never caught up");
-		}
-		assert!(padded >= 25, "padded {padded} reads");
-		assert_eq!(cons.skips(), 0);
-	}
-
-	/// A zero stretch plays what was written unaltered: a lag under a window
-	/// that the stretch would speed through stays, more skips onto the clock,
-	/// and a reader more than a window ahead of it pads silence until the clock
-	/// reaches it.
-	#[test]
-	fn a_zero_stretch_skips_or_pads_onto_the_clock() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
-		let base = prod.base;
-		let mut out = vec![0.0; 480 * 2];
-		for _ in 0..100 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		// Two seconds queued on the clock, which the reader joins through the
-		// prime, then trailing it by 20 ms: deep enough for the stretch to speed
-		// through, short of a window.
-		prod.due(base + Duration::from_millis(2010), Duration::ZERO);
-		let mut heard = Vec::new();
-		let mut now = base;
-		for tick in 0..50 {
-			if tick == 2 {
-				prod.due(base + Duration::from_millis(1990), Duration::ZERO);
-			}
-			assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-			heard.extend_from_slice(&out);
-			now += Duration::from_millis(10);
-		}
-		assert_eq!(cons.accelerated(), 0);
-		assert_eq!(cons.skips(), 0);
-		// The 10 ms prime, then the tone exactly as written.
-		assert!(heard[..480 * 2].iter().all(|sample| *sample == 0.0));
-		let written = pcm.iter().cycle();
-		assert!(
-			heard[480 * 2..]
-				.iter()
-				.zip(written)
-				.all(|(heard, written)| heard == written)
-		);
-
-		// 100 ms more behind the clock skips onto it, the 20 ms included.
-		prod.due(base + Duration::from_millis(1890), Duration::ZERO);
-		assert_eq!(pull(&mut cons, &mut out, now), Read::Trimmed { frames: 5760 });
-		now += Duration::from_millis(10);
-
-		// 50 ms ahead of it pads silence until the clock reaches the reader.
-		prod.due(base + Duration::from_millis(1940), Duration::ZERO);
-		let available = cons.available();
-		for _ in 0..5 {
-			assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-			assert!(out.iter().all(|sample| *sample == 0.0));
-			now += Duration::from_millis(10);
-		}
-		assert_eq!(cons.available(), available, "padding plays nothing written");
-		assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-		assert!(out.iter().any(|sample| *sample != 0.0));
-		assert_eq!((cons.accelerated(), cons.skips()), (0, 1));
-	}
-
-	/// A clock moved ahead within the bound, however it moved, is caught up by
-	/// speeding up.
-	#[test]
-	fn a_fallen_target_is_caught_up_by_speeding_up() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(200));
-		let base = prod.base;
-		let mut out = vec![0.0; 480 * 2];
-		for _ in 0..100 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		// On time, through the 200 ms prime, which joins the clock.
-		let late = Duration::from_secs(2);
-		prod.due(base + Duration::from_millis(2200), late);
-		let mut now = base;
-		for _ in 0..25 {
-			assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-			now += Duration::from_millis(10);
-		}
-		// The clock moves 100 ms ahead as the target falls.
-		assert!(prod.set_latency(Duration::from_millis(100)));
-		prod.due(base + Duration::from_millis(2100), late);
-		assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-		let lag = cons.lag(0).0 as f64 * 1000.0 / rate as f64;
-		assert!(lag >= 90.0, "{lag} ms behind");
-		for _ in 0..50 {
-			now += Duration::from_millis(10);
-			assert_eq!(pull(&mut cons, &mut out, now), Read::Ok);
-		}
-		assert_eq!(cons.skips(), 0);
-		assert!(cons.accelerated() > 0);
-	}
-
-	/// A refill after an underrun waits for the whole device callback, not
-	/// the slice of it one read fills.
-	#[test]
-	fn a_refill_waits_for_the_whole_callback() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(100));
-		let mut out = vec![0.0; 1024 * 2];
-		let callback = 4096;
-		assert_eq!(prod.push(&pcm), Push::Ok);
-		let now = host();
-		while !matches!(cons.read_at(&mut out, now, callback), Read::Underflow { .. }) {}
-		// 60 ms covers one window and a slice, but not the 85 ms callback.
-		for _ in 0..3 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		assert_eq!(cons.read_at(&mut out, now, callback), Read::Underflow { frames: 0 });
-		for _ in 0..2 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		assert_eq!(cons.read_at(&mut out, now, callback), Read::Ok);
-	}
-
-	/// Nothing trailing the clock was heard before the first audio plays on
-	/// it, so a join lands on the clock past a backlog the bound would keep.
-	#[test]
-	fn a_join_lands_on_the_clock() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(10));
-		let base = prod.base;
-		let mut out = vec![0.0; 480 * 2];
-		for _ in 0..100 {
-			assert_eq!(prod.push(&pcm), Push::Ok);
-		}
-		// All due at 10 ms, inside a 1970 ms bound.
-		prod.due(base + Duration::from_millis(10), Duration::from_millis(1970));
-		let read = pull(&mut cons, &mut out, base);
-		assert!(matches!(read, Read::Trimmed { .. }), "{read:?}");
-		assert_eq!(cons.skips(), 1);
-		assert!(cons.lag(0).0 <= 0);
-	}
-
-	/// Reads are placed where they sound, so the queue holds the target less
-	/// the device's delay, though never less than the callback being read.
-	#[test]
-	fn the_device_delay_comes_off_the_target_the_queue_holds() {
-		let rate = 48_000;
-		let (mut prod, mut cons, pcm) = tone(rate, Duration::from_millis(100));
-		let base = prod.base;
-		assert_eq!(prod.push(&pcm), Push::Ok);
-		let mut out = vec![0.0; 480 * 2];
-		// The unclocked bound is three quarters of the headroom above the target.
-		let capacity = cons.ring.capacity().get() / 2;
-		cons.heard(1_440);
-		pull(&mut cons, &mut out, base);
-		assert_eq!(cons.lag(0).1, ((capacity - (4_800 - 1_440)) * 3 / 4) as i64);
-		// A resume tops the queue up to as much, so the next utterance sounds one target out.
-		assert_eq!(prod.shared.queue(), 4_800 - 1_440);
-		cons.heard(48_000);
-		pull(&mut cons, &mut out, base);
-		assert_eq!(cons.lag(0).1, ((capacity - 480) * 3 / 4) as i64);
-	}
-
-	#[test]
-	fn staged_audio_is_buffered_and_finish_drains_it() {
-		let (mut prod, mut cons) = channel(
-			2,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity: Duration::from_secs(1),
-				correction: Correction::Stretch,
-				comfort: true,
-			},
-		);
-		cons.start();
-		assert_eq!(prod.push(&vec![0.25; 4800 * 2]), Push::Ok);
-		let mut out = [0.0; 128 * 2];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert_eq!(
-			prod.buffered(),
-			Duration::from_secs_f64(cons.available() as f64 / 48_000.0)
-		);
-		assert!(prod.flush());
-		let mut frames = 0;
-		while cons.available() > 0 {
-			let before = cons.available();
-			cons.read(&mut out);
-			frames += before - cons.available();
-		}
-		assert_eq!(frames, 7200 - 128, "finish never extends the tail");
-		assert_eq!(cons.read(&mut out), Read::Underflow { frames: 0 });
-	}
-
-	#[test]
-	fn a_declared_end_drains_its_tail_unstretched() {
-		let (mut prod, mut cons) = channel(
-			2,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity: Duration::from_secs(1),
-				correction: Correction::Stretch,
-				comfort: true,
-			},
-		);
-		cons.start();
-		// Twice the target, so the tail drains through it: without the end it
-		// would expand there, toward a target nothing will refill.
-		assert_eq!(prod.push(&vec![0.25; 4800 * 2]), Push::Ok);
-		prod.silence();
-		let mut out = [0.0; 128 * 2];
-		let mut reads = 0;
-		while cons.available() > 0 {
-			cons.read(&mut out);
-			reads += 1;
-		}
-		assert_eq!(reads, 7200usize.div_ceil(128), "a declared end never extends the tail");
-	}
-
-	#[test]
-	fn recovery_waits_for_received_pcm_without_stretching_padding() {
-		let (mut prod, mut cons) = channel(
-			2,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity: Duration::from_secs(1),
-				correction: Correction::Stretch,
-				comfort: true,
-			},
-		);
-		cons.start();
-		assert_eq!(prod.push(&[]), Push::Ok);
-		let mut out = vec![1.0; 4800 * 2];
-		assert_eq!(cons.read(&mut out), Read::Underflow { frames: 2400 });
-		// One 30 ms window and the 128-frame read, not the 50 ms target: 1568 frames.
-		assert_eq!(
-			prod.push(&[0.25; 1567 * 2]),
-			Push::Ok,
-			"no padding inserted in the ring"
-		);
-		assert_eq!(cons.read(&mut out[..128 * 2]), Read::Underflow { frames: 0 });
-		assert!(out[..128 * 2].iter().all(|&sample| sample == 0.0));
-		assert_eq!(prod.push(&[0.25; 2]), Push::Ok);
-		assert_eq!(cons.read(&mut out[..128 * 2]), Read::Ok);
-		assert!(out[..128 * 2].iter().all(|&sample| sample == 0.25));
-		// A final short input must not wait forever to reach the cushion.
-		assert!(prod.flush());
-		while cons.available() > 0 {
-			cons.read(&mut out);
-		}
-		assert_eq!(cons.read(&mut out), Read::Underflow { frames: 0 });
-	}
-
-	#[test]
-	fn a_target_near_capacity_still_has_emergency_headroom() {
-		let (mut prod, mut cons) = channel(
-			2,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity: Duration::from_millis(3050),
-				correction: Correction::Stretch,
-				comfort: true,
-			},
-		);
-		cons.start();
-		assert!(prod.set_latency(Duration::from_secs(3)));
-		// A 200 Hz tone, so a splice has a period to remove.
-		let mut pcm = vec![0.0; 146_600 * 2];
-		for (i, frame) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-			frame.fill((i as f32 * std::f32::consts::TAU * 200.0 / 48_000.0).sin() * 0.25);
-		}
-		let (first, rest) = pcm.split_at(143_000 * 2);
-		let (cushion, second) = rest.split_at(1_000 * 2);
-		// Play out the 50 ms prime below the trim watermark, then top the queue
-		// up to the target.
-		assert_eq!(prod.push(first), Push::Ok);
-		let mut out = [0.0; 480 * 2];
-		for _ in 0..5 {
-			assert_eq!(cons.read(&mut out), Read::Ok);
-		}
-		assert_eq!(prod.push(cushion), Push::Ok);
-		for _ in 0..3 {
-			assert_eq!(cons.read(&mut out), Read::Ok);
-		}
-		// Past the target by more than half a hop but under the trim watermark
-		// (three quarters of the 50 ms headroom).
-		assert_eq!(prod.push(second), Push::Ok);
-		let target = 144_000;
-		let queued = cons.available();
-		assert!((target + 960..target + 1800).contains(&queued), "{queued}");
-		for _ in 0..100 {
-			assert_eq!(
-				cons.read(&mut out),
-				Read::Ok,
-				"ordinary target overshoot must stretch, not trim"
-			);
-		}
-		let removed = queued - cons.available() - 100 * 480;
-		assert!(removed > 0, "speeds up onto the target");
-		assert_eq!(cons.accelerated(), removed as u64, "the shed is counted");
-		assert_eq!(cons.trimmed(), 0, "and is no trim");
-		assert_eq!(
-			prod.buffered(),
-			Duration::from_secs_f64(cons.available() as f64 / 48_000.0)
-		);
-	}
-
-	/// The plain queue's 50 ms, in frames.
-	const LATENCY: usize = 2400;
-
-	/// A queue that has played its primed silence and all but `tail` frames of a
-	/// quiet background, then declared an end.
-	fn ended(tail: usize) -> (Producer, Consumer) {
-		let (mut prod, mut cons) = queue(48_000, 48_000, Duration::from_secs(1));
-		assert_eq!(prod.push(&[0.0002; 4800 * STEREO]), Push::Ok);
-		let mut out = vec![0.0; (LATENCY + 4800 - tail) * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		prod.silence();
-		(prod, cons)
-	}
-
-	fn noise(samples: &[f32]) -> bool {
-		samples
-			.iter()
-			.all(|&sample| sample != 0.0 && sample.abs() <= 0.0002 * 3f32.sqrt() * 1.0001)
-	}
-
-	/// A declared end plays comfort noise once the queue runs dry, and the next
-	/// utterance plays one latency after its first push.
-	#[test]
-	fn a_declared_silence_is_comfort_noise_until_the_next_utterance() {
-		let (mut prod, mut cons) = ended(0);
-		let mut out = vec![0.0; 1000 * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Comfort { frames: 0 });
-		assert!(noise(&out));
-
-		prod.resume();
-		assert_eq!(prod.push(&[0.5; 960 * STEREO]), Push::Ok);
-		let mut out = vec![0.0; (LATENCY + 960) * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert!(noise(&out[..LATENCY * STEREO]));
-		assert!(out[LATENCY * STEREO..].iter().all(|&sample| sample == 0.5));
-		// Running dry after the next utterance is an underflow again.
-		assert_eq!(cons.read(&mut out), Read::Underflow { frames: 0 });
-	}
-
-	/// A queue that measures nothing fills a declared silence with plain silence.
-	#[test]
-	fn an_unmeasured_declared_silence_is_silent() {
-		let (mut prod, mut cons) = channel(
-			STEREO,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity: Duration::from_secs(1),
-				correction: Correction::Fixed {
-					pad: false,
-					trim: false,
-				},
-				comfort: false,
-			},
-		);
-		cons.start();
-		assert_eq!(prod.push(&[0.0002; 4800 * STEREO]), Push::Ok);
-		let mut out = vec![0.0; (LATENCY + 4800) * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		prod.silence();
-		let mut out = vec![1.0; 1000 * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Comfort { frames: 0 });
-		assert!(out.iter().all(|&sample| sample == 0.0));
-	}
-
-	/// The last frame written is heard after what is queued and the part of
-	/// the last read still sounding, which shrinks until the next read.
-	#[test]
-	fn the_last_write_is_heard_behind_the_read_still_sounding() {
-		let (mut prod, mut cons) = queue(48_000, 48_000, Duration::from_secs(1));
-		let base = prod.base;
-		let millis = |at: Duration| (at.as_secs_f64() * 1000.0).round() as u64;
-		assert_eq!(prod.push(&[0.1; 4800 * STEREO]), Push::Ok);
-		// The 50 ms opening cushion and 100 ms written, before any read.
-		assert_eq!(millis(prod.heard_in(base)), 150);
-
-		// A 10 ms read the device sounds 20 ms after `base`.
-		let mut out = vec![0.0; 480 * STEREO];
-		pull(&mut cons, &mut out, base + Duration::from_millis(20));
-		assert_eq!(millis(prod.heard_in(base)), 170);
-		assert_eq!(millis(prod.heard_in(base + Duration::from_millis(25))), 145);
-		assert_eq!(millis(prod.heard_in(base + Duration::from_millis(30))), 140);
-		// Past the read's end, only the queue is left.
-		assert_eq!(millis(prod.heard_in(base + Duration::from_millis(40))), 140);
-	}
-
-	/// A next utterance pushed while the end's tail still plays waits behind it,
-	/// with comfort noise topping the wait up to one latency.
-	#[test]
-	fn a_resume_behind_a_queued_tail_starts_one_latency_out() {
-		let (mut prod, mut cons) = ended(1200);
-		prod.resume();
-		assert_eq!(prod.push(&[0.5; 960 * STEREO]), Push::Ok);
-		assert_eq!(prod.buffered(), Duration::from_millis(70));
-		let mut out = vec![0.0; (LATENCY + 960) * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert!(out[..1200 * STEREO].iter().all(|&sample| sample == 0.0002));
-		assert!(noise(&out[1200 * STEREO..LATENCY * STEREO]));
-		assert!(out[LATENCY * STEREO..].iter().all(|&sample| sample == 0.5));
-	}
-
-	/// A second silence declared before the reader reaches the first resume is
-	/// cleared by it: the first already topped the queue up to the latency.
-	#[test]
-	fn a_second_silence_within_one_latency_clears_with_the_first() {
-		let (mut prod, mut cons) = ended(600);
-		prod.resume();
-		assert_eq!(prod.push(&[0.5; 240 * STEREO]), Push::Ok);
-		prod.silence();
-		prod.resume();
-		assert_eq!(prod.push(&[0.25; 240 * STEREO]), Push::Ok);
-		let mut out = vec![0.0; (LATENCY + 480) * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert!(out[(LATENCY + 240) * STEREO..].iter().all(|&sample| sample == 0.25));
-		assert_eq!(cons.read(&mut out), Read::Underflow { frames: 0 });
-	}
-
-	/// An end before any audio, such as a listener joining a muted talker, is a
-	/// declared silence already, with nothing measured to fill it with.
-	#[test]
-	fn an_end_before_any_audio_is_a_silence() {
-		let (mut prod, mut cons) = queue(48_000, 48_000, Duration::from_secs(1));
-		prod.silence();
-		let mut out = vec![1.0; 128 * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Comfort { frames: 0 });
-		assert!(out.iter().all(|&sample| sample == 0.0));
-		prod.resume();
-		assert_eq!(prod.push(&[0.5; 960 * STEREO]), Push::Ok);
-		let mut out = vec![0.0; (LATENCY + 960) * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert!(out[LATENCY * STEREO..].iter().all(|&sample| sample == 0.5));
-		assert_eq!(cons.read(&mut out), Read::Underflow { frames: 0 });
-	}
-
-	/// A trim across a resume skips its comfort noise like any other queued audio.
-	#[test]
-	fn a_discard_crosses_a_resume() {
-		let (mut prod, mut cons) = ended(1200);
-		prod.resume();
-		assert_eq!(prod.push(&[0.5; 960 * STEREO]), Push::Ok);
-		cons.discard(1800);
-		assert_eq!(cons.available(), 600 + 960);
-		let mut out = vec![0.0; (600 + 960) * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert!(noise(&out[..600 * STEREO]));
-		assert!(out[600 * STEREO..].iter().all(|&sample| sample == 0.5));
-		assert_eq!(cons.read(&mut out), Read::Underflow { frames: 0 });
-	}
-
-	/// Each resume flushes the resampler, and a later flush still owes the next
-	/// utterance's whole tail rather than counting the earlier padding against it.
-	#[test]
-	fn every_utterance_through_the_resampler_is_heard() {
-		let (mut prod, mut cons) = queue(44_100, 48_000, Duration::from_secs(1));
-		let mut out = vec![0.0; 48_000 * STEREO];
-		// The first flush pads nearly a whole chunk, more than the second leaves pending.
-		for (sample, frames) in [(0.25f32, CHUNK + 1), (0.5, CHUNK + 100)] {
-			prod.silence();
-			prod.resume();
-			assert_eq!(prod.push(&vec![sample; frames * STEREO]), Push::Ok);
-		}
-		assert!(prod.flush());
-		let _ = cons.read(&mut out);
-		// Past half amplitude, where the resampled edges cross.
-		let heard = out.iter().step_by(STEREO).filter(|&&sample| sample > 0.375).count();
-		let want = (CHUNK + 100) * 48_000 / 44_100;
-		assert!(heard.abs_diff(want) <= 1, "heard {heard}, want {want}");
-	}
-
-	/// A tail stuck short of an emergency refill when its end is declared plays
-	/// out, rather than waiting through the silence for audio that is not coming.
-	#[test]
-	fn a_declared_end_releases_an_emergency_refill() {
-		let (mut prod, mut cons) = channel(
-			STEREO,
-			48_000,
-			48_000,
-			Config {
-				latency: Duration::from_millis(50),
-				capacity: Duration::from_secs(1),
-				correction: Correction::Stretch,
-				comfort: true,
-			},
-		);
-		cons.start();
-		assert_eq!(prod.push(&[]), Push::Ok);
-		let mut out = vec![0.0; LATENCY * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Ok);
-		assert_eq!(cons.read(&mut out[..128 * STEREO]), Read::Underflow { frames: 0 });
-		assert_eq!(prod.push(&[0.25; 960 * STEREO]), Push::Ok);
-		assert_eq!(cons.read(&mut out[..128 * STEREO]), Read::Underflow { frames: 0 });
-		prod.silence();
-		let mut out = vec![0.0; 1000 * STEREO];
-		assert_eq!(cons.read(&mut out), Read::Comfort { frames: 960 });
-		assert!(out[..960 * STEREO].iter().all(|&sample| sample == 0.25));
-	}
-}
+mod test;

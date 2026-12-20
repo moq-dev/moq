@@ -18,6 +18,7 @@ fn a_profile_run_reports_its_counters() {
 	let mut shaper =
 		Command::new(std::env::var_os("CARGO_BIN_EXE_moq-shaper").expect("cargo sets CARGO_BIN_EXE_moq-shaper"))
 			.env_remove("KIO_DENY_HOST_TIMERS")
+			.env_remove("KIO_DENY_HOST_WALL")
 			.args(["--listen", "127.0.0.1:0", "--target", &target_addr.to_string()])
 			.args(["--profile", "mild", "--seed", "7"])
 			.args(["--report-interval", "100ms", "--report", report.to_str().unwrap()])
@@ -65,7 +66,9 @@ fn a_profile_run_reports_its_counters() {
 	let json: serde_json::Value = serde_json::from_slice(&written).unwrap();
 	assert_eq!(json["profile"], "mild");
 	assert_eq!(json["seed"], 7);
+	assert_eq!(json["rebinds"], 0);
 	assert_eq!(json["up"]["packets"], 50);
+	assert_eq!(json["up"]["bytes"], 200);
 	assert_eq!(json["up"]["delayed"], 50);
 	assert_eq!(json["up"]["lost"], 0);
 }
@@ -75,6 +78,7 @@ fn a_zero_report_interval_is_refused_before_binding() {
 	let result =
 		Command::new(std::env::var_os("CARGO_BIN_EXE_moq-shaper").expect("cargo sets CARGO_BIN_EXE_moq-shaper"))
 			.env_remove("KIO_DENY_HOST_TIMERS")
+			.env_remove("KIO_DENY_HOST_WALL")
 			.args([
 				"--listen",
 				"127.0.0.1:0",

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMarkdownRenderer } from "vitepress";
+import { fingerprints } from "./fingerprint";
 import { generate } from "./index";
 
 const md = await createMarkdownRenderer(join(dirname(fileURLToPath(import.meta.url)), "../.."));
@@ -52,7 +53,23 @@ async function render(packages: Record<string, Package>) {
 		}
 	}
 	const out = join(root, "out");
-	await generate({ root, packages: Object.keys(packages).map((name) => join(root, name)), out, docs: root });
+	// Exercise the same real-path boundary as macOS's /var -> /private/var.
+	const checkout = join(root, "checkout");
+	symlinkSync(root, checkout, "junction");
+	const reference = {
+		root: checkout,
+		packages: Object.keys(packages).map((name) => join(checkout, name)),
+		out,
+		docs: root,
+	};
+	if (packages.user) {
+		await generate(reference, fingerprints(reference, []));
+		// A fresh user of a cached owner must still resolve re-exports to the owner.
+		write("user/src/added.ts", "export const added = 1;");
+		await generate(reference, fingerprints(reference, []));
+	} else {
+		await generate(reference);
+	}
 	return (page: string) => {
 		const text = readFileSync(join(out, page), "utf8");
 		// VitePress refuses a page whose anchors collide, which the build would hit.
@@ -81,7 +98,13 @@ export { Thing as First, Thing as Second } from "dep";
 export * as Error from "./errors";
 export * from "./value";
 `,
-				"src/errors.ts": `/** Return the builtin error. */
+				"src/errors.ts": `/**
+ * Errors.
+ *
+ * @module
+ */
+
+/** Return the builtin error. */
 export function fail(): Error {
 	return new Error("fail");
 }
@@ -102,12 +125,45 @@ export function read(input: Value): Renamed {
 
 /** Plays against a clock, rendered before it, so its \`sync\` option must not take the clock's anchor. */
 export class Player {
-	constructor(options: { sync: Sync }) {
+	constructor(options: {
+		/** The clock to play against. */
+		sync: Sync;
+	}) {
 		void options;
 	}
 }
 /** A clock. */
 export class Sync {}
+
+/** A wrapper, as a schema library types its schemas. */
+export interface Box<T> {
+	/** The wrapped value. */
+	value: T;
+}
+/** A schema whose fields appear only in its type argument. */
+export const Shape: Box<{
+	/** The width in pixels. */
+	width: number;
+}> = { value: { width: 1 } };
+
+/** Constructors for {@link Read}, whose default is {@link Read.make}. */
+export const Read: {
+	/** Make one. */
+	make(): Value;
+	/** Make one or two. */
+	pair(): Value;
+	pair(both: true): [Value, Value];
+} = {
+	make: () => ({ text: "" }),
+	pair: (() => ({ text: "" })) as never,
+};
+
+/** A setting. */
+export const Setting: {
+	/** Its value. */
+	get value(): string;
+	set value(next: string);
+} = { value: "" };
 `,
 				"node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0", types: "index.d.ts" }),
 				"node_modules/dep/index.d.ts": `/** A dependency's public value. */
@@ -135,11 +191,32 @@ export declare class Thing {}
 		expect(user).toMatch(/### Second \{#second\}\n\nRenames and re-exports \[First\]\(#first\)/);
 	});
 
+	test("a link to a method in a type declaration table lands on its row", () => {
+		const user = page("user.md");
+		const anchor = /\[Read\.make\]\(#([^)]+)\)/.exec(user)?.[1];
+		expect(anchor).toBeDefined();
+		expect(user).toContain(`<a id="${anchor}"></a> \`make()\``);
+		// Each overload is its own row; only the first carries the method's anchor.
+		expect(user.match(/<a id="[^"]*pair"><\/a>/g)).toHaveLength(1);
+		// An accessor's getter and setter rows stand apart from the accessor's anchor.
+		expect(user.match(/<a id="[^"]*value"><\/a>/g)).toBeNull();
+	});
+
 	test("a namespace export keeps its public name", () => {
 		const user = page("user.md");
 		expect(user).toContain("### Error {#error}");
 		expect(user).toContain("Return the builtin error.");
 		expect(user).not.toContain("Error_2");
+	});
+
+	test("a variable lists the documented fields its type wraps", () => {
+		const user = page("user.md");
+		const shape = user.slice(
+			user.indexOf("### Shape {#shape}"),
+			user.indexOf("\n## Functions", user.indexOf("### Shape")),
+		);
+		expect(shape).toContain("#### Type Declaration");
+		expect(shape).toMatch(/^\| `width` \| `number` \| The width in pixels\. \|/m);
 	});
 
 	test("a hidden declaration is documented under the alias that re-exports it", () => {
@@ -152,7 +229,7 @@ export declare class Thing {}
 });
 
 // Rendered at module load, which bun does not time out, so TypeDoc's run never races the test timeout.
-const [hidden, broken] = await Promise.all([
+const [hidden, broken, bare, mistyped] = await Promise.all([
 	settle(
 		render({
 			hidden: {
@@ -179,6 +256,47 @@ export function read(): Value {
 		}),
 	),
 	settle(render({ broken: { files: { "src/index.ts": "/** See {@link Missing}. */\nexport const value = 1;\n" } } })),
+	settle(
+		render({
+			bare: {
+				files: {
+					"src/index.ts": `/** A documented record. */
+export interface Record {
+	text: string;
+	/** Documented. */
+	count: number;
+}
+/** A documented class. */
+export class Reader {
+	#hidden = 1;
+	private secret = 2;
+	constructor() {}
+	read(): number {
+		return this.#hidden + this.secret;
+	}
+	/** Documented. */
+	get size(): number {
+		return 0;
+	}
+}
+`,
+				},
+			},
+		}),
+	),
+	// An error inside a body, which no rendered declaration shows.
+	settle(
+		render({
+			mistyped: {
+				files: {
+					"src/index.ts":
+						'/** A number. */\nexport function value(): number {\n\tconst one: number = "one";\n\treturn one;\n}\n',
+				},
+			},
+			// A second package, so the workspace renders as one would without the error.
+			other: { files: { "src/index.ts": "/** Another number. */\nexport const other = 2;\n" } },
+		}),
+	),
 ]);
 
 /** Resolve to the error a run rejects with, or undefined when it succeeds. */
@@ -197,4 +315,17 @@ test("an unexported declaration that a public one names fails the run", () => {
 test("a link that does not resolve fails the run", () => {
 	expect(broken).toBeInstanceOf(Error);
 	expect((broken as Error).message).toMatch(/^TypeDoc: 0 errors and \d+ warnings$/);
+});
+
+test("an undocumented public member fails the run with its source location", () => {
+	expect(bare).toBeInstanceOf(Error);
+	// Private members and the constructor are documented by their class, so only these two count.
+	expect((bare as Error).message).toBe(
+		"TypeDoc: 2 undocumented:\nbare/src/index.ts:3:2 text\nbare/src/index.ts:12:2 read",
+	);
+});
+
+test("a type error fails the run", () => {
+	expect(mistyped).toBeInstanceOf(Error);
+	expect((mistyped as Error).message).toMatch(/^TypeDoc: [1-9]\d* errors and 0 warnings$/);
 });

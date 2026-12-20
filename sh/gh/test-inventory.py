@@ -7,8 +7,9 @@ only when something names them:
   as in `#[ignore = "needs Bun; run by just test interop"]`, and CI calls that
   recipe; a test named `benchmark_*` may instead be selected by a `test(...)`
   filter beside its `-p PACKAGE` in a Nightly group (sh/gh/nightly.sh);
-- a Cargo bench target is named in a Nightly group, by `--bench NAME` or
-  `--bench '*'` on one command with its `-p PACKAGE` or `--manifest-path`;
+- a Cargo bench target is named in a Nightly group, by `--bench NAME`,
+  `--bench '*'`, or `--benches` on one command with its `-p PACKAGE` or
+  `--manifest-path` (which may start at a `$VARIABLE`);
 - a JS bench script (`js/*/bench/*.ts`) is named by its full path, by the
   bench that loads it, by a Nightly group, or by a recipe CI calls;
 - a cargo-fuzz target is in a fuzz job's `matrix.target`;
@@ -36,10 +37,10 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
-import tomllib
 import yaml
 
 NIGHTLY = "sh/gh/nightly.sh"
@@ -179,7 +180,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
         return next((packages[str(parent)] for parent in Path(path).parents if str(parent) in packages), "")
 
     def selects(line: str, name: str, manifest: str) -> bool:
-        path = rf"|--manifest-path {re.escape(manifest)}" if manifest else ""
+        path = rf"""|--manifest-path ['"]?(\$\{{?\w+\}}?/)?{re.escape(manifest)}""" if manifest else ""
         return bool(re.search(rf"(-p|--package) {re.escape(name)}(\s|$){path}", line))
 
     orphans: dict[str, str] = {}
@@ -202,7 +203,7 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
                 orphans[f"ignore {name}::{test}"] = f"{name}:{text.count(chr(10), 0, match.start()) + 1}"
 
     for crate, target, manifest in bench_targets(root, manifests):
-        bench = re.compile(rf"--bench ['\"]?({re.escape(target)}|\*)['\"]?(\s|$)")
+        bench = re.compile(rf"--bench ['\"]?({re.escape(target)}|\*)['\"]?(\s|$)|--benches(\s|$)")
         if not any(selects(line, crate, manifest) and bench.search(line) for line in lines):
             orphans[f"bench {crate}::{target}"] = manifest
 
@@ -213,11 +214,13 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             if isinstance(matrix, dict) and "fuzz" in json.dumps(job.get("steps", [])):
                 fuzzed.update(matrix.get("target") or [])
                 fuzzed.update(entry.get("target") for entry in matrix.get("include") or [])
-    for name in tracked(root, "rs/*/fuzz/fuzz_targets/*.rs"):
+    for name in tracked(root, "fuzz/fuzz_targets/*/*.rs"):
         if Path(name).stem not in fuzzed:
             orphans[f"fuzz {Path(name).stem}"] = name
 
-    sources = tracked(root, "*justfile", "*.sh", "*.py", "*.ts", "*.mts", "*.js", "*.yml", "*package.json")
+    sources = tracked(
+        root, "sh/gh/*.txt", "*justfile", "*.sh", "*.py", "*.ts", "*.mts", "*.js", "*.yml", "*package.json"
+    )
     reached = "\n".join(bodies[name] for name in ci)
     for name in tracked(root, "js/*/bench/*.ts", "js/*/bench/**/*.ts"):
         if name.endswith((".d.ts", ".test.ts")):
@@ -260,7 +263,9 @@ def inventory(root: Path) -> tuple[dict[str, str], list[str]]:
             orphans[f"script {name}"] = name
 
     errors = []
-    for name, text in tracked(root, "*justfile", "*.sh", ".github/workflows/*.yml", "*package.json").items():
+    for name, text in tracked(
+        root, "sh/gh/*.txt", "*justfile", "*.sh", ".github/workflows/*.yml", "*package.json"
+    ).items():
         for match in BUN_TEST.finditer(text):
             for word in match.group(1).split():
                 if BUN_FILE.search(word) and not word.startswith(("./", "/", "-", "$", "{")):

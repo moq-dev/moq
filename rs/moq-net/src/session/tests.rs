@@ -1,3 +1,5 @@
+//! Session tests over the in-memory transport.
+//!
 //! [`Session::poll_idle`] reports a session that carries no subscription or fetch in either
 //! direction, which is when a migrated session can close without cutting anything off.
 //!
@@ -48,16 +50,45 @@ struct Setup {
 }
 
 async fn setup(version: &str) -> Setup {
-	let version: Version = version.parse().unwrap();
+	setup_with_server(version, |driver| {
+		drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+	})
+	.await
+}
+
+async fn setup_with_server(version: &str, spawn_server: impl FnOnce(crate::Driver)) -> Setup {
 	let publisher = origin(1);
 	let broadcast = publisher.route("bcast", crate::origin::RouteOptions::hidden()).unwrap();
 	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
 	broadcast.announce().unwrap();
 
 	let subscriber = origin(2);
-	let (client, server) = crate::transport::memory::pair(crate::transport::memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		..Default::default()
+	let pair = connect(version, &publisher, &subscriber, spawn_server).await;
+	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("bcast", None).unwrap().available())
+		.await
+		.expect("resolve timeout")
+		.expect("broadcast resolves")
+		.unwrap();
+
+	Setup {
+		pair,
+		track,
+		remote,
+		broadcast,
+	}
+}
+
+async fn connect(
+	version: &str,
+	publisher: &crate::origin::Producer,
+	subscriber: &crate::origin::Producer,
+	spawn_server: impl FnOnce(crate::Driver),
+) -> Pair {
+	let version: Version = version.parse().unwrap();
+	let (client, server) = crate::transport::memory::pair({
+		let mut config = crate::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		config
 	});
 	let client_transport = client.clone();
 	let dial = crate::Client::new()
@@ -74,27 +105,92 @@ async fn setup(version: &str) -> Setup {
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+			spawn_server(driver);
 			session
 		},
 	);
 
-	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("bcast", None).unwrap().available())
-		.await
-		.expect("resolve timeout")
-		.expect("broadcast resolves")
-		.unwrap();
-
-	Setup {
-		pair: Pair {
-			client,
-			server,
-			client_transport,
-		},
-		track,
-		remote,
-		broadcast,
+	Pair {
+		client,
+		server,
+		client_transport,
 	}
+}
+
+/// An empty inventory loses sync across both hops until route news permits a retry.
+#[kio::test]
+async fn parked_listing_recovers_across_two_hops() {
+	use crate::broadcast::{Tracks, TracksEvent, TracksUpdate};
+
+	async fn update(reader: &mut Tracks) -> TracksUpdate {
+		kio::clock::timeout(TIMEOUT, reader.next_update())
+			.await
+			.expect("listing stalled")
+			.unwrap()
+			.expect("listing ended")
+	}
+
+	let [publisher, relay, subscriber] = [1, 2, 3].map(|hop| {
+		let mut config = crate::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+		config.proxy = true;
+		config.produce()
+	});
+	let source = publisher
+		.route("bcast", crate::origin::RouteOptions::default())
+		.unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	lister.synced();
+	let spawn = |driver| drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+	let _upstream = connect("moq-lite-07", &publisher, &relay, spawn).await;
+	let _downstream = connect("moq-lite-07", &relay, &subscriber, spawn).await;
+
+	let mut readers = Vec::new();
+	for origin in [&publisher, &relay, &subscriber] {
+		let broadcast = origin
+			.consume()
+			.follow("bcast", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut reader = broadcast.tracks().unwrap();
+		assert!(matches!(
+			update(&mut reader).await,
+			TracksUpdate::Event(TracksEvent::Synced)
+		));
+		readers.push(reader);
+	}
+	let mut public = readers.last().unwrap().broadcast().tracks().unwrap();
+	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
+
+	lister.abort(crate::Error::Stream(crate::StreamError::Unroutable));
+	for reader in &mut readers {
+		assert!(matches!(update(reader).await, TracksUpdate::Incomplete));
+	}
+	let waiter = kio::Waiter::noop();
+	assert!(public.poll_next(&waiter).is_pending());
+	let _late = source.broadcast().create_track("late", None).unwrap();
+	kio::clock::sim::yield_now().await;
+	for reader in &mut readers {
+		assert!(reader.poll_next_update(&waiter).is_pending());
+	}
+	assert!(public.poll_next(&waiter).is_pending());
+
+	source.set_cost(2).unwrap();
+	for reader in &mut readers {
+		assert!(
+			matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Added { name, .. }) if &*name == "late")
+		);
+		assert!(reader.poll_next_update(&waiter).is_pending());
+	}
+	lister.synced();
+	for reader in &mut readers {
+		assert!(matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Synced)));
+		assert!(reader.poll_next_update(&waiter).is_pending());
+	}
+	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Added { name, .. }) if &*name == "late"));
+	assert!(public.poll_next(&waiter).is_pending());
 }
 
 /// An announcement alone leaves both ends idle. A subscription keeps the end serving it
@@ -205,6 +301,54 @@ async fn a_fetch_keeps_both_ends_busy() {
 	}
 }
 
+/// A burst written before the session's sender runs, such as a keyframe split across
+/// datagrams, reaches the subscriber whole: only the transport drops datagrams.
+#[kio::test]
+async fn a_datagram_burst_crosses_the_session_whole() {
+	const BURST: u64 = 150;
+	const SIZE: usize = 1000;
+
+	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
+		let Setup {
+			pair: _pair,
+			track: _track,
+			remote,
+			broadcast,
+		} = setup(version).await;
+		let info = crate::datagram::Info::default().with_timescale(crate::Timescale::MICRO);
+		let mut producer = broadcast.broadcast().create_datagrams("burst", info).unwrap();
+		let mut consumer = remote.datagrams(producer.name()).unwrap();
+		consumer.set_priority(1);
+		kio::clock::timeout(TIMEOUT, async {
+			let mut priority = producer.priority();
+			while priority != Some(1) {
+				priority = kio::wait(|waiter| producer.poll_priority(waiter, priority)).await;
+			}
+		})
+		.await
+		.expect("the request never reached the publisher");
+		kio::clock::timeout(TIMEOUT, consumer.info())
+			.await
+			.expect("info timeout")
+			.expect("the publisher answered");
+
+		for micros in 0..BURST {
+			let timestamp = Timestamp::from_micros(micros).unwrap();
+			producer
+				.write(crate::datagram::Datagram::new(timestamp, vec![0; SIZE]))
+				.unwrap();
+		}
+		for micros in 0..BURST {
+			let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: datagram {micros} of the burst was lost"))
+				.unwrap()
+				.unwrap();
+			assert_eq!(datagram.timestamp.value(), micros, "{version}");
+		}
+	}
+}
+
 /// A track's end waits for the subscriber to read the datagrams queued with it, so a flood
 /// that keeps its receive queue full delays the end. Meanwhile the track keeps its stream, and
 /// the session stays busy, so the peer's stream credit bounds the ends a flood can leave queued.
@@ -270,3 +414,25 @@ async fn a_track_ended_under_a_datagram_flood_keeps_its_stream() {
 		settles(&pair.server, &format!("{version}: the track never released its stream")).await;
 	}
 }
+
+#[kio::test]
+async fn clean_local_close_with_open_subscription_logs_no_warnings() {
+	// Both peers run on this thread. Capture only the driver initiating the close.
+	let setup = setup_with_server("moq-lite-07", |mut driver| {
+		drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
+			let mut result = Ok(None);
+			let warnings = crate::test_tracing::capture(tracing::Level::WARN, || {
+				result = driver.poll(now, waiter);
+			});
+			assert!(warnings.is_empty(), "{warnings:?}");
+			result
+		})));
+	})
+	.await;
+	let mut sub = setup.remote.track("video").unwrap().subscribe(None).await.unwrap();
+	assert!(!idle(&setup.pair.server));
+	drop(setup.pair.server);
+	assert!(sub.recv_group().await.is_err());
+}
+
+mod lifecycle_model;

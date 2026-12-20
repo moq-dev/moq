@@ -14,15 +14,18 @@ from moq_ffi import (
     MoqReservation,
     MoqSession,
     MoqTokens,
+    MoqTokenWatch,
     MoqViewer,
     MoqViewers,
 )
 
 from ._records import _strs
+from ._stream import _Stream
 from .errors import is_shutdown
 from .origin import OriginConsumer, OriginProducer
 from .publish import TrackDemand
-from .types import ConnectionState, ConnectionStats, Grant, RateTarget
+from .subscribe import BroadcastConsumer
+from .types import ConnectionState, ConnectionStats, Grant, RateTarget, TokenStatus
 
 
 class Session:
@@ -102,6 +105,11 @@ class Session:
         """The subscribe-side origin: a read handle for announcements pushed by
         the remote."""
         return OriginConsumer(self._inner.consume())
+
+    def consume_broadcast(self, path: str) -> BroadcastConsumer:
+        """Consume a named broadcast directly over this session without waiting for
+        prior announcements or discovery."""
+        return BroadcastConsumer(self._inner.consume_broadcast(path))
 
     def stats(self) -> ConnectionStats:
         """Snapshot the current connection statistics (RTT, bandwidth estimates,
@@ -186,7 +194,7 @@ class GrantConsumer:
     async def __anext__(self) -> Grant | None:
         if not self._started:
             self._started = True
-            return self.grant()
+            return Grant._from_ffi(self._inner.read())
         try:
             return await self.changed()
         except Exception as err:
@@ -206,6 +214,7 @@ class GrantConsumer:
 
         Raises once nothing will change it again: a client's connection or a server's
         session ended, or :meth:`cancel`. A reconnect is not an end."""
+        self._started = True
         return Grant._from_ffi(await self._inner.changed())
 
     def cancel(self) -> None:
@@ -244,6 +253,41 @@ class Credential:
         self._inner.cancel()
 
 
+class TokenWatch(_Stream[TokenStatus]):
+    """Iterate over one token's current status and changes until shutdown.
+
+    Use as an async context manager to cancel the watch on exit.
+    """
+
+    def __init__(self, inner: MoqTokenWatch) -> None:
+        self._inner = inner
+        self._started = False
+
+    def status(self) -> TokenStatus:
+        """Read the current status without consuming a change, even after cancellation."""
+        return TokenStatus._from_ffi(self._inner.status())
+
+    async def changed(self) -> TokenStatus:
+        """Wait for the status to differ from the one this last returned, or held when it was made."""
+        self._started = True
+        return TokenStatus._from_ffi(await self._inner.changed())
+
+    async def _next(self) -> TokenStatus | None:
+        try:
+            if not self._started:
+                self._started = True
+                return TokenStatus._from_ffi(self._inner.read())
+            return TokenStatus._from_ffi(await self._inner.changed())
+        except Exception as err:
+            if is_shutdown(err):
+                return None
+            raise
+
+    def cancel(self) -> None:
+        """End current and future waits without withdrawing the token."""
+        self._inner.cancel()
+
+
 class Tokens:
     """The credentials a native client session presents, returned by :meth:`Session.tokens`."""
 
@@ -260,10 +304,16 @@ class Tokens:
         """
         self._inner.set(_strs(tokens, "tokens"))
 
+    def watch(self, token: str) -> TokenWatch:
+        """Follow one token without presenting it. An empty token raises ``moq.Error.Config``."""
+        return TokenWatch(self._inner.watch(token))
+
     async def answered(self) -> None:
         """Wait for the peer's first verdict on the tokens the last ``set`` newly presented.
 
         Returns once each is granted, in band or as a later dial's connection credential.
+        On moq-transport a request can use the old grant, so a replacement primary may
+        wait until the next dial.
         A token the set kept counts only once refused, and nothing is re-checked after the
         answer. Raises the peer's refusal carrying its code, ``moq.Error.Unsupported`` when
         the session cannot carry an in-band token, or the connection's close reason."""
@@ -312,8 +362,9 @@ class Reservation:
     """One track's standing claim on an :class:`Allocator`.
 
     :meth:`rate` is a snapshot: ``None`` means no estimate, so hold the
-    current rate, and ``0`` is a real zero rate. While nothing subscribes it
-    is the share the track would get.
+    current rate, and ``0`` is a real zero rate. While nothing subscribes (on
+    a session's allocator, nothing through its own connection) it is the
+    share the track would get.
     """
 
     def __init__(self, inner: MoqReservation) -> None:

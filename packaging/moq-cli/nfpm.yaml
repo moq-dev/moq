@@ -22,6 +22,16 @@ contents:
     dst: /usr/bin/moq
     file_info:
       mode: 0755
+  # moq links Opus (kodecs-opus) and jpeg-encoder's IJG code, whose notices binary
+  # redistributions must carry. Paths are relative to the workspace root.
+  - src: LICENSE-OPUS
+    dst: /usr/share/doc/moq/LICENSE-OPUS
+    file_info:
+      mode: 0644
+  - src: LICENSE-IJG
+    dst: /usr/share/doc/moq/LICENSE-IJG
+    file_info:
+      mode: 0644
 
 overrides:
   deb:

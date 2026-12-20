@@ -80,19 +80,6 @@ test("a repeated namespace update token is a request refusal", async () => {
 });
 
 for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
-	test(`${versionName(version)} a request nobody reads yet still refuses a second GOAWAY`, async () => {
-		const { request, closes } = requested(version, Uint8Array.of(...goaway(version), ...goaway(version)));
-		await request.ended;
-		expect(closes).toEqual([
-			{ closeCode: SessionCode.ProtocolViolation, reason: "second GOAWAY on a request stream" },
-			undefined,
-		]);
-		// Ending it again closes nothing more.
-		request.abort(new ProtocolViolation("again"));
-		request.close();
-		expect(closes).toHaveLength(2);
-	});
-
 	test(`${versionName(version)} a request stream's messages are taken whole, around a GOAWAY`, async () => {
 		using clock = manual();
 		// An empty REQUEST_OK, then FIN.
@@ -118,24 +105,6 @@ for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Ver
 	});
 }
 
-for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
-	test(`${versionName(version)} keeps GOAWAY state across request response phases`, async () => {
-		// GOAWAY, an empty REQUEST_OK, and another GOAWAY on the same stream.
-		const bytes = [...goaway(version), ...empty(7, version), ...goaway(version)];
-		const reader = new Reader(undefined, Uint8Array.from(bytes), version);
-		expect(await nextMessage(reader, version, true)).toBe(7);
-		expect(await reader.read(framed([], version).length)).toEqual(framed([], version));
-		await expect(nextMessage(reader, version, true)).rejects.toBeInstanceOf(ProtocolViolation);
-	});
-
-	test(`${versionName(version)} keeps separate request streams' GOAWAY state`, async () => {
-		for (let n = 0; n < 2; n++) {
-			const reader = new Reader(undefined, Uint8Array.of(...goaway(version), ...empty(7, version)), version);
-			expect(await nextMessage(reader, version, false)).toBe(7);
-		}
-	});
-}
-
 test("request message parsing preserves a transport session failure", async () => {
 	const failed = Object.assign(new Error("session closed"), { source: "session" });
 	const input = new ReadableStream<Uint8Array>({
@@ -144,7 +113,7 @@ test("request message parsing preserves a transport session failure", async () =
 		},
 	});
 	const reader = new Reader(input, undefined, Version.DRAFT_22);
-	await expect(nextMessage(reader, Version.DRAFT_22, true)).rejects.toBe(failed);
+	await expect(nextMessage(reader, Version.DRAFT_22)).rejects.toBe(failed);
 });
 
 /** A stream recording what is written to it. */

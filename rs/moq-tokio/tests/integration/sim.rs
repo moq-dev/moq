@@ -6,7 +6,7 @@
 //! checks that the queue overflowed, so the loss came from the sender filling it.
 
 use moq_net::frame::Frame;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use kio::clock::Instant;
 use moq_net::{Timescale, Timestamp, Version, origin, track};
@@ -117,7 +117,7 @@ fn sequences(arrivals: &Arrivals) -> Vec<u64> {
 /// the client's datagrams and `down` the server's, on a fresh simulator seeded with `seed`.
 fn run(version: &str, seed: u64, up: Path, down: Path) -> (Arrivals, Network) {
 	let version: Version = version.parse().unwrap();
-	kio::clock::sim::run(async move {
+	kio::clock::sim::run_seeded(seed, async move {
 		let network = Network::new(seed);
 		network.path(CLIENT, SERVER, |path| *path = up);
 		network.path(SERVER, CLIENT, |path| *path = down);
@@ -129,7 +129,7 @@ fn run(version: &str, seed: u64, up: Path, down: Path) -> (Arrivals, Network) {
 }
 
 async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
-	let (server_config, client_config) = tls(version);
+	let (server_config, client_config) = tls(version.alpn());
 	let server =
 		driver::endpoint::Endpoint::new(endpoint(seed, 1).with_server(server_config), network.bind(SERVER)).unwrap();
 	let client = driver::endpoint::Endpoint::new(endpoint(seed, 2), network.bind(CLIENT)).unwrap();
@@ -230,7 +230,7 @@ async fn serve(network: &Network, version: Version, seed: u64) -> Arrivals {
 
 /// An endpoint whose timing-relevant randomness, such as packet-number skips and congestion
 /// probing, `seed` and `host` replay
-fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
+pub(super) fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 	let mut rng_seed = [host; 32];
 	rng_seed[..8].copy_from_slice(&seed.to_le_bytes());
 	let mut config = driver::endpoint::Config::default();
@@ -238,48 +238,18 @@ fn endpoint(seed: u64, host: u8) -> driver::endpoint::Config {
 	config
 }
 
-/// A self-signed certificate for `localhost`, and the configs that serve and trust it with
-/// `version`'s ALPN
-fn tls(version: Version) -> (driver::server::Config, driver::client::Config) {
-	let _ = rind_rustls::default_provider().install_default();
-	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-		params.serial_number = Some(1u64.into());
-		let cert = params.self_signed(&signing_key)?;
-		Ok(rcgen::CertifiedKey { cert, signing_key })
-	})()
-	.unwrap();
-	let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
-	let alpn = vec![version.alpn().as_bytes().to_vec()];
+/// A self-signed certificate for `localhost`, and the configs that serve and trust it with `alpn`
+mod tls;
+pub(super) use tls::tls;
 
-	let mut server = rustls::ServerConfig::builder()
-		.with_no_client_auth()
-		.with_single_cert(vec![cert.der().clone()], key)
-		.unwrap();
-	server.alpn_protocols = alpn.clone();
-
-	let mut roots = rustls::RootCertStore::empty();
-	roots.add(cert.der().clone()).unwrap();
-	let mut client = rustls::ClientConfig::builder()
-		.with_root_certificates(roots)
-		.with_no_client_auth();
-	client.alpn_protocols = alpn;
-
-	(
-		driver::server::Config::new(Arc::new(server)),
-		driver::client::Config::new(Arc::new(client)),
-	)
-}
-
-fn origin_producer() -> origin::Producer {
+pub(super) fn origin_producer() -> origin::Producer {
 	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	spawn(driver);
 	origin
 }
 
 /// Run a protocol driver on the simulator for as long as the run lasts
-fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
+pub(super) fn spawn<D: moq_net::clock::Driver + Unpin + 'static>(mut driver: D) {
 	drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
 		moq_net::clock::Driver::poll(&mut driver, now, waiter)
 	})));
@@ -308,17 +278,19 @@ fn heal(network: &Network) {
 }
 
 /// A server publishing `publisher` and a client subscribing into `viewer`, both probing every
-/// [`PROBE`] under an [`IDLE`] timeout, over a 20 ms path
+/// [`PROBE`] under an [`IDLE`] timeout, over a 20 ms path, as raw QUIC or, when `webtransport`,
+/// WebTransport negotiating `version` as its subprotocol
 async fn probing_pair(
 	network: &Network,
 	version: Version,
 	publisher: &origin::Producer,
 	viewer: &origin::Producer,
+	webtransport: bool,
 ) -> (moq_net::Session, moq_net::Session) {
 	for (from, to) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
 		network.path(from, to, |path| path.latency = Duration::from_millis(20));
 	}
-	let (mut server_config, mut client_config) = tls(version);
+	let (mut server_config, mut client_config) = tls(if webtransport { web::ALPN } else { version.alpn() });
 	for transport in [&mut server_config.transport, &mut client_config.transport] {
 		transport.idle_timeout = Some(IDLE);
 		transport.limits.ping_interval = Some(PROBE);
@@ -328,10 +300,18 @@ async fn probing_pair(
 	let client = driver::endpoint::Endpoint::new(endpoint(3, 2), network.bind(CLIENT)).unwrap();
 	let accept = async {
 		let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
+		let session = match webtransport {
+			true => {
+				let response = web::ConnectResponse::new(http::StatusCode::OK).with_protocol(version.alpn());
+				let request = web::Request::accept(conn).await.unwrap();
+				request.respond(response).await.unwrap()
+			}
+			false => web::Session::raw(conn),
+		};
 		let (session, driver) = moq_net::Server::new()
 			.with_versions(version.into())
 			.with_publisher(publisher.consume())
-			.accept(kio::clock::now(), web::Session::raw(conn))
+			.accept(kio::clock::now(), session)
 			.await
 			.unwrap();
 		spawn(driver);
@@ -343,10 +323,18 @@ async fn probing_pair(
 			.unwrap()
 			.await
 			.unwrap();
+		let session = match webtransport {
+			true => {
+				let url = url::Url::parse("https://localhost/").unwrap();
+				let request = web::ConnectRequest::new(url).with_protocol(version.alpn());
+				web::Session::connect(conn, request).await.unwrap()
+			}
+			false => web::Session::raw(conn),
+		};
 		let (session, driver) = moq_net::Client::new()
 			.with_versions(version.into())
 			.with_subscriber(viewer.clone())
-			.connect(kio::clock::now(), web::Session::raw(conn))
+			.connect(kio::clock::now(), session)
 			.await
 			.unwrap();
 		spawn(driver);
@@ -365,7 +353,7 @@ fn liveness() {
 		let version: Version = version.parse().unwrap();
 		kio::clock::sim::run(async move {
 			let network = Network::new(3);
-			let (server, client) = probing_pair(&network, version, &origin_producer(), &origin_producer()).await;
+			let (server, client) = probing_pair(&network, version, &origin_producer(), &origin_producer(), false).await;
 
 			// Idle well past `STALE`: the probes keep both sides live.
 			kio::clock::sleep(5 * STALE).await;
@@ -410,6 +398,45 @@ fn liveness() {
 	}
 }
 
+#[test]
+fn webtransport_idle_timeout() {
+	use moq_net::transport::{CloseKind, Error as _};
+
+	kio::clock::sim::run(async {
+		let network = Network::new(1);
+		let (mut server_config, mut client_config) = tls(web::ALPN);
+		server_config.transport.idle_timeout = Some(IDLE);
+		client_config.transport.idle_timeout = Some(IDLE);
+		let server =
+			driver::endpoint::Endpoint::new(endpoint(1, 1).with_server(server_config), network.bind(SERVER)).unwrap();
+		let client = driver::endpoint::Endpoint::new(endpoint(1, 2), network.bind(CLIENT)).unwrap();
+		let accept = async {
+			let conn = server.accept().await.unwrap().accept().unwrap().await.unwrap();
+			web::Request::accept(conn).await.unwrap().ok().await.unwrap()
+		};
+		let connect = async {
+			let conn = client
+				.connect(&client_config, SERVER, "localhost")
+				.unwrap()
+				.await
+				.unwrap();
+			web::Session::connect(conn, url::Url::parse("https://localhost/").unwrap())
+				.await
+				.unwrap()
+		};
+		let (server, client) = futures::join!(accept, connect);
+
+		collapse(&network);
+		for session in [client, server] {
+			let cause = session.connection().closed().await;
+			assert!(matches!(cause, driver::connection::Error::TimedOut), "{cause:?}");
+			// Let the CONNECT capsule reader handle the lost stream before observing the close.
+			kio::clock::sim::yield_now().await;
+			assert_eq!(session.closed().await.close_kind(), CloseKind::IdleTimeout);
+		}
+	});
+}
+
 /// A stale session's routes drain, and only while it is stale: a reader of the subscriber's
 /// origin sees the route start draining once the path collapses into a full queue, at its real
 /// cost, and stop once the path heals, the session never closing.
@@ -425,7 +452,7 @@ fn stale_routes_drain() {
 			let broadcast = publisher.route("live", origin::RouteOptions::default()).unwrap();
 			broadcast.announce().unwrap();
 			let mut routes = viewer.consume().routes();
-			let (_server, client) = probing_pair(&network, version, &publisher, &viewer).await;
+			let (_server, client) = probing_pair(&network, version, &publisher, &viewer, false).await;
 
 			// The next route the reader sees at `live`, which demotion and recovery must never
 			// withdraw: a drain is an update in place.
@@ -462,6 +489,121 @@ fn stale_routes_drain() {
 			assert_eq!(live, Ok(Some(Liveness::Live)), "{version}");
 			assert!(!next().await.draining(), "{version}");
 			assert_eq!(client.liveness(), Some(Liveness::Live), "{version}");
+		});
+	}
+}
+
+#[test]
+fn mixed_udp_replay() {
+	use kuic::sim::udp;
+	let run = |seed| {
+		kio::clock::sim::run_seeded(seed, async move {
+			let udp = udp::Network::new(seed);
+			let quic = Network::from_udp(udp.clone());
+			let a = udp.bind(CLIENT).unwrap();
+			let b = udp.bind(SERVER).unwrap();
+			let (server, client) = tls("moq-lite-07");
+			let listener = quic
+				.endpoint(
+					SocketAddr::new(SERVER.ip(), 0),
+					driver::endpoint::Config::default().with_server(server),
+				)
+				.unwrap();
+			let dialer = quic
+				.endpoint(SocketAddr::new(CLIENT.ip(), 0), Default::default())
+				.unwrap();
+			let mut trace = Vec::new();
+			udp.path(CLIENT, SERVER, |path| path.link.jitter = Duration::from_millis(5));
+			for n in 0..8 {
+				let start = kio::clock::now();
+				a.send(SERVER, None, &[0x80, n]);
+				let packet = b.recv().await;
+				assert_eq!(packet.from, CLIENT);
+				assert_eq!(packet.contents, [0x80, n]);
+				trace.push(kio::clock::now() - start);
+			}
+			let totals = udp.totals();
+			assert_eq!(totals.wire_bytes, 16);
+			assert_eq!(totals.queue_drops, 0);
+			let connect = dialer.connect(&client, listener.local_addr(), "localhost").unwrap();
+			let accept = async { listener.accept().await.unwrap().accept().unwrap().await.unwrap() };
+			let (sender, _receiver) = futures::join!(connect, accept);
+			let _sender = sender.unwrap();
+			assert!(udp.totals().wire_bytes > 16);
+			a.send(SERVER, None, &[0x80]);
+			assert_eq!(b.recv().await.contents, [0x80]);
+			trace
+		})
+	};
+	assert_eq!(run(7), run(7));
+	assert_ne!(run(7), run(8));
+}
+
+#[test]
+#[should_panic(expected = "RFC 9000 §17.2")]
+fn quic_observer_rejects_truncated_header() {
+	use driver::endpoint::AsyncUdpSocket;
+	kio::clock::sim::run_seeded(7, async {
+		Network::new(7)
+			.bind(CLIENT)
+			.try_send(&kuic_sock::udp::Transmit {
+				destination: SERVER,
+				contents: &[0x80],
+				ecn: None,
+				segment_size: None,
+				src_ip: None,
+			})
+			.unwrap();
+	});
+}
+
+/// A subscription whose WebTransport session dies under it ends with the session's cause: a
+/// path that stays dead past [`IDLE`] fails the reader with the idle timeout, not the bare
+/// cancel of a connection this side closed itself.
+#[test]
+fn a_dead_session_fails_its_subscription_with_the_cause() {
+	for version in ["moq-lite-06", "moq-lite-07"] {
+		let version: Version = version.parse().unwrap();
+		kio::clock::sim::run(async move {
+			let network = Network::new(4);
+			let publisher = origin_producer();
+			let viewer = origin_producer();
+			let broadcast = publisher.route("live", origin::RouteOptions::hidden()).unwrap();
+			let mut source = broadcast
+				.broadcast()
+				.create_track("video", track::Info::default().with_timescale(Timescale::MILLI))
+				.unwrap();
+			broadcast.announce().unwrap();
+			let (_server, client) = probing_pair(&network, version, &publisher, &viewer, true).await;
+
+			let remote = viewer.consume().request("live", None).await.unwrap();
+			let mut reader = remote
+				.track("video")
+				.unwrap()
+				.subscribe(track::Subscription::default())
+				.await
+				.unwrap();
+			while source.subscription_changed().await.unwrap().is_none() {}
+			source
+				.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), vec![0u8; 16]))
+				.unwrap()
+				.finish()
+				.unwrap();
+			let group = kio::clock::timeout(IDLE, reader.recv_group()).await;
+			assert!(
+				matches!(group, Ok(Ok(Some(_)))),
+				"{version}: no group before the collapse"
+			);
+
+			collapse(&network);
+			let err = kio::clock::timeout(2 * IDLE, reader.recv_group()).await.unwrap();
+			assert!(
+				matches!(err, Err(moq_net::Error::IdleTimeout)),
+				"{version}: the reader saw {:?}",
+				err.err()
+			);
+			let closed = kio::clock::timeout(IDLE, client.closed()).await.unwrap();
+			assert!(matches!(closed, moq_net::Error::IdleTimeout), "{version}: {closed:?}");
 		});
 	}
 }

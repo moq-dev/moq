@@ -22,6 +22,8 @@
 # WebTransport. The bun polyfill has no raw-QUIC mode. A client that does not
 # belong is left out of the results, not recorded as a skip.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CLIENTS="$SMOKE_DIR/clients"
@@ -261,13 +263,13 @@ libmoq_fetch() {
             ;;
     esac
     case "$(uname -s)" in
-        Darwin) LIBMOQ_OS_LIBS="-framework CoreFoundation -framework Security -framework CoreServices -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework ScreenCaptureKit -framework CoreGraphics -lc++" ;;
+        Darwin) LIBMOQ_OS_LIBS="-framework CoreFoundation -framework Security -framework CoreServices -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework ScreenCaptureKit -framework CoreGraphics -framework AudioToolbox -lc++" ;;
         # No -lva: kodecs-vaapi dlopen's libva at runtime, so libmoq.a carries no
         # libva symbols and a libva-less host just falls back to another encoder.
         *) LIBMOQ_OS_LIBS="-lpthread -ldl -lm -lstdc++" ;;
     esac
     release=$("$SMOKE_DIR/release.sh" libmoq-v) || return 1
-    tag=$(jq -er '.tag_name' <<<"$release") || return 1
+    tag=$(jq --binary -er '.tag_name' <<<"$release") || return 1
     ver=${tag#libmoq-v}
     url="https://github.com/moq-dev/moq/releases/download/$tag/moq-$ver-$target.tar.gz"
     echo "libmoq $tag ($target)"
@@ -299,7 +301,7 @@ kotlin_resolve() {
     local release released tag props tagged artifact version metadata
     local wrappers=() versions=()
     release=$("$SMOKE_DIR/release.sh" moq-ffi-v) || return 1
-    released=$(jq -er '.tag_name' <<<"$release") || return 1
+    released=$(jq --binary -er '.tag_name' <<<"$release") || return 1
     released=${released#moq-ffi-v}
     metadata=$(maven_metadata moq-ffi) || return 1
     if ! grep -qF "<version>$released</version>" <<<"$metadata"; then
@@ -465,19 +467,19 @@ gst_prepare() {
     esac
     release="$TMP/moq-gst-release.json"
     "$SMOKE_DIR/release.sh" moq-gst-v >"$release" || return 1
-    tag=$(jq -er '.tag_name' "$release") || return 1
+    tag=$(jq --binary -er '.tag_name' "$release") || return 1
     # Release asset names are part of the release metadata, not a derivation of
     # the crate version. In particular, 0.3.7 added the tag's `v` to the archive
     # and extracted-directory name. Select the platform asset that was actually
     # published so future naming changes fail as a missing asset, not a guessed URL.
-    asset_name=$(jq -r --arg suffix "-$target.tar.gz" \
+    asset_name=$(jq --binary -r --arg suffix "-$target.tar.gz" \
         '.assets[].name |
         select(startswith("moq-gst-") and endswith($suffix))' "$release" | head -1)
     [[ -n "$asset_name" ]] || {
         echo "no moq-gst asset for $target in release $tag" >&2
         return 1
     }
-    url=$(jq -r --arg name "$asset_name" \
+    url=$(jq --binary -r --arg name "$asset_name" \
         '.assets[] |
         select(.name == $name) | .browser_download_url' "$release" | head -1)
     [[ -n "$url" ]] || {
@@ -858,7 +860,10 @@ run_subscriber() {
             ;;
         gst)
             # moqsrc exposes the broadcast's video as a Sometimes pad (video_%u,
-            # ANY caps); gst-launch links it to filesink once it appears. We pipe
+            # ANY caps); gst-launch links it to filesink once it appears. Name the
+            # pad: a bare `moqsrc ! filesink` links whichever pad appears first,
+            # and the (muted) browser publisher's audio pad often wins, leaving video
+            # unlinked and moqsrc dropping it. We pipe
             # the raw frames to stdout and grab one byte, the same "bytes moved"
             # bar (and the same head -c 1 early-exit idiom) as the rust subscriber
             # -- no decode. head closing the pipe SIGPIPEs gst-launch, so success
@@ -869,7 +874,7 @@ run_subscriber() {
             local n
             n=$(GST_PLUGIN_PATH_1_0="$GST_PLUGIN_DIR" GST_REGISTRY_1_0="$TMP/gst-run-registry.bin" \
                 run_client timeout -k 3 "$TIMEOUT" gst-launch-1.0 -q \
-                moqsrc url="$URL" broadcast="$broadcast" ! filesink location=/dev/stdout buffer-mode=2 \
+                moqsrc name=src url="$URL" broadcast="$broadcast" src.video_0 ! filesink location=/dev/stdout buffer-mode=2 \
                 2>/dev/null | head -c 1 | wc -c | tr -d ' ' || true)
             [[ "${n:-0}" -ge 1 ]]
             ;;

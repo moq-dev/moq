@@ -1,4 +1,4 @@
-//! Opus through libopus 1.3.1, via [`kodecs_opus`].
+//! Opus through [`kodecs_opus`], a safe-Rust port of libopus 1.6.1.
 
 use std::collections::VecDeque;
 
@@ -32,19 +32,23 @@ impl Libopus {
 	/// Opens at the config's rate and layout, which the front end has already
 	/// checked against what Opus codes.
 	pub(super) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
-		Ok(Box::new(Self::new(config)?))
+		Ok(Self::new(config)?)
 	}
 
-	fn new(config: &Config) -> Result<Self, Error> {
+	// Return the backend in its final box. Passing the inline Opus state through
+	// Result<Self, _> overflows Swift worker stacks in debug builds.
+	fn new(config: &Config) -> Result<Box<Self>, Error> {
 		let sample_rate = config.sample_rate;
 		let channels = config.layout.channels();
 		let frame_size = opus::frame_size(sample_rate, config.frame_duration)?;
 		let (application, signal, dtx) = tuning(config.kind);
 
-		let inner = kodecs_opus::Encoder::new(sample_rate, opus::validate_channels(channels)?, application)
-			.map_err(|err| opus::error(err, "create"))?;
-		let mut backend = Self {
-			inner,
+		let mut backend = Box::new(Self {
+			// Avoid the extra full-sized Result temporaries of map_err and ?.
+			inner: match kodecs_opus::Encoder::new(sample_rate, opus::validate_channels(channels)?, application) {
+				Ok(encoder) => encoder,
+				Err(err) => return Err(opus::error(err, "create")),
+			},
 			scratch: vec![0u8; MAX_PACKET_BYTES],
 			ready: VecDeque::new(),
 			sample_rate,
@@ -53,7 +57,7 @@ impl Libopus {
 			bitrate: 0,
 			lookahead: 0,
 			dtx,
-		};
+		});
 
 		if let Some(bitrate) = config.bitrate {
 			backend.set_rate(bitrate.as_bps())?;

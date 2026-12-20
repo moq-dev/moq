@@ -6,5 +6,7 @@
 export {
 	Consumer,
 	Group,
+	type Item,
+	Ordered,
 	Subscriber,
 } from "./meta.ts";

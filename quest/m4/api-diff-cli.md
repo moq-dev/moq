@@ -4,7 +4,7 @@
 
 `just api-diff` (`sh/api-diff/run.sh`) includes a CLI/config backend comparing `moq-relay` and `moq-cli` flags, environment variables, and config keys against `origin/release` (ignoring help-text-only changes and flagging deprecated migration-error-only spellings as breaks), so `just api-diff --deny` catches operator breaks automatically.
 
-Non-goals: covering GStreamer plugin properties (tracked in [api-diff-gst](/quest/m5/api-diff-gst.md)).
+Non-goals: covering GStreamer plugin properties (tracked in [api-diff-gst](/quest/parked/api-diff-gst.md)).
 
 ## Plan
 
@@ -20,7 +20,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [API diff for GStreamer plugin](/quest/m5/api-diff-gst.md) - separate GStreamer surface
+- [API diff for GStreamer plugin](/quest/parked/api-diff-gst.md) - separate GStreamer surface
 
 ## Closes
 

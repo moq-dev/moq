@@ -322,7 +322,7 @@ async function subscribe(url: URL, broadcast: string, read: Read) {
 
 const [command, ...args] = process.argv.slice(2);
 if (command === "sign") {
-	// The grant is spelled per release: prefixes now, the equivalent patterns before.
+	// Each role is one prefix.
 	const [path, publish, subscribe] = args;
 	const key = Auth.Key.parse(readFileSync(path, "utf8"));
 	console.log(await Auth.Key.sign(key, { root: "compat", publish: [publish], subscribe: [subscribe] }));

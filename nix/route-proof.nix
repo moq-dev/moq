@@ -1,4 +1,4 @@
-# The route rule's convergence proof (rs/moq-net/verify/route-algebra), type-checked
+# The route rule's convergence proof (rs/kixel-net/verify/route-algebra), type-checked
 # against agda-routing at the Agda and standard library it was released for:
 # Agda 2.6.4.3 and standard-library 2.0, which nixos-24.05 pins. The repository's
 # nixpkgs has moved past both, so the proof keeps its own pin, fetched only when
@@ -39,7 +39,7 @@ let
 in
 pkgs.runCommand "route-proof"
   {
-    src = ../rs/moq-net/verify/route-algebra;
+    src = ../rs/kixel-net/verify/route-algebra;
     nativeBuildInputs = [ agda ];
     LC_ALL = "C.UTF-8";
     # `nix shell .#route-proof.agda` gives the same Agda for editing the proof.

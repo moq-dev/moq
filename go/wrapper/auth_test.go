@@ -60,6 +60,7 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 		Versions:       []string{version},
 		Once:           true,
 		Implementation: "authtest/1",
+		Tokens:         []string{"setup"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -91,16 +92,101 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 	}
 
 	tokens := client.Session().Tokens()
-	if err := tokens.Set("extra"); err != nil {
+	if _, err := tokens.Watch(""); !errors.Is(err, moq.ErrConfig) {
+		t.Fatalf("empty token: %v", err)
+	}
+	setup, err := tokens.Watch("setup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, err := tokens.Watch("extra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, err := tokens.Watch("extra")
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := tokens.Watch("all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := all.Status(); got.Verdict != (moq.TokenVerdictPending{}) {
+		t.Fatalf("all status = %+v", got)
+	}
+	if got := extra.Status(); got.Verdict != (moq.TokenVerdictPending{}) || got.Grant != nil {
+		t.Fatalf("unconfigured token = %+v", got)
+	}
+	if err := tokens.Set("setup", "extra"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tokens.Answered(ctx); !errors.Is(err, moq.ErrUnsupported) {
 		t.Fatalf("answered = %v, want ErrUnsupported", err)
 	}
+	denied, err := extra.Changed(ctx)
+	refused, ok := denied.Verdict.(moq.TokenVerdictRefused)
+	if err != nil || !ok || !errors.Is(refused.Error, moq.ErrUnsupported) || denied.Grant != nil {
+		t.Fatalf("extra = %+v, %v", denied, err)
+	}
+	setup.Cancel()
+	if got, err := setup.Changed(ctx); got != (moq.TokenStatus{}) || !errors.Is(err, moq.ErrCancelled) {
+		t.Fatalf("cancelled watch: %v", err)
+	}
+	if got := setup.Status(); got.Verdict != (moq.TokenVerdictGranted{}) || !reflect.DeepEqual(got.Grant, &everything) {
+		t.Fatalf("connection token = %+v", got)
+	}
 	grants := client.Session().Grants()
 	defer grants.Cancel()
 	if got := grants.Grant(); got == nil || !reflect.DeepEqual(*got, everything) {
 		t.Fatalf("grant after a refusal = %+v", got)
+	}
+	for got, err := range grants.All(ctx) {
+		if err != nil || got == nil || !reflect.DeepEqual(*got, everything) {
+			t.Fatalf("grant All = %+v, %v", got, err)
+		}
+		break
+	}
+	// All yields an update and then ends cleanly when the session shuts down.
+	type tokenEvent struct {
+		status moq.TokenStatus
+		err    error
+	}
+	events := make(chan tokenEvent, 3)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for status, err := range all.All(ctx) {
+			events <- tokenEvent{status: status, err: err}
+		}
+	}()
+	first := <-events
+	if first.err != nil || first.status.Verdict != (moq.TokenVerdictPending{}) {
+		t.Fatalf("all initial status = %+v, %v", first.status, first.err)
+	}
+	if err := tokens.Set("all", "extra"); err != nil {
+		t.Fatal(err)
+	}
+	second := <-events
+	if second.err != nil {
+		t.Fatalf("all updated status = %+v, %v", second.status, second.err)
+	}
+	client.Session().Cancel(0)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("token iterator did not stop")
+	}
+	// Start the loop after the answer.
+	current := late.Status()
+	if _, ok := current.Verdict.(moq.TokenVerdictRefused); !ok {
+		t.Fatal("expected the current refusal")
+	}
+	if _, err := late.Changed(ctx); err != nil {
+		t.Fatalf("consume refusal: %v", err)
+	}
+	client.Session().Cancel(0)
+	if got, err := late.Changed(ctx); !errors.Is(err, moq.ErrClosed) {
+		t.Fatalf("closed watch: %+v, %v", got, err)
 	}
 }
 

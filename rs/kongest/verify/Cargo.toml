@@ -1,0 +1,19 @@
+[package]
+name = "kongest-verify"
+edition = "2024"
+publish = false
+
+[package.metadata.verus]
+verify = true
+
+# Only the proof build resolves vstd. Use the production module as the crate root.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+vstd = "=0.0.0-2026-11-22-0344"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }

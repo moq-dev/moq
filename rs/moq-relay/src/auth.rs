@@ -18,7 +18,7 @@ use moq_auth::{Bytes, Grant, Request, lease};
 use moq_auth::{Prefix, Prefixes};
 use moq_net::{Path, stats::Tier};
 use serde::{Deserialize, Serialize};
-use serde_with::{OneOrMany, serde_as};
+use serde_with::{DisplayFromStr, OneOrMany, serde_as};
 use tokio::sync::{Notify, oneshot};
 use url::Url;
 
@@ -43,7 +43,11 @@ pub struct Config {
 	/// `end`, each one JSON POST carrying everything the relay knows. `https://`
 	/// presents the `--connect-tls-*` identity, `unix://` speaks HTTP over a socket,
 	/// and `http://` is accepted for a loopback host only.
+	/// For `/announced` and `/fetch`, POSTs also carry valid W3C `traceparent`
+	/// and `tracestate` headers. These are client-supplied and untrusted.
 	#[usage(long = "auth-url", env = "MOQ_AUTH_URL", setting = "auth.url")]
+	// `DisplayFromStr` keeps a malformed URL out of the config file's error.
+	#[serde_as(as = "Option<DisplayFromStr>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub url: Option<Url>,
 
@@ -193,13 +197,32 @@ pub enum Error {
 	/// The relay could not build the request the server needs.
 	#[error("{0}")]
 	Request(String),
+
+	/// The grant caps a bitrate that nothing under this session's transport enforces, such
+	/// as on HTTP or a gateway without that direction's limit. Carries the grant's stats
+	/// `label` and `tier` so the refusal is attributed to the credential that asked.
+	#[error("{reason}")]
+	#[non_exhaustive]
+	Unenforced {
+		/// The refused grant's stats label.
+		label: Option<String>,
+		/// The refused grant's stats tier.
+		tier: Option<String>,
+		/// Why the cap could not be held.
+		reason: String,
+	},
 }
 
 impl From<moq_auth::Error> for Error {
 	fn from(err: moq_auth::Error) -> Self {
 		match err {
 			moq_auth::Error::Refused(refusal) => Self::Refused(refusal),
-			moq_auth::Error::UselessGrant => Self::Refused(Default::default()),
+			// A grant reaching nothing refuses the path, not the credential.
+			moq_auth::Error::UselessGrant => {
+				let mut refusal = moq_auth::Refusal::default();
+				refusal.reason = moq_auth::refusal::Reason::Forbidden;
+				Self::Refused(refusal)
+			}
 			moq_auth::Error::GrantExpired => {
 				let mut refusal = moq_auth::Refusal::default();
 				refusal.reason = moq_auth::refusal::Reason::Expired;
@@ -219,7 +242,7 @@ impl From<&Error> for http::StatusCode {
 			// A server-side problem, not a credential problem: the client may retry.
 			Error::Unavailable(_) => http::StatusCode::BAD_GATEWAY,
 			Error::Request(_) => http::StatusCode::BAD_REQUEST,
-			Error::Forbidden(_) => http::StatusCode::FORBIDDEN,
+			Error::Forbidden(_) | Error::Unenforced { .. } => http::StatusCode::FORBIDDEN,
 			Error::Refused(refusal) if refusal.reason == moq_auth::refusal::Reason::Forbidden => {
 				http::StatusCode::FORBIDDEN
 			}
@@ -237,18 +260,25 @@ impl From<Error> for http::StatusCode {
 /// The code a refused session closes with, or a refused in-band token is answered with.
 impl From<&Error> for moq_net::SessionError {
 	fn from(err: &Error) -> Self {
-		match err {
-			Error::Refused(refusal) => match refusal.reason {
-				moq_auth::refusal::Reason::Expired => Self::Expired,
-				moq_auth::refusal::Reason::Malformed => Self::MalformedAuthToken,
-				_ => Self::Unauthorized,
-			},
-			Error::Forbidden(_) => Self::Unauthorized,
-			// The status is what separates "your credential is bad" from "the auth server is
-			// down". Collapsing both into Unauthorized tells a client to stop reconnecting
-			// through an outage it could have waited out.
-			err => Self::App(http::StatusCode::from(err).as_u16()),
-		}
+		session_error(err)
+	}
+}
+
+fn session_error(err: &Error) -> moq_net::SessionError {
+	use moq_auth::refusal::Reason;
+	use moq_net::SessionError;
+	match err {
+		Error::Refused(refusal) => match refusal.reason {
+			Reason::Expired => SessionError::Expired,
+			Reason::Malformed => SessionError::MalformedAuthToken,
+			Reason::Forbidden => SessionError::Unauthorized,
+			_ => SessionError::Unauthorized,
+		},
+		Error::Forbidden(_) | Error::Unenforced { .. } => SessionError::Unauthorized,
+		// The status is what separates "your credential is bad" from "the auth server is
+		// down". Collapsing both into Unauthorized tells a client to stop reconnecting
+		// through an outage it could have waited out.
+		err => SessionError::App(http::StatusCode::from(err).as_u16()),
 	}
 }
 
@@ -349,7 +379,7 @@ impl Granted {
 /// a fixed grant. [`ended`](Self::ended) resolves when that word no longer covers
 /// the session; the holder then closes the session, and the lease with the reason.
 pub struct Lease {
-	refresh: Option<refresh::Refresh>,
+	watch: Watch,
 	source: Option<Source>,
 	consumer: lease::Consumer,
 	token: Granted,
@@ -367,6 +397,18 @@ pub struct Lease {
 	pacer: Option<Pacer>,
 	/// The caps the connection holds.
 	caps: Caps,
+}
+
+/// What [`Lease::outcome`] watches.
+enum Watch {
+	/// The connection lease alone, as for a session without in-band credentials.
+	Lease,
+	/// The connection lease asked its session to reconnect, so nothing is left to end
+	/// it but the drain.
+	Drained,
+	/// Every credential the session holds, once it answers AUTH requests itself. Boxed
+	/// so a lease without in-band credentials does not reserve its room.
+	Refresh(Box<refresh::Refresh>),
 }
 
 struct Source {
@@ -403,14 +445,18 @@ impl Lease {
 	fn from_grant(path: &str, grant: &Grant, consumer: lease::Consumer, pacer: Option<Pacer>) -> Result<Self, Error> {
 		let caps = Caps::of(grant);
 		if !Pacer::supports(pacer.as_ref(), caps) {
-			return Err(Error::Forbidden(caps::UNENFORCED.into()));
+			return Err(Error::Unenforced {
+				label: grant.label.clone(),
+				tier: grant.tier.clone(),
+				reason: caps::UNENFORCED.into(),
+			});
 		}
 		let token = Granted::new(path, grant)?;
 		if let Some(pacer @ Pacer::Gateway(_)) = &pacer {
 			pacer.pace(caps);
 		}
 		Ok(Self {
-			refresh: None,
+			watch: Watch::Lease,
 			source: None,
 			token,
 			expires: grant.deadline(),
@@ -430,7 +476,7 @@ impl Lease {
 		role: Option<moq_net::setup::Role>,
 	) -> Result<Self, moq_net::Error> {
 		let refresh = refresh::Refresh::new(&mut self, handle, requests, role)?;
-		self.refresh = Some(refresh);
+		self.watch = Watch::Refresh(Box::new(refresh));
 		Ok(self)
 	}
 
@@ -464,15 +510,15 @@ impl Lease {
 	/// The caps the connection is held to: the union of its live credentials once
 	/// [prepared](Self::preparing), which the connection applies before answering SETUP.
 	pub(crate) fn caps(&self) -> Caps {
-		match &self.refresh {
-			Some(refresh) => refresh.caps(),
-			None => self.caps,
+		match &self.watch {
+			Watch::Refresh(refresh) => refresh.caps(),
+			Watch::Lease | Watch::Drained => self.caps,
 		}
 	}
 
 	/// Ask the lease's producer to re-check now. A no-op on a fixed lease.
 	pub fn revalidate(&self) {
-		if let Some(refresh) = &self.refresh {
+		if let Watch::Refresh(refresh) = &self.watch {
 			refresh.revalidate();
 		} else {
 			self.consumer.revalidate();
@@ -493,10 +539,36 @@ impl Lease {
 	///
 	/// Once the relay answers the session's AUTH requests itself, each of
 	/// these ends only that credential's grant; the lease ends when no credential remains.
+	/// The exception is the connection lease, or the last credential left, revoked with
+	/// [`lease::Reason::Reconnect`]: it ends the lease at once, with that reason, while
+	/// attachments are still live, and [`supervise`](crate::supervise) drains the session
+	/// rather than closing it. Polled again during that drain, it watches only the other
+	/// credentials, so their revocations and expiries still apply; with none, it never resolves.
 	pub async fn ended(&mut self) -> lease::Reason {
-		if let Some(refresh) = &mut self.refresh {
-			return refresh.ended().await;
+		self.outcome().await.reason()
+	}
+
+	/// Waits for the lease to stop covering the session, as [`ended`](Self::ended)
+	/// does, and says whether the session drains for a reconnect or closes.
+	pub(crate) async fn outcome(&mut self) -> Ended {
+		match &mut self.watch {
+			Watch::Refresh(refresh) => return refresh.ended().await,
+			// The connection lease keeps its grant for the drain once it asks for a reconnect.
+			Watch::Drained => return std::future::pending().await,
+			Watch::Lease => {}
 		}
+		// A gateway's only credential is the connection lease.
+		match self.gateway_ended().await {
+			lease::Reason::Reconnect => {
+				self.watch = Watch::Drained;
+				Ended::Drain
+			}
+			reason => Ended::Close(Verdict::of(reason, &self.consumer)),
+		}
+	}
+
+	/// [`ended`](Self::ended) for a lease without in-band credentials.
+	async fn gateway_ended(&mut self) -> lease::Reason {
 		loop {
 			let expire = async {
 				match self.expires {
@@ -505,6 +577,9 @@ impl Lease {
 				}
 			};
 			tokio::select! {
+				// A queued renewal cannot revive a grant whose deadline has passed.
+				biased;
+				() = expire => return lease::Reason::Expired,
 				changed = self.consumer.changed() => match changed {
 					Ok(grant) => {
 						if let Err(reason) = still_valid(&grant) {
@@ -572,7 +647,6 @@ impl Lease {
 					},
 					Err(reason) => return reason,
 				},
-				() = expire => return lease::Reason::Expired,
 			}
 		}
 	}
@@ -586,32 +660,116 @@ impl Lease {
 	/// End the lease with the session's close classification and the totals it
 	/// moved, and learn what ended the session: that, or for a gateway the
 	/// decider's reason if it revoked first. Dropping the consumer reports zero bytes.
-	pub fn close(mut self, reason: impl Into<lease::Reason>, bytes: Bytes) -> lease::Reason {
+	pub fn close(self, reason: impl Into<lease::Reason>, bytes: Bytes) -> lease::Reason {
+		self.conclude(reason.into().into(), bytes)
+	}
+
+	/// [`Close`](Self::close) with `verdict`, so a forbidding refusal's detail reaches
+	/// the connection's `end` even when the credential it forbade was not the first.
+	pub(crate) fn conclude(mut self, verdict: Verdict, bytes: Bytes) -> lease::Reason {
 		use futures::FutureExt;
 
-		let mut reason = reason.into();
+		let Verdict { mut reason, mut detail } = verdict;
 		// A gateway has one credential, so its revocation caused the transfer to
 		// end. A refreshed session instead reports the result of its whole union,
 		// which may have ended before the supervisor saw it: its first credential
 		// may have ended with a reason a replacement outlived.
-		match &mut self.refresh {
-			None => {
+		match &mut self.watch {
+			Watch::Lease | Watch::Drained => {
+				// The lease's own end carries its own detail.
 				if let std::task::Poll::Ready(ended) = self.consumer.poll_closed(&kio::Waiter::noop()) {
-					reason = ended;
+					return self.consumer.close(ended, bytes);
 				}
-				self.consumer.close(reason, bytes)
+				Verdict::close(self.consumer, reason, detail, bytes)
 			}
-			Some(refresh) => {
+			Watch::Refresh(refresh) => {
 				// The session has closed by now, withdrawing every grant it was issued.
 				// That is the effect of `reason`, not a verdict that overrides it.
-				if let Some(ended) = refresh.ended().now_or_never()
-					&& ended != lease::Reason::Dropped
+				if let Some(ended) = refresh.ended().now_or_never().map(Ended::verdict)
+					&& ended.reason != lease::Reason::Dropped
 				{
-					reason = ended;
+					(reason, detail) = (ended.reason, ended.detail);
 				}
-				self.consumer.close(reason.clone(), bytes);
+				Verdict::close(self.consumer, reason.clone(), detail, bytes);
 				reason
 			}
+		}
+	}
+}
+
+/// How a lease stopped covering its session.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Ended {
+	/// The connection lease, or the session's last credential, was revoked with
+	/// [`lease::Reason::Reconnect`]: the session drains as a shutdown would, keeping
+	/// that credential's grant until it leaves or the drain deadline closes it. Every
+	/// other in-band credential stays enforced, withdrawn when it ends.
+	Drain,
+	/// The lease ended with this verdict and the session closes with it.
+	Close(Verdict),
+}
+
+impl Ended {
+	/// Returns the reason the lease reports, [`lease::Reason::Reconnect`] for a drain.
+	pub(crate) fn reason(self) -> lease::Reason {
+		self.verdict().reason
+	}
+
+	fn verdict(self) -> Verdict {
+		match self {
+			Self::Drain => lease::Reason::Reconnect.into(),
+			Self::Close(verdict) => verdict,
+		}
+	}
+}
+
+/// Why a credential, or the session's last one, ended, including the detail
+/// of the refusal that forbade it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Verdict {
+	pub(crate) reason: lease::Reason,
+	detail: Option<moq_auth::refusal::Detail>,
+}
+
+impl From<lease::Reason> for Verdict {
+	fn from(reason: lease::Reason) -> Self {
+		Self { reason, detail: None }
+	}
+}
+
+impl Verdict {
+	/// The verdict of `consumer`, a credential's lease that ended with `reason`.
+	fn of(reason: lease::Reason, consumer: &lease::Consumer) -> Self {
+		let detail = match reason {
+			lease::Reason::Forbidden => consumer.detail(),
+			_ => None,
+		};
+		Self { reason, detail }
+	}
+
+	/// The code an in-band credential that ended this way is revoked or answered with.
+	pub(crate) fn code(&self) -> moq_net::SessionError {
+		match self.reason {
+			lease::Reason::Expired => moq_net::SessionError::Expired,
+			_ => moq_net::SessionError::Unauthorized,
+		}
+	}
+
+	/// The failure the session closes with; see [`error`].
+	pub(crate) fn error(&self) -> moq_net::Error {
+		error(&self.reason)
+	}
+
+	/// End `consumer` with `reason`, reporting `detail` on a forbidden end.
+	fn close(
+		consumer: lease::Consumer,
+		reason: lease::Reason,
+		detail: Option<moq_auth::refusal::Detail>,
+		bytes: Bytes,
+	) -> lease::Reason {
+		match reason {
+			lease::Reason::Forbidden => consumer.forbid(detail, bytes),
+			reason => consumer.close(reason, bytes),
 		}
 	}
 }
@@ -626,13 +784,11 @@ fn join(prefixes: &Prefixes) -> String {
 		.join(",")
 }
 
-/// The session failure a lease end exposes to a client, which is also how the session's
-/// stats count it: `expired` for an expired grant, a clean close for a shutdown, and
-/// `application` for any other reason.
+/// Expiry and graceful shutdown have distinct session errors. Other lease ends deny access.
 pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
 	match reason {
 		lease::Reason::Expired => moq_net::Error::Expired,
-		lease::Reason::Shutdown => moq_net::Error::GoingAway,
+		lease::Reason::Shutdown | lease::Reason::Reconnect => moq_net::Error::GoingAway,
 		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
@@ -799,6 +955,11 @@ impl Auth {
 	}
 
 	/// A fresh `connect` request for this relay, before the transport's facts are filled in.
+	///
+	/// An embedder that accepts sessions on a transport of its own passes
+	/// [`moq_auth::Transport::Embedded`] and sets [`identity`](Request::identity) to the
+	/// peer that transport's handshake verified, which [`admit`](Self::admit) hands to
+	/// the decider unchanged.
 	pub fn request(&self, transport: moq_auth::Transport, path: impl Into<String>) -> Request {
 		let mut request = Request::new(self.node.as_ref(), transport, path);
 		request.relay = Some(RELAY.to_string());
@@ -822,6 +983,35 @@ impl Auth {
 	/// A grant that caps a bitrate is refused: nothing here holds the session to it.
 	pub async fn admit(&self, request: Request) -> Result<Lease, Error> {
 		self.admit_paced(request, None).await
+	}
+
+	/// Scope trace headers to this read and its lease, even on a shared HTTP connection.
+	pub(crate) async fn admit_http(&self, request: Request, headers: &http::HeaderMap) -> Result<Lease, Error> {
+		let mut auth = self.clone();
+		if let Decider::Server(client) = &mut auth.decider {
+			let mut parents = headers.get_all("traceparent").iter();
+			let parent = parents.next().and_then(|value| value.to_str().ok());
+			let parent = parent.filter(|_| parents.next().is_none());
+			let mut state = String::new();
+			for value in headers.get_all("tracestate").iter() {
+				let Ok(value) = value.to_str() else {
+					state.clear();
+					break;
+				};
+				let separator = usize::from(!state.is_empty());
+				if state.len() + separator + value.len() > 512 {
+					state.clear();
+					break;
+				}
+				if separator != 0 {
+					state.push(',');
+				}
+				state.push_str(value);
+			}
+			let state = (!state.is_empty()).then_some(state.as_str());
+			client.set_trace_context(parent.and_then(|parent| moq_auth::TraceContext::new(parent, state)));
+		}
+		auth.admit(request).await
 	}
 
 	/// [Admit](Self::admit) a session whose connection `pacer` holds to a capped grant.
@@ -1098,13 +1288,14 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 	out.token = request
 		.token()
 		.map(|token| moq_auth::Token::new(token.kind, token.value.clone()));
-	out.remote = request.remote_addr();
-	out.local = request.local_addr();
+	let link = request.link();
+	out.remote = link.remote;
+	out.local = link.local;
 	// Only the SNI: a WebTransport CONNECT authority or WebSocket `Host` is client-chosen
 	// without having selected a certificate, so a session without SNI reports none.
-	out.server_name = request.server_name().map(str::to_owned);
+	out.server_name = link.server_name.clone();
 	out.host = request.authority().map(str::to_owned);
-	out.alpn = request.alpn().map(str::to_owned);
+	out.alpn = link.alpn.clone();
 	out.role = request.role().and_then(role);
 	out.implementation = request.peer_implementation().map(str::to_owned);
 	out.tls = request.peer_identity().as_ref().and_then(peer);
@@ -1112,7 +1303,6 @@ pub fn request_for(auth: &Auth, request: &moq_tokio::server::Request) -> Request
 }
 
 /// Build an auth request from the path, credential, role, and implementation carried in SETUP.
-#[cfg(any(feature = "test-support", uring))]
 pub(crate) fn request_for_setup(
 	auth: &Auth,
 	setup: &moq_net::server::Handshake,
@@ -1171,6 +1361,7 @@ pub(crate) fn peer(identity: &moq_tokio::tls::PeerIdentity) -> Option<moq_auth::
 		let mut peer = moq_auth::Peer::new(identity.name().unwrap_or_else(|| fingerprint.clone()), fingerprint);
 		peer.chain = chain;
 		peer.expires = identity.expiry();
+		peer.serial = identity.serial();
 		peer.issuer = identity.issuer().unwrap_or_default();
 		peer
 	})
@@ -1299,7 +1490,7 @@ mod tests {
 	async fn embedded_admissions_end_once_every_auth_is_gone() {
 		let (auth, mut admissions) = Auth::embedded("test");
 		let clone = auth.clone();
-		let next = tokio::spawn(async move { admissions.next().await.is_none() });
+		let next = tokio::spawn(crate::task::boxed(async move { admissions.next().await.is_none() }));
 		tokio::task::yield_now().await;
 		drop(auth);
 		tokio::task::yield_now().await;
@@ -1418,7 +1609,7 @@ mod tests {
 						.unwrap()
 						.grant(lease::Consumer::fixed(grant.clone()));
 				});
-				let Err(Error::Forbidden(message)) = result else {
+				let Err(Error::Unenforced { reason: message, .. }) = result else {
 					panic!("{transport} admitted a cap it cannot enforce");
 				};
 				assert_eq!(message, caps::UNENFORCED, "{transport}");
@@ -1437,7 +1628,7 @@ mod tests {
 
 				assert!(matches!(
 					Lease::new("/room", lease::Consumer::fixed(grant)),
-					Err(Error::Forbidden(_))
+					Err(Error::Unenforced { .. })
 				));
 			}
 		}
@@ -1501,7 +1692,7 @@ mod tests {
 		grant.subscribe.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
 		assert!(matches!(
 			Lease::gateway("/room", lease::Consumer::fixed(grant.clone()), limits),
-			Err(Error::Forbidden(_))
+			Err(Error::Unenforced { .. })
 		));
 		producer.update(grant);
 		assert_eq!(lease.ended().await.to_string(), caps::UNENFORCED);

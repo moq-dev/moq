@@ -38,7 +38,7 @@ The decisions are in the [epic](/quest/m4/cade/README.md). Recommendations:
   `doc/setup/examples.md`) with redirects in `doc/worker.ts`, and every quest
   that mentions moq-boy (`grep -ril moq-boy quest doc`). The moq.dev site and
   the demo hosts consume `demo/boy` and the flake's `moq-boy`. If
-  [demos-deploy](/quest/m3/release/demos-deploy.md) is still open, update its
+  [demos-deploy](/quest/0.22.0/release/demos-deploy.md) is still open, update its
   Plan; otherwise list the site and host changes in the PR's Follow-ups for
   their repository.
 - Exercise it for real: two browser sessions on `just` in `demo/cade`, one

@@ -6,6 +6,7 @@ import { AuthSession } from "../auth_session.ts";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "../broadcast.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
+import { mint } from "../mint.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { closeUnwanted } from "../util/announce.ts";
@@ -78,6 +79,7 @@ class FakeSession {
 			consume: (path, identity) => this.consume(path, identity),
 			exclusive,
 			leave: () => {},
+			onPeerLeaving: () => () => {},
 			auth: new AuthSession({ peerGrant: { publish: new Path.Prefixes(), subscribe: new Path.Prefixes() } }),
 		});
 		this.closed = new Promise((resolve) => {
@@ -85,8 +87,8 @@ class FakeSession {
 		});
 	}
 
-	routes(scope: Path.Valid = Path.empty(), options?: Announce.RouteOptions): Announce.Routes {
-		const stream = new Announce.Producer();
+	wireRoutes(scope: Path.Valid = Path.empty(), options?: Announce.RouteOptions): Announce.WireRoutes {
+		const stream = new Announce.Producer(options);
 		this.requests.push({
 			scope,
 			hidden: options?.hidden,
@@ -150,7 +152,7 @@ function start(stream: Announce.Producer, prefix: string, route: WireRoute = Wir
 }
 
 /** Every event an origin announcement stream yields, as `kind prefix`. */
-function record(stream: Announce.Routes): string[] {
+function record(stream: Announce.WireRoutes): string[] {
 	const events: string[] = [];
 	void (async () => {
 		for await (const event of stream) events.push(`${event.kind} ${event.prefix}`);
@@ -186,7 +188,7 @@ test("the origin holds each identity's claim at a prefix", async () => {
 	forwardAnnounced(session.session, origin);
 	const a = Identity.parse("a");
 	const b = Identity.parse("b");
-	const watch = origin.routes(Path.from("pool"));
+	const watch = origin.wireRoutes(Path.from("pool"));
 	await settle();
 	expect(session.requests[0]).toMatchObject({ claims: true });
 	start(session.stream("pool"), "pool", { ...WireRoute.default, identity: a, claimed: true });
@@ -212,6 +214,33 @@ test("the origin holds each identity's claim at a prefix", async () => {
 	origin.close();
 });
 
+test.each([
+	["same text", "pool/a", mint("x"), "pool/a", Identity.parse("x")],
+	["embedded NUL", "pool/a", Identity.parse("b\0x"), "pool/a\0b", Identity.parse("x")],
+] as const)("a claim survives withdrawal of a distinct claim with %s", async (_, first, a, second, b) => {
+	const origin = new OriginProducer();
+	const session = new FakeSession();
+	forwardAnnounced(session.session, origin);
+	const watch = origin.wireRoutes(Path.from("pool"));
+	await settle();
+	const stream = session.stream("pool");
+	const route = { ...WireRoute.default, identity: a, claimed: true };
+	start(stream, first, route);
+	start(stream, second, { ...route, identity: b });
+	stream.synced();
+	await settle();
+	stream.append({ prefix: Path.from(first), kind: "end", route });
+	await settle();
+	const request = origin.request(Path.from(second), { identity: b });
+	await settle();
+	expect(request.active.peek()?.identity).toBe(b);
+	expect(session.pins).toEqual([b]);
+	request.close();
+	watch.close();
+	session.die();
+	origin.close();
+});
+
 // A route handed to another request's report of another identity restarts, so its requests
 // consume that identity rather than the one the first report named.
 test("a route handed over to another identity consumes that identity", async () => {
@@ -220,11 +249,11 @@ test("a route handed over to another identity consumes that identity", async () 
 	forwardAnnounced(session.session, origin);
 	const a = Identity.parse("a");
 	const b = Identity.parse("b");
-	const narrow = origin.routes(Path.from("a/b"));
+	const narrow = origin.wireRoutes(Path.from("a/b"));
 	await settle();
 	start(session.stream("a/b"), "a/b/x", { ...WireRoute.default, identity: a, epoch: 0n });
 	session.stream("a/b").synced();
-	const broad = origin.routes(Path.from("a"));
+	const broad = origin.wireRoutes(Path.from("a"));
 	await settle();
 	start(session.stream("a"), "a/b/x", { ...WireRoute.default, identity: b, epoch: 0n });
 	session.stream("a").synced();
@@ -271,7 +300,7 @@ test("a watch opens its request, and the request closes once the linger expires"
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
 
-	const watch = origin.routes(Path.from("room"));
+	const watch = origin.wireRoutes(Path.from("room"));
 	await settle();
 	expect(session.requests.map(({ scope, hidden }) => ({ scope, hidden }))).toEqual([{ scope: "room", hidden: true }]);
 
@@ -280,7 +309,7 @@ test("a watch opens its request, and the request closes once the linger expires"
 	await advance(LINGER - 1);
 	expect(session.open()).toEqual(["room"]);
 
-	const again = origin.routes(Path.from("room"));
+	const again = origin.wireRoutes(Path.from("room"));
 	await advance(LINGER);
 	expect(session.open()).toEqual(["room"]);
 	expect(session.requests.length).toBe(1);
@@ -300,15 +329,15 @@ test("a watch arriving as the linger expires opens a fresh request", async () =>
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
 
-	const watch = origin.routes(Path.from("room"));
+	const watch = origin.wireRoutes(Path.from("room"));
 	await settle();
 	watch.close();
 	await settle();
 
 	// The expiry closes the old request, and the next watch lands before its stream winds down.
-	let again: Announce.Routes | undefined;
+	let again: Announce.WireRoutes | undefined;
 	session.onClose = () => {
-		again ??= origin.routes(Path.from("room"));
+		again ??= origin.wireRoutes(Path.from("room"));
 	};
 	await advance(LINGER);
 	expect(again).toBeDefined();
@@ -367,6 +396,9 @@ test("a follower is a watch on its path", async () => {
 
 	start(session.stream("room/alice"), "room/alice");
 	await settle();
+	expect(request.active.peek()).toBeUndefined();
+	session.stream("room/alice").synced();
+	await settle();
 	expect(request.active.peek()).toBeDefined();
 
 	request.close();
@@ -382,8 +414,8 @@ test("a narrower watch rides an open broader request and keeps it open", async (
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
 
-	const broad = origin.routes(Path.from("a"));
-	const narrow = origin.routes(Path.from("a/b"));
+	const broad = origin.wireRoutes(Path.from("a"));
+	const narrow = origin.wireRoutes(Path.from("a/b"));
 	const events = record(narrow);
 	await settle();
 	expect(session.open()).toEqual(["a"]);
@@ -416,14 +448,14 @@ test("a narrower request stays open until the broader one covering it goes", asy
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
 
-	const narrow = origin.routes(Path.from("a/b"));
+	const narrow = origin.wireRoutes(Path.from("a/b"));
 	await settle();
 	start(session.stream("a/b"), "a/b/x");
 	await settle();
 
 	// A broader watch opens its own request, which has yet to answer when the narrower watch
 	// leaves. The narrower request stays open, so the route never retracts.
-	const broad = origin.routes(Path.from("a"));
+	const broad = origin.wireRoutes(Path.from("a"));
 	const events = record(broad);
 	await settle();
 	narrow.close();
@@ -448,8 +480,8 @@ test("an exclusive session closes every request beneath a broader one before it 
 	const session = new FakeSession({ exclusive: true });
 	forwardAnnounced(session.session, origin);
 
-	const narrow = origin.routes(Path.from("a/b"));
-	const lingering = origin.routes(Path.from("a/c"));
+	const narrow = origin.wireRoutes(Path.from("a/b"));
+	const lingering = origin.wireRoutes(Path.from("a/c"));
 	await settle();
 	start(session.stream("a/b"), "a/b/x");
 	lingering.close();
@@ -458,7 +490,7 @@ test("an exclusive session closes every request beneath a broader one before it 
 
 	// Watched or lingering, each narrower request closes for the broader one, on purpose: the
 	// session stays discovering, and the route returns once the broader request reports it.
-	const broad = origin.routes(Path.from("a"));
+	const broad = origin.wireRoutes(Path.from("a"));
 	const events = record(broad);
 	await settle();
 	expect(session.open()).toEqual(["a"]);
@@ -492,11 +524,11 @@ for (const [name, identities] of [
 		const session = new FakeSession();
 		forwardAnnounced(session.session, origin);
 
-		const narrow = origin.routes(Path.from("a/b"));
+		const narrow = origin.wireRoutes(Path.from("a/b"));
 		await settle();
 		start(session.stream("a/b"), "a/b/x", { ...WireRoute.default, identity: identities[0] });
 		await settle();
-		const broad = origin.routes(Path.from("a"));
+		const broad = origin.wireRoutes(Path.from("a"));
 		const events = record(broad);
 		await settle();
 		start(session.stream("a"), "a/b/x", { ...WireRoute.default, identity: identities[1] });
@@ -521,8 +553,8 @@ test("a reconnect re-opens every live watch and skips a lingering one", async ()
 	const first = new FakeSession();
 	forwardAnnounced(first.session, origin);
 
-	const kept = origin.routes(Path.from("kept"));
-	const dropped = origin.routes(Path.from("dropped"));
+	const kept = origin.wireRoutes(Path.from("kept"));
+	const dropped = origin.wireRoutes(Path.from("dropped"));
 	await settle();
 	expect(first.open()).toEqual(["kept", "dropped"]);
 
@@ -566,7 +598,7 @@ test("a refused announce request downgrades the session once, and later watches 
 	expect(plain.active.peek()).toBeDefined();
 	expect(session.consumes(path)).toBe(1);
 
-	const later = origin.routes(Path.from("other"));
+	const later = origin.wireRoutes(Path.from("other"));
 	await settle();
 	expect(session.requests.length).toBe(1);
 
@@ -586,6 +618,7 @@ test("a discovery failure under a live session retracts what it fed and answers 
 	const watched = origin.follow(path);
 	await settle();
 	start(session.stream("room"), "room");
+	session.stream("room").synced();
 	await settle();
 	expect(wireOf(origin).routes(path)).toBe(true);
 	expect(watched.active.peek()).toBeDefined();
@@ -619,7 +652,7 @@ test("a session dying does not downgrade discovery for the next one", async () =
 	const origin = new OriginProducer();
 	const first = new FakeSession();
 	forwardAnnounced(first.session, origin);
-	const watch = origin.routes();
+	const watch = origin.wireRoutes();
 	await settle();
 	expect(origin.discovery.peek()).toBe(true);
 
@@ -646,7 +679,7 @@ test("a request replaced across one coalesced wakeup still gets answered", async
 
 	forwardAnnounced(session.session, origin);
 	// Refusing discovery downgrades the session, so plain requests take its blind answers.
-	const listing = origin.routes(path);
+	const listing = origin.wireRoutes(path);
 	await settle();
 	session.stream("wanted").close(new Error("namespace rejected"));
 	await settle();
@@ -680,15 +713,15 @@ test("a scoped origin narrows a root watch to its prefixes", async () => {
 	const session = new FakeSession();
 	forwardAnnounced(session.session, scoped);
 
-	const all = origin.routes();
+	const all = origin.wireRoutes();
 	await settle();
 	expect(session.open()).toEqual(["other", "room"]);
 	all.close();
 
 	// A watch inside a prefix rides the prefix's open request, and one outside the scope asks
 	// for nothing.
-	let inside = origin.routes(Path.from("room/alice/chat"));
-	const outside = origin.routes(Path.from("elsewhere"));
+	let inside = origin.wireRoutes(Path.from("room/alice/chat"));
+	const outside = origin.wireRoutes(Path.from("elsewhere"));
 	await advance(LINGER);
 	expect(session.open()).toEqual(["room"]);
 
@@ -696,7 +729,7 @@ test("a scoped origin narrows a root watch to its prefixes", async () => {
 	inside.close();
 	await advance(LINGER);
 	expect(session.open()).toEqual([]);
-	inside = origin.routes(Path.from("room/alice/chat"));
+	inside = origin.wireRoutes(Path.from("room/alice/chat"));
 	await settle();
 	expect(session.open()).toEqual(["room/alice/chat"]);
 
@@ -712,7 +745,7 @@ test("a scoped session filters discovered routes and requests under its root", a
 	const session = new FakeSession();
 	forwardAnnounced(session.session, scoped);
 
-	const all = origin.routes();
+	const all = origin.wireRoutes();
 	const events = record(all);
 	await settle();
 	// Session-relative: the scope's root is the session's, and it asks for each prefix.
@@ -724,9 +757,13 @@ test("a scoped session filters discovered routes and requests under its root", a
 	const denied = origin.request(Path.from("tenant/room/bob/video"));
 	await settle();
 	expect(events).toEqual(["start tenant/room/alice/chat", "start tenant/room/bob/chat"]);
+	expect(session.consumes(Path.from("room/bob/chat"))).toBe(0);
+	session.stream("room/bob/chat").synced();
+	await settle();
 	expect(session.consumes(Path.from("room/bob/chat"))).toBe(1);
 	expect(session.consumes(Path.from("room/bob/video"))).toBe(0);
 
+	session.stream("room/alice/chat").synced();
 	const routed = origin.request(Path.from("tenant/room/alice/chat"));
 	await settle();
 	expect(session.consumes(Path.from("room/alice/chat"))).toBe(1);
@@ -745,8 +782,8 @@ test("one failed request leaves the other routes live until the session ends", a
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
 
-	const a = origin.routes(Path.from("a"));
-	const b = origin.routes(Path.from("b"));
+	const a = origin.wireRoutes(Path.from("a"));
+	const b = origin.wireRoutes(Path.from("b"));
 	await settle();
 	start(session.stream("a"), "a");
 	start(session.stream("b"), "b");
@@ -774,7 +811,7 @@ test("an origin watcher syncs with the session's initial set, not before", async
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
 
-	const watch = origin.routes(Path.from("room"));
+	const watch = origin.wireRoutes(Path.from("room"));
 	const events = record(watch);
 	await settle();
 	expect(watch.synced.peek()).toBe(false);
@@ -800,7 +837,7 @@ test("a session ending before its initial set lands stops holding the watcher", 
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
 
-	const watch = origin.routes();
+	const watch = origin.wireRoutes();
 	record(watch);
 	await settle();
 	expect(watch.synced.peek()).toBe(false);
@@ -819,7 +856,7 @@ test("a request synced as it opens releases the watcher", async () => {
 	session.syncedAtOnce = true;
 	forwardAnnounced(session.session, origin);
 
-	const watch = origin.routes();
+	const watch = origin.wireRoutes();
 	record(watch);
 	await settle();
 	expect(session.requests).toHaveLength(1);
@@ -846,6 +883,44 @@ test("a scoped session refuses blind requests outside its allowed paths", async 
 	expect(session.consumes(Path.from("room/bob/video"))).toBe(0);
 	allowed.close();
 	denied.close();
+	session.die();
+	origin.close();
+});
+
+// A session that starts draining re-ranks every claim it carries at once. The forwarder applies
+// that burst as one change, so a follower stays on the cheaper identity rather than moving to the
+// dearer one while only the cheaper has drained.
+test("a burst draining every claim at a path never moves its follower", async () => {
+	const origin = new OriginProducer();
+	const session = new FakeSession();
+	forwardAnnounced(session.session, origin);
+	const path = Path.from("room");
+	const request = origin.follow(path);
+	await settle();
+	const stream = session.stream("room");
+	const claim = (identity: Identity.Valid, cost: bigint, draining: boolean) =>
+		WireRoute.normalize({ identity, cost, claimed: true, draining: draining || undefined });
+	const [cheap, dear] = [mint("cheap"), mint("dear")];
+	stream.append({ prefix: path, kind: "start", route: claim(cheap, 1n, false) });
+	stream.append({ prefix: path, kind: "start", route: claim(dear, 5n, false) });
+	stream.synced();
+	await settle();
+	const first = request.active.peek();
+	expect(first).toBeDefined();
+	const seen: unknown[] = [];
+	const stop = request.active.subscribe((active) => seen.push(active));
+
+	stream.append({ prefix: path, kind: "update", route: claim(cheap, 1n, true) });
+	stream.append({ prefix: path, kind: "update", route: claim(dear, 5n, true) });
+	await settle();
+	stream.append({ prefix: path, kind: "update", route: claim(dear, 5n, false) });
+	stream.append({ prefix: path, kind: "update", route: claim(cheap, 1n, false) });
+	await settle();
+	stop();
+	expect(seen).toEqual([]);
+	expect(request.active.peek()).toBe(first);
+
+	request.close();
 	session.die();
 	origin.close();
 });

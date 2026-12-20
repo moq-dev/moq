@@ -20,9 +20,9 @@ fn raw_frame(frame: moq_net::frame::Frame) -> MoqFrame {
 /// where it starts, and how late it may fall.
 ///
 /// [`moq_subscription_defaults`] carries moq-net's default: no `min` and a zero `max`. Uniffi
-/// can't default a duration, so Kotlin and Swift name both fields, the Python, Go, and Dart
-/// wrappers leave an omitted `min` unstated and default an omitted `max` to zero, and a bare C or
-/// C++ record leaves both unset.
+/// can't default a duration, so Kotlin and Swift name both fields, the Python and Go wrappers
+/// leave an omitted `min` unstated and default an omitted `max` to zero, and a bare C or C++
+/// record leaves both unset.
 #[derive(Clone, Copy, Debug, uniffi::Record)]
 pub struct MoqDelay {
 	/// The target latency: the playout or jitter-buffer delay held behind the live edge, or null
@@ -38,7 +38,9 @@ pub struct MoqDelay {
 	/// How far a non-latest group may fall behind the live edge before it is skipped, and how
 	/// far newer media may run past a missing group before it is given up, or null for no
 	/// subscriber limit, leaving the publisher's max age alone to bound it. `0` skips immediately;
-	/// a larger value tolerates that much reordering. It bounds lateness only, never the start.
+	/// a larger value tolerates that much reordering. With no range start and no `min`,
+	/// the subscription starts this far behind live, or at the oldest cached group if `max`
+	/// is also null.
 	///
 	/// Each live join carries it as its [`Start::Live`](moq_net::track::Start::Live) `max`, and
 	/// any local buffering, such as [`MoqMediaTrackConsumer`]'s jitter buffer, applies it too. A
@@ -75,6 +77,8 @@ pub struct MoqSubscription {
 	/// The spans of the track to deliver, or null for one range with no start, which `delay`
 	/// places: a live join `delay.min` behind the live edge, or everything `delay.max` still
 	/// considers fresh when `delay.min` is unstated. An empty list asks for nothing.
+	/// With null ranges, media readers request buffered or historical groups oldest first,
+	/// including decoder warmup. Live-edge joins and ordinary tracks default to newest first.
 	///
 	/// A request to the publisher, aggregated across every subscriber, and this
 	/// subscription's read filter: it reads only the groups its own ranges cover.
@@ -519,7 +523,7 @@ fn map_fetch_mux_error(err: moq_mux::Error) -> MoqError {
 
 pub(crate) fn map_fetch_error(err: moq_net::Error) -> MoqError {
 	match err {
-		moq_net::Error::Stream(moq_net::StreamError::NotFound) => MoqError::NotFound,
+		moq_net::Error::Stream(moq_net::StreamError::NotFound | moq_net::StreamError::Skip) => MoqError::NotFound,
 		moq_net::Error::Stream(moq_net::StreamError::NotSupported) | moq_net::Error::Version => MoqError::Unsupported,
 		err => err.into(),
 	}
@@ -556,6 +560,9 @@ struct OrderedCursor {
 
 struct TrackInner {
 	track: Cursor,
+	/// Held beside the cursor so [`MoqTrackConsumer::cancel`] releases both: a `Control` keeps
+	/// the subscription's ranges and priority in the track's demand while it lives.
+	control: moq_net::track::Control,
 }
 
 impl TrackInner {
@@ -660,7 +667,6 @@ impl TrackInner {
 pub struct MoqTrackConsumer {
 	/// Reads poll in place without holding a lock across a wait.
 	reads: Polled<TrackInner>,
-	pub(crate) control: moq_net::track::Control,
 	info: moq_net::track::Info,
 	/// The owner whose panic ends this track's reads, handed to every group and reader taken from it.
 	driver: Background,
@@ -673,9 +679,9 @@ impl MoqTrackConsumer {
 		Self {
 			reads: Polled::new(TrackInner {
 				track: Cursor::Uncommitted(track),
+				control,
 			})
 			.supervised(driver.clone()),
-			control,
 			info,
 			driver,
 		}
@@ -704,6 +710,23 @@ impl MoqTrackConsumer {
 
 	fn group(&self, group: Option<moq_net::group::Consumer>) -> Option<Arc<MoqGroupConsumer>> {
 		group.map(|group| Arc::new(MoqGroupConsumer::new(group, self.driver.clone())))
+	}
+
+	/// The preferences control, or [`MoqError::Cancelled`] once the subscription is released.
+	pub(crate) fn control(&self) -> Result<moq_net::track::Control, MoqError> {
+		self.reads
+			.peek(|inner| inner.control.clone())
+			.ok_or(MoqError::Cancelled)
+	}
+}
+
+/// Apply `subscription` through `control`, ignoring a track that already ended.
+fn update(control: &moq_net::track::Control, subscription: MoqSubscription) -> Result<(), MoqError> {
+	let (subscription, delay) = subscription.resolve()?;
+	let subscription = delay.update(&control.subscription(), subscription);
+	match control.update(subscription) {
+		Ok(()) | Err(moq_net::Error::Closed) => Ok(()),
+		Err(err) => Err(err.into()),
 	}
 }
 
@@ -766,15 +789,9 @@ impl MoqTrackConsumer {
 	///
 	/// Silently ignored if the track already ended; the update is meaningless at
 	/// that point. Errors on a range time the track can't serve, leaving the
-	/// preferences as they were.
+	/// preferences as they were, and with [`MoqError::Cancelled`] after [`Self::cancel`].
 	pub fn update(&self, subscription: MoqSubscription) -> Result<(), MoqError> {
-		let (subscription, delay) = subscription.resolve()?;
-		let subscription = delay.update(&self.control.subscription(), subscription);
-		match self.control.update(subscription) {
-			Ok(()) | Err(moq_net::Error::Closed) => {}
-			Err(err) => return Err(err.into()),
-		}
-		Ok(())
+		update(&self.control()?, subscription)
 	}
 
 	/// Ask the publisher for a group starting after the newest one this node holds, judged by
@@ -788,9 +805,13 @@ impl MoqTrackConsumer {
 	/// withdraws its request. It returns at once when there is nothing to send: a track that
 	/// does not refresh, a ratio the newest group is under, a track with no group yet, or a
 	/// request already sent. It also returns when a newer group lands first. The new group
-	/// arrives through the normal reads, such as [`Self::next_group`].
+	/// arrives through the normal reads, such as [`Self::next_group`]. Errors with
+	/// [`MoqError::Cancelled`] after [`Self::cancel`].
 	pub async fn refresh(&self) -> Result<(), MoqError> {
-		crate::ffi::run(self.control.refresh()).await
+		// Asked outside the state lock, since asking may wake a local publisher inline. The request
+		// owns no preferences, so dropping the clone leaves none of the track's demand past a cancel.
+		let refreshing = self.control()?.refresh();
+		crate::ffi::run(refreshing).await
 	}
 
 	/// Cancel all current and future reads.
@@ -865,8 +886,8 @@ impl MoqGroupConsumer {
 /// A metadata subscription: a track's groups, each frame as its header alone.
 #[derive(uniffi::Object)]
 pub struct MoqMetaConsumer {
-	reads: Polled<moq_net::meta::Subscriber>,
-	control: moq_net::track::Control,
+	/// The subscriber and its preferences control, released together by [`Self::cancel`].
+	reads: Polled<(moq_net::meta::Subscriber, moq_net::track::Control)>,
 	info: moq_net::track::Info,
 	driver: Background,
 }
@@ -876,8 +897,7 @@ impl MoqMetaConsumer {
 		let control = track.control();
 		let info = track.info().clone();
 		Self {
-			reads: Polled::new(track).supervised(driver.clone()),
-			control,
+			reads: Polled::new((track, control)).supervised(driver.clone()),
 			info,
 			driver,
 		}
@@ -891,7 +911,7 @@ impl MoqMetaConsumer {
 	pub async fn recv_group(&self) -> Result<Option<Arc<MoqMetaGroup>>, MoqError> {
 		let group = self
 			.reads
-			.wait(|track, waiter| Poll::Ready(Ok(ready!(track.poll_recv_group(waiter))?)))
+			.wait(|(track, _), waiter| Poll::Ready(Ok(ready!(track.poll_recv_group(waiter))?)))
 			.await?;
 		Ok(group.map(|group| Arc::new(MoqMetaGroup::new(group, self.driver.clone()))))
 	}
@@ -903,13 +923,11 @@ impl MoqMetaConsumer {
 
 	/// Change this subscriber's delivery preferences, as [`MoqTrackConsumer::update`] does.
 	pub fn update(&self, subscription: MoqSubscription) -> Result<(), MoqError> {
-		let (subscription, delay) = subscription.resolve()?;
-		let subscription = delay.update(&self.control.subscription(), subscription);
-		match self.control.update(subscription) {
-			Ok(()) | Err(moq_net::Error::Closed) => {}
-			Err(err) => return Err(err.into()),
-		}
-		Ok(())
+		let control = self
+			.reads
+			.peek(|(_, control)| control.clone())
+			.ok_or(MoqError::Cancelled)?;
+		update(&control, subscription)
 	}
 
 	/// Cancel all current and future reads.

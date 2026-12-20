@@ -3,8 +3,10 @@ import { type Dispose, type GetPromise, type Getter, Once, race, Signal } from "
 import * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
 import type { AuthSession } from "../auth_session.ts";
+import { changes, members } from "../auth_tally.ts";
 import * as broadcast from "../broadcast.ts";
 import type { Goaway } from "../connection/goaway.ts";
+import { draining, type Liveness } from "../connection/liveness.ts";
 import { BroadcastCache } from "../consume.ts";
 import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
@@ -22,10 +24,10 @@ import {
 	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
-import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
+import { askedAlone, type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
-import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
-import { dropHole, finalKey, hiddenBelow, hooks } from "../internal.ts";
+import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute, withDraining } from "../hop.ts";
+import { dropHole, finalKey, hiddenBelow, hooks, runGaps } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
@@ -46,7 +48,7 @@ import { wireOf } from "../wire.ts";
 import { DuplicateTrackAlias, RetiredTrackAlias, TrackAliases } from "./aliases.ts";
 import * as Cluster from "./cluster.ts";
 import { ObjectDatagram } from "./datagram.ts";
-import { requestReason, SubscribeRefused } from "./error.ts";
+import { requestReason, SubscribeRefused, tokenRefusal } from "./error.ts";
 import { Fetch, FetchHeader, FetchOk } from "./fetch.ts";
 import { isDraft20 } from "./filter.ts";
 import { Join } from "./join.ts";
@@ -73,7 +75,7 @@ import { type Framed, malformed, RequestStream, refuseReserved, refuseUpdate } f
 import type { Session } from "./session.ts";
 import { joinFilter, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe.ts";
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
-import { MalformedAuthToken } from "./token.ts";
+import { MalformedAuthToken, tokenIntoRequest } from "./token.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
 import { isDraft23 } from "./version.ts";
 
@@ -249,11 +251,11 @@ export class Subscriber {
 	// Whether the peer understands the HIDDEN parameter (MoQ Hidden).
 	#hidden: boolean;
 
-	// Whether a SUBSCRIBE_NAMESPACE's REQUEST_OK counts the NAMESPACEs that follow it (MoQ Active Count).
-	#activeCount: boolean;
-
-	// Settles when the peer sends GOAWAY, ranking this session's routes last.
-	#goaway?: GetPromise<Goaway>;
+	// Whether this session's routes rank last: the peer sent a GOAWAY or went stale.
+	#draining: Getter<boolean>;
+	// The drain state every route through this session carries: what a route announced anew
+	// takes and what a change is compared against, so a flip between the two never strands one.
+	#drain: boolean;
 	// Our grant: a subscription it stops covering is cancelled. Undefined until
 	// the peer answers, which allows everything.
 	#grant?: Getter<Grant | undefined>;
@@ -271,8 +273,8 @@ export class Subscriber {
 		quic,
 		cluster,
 		hidden = false,
-		activeCount = false,
 		goaway,
+		liveness,
 		grant,
 		auth,
 		limits = LIMITS,
@@ -286,10 +288,10 @@ export class Subscriber {
 		cluster?: Cluster.Hops;
 		/** Whether the peer understands the HIDDEN parameter (MoQ Hidden). */
 		hidden?: boolean;
-		/** Whether both SETUPs declared MoQ Active Count. */
-		activeCount?: boolean;
-		/** Settles when the peer sends GOAWAY. */
+		/** Settles when the peer sends GOAWAY, which ranks this session's routes last. */
 		goaway?: GetPromise<Goaway>;
+		/** The peer's liveness, on a transport that probes it: stale ranks routes last until heard. */
+		liveness?: Getter<Liveness>;
 		/** The union of our tokens' grants, which bounds what we subscribe to. */
 		grant?: Getter<Grant | undefined>;
 		auth?: AuthSession;
@@ -304,30 +306,32 @@ export class Subscriber {
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
 		this.#hidden = hidden;
-		this.#activeCount = activeCount;
-		this.#goaway = goaway;
 		this.#grant = grant;
 		this.#auth = auth;
-		// A draining peer usually stops publishing namespaces, so rank its routes last from the
-		// signal itself. Waiting for another message would leave the route primary until close.
-		void goaway?.then(() => this.#drainAnnounced());
+		// A draining peer usually stops publishing namespaces, and a stale one says nothing, so
+		// rank its routes last from the session's state itself, and restore them once a stale
+		// peer is heard. Waiting for another message would leave the route primary until close.
+		// Requests keep opening here until a replacement session's route outranks this one,
+		// deliberately past draft-22 section 9.2's SHOULD NOT: refusing them would fail
+		// requests that land before the replacement is up.
+		this.#draining = draining(goaway, liveness);
+		this.#drain = this.#draining.peek();
+		// Let go once the session ends: a caller may hold its `liveness` long after.
+		const stop = this.#draining.subscribe(() => this.#redrain());
+		void quic?.closed.then(stop, stop);
 	}
 
-	// Whether the peer has sent GOAWAY. Requests keep opening here until a replacement
-	// session's route outranks this one, deliberately past draft-22 section 9.2's SHOULD
-	// NOT: refusing them would fail requests that land before the replacement is up.
-	#goingAway(): boolean {
-		return this.#goaway?.peek() !== undefined;
-	}
-
-	// A route ranks below every available one, at its real cost, once the peer has asked us to leave.
+	// A route ranks below every available one, at its real cost, while this session drains.
+	// moq-transport carries no drain of its own, so it drains exactly while the session does.
 	#drained(route: WireRoute): WireRoute {
-		if (!this.#goingAway() || route.draining) return route;
-		return { ...route, draining: true };
+		return withDraining(route, this.#drain);
 	}
 
-	// Rank every live advertisement last. Idempotent, since the signal stays set.
-	#drainAnnounced(): void {
+	// Re-rank every live advertisement once the session's drain state moved.
+	#redrain(): void {
+		const drain = this.#draining.peek();
+		if (drain === this.#drain) return;
+		this.#drain = drain;
 		for (const [path, info] of this.#announced) {
 			this.#settleAnnounce(path, info);
 		}
@@ -335,8 +339,7 @@ export class Subscriber {
 
 	// Whether our grant no longer lets us subscribe to `broadcast`. No grant yet allows it.
 	#denied(broadcast: Path.Valid): boolean {
-		const grant = this.#grant?.peek();
-		return grant !== undefined && !grant.subscribe.matches(broadcast);
+		return members(this.#grant, "subscribe")?.matches(broadcast) === false;
 	}
 
 	/**
@@ -379,7 +382,7 @@ export class Subscriber {
 	 * The request goes out once every overlapping request already closed here is off the
 	 * wire, so a peer that refuses overlapping requests never sees this one beside them.
 	 */
-	routes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.Routes {
+	wireRoutes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.WireRoutes {
 		// Refuse a prefix no request can carry before any reader registers for it.
 		Path.Prefix.parse(prefix);
 		Path.encode(prefix);
@@ -435,8 +438,9 @@ export class Subscriber {
 		}
 		// moq-transport carries no identity, so each namespace the peer advertises anew is a
 		// stream of its own, even one it advertised before on this session.
-		route = this.#drained({ ...route, identity: Mint.fresh(), epoch: 0n });
-		const entry: Announced = { adverts: [{ id, route }], route };
+		route = { ...route, identity: Mint.fresh(), epoch: 0n };
+		const entry: Announced = { adverts: [{ id, route }], route: this.#drained(route) };
+		route = entry.route;
 		this.#announced.set(path, entry);
 		this.#consumes.announce(path, entry, route);
 
@@ -584,7 +588,8 @@ export class Subscriber {
 			const request = await deadline.wait(RequestStream.open(this.#session, deadline, { quic: this.#quic }));
 
 			const run = async () => {
-				const msg = new SubscribeNamespace({ namespace: prefix, requestId, hidden });
+				const token = this.#credential();
+				const msg = new SubscribeNamespace({ namespace: prefix, requestId, hidden, token });
 				await Message.write(request.writer, SubscribeNamespace.id, msg, version);
 				console.debug(`subscribe_namespace written: requestId=${requestId}`);
 
@@ -610,19 +615,13 @@ export class Subscriber {
 					if (framed === undefined) throw new Error("namespace stream ended before its response");
 					if (framed.type === RequestOk.id) {
 						const ok = await RequestOk.decode(framed.reader, version);
-						// A count the negotiation did not promise, or a missing one it did, is
-						// the peer breaking the extension. Without it, the answer is the best
-						// boundary there is.
-						const count = ok.parameters.activeCount;
-						if (this.#activeCount !== (count !== undefined)) {
-							throw new ProtocolViolation("ACTIVE_COUNT does not match the negotiation");
-						}
-						return count ?? 0;
+						// Without a count, the answer is the best boundary there is.
+						return ok.parameters.activeCount ?? 0;
 					}
 					// A well-formed refusal already ended the request, so end ours cleanly before
 					// failing it. Anything else leaves the stream for the reset.
 					if (framed.type === RequestError.id) {
-						await RequestError.decode(framed.reader, version);
+						this.#refused(token, await RequestError.decode(framed.reader, version));
 						request.close();
 					}
 					throw new Error(`SubscribeNamespace rejected: typeId=0x${framed.type.toString(16)}`);
@@ -634,6 +633,7 @@ export class Subscriber {
 					return;
 				}
 				let initial = answered;
+				const renewals = this.#renewNamespace(request, token);
 
 				// Loop reading Namespace/NamespaceDone entries
 				const readLoop = (async () => {
@@ -643,17 +643,13 @@ export class Subscriber {
 						const framed = await request.next();
 						// Ending: `end` drains the rest.
 						if (released) break;
+						// The peer ended it, so what arrived is all it will report.
 						if (framed === undefined) {
-							if (initial > 0)
-								throw new ProtocolViolation("namespace stream ended inside the initial set");
+							announced.synced();
 							break;
 						}
 						const msgType = framed.type;
 
-						// The counted initial set is NAMESPACEs only, so anything else cuts it short.
-						if (initial > 0 && msgType !== SubscribeNamespaceEntry.id) {
-							throw new ProtocolViolation(`message 0x${msgType.toString(16)} inside the initial set`);
-						}
 						if (msgType === SubscribeNamespaceEntry.id) {
 							const entry = await SubscribeNamespaceEntry.decode(framed.reader, version, {
 								cluster: Cluster.negotiated(this.#cluster),
@@ -699,6 +695,12 @@ export class Subscriber {
 							const held = live.get(path);
 							live.delete(path);
 							if (held?.id !== undefined) this.#detachAnnounce(path, held.id, true);
+						} else if ((msgType === RequestOk.id || msgType === RequestError.id) && renewals.owed() > 0) {
+							// The answer to a renewal. A refused one leaves the request to the peer,
+							// which ends it once the credential it holds lapses.
+							if (msgType === RequestOk.id) await RequestOk.decode(framed.reader, version);
+							else this.#refused(renewals.token(), await RequestError.decode(framed.reader, version));
+							renewals.answered();
 						} else {
 							throw new Error(
 								`unexpected message on subscribe_namespace stream: 0x${msgType.toString(16)}`,
@@ -717,7 +719,11 @@ export class Subscriber {
 				readLoop.catch((err: unknown) => request.abort(err));
 
 				// Wait for either the read loop or the announced to close
-				await race([readLoop, announced.closed]);
+				try {
+					await race([readLoop, announced.closed]);
+				} finally {
+					renewals.stop();
+				}
 				await end(readLoop);
 			};
 			await request.serve(run());
@@ -735,6 +741,71 @@ export class Subscriber {
 		}
 	}
 
+	// Namespace admission and live renewals are local. Older relays can forward an
+	// upstream token error on SUBSCRIBE, FETCH or TRACK_STATUS.
+	#refused(token: Uint8Array | undefined, err: RequestError) {
+		const code = tokenRefusal(err.errorCode);
+		if (token && code !== undefined) this.#auth?.refusedCarried(token, SessionCode[code]);
+	}
+
+	/** The session credential a new request carries, if any. */
+	#credential(): Uint8Array | undefined {
+		return this.#auth?.sessionCredential.peek();
+	}
+
+	/**
+	 * Renew a SUBSCRIBE_NAMESPACE that went out carrying `held` with REQUEST_UPDATE whenever the
+	 * session credential changes, one at a time, since a previous-release acceptor renews only
+	 * the request a token arrives on. The read loop reports each answer.
+	 */
+	#renewNamespace(request: RequestStream, held: Uint8Array | undefined) {
+		const version = this.#session.version;
+		const stop = new AbortController();
+		let owed = 0;
+		let sending = false;
+		const send = async () => {
+			const credential = this.#credential();
+			if (sending || owed > 0 || held === undefined || credential === undefined || credential === held) return;
+			sending = true;
+			try {
+				const requestId = await this.#session.nextRequestId(stop.signal);
+				if (requestId === undefined || stop.signal.aborted) return;
+				const parameters = new Parameters();
+				tokenIntoRequest(parameters, credential);
+				owed += 1;
+				held = credential;
+				await Message.write(
+					request.writer,
+					SubscribeUpdate.id,
+					new SubscribeUpdate({ requestId, parameters }),
+					version,
+				);
+			} catch {
+				// The request is ending, or the session is.
+				return;
+			} finally {
+				sending = false;
+			}
+			// The credential may have changed again while this one went out.
+			void send();
+		};
+		const dispose = this.#auth?.sessionCredential.subscribe(() => void send());
+		// It may have changed while the request awaited its answer.
+		void send();
+		return {
+			owed: () => owed,
+			token: () => held,
+			answered: () => {
+				owed -= 1;
+				void send();
+			},
+			stop: () => {
+				stop.abort();
+				dispose?.();
+			},
+		};
+	}
+
 	/**
 	 * Consumes a broadcast from the connection.
 	 *
@@ -745,6 +816,29 @@ export class Subscriber {
 	consume(path: Path.Valid): broadcast.Consumer {
 		const identity = this.#consumes.identity(path);
 		return this.#consumes.get(path, identity) ?? this.#createConsume(path, identity);
+	}
+
+	/** Consume a named broadcast directly over this session without coupling to announcement state. */
+	consumeDirect(path: Path.Valid): broadcast.Consumer {
+		const consumer = new ConsumeBroadcast();
+		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
+		void this.#refuseListing(wireOf(consumer).lister());
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requested();
+				if (!request) break;
+				this.#streamSources.set(request, consumer);
+				void this.#runSubscribe(path, request, undefined);
+			}
+		})();
+		void (async () => {
+			for (;;) {
+				const request = await wireOf(consumer).requestedDatagrams();
+				if (!request) return;
+				void this.#runDatagram(consumer, request, undefined);
+			}
+		})();
+		return consumer;
 	}
 
 	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
@@ -872,6 +966,8 @@ export class Subscriber {
 		let trackAlias: bigint;
 		// The SUBSCRIBER_PRIORITY the request went out with.
 		let priority: number;
+		// The session credential it went out with, if any.
+		let token: Uint8Array | undefined;
 		const abandoned = new Error("subscribe abandoned before it was accepted");
 		try {
 			// Returning demand keeps the same setup.
@@ -884,6 +980,7 @@ export class Subscriber {
 					binding = result.binding;
 					trackAlias = result.alias;
 					priority = result.priority;
+					token = result.token;
 					break;
 				}
 				if (hooks.demandReleased(demand).peek() === undefined && demand.wanted.peek()) continue;
@@ -962,7 +1059,7 @@ export class Subscriber {
 			const revoked = new Promise<typeof revokedEnded>((resolve) => {
 				revoke = () => resolve(revokedEnded);
 			});
-			disposeGrant = this.#grant?.subscribe(() => {
+			disposeGrant = changes(this.#grant)?.subscribe(() => {
 				if (this.#denied(broadcast)) revoke();
 			});
 			// The grant may have shrunk during setup, before this watcher existed.
@@ -971,7 +1068,7 @@ export class Subscriber {
 			// Terminal conditions settle at most once (PublishDone, track close = local
 			// unsubscribe, a revoked grant); race them once so the demand loop doesn't
 			// re-subscribe each pass.
-			const unanswered = new Signal(0);
+			const unanswered = new Signal<{ token?: Uint8Array } | undefined>(undefined);
 			const done = race([
 				this.#runPublishDone(stream, subscription, broadcast, unanswered).then(() => publisherEnded),
 				hooks.trackReleased(producer).then(() => localEnded),
@@ -982,7 +1079,7 @@ export class Subscriber {
 				stream,
 				requestId,
 				producer,
-				priority,
+				{ priority, token },
 				unanswered,
 				race([done, stopped.promise]),
 			);
@@ -1071,7 +1168,7 @@ export class Subscriber {
 	async #runHistory(broadcast: Path.Valid, request: track.Request, valid?: AbortSignal) {
 		const stop = new AbortController();
 		const signal = valid ? AbortSignal.any([valid, stop.signal]) : stop.signal;
-		const revoked = this.#grant?.subscribe(() => {
+		const revoked = changes(this.#grant)?.subscribe(() => {
 			if (this.#denied(broadcast)) stop.abort(unauthorized(broadcast));
 		});
 		let stream: RequestStream | undefined;
@@ -1094,6 +1191,7 @@ export class Subscriber {
 						requestId: id,
 						trackNamespace: broadcast,
 						trackName: request.name,
+						token: this.#credential(),
 					}),
 					this.#session.version,
 				);
@@ -1133,16 +1231,19 @@ export class Subscriber {
 				ietf: this.#session.version,
 			});
 			producer = staged.producer;
-			// Only FETCH feeds this copy. Mark it live if a later widening opens SUBSCRIBE.
+			// A received copy, though only FETCH feeds it until a later widening opens SUBSCRIBE.
+			hooks.historyTrack(producer);
 			if (ok.largest) hooks.reportedGroup(producer, ok.largest.groupId);
 			const requests = producer.requests();
 			fills = this.#runFills(broadcast, producer, requests, signal);
 			staged.commit();
 			const subscribing = hooks.subscribing(producer);
+			// Held while any reader is, a fetch apart from the demand included: the demand's ranges
+			// only say what to ask upstream.
+			const wanted = producer.demand().wanted;
 			for (;;) {
 				if (hooks.trackReleased(producer).peek() !== undefined) return;
-				const subscription = hooks.requested(producer).peek();
-				if (!subscription) {
+				if (!wanted.peek()) {
 					hooks.releaseTrack(producer);
 					return;
 				}
@@ -1152,7 +1253,9 @@ export class Subscriber {
 					continue;
 				}
 				await untilAborted(
-					Promise.resolve(Signal.race(hooks.requested(producer), subscribing, hooks.trackReleased(producer))),
+					Promise.resolve(
+						Signal.race(hooks.requested(producer), subscribing, wanted, hooks.trackReleased(producer)),
+					),
 					signal,
 				);
 			}
@@ -1197,7 +1300,10 @@ export class Subscriber {
 								);
 						}
 						for (let run = wantedRuns(fill)[0]; run; run = wantedRuns(fill)[0]) {
-							await this.#runRangeFetch(broadcast, producer, { fill, ...run, signal });
+							// Keep ascending order, splitting before a group requested on its own.
+							const alone = askedAlone(fill, run.start, run.end)[0]?.start;
+							const end = alone === run.start ? alone + 1n : (alone ?? run.end);
+							await this.#runRangeFetch(broadcast, producer, { fill, start: run.start, end, signal });
 						}
 					} catch (cause) {
 						fill.refuseGroups(fill.start, fill.end, error(cause));
@@ -1260,6 +1366,7 @@ export class Subscriber {
 					requestId: id,
 					subscriberPriority: toWire(fill.priority),
 					groupOrder: "ascending",
+					token: this.#credential(),
 					type: isDraft20(version)
 						? {
 								kind: "filtered",
@@ -1278,7 +1385,13 @@ export class Subscriber {
 			const response = await stream.next();
 			if (response?.type === RequestError.id) {
 				const err = await RequestError.decode(response.reader, version);
-				throw new Error(requestReason(err.errorCode, err.reasonPhrase, "fetch", version));
+				const refusal = new Error(requestReason(err.errorCode, err.reasonPhrase, "fetch", version));
+				// A reader may have joined after the request went out. A refusal of the
+				// wider FETCH says nothing about a group the publisher could serve alone.
+				const spared = askedAlone(fill, start, until);
+				for (const gap of runGaps(spared, start, until)) fill.refuseGroups(gap.start, gap.end, refusal);
+				stream.abort(refusal);
+				return;
 			}
 			// FETCH_OK through draft-22, REQUEST_OK from draft-23 on; each refuses the other's.
 			if (response?.type !== FetchOk.idFor(version)) throw new ProtocolViolation("expected FETCH_OK");
@@ -1325,6 +1438,7 @@ export class Subscriber {
 				timescale: ok.properties.timescale ?? info.timescale ?? undefined,
 				last: covered,
 				bound: bound === undefined ? undefined : Number(bound),
+				requireGroupEnd: isDraft23(version) && ok.largest?.group === covered,
 				version,
 			});
 			accepted.resolve(receiving);
@@ -1363,7 +1477,7 @@ export class Subscriber {
 		stream: RequestStream,
 		subscription: Subscription,
 		broadcast: Path.Valid,
-		unanswered: Signal<number>,
+		unanswered: Signal<{ token?: Uint8Array } | undefined>,
 	): Promise<void> {
 		const version = this.#session.version;
 		// A refused update is followed by PUBLISH_DONE, which ends the subscription, so no
@@ -1375,13 +1489,15 @@ export class Subscriber {
 			if (framed === undefined) throw new ProtocolViolation("subscribe stream ended without PUBLISH_DONE");
 			const { type } = framed;
 			if (type === PublishDone.id) break;
-			const answer = (type === RequestOk.id || type === RequestError.id) && !refused && unanswered.peek() > 0;
+			const answer =
+				(type === RequestOk.id || type === RequestError.id) && !refused && unanswered.peek() !== undefined;
 			if (!answer) throw new ProtocolViolation(`unexpected message on a subscription: 0x${type.toString(16)}`);
 			if (type === RequestOk.id) {
 				await RequestOk.decode(framed.reader, version);
-				unanswered.update((count) => count - 1);
+				unanswered.set(undefined);
 			} else {
 				const err = await RequestError.decode(framed.reader, version);
+				this.#refused(unanswered.peek()?.token, err);
 				console.debug(`subscription update refused: ${err.reasonPhrase}`);
 				refused = true;
 			}
@@ -1431,13 +1547,16 @@ export class Subscriber {
 	 * each under a Request ID of its own. The answer comes back on this stream, so one update is
 	 * in flight at a time and changes meanwhile coalesce. No draft lets an update change the
 	 * group order, so it stays as asked.
+	 *
+	 * A subscription that went out carrying the session credential renews it the same way once
+	 * it changes, since a previous-release acceptor renews only the request a token arrives on.
 	 */
 	async #runUpdates(
 		stream: RequestStream,
 		requestId: bigint,
 		producer: track.Producer,
-		sent: number,
-		unanswered: Signal<number>,
+		{ priority: sent, token: held }: { priority: number; token: Uint8Array | undefined },
+		unanswered: Signal<{ token?: Uint8Array } | undefined>,
 		done: Promise<unknown>,
 	): Promise<void> {
 		const version = this.#session.version;
@@ -1453,13 +1572,19 @@ export class Subscriber {
 			// keeps what it last asked for until one returns, as on lite and in Rust.
 			const subscription = hooks.requested(producer).peek();
 			const wanted = toWire(rangesPolicy(subscription?.ranges ?? []).priority);
-			if (!subscription || wanted === sent || unanswered.peek() > 0) {
+			const reprice = subscription !== undefined && wanted !== sent;
+			const credential = this.#credential();
+			const renew =
+				held !== undefined && credential !== undefined && credential !== held ? credential : undefined;
+			if ((!reprice && !renew) || unanswered.peek() !== undefined) {
 				const disposes: Dispose[] = [];
 				const wake = new Promise<void>((resolve) => {
 					disposes.push(
 						hooks.requested(producer).changed(() => resolve()),
 						unanswered.changed(() => resolve()),
 					);
+					if (held !== undefined && this.#auth)
+						disposes.push(this.#auth.sessionCredential.changed(() => resolve()));
 				});
 				await race([wake, stopped]);
 				for (const dispose of disposes) dispose();
@@ -1476,7 +1601,8 @@ export class Subscriber {
 			if (own === undefined) return;
 
 			const parameters = new Parameters();
-			parameters.subscriberPriority = wanted;
+			if (reprice) parameters.subscriberPriority = wanted;
+			if (renew) tokenIntoRequest(parameters, renew);
 			const update = new SubscribeUpdate({ requestId: own, parameters });
 			let message: Uint8Array;
 			try {
@@ -1488,15 +1614,16 @@ export class Subscriber {
 				return;
 			}
 			// Counted before writing: the answer can be read before the write's promise resolves.
-			unanswered.update((count) => count + 1);
+			unanswered.set({ token: renew });
 			try {
 				await stream.writer.write(message);
 			} catch {
 				// The publisher stopped reading; its responses decide how the track ends.
 				return;
 			}
-			sent = wanted;
-			console.debug(`subscribe update: id=${requestId} priority=${wanted}`);
+			if (reprice) sent = wanted;
+			if (renew) held = renew;
+			console.debug(`subscribe update: id=${requestId} priority=${wanted} renewed=${renew !== undefined}`);
 		}
 	}
 
@@ -1535,6 +1662,7 @@ export class Subscriber {
 				type: { kind: "relativeJoining", subscription: subscribeId, offset: 0n },
 				subscriberPriority: priority,
 				groupOrder: "ascending",
+				token: this.#credential(),
 			});
 			await Message.write(request.writer, Fetch.id, msg, version);
 			console.debug(`joining fetch: id=${fetchId} group=${join.key}`);
@@ -1599,6 +1727,7 @@ export class Subscriber {
 		binding: Binding;
 		alias: bigint;
 		priority: number;
+		token: Uint8Array | undefined;
 	}> {
 		const version = this.#session.version;
 
@@ -1627,6 +1756,7 @@ export class Subscriber {
 			// Object join recovers its head through a fetch stream (see {@link Join}). Fixed for
 			// the subscription's life.
 			...joinFilter(version, start),
+			token: this.#credential(),
 		});
 		if (msg.fill) {
 			// The fill names this request and can overtake SUBSCRIBE_OK, so it waits on it here.
@@ -1756,6 +1886,7 @@ export class Subscriber {
 			binding,
 			alias: ok.trackAlias,
 			priority: msg.subscriberPriority,
+			token: msg.token,
 		};
 	}
 
@@ -1836,8 +1967,6 @@ export class Subscriber {
 					update = await PublishNamespaceUpdate.decode(framed.reader, version);
 				} catch (err) {
 					if (!(err instanceof MalformedAuthToken)) throw err;
-					// A refused update's request ID is still checked.
-					if (err.requestId !== undefined) this.#session.checkRequestId(err.requestId);
 					// Section 8.9 rejects the update, which withdraws the advertisement as any
 					// refused update does.
 					await refuseUpdate(request.writer, version, "publish_namespace", {
@@ -1847,18 +1976,11 @@ export class Subscriber {
 					request.close();
 					break;
 				}
-				this.#session.checkRequestId(update.requestId);
 
-				// The parameters exist only on a session that negotiated the extension;
-				// anywhere else they are the peer's violation.
-				if (held === undefined) {
-					if (update.update.hops !== undefined || update.update.cost !== undefined) {
-						throw new ProtocolViolation("cluster parameters on a session that negotiated none");
-					}
-				} else {
-					// A different original publisher applies in place too, as it does inline.
-					held = Cluster.apply(held, update.update);
-				}
+				// A different original publisher applies in place too, as it does inline. The
+				// parameters mean nothing on a session that negotiated no extension, so they are
+				// ignored there.
+				if (held !== undefined) held = Cluster.apply(held, update.update);
 
 				// A path that now runs through us is unusable, so give it back. The update
 				// itself is accepted, and reading continues: this stream is the
@@ -1994,6 +2116,9 @@ export class Subscriber {
 			let flags = group.flags;
 			const decode = (c: Cursor) => Frame.decode(c, flags, first, sparse);
 			let priorObject: bigint | undefined;
+			let endTime: bigint | undefined;
+			const finish = (group: netGroup.Producer) =>
+				endTime === undefined ? group.finish() : group.finishAt(endTime);
 			// A Prior Group ID Gap is applied once per group.
 			let gapped = false;
 			for (;;) {
@@ -2067,23 +2192,20 @@ export class Subscriber {
 					if (producer && !sparse && frame.idDelta !== 0) throw new ObjectIdGap(frame.idDelta);
 					await last();
 					const wireObject =
-						priorObject === undefined ? frame.idDelta : Number(priorObject + 1n) + frame.idDelta;
-					// A moq-timestamp Object ID names where the track ends in time, which the frames
-					// already held place: before the first frame at or past it. A group this copy
-					// can't place it in ends before the next group.
+						priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
+					// A timed Object ID is not a frame count. A marker-only group exists,
+					// so frame 0 (before that group) cannot represent its exclusive end.
 					const placed =
-						timescale !== undefined && wireObject > 0 && !producer
-							? hooks.finishedTimedFrame(track, group.groupId, BigInt(wireObject), timescale)
+						timescale !== undefined && wireObject > 0n
+							? producer
+								? hooks.groupFrameCount(producer)
+								: hooks.finishedTimedFrame(track, group.groupId, wireObject, timescale)
 							: undefined;
 					const end =
-						sparse && wireObject > 0
-							? producer
-								? { group: group.groupId, frame: hooks.groupFrameCount(producer) }
-								: placed !== undefined
-									? { group: group.groupId, frame: placed }
-									: { group: group.groupId + 1n, frame: 0 }
-							: { group: group.groupId, frame: wireObject };
-					producer?.finish();
+						sparse && wireObject > 0n && !placed
+							? { group: group.groupId + 1n, frame: 0 }
+							: { group: group.groupId, frame: placed ?? Number(wireObject) };
+					if (producer) finish(producer);
 					try {
 						hooks.endTrack(track, end);
 					} catch (err: unknown) {
@@ -2118,6 +2240,13 @@ export class Subscriber {
 					priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
 				priorObject = objectId;
 				const timestamp = objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n);
+				if (endTime !== undefined || (frame.groupFin && !sparse))
+					throw new StreamError(StreamCode.MalformedTrack, { message: "invalid GROUP_FIN" });
+				if (frame.groupFin) {
+					open();
+					endTime = BigInt(timestamp.value);
+					continue;
+				}
 				// A timed group starts at its first object's time: one this stream carries, by
 				// FIRST_OBJECT or at Object ID 0, sits at the Group ID.
 				if (sparse && head && (group.flags.firstObject || objectId === 0n) && objectId !== (frame.tie ?? 0n)) {
@@ -2128,7 +2257,7 @@ export class Subscriber {
 			}
 
 			// A group with no objects still exists.
-			open().finish();
+			finish(open());
 		} catch (err: unknown) {
 			if (err instanceof ProtocolViolation) this.#fail(err.code, err.message);
 			const e = await sessionCause(this.#quic, err);
@@ -2162,8 +2291,8 @@ export class Subscriber {
 				if (producer) hooks.abortGroup(producer, e);
 				hooks.abortTrack(track, e);
 			} else {
-				// A stream that fails before its first object still names a group, which the
-				// reader sees fail rather than silently go missing.
+				// Even before its first object, the stream names a failed live slot that
+				// a front may be able to recover from another route.
 				try {
 					hooks.abortGroup(open(), e);
 				} catch {
@@ -2217,6 +2346,7 @@ export class Subscriber {
 		// A whole group took the key first, or the join gave up: read the rest away.
 		let discarding = false;
 		let next = 0;
+		let endTime: bigint | undefined;
 		// The prior entry was an End of Group, so the head's group takes no more objects.
 		let ended = false;
 		try {
@@ -2290,7 +2420,8 @@ export class Subscriber {
 
 				const timestamp = objectTime(timescale, join.key, oid, object.tie ?? 0n);
 				// The head starts the group, so on a timed track its first object sits at the Group ID.
-				if (first && timescale !== undefined && oid !== (object.tie ?? 0n)) throw new TimestampMismatch();
+				if (first && !object.groupFin && timescale !== undefined && oid !== (object.tie ?? 0n))
+					throw new TimestampMismatch();
 				if (first) {
 					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
 					if (!producer) {
@@ -2299,13 +2430,16 @@ export class Subscriber {
 						continue;
 					}
 				}
-				if (object.payload) producer?.writeFrame({ payload: object.payload, timestamp });
+				if (endTime !== undefined || (object.groupFin && timescale === undefined))
+					throw new StreamError(StreamCode.MalformedTrack, { message: "invalid GROUP_FIN" });
+				if (object.groupFin) endTime = BigInt(timestamp.value);
+				else if (object.payload) producer?.writeFrame({ payload: object.payload, timestamp });
 				else if (producer && !(await receiveFrame(stream, producer, { size: object.size, timestamp }))) break;
 				next = Number(oid) + 1;
 				join.wrote(next);
 			}
 			console.debug(`join head: group=${join.key} objects=${next}`);
-			join.finish(producer);
+			join.finish(producer, endTime);
 		} catch (err: unknown) {
 			const e = await sessionCause(this.#quic, err);
 			if (e instanceof JoinUnsupported) console.warn(`${e.message}, joining at the next whole group`);
@@ -2410,6 +2544,7 @@ export class Subscriber {
 				const decoded = await new Reader(undefined, datagram.properties, this.#session.version).decode(
 					decodeObjectProperties,
 				);
+				if (decoded.groupFin) return;
 				tie = decoded.tie ?? 0n;
 			} catch (err) {
 				console.debug(`dropping a datagram with unreadable object properties: ${reason(err)}`);

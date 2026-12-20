@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { Duration, Instant, now, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
+import { STRETCH, Sync } from "../sync.ts";
 import { AudioBuffer, Backpressure } from "./buffer.ts";
+import { target } from "./latency.ts";
 import type { Init, Message, State } from "./render.ts";
 import { AudioRingBuffer } from "./ring-buffer.ts";
 
@@ -81,6 +83,71 @@ function open(): {
 		},
 	};
 }
+
+it("unmutes onto a slow output without freezing video or skipping the audio opening", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	clock.jump(Duration.secs(1));
+	const sync = new Sync();
+	const video = sync.track({ target: new Signal(Duration.millis(33)) });
+	const channel = new MessageChannel();
+	const context = silent();
+	context.outputLatency = 0.1;
+	const buffer = new AudioBuffer({ port: channel.port1, context } as unknown as AudioWorkletNode, {
+		channels: 1,
+		rate: 48_000,
+		delay: Duration.millis(33),
+		buffered: false,
+		clock: sync,
+		bound: STRETCH,
+	});
+	try {
+		video.received(Duration.secs(1));
+		await clock.advance(Duration.millis(33));
+		const frames: number[] = [];
+		// Park frames before unmute, including one due beyond the end of the slowdown.
+		const waits = Array.from({ length: 36 }, async (_, i) => {
+			if (await video.wait(Duration.millis(1000 + 33 * (i + 1))))
+				frames.push(now().since(Instant.ZERO).asMillis() - 1033);
+		});
+		const output = buffer.output.peek();
+		const delay = target({ measured: Duration.millis(20), frame: Duration.millis(20), output });
+		sync.track({ target: new Signal(delay) });
+		await clock.advance(Duration.ZERO);
+		expect(sync.out.delay.peek().asMillis()).toBe(140);
+		const ring = new AudioRingBuffer({
+			rate: 48_000,
+			channels: 1,
+			latency: buffer.held(delay).asMillis(),
+			bound: STRETCH.asMillis(),
+		});
+		const quantum = [new Float32Array(480)];
+		// At render time, the speaker will play this quantum one output latency later.
+		for (let t = 0; t < 1300; t += 10) {
+			if (t % 20 === 0) ring.write((1033 + t) * 1000, [new Float32Array(960).fill(1)]);
+			const position = sync.position();
+			expect(position).toBe(1033 + t - 140);
+			if (position !== undefined) ring.clock((position + output.asMillis()) * 1000);
+			if (t >= 40) expect(ring.read(quantum)).toBe(480);
+			await clock.advance(Duration.millis(10));
+		}
+		await Promise.all(waits);
+		expect(ring.skips).toBe(0);
+		expect(ring.underruns).toBe(0);
+		expect(frames).toHaveLength(36);
+		for (const [i, time] of frames.entries()) {
+			const pts = 33 * (i + 1);
+			expect(time).toBeCloseTo(Math.min(pts / 0.9, pts + 107), 4);
+		}
+		expect(sync.now()?.asMillis()).toBe(2193);
+	} finally {
+		buffer.close();
+		channel.port1.close();
+		channel.port2.close();
+		sync.close();
+		installed.close();
+	}
+});
 
 describe("AudioBuffer", () => {
 	it("transfers PCM ownership and orders control messages after the data they change", async () => {
@@ -752,7 +819,7 @@ describe("AudioBuffer steering", () => {
 			expect(buffer.held(Duration.millis(50))).toEqual(Duration.millis(10));
 			buffer.setLatency(Duration.millis(50));
 			expect(sent.filter((msg) => msg.type === "latency")).toEqual([
-				{ type: "latency", latency: 180, bound: 0 },
+				{ type: "latency", latency: 170, bound: 0 },
 				{ type: "latency", latency: 128, bound: 0 },
 			]);
 		} finally {
@@ -812,6 +879,20 @@ describe("AudioBuffer steering", () => {
 
 	// The speaker sounds what was rendered an output latency ago, so the playback timestamp is where
 	// the rendered playhead stood then, advancing at real time, and holds through a stall.
+	it("keeps the sounding position through a second of stalled render reports", () => {
+		const clock = started();
+		const { buffer, state, context } = fake(100);
+		try {
+			context.sounding = 1.005;
+			state(ms(5000), false, 0, 1);
+			for (let i = 1; i <= 75; i++) state(ms(5010), true, 0, 1 + i / 75);
+			expect(buffer.timestamp.peek()).toBeCloseTo(ms(5005));
+		} finally {
+			buffer.close();
+			clock.close();
+		}
+	});
+
 	it("reports the playhead sounding now", () => {
 		const clock = started();
 		const { buffer, state, context } = fake(100);

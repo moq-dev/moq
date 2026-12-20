@@ -7,10 +7,47 @@ use std::time::Duration;
 use moq_net::stats;
 use moq_relay::sim;
 
-use crate::memory::{self, connect, newest};
+use crate::memory::{self, connect, connect_as, newest};
 
 /// Long enough that only a hang reaches it; simulated time skips straight there.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A session an embedder hands to `Connection::accepted` reaches the decider with the
+/// transport and the peer identity the embedder's handshake verified.
+#[kio::test]
+async fn an_accepted_sessions_identity_reaches_the_decider() {
+	let (auth, mut admissions) = moq_relay::auth::Auth::embedded("test");
+	let cluster = memory::cluster();
+	let decided = kio::clock::sim::spawn(async move {
+		let admission = admissions.next().await.expect("an admission");
+		let request = admission.request.clone();
+		admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(
+			moq_auth::Prefix::all(),
+			moq_auth::Prefix::all(),
+		)));
+		request
+	});
+	let _session = kio::clock::timeout(
+		TIMEOUT,
+		connect_as(
+			moq_net::Client::new(),
+			newest(),
+			&cluster,
+			&auth,
+			moq_auth::Transport::Embedded,
+			Some("ed25519:9c41".into()),
+		),
+	)
+	.await
+	.expect("connected in time")
+	.expect("admitted");
+	let request = kio::clock::timeout(TIMEOUT, decided)
+		.await
+		.expect("decided in time")
+		.expect("the decider task");
+	assert_eq!(request.transport, moq_auth::Transport::Embedded);
+	assert_eq!(request.identity.as_deref(), Some("ed25519:9c41"));
+}
 
 /// The relay preserves every legal QUIC-varint sequence, including values beyond
 /// JavaScript's exact number range, on each flavour used by the browser bindings.
@@ -348,15 +385,19 @@ async fn the_setup_path_reaches_the_decider_and_roots_the_grant() {
 	assert_eq!(&frame.payload[..], b"cam");
 
 	let seen = decider.await.expect("decider");
-	let publisher = &seen[0];
+	// Both handshakes can be in flight before the decider runs.
+	let by_role = |role| {
+		seen.iter()
+			.find(|request| request.role == Some(role))
+			.expect("admission")
+	};
+	let publisher = by_role(moq_auth::Role::Publisher);
 	assert_eq!(publisher.transport, moq_auth::Transport::Quic);
 	assert_eq!(publisher.path, "/room");
 	assert_eq!(publisher.query.as_deref(), Some("jwt=token"));
-	assert_eq!(publisher.role, Some(moq_auth::Role::Publisher));
-	let subscriber = &seen[1];
+	let subscriber = by_role(moq_auth::Role::Subscriber);
 	assert_eq!(subscriber.path, "/");
 	assert_eq!(subscriber.query, None);
-	assert_eq!(subscriber.role, Some(moq_auth::Role::Subscriber));
 }
 
 /// The relay's stats count an admitted session while it is open and a refused one
@@ -364,7 +405,7 @@ async fn the_setup_path_reaches_the_decider_and_roots_the_grant() {
 #[kio::test]
 async fn stats_count_admitted_and_refused_sessions() {
 	let mut config = moq_relay::stats::Config::default();
-	config.enabled = true;
+	config.mode = Some(moq_relay::stats::Mode::Full);
 	let cluster = memory::spawn_cluster(moq_relay::cluster::Options::default().with_stats(config));
 	let registry = cluster.stats.clone();
 	let presence = || {

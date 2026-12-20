@@ -110,8 +110,12 @@ impl RandomConnectionIdGenerator {
 		}
 	}
 
-	/// Set the lifetime of CIDs created by this generator
-	#[cfg(test)]
+	/// Set the lifetime of CIDs created by this generator.
+	#[cfg(any(test, feature = "_fuzz"))]
+	#[cfg_attr(
+		all(feature = "_fuzz", not(test)),
+		expect(dead_code, reason = "used by CID lifetime tests")
+	)]
 	pub(crate) fn set_lifetime(&mut self, d: Duration) -> &mut Self {
 		self.lifetime = Some(d);
 		self
@@ -214,25 +218,48 @@ impl ConnectionIdGenerator for RandomConnectionIdGenerator {
 /// Generates 8-byte connection IDs that can be efficiently
 /// [`validate`](ConnectionIdGenerator::validate)d
 ///
-/// This generator uses a non-cryptographic hash and can therefore still be spoofed, but nonetheless
-/// helps prevent the endpoint from responding to non-QUIC packets at very low cost.
+/// The current layout uses SipHash-2-4 for a keyed 24-bit tag. During the 0.22 rollout, generators
+/// derived from a reset secret also accept the legacy 3+5 FxHasher layout.
 pub struct HashedConnectionIdGenerator {
-	key: u64,
+	key: (u64, u64),
+	legacy_key: Option<u64>,
 	lifetime: Option<Duration>,
 }
 
 impl HashedConnectionIdGenerator {
 	/// Create a generator with a random key
 	pub fn new() -> Self {
-		Self::from_key(crate::entropy::rng().random())
+		let mut key = [0; 16];
+		crate::entropy::rng().fill_bytes(&mut key);
+		Self::from_sip_key(key, None)
 	}
 
 	/// Create a generator with a specific key
 	///
 	/// Allows [`validate`](ConnectionIdGenerator::validate) to recognize a consistent set of
 	/// connection IDs across restarts
+	#[cfg(test)]
 	pub fn from_key(key: u64) -> Self {
-		Self { key, lifetime: None }
+		let mut sip_key = [0; 16];
+		sip_key[..8].copy_from_slice(&key.to_le_bytes());
+		sip_key[8..].copy_from_slice(&key.rotate_left(32).to_le_bytes());
+		Self::from_sip_key(sip_key, Some(key))
+	}
+
+	/// Create a generator from reset-secret-derived keys.
+	pub(crate) fn from_reset_keys(sip_key: [u8; 16], legacy_key: u64) -> Self {
+		Self::from_sip_key(sip_key, Some(legacy_key))
+	}
+
+	fn from_sip_key(key: [u8; 16], legacy_key: Option<u64>) -> Self {
+		Self {
+			key: (
+				u64::from_le_bytes(key[..8].try_into().unwrap()),
+				u64::from_le_bytes(key[8..].try_into().unwrap()),
+			),
+			legacy_key,
+			lifetime: None,
+		}
 	}
 }
 
@@ -244,32 +271,30 @@ impl Default for HashedConnectionIdGenerator {
 
 impl ConnectionIdGenerator for HashedConnectionIdGenerator {
 	fn generate_cid(&mut self) -> ConnectionId {
-		use std::hash::Hasher;
-
 		let mut bytes_arr = [0; NONCE_LEN + SIGNATURE_LEN];
-		crate::entropy::rng().fill_bytes(&mut bytes_arr[..NONCE_LEN]);
-		let mut hasher = rustc_hash::FxHasher::default();
-		hasher.write_u64(self.key);
-		hasher.write(&bytes_arr[..NONCE_LEN]);
-		bytes_arr[NONCE_LEN..].copy_from_slice(&hasher.finish().to_le_bytes()[..SIGNATURE_LEN]);
+		let (nonce, tag) = bytes_arr.split_at_mut(NONCE_LEN);
+		crate::entropy::rng().fill_bytes(nonce);
+		tag.copy_from_slice(&sip_signature(self.key, nonce));
 		ConnectionId::new(&bytes_arr)
 	}
 
 	fn validate(&self, cid: ConnectionId) -> Result<(), InvalidCid> {
-		use std::hash::Hasher;
-
 		if cid.len() != NONCE_LEN + SIGNATURE_LEN {
 			return Err(InvalidCid);
 		}
-		let (nonce, signature) = cid.split_at(NONCE_LEN);
-		let mut hasher = rustc_hash::FxHasher::default();
-		hasher.write_u64(self.key);
-		hasher.write(nonce);
-		let expected = hasher.finish().to_le_bytes();
-		match expected[..SIGNATURE_LEN] == signature[..] {
-			true => Ok(()),
-			false => Err(InvalidCid),
+		let (nonce, tag) = cid.split_at(NONCE_LEN);
+		if sip_signature(self.key, nonce) == tag[..] {
+			return Ok(());
 		}
+
+		// Temporary rolling-upgrade shim. Delete the legacy 3+5 layout on the next version bump.
+		if let Some(key) = self.legacy_key {
+			let (nonce, tag) = cid.split_at(LEGACY_NONCE_LEN);
+			if legacy_signature(key, nonce) == tag[..] {
+				return Ok(());
+			}
+		}
+		Err(InvalidCid)
 	}
 
 	fn cid_len(&self) -> usize {
@@ -285,10 +310,32 @@ impl ConnectionIdGenerator for HashedConnectionIdGenerator {
 	}
 }
 
-// The random part, which bounds the CIDs held at once to about 16 million. Widening it would change
-// the CIDs a restarted endpoint recognizes for stateless resets, which a shared reset secret relies on.
-const NONCE_LEN: usize = 3;
-const SIGNATURE_LEN: usize = 8 - NONCE_LEN; // 8-byte total CID length
+fn sip_signature(key: (u64, u64), nonce: &[u8]) -> [u8; SIGNATURE_LEN] {
+	use siphasher::sip::SipHasher24;
+	use std::hash::Hasher;
+
+	let mut hasher = SipHasher24::new_with_keys(key.0, key.1);
+	hasher.write(nonce);
+	hasher.finish().to_le_bytes()[..SIGNATURE_LEN].try_into().unwrap()
+}
+
+fn legacy_signature(key: u64, nonce: &[u8]) -> [u8; LEGACY_SIGNATURE_LEN] {
+	use std::hash::Hasher;
+
+	let mut hasher = rustc_hash::FxHasher::default();
+	hasher.write_u64(key);
+	hasher.write(nonce);
+	hasher.finish().to_le_bytes()[..LEGACY_SIGNATURE_LEN]
+		.try_into()
+		.unwrap()
+}
+
+// The random part bounds the CIDs held at once to about 1 trillion.
+const NONCE_LEN: usize = 5;
+const SIGNATURE_LEN: usize = 3;
+// Temporary rolling-upgrade shim. Delete these constants and its validator branch next bump.
+const LEGACY_NONCE_LEN: usize = 3;
+const LEGACY_SIGNATURE_LEN: usize = 5;
 
 #[cfg(test)]
 mod tests {
@@ -296,9 +343,28 @@ mod tests {
 
 	#[test]
 	fn validate_keyed_cid() {
-		let mut generator = HashedConnectionIdGenerator::new();
+		let mut generator = HashedConnectionIdGenerator::from_key(42);
 		let cid = generator.generate_cid();
+		assert_eq!(cid.len(), 5 + 3);
 		generator.validate(cid).unwrap();
+		assert!(HashedConnectionIdGenerator::from_key(43).validate(cid).is_err());
+		assert_eq!(generator.entropy_bits(), 40);
+	}
+
+	#[test]
+	fn validate_legacy_keyed_cid_during_rollout() {
+		let key = 42;
+		let generator = HashedConnectionIdGenerator::from_key(key);
+		let nonce = [1, 2, 3];
+		let mut cid = [0; 8];
+		cid[..3].copy_from_slice(&nonce);
+		cid[3..].copy_from_slice(&legacy_signature(key, &nonce));
+		assert!(generator.validate(ConnectionId::new(&cid)).is_ok());
+		assert!(
+			HashedConnectionIdGenerator::from_key(key + 1)
+				.validate(ConnectionId::new(&cid))
+				.is_err()
+		);
 	}
 
 	fn sharded(index: u16, count: u16) -> RandomConnectionIdGenerator {
@@ -364,7 +430,7 @@ mod tests {
 		let mut hashed = HashedConnectionIdGenerator::new();
 		let cids: Vec<_> = (0..4096).map(|_| hashed.generate_cid()).collect();
 		// The signature follows the nonce, so every bit of the CID varies but only the nonce's are free.
-		assert_eq!(hashed.entropy_bits(), 24);
+		assert_eq!(hashed.entropy_bits(), 40);
 		assert!(varying_bits(&cids) >= 56);
 
 		for count in [1u16, 4, 64, 256] {

@@ -80,8 +80,8 @@ STATIC="$TARGET_BASE/$PROFILE/libmoq_ffi.a"
 # Generate bindings.
 BINDGEN_OUT=$(mktemp -d)
 trap 'rm -rf "$BINDGEN_OUT"' EXIT
-cargo run --locked ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} --package uniffi-bindgen --features cli \
-    --manifest-path "$WORKSPACE_DIR/Cargo.toml" -- \
+# The generator as sh/kt/generate.sh and py build it, sharing their cache keys.
+cargo run --locked --bin uniffi-bindgen --features cli -- \
     generate --library "$CDYLIB" --language swift --out-dir "$BINDGEN_OUT"
 
 # Build a local XCFramework with just the host slice.

@@ -30,14 +30,26 @@ test("copies delay onto the hang rendition", () => {
 	expect(toHang(catalog).audio?.renditions.audio?.delay).toBe(u53(80));
 });
 
-test.each(["loc", "legacy"])("derives 80 ms Opus decoder warmup from %s MSF audio", (packaging) => {
+test.each(["loc", "legacy"])("reads language and derives Opus decoder warmup from %s MSF audio", (packaging) => {
 	for (const samplerate of [8000, 48000]) {
 		const catalog: Msf.Catalog = {
-			tracks: [{ name: "audio", packaging, role: "audio", codec: "opus", samplerate, delay: 3, jitter: 4 }],
+			tracks: [
+				{
+					name: "audio",
+					packaging,
+					role: "audio",
+					codec: "opus",
+					samplerate,
+					lang: "es-419",
+					delay: 3,
+					jitter: 4,
+				},
+			],
 		};
 		const audio = toHang(catalog).audio?.renditions.audio;
 		expect(audio?.warmup).toBe(u53(80));
 		expect(audio?.sampleRate).toBe(u53(samplerate));
+		expect(audio?.lang).toBe("es-419");
 		expect(audio?.delay).toBe(u53(3));
 		expect(audio?.jitter).toBe(u53(4));
 	}
@@ -79,10 +91,10 @@ test("rejects a zero dimension, sample rate, or channel count, or a negative fra
 		{ ...video, height: 0 },
 		{ ...video, framerate: -1 },
 		{ ...video, framerate: Number.POSITIVE_INFINITY },
-		{ ...audio, samplerate: 0 },
-		{ ...audio, channelConfig: "0" },
+		{ ...audio, samplerate: 0, channelConfig: "2" },
+		{ ...audio, samplerate: 48000, channelConfig: "0" },
 	]) {
-		expect(() => toHang({ tracks: [bad] })).toThrow("must be positive");
+		expect(() => toHang({ tracks: [{ ...video, name: "valid" }, bad] })).toThrow("must be positive");
 	}
 
 	// A fractional frame rate is fine, a zero one is no hint, a signed count is a count, and a
@@ -248,7 +260,7 @@ test("custom roles map only when the codec identifies text", () => {
 		const catalog = toHang({ tracks: [{ name: "track", packaging: "legacy", role, codec: "opus" }] });
 		expect(catalog.text).toBeUndefined();
 	}
-	for (const codec of ["utf8", "transcript"]) {
+	for (const codec of ["utf8", "transcript", "cea608"]) {
 		const text = toHang({ tracks: [{ name: "text", packaging: "legacy", role: "commentary", codec }] });
 		expect(text.text?.renditions.text?.role).toBe("commentary");
 		expect(text.text?.renditions.text?.format).toBe(codec);
@@ -308,10 +320,9 @@ test("resolves an MSF namespace relative to its catalog broadcast", () => {
 	expect(root.video?.renditions.video?.broadcast).toBe(Path.normalizeRelative("./left"));
 });
 
-// Example 1 from draft-ietf-moq-msf-00 repeats the publisher's full namespace on every track. A
-// subscriber under a different root still reads them from the catalog's own broadcast. The example's
+// Example 1 from draft-ietf-moq-msf-00 repeats the publisher's full namespace on every track. The example's
 // truncated AV1 codec string is shortened to one the AV1 codecs parameter allows.
-test("a draft catalog repeating its own namespace plays from any root", () => {
+test("a mounted draft catalog resolves explicit namespaces from the connection root", () => {
 	const namespace = "conference.example.com/conference123/alice";
 	const catalog = Msf.decode(
 		new TextEncoder().encode(
@@ -349,12 +360,29 @@ test("a draft catalog repeating its own namespace plays from any root", () => {
 			}),
 		),
 	);
-	for (const base of [namespace, `anon/${namespace}`, "conference123/alice", "alice"]) {
+	for (const base of [namespace, "conference123/alice", "alice"]) {
 		const root = toHang(catalog, Path.from(base));
 		expect(root.video?.renditions["1080p-video"]).toBeDefined();
 		expect(root.video?.renditions["1080p-video"]?.broadcast).toBeUndefined();
 		expect(root.audio?.renditions.audio).toBeDefined();
 		expect(root.audio?.renditions.audio?.broadcast).toBeUndefined();
+	}
+	const mounted = Path.from(`anon/${namespace}`);
+	const root = toHang(catalog, mounted);
+	for (const reference of [
+		root.video?.renditions["1080p-video"]?.broadcast,
+		root.audio?.renditions.audio?.broadcast,
+	]) {
+		if (!reference) throw new Error("missing broadcast reference");
+		expect(Path.resolve(mounted, reference)).toBe(Path.from(namespace));
+	}
+});
+
+test("a shorter namespace matching the catalog tail names a separate broadcast", () => {
+	for (const namespace of ["composition", "anon"]) {
+		const base = Path.from(`${namespace}/${namespace}`);
+		const track: Msf.Track = { name: "video", packaging: "loc", role: "video", codec: "vp8", namespace };
+		expect(toHang({ tracks: [track] }, base).video?.renditions.video?.broadcast).toBe(Path.normalizeRelative("."));
 	}
 });
 

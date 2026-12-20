@@ -1,0 +1,6 @@
+language js
+
+// `as unknown as T` claims a shape the compiler never checked, so an interface change slips past it.
+`$value as unknown as $type` as $cast where {
+	register_diagnostic(span=$cast, message="Build a typed fake (a *.test-util.ts builder) or parse the value at the boundary instead of double-casting")
+}

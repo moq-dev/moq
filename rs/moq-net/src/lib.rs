@@ -96,6 +96,7 @@
 //! instant.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(feature = "unsafe"), forbid(unsafe_code))]
 // Verus's attribute syntax puts macro attributes on statements in the scale arithmetic's
 // proof (`model/time.rs`). Only Verus, which allows unstable features, sets the cfg.
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
@@ -122,19 +123,19 @@ mod discovery;
 #[cfg(feature = "async")]
 mod driver;
 mod error;
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub mod fuzz;
 #[cfg(feature = "async")]
 pub mod goaway;
 #[cfg(not(feature = "async"))]
 #[allow(dead_code, unused_imports, reason = "async-only")]
 mod goaway;
-mod identity;
+#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
+pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
 mod lite;
 mod model;
-mod node;
 pub mod path;
 #[cfg(feature = "async")]
 mod priority;
@@ -171,9 +172,9 @@ pub use coding::{BoundsExceeded, DecodeError, EncodeError, varint};
 #[cfg(feature = "async")]
 pub use driver::Driver;
 pub use error::*;
-pub use identity::{Identity, InvalidIdentity};
+#[doc(inline)]
+pub use kixel_net::{Identity, InvalidIdentity, NodeId};
 pub use model::*;
-pub use node::NodeId;
 pub use path::{InvalidPrefix, Path, Prefix, Prefixes};
 #[cfg(feature = "async")]
 pub use reconnect::Reconnect;

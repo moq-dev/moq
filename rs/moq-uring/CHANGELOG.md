@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `quic::Connection::set_congestion` swaps a live connection's congestion controller, and a QUIC session offers moq-net a probe target according to the controller running it at the time.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-uring-v0.22.2...moq-uring-v0.22.3) - 2026-12-13
 
 ### Other

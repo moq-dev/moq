@@ -17,6 +17,19 @@ use std::{
 
 use crate::Producer;
 
+#[test]
+fn handles_accept_send_only_state() {
+	use std::cell::Cell;
+
+	fn require_send_sync<T: Send + Sync>() {}
+	require_send_sync::<Producer<Cell<()>>>();
+	require_send_sync::<crate::Consumer<Cell<()>>>();
+	require_send_sync::<crate::Shared<Cell<()>>>();
+	require_send_sync::<crate::Weak<Cell<()>>>();
+	require_send_sync::<crate::ProducerPassive<Cell<()>>>();
+	require_send_sync::<crate::ConsumerPassive<Cell<()>>>();
+}
+
 /// A waker that counts how many times it was woken.
 struct CountWaker(AtomicUsize);
 
@@ -190,6 +203,46 @@ fn write_unwanted_reports_wanted_closed_and_idle() {
 		matches!(producer.write_unwanted(), crate::Unwanted::Closed),
 		"a closed channel has nothing left to write"
 	);
+}
+
+/// A write after close lands, and the channel stays closed: a consumer reads the new value
+/// without parking on it.
+#[test]
+fn write_any_writes_a_closed_channel_and_leaves_it_closed() {
+	let producer = Producer::new(0u32);
+	let consumer = producer.consume();
+	producer.close().expect("open");
+	assert!(producer.write().is_err(), "a plain write refuses a closed channel");
+
+	*producer.write_any() = 7;
+	assert!(producer.is_closed());
+	assert_eq!(*consumer.read(), 7);
+	let waiter = crate::Waiter::noop();
+	assert!(matches!(
+		consumer.poll(&waiter, |value| match **value {
+			7 => Poll::Ready(()),
+			_ => Poll::Pending,
+		}),
+		Poll::Ready(Ok(()))
+	));
+}
+
+/// A weak handle writes a closed channel while another handle keeps it allocated, and nothing
+/// once the last one went.
+#[test]
+fn weak_write_any_writes_a_closed_channel_while_allocated() {
+	let producer = Producer::new(0u32);
+	let consumer = producer.consume();
+	let weak = producer.downgrade();
+	drop(producer);
+	assert!(consumer.is_closed());
+
+	assert_eq!(weak.write_any(|mut value| *value = 7), Some(()));
+	assert!(consumer.is_closed());
+	assert_eq!(*consumer.read(), 7);
+
+	drop(consumer);
+	assert_eq!(weak.write_any(|mut value| *value = 8), None);
 }
 
 /// The deal the guard makes: a consumer minted before it declines the teardown,

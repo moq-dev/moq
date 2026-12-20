@@ -5,10 +5,26 @@
 //! it to the remote URL. Once the answer arrives the same internal session
 //! driver takes over, so the per-codec bridges and UDP socket loop are shared.
 
+#[cfg(test)]
+mod test;
 mod whep;
 mod whip;
 
+use kuic_sock::DialPolicy;
+use reqwest::{dns, redirect};
+use str0m::change::{SdpAnswer, SdpOffer};
 use url::Url;
+
+use crate::Error;
+
+/// Outbound WHIP/WHEP client configuration.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct Config {
+	/// Which HTTP and ICE destinations to dial. Defaults to every address.
+	/// Restricting destinations disables HTTP proxies so the client controls resolution.
+	pub policy: DialPolicy,
+}
 
 /// Outbound WHIP/WHEP dialer.
 ///
@@ -17,6 +33,7 @@ use url::Url;
 #[derive(Clone)]
 pub struct Client {
 	http: reqwest::Client,
+	policy: DialPolicy,
 }
 
 impl Client {
@@ -24,24 +41,68 @@ impl Client {
 	/// config) is created once here and reused across every [`pull`](Self::pull) /
 	/// [`publish`](Self::publish) call.
 	pub fn new() -> crate::Result<Self> {
-		// reqwest reads rustls's process default and panics without one, so install rind's
-		// unless the host already chose a provider.
-		moq_crypto::provider::install_default();
+		Self::with_config(Config::default())
+	}
+
+	/// Build a dialer with one policy for signaling, redirects and remote ICE peers.
+	pub fn with_config(config: Config) -> crate::Result<Self> {
+		let http = builder(&config.policy).build().map_err(Error::http)?;
 		Ok(Self {
-			http: reqwest::Client::builder().build().map_err(crate::Error::http)?,
+			http,
+			policy: config.policy,
 		})
 	}
 
-	pub(crate) fn http(&self) -> &reqwest::Client {
-		&self.http
+	pub(crate) async fn exchange(&self, url: &Url, offer: SdpOffer) -> crate::Result<reqwest::Response> {
+		if !permits(&self.policy, url) {
+			return Err(Error::DialRefused);
+		}
+		let res = self
+			.http
+			.post(url.clone())
+			.header(reqwest::header::CONTENT_TYPE, "application/sdp")
+			.header(reqwest::header::ACCEPT, "application/sdp")
+			.body(offer.to_sdp_string())
+			.send()
+			.await
+			.map_err(Error::http)?;
+		if !res.status().is_success() {
+			return Err(Error::HttpStatus(res.status().as_u16()));
+		}
+		Ok(res)
+	}
+
+	pub(crate) async fn answer(&self, res: reqwest::Response) -> crate::Result<SdpAnswer> {
+		let body = res.text().await.map_err(Error::http)?;
+		answer(&body, &self.policy)
+	}
+
+	pub(crate) async fn delete(&self, resource: Url) -> crate::Result<()> {
+		if !permits(&self.policy, &resource) {
+			return Err(Error::DialRefused);
+		}
+		// Do not follow a redirect that could replay the DELETE against another origin.
+		let res = builder(&self.policy)
+			.redirect(reqwest::redirect::Policy::none())
+			.build()
+			.map_err(Error::http)?
+			.delete(resource)
+			.send()
+			.await
+			.map_err(Error::http)?;
+		// The peer may already have released the resource on close_notify.
+		if !res.status().is_success() && res.status() != reqwest::StatusCode::NOT_FOUND {
+			return Err(Error::HttpStatus(res.status().as_u16()));
+		}
+		Ok(())
 	}
 
 	/// `client pull`: ingest a remote WHEP feed into `broadcast`, publishing its renditions
 	/// on `catalog`, until the session ends.
 	///
-	/// The catalog gets its first update once the session negotiates a track. The caller owns
-	/// the broadcast and catalog, so its announcement, any linger after the end, and ending the
-	/// catalog are the caller's too. Any end, clean or not, drops every media track unfinished.
+	/// The catalog gets its first update once the session negotiates a track. A clean peer close
+	/// finishes the media tracks and catalog so readers can drain them. The caller owns
+	/// the broadcast and its announcement. A lost connection drops the tracks unfinished.
 	pub async fn pull(
 		&self,
 		url: Url,
@@ -56,7 +117,7 @@ impl Client {
 	///
 	/// It stays on that publisher identity, and fails once the identity's route dies. A
 	/// broadcast that ends cleanly closes the peer connection once its last frames are sent,
-	/// and ends `Ok`.
+	/// then sends a `DELETE` if the WHIP server supplied a resource on its origin.
 	/// The source's origin resolves a rendition whose catalog `broadcast` field references
 	/// a sibling broadcast.
 	pub async fn publish(&self, url: Url, source: moq_mux::Source) -> crate::Result<()> {
@@ -64,32 +125,85 @@ impl Client {
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[tokio::test]
-	async fn http_error_redacts_url() {
-		// A freed port refuses the connection, so reqwest fails with the dialed URL attached.
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-		let address = listener.local_addr().expect("local address");
-		drop(listener);
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-		let url = format!("http://user:pass@{address}/whep/test?jwt=secret")
-			.parse()
-			.expect("WHEP URL");
-		let err = Client::new()
-			.unwrap()
-			.pull(url, &broadcast, &catalog)
-			.await
-			.expect_err("dial a closed port");
-
-		assert!(matches!(err, crate::Error::Http(_)), "unexpected error: {err}");
-		let printed = format!("{err} {err:?}");
-		for secret in ["jwt", "secret", "user:pass"] {
-			assert!(!printed.contains(secret), "error leaked {secret}: {printed}");
-		}
+fn builder(policy: &DialPolicy) -> reqwest::ClientBuilder {
+	// Install rind's provider unless the host already chose one.
+	moq_crypto::provider::install_default();
+	// A redirect's Referer would expose the dialed query token to the next origin.
+	let mut builder = reqwest::Client::builder().referer(false);
+	if *policy != DialPolicy::any() {
+		// A proxy could resolve the destination itself, bypassing our resolver.
+		builder = builder.no_proxy().dns_resolver(Resolver(policy.clone()));
 	}
+	let policy = policy.clone();
+	builder.redirect(redirect::Policy::custom(move |attempt| {
+		if !permits(&policy, attempt.url()) {
+			return attempt.error(Refused);
+		}
+		redirect::Policy::default().redirect(attempt)
+	}))
+}
+
+// Hyper connects to literals without invoking the DNS resolver.
+fn permits(policy: &DialPolicy, url: &Url) -> bool {
+	matches!(url.scheme(), "http" | "https")
+		&& match url.host() {
+			Some(url::Host::Ipv4(ip)) => policy.allows(ip.into()),
+			Some(url::Host::Ipv6(ip)) => policy.allows(ip.into()),
+			Some(url::Host::Domain(_)) => true,
+			None => false,
+		}
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("dial refused by policy")]
+pub(crate) struct Refused;
+
+struct Resolver(DialPolicy);
+
+impl dns::Resolve for Resolver {
+	fn resolve(&self, name: dns::Name) -> dns::Resolving {
+		let policy = self.0.clone();
+		Box::pin(async move {
+			let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?;
+			Ok(resolved(addresses, &policy)?)
+		})
+	}
+}
+
+fn resolved(addresses: impl Iterator<Item = std::net::SocketAddr>, policy: &DialPolicy) -> Result<dns::Addrs, Refused> {
+	let mut addresses = addresses.peekable();
+	let nonempty = addresses.peek().is_some();
+	let allowed: Vec<_> = addresses.filter(|addr| policy.allows(addr.ip())).collect();
+	if nonempty && allowed.is_empty() {
+		return Err(Refused);
+	}
+	Ok(Box::new(allowed.into_iter()))
+}
+
+fn answer(body: &str, policy: &DialPolicy) -> crate::Result<SdpAnswer> {
+	// str0m exposes candidates read-only. Remove refused attributes at both session
+	// and media level, checking the connection address (not the related raddr).
+	let mut refused = false;
+	let filtered: String = body
+		.split_inclusive('\n')
+		.filter(|line| {
+			let Some(ip) = line
+				.strip_prefix("a=candidate:")
+				.and_then(|line| line.split(' ').nth(4)?.parse().ok())
+			else {
+				return true;
+			};
+			let keep = policy.allows(ip);
+			refused |= !keep;
+			keep
+		})
+		.collect();
+	let answer = SdpAnswer::from_sdp_string(&filtered).map_err(|err| Error::InvalidSdp(err.to_string()))?;
+	if refused
+		&& answer.session.ice_candidates().next().is_none()
+		&& answer.media_lines.iter().all(|m| m.ice_candidates().next().is_none())
+	{
+		return Err(Error::DialRefused);
+	}
+	Ok(answer)
 }

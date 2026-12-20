@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use anyhow::Context;
 use axum::http::Method;
 use moq_tokio::RedactedUrl;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
@@ -118,18 +119,21 @@ pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::I
 	}
 }
 
-/// WHIP client: push a broadcast from the Origin to a remote (export).
-pub async fn connect_export(origin: moq_net::origin::Consumer, url: Url, name: String) -> anyhow::Result<()> {
-	// Wait for the broadcast to be announced before dialing; the egress resolves any
-	// referenced sibling broadcast through the same origin.
-	let broadcast = origin
-		.follow(name.as_str(), None)?
-		.available()
-		.await
-		.with_context(|| format!("failed to resolve broadcast `{name}`"))?
-		.context("went offline before serving")?;
-	// The first identity followed may be a cold claim's, which the catalog follows onto its job.
-	let source = moq_mux::Source::new(origin, broadcast);
+/// WHIP client: push a broadcast from the Origin to a remote (export), once it is served,
+/// unless `stop` is cancelled first.
+pub async fn connect_export(
+	origin: moq_net::origin::Consumer,
+	url: Url,
+	name: String,
+	stop: CancellationToken,
+) -> anyhow::Result<()> {
+	// Wait for the broadcast to be served before dialing; the egress resolves any referenced
+	// sibling broadcast through the same origin.
+	let path = moq_net::Path::new(&name)?;
+	let format = moq_mux::catalog::CatalogFormat::Hang;
+	let Some(source) = crate::follow::serving(&origin, path, format, stop.cancelled_owned()).await? else {
+		return Ok(());
+	};
 
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "WHIP client pushing");
 	notify_ready();
@@ -171,6 +175,7 @@ mod tests {
 	/// published its catalog yet, and never announces a pull that fails before then.
 	#[tokio::test]
 	async fn a_whep_pull_hides_its_broadcast_until_the_catalog_exists() {
+		kio::clock::host_time(); // real sockets
 		let origin = moq_tokio::origin::spawn();
 		let consumer = origin.consume();
 		let mut announced = consumer.announced();

@@ -24,7 +24,7 @@ Recommended:
   handle's names and the Kotlin API from
   [Android](/quest/m4/quic-multipath-android.md).
 - The same Darwin code serves macOS; enabling and testing it there is
-  [macOS](/quest/m5/quic-multipath-macos.md)'s.
+  [macOS](/quest/parked/quic-multipath-macos.md)'s.
 - The app learns which interfaces exist from `NWPathMonitor`; the library
   opens paths only on what it is handed.
 
@@ -43,8 +43,8 @@ Public API: additive in moq-ffi and the Swift package. Wire: none.
 
 ## Required
 
-- [moq-tokio opens extra paths on Linux, and relays accept them](/quest/m3/quic-multipath/paths-linux.md) - the session handle and a relay that accepts paths
+- [moq-tokio opens extra paths on Linux, and relays accept them](/quest/0.23/quic-multipath/paths-linux.md) - the session handle and a relay that accepts paths
 
 ## Related
 
-- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the decisions this builds on
+- [QUIC multipath](/quest/0.23/quic-multipath/README.md) - the decisions this builds on

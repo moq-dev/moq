@@ -7,14 +7,40 @@
 //! origin with one announce cursor, as a relay always has. A peer may stack its claims at
 //! one path with fresh identities (`shared`) or spread them (`distinct`); either way the
 //! cost of a message should not grow with the claims held, up to `Limits::announces`.
+//! `rooted` reads the stacked claims through a second cursor rooted at their path, as a
+//! lite-06 session's is, which presents them all at its root; `rooted_covered` adds one claim
+//! at a prefix covering that path, which the rooted cursor ranks them against too.
 //!
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
-//! Run with `cargo bench -p moq-net --features fuzz --bench claims`.
+//! `reader` resolves the stacked path once, through a viewer's split horizon. `limit` narrows
+//! and restores our scope while keeping all stacked claims. `grant` adds and removes a peer
+//! grant region beside the one holding every interest, each asked of the peer. Both pairs start
+//! with the computed permit, after the session combines tokens.
+//!
+//! `revoke` revokes and restores the grant of a region holding claims, as the publisher answers a
+//! peer reading the root: each claim ends and starts once per change, so the cost should grow with
+//! them. `narrow` moves the grant from that region to the one beneath it holding every claim, and
+//! back: the peer is sent nothing, and the publisher reshapes its read in place, so the cost should
+//! not grow with them.
+//!
+//! `regions` adds and drops one region of a root reader's grant beside the one region each of
+//! its tokens grants, all beneath one mount that a single key reads: only that region moves, so
+//! the cost should not grow with the others. `pending` drops and restores the grant of a region
+//! while the peer's edit adding the prefixes it holds is still in flight, then removes them: the
+//! cost should grow with them no faster than the edits do.
+//!
+//! `token` re-grants one of the session's tokens, each granted its own region, with a region
+//! another token already covers added or dropped, so the union stays put; `token_moving` adds
+//! and drops one no token covers, so the union moves each time.
+//!
+//! Run with `cargo bench -p moq-net --features _fuzz --bench claims`.
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use moq_net::fuzz::{ClaimBench, ClaimShape, RequestBench};
+use std::fmt;
+
+use moq_net::fuzz::{ClaimBench, ClaimShape, GrantBench, RequestBench, TokenBench};
+use swole::bench;
 
 /// Claims the session holds.
 const CLAIMS: [usize; 3] = [100, 1_000, 10_000];
@@ -25,41 +51,164 @@ const BYTES: [usize; 2] = [16, 4_096];
 /// Claims held while sweeping the path bytes.
 const HELD: usize = 1_000;
 
-fn bench(c: &mut Criterion) {
-	let mut group = c.benchmark_group("claims");
-	// One END and one START.
-	group.throughput(Throughput::Elements(2));
-	for (name, shape) in [("shared", ClaimShape::Shared), ("distinct", ClaimShape::Distinct)] {
-		for claims in CLAIMS {
-			group.bench_function(BenchmarkId::new(name, claims), |b| {
-				let mut bench = ClaimBench::new(claims, shape, BYTES[0]);
-				b.iter(|| bench.churn());
-			});
-		}
-		for bytes in BYTES {
-			group.bench_function(BenchmarkId::new(format!("{name}_bytes"), bytes), |b| {
-				let mut bench = ClaimBench::new(HELD, shape, bytes);
-				b.iter(|| bench.churn());
-			});
+/// A claim layout, the claims held, and the bytes of each claim's path, named
+/// `<shape>/<claims>` over the claims held or `<shape>_bytes/<bytes>` over the path bytes.
+#[derive(Clone, Copy)]
+struct Held {
+	name: &'static str,
+	shape: ClaimShape,
+	claims: usize,
+	bytes: usize,
+	sweep: Sweep,
+}
+
+/// What a case's name sweeps over.
+#[derive(Clone, Copy)]
+enum Sweep {
+	Claims,
+	Bytes,
+}
+
+impl fmt::Display for Held {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self.sweep {
+			Sweep::Claims => write!(f, "{}/{}", self.name, self.claims),
+			Sweep::Bytes => write!(f, "{}_bytes/{}", self.name, self.bytes),
 		}
 	}
-	group.finish();
+}
+
+fn held() -> Vec<Held> {
+	[
+		("shared", ClaimShape::Shared),
+		("distinct", ClaimShape::Distinct),
+		("rooted", ClaimShape::Rooted),
+		("rooted_covered", ClaimShape::RootedCovered),
+	]
+	.into_iter()
+	.flat_map(|(name, shape)| {
+		let claims = CLAIMS.map(|claims| Held {
+			name,
+			shape,
+			claims,
+			bytes: BYTES[0],
+			sweep: Sweep::Claims,
+		});
+		let bytes = BYTES.map(|bytes| Held {
+			name,
+			shape,
+			claims: HELD,
+			bytes,
+			sweep: Sweep::Bytes,
+		});
+		claims.into_iter().chain(bytes)
+	})
+	.collect()
+}
+
+fn claim_bench(held: Held) -> ClaimBench {
+	ClaimBench::new(held.claims, held.shape, held.bytes)
+}
+
+/// One END and one START.
+#[bench(args = held(), setup = claim_bench, items = |_: Held| 2)]
+fn claims(bench: &mut ClaimBench) {
+	bench.churn();
 }
 
 /// Prefixes the peer holds: up to about the most that fit one message.
 const PREFIXES: [usize; 3] = [100, 1_000, 10_000];
 
-fn request(c: &mut Criterion) {
-	let mut group = c.benchmark_group("request");
-	group.throughput(Throughput::Elements(1));
-	for prefixes in PREFIXES {
-		group.bench_function(BenchmarkId::new("edit", prefixes), |b| {
-			let mut bench = RequestBench::new(prefixes);
-			b.iter(|| bench.churn());
-		});
-	}
-	group.finish();
+#[bench(args = PREFIXES, setup = RequestBench::new)]
+fn request(bench: &mut RequestBench) {
+	bench.churn();
 }
 
-criterion_group!(benches, bench, request);
-criterion_main!(benches);
+fn stacked(count: usize) -> ClaimBench {
+	ClaimBench::new(count, ClaimShape::Shared, BYTES[0])
+}
+
+#[bench(args = CLAIMS, setup = stacked)]
+fn reader(bench: &mut ClaimBench) {
+	std::hint::black_box(bench.reader());
+}
+
+#[bench(args = CLAIMS, setup = stacked, items = |_: usize| 2)]
+fn limit(bench: &mut ClaimBench) {
+	bench.limit();
+}
+
+/// Interests the session asks the peer for, each a prefix of its own: up to about the most that
+/// fit one message.
+const INTERESTS: [usize; 3] = [100, 1_000, 8_000];
+
+#[bench(args = INTERESTS, setup = ClaimBench::interests, items = |_: usize| 2)]
+fn grant(bench: &mut ClaimBench) {
+	bench.grant();
+}
+
+/// Tokens the session presents, each granted its own region.
+const TOKENS: [usize; 3] = [100, 1_000, 10_000];
+
+#[bench(args = TOKENS, setup = TokenBench::covered)]
+fn token(bench: &mut TokenBench) {
+	bench.regrant();
+}
+
+#[bench(args = TOKENS, setup = TokenBench::moving)]
+fn token_moving(bench: &mut TokenBench) {
+	bench.regrant();
+}
+
+fn spread(tokens: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::regions(tokens))
+}
+
+#[bench(args = TOKENS, setup = spread)]
+fn regions(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn in_flight(prefixes: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::pending(prefixes))
+}
+
+#[bench(args = PREFIXES, setup = in_flight, items = |prefixes: usize| 2 * prefixes)]
+fn pending(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn attached(tokens: usize) -> Box<dyn FnMut()> {
+	Box::new(ClaimBench::consumers(tokens, false))
+}
+
+/// One AUTH_OK moving a region the publisher and subscriber both read.
+#[bench(args = TOKENS, setup = attached)]
+fn consumers(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn discovering(tokens: usize) -> Box<dyn FnMut()> {
+	Box::new(ClaimBench::consumers(tokens, true))
+}
+
+/// The same grant change while a root reader asks for every permitted region.
+#[bench(args = INTERESTS, setup = discovering)]
+fn discovery(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+/// One revocation and one restoration, each ending or starting every claim.
+#[bench(args = CLAIMS, setup = GrantBench::new, items = |claims: usize| 2 * claims)]
+fn revoke(bench: &mut GrantBench) {
+	bench.revoke();
+}
+
+#[bench(args = CLAIMS, setup = GrantBench::new, items = |_: usize| 2)]
+fn narrow(bench: &mut GrantBench) {
+	bench.narrow();
+}
+
+fn main() {
+	swole::main();
+}

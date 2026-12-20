@@ -2,6 +2,7 @@
 // subscriber's `RangeFills` does: through its subscription's ranges, and on a SUBSCRIBE of its own
 // for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy, whose
 // groups are numbered by wire sequence, asks for what it misses too.
+
 import { expect, spyOn, test } from "bun:test";
 import { Duration, sleep, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
@@ -10,6 +11,7 @@ import { DEFAULT_EXPIRY } from "../cache.ts";
 import { accept as acceptSession, connect as connectSession } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
 import { StreamCode, StreamError } from "../error.ts";
+import { checkFlight } from "../flight.test-util.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { WireRoute } from "../hop.ts";
 import * as Identity from "../identity.ts";
@@ -480,7 +482,8 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 			.subscribe(everyRange({ ...WIDE, ranges: [{ start: 0n, end: 0n }] }, topPolicy(WIDE) ?? {}));
 		group?.close();
 		history.close();
-		source.writeFrame({ payload: enc.encode("old 0 more"), timestamp: Timestamp.fromMillis(1) });
+		// Still below group 1's start.
+		source.writeFrame({ payload: enc.encode("old 0 more"), timestamp: Timestamp.fromMillis(0) });
 		const reached = await behind.recvGroup();
 		expect(reached?.start).toBe(0n);
 		expect(dec.decode((await reached?.readFrame())?.payload)).toBe("old 0");
@@ -691,10 +694,7 @@ test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets 
 					fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
 					continue;
 				}
-				const group = defined(fill.accept(key));
-				for (let frame = 0; frame < 5; frame++)
-					group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-				group.finish();
+				serveArchived(fill, key);
 			}
 			fill.close();
 		}
@@ -738,7 +738,7 @@ test.each([Lite.ALPN_07])("%s: a bounded reader of a copy's headless group gets 
 
 // A publisher whose cache holds group 2 from frame 3 only has its serving reader fetch the head
 // from the track's handler and serves the group whole to a subscriber reading whole groups, as the
-// Rust `position_group` does: a cache only makes things faster. A refused head drops the group.
+// Rust `position_group` does: caching never breaks stream correctness. A refused head drops the group.
 // Routed, the publisher serves a relay's front, whose route copy asks that route's handler.
 test.each([
 	[Lite.ALPN_07, "local"],
@@ -796,10 +796,7 @@ test.each([
 						fill.refuseGroups(key, key + 1n, new StreamError(StreamCode.NotFound));
 						continue;
 					}
-					const group = defined(fill.accept(key));
-					for (let frame = 0; frame < 5; frame++)
-						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
-					group.finish();
+					serveArchived(fill, key);
 				}
 				fill.close();
 			}
@@ -921,4 +918,15 @@ test.each([
 		origin.close();
 		installed.close();
 	}
+});
+
+function serveArchived(fill: FillGroups, key: bigint): void {
+	const group = defined(fill.accept(key));
+	for (let frame = fill.frameStart(key); frame < 5; frame++)
+		group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
+	group.finish();
+}
+
+test("lite: the headless group's archive resumes at the rider's frame", async () => {
+	await checkFlight((fill) => serveArchived(fill, 2n), Timescale.MILLI);
 });

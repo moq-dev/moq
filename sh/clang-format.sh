@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Format the handwritten C and C++ under each DIR, relative to the repository
-# root, with the OBS plugin's style (cpp/obs/.clang-format), or with --check
+# root, with the repository's .clang-format, or with --check
 # fail on any file it would change. The generated bindings are gitignored, so
 # `git ls-files` never lists them.
 set -euo pipefail
@@ -36,4 +36,4 @@ git ls-files -z --cached --others --exclude-standard -- "${patterns[@]}" |
     while IFS= read -r -d '' file; do
         [[ ! -e "$file" ]] || printf '%s\0' "$file"
     done |
-    xargs -0 -r clang-format --style=file:cpp/obs/.clang-format "${args[@]}"
+    xargs -0 -r clang-format --style=file:.clang-format "${args[@]}"

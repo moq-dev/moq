@@ -706,6 +706,101 @@ test("a closed track releases the groups past a held group its live join never p
 	expect(items(ordered)).toEqual(["group 4"]);
 });
 
+// Mirrors the Rust `a_closed_track_hands_out_nothing_past_a_held_group_its_join_never_placed`.
+test("a closed track hands out nothing past a held group its live join never placed", async () => {
+	using clock = manual();
+	const producer = receivedTrack();
+	const sub = producer.subscribe(withMax({ delay: { max: null } }));
+	const ordered = sub.ordered();
+	put(producer, 0n, false);
+	drop(producer, 1n, 2n);
+	put(producer, 2n, false);
+	hooks.skipTrackGroups(producer, 3n, 4n);
+	put(producer, 4n, false);
+	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+	const join = { start: { live: { min: Duration.secs(60) } } };
+	ordered.update(withMax({ delay: { max: null }, ranges: [join] }));
+	expect(items(ordered)).toEqual([]);
+	producer.finishAt({ group: 5n, frame: 0 });
+	producer.close();
+	// Group 4 is neither read ahead of group 2 nor taken and lost: the read ends, leaving it buffered.
+	const end = ordered.nextItem();
+	expect(await settlesWithin(end, clock)).toBe(true);
+	expect(await end).toBeUndefined();
+	expect(hooks.keyAfter(sub, 2n)).toBe(4n);
+	// Kept through the end, so ranges widened back over it read it ahead of group 4.
+	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 2n }] }));
+	expect(items(ordered)).toEqual(["group 2", "group 4"]);
+});
+
+// Mirrors the Rust `a_closed_track_keeps_a_held_group_its_fills_never_placed`.
+test("a closed track keeps a held group its fills never placed", () => {
+	const producer = receivedTrack();
+	const sub = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	const ordered = sub.ordered();
+	for (const key of [0n, 2n, 4n]) {
+		const group = hooks.createFetched(producer, key);
+		group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
+		group.finish();
+	}
+	drop(producer, 1n, 2n);
+	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+	const join = { start: { live: { min: Duration.secs(60) } } };
+	ordered.update(withMax({ delay: { max: null }, ranges: [join] }));
+	producer.finishAt({ group: 5n, frame: 0 });
+	producer.close();
+	// Group 4 stays buffered behind group 2: the read ends as the track did.
+	expect(items(ordered)).toEqual([]);
+	expect(hooks.keyAfter(sub, 2n)).toBe(4n);
+	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	expect(items(ordered)).toEqual(["group 2", "gap 3..4 (not found)", "group 4"]);
+});
+
+test("a track closed with an error keeps a held group for a widening", () => {
+	const producer = receivedTrack();
+	const sub = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	const ordered = sub.ordered();
+	for (const key of [0n, 2n, 4n]) {
+		const group = hooks.createFetched(producer, key);
+		group.writeFrame(textFrame("x", Timestamp.unscaled(key)));
+		group.finish();
+	}
+	drop(producer, 1n, 2n);
+	expect(ordered.tryNextItem()?.group?.start).toBe(0n);
+	expect(ordered.tryNextItem()).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: { live: { min: Duration.secs(60) } } }] }));
+	const error = new StreamError(StreamCode.NotFound);
+	hooks.abortTrack(producer, error);
+	expect(() => ordered.tryNextItem()).toThrow(error);
+	// The read ended as the track did, and group 2 is still held for the ranges to widen back over.
+	ordered.update(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
+	expect(ordered.tryNextItem()?.group?.start).toBe(2n);
+});
+
+// Mirrors the Rust `a_successors_first_frame_wakes_an_ordered_read_owed_a_gap`.
+test("a successor's first frame wakes an ordered read owed a gap", async () => {
+	using clock = manual();
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	const ordered = producer.subscribe(withMax({ delay: { max: Duration.millis(500) } })).ordered();
+	put(producer, 0n);
+	expect(items(ordered)).toEqual(["group 0"]);
+	const two = hooks.createEmpty(producer, 2n);
+	const three = hooks.createEmpty(producer, 3n);
+	const next = ordered.nextItem();
+	expect(await settlesWithin(next, clock)).toBe(false);
+	// The edge moves to 2000, but group 1 reaches as far as group 3 starts: still in budget.
+	three.writeFrame(textFrame("x", Timestamp.fromMillis(2000)));
+	expect(await settlesWithin(next, clock)).toBe(false);
+	// Group 2 starting at 100 ends group 1 there, 1900ms behind the edge.
+	two.writeFrame(textFrame("x", Timestamp.fromMillis(100)));
+	expect(await settlesWithin(next, clock)).toBe(true);
+	expect(await next).toMatchObject({ kind: "gap", start: 1n, end: 2n });
+	expect(items(ordered)).toEqual(["group 2", "group 3"]);
+});
+
 test("a held group drains before the track's abort", async () => {
 	const producer = anchoredTrack();
 	const ordered = producer.subscribe(withMax({ delay: { max: null } })).ordered();
@@ -923,6 +1018,28 @@ test.each(["live", "pending tail"])(
 	},
 );
 
+// A sparse track that goes quiet after its feed drops a group above the newest held still asks a
+// fill for it: another route can deliver it. Mirrors the Rust
+// `a_live_read_asks_a_group_its_quiet_feed_dropped`.
+test.each(["scoped", "stale"])("%s: an open-ended read asks a group its quiet feed dropped", async (drop) => {
+	const producer = anchoredTrack();
+	const requests = producer.requests();
+	hooks.startTrack(producer, { start: 0n });
+	const ordered = producer.subscribe({ ranges: [{ start: 0n }] }).ordered();
+	hooks.timeStarts(producer, [[0n, 0n]]);
+	put(producer, 0n);
+	expect(items(ordered)).toEqual(["group 0"]);
+	if (drop === "scoped") hooks.loseTrackGroups(producer, 1n, 2n);
+	else hooks.dropTrackGroups(producer, 1n, 2n, staleHole(1));
+	expect(items(ordered)).toEqual([]);
+	const fill = await requests.requestedFill();
+	expect([fill?.start, fill?.end]).toEqual([1n, 2n]);
+	fill?.accept(1n)?.finish();
+	expect(items(ordered)).toEqual(["group 1"]);
+	ordered.close();
+	requests.close();
+});
+
 test("a new feed does not recover drops from the subscription it replaced", async () => {
 	const producer = anchoredTrack();
 	const requests = producer.requests();
@@ -1026,7 +1143,7 @@ test("a range answered empty places its time before every group, though a time i
 	expect(read(1500n)).toEqual([]);
 });
 
-// Mirrors the Rust `a_time_end_between_*` tests in `track.rs`.
+// Mirrors the Rust `a_time_end_between_*` tests in `rs/moq-net/src/model/track/test.rs`.
 const between = withMax({ ranges: [{ start: 1500n, end: 1999n }], delay: { max: Duration.millis(30_000) } });
 
 test("a time end between two groups ends an ordered read once the publisher created one past it", async () => {
@@ -1212,4 +1329,120 @@ test("a bounded range refuses its last group past max age", () => {
 		const zero = producer.subscribe(withMax({ delay: { max: Duration.ZERO }, ranges: [{ end: 0n }] })).ordered();
 		expect(items(zero)).toEqual([want]);
 	}
+});
+
+test("nextSkip and tryNextSkip report in-order, interrupted, late, and trailing skips", async () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	const ordered = producer.subscribe({ ranges: [{ order: "ascending" }] }).ordered();
+
+	const drainSkips = () => {
+		const out: [bigint, bigint][] = [];
+		for (;;) {
+			const skip = ordered.tryNextSkip();
+			if (!skip) return out;
+			out.push([skip.start, skip.end]);
+		}
+	};
+
+	put(producer, 0n);
+	requests.skipGroups(1n, 3n);
+	requests.dropGroups(3n, 5n);
+	requests.skipGroups(5n, 7n);
+	put(producer, 7n);
+
+	expect(drainSkips()).toEqual([
+		[1n, 3n],
+		[5n, 7n],
+	]);
+	expect(ordered.tryNextSkip()).toBeUndefined();
+
+	// The key-ordered stream keeps groups and drop gaps only, never skips.
+	expect(items(ordered)).toEqual(["group 0", "gap 3..5 (not found)", "group 7"]);
+
+	// Late skip replaces the already-reported drop 3..5 below cursor: never re-enters nextItem,
+	// and arrives on nextSkip without repeating 1..3 or 5..7.
+	const late = ordered.nextSkip();
+	requests.skipGroups(3n, 5n);
+	expect(await late).toEqual({ start: 3n, end: 5n });
+	expect(items(ordered)).toEqual([]);
+
+	// Adjacent skips yield only the newly skipped part.
+	requests.skipGroups(8n, 10n);
+	expect(drainSkips()).toEqual([[8n, 10n]]);
+	requests.skipGroups(10n, 12n);
+	expect(drainSkips()).toEqual([[10n, 12n]]);
+
+	// Trailing skip before a declared end is drained; skips past the end are clipped.
+	requests.skipGroups(12n, 15n);
+	requests.skipGroups(20n, 25n);
+	producer.finishAt({ group: 15n, frame: 0 });
+	expect(drainSkips()).toEqual([[12n, 15n]]);
+
+	requests.close();
+	producer.close();
+	expect(await ordered.nextSkip()).toBeUndefined();
+});
+
+test("nextSkip clips to ranges and wakes when widened", async () => {
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	put(producer, 0n);
+	requests.skipGroups(1n, 5n);
+	put(producer, 10n);
+	requests.skipGroups(11n, 15n);
+	put(producer, 20n);
+
+	const ordered = producer.subscribe({ ranges: [{ start: 10n, end: 15n, order: "ascending" }] }).ordered();
+	expect(ordered.tryNextSkip()).toEqual({ start: 11n, end: 15n });
+	expect(ordered.tryNextSkip()).toBeUndefined();
+
+	const widened = ordered.nextSkip();
+	ordered.update({ ranges: [{ order: "ascending" }] });
+	expect(await widened).toEqual({ start: 1n, end: 5n });
+	expect(ordered.tryNextSkip()).toBeUndefined();
+	requests.close();
+	producer.close();
+});
+
+test("nextSkip alone resolves Start::Time via fill handler and received open group", async () => {
+	// Part 1: fill lookup driven solely by `nextSkip()`.
+	const producer = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	const requests = producer.requests();
+	put(producer, 20n);
+	requests.skipGroups(11n, 15n);
+
+	const ordered = producer.subscribe({ ranges: [{ start: 15n, order: "ascending" }] }).ordered();
+	expect(ordered.tryNextSkip()).toBeUndefined();
+	const firstSkip = ordered.nextSkip();
+	const fill = await requests.requestedFill();
+	expect(fill).toBeDefined();
+	expect(fill?.start).toBe(15n);
+	expect(fill?.floor).toBe(0n);
+	const group = fill?.accept(10n);
+	expect(group).toBeDefined();
+	group?.writeFrame(textFrame("x", Timestamp.fromMillis(10)));
+	fill?.close();
+	group?.finish();
+	expect(await firstSkip).toEqual({ start: 11n, end: 15n });
+	requests.close();
+	producer.close();
+
+	// Part 2: received wire copy with an already-open group at 1000 placing Start::Time(1500).
+	const received = new TrackProducer("test", { timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(received);
+	const recvReq = received.requests();
+	const open = hooks.createEmpty(received, 1000n);
+	open.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
+	recvReq.skipGroups(1001n, 1500n);
+	recvReq.dropGroups(1500n, 1501n);
+
+	const recvOrdered = received.subscribe({ ranges: [{ start: 1500n, order: "ascending" }] }).ordered();
+	expect(recvOrdered.tryNextSkip()).toBeUndefined();
+	const pending = recvOrdered.nextSkip();
+	open.writeFrame(textFrame("y", Timestamp.fromMillis(1600)));
+	expect(await pending).toEqual({ start: 1001n, end: 1500n });
+	open.finish();
+	recvReq.close();
+	received.close();
 });

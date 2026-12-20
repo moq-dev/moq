@@ -18,14 +18,14 @@ import sys
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
-from importlib import import_module
 
-parse_pcr = import_module("pcr-timing").parse_pcr
+from tslib import PCR_WRAP as WRAP
+from tslib import SIZE as PKT
+from tslib import SYNC, payload_offset, pes_times
+from tslib import pcr as parse_pcr
+from tslib import pid as pid_of
+
 CLOCK = 27_000_000
-WRAP = (1 << 33) * 300
-
-PKT = 188
-SYNC = 0x47
 
 # PIDs whose table is fixed by the standard. A PMT sits on a PID the PAT chooses,
 # so it is discovered rather than listed.
@@ -54,37 +54,6 @@ def packets(path):
         if pkt[0] != SYNC or pkt[1] & 0x80 or not pkt[3] & 0x30:
             raise ValueError(f"{path}: malformed packet at {at}")
         yield pkt
-
-
-def pid_of(pkt):
-    return ((pkt[1] & 0x1F) << 8) | pkt[2]
-
-
-def payload_offset(pkt):
-    """First payload byte, or None when the packet carries no payload."""
-    afc = (pkt[3] >> 4) & 0x3
-    if afc == 0 or afc == 2:
-        return None
-    off = 4
-    if afc == 3:
-        off += 1 + pkt[4]
-    return off if off < PKT else None
-
-
-def parse_pts(pkt):
-    """PTS of a PES packet starting in this TS packet, or None."""
-    if not pkt[1] & 0x40:  # payload_unit_start_indicator
-        return None
-    off = payload_offset(pkt)
-    if off is None or off + 14 > PKT:
-        return None
-    p = pkt[off:]
-    if p[0:3] != b"\x00\x00\x01":
-        return None
-    if len(p) < 14 or not (p[7] & 0x80):  # PTS_DTS_flags
-        return None
-    b = p[9:14]
-    return ((b[0] >> 1) & 0x07) << 30 | b[1] << 22 | ((b[2] >> 1) & 0x7F) << 15 | b[3] << 7 | ((b[4] >> 1) & 0x7F)
 
 
 def pmt_pids(path):
@@ -178,7 +147,7 @@ def anchors(path, pmts):
         if pid in watched and pkt[1] & 0x40:
             tables[pid].append(index)
         off = payload_offset(pkt)
-        if parse_pts(pkt) is not None and 0xE0 <= pkt[off + 3] <= 0xEF:
+        if (times := pes_times(pkt)) is not None and times[0] is not None and 0xE0 <= pkt[off + 3] <= 0xEF:
             # Record the PID even when every random-access flag is missing.
             points = access[pid]
             if pkt[3] & 0x20 and pkt[4] and pkt[5] & 0x40:

@@ -1,19 +1,19 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
-import { Legacy } from "@moq/hang/container";
+import { Legacy, MAX_AGE } from "@moq/hang/container";
 import { Origin, Path, Time } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Player } from "@moq/watch";
 
 // Real WebCodecs and rendering, with publication controlled independently of wall time.
-async function poster(audio: boolean, buffered: boolean) {
+async function poster(audio: boolean, buffered: boolean, initiallyPaused = false) {
 	const origin = new Origin.Producer();
 	const name = Path.from("poster");
 	const producerRoute = origin.route(name, { hidden: true });
 	const producer = producerRoute.broadcast;
 	const track = producer.createTrack("video");
 	if (!track) throw new Error("the track already exists");
-	const audioTrack = audio ? producer.createTrack("audio") : undefined;
+	const audioTrack = audio ? producer.createTrack("audio", { maxAge: MAX_AGE }) : undefined;
 	// Each track's one group, opened with its first frame. Scale-less, so every frame names key 0.
 	type Group = ReturnType<typeof track.appendGroup>;
 	let group: Group | undefined;
@@ -47,7 +47,7 @@ async function poster(audio: boolean, buffered: boolean) {
 	const canvas = document.createElement("canvas");
 	document.body.append(canvas);
 	const enabled = new Signal(true);
-	const paused = new Signal(false);
+	const paused = new Signal(initiallyPaused);
 	const player = new Player({
 		enabled,
 		paused,
@@ -136,6 +136,7 @@ async function poster(audio: boolean, buffered: boolean) {
 				decoded: !!player.video.out.frame.peek(),
 				downloading: player.video.in.enabled.peek(),
 				playing: player.sync.playing.peek(),
+				paused: player.in.paused.peek(),
 				color: rgba[0] > 160 ? "red" : rgba[2] > 160 ? "blue" : "black",
 				audioTimestamp: player.audio.out.timestamp.peek()?.asMillis(),
 				audioState: player.audio.out.context.peek()?.state,
@@ -155,9 +156,9 @@ async function poster(audio: boolean, buffered: boolean) {
 declare global {
 	interface Window {
 		poster: Awaited<ReturnType<typeof poster>>;
-		startPoster(audio: boolean, buffered: boolean): Promise<void>;
+		startPoster(audio: boolean, buffered: boolean, initiallyPaused?: boolean): Promise<void>;
 	}
 }
-window.startPoster = async (audio, buffered) => {
-	window.poster = await poster(audio, buffered);
+window.startPoster = async (audio, buffered, initiallyPaused) => {
+	window.poster = await poster(audio, buffered, initiallyPaused);
 };

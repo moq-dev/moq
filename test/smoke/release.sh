@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Print the newest stable MoQ release with the requested tag prefix as JSON.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 case "${1:-}" in
     libmoq-v | moq-ffi-v | moq-gst-v | moq-relay-v) prefix=$1 ;;
@@ -48,7 +50,7 @@ while :; do
         head -c 4096 "$work/body" >&2
         exit 1
     fi
-    release=$(jq -c --arg prefix "$prefix" \
+    release=$(jq --binary -c --arg prefix "$prefix" \
         'first(.[] | select(.draft == false and .prerelease == false and
         (.tag_name | startswith($prefix)))) // empty' "$work/body")
     if [[ -n "$release" ]]; then
@@ -56,7 +58,7 @@ while :; do
         exit 0
     fi
     echo "No $prefix match on page $page; received tags:" >&2
-    jq -c '[.[].tag_name]' "$work/body" >&2
+    jq --binary -c '[.[].tag_name]' "$work/body" >&2
     # A short page can still have a next link. Follow GitHub's pagination
     # signal instead of assuming every response contains exactly 100 releases.
     if ! grep -qi '^link:.*rel="next"' "$work/headers"; then

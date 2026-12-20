@@ -145,3 +145,9 @@ function schemeTier(scheme: string): number {
 			return 0;
 	}
 }
+
+/** Before the first successful session, even a dial failure is terminal. @internal */
+export function afterDial(established: boolean, redirectFailed: boolean) {
+	if (!established) return "stop";
+	return redirectFailed ? "fallback" : "retry";
+}

@@ -50,7 +50,7 @@ async function chosen(alpn: string, a: Link, b: Link): Promise<"a" | "b"> {
 	// its route to the edge before this reader of the same session hears of it.
 	const announced = edge.announced(path);
 	for (const link of Object.values(links)) {
-		const routes = link.client.routes(path);
+		const routes = link.client.wireRoutes(path);
 		await routes.next();
 		routes.close();
 	}

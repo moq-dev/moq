@@ -36,8 +36,14 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-D recursion_depth_exceeding_limit"
 rustc --version
 cargo --version
 # Nightly shares no artifacts with stable target/; isolate its target dir so it
-# never blocks on target/.cargo-lock while stable checks run in parallel.
+# never thrashes stable build fingerprints.
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}/send-depth"
 cargo check --locked --target-dir "$target_dir" -p moq-net --features async --lib --test send
+cargo check --locked --target-dir "$target_dir" -p moq-net --no-default-features --features async --lib --test send
 # moq-tokio spawns the session future, which must prove Send at the same limit.
 cargo check --locked --target-dir "$target_dir" -p moq-tokio --lib
+# The relay spawns cluster dials and accepted sessions, which nest the deepest futures.
+cargo check --locked --target-dir "$target_dir" -p moq-relay --lib
+# HLS spawns include followers with async alone and path followers with the default server.
+cargo check --locked --target-dir "$target_dir" -p moq-hls --lib --no-default-features --features async
+cargo check --locked --target-dir "$target_dir" -p moq-hls --lib

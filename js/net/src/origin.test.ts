@@ -7,12 +7,21 @@ import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } fro
 import { askedFirst } from "./claim.test-util.ts";
 import { defined } from "./defined.test-util.ts";
 import { StreamCode, StreamError } from "./error.ts";
-import { type Cost, toHop, WireRoute } from "./hop.ts";
+import { type Cost, type Incarnation, routeInfo, toHop, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
-import { arrival, compareRoutes, hooks, mostSpecific, presented, spreadHash, superseded } from "./internal.ts";
+import {
+	arrival,
+	bestOfTier,
+	compareRoutes,
+	hooks,
+	mostSpecific,
+	presented,
+	spreadHash,
+	superseded,
+} from "./internal.ts";
 import * as Mint from "./mint.ts";
 import { SessionBroadcast, textFrame } from "./mock.ts";
-import type { Consumer, Table } from "./origin.ts";
+import type { Claim, Consumer, Table } from "./origin.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { readsFrom } from "./resume.test-util";
@@ -334,6 +343,22 @@ test("a superseded broadcast closes, and its subscribers keep reading", async ()
 	origin.close();
 });
 
+test("claim-served requests end with the origin's close reason", async () => {
+	for (const abort of [undefined, new Error("shutdown")]) {
+		const origin = new Producer();
+		const upstream = new BroadcastProducer();
+		serve(origin, Path.from("room"), provider(upstream));
+		const request = origin.consume().request(Path.from("room/alice"));
+		await settle();
+		expect(request.active.peek()).toBeDefined();
+
+		origin.close(abort);
+		expect(request.closed.peek()).toBe(abort ?? null);
+		request.close();
+		upstream.close();
+	}
+});
+
 test("closing the origin closes every routed broadcast", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -364,7 +389,7 @@ test("announced streams the table under a scope with origin-relative paths", asy
 
 	const a = publish(origin, Path.from("room/a"));
 
-	const announced = consumer.routes(Path.from("room"));
+	const announced = consumer.wireRoutes(Path.from("room"));
 
 	// The initial state arrives first, named from the origin rather than the scope.
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room/a"), kind: "start" });
@@ -400,10 +425,10 @@ test("hidden paths need an opt-in or a scope naming the dot segment", async () =
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect([...(await announcedView(consumer, Path.from(".stats"))).peek().keys()]).toEqual([Path.from(".stats/node")]);
 
-	const plain = consumer.routes();
+	const plain = consumer.wireRoutes();
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(await plain.next()).toMatchObject({ prefix: Path.from("room/catalog.pro") });
-	const opted = consumer.routes(Path.from("room"), { hidden: true });
+	const opted = consumer.wireRoutes(Path.from("room"), { hidden: true });
 	const seen = [(await opted.next())?.prefix, (await opted.next())?.prefix].sort();
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(seen).toEqual([Path.from("room/.internal"), Path.from("room/catalog.pro")]);
@@ -430,7 +455,7 @@ test("a remote entry resolves by path and retracts on dispose", async () => {
 	handle?.close();
 
 	// Announced streams include remote entries.
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start", route: WireRoute.default });
 
 	dispose();
@@ -444,7 +469,7 @@ test("a remote entry resolves by path and retracts on dispose", async () => {
 
 test("a received route its announcer ends ends, and one its session loses goes offline", async () => {
 	const origin = new Producer();
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 
 	const ended = wireOf(origin).receive(Path.from("ended"), WireRoute.default);
 	const lost = wireOf(origin).receive(Path.from("lost"), WireRoute.default);
@@ -462,7 +487,7 @@ test("a received route its announcer ends ends, and one its session loses goes o
 
 test("a route received through a scoped handle goes offline when the handle closes", async () => {
 	const origin = new Producer();
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 
 	const scoped = origin.scope(Path.empty(), Path.Prefixes.all());
 	const route = wireOf(scoped).receive(Path.from("room"), WireRoute.default);
@@ -485,7 +510,7 @@ test("announced keeps a broader covering route at its prefix", async () => {
 
 	// The scope filters the route without changing the prefix it claims.
 	const scope = Path.from("room/alice");
-	const announced = consumer.routes(scope, { covering: true });
+	const announced = consumer.wireRoutes(scope, { covering: true });
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
 
 	dispose();
@@ -516,7 +541,7 @@ test("a local publish shadows a remote entry", async () => {
 	handle?.close();
 
 	// One path, one announcement, even though both tables route it.
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start", route: WireRoute.default });
 
 	// Dropping the local publish falls back to the remote entry without a retraction.
@@ -640,7 +665,7 @@ test("disposing the newest remote route promotes the fallback", async () => {
 	const keepNewer = newer.consume();
 	const disposeNewer = serve(origin, path, provider(newer));
 
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start" });
 
 	// The newer session dies: without an identity the promoted fallback is another source.
@@ -714,7 +739,7 @@ test("requests never appear in announced or the table", async () => {
 	expect(request.active.peek()).toBeDefined();
 	expect(wireOf(origin).routes(path)).toBe(false);
 
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	publish(origin, Path.from("real"));
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("real"), kind: "start" });
 
@@ -729,7 +754,7 @@ test("a republish restarts the path", async () => {
 	const path = Path.from("room");
 
 	publish(origin, path);
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, kind: "start" });
 
 	// A new broadcast takes the path: consumers must let go of the replaced one.
@@ -745,7 +770,7 @@ test("an identical reconnect restarts without an identity and is quiet with one"
 		const origin = new Producer();
 		const consumer = origin.consume();
 		const path = Path.from("room");
-		const announced = consumer.routes();
+		const announced = consumer.wireRoutes();
 		const route = WireRoute.normalize({ identity, hops: [PEER] });
 
 		const old = wireOf(origin).receive(path, route);
@@ -819,6 +844,8 @@ test("discovery reflects the attached sessions", async () => {
 test("followers share no subscription and follow discovery", () => {
 	const origin = new Producer();
 	const wire = wireOf(origin);
+	// A follower only joins a routing slot once a route covers its path.
+	const claim = origin.claim(Path.empty());
 
 	const subscribers = new Map<Signal<unknown>, number>();
 	const subscribe = Signal.prototype.subscribe;
@@ -854,6 +881,7 @@ test("followers share no subscription and follow discovery", () => {
 
 	for (const request of requests) request.close();
 	seeing();
+	claim.close();
 	origin.close();
 });
 
@@ -1013,7 +1041,7 @@ test("a hidden route is invisible to everyone until announce", async () => {
 	const request = consumer.request(path);
 	expect(request.active.peek()).toBeUndefined();
 
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(broadcastRoute.announced).toBe(false);
 	broadcastRoute.announce();
 	expect(broadcastRoute.announced).toBe(true);
@@ -1160,7 +1188,7 @@ test("a request prefers a cheaper received route over an announced local broadca
 	await settle();
 	const remote = request.active.peek();
 	expect(remote).toBeDefined();
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: path, route: { hops: [PEER] } });
 
 	// Re-priced below it, the local broadcast of the same identity wins at once: the request's
@@ -1182,7 +1210,7 @@ test("a request prefers a cheaper received route over an announced local broadca
 	origin.close();
 });
 
-test("an announced local broadcast shadows a broader claim shown at its path whatever its epoch", async () => {
+test.each([0n, 1n])("an announced local broadcast shadows a cheaper broader claim of epoch %s", async (epoch) => {
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room");
@@ -1191,7 +1219,7 @@ test("an announced local broadcast shadows a broader claim shown at its path wha
 		origin,
 		path,
 		provider(upstream),
-		WireRoute.normalize({ identity: IDENTITY, epoch: 1n, hops: [PEER], cost: 1n, above: 1n }),
+		WireRoute.normalize({ identity: IDENTITY, epoch, hops: [PEER], cost: 1n, above: 1n }),
 	);
 	const localRoute = origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 3n });
 	const local = localRoute.broadcast;
@@ -1246,33 +1274,6 @@ test("a broader claim shown at a path never supersedes the local broadcast again
 	origin.close();
 });
 
-test("an announced local broadcast shadows a cheaper broader claim shown at its path", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("room");
-	const upstream = new BroadcastProducer();
-	const dispose = serve(
-		origin,
-		path,
-		provider(upstream),
-		WireRoute.normalize({ identity: IDENTITY, hops: [PEER], cost: 1n, above: 1n }),
-	);
-	const localRoute = origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 3n });
-	const local = localRoute.broadcast;
-
-	const request = consumer.request(path);
-	await settle();
-	const active = request.active.peek();
-	expect(active).toBeDefined();
-	expect(readsFrom(active as BroadcastConsumer, local)).toBe(true);
-
-	request.close();
-	local.close();
-	dispose();
-	upstream.close();
-	origin.close();
-});
-
 test("the cheapest received route competes with the local broadcast, not the newest", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -1323,7 +1324,7 @@ test("a handle serves a request under live", async () => {
 	const consumer = origin.consume();
 	const handle = origin.claim(Path.from("live"));
 
-	expect(await consumer.routes().next()).toMatchObject({ prefix: Path.from("live"), kind: "start" });
+	expect(await consumer.wireRoutes().next()).toMatchObject({ prefix: Path.from("live"), kind: "start" });
 
 	const waiting = handle.requested().next();
 	const request = consumer.request(Path.from("live/cam"));
@@ -1387,7 +1388,7 @@ test("a received route still serves a broadcast a session delivered", async () =
 test("a re-priced route is delivered as an update", async () => {
 	const origin = new Producer();
 	const handle = origin.claim(Path.from("live"));
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("live"), kind: "start" });
 	handle.setCost(5n);
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("live"), kind: "update" });
@@ -1679,105 +1680,65 @@ test("a request on a replaced identity ends once its source goes", async () => {
 	origin.close();
 });
 
-// Without an identity nothing says a standby serves the winner's bytes: the winner going ends the
-// request instead of handing it to the standby.
-// A request left on a replaced identity still fails over within that identity: another route
-// of its identity serves the same bytes, so the request moves there rather than ending, while
-// fresh requests resolve the newer identity.
-test("a request on a replaced identity fails over to another route of it", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("replicated");
-	const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
+// A held request stays on its broadcast identity across failover while fresh readers see the new one.
+test.each(["remote", "local"] as const)(
+	"a request on a replaced identity fails over to its %s replica",
+	async (kind) => {
+		const origin = new Producer();
+		const consumer = origin.consume();
+		const path = Path.from("replicated");
+		const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
 
-	const primary = new BroadcastProducer();
-	const keepPrimary = primary.consume();
-	const disposePrimary = serve(origin, path, () => keepPrimary.clone(), WireRoute.normalize({ identity: IDENTITY }));
-	const replica = new BroadcastProducer();
-	const disposeReplica = serve(
-		origin,
-		path,
-		provider(replica),
-		WireRoute.normalize({ identity: IDENTITY, cost: 5n }),
-	);
-	const request = consumer.request(path);
-	await settle();
-	const first = request.active.peek();
-	expect(first).toBeDefined();
+		const primary = new BroadcastProducer();
+		const keepPrimary = primary.consume();
+		const disposePrimary = serve(
+			origin,
+			path,
+			() => keepPrimary.clone(),
+			WireRoute.normalize({ identity: IDENTITY }),
+		);
+		const route =
+			kind === "local" ? origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 5n }) : undefined;
+		const replica = route?.broadcast ?? new BroadcastProducer();
+		const disposeReplica = route
+			? () => replica.close()
+			: serve(origin, path, provider(replica), WireRoute.normalize({ identity: IDENTITY, cost: 5n }));
+		const request = consumer.request(path);
+		await settle();
+		const first = request.active.peek();
+		expect(first).toBeDefined();
 
-	const restarted = new BroadcastProducer();
-	const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
-	await settle();
-	expect(request.active.peek()).toBe(first);
+		const restarted = new BroadcastProducer();
+		const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
+		await settle();
+		expect(request.active.peek()).toBe(first);
 
-	disposePrimary();
-	await settle();
-	expect(request.closed.peek()).toBeUndefined();
-	expect(request.active.peek()).toBe(first);
-	expect(first?.identity).toBe(IDENTITY);
-	expect(readsFrom(first, replica)).toBe(true);
+		disposePrimary();
+		await settle();
+		expect(request.closed.peek()).toBeUndefined();
+		expect(request.active.peek()).toBe(first);
+		expect(first?.identity).toBe(IDENTITY);
+		expect(readsFrom(first, replica)).toBe(true);
 
-	const fresh = consumer.request(path);
-	await settle();
-	expect(fresh.active.peek()?.identity).toBe(newer);
+		const fresh = consumer.request(path);
+		await settle();
+		expect(fresh.active.peek()?.identity).toBe(newer);
 
-	// The replica going too ends it: nothing else serves its identity.
-	disposeReplica();
-	await settle();
-	expect(request.closed.peek()).toBeInstanceOf(StreamError);
+		// The replica going too ends it: nothing else serves its identity.
+		disposeReplica();
+		await settle();
+		expect(request.closed.peek()).toBeInstanceOf(StreamError);
 
-	fresh.close();
-	request.close();
-	disposeRestarted();
-	keepPrimary.close();
-	primary.close();
-	replica.close();
-	restarted.close();
-	origin.close();
-});
-
-// A local broadcast announced under the held identity is a replica too.
-test("a request on a replaced identity fails over to a local replica of it", async () => {
-	const origin = new Producer();
-	const consumer = origin.consume();
-	const path = Path.from("replicated");
-	const newer = Identity.parse("01900000-0000-7000-8000-000000000002");
-
-	const primary = new BroadcastProducer();
-	const keepPrimary = primary.consume();
-	const disposePrimary = serve(origin, path, () => keepPrimary.clone(), WireRoute.normalize({ identity: IDENTITY }));
-	const localRoute = origin.route(path, { identity: { id: IDENTITY, epoch: 0n }, cost: 5n });
-	const local = localRoute.broadcast;
-	const request = consumer.request(path);
-	await settle();
-	const first = request.active.peek();
-	expect(first).toBeDefined();
-
-	const restarted = new BroadcastProducer();
-	const disposeRestarted = serve(origin, path, provider(restarted), WireRoute.normalize({ identity: newer }));
-	await settle();
-	expect(request.active.peek()).toBe(first);
-
-	disposePrimary();
-	await settle();
-	expect(request.closed.peek()).toBeUndefined();
-	expect(request.active.peek()).toBe(first);
-	expect(first?.identity).toBe(IDENTITY);
-	expect(readsFrom(first, local)).toBe(true);
-
-	const fresh = consumer.request(path);
-	await settle();
-	expect(fresh.active.peek()?.identity).toBe(newer);
-
-	fresh.close();
-	request.close();
-	disposeRestarted();
-	local.close();
-	keepPrimary.close();
-	primary.close();
-	restarted.close();
-	origin.close();
-});
+		fresh.close();
+		request.close();
+		disposeRestarted();
+		keepPrimary.close();
+		primary.close();
+		if (!route) replica.close();
+		restarted.close();
+		origin.close();
+	},
+);
 
 // A takeover asked while the original source was briefly gone speaks for nobody once it is back:
 // its late refusal leaves the request on that source.
@@ -1837,7 +1798,7 @@ test("a draining route ranks below every other and still serves alone", async ()
 		provider(draining),
 		WireRoute.normalize({ identity: IDENTITY, cost: 1n, draining: true }),
 	);
-	const routes = origin.consume().routes();
+	const routes = origin.consume().wireRoutes();
 	const alone = await routes.next();
 	expect(alone?.kind).toBe("start");
 	expect(alone?.route.cost).toBe(1n);
@@ -2047,7 +2008,11 @@ test("announced lists what lies beneath the prefix while covering views and sess
 	const covering = await announcedView(reader, prefix, { covering: true });
 	expect([...selected.peek().keys()]).toEqual([Path.from("room/lobby/chat")]);
 	expect([...covering.peek().keys()].sort()).toEqual([Path.from("room"), Path.from("room/lobby/chat")]);
-	expect(Array.from(wireOf(reader).advertised.peek()?.keys() ?? []).sort()).toEqual([
+	const advertised = wireOf(reader).advertised;
+	const before = advertised.peek();
+	// Grant-only wakes must be distinguishable from changes to the scoped table.
+	expect(advertised.peek()).toBe(before);
+	expect(Array.from(before?.keys() ?? []).sort()).toEqual([
 		Path.from("cam.hang"),
 		Path.from("room"),
 		Path.from("room/lobby/chat"),
@@ -2055,6 +2020,7 @@ test("announced lists what lies beneath the prefix while covering views and sess
 
 	const nested = origin.claim(Path.from("project/room/lobby/mic"));
 	await new Promise<void>((resolve) => setImmediate(resolve));
+	expect(advertised.peek()?.has(Path.from("room/lobby/mic"))).toBe(true);
 	expect(selected.peek().has(Path.from("room/lobby/mic"))).toBe(true);
 	overlap.setCost(2n);
 	overlap.close();
@@ -2077,7 +2043,7 @@ test("announced filters before rooting and retains lifecycle, routing and watch 
 	const unlisten = wireOf(origin).interests((prefix, wanted) => interests.push(`${wanted ? "+" : "-"}${prefix}`));
 	const source = new BroadcastProducer();
 	const broad = origin.claim(Path.from("room"));
-	const stream = reader.routes();
+	const stream = reader.wireRoutes();
 	const events = stream[Symbol.asyncIterator]();
 	const covering = await announcedView(reader, undefined, { covering: true });
 	expect([...covering.peek().keys()]).toEqual([Path.empty()]);
@@ -2182,7 +2148,7 @@ test("a claim filed deeper ranks against the claim of its prefix", () => {
 
 // An announce stream rooted beneath claims of one prefix filed at several depths walks the whole
 // tier, as a request does: an identity's older epoch filed deeper never wins back the root once
-// its newer epoch is superseded by rank, as `TableCursor::best` in Rust.
+// its newer epoch is superseded by rank, as `RouteTable::best_at_root` in Rust.
 test("a rooted announce stream ranks the whole tier of claims covering its root", async () => {
 	const origin = new Producer();
 	const a = Identity.parse("a");
@@ -2377,7 +2343,7 @@ test("an announcement counts a lite-07 claim as one hop", async () => {
 	const b = Identity.parse("b");
 	const older = wireOf(origin).receive(room, { ...WireRoute.default, identity: Identity.parse("a"), claimed: true });
 	const newer = wireOf(origin).receive(room, { ...WireRoute.default, identity: b, hops: [PEER] });
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: room, route: { identity: b } });
 	announced.close();
 	older.close();
@@ -2530,7 +2496,8 @@ test("a serving session closing releases quiet origin change listeners", async (
 		for (let i = 0; i < 10; i++) {
 			const closed = new Once<null>();
 			const pending = race([wireOf(origin).changed(), closed]);
-			expect(listeners).toBe(5);
+			// Requests, the combined route table, and sessions.
+			expect(listeners).toBe(3);
 			closed.set(null);
 			expect(await pending).toBeNull();
 			expect(listeners).toBe(0);
@@ -2570,7 +2537,7 @@ test("a rooted producer shares the table and enforces its prefixes", async () =>
 	expect([...(await announcedView(nested)).peek().keys()]).toEqual([Path.from("alice")]);
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(() => nested.route(Path.from("bob"), { hidden: true }).broadcast).toThrow("outside the origin scope");
-	const announced = nested.routes();
+	const announced = nested.wireRoutes();
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect(await announced.next()).toMatchObject({ kind: "start", prefix: Path.from("alice") });
 	announced.close();
@@ -2637,6 +2604,31 @@ test("a broadcast a derived handle released cannot announce again", async () => 
 	origin.close();
 });
 
+test("a narrowed handle's snapshot holds only the subtrees it lists", async () => {
+	const origin = new Producer();
+	const scoped = origin.scope(Path.empty(), new Path.Prefixes([Path.Prefix.parse(Path.from("room/a"))]));
+	const inside = origin.routes(Path.from("room/a"));
+	const sibling = origin.routes(Path.from("room/b"));
+	const covering = origin.routes(Path.from("room"));
+	try {
+		await settle();
+		const release = wireOf(scoped).snapshot(Path.empty(), "offline");
+		await settle();
+		expect(inside.synced.peek()).toBe(false);
+		expect(covering.synced.peek()).toBe(false);
+		expect(sibling.synced.peek()).toBe(true);
+		release();
+		await settle();
+		expect(inside.synced.peek()).toBe(true);
+	} finally {
+		inside.close();
+		sibling.close();
+		covering.close();
+		scoped.close();
+		origin.close();
+	}
+});
+
 test("closing a derived handle withdraws the sessions and answers attached through it", async () => {
 	const origin = new Producer();
 	const consumer = origin.consume();
@@ -2648,7 +2640,7 @@ test("closing a derived handle withdraws the sessions and answers attached throu
 	const snapshot = wireOf(scoped).snapshot(Path.empty());
 	const interests: string[] = [];
 	const unlisten = wireOf(scoped).interests((prefix, wanted) => interests.push(`${wanted ? "+" : "-"}${prefix}`));
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	const upstream = new BroadcastProducer();
 	const withdraw = wireOf(scoped).answer(path, upstream.consume());
 	expect(withdraw).toBeDefined();
@@ -2827,7 +2819,7 @@ test("a scoped reader picks the best route its scope can see at a prefix", async
 	expect((await announcedView(reader, undefined, { covering: true })).peek().get(filed)?.cost).toBe(5n);
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect((await announcedView(origin, Path.from("room/video"), { covering: true })).peek().get(filed)?.cost).toBe(5n);
-	const announced = reader.routes(undefined, { covering: true });
+	const announced = reader.wireRoutes(undefined, { covering: true });
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	expect((await announced.next())?.route.cost).toBe(5n);
 	announced.close();
@@ -3143,6 +3135,93 @@ test("a broadcast above a pinned request of another identity shadows nothing", a
 	await demanded.catch(() => {});
 });
 
+// Compare each incremental update with the original full pick, including both identities
+// of a restart. Keep the listings and follower open across the entire trace.
+test("received claims settle at the full pick after each arrival, change and withdrawal", async () => {
+	const pool = Path.from("pool");
+	const path = Path.from("pool/job");
+	const identities = ["a", "b", "c"].map(Identity.parse);
+	const step = fc.record({
+		slot: fc.integer({ min: 0, max: 7 }),
+		change: fc.constantFrom("price", "epoch", "identity", "drain", "end"),
+		identity: fc.constantFrom(...identities),
+		cost: fc.bigInt({ min: 0n, max: 3n }),
+	});
+	await fc.assert(
+		fc.asyncProperty(fc.array(step, { minLength: 20, maxLength: 60 }), async (steps) => {
+			const origin = new Producer();
+			const broadcast = new BroadcastProducer();
+			const scoped = origin.scope(path, Path.Prefixes.all());
+			const listing = await announcedView(origin);
+			const covering = await announcedView(scoped, undefined, { covering: true });
+			const follower = origin.follow(path);
+			const held = new Map<number, { claim: Claim; route: WireRoute; arrival: number }>();
+			const serving: Promise<void>[] = [];
+			let next = 0;
+			try {
+				for (const { slot, change, identity, cost } of steps) {
+					const item = held.get(slot);
+					if (!item) {
+						const route = WireRoute.normalize({ identity, cost, claimed: true, draining: false });
+						const claim = wireOf(origin).receive(pool, route);
+						held.set(slot, { claim, route, arrival: next++ });
+						serving.push(
+							(async () => {
+								for await (const request of claim.requested()) request.serve(broadcast);
+							})(),
+						);
+					} else if (change === "end") {
+						wireOf(item.claim).end();
+						held.delete(slot);
+					} else {
+						const old = item.route;
+						switch (change) {
+							case "price":
+								item.route = { ...old, cost };
+								break;
+							case "drain":
+								item.route = { ...old, draining: !old.draining };
+								break;
+							case "epoch":
+								item.route = { ...old, epoch: (old.epoch ?? 0n) + 1n };
+								break;
+							case "identity":
+								item.route = { ...old, identity };
+								break;
+						}
+						if (item.route.identity !== old.identity || item.route.epoch !== old.epoch)
+							item.arrival = next++;
+						wireOf(item.claim).update(item.route);
+					}
+					await settle();
+					const filed = [...held.values()]
+						.sort((a, b) => b.arrival - a.arrival)
+						.map(({ route, arrival }, order) => ({
+							prefix: pool,
+							depth: 1,
+							candidate: route,
+							route,
+							arrival,
+							order,
+						}));
+					const expected = bestOfTier(path, filed)?.route;
+					expect(listing.peek().get(pool)).toEqual(bestOfTier(pool, filed)?.route);
+					expect(covering.peek().get(Path.empty())).toEqual(expected);
+					expect(follower.active.peek()?.identity).toBe(expected?.identity);
+				}
+			} finally {
+				follower.close();
+				await listing.close();
+				await covering.close();
+				origin.close();
+				broadcast.close();
+				await Promise.all(serving);
+			}
+		}),
+		{ seed: 0x6d6f71, numRuns: 60 },
+	);
+});
+
 // Differential: a listing kept current one changed path at a time presents what a listing opened
 // afresh does, on the same origin after every write and on an origin rebuilt from the final routes.
 test("a listing updated per changed path matches one built from scratch", async () => {
@@ -3174,25 +3253,25 @@ test("a listing updated per changed path matches one built from scratch", async 
 	);
 	// Each listing shape a reader can open: by prefix, covering, exact, hidden, and through scopes.
 	const listings = (origin: Producer) => [
-		origin.consume().routes(),
-		origin.consume().routes(Path.from("a/b"), { covering: true }),
-		origin.consume().routes(Path.from("a/b"), { exact: true }),
-		origin.consume().routes(Path.from("a"), { hidden: true }),
+		origin.consume().wireRoutes(),
+		origin.consume().wireRoutes(Path.from("a/b"), { covering: true }),
+		origin.consume().wireRoutes(Path.from("a/b"), { exact: true }),
+		origin.consume().wireRoutes(Path.from("a"), { hidden: true }),
 		origin
 			.scope(Path.from("a"), Path.Prefixes.parse(["b"]))
 			.consume()
-			.routes(Path.empty(), { covering: true }),
+			.wireRoutes(Path.empty(), { covering: true }),
 		origin
 			.scope(Path.empty(), Path.Prefixes.parse(["a/b/c", "x"]))
 			.consume()
-			.routes(),
+			.wireRoutes(),
 		origin
 			.scope(Path.empty(), Path.Prefixes.parse(["a/b/d", "a/b/c", "x"]))
 			.consume()
-			.routes(Path.from("a"), { covering: true }),
-		origin.consume().routes(Path.from("a/b/c"), { exact: true }),
+			.wireRoutes(Path.from("a"), { covering: true }),
+		origin.consume().wireRoutes(Path.from("a/b/c"), { exact: true }),
 	];
-	const view = async (stream: ReturnType<Producer["routes"]>) => {
+	const view = async (stream: ReturnType<Producer["wireRoutes"]>) => {
 		const value = new Map<Path.Valid, WireRoute>();
 		const done = (async () => {
 			for await (const event of stream) {
@@ -3340,7 +3419,7 @@ test("the newest epoch of an identity is announced in place over a cheaper one",
 	const origin = new Producer();
 	const consumer = origin.consume();
 	const path = Path.from("room/alice");
-	const announced = consumer.routes();
+	const announced = consumer.wireRoutes();
 	const identity = Identity.random();
 
 	const oldRoute = origin.route(path, { identity: { id: identity, epoch: 1n }, cost: 1n });
@@ -3365,6 +3444,70 @@ test("the newest epoch of an identity is announced in place over a cheaper one",
 });
 
 const NEWER = Identity.parse("01900000-0000-7000-8000-000000000002");
+
+test("signals notify on a new epoch of the same route identity", async () => {
+	const route = WireRoute.normalize({ identity: Identity.random(), epoch: 1n });
+	const first = routeInfo(route);
+	const next = routeInfo({ ...route, epoch: 2n });
+	const token = new Signal(defined(first.incarnation));
+	const info = new Signal(first);
+	let observedToken: Incarnation | undefined;
+	let observedRoute: typeof first | undefined;
+	token.changed((value) => {
+		observedToken = value;
+	});
+	info.changed((value) => {
+		observedRoute = value;
+	});
+
+	token.set(defined(next.incarnation));
+	info.set(next);
+	await yieldNow();
+	expect(observedToken).toBe(next.incarnation);
+	expect(observedRoute).toBe(next);
+});
+
+test("a resolution matches its route incarnation", async () => {
+	const origin = new Producer();
+	const path = Path.from("live");
+	const routes = origin.consume().wireRoutes();
+	const source = new BroadcastProducer();
+	const standalone = source.consume();
+	expect(standalone.incarnation).toBeUndefined();
+	standalone.close();
+	const tokens = new Set<Incarnation>();
+	const held = [];
+	for (const [identity, epoch, cost, kind] of [
+		[IDENTITY, 1n, 3n, "start"],
+		[IDENTITY, 2n, 2n, "update"],
+		[NEWER, 2n, 1n, "restart"],
+	] as const) {
+		const close = serve(origin, path, () => source.consume(), { identity, epoch, cost, hops: [PEER] });
+		const event = defined(await routes.next());
+		expect(event.kind).toBe(kind);
+		const token = defined(routeInfo(event.route).incarnation);
+		expect(tokens.has(token)).toBe(false);
+		tokens.add(token);
+		const request = origin.consume().request(path);
+		await settle();
+		const resolved = defined(request.active.peek());
+		expect(resolved.incarnation).toBe(token);
+		const listing = origin.consume().announced();
+		expect((await listing.next())?.route.incarnation).toBe(token);
+		listing.close();
+		held.push({ close, request, resolved, token });
+	}
+	for (const { close, request, resolved, token } of held) {
+		const clone = resolved.clone();
+		expect(clone.incarnation).toBe(token);
+		clone.close();
+		request.close();
+		close();
+	}
+	source.close();
+	routes.close();
+	origin.close();
+});
 
 test("demand held across an identity change asks again, unless it named the old identity", async () => {
 	const origin = new Producer();
@@ -3555,7 +3698,7 @@ test.each([
 	if (named !== undefined) expect(from).toBe(named);
 	const to = NEWER;
 	const requests = dynamic.requested();
-	const announced = origin.consume().routes();
+	const announced = origin.consume().wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix, kind: "start" });
 
 	const held = origin.consume().request(path);
@@ -3781,6 +3924,44 @@ test("published names refuse navigation segments", () => {
 	} finally {
 		origin.close();
 	}
+});
+
+test("a follower waits for an announced claim to answer before reporting sync", async () => {
+	const origin = new Producer();
+	const claim = origin.claim(Path.from("pool"));
+	const following = origin.follow(Path.from("pool/job"));
+	const requests = claim.requested();
+	const request = (await requests.next()).value;
+	expect(following.synced.peek()).toBe(false);
+	const broadcast = new BroadcastProducer();
+	request.serve(broadcast);
+	await settle();
+	expect(following.active.peek()).toBeDefined();
+	expect(following.synced.peek()).toBe(true);
+	following.close();
+	await requests.return?.();
+	broadcast.close();
+	claim.close();
+	origin.close();
+});
+
+test("a follower syncs with just the initial sets covering its path", () => {
+	const origin = new Producer();
+	const scoped = origin.scope(Path.empty(), Path.Prefixes.all());
+	const following = scoped.follow(Path.from("room/cam"));
+	const beneath = wireOf(scoped).snapshot(Path.from("room/cam/other"));
+	expect(following.synced.peek()).toBe(true);
+	const above = wireOf(scoped).snapshot(Path.from("room"));
+	expect(following.synced.peek()).toBe(false);
+	above();
+	expect(following.synced.peek()).toBe(true);
+	const detach = wireOf(scoped).attach(false);
+	expect(following.synced.peek()).toBe(false);
+	detach();
+	expect(following.synced.peek()).toBe(true);
+	beneath();
+	following.close();
+	origin.close();
 });
 
 test("an exact listing reports only what could serve its path, and waits only on sets above it", async () => {

@@ -6,7 +6,7 @@
 //! what every CMAF and MKV consumer expects. [`Export`] subscribes to a
 //! catalog-narrowed H.264 rendition and emits an Annex-B elementary
 //! stream; [`Split`] does the byte-level framing of an Annex-B stream and
-//! [`Import`] is the pure frame publisher that resolves the catalog.
+//! [`Import`] is the frame publisher that resolves the catalog.
 //! Length-prefixed NALU has no stream framing; wrap one access unit with
 //! `avc1_frame`.
 //!
@@ -16,6 +16,7 @@
 
 mod export;
 mod import;
+mod reorder;
 mod split;
 
 pub use export::*;

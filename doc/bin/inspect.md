@@ -5,10 +5,9 @@ description: See what is live on a relay, watch it change, read a group, and rea
 
 # Inspect a relay
 
-Every question here has two answers: a [`moq`](/bin/cli) verb that speaks MoQ
-with the session's own auth, and a `curl` against the relay's
-[HTTP endpoints](/bin/relay/http). The examples use the local dev relay from
-`just dev`; in production, swap in your relay's URL and add a `?jwt=` token.
+Use [`moq`](/bin/cli) with the session's own auth or query the relay's
+[HTTP endpoints](/bin/relay/http). For production, replace the local
+`just dev` URL and add a `?jwt=` token.
 
 | Question | MoQ | HTTP |
 | --- | --- | --- |
@@ -66,8 +65,8 @@ until it is produced.
 
 ## Stats
 
-A relay with [`[stats]`](/bin/relay/config#stats) enabled publishes its
-counters as ordinary broadcasts under `.stats`, so the same tools read them.
+[Full mode](/bin/relay/config#stats) publishes counters as broadcasts under
+`.stats`. Aggregate mode exposes totals only on the internal [`/metrics`](/bin/relay/http#get-metrics) endpoint.
 Dial the `.stats` path, which the token must cover:
 
 ```bash

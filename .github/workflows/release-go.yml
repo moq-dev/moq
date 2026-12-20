@@ -41,7 +41,7 @@ permissions:
 # tags, so two concurrent runs could race to the same tag.
 concurrency:
   group: release-go
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   ffi-release:
@@ -170,24 +170,16 @@ jobs:
             exit 0
           fi
 
-          # Ask the origin moq.dev sends `go get` to (temporary: the git mirror
-          # until the go.moq.dev cutover). Distinguish "absent" from a lookup
-          # failure: a network error must fail loudly, not masquerade as "defer"
-          # (nothing retries a wrapper-only push, so a silent skip would drop
-          # the release).
-          ORIGIN=$(just go ffi-origin)
-          case "$ORIGIN" in
-            # The .info goes up last, so it means the version is whole.
-            mod) MOD_URL="https://go.moq.dev/moq.dev/moq-ffi/@v/v${FFI_VERSION}.info" ;;
-            git) MOD_URL="https://raw.githubusercontent.com/moq-dev/moq-go-ffi/v${FFI_VERSION}/go.mod" ;;
-          esac
+          # The proxy uploads .info last. A 404 defers to the FFI release chain.
+          # Fail other lookups loudly since nothing retries a wrapper-only push.
+          MOD_URL="https://go.moq.dev/moq.dev/moq-ffi/@v/v${FFI_VERSION}.info"
           if ! STATUS=$(curl -sS -o /dev/null -w '%{http_code}' "$MOD_URL"); then
             echo "::error::failed to query $MOD_URL"
             exit 1
           fi
           case "$STATUS" in
             200)
-              echo "moq.dev/moq-ffi v${FFI_VERSION} is published ($ORIGIN); proceeding."
+              echo "moq.dev/moq-ffi v${FFI_VERSION} is published; proceeding."
               ;;
             404)
               echo "::warning::moq.dev/moq-ffi v${FFI_VERSION} is not published yet; deferring to the FFI release chain."

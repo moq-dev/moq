@@ -47,7 +47,7 @@ var (
 	ErrCancelled = ffi.ErrMoqErrorCancelled
 	// ErrClosed is returned when the session or stream has closed; IsShutdown treats it as a graceful stop.
 	ErrClosed = ffi.ErrMoqErrorClosed
-	// ErrDropped is returned when a producer was released without finishing or aborting, so the content is incomplete.
+	// ErrDropped is returned when a producer was released without finishing, so the content is incomplete.
 	ErrDropped = ffi.ErrMoqErrorDropped
 	// ErrBusy is returned when a call races an in-flight call on the same handle, such as a second video Write before the first returns.
 	ErrBusy = ffi.ErrMoqErrorBusy

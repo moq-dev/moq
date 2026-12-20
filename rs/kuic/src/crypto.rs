@@ -2,7 +2,7 @@
 //!
 //! The handshake runs on rustls, with the provider its config was built on. The traits here are
 //! crate-private:
-//! rustls is their one real implementation, and the plaintext one behind the `fuzz` feature
+//! rustls is their one real implementation, and the plaintext one behind the `_fuzz` feature
 //! serves the fuzz target and the benchmarks.
 
 use std::{str, sync::Arc};
@@ -118,7 +118,6 @@ pub(crate) trait ClientConfig: Send + Sync {
 
 	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
 	/// multipath needs
-	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
 	fn multipath(&self) -> bool;
 }
 
@@ -148,7 +147,6 @@ pub(crate) trait ServerConfig: Send + Sync {
 
 	/// Whether every QUIC suite it may negotiate seals and opens packets on any path, as RFC 10069
 	/// multipath needs
-	#[cfg_attr(not(test), expect(dead_code, reason = "multipath negotiation is the first caller"))]
 	fn multipath(&self) -> bool;
 }
 

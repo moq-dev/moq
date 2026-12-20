@@ -107,7 +107,7 @@ pub struct Config {
 	#[usage(skip)]
 	pub(crate) listen: Option<String>,
 
-	/// Plaintext qmux TCP listener (`--listen-tcp-bind`, no TLS).
+	/// QMux TCP listener (`--listen-tcp-bind`), plaintext unless `--listen-tcp-tls` is set.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub tcp: crate::tcp::Config,
@@ -121,7 +121,8 @@ pub struct Config {
 
 	/// Restrict the server to specific MoQ protocol version(s).
 	///
-	/// By default, the server accepts every supported version except the partial `moq-transport-23`.
+	/// By default, the server accepts every supported version except the work-in-progress
+	/// the partial `moq-transport-23`.
 	/// Use this to restrict to specific versions, e.g. `--listen-version moq-lite-02`.
 	/// Can be specified multiple times to accept a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -329,19 +330,6 @@ pub(crate) struct Legacy {
 		name = "server-version",
 		long = "server-version",
 		env = "MOQ_SERVER_VERSION",
-		choices(
-			"moq-lite-01",
-			"moq-lite-02",
-			"moq-lite-03",
-			"moq-lite-04",
-			"moq-lite-05",
-			"moq-lite-06",
-			"moq-lite-07",
-			"moq-transport-18",
-			"moq-transport-20",
-			"moq-transport-22",
-			"moq-transport-23"
-		),
 		hide = true
 	)]
 	version: Vec<moq_net::Version>,
@@ -461,7 +449,7 @@ impl Config {
 	///
 	/// A binary checks this before anything else and exits when it isn't empty. The
 	/// old spellings are parsed so the process can name their replacement, not so it
-	/// can honor them: [`crate::Server::new`] rejects them too, so a config that
+	/// can honor them: [`crate::server::Config::init`] rejects them too, so a config that
 	/// skipped the check can't reach a listener that quietly ignored half of it.
 	pub fn deprecated(&self) -> crate::cli::Deprecated {
 		let mut found = self.legacy.deprecated();
@@ -543,6 +531,18 @@ impl Config {
 				"tls.identity needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
+				!tcp_tls && self.tls.provider.is_some(),
+				"tls.provider needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
+				!tcp_tls && self.tls.resolver.is_some(),
+				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
+				!tcp_tls && self.tls.reload.is_some(),
+				"tls.reload needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
 				self.preferred_v4.is_some(),
 				"--listen-preferred-v4 needs a QUIC listener (--listen)",
 			),
@@ -576,7 +576,7 @@ impl Config {
 
 	/// The QUIC listener settings, for a runtime outside this crate to map.
 	///
-	/// Refuses released spellings and invalid combinations, as [`crate::Server::new`]
+	/// Refuses released spellings and invalid combinations, as [`crate::server::Config::init`]
 	/// does. Destructures every field, so a new one fails to compile here until it is
 	/// either carried into [`Resolved`] or named as something a QUIC listener never
 	/// reads.
@@ -936,10 +936,27 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 7] = [
+		let cases: [(&str, Set); 10] = [
+			("tls.provider", |c| c.tls.provider = Some(crate::crypto::provider())),
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
+			("tls.reload", |c| {
+				c.tls.reload = Some(crate::tls::ReloadTrigger::default())
+			}),
+			("tls.resolver", |c| {
+				#[derive(Debug)]
+				struct NoCert;
+				impl rustls::server::ResolvesServerCert for NoCert {
+					fn resolve(
+						&self,
+						_: rustls::server::ClientHello<'_>,
+					) -> Option<std::sync::Arc<rustls::sign::CertifiedKey>> {
+						None
+					}
+				}
+				c.tls.resolver = Some(std::sync::Arc::new(NoCert));
+			}),
 			("--listen-preferred-v4", |c| {
 				c.preferred_v4 = Some("192.0.2.1:443".parse().unwrap())
 			}),

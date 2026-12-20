@@ -1,0 +1,75 @@
+name: NVIDIA
+
+# Non-gating NVIDIA hardware suite on `public-nvidia` (`nixos`), the only
+# workflow that runner group admits for this repository. GitHub's native merge
+# queue calls this via `workflow_call` from queue.yml (passing `affected`).
+# Kixel Queue and direct pushes to protected `main` trigger the `push` path
+# after landing (skipping `github-merge-queue[bot]`, which already ran on
+# `merge_group`) so `quest-land`'s candidate cleanup never cancels a live run.
+on:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      affected:
+        description: The group's diff can affect the NVIDIA tests (used by merge_group callers).
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  nvidia:
+    name: Tests
+    # The runner group restricts this file and ref. Check the calling event
+    # here so other workflows cannot run a different tree on the device.
+    # GitHub's native merge queue passes `affected` from queue-build.yml;
+    # non-merge-queue pushes to protected `main` compute their own diff scope
+    # below, avoiding a duplicate GPU run for native merge-queue landings.
+    if: github.repository == 'moq-dev/moq' && ((inputs.affected && github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')) || (github.event_name == 'push' && !github.event.deleted && github.ref_protected && github.ref == 'refs/heads/main' && github.workflow == 'NVIDIA' && github.actor != 'github-merge-queue[bot]'))
+    runs-on: [self-hosted, public-nvidia, nixos]
+    timeout-minutes: 60
+    env:
+      NEXTEST_TEST_THREADS: 8
+    steps:
+      # Actions expressions compare strings case-insensitively, so enforce the
+      # exact main ref and workflow before touching the checkout or device.
+      - name: Verify main ref
+        if: github.event_name == 'push'
+        env:
+          REF: ${{ github.ref }}
+          WORKFLOW: ${{ github.workflow }}
+        run: |
+          if [[ "$REF" != 'refs/heads/main' || "$WORKFLOW" != 'NVIDIA' ]]; then
+            echo "::error::unexpected push context: $WORKFLOW on $REF" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history on push so scope can diff github.event.before..HEAD;
+          # merge_group already received `affected` from queue-build.yml.
+          # Quoted '0' so GitHub Actions does not treat numeric 0 as falsy in `&& ... || ...`.
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+      - name: NVIDIA test scope
+        id: scope
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" != 0000000000000000000000000000000000000000 ]] \
+            && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
+            affected=$(nix develop --command just rs nvidia-affected "$BEFORE")
+            [[ "$affected" == true || "$affected" == false ]]
+          else
+            affected=true
+          fi
+          printf 'affected=%s\n' "$affected" >> "$GITHUB_OUTPUT"
+      - name: Rust cache
+        if: github.event_name != 'push' || steps.scope.outputs.affected == 'true'
+        uses: ./.github/actions/rust-cache
+      - name: NVIDIA tests
+        if: github.event_name != 'push' || steps.scope.outputs.affected == 'true'
+        run: exec nix develop --command just rs nvidia

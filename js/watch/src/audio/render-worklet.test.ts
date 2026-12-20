@@ -1,46 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import type { Message, State } from "./render.ts";
+import type { Message } from "./render.ts";
 
-// Load the real processor with only the browser registration boundary replaced. Each identity
-// gets its own port, and the globals are restored before any other test can use them.
-class Processor {
-	readonly sent: State[] = [];
-	readonly port = {
-		onmessage: null as ((event: MessageEvent<Message>) => void) | null,
-		postMessage: (state: State) => this.sent.push(state),
-	};
-}
-interface Renderer extends Processor {
-	process(inputs: Float32Array[][], outputs: Float32Array[][], parameters: Record<string, Float32Array>): boolean;
-}
-let Render: new () => Renderer;
-const globals = ["AudioWorkletProcessor", "registerProcessor"] as const;
-const previous = globals.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
-try {
-	Object.defineProperties(globalThis, {
-		AudioWorkletProcessor: { configurable: true, value: Processor },
-		registerProcessor: {
-			configurable: true,
-			value: (name: string, processor: new () => Renderer) => {
-				expect(name).toBe("render");
-				Render = processor;
-			},
-		},
-	});
-	await import("./render-worklet.ts");
-} finally {
-	for (const [i, name] of globals.entries()) {
-		const descriptor = previous[i];
-		if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-		else Reflect.deleteProperty(globalThis, name);
-	}
-}
+import { Render } from "./render-worklet.test-util.ts";
 
 // A 100 ms floor at 1 kHz, with no clock until a test sends one.
-function renderer() {
+function renderer(rate = 1000) {
 	const render = new Render();
 	const send = (data: Message) => render.port.onmessage?.({ data } as MessageEvent<Message>);
-	send({ type: "init", channels: 1, rate: 1000, latency: 100, bound: 0 });
+	send({ type: "init", channels: 1, rate, latency: 100, bound: 0 });
 	return {
 		send,
 		sent: render.sent,
@@ -63,16 +30,42 @@ describe("render dispatch", () => {
 	it("truncates the old track's tail without flushing the due prefix", () => {
 		const { send, read } = renderer();
 		send({ type: "data", timestamp: 0, data: [new Float32Array(200).fill(1)] });
-		expect([...read(50)]).toEqual(Array(50).fill(1));
+		expect([...read(50)]).toEqual([0.5, ...Array(49).fill(1)]);
 		send({ type: "truncate", timestamp: 100_000 });
 		send({ type: "data", timestamp: 100_000, data: [new Float32Array(20).fill(2)] });
 		const output = read(100);
-		// A short quantum fades its final 64 samples. The full prefix remains untouched and the
+		// A splice and a short quantum both ramp from the preceding sample. The full prefix remains untouched and the
 		// retired tail is silent, so ignoring either message changes the output.
 		expect([...output.slice(0, 6)]).toEqual(Array(6).fill(1));
 		expect(output[50]).toBeGreaterThan(0);
 		expect(output[50]).toBeLessThan(2);
-		expect([...output.slice(70)]).toEqual(Array(30).fill(0));
+		expect([...output.slice(70)]).toEqual([1, ...Array(29).fill(0)]);
+	});
+
+	it("keeps a 6 kHz tone within its peak when a quantum ends at a zero crossing", () => {
+		const { send, read } = renderer(48_000);
+		const tone = Float32Array.from({ length: 5120 }, (_, i) => 0.5 * Math.sin(((i + 1) * Math.PI) / 4));
+		send({ type: "data", timestamp: 0, data: [tone] });
+		for (let i = 0; i < 40; i++) read(128);
+		expect(Math.max(...read(128).map(Math.abs))).toBeLessThanOrEqual(0.5);
+	});
+
+	it("fades into a hole at a rendition cut", () => {
+		const { send, read } = renderer();
+		send({ type: "data", timestamp: 0, data: [new Float32Array(100).fill(1)] });
+		send({ type: "truncate", timestamp: 120_000 });
+		send({ type: "data", timestamp: 120_000, data: [new Float32Array(100).fill(-1)] });
+		expect([...read(110).slice(99, 102)]).toEqual([1, 0.5, 0]);
+	});
+
+	it("crossfades utterances when the clock skips the entire pause", () => {
+		const { send, read } = renderer();
+		send({ type: "data", timestamp: 0, data: [new Float32Array(100).fill(1)] });
+		send({ type: "end", timestamp: 100_000 });
+		send({ type: "reset", epoch: 1, next: true });
+		send({ type: "data", timestamp: 104_000, data: [new Float32Array(100).fill(-1)] });
+		send({ type: "clock", timestamp: 4_000, time: 0 });
+		expect([...read(110).slice(99, 102)]).toEqual([1, 0, -1]);
 	});
 
 	it("echoes the applied reset epoch and anchors a replacement behind the previous timeline", () => {
@@ -80,8 +73,8 @@ describe("render dispatch", () => {
 		send({ type: "data", timestamp: 10_000_000, data: [new Float32Array(200).fill(1)] });
 		read(20);
 		send({ type: "reset", epoch: 7 });
-		// Until it refills, no old samples may escape the reset.
-		expect([...read(20)]).toEqual(Array(20).fill(0));
+		// Only the fade from the last heard sample survives the flush.
+		expect([...read(20)]).toEqual([0.5, ...Array(19).fill(0)]);
 		send({ type: "data", timestamp: 500_000, data: [new Float32Array(100).fill(2)] });
 		for (let i = 0; i < 3; i++) read(20);
 		expect(sent).toEqual([
@@ -105,7 +98,7 @@ describe("render dispatch", () => {
 	it("keeps playing through a latency rise, keeping unread PCM", () => {
 		const { send, read } = renderer();
 		send({ type: "data", timestamp: 0, data: [new Float32Array(100).fill(1)] });
-		expect([...read(20)]).toEqual(Array(20).fill(1));
+		expect([...read(20)]).toEqual([0.5, ...Array(19).fill(1)]);
 		send({ type: "latency", latency: 200, bound: 0 });
 		expect([...read(20)]).toEqual(Array(20).fill(1));
 		send({ type: "data", timestamp: 100_000, data: [new Float32Array(120).fill(2)] });
@@ -153,7 +146,7 @@ it("fills a declared silence with comfort noise and counts no underrun", () => {
 	const quiet = 0.0002;
 	send({ type: "data", timestamp: 0, data: [new Float32Array(200).fill(quiet)] });
 	send({ type: "end", timestamp: 200_000 });
-	for (let i = 0; i < 10; i++) expect(read(20)[0]).toBeCloseTo(quiet, 9);
+	for (let i = 0; i < 10; i++) expect(read(20)[0]).toBeCloseTo(i ? quiet : quiet / 2, 9);
 
 	const rms = (samples: Float32Array) => Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
 	const noise = read(2000);
@@ -201,7 +194,9 @@ it("caps comfort noise at -60 dBFS after loud audio", () => {
 	send({ type: "data", timestamp: 0, data: [new Float32Array(200).fill(0.5)] });
 	send({ type: "end", timestamp: 200_000 });
 	for (let i = 0; i < 10; i++) read(20);
-	expect(Math.max(...read(2000).map(Math.abs))).toBeLessThanOrEqual(0.001 * Math.sqrt(3));
+	const output = read(2000);
+	expect(output[0]).toBeCloseTo(0.25, 2); // causal fade from the last sample
+	expect(Math.max(...output.slice(1).map(Math.abs))).toBeLessThanOrEqual(0.001 * Math.sqrt(3));
 });
 
 it("adds no noise to a source that was already silent", () => {
@@ -223,7 +218,7 @@ it("holds PCM without consuming it until the shared startup gate opens", () => {
 	send({ type: "reset", epoch: 1, playing: false });
 	send({ type: "data", timestamp: 0, data: [new Float32Array(200).fill(2)] });
 	send({ type: "playing", playing: true, epoch: 0 });
-	expect([...read(20)]).toEqual(Array(20).fill(0));
+	expect([...read(20)]).toEqual([0.5, ...Array(19).fill(0)]);
 	send({ type: "playing", playing: true, epoch: 1 });
 	expect(read(100)[99]).toBe(2);
 });

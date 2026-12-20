@@ -46,6 +46,7 @@ pub(crate) enum Work {
 	Open(Session),
 	Close(SessionId),
 	Frame(Job),
+	Demand,
 	/// The first camera attached, so a session waiting for its device can open.
 	Attached,
 	/// A camera's producer failed: fail this session.
@@ -64,6 +65,8 @@ struct State {
 	session: Option<Session>,
 	/// Renditions with subscribers, as a mask of session indices.
 	demand: u8,
+	/// At most one wakeup queued while the encoder thread is busy.
+	demand_pending: bool,
 	/// Renditions whose next frame must be an IDR.
 	resync: u8,
 	sources: Vec<Attached>,
@@ -93,6 +96,7 @@ struct Attached {
 
 /// What to encode from one picture.
 struct Plan {
+	demand: u8,
 	session: SessionId,
 	renditions: Vec<Planned>,
 }
@@ -110,6 +114,7 @@ impl Stream {
 			state: Mutex::new(State {
 				session: None,
 				demand: 0,
+				demand_pending: false,
 				resync: 0,
 				sources: Vec::new(),
 				device: None,
@@ -242,10 +247,18 @@ impl Stream {
 		if u32::from(renditions) >> count != 0 {
 			bail!("demand mask {renditions:#b} names renditions beyond {count}");
 		}
+		if state.demand == renditions {
+			return Ok(());
+		}
 		// A rendition that gains subscribers starts at an IDR; pictures it
 		// skipped while idle are not references anything can use.
 		state.resync |= renditions & !state.demand;
 		state.demand = renditions;
+		// Parking the camera leaves no next frame to release its encoders.
+		if !state.demand_pending {
+			state.demand_pending = true;
+			self.send(Work::Demand);
+		}
 		state.retarget();
 		Ok(())
 	}
@@ -273,6 +286,11 @@ impl Stream {
 }
 
 impl State {
+	fn take_demand(&mut self) -> Option<(SessionId, u8)> {
+		self.demand_pending = false;
+		Some((self.session.as_ref()?.key, self.demand))
+	}
+
 	fn renditions(&self, key: SessionId) -> Result<usize> {
 		match &self.session {
 			Some(session) if session.key == key => Ok(session.renditions.len()),
@@ -303,6 +321,7 @@ impl State {
 			self.resync &= !bit;
 		}
 		Some(Plan {
+			demand: self.demand,
 			session: session.key,
 			renditions,
 		})
@@ -356,6 +375,18 @@ fn run(stream: &Arc<Stream>, output: &Output, work: mpsc::Receiver<Work>) {
 					encoding = open(stream, output, session, device);
 				}
 			}
+			Work::Demand => {
+				let Some((key, demand)) = stream.state.lock().take_demand() else {
+					continue;
+				};
+				let Some(open) = encoding.as_mut().filter(|open| open.session.key == key) else {
+					continue;
+				};
+				if let Err(err) = open.set_demand(demand) {
+					encoding = None;
+					fail(stream, output, key, &err);
+				}
+			}
 			Work::Close(key) => {
 				if encoding.as_ref().is_some_and(|open| open.session.key == key) {
 					encoding = None;
@@ -384,12 +415,20 @@ fn run(stream: &Arc<Stream>, output: &Output, work: mpsc::Receiver<Work>) {
 	}
 }
 
-/// Open the encoders for `session` on `device` and send the worker each
-/// rendition's parameter sets.
+/// Send the worker each rendition's parameter sets before it has subscribers.
 fn open(stream: &Stream, output: &Output, session: Session, device: Device) -> Option<Encoding> {
 	let key = session.key;
 	match Encoding::open(session, device) {
-		Ok((opened, configs)) => {
+		Ok((mut opened, configs)) => {
+			// Demand can arrive before the first camera supplies its device.
+			let state = stream.state.lock();
+			state.renditions(key).ok()?;
+			let demand = state.demand;
+			drop(state);
+			if let Err(err) = opened.set_demand(demand) {
+				fail(stream, output, key, &err);
+				return None;
+			}
 			for (rendition, init) in configs.into_iter().enumerate() {
 				output.send(
 					key.connection,
@@ -430,9 +469,9 @@ fn frame(
 ) -> Result<(), (SessionId, anyhow::Error)> {
 	let (generation, number, timestamp_us) = (job.generation, job.frame, job.timestamp_us);
 	// Publish only a picture an encoder will read: an unread frame never signals
-	// completion, which loses its slot. Dropping the job instead hands the slot
-	// straight back, which is safe because the producer orders every copy into
-	// an image after its previous one.
+	// completion, which loses its slot. Dropping the job instead returns the
+	// slot as skipped, so the producer waits for its own `ready` and reacquires
+	// the image before copying into it again.
 	let Some(plan) = stream.plan(job.source().id, generation, timestamp_us) else {
 		return Ok(());
 	};
@@ -443,6 +482,9 @@ fn frame(
 	if plan.renditions.is_empty() {
 		return Ok(());
 	}
+	// A queued picture can see new demand before its wakeup reaches us.
+	// Finish opening before publishing a slot that must have a GPU reader.
+	encoding.set_demand(plan.demand).map_err(|err| (key, err))?;
 	let image = job.publish().map_err(|err| (key, err))?;
 	encoding
 		.encode(stream, output, image, plan, number, timestamp_us)
@@ -451,7 +493,8 @@ fn frame(
 
 struct Encoding {
 	session: Session,
-	encoders: Vec<Encoder>,
+	device: Device,
+	encoders: Vec<Option<Encoder>>,
 	gate: Gate,
 }
 
@@ -489,26 +532,45 @@ impl Gate {
 	}
 }
 
+/// Release unwanted sessions first so switching renditions needs no spare GPU slot.
+fn reconcile<E>(encoders: &mut [Option<E>], demand: u8, mut open: impl FnMut(usize) -> Result<E>) -> Result<()> {
+	for (index, encoder) in encoders.iter_mut().enumerate() {
+		if demand & (1 << index) == 0 {
+			*encoder = None;
+		}
+	}
+	for (index, encoder) in encoders.iter_mut().enumerate() {
+		if demand & (1 << index) != 0 && encoder.is_none() {
+			*encoder = Some(open(index)?);
+		}
+	}
+	Ok(())
+}
+
 impl Encoding {
-	/// Open one encoder per rendition on the cameras' device, and read each
-	/// one's parameter sets so the worker can advertise the track before it has
-	/// a subscriber.
 	fn open(session: Session, device: Device) -> Result<(Self, Vec<Bytes>)> {
-		let mut encoders = Vec::with_capacity(session.renditions.len());
 		let mut configs = Vec::with_capacity(session.renditions.len());
 		for rendition in &session.renditions {
 			let config = config(rendition, device)?;
 			configs.push(probe(&config).with_context(|| format!("probe rendition {}", rendition.name))?);
-			encoders.push(Encoder::new(&config).with_context(|| format!("open the encoder for {}", rendition.name))?);
 		}
 		Ok((
 			Self {
+				encoders: session.renditions.iter().map(|_| None).collect(),
 				session,
-				encoders,
+				device,
 				gate: Gate::default(),
 			},
 			configs,
 		))
+	}
+
+	fn set_demand(&mut self, demand: u8) -> Result<()> {
+		reconcile(&mut self.encoders, demand, |index| {
+			let rendition = &self.session.renditions[index];
+			Encoder::new(&config(rendition, self.device)?)
+				.with_context(|| format!("open the encoder for {}", rendition.name))
+		})
 	}
 
 	fn encode(
@@ -527,7 +589,9 @@ impl Encoding {
 		// last of them has read it, after this frame and its clones drop.
 		let frame = Frame::new(timestamp, Surface::Vulkan(image));
 		for planned in plan.renditions {
-			let encoder = &mut self.encoders[planned.index];
+			let encoder = self.encoders[planned.index]
+				.as_mut()
+				.context("missing demanded encoder")?;
 			if planned.keyframe {
 				encoder.cut().context("request an IDR")?;
 			}
@@ -606,196 +670,4 @@ fn nals(payload: &Bytes) -> Result<Vec<Bytes>> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const SD: Size = Size {
-		width: 426,
-		height: 240,
-	};
-	const HD: Size = Size {
-		width: 1280,
-		height: 720,
-	};
-	const KEY: SessionId = SessionId { connection: 1, id: 1 };
-
-	fn rendition(name: &str, size: Size) -> Rendition {
-		Rendition {
-			name: name.into(),
-			width: size.width,
-			height: size.height,
-			bitrate: 1_000_000,
-			framerate: 30,
-		}
-	}
-
-	/// A stream with the demo's shape: an sd and an hd camera, and the
-	/// worker's sd and hd renditions.
-	fn state() -> (State, Arc<AtomicBool>, Arc<AtomicBool>) {
-		let mut state = State {
-			session: Some(Session {
-				key: KEY,
-				renditions: vec![rendition("sd", SD), rendition("hd", HD)],
-			}),
-			demand: 0,
-			resync: 0,
-			sources: Vec::new(),
-			device: None,
-			failed: None,
-			target: None,
-			generation: 0,
-			latest: vec![None; 2],
-		};
-		let (sd, hd) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
-		state.sources.push(Attached {
-			id: 10,
-			size: SD,
-			wanted: sd.clone(),
-		});
-		state.sources.push(Attached {
-			id: 20,
-			size: HD,
-			wanted: hd.clone(),
-		});
-		state.retarget();
-		(state, sd, hd)
-	}
-
-	fn demand(state: &mut State, mask: u8) {
-		state.resync |= mask & !state.demand;
-		state.demand = mask;
-		state.retarget();
-	}
-
-	fn planned(plan: &Plan) -> Vec<(usize, bool)> {
-		plan.renditions
-			.iter()
-			.map(|planned| (planned.index, planned.keyframe))
-			.collect()
-	}
-
-	#[test]
-	fn nothing_renders_without_demand() {
-		let (mut state, sd, hd) = state();
-		assert_eq!(state.target, None);
-		assert!(!sd.load(Ordering::Acquire) && !hd.load(Ordering::Acquire));
-		assert!(state.plan(10, state.generation, 1).is_none());
-	}
-
-	#[test]
-	fn renders_the_smallest_camera_covering_the_largest_demand() {
-		let (mut state, sd, hd) = state();
-		demand(&mut state, 0b01);
-		assert_eq!(state.target, Some(10));
-		assert!(sd.load(Ordering::Acquire) && !hd.load(Ordering::Acquire));
-
-		// SD and HD together render once, from the HD camera.
-		demand(&mut state, 0b11);
-		assert_eq!(state.target, Some(20));
-		assert!(!sd.load(Ordering::Acquire) && hd.load(Ordering::Acquire));
-		let plan = state.plan(20, state.generation, 1).unwrap();
-		assert_eq!(planned(&plan), vec![(0, true), (1, true)]);
-	}
-
-	#[test]
-	fn resuming_and_switching_force_idrs_once() {
-		let (mut state, ..) = state();
-		demand(&mut state, 0b01);
-		let generation = state.generation;
-		assert_eq!(planned(&state.plan(10, generation, 1).unwrap()), vec![(0, true)]);
-		assert_eq!(planned(&state.plan(10, generation, 2).unwrap()), vec![(0, false)]);
-
-		// Parking and resuming the same camera still starts at an IDR.
-		demand(&mut state, 0);
-		demand(&mut state, 0b01);
-		assert_eq!(planned(&state.plan(10, state.generation, 3).unwrap()), vec![(0, true)]);
-
-		// An explicit keyframe request.
-		state.resync |= 0b01;
-		assert_eq!(planned(&state.plan(10, state.generation, 4).unwrap()), vec![(0, true)]);
-	}
-
-	#[test]
-	fn pictures_from_before_a_switch_are_not_encoded() {
-		let (mut state, ..) = state();
-		demand(&mut state, 0b01);
-		let before = state.generation;
-		demand(&mut state, 0b11);
-		// The SD camera's queued picture, and even an HD picture stamped before
-		// the switch, are stale.
-		assert!(state.plan(10, before, 1).is_none());
-		assert!(state.plan(20, before, 1).is_none());
-		assert!(state.plan(20, state.generation, 1).is_some());
-	}
-
-	#[test]
-	fn a_rendition_never_encodes_an_instant_twice() {
-		let (mut state, ..) = state();
-		demand(&mut state, 0b01);
-		// The SD camera captured tick 5 and it was encoded.
-		assert_eq!(planned(&state.plan(10, state.generation, 5).unwrap()), vec![(0, true)]);
-		// HD demand arrives mid-tick; the HD camera's picture of the same tick
-		// feeds only HD, and SD's IDR waits for the next tick.
-		demand(&mut state, 0b11);
-		let generation = state.generation;
-		assert_eq!(planned(&state.plan(20, generation, 5).unwrap()), vec![(1, true)]);
-		assert_eq!(
-			planned(&state.plan(20, generation, 6).unwrap()),
-			vec![(0, true), (1, false)]
-		);
-		// Nor does time run backwards.
-		assert_eq!(planned(&state.plan(20, generation, 4).unwrap()), vec![]);
-	}
-
-	#[test]
-	fn losing_the_camera_falls_back_to_one_that_still_covers() {
-		let (mut state, sd, hd) = state();
-		demand(&mut state, 0b01);
-		assert_eq!(state.target, Some(10));
-		let generation = state.generation;
-		state.sources.retain(|source| source.id != 10);
-		state.retarget();
-		// The HD camera covers SD too.
-		assert_eq!(state.target, Some(20));
-		assert!(hd.load(Ordering::Acquire));
-		assert!(state.generation > generation);
-		let _ = sd;
-
-		// Nothing covers HD once its camera is gone.
-		demand(&mut state, 0b10);
-		state.sources.clear();
-		state.retarget();
-		assert_eq!(state.target, None);
-	}
-
-	#[test]
-	fn closing_the_session_parks_the_cameras() {
-		let (mut state, sd, _) = state();
-		demand(&mut state, 0b01);
-		assert!(sd.load(Ordering::Acquire));
-		state.session = None;
-		state.demand = 0;
-		state.retarget();
-		assert!(!sd.load(Ordering::Acquire));
-	}
-
-	#[test]
-	fn a_lost_packet_drops_its_rendition_until_the_next_idr() {
-		let mut gate = Gate::default();
-		assert!(gate.admit(0, false));
-		assert!(!gate.sent(0, false, &Sent::Queued));
-		// The worker had no room: rendition 0 breaks, rendition 1 does not.
-		assert!(gate.sent(0, false, &Sent::Full));
-		assert!(!gate.admit(0, false));
-		assert!(gate.admit(1, false));
-		// A keyframe gets through, but only a queued one heals the chain.
-		assert!(gate.admit(0, true));
-		assert!(gate.sent(0, true, &Sent::Full));
-		assert!(!gate.admit(0, false));
-		assert!(!gate.sent(0, true, &Sent::Queued));
-		assert!(gate.admit(0, false));
-		// A departed worker neither breaks nor heals anything.
-		assert!(!gate.sent(1, false, &Sent::Gone));
-		assert!(gate.admit(1, false));
-	}
-}
+mod test;

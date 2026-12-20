@@ -3,15 +3,18 @@ import { expect, test } from "bun:test";
 import { YAML } from "bun";
 
 type Job = {
+	concurrency?: { group: string; queue?: string };
 	name?: string;
 	if?: string;
 	uses?: string;
 	needs?: string[];
+	strategy?: Record<string, unknown>;
 	permissions?: Record<string, string>;
 	with?: Record<string, string | boolean>;
 	steps?: { name?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; run?: string }[];
 };
 type Workflow = {
+	concurrency?: { group: string; queue?: string; "cancel-in-progress"?: boolean | string };
 	on: { push?: { tags?: string[] }; workflow_call?: unknown; workflow_run?: { workflows: string[] } };
 	permissions: Record<string, string>;
 	jobs: Record<string, Job>;
@@ -19,6 +22,35 @@ type Workflow = {
 async function read(name: string): Promise<Workflow> {
 	return YAML.parse(await Bun.file(`.github/workflows/${name}.yml`).text()) as Workflow;
 }
+
+test("FFI tags queue through completion while Nightly cancels superseded runs", async () => {
+	expect((await read("release-shared-ffi")).concurrency).toEqual({
+		group: "release-shared-ffi-${{ github.event_name == 'push' && 'publish' || github.run_id }}",
+		queue: "max",
+	});
+	expect((await read("nightly")).concurrency).toEqual({
+		group: "nightly-${{ github.ref }}",
+		"cancel-in-progress": true,
+	});
+});
+
+test("wrapper releases queue both release pushes and FFI completions", async () => {
+	expect((await read("release-go")).concurrency).toEqual({ group: "release-go", queue: "max" });
+	expect((await read("release-swift-lib")).concurrency).toEqual({
+		group: "release-swift-lib-${{ (github.event_name == 'push' || github.event_name == 'workflow_run') && 'publish' || github.ref }}",
+		queue: "max",
+	});
+});
+
+test("Go mirror writes serialize without dropping pending tags", async () => {
+	const go = await read("release-go-ffi");
+	expect(go.jobs.publish.concurrency).toEqual({ group: "release-go-ffi-publish", queue: "max" });
+	const targets = JSON.parse(go.jobs.ffi.with?.targets as string) as string[];
+	expect(targets).toContain("x86_64-pc-windows-gnu");
+	expect(targets).not.toContain("x86_64-pc-windows-msvc");
+	expect(go.jobs.link.strategy).toBeDefined();
+	expect(go.jobs.link.strategy).not.toHaveProperty("allow-failure");
+});
 
 test("shared default builds cover each consumer exactly once", async () => {
 	const shared = await read("release-shared-ffi");
@@ -45,35 +77,6 @@ test("shared default builds cover each consumer exactly once", async () => {
 	expect(shared.on.push?.tags).toEqual(["moq-ffi-v*"]);
 });
 
-test("Dart reuses every shared library and builds none of its own", async () => {
-	const shared = await read("release-shared-ffi");
-	const dart = await read("release-dart-ffi");
-	expect(dart.on.push).toBeUndefined();
-	expect(dart.on.workflow_call).toBeDefined();
-	expect(shared.jobs.dart.uses).toBe("./.github/workflows/release-dart-ffi.yml");
-	expect(shared.jobs.dart.with?.["reuse-native"]).toBe(true);
-	expect(shared.jobs.dart.if).toContain("always()");
-	expect(shared.jobs.dart.if).toContain("!cancelled()");
-	// The shared run checks out as the tag, which pub.dev's trusted publishing admits.
-	expect(shared.jobs.dart.permissions).toEqual({ contents: "write", "id-token": "write" });
-	// Dart ships exactly the shared targets, so the coordinator's run builds nothing for it.
-	expect(dart.jobs.ffi.with?.["reuse-native"]).toBe("${{ inputs.reuse-native || false }}");
-	const targets = JSON.parse(dart.jobs.ffi.with?.targets as string) as string[];
-	expect(targets.toSorted()).toEqual(JSON.parse(shared.jobs.native.with?.targets as string).toSorted());
-	// The staging step fails on a missing library, so a reused artifact cannot silently drop a platform.
-	const stage = dart.jobs.assets.steps?.find((step) => step.name === "Stage");
-	expect(stage?.env?.TARGETS).toBe("${{ needs.ffi.outputs.targets }}");
-	expect(stage?.run).toContain("missing native library artifact");
-	const nightly = await read("nightly");
-	// Nightly dry-runs Dart through the coordinator; a second call would upload the same artifacts again.
-	expect(nightly.jobs["release-dart-ffi"]).toBeUndefined();
-	expect(nightly.jobs["release-shared-ffi"].permissions).toEqual({
-		actions: "read",
-		contents: "write",
-		"id-token": "write",
-	});
-});
-
 test("wrapper gates preserve trusted tag inputs and inspect only their publisher", async () => {
 	for (const [file, language, first] of [
 		["go", "go", "build"],
@@ -98,7 +101,7 @@ test("wrapper gates preserve trusted tag inputs and inspect only their publisher
 });
 
 // The tag patterns the `release tags` ruleset protects (infra/README.md).
-const PROTECTED = /^(moq-(relay|cli|gst|ffi|dart)|libmoq|c|cpp)-v$/;
+const PROTECTED = /^(moq-(relay|cli|gst|ffi)|libmoq|c|cpp)-v$/;
 
 test("privileged workflow_run jobs require a protected release tag before running its code", async () => {
 	for (const [file, job] of [
@@ -131,7 +134,12 @@ test("privileged workflow_run jobs require a protected release tag before runnin
 test("Nightly and alert chains retain packaged outputs with one shared producer", async () => {
 	const nightly = await read("nightly");
 	expect(nightly.jobs["release-shared-ffi"].uses).toBe("./.github/workflows/release-shared-ffi.yml");
-	expect(nightly.jobs.sizes.needs).toContain("release-shared-ffi");
+	const sizes = await read("sizes");
+	expect(sizes.on.workflow_run?.workflows).toEqual(["Nightly"]);
+	expect(sizes.jobs.build.steps?.find((step) => step.env?.RUN_ID)?.env?.RUN_ID).toBe(
+		"${{ github.event.workflow_run.id }}",
+	);
+	expect(nightly.jobs.sizes).toBeUndefined();
 	expect(nightly.jobs["release-py-ffi"]).toBeDefined();
 	// A called workflow's jobs cannot exceed the caller's grant, so a dry-run
 	// of a gated wrapper must pass on the gate's permissions.
@@ -155,4 +163,16 @@ test("C and C++ stop when the build they consume failed", async () => {
 	// `native` is skipped outside the prebuilt-test dispatch, which must still build.
 	const build = (await read("release-cpp")).jobs.build;
 	expect(build.if).toContain("needs.native.result != 'failure'");
+});
+
+test("Swift dry-runs build locally while tags verify the published binary", async () => {
+	const { jobs } = await read("release-swift-ffi");
+	const local = jobs.package.steps?.find((step) => step.run?.includes("just swift verify-ffi"));
+	expect(local?.if).toBe("github.ref_type != 'tag'");
+	expect(local?.run).toContain("--dry-run");
+	expect(jobs.release.if).toBe("github.ref_type == 'tag'");
+	expect(jobs.verify.needs).toContain("release");
+	const remote = jobs.verify.steps?.find((step) => step.run?.includes("just swift verify-ffi"));
+	expect(remote?.run).toContain("--tarball");
+	expect(remote?.run).not.toContain("--dry-run");
 });

@@ -5,8 +5,8 @@
 //! `hang` broadcast + catalog). Classic HLS only for now (no LL-HLS partial
 //! segments on the import side).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::time::Duration;
 
@@ -283,6 +283,10 @@ impl Fetcher {
 		// Same origin, so a file URL exactly when the entry is one.
 		let Some(client) = &self.client else {
 			let path = url.to_file_path().map_err(|_| Error::InvalidFileUrl)?;
+			#[cfg(any(test, feature = "_fuzz"))]
+			if !fuzz::readable(&path) {
+				return Err(Error::ResourceRefused);
+			}
 			let mut file = tokio::fs::File::open(&path).await?;
 			let source = match resource.range {
 				Some(range) => {
@@ -461,16 +465,20 @@ impl Sink {
 /// publishes it. The importer lives here (rather than on [`Import`]) so a rendition owns
 /// everything it needs to make progress.
 struct TrackState {
-	/// Human-readable name for logs, e.g. `video[0]` or `audio`.
+	/// Human-readable name for logs, e.g. `video[0]` or `audio[0]`.
 	label: String,
 	playlist: Url,
 	/// Which roles this playlist's importer publishes (a muxed variant alongside a
 	/// separate audio rendition publishes video only).
 	select: select::Broadcast,
+	// Keep the playlist metadata across init segment changes.
+	audio_lang: Option<String>,
+	audio_label: Option<String>,
 	sink: Sink,
 	/// The current init segment's importer, minted by [`Self::ensure_map`].
 	generation: Option<Generation>,
-	/// The last generation's tracks once [`Import::finish`] ended them, kept servable while held.
+	/// The last generation's tracks once its playlist ended or [`Import::finish`] ended them, kept
+	/// servable while held.
 	finished: Option<moq_mux::container::fmp4::Finished>,
 	/// Tracks a finished generation failed on their own, by name; see [`Finished::failed`]. A live
 	/// import may retire generations forever, so only the first retired one with failures is kept.
@@ -502,6 +510,8 @@ impl TrackState {
 			label,
 			playlist,
 			select,
+			audio_lang: None,
+			audio_label: None,
 			sink,
 			generation: None,
 			finished: None,
@@ -512,6 +522,11 @@ impl TrackState {
 			ended: false,
 			followed: false,
 		}
+	}
+
+	fn set_audio(&mut self, entry: &AlternativeMedia) {
+		self.audio_lang = entry.language.clone().filter(|lang| !lang.trim().is_empty());
+		self.audio_label = (!entry.name.trim().is_empty()).then(|| entry.name.clone());
 	}
 
 	/// Give up on this rendition's current importer generation after repeated failures.
@@ -536,6 +551,18 @@ impl TrackState {
 
 		let consumed = self.consume_segments(fetcher, &playlist, &base).await?;
 		self.ended = playlist.end_list && self.next_sequence.is_none_or(|next| next == end);
+		// Nothing follows, so the rendition finishes now rather than with the whole import: a
+		// sibling that stays live takes over the caption channels it carried.
+		if self.ended
+			&& let Some(generation) = self.generation.take()
+		{
+			let finished = generation.importer.finish().map_err(|source| Error::Decode {
+				rendition: self.label.clone(),
+				source,
+			})?;
+			self.failed.extend_from_slice(finished.failed());
+			self.finished = Some(finished);
+		}
 		Ok(consumed)
 	}
 
@@ -701,6 +728,12 @@ impl TrackState {
 		// Held whole, so a transfer that fails part way leaves the current generation untouched.
 		let bytes = fetcher.open(&resource).await?.hold(MAX_INIT_BYTES).await?;
 		let mut importer = self.sink.importer(&self.select);
+		if let Some(lang) = &self.audio_lang {
+			importer = importer.with_audio_lang(lang);
+		}
+		if let Some(label) = &self.audio_label {
+			importer = importer.with_audio_label(label);
+		}
 
 		// The importer buffers internally, so a fully-parsed init segment leaves it
 		// initialized; any trailing partial atom just waits for the next segment. A
@@ -862,8 +895,8 @@ pub struct Import {
 	playlist: Url,
 	/// All discovered video variants (one per HLS rendition).
 	video: Vec<TrackState>,
-	/// Optional audio track shared across variants.
-	audio: Option<TrackState>,
+	/// Separate audio playlists shared across variants.
+	audio: Vec<TrackState>,
 }
 
 const _: () = {
@@ -883,7 +916,7 @@ impl Import {
 			fetcher,
 			playlist: cfg.playlist,
 			video: Vec::new(),
-			audio: None,
+			audio: Vec::new(),
 		})
 	}
 
@@ -1114,46 +1147,66 @@ impl Import {
 			return Ok(());
 		}
 
-		let master = m3u8_rs::parse_master_playlist_res(&body)
-			.map_err(|e| Error::ParsePlaylist(e.map(|e| e.code).to_string()))?;
+		let master = parse_master(&body)?;
 		let variants = select_variants(&master);
-		if variants.is_empty() {
-			return Err(Error::NoVariants);
-		}
+		let primary = variants.first().ok_or(Error::NoVariants)?;
 
-		// Choose an audio rendition first, so the video variants below know whether
-		// they need to drop their muxed audio.
-		if let Some(group_id) = variants.iter().find_map(|v| v.audio.as_deref()) {
-			if let Some(audio_tag) = select_audio(&master, group_id) {
-				if let Some(uri) = &audio_tag.uri {
-					let audio_url = resolve_uri(&base, uri)?;
-					// Boundaries follow the video variant; audio only reports its groups.
-					self.audio = Some(self.track("audio", audio_url, select_audio_only()));
-				} else {
-					warn!(%group_id, "audio rendition missing URI");
-				}
-			} else {
+		// Resolve the whole selection before committing it: a bad URI must not leave a
+		// partially discovered ladder for the next pass.
+		let mut audio = Vec::new();
+		let mut muxed = None;
+		if let Some(group_id) = primary.audio.as_deref() {
+			let mut entries: Vec<_> = master
+				.alternatives
+				.iter()
+				.filter(|alt| alt.media_type == AlternativeMediaType::Audio && alt.group_id == group_id)
+				.collect();
+			if entries.is_empty() {
 				warn!(%group_id, "audio group not found in master playlist");
+			}
+			// The default wins aliases of the same playlist, including the single
+			// in-band source. Otherwise keep the first entry in playlist order.
+			entries.sort_by_key(|entry| !entry.default);
+			let mut seen = HashSet::new();
+			for entry in entries {
+				let Some(uri) = &entry.uri else {
+					muxed.get_or_insert(entry);
+					continue;
+				};
+				let url = resolve_uri(&base, uri)?;
+				if seen.insert(url.clone()) {
+					let mut track = self.track(format!("audio[{}]", audio.len()), url, select_audio_only());
+					track.set_audio(entry);
+					audio.push(track);
+				}
 			}
 		}
 
-		// With a separate audio rendition, the variants are muxed but should publish
-		// video only so the audio isn't duplicated; otherwise import every track.
-		let variant_select = if self.audio.is_some() {
-			select_video_only()
-		} else {
-			select_muxed()
-		};
+		// Variants share audio. Without a separate group (or with an in-band entry),
+		// take it once from the highest-quality variant.
+		let mut video = Vec::new();
 		for (index, variant) in variants.iter().enumerate() {
-			let video_url = resolve_uri(&base, &variant.uri)?;
-			let track = self.track(format!("video[{index}]"), video_url, variant_select.clone());
-			self.video.push(track);
+			let url = resolve_uri(&base, &variant.uri)?;
+			let select = if index == 0 && (audio.is_empty() || muxed.is_some()) {
+				select_muxed()
+			} else {
+				select_video_only()
+			};
+			let mut track = self.track(format!("video[{index}]"), url, select);
+			if let Some(entry) = muxed.take() {
+				track.set_audio(entry);
+			}
+			video.push(track);
 		}
 
-		let audio_url = self.audio.as_ref().map(|a| redact(&a.playlist).to_string());
+		self.video = video;
+		self.audio = audio;
+		for track in &self.audio {
+			info!(audio = redact(&track.playlist).as_str(), "selected audio rendition");
+		}
 		info!(
 			video_variants = variants.len(),
-			audio = audio_url.as_deref().unwrap_or("none"),
+			audio_renditions = self.audio.len(),
 			"selected master playlist renditions"
 		);
 
@@ -1173,7 +1226,7 @@ fn refresh_delay(target_duration: Option<u64>, wrote_segments: usize) -> Duratio
 	base
 }
 
-/// Selection for a muxed rendition (the only source): publish every track.
+/// Selection for a variant carrying both video and audio.
 fn select_muxed() -> select::Broadcast {
 	select::Broadcast::default()
 		.video(select::Video::default())
@@ -1190,25 +1243,28 @@ fn select_audio_only() -> select::Broadcast {
 	select::Broadcast::default().audio(select::Audio::default())
 }
 
-fn select_audio<'a>(master: &'a MasterPlaylist, group_id: &str) -> Option<&'a AlternativeMedia> {
-	let mut first = None;
-	let mut default = None;
-
-	for alternative in master
-		.alternatives
-		.iter()
-		.filter(|alt| alt.media_type == AlternativeMediaType::Audio && alt.group_id == group_id)
-	{
-		if first.is_none() {
-			first = Some(alternative);
+fn parse_master(body: &[u8]) -> Result<MasterPlaylist> {
+	// m3u8-rs 6 treats empty quoted attributes as unquoted and silently
+	// drops the entire entry. Keep the source and treat blank metadata as absent.
+	let body = std::str::from_utf8(body).map_err(|e| Error::ParsePlaylist(e.to_string()))?;
+	let mut normalized = String::new();
+	let body = if body.contains("=\"\"") {
+		for line in body.split_inclusive('\n') {
+			if line.starts_with("#EXT-X-MEDIA:") {
+				normalized.push_str(
+					&line
+						.replace("NAME=\"\"", "NAME=\" \"")
+						.replace("LANGUAGE=\"\"", "LANGUAGE=\" \""),
+				);
+			} else {
+				normalized.push_str(line);
+			}
 		}
-		if alternative.default {
-			default = Some(alternative);
-			break;
-		}
-	}
-
-	default.or(first)
+		&normalized
+	} else {
+		body
+	};
+	m3u8_rs::parse_master_playlist_res(body.as_bytes()).map_err(|e| Error::ParsePlaylist(e.map(|e| e.code).to_string()))
 }
 
 fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
@@ -1297,13 +1353,13 @@ fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
 	// The map has no order of its own, so sort highest quality first: track names and
 	// logs stay stable across runs.
 	let mut selected: Vec<&VariantStream> = by_resolution.into_values().collect();
-	selected.sort_by_key(|variant| {
+	selected.sort_by_key(|&variant| {
 		// Widened so a hostile RESOLUTION neither panics nor wraps into a false rank.
 		let pixels = variant
 			.resolution
 			.map(|r| u128::from(r.width) * u128::from(r.height))
 			.unwrap_or(0);
-		std::cmp::Reverse((pixels, bandwidth(variant)))
+		(std::cmp::Reverse((pixels, bandwidth(variant))), &variant.uri)
 	});
 	selected
 }
@@ -1343,8 +1399,13 @@ fn bump_discontinuity(sequence: u64) -> Result<u64> {
 	})
 }
 
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
+
 #[cfg(test)]
 mod tests {
+	mod languages;
+	use super::fuzz::fmp4_parts;
 	use super::*;
 	use moq_mux::catalog::Stream as _;
 	use std::path::{Path, PathBuf};
@@ -1374,33 +1435,6 @@ mod tests {
 		let cfg = Config::new(Url::from_file_path(&playlist_path).unwrap());
 		let import = Import::new(broadcast, catalog.clone(), cfg).unwrap();
 		(import, catalog)
-	}
-
-	/// The init segment plus `count` media fragments carved out of the fMP4 fixture.
-	fn fmp4_parts(count: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
-		let data = include_bytes!("../../moq-mux/src/container/fmp4/test_data/bbb.mp4");
-		let mut moofs = Vec::new();
-		let mut position = 0usize;
-		while position + 8 <= data.len() {
-			let size = u32::from_be_bytes(data[position..position + 4].try_into().unwrap()) as usize;
-			if size < 8 || position + size > data.len() {
-				break;
-			}
-			if &data[position + 4..position + 8] == b"moof" {
-				moofs.push(position);
-			}
-			position += size;
-		}
-		// `windows(2)` yields one fragment per adjacent moof pair.
-		assert!(moofs.len() > count, "fixture has too few fragments for {count}");
-
-		let init = data[..moofs[0]].to_vec();
-		let fragments = moofs
-			.windows(2)
-			.take(count)
-			.map(|window| data[window[0]..window[1]].to_vec())
-			.collect();
-		(init, fragments)
 	}
 
 	fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -1460,6 +1494,9 @@ mod tests {
 	}
 
 	fn track_state() -> TrackState {
+		// Entered for the sink alone: a clock made under it keeps reading it.
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		TrackState::new(
 			"video[0]".to_string(),
 			Url::parse("https://example.com/media.m3u8").unwrap(),
@@ -1592,6 +1629,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn redirected_master_resolves_against_its_final_url() {
+		kio::clock::host_time(); // real TCP sockets
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let origin = format!("http://{}", listener.local_addr().unwrap());
 		let master = "#EXTM3U\n\
@@ -1611,14 +1649,12 @@ mod tests {
 		server.await.unwrap();
 
 		assert_eq!(import.video[0].playlist.as_str(), format!("{origin}/new/video.m3u8"));
-		assert_eq!(
-			import.audio.unwrap().playlist.as_str(),
-			format!("{origin}/new/audio.m3u8")
-		);
+		assert_eq!(import.audio[0].playlist.as_str(), format!("{origin}/new/audio.m3u8"));
 	}
 
 	#[tokio::test]
 	async fn redirected_media_playlist_resolves_against_its_final_url() {
+		kio::clock::host_time(); // real TCP sockets
 		let (init, fragments) = fmp4_parts(1);
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1810,6 +1846,8 @@ mod tests {
 	/// it would end cleanly on a recording the import never followed.
 	#[test]
 	fn first_anchor_refuses_an_ended_playlist() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		for len in [2, 10] {
 			let mut track = track_state();
 			let err = track.anchor(&window(100, len, true)).unwrap_err();
@@ -1892,7 +1930,7 @@ mod tests {
 		assert!(!track.followed);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn variantless_master_is_not_treated_as_media() {
 		let dir = temp_dir();
 		let path = dir.join("master.m3u8");
@@ -2092,7 +2130,7 @@ mod tests {
 		assert_redacted(&err);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn imports_single_file_with_implicit_segment_ranges() {
 		let (init, fragments) = fmp4_parts(2);
 		let mut resource = init.clone();
@@ -2115,13 +2153,12 @@ mod tests {
 		assert_eq!(import.video[0].next_sequence, Some(2));
 	}
 
-	/// One file holding the fixture's init and four segments that each open a group, and a playlist
+	/// One file holding the fixture's init and four complete fragments, and a playlist
 	/// listing the first `count` of them, ended with `EXT-X-ENDLIST` or not. The file is the same
 	/// whatever `count`, so rewriting the playlist models a live window growing.
 	fn recording(count: usize, end_list: bool) -> (Vec<u8>, String) {
-		// The fixture interleaves per-track moofs, so only fragments 0, 1, 2 and 4 open a group.
-		let (init, fragments) = fmp4_parts(5);
-		let segments: Vec<&Vec<u8>> = [0, 1, 2, 4].iter().map(|&k| &fragments[k]).collect();
+		// The fifth moof has no mdat, so stop before it.
+		let (init, segments) = fmp4_parts(4);
 		assert!(count <= segments.len());
 
 		let mut resource = init.clone();
@@ -2188,6 +2225,47 @@ mod tests {
 		assert!(matches!(run, Err(Error::PlaylistEnded)), "{run:?}");
 	}
 
+	/// A rendition whose playlist ends while a sibling stays live finishes at once, so the caption
+	/// channels it carried pass to the sibling, rather than holding them until the whole import
+	/// finishes.
+	#[tokio::test]
+	async fn a_rendition_that_ends_beside_a_live_one_finishes_at_once() {
+		tokio::time::pause();
+		let dir = temp_dir();
+		let (resource, playlist) = recording(3, false);
+		std::fs::write(dir.join("media.mp4"), &resource).unwrap();
+		std::fs::write(dir.join("low.m3u8"), &playlist).unwrap();
+		std::fs::write(dir.join("high.m3u8"), &playlist).unwrap();
+		let master = "#EXTM3U\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.4d401f\"\nlow.m3u8\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\"\nhigh.m3u8\n";
+		std::fs::write(dir.join("master.m3u8"), master).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let cfg = Config::new(Url::from_file_path(dir.join("master.m3u8")).unwrap());
+		let mut import = Import::new(broadcast, catalog, cfg).unwrap();
+		import.init().await.unwrap();
+
+		std::fs::write(dir.join("low.m3u8"), recording(4, true).1).unwrap();
+		std::fs::write(dir.join("high.m3u8"), recording(4, false).1).unwrap();
+		let outcome = import.step(OnError::Fail).await.unwrap();
+		assert!(!outcome.ended, "the live rendition keeps the import going");
+		let (ended, live): (Vec<_>, Vec<_>) = import.video.iter().partition(|track| track.ended);
+		let [ended] = &ended[..] else {
+			panic!("one rendition ended")
+		};
+		let [live] = &live[..] else {
+			panic!("one rendition is live")
+		};
+		assert!(
+			ended.generation.is_none() && ended.finished.is_some(),
+			"it finished at once"
+		);
+		assert!(live.generation.is_some() && live.finished.is_none());
+		let _finished = import.finish().unwrap();
+	}
+
 	/// A followed playlist that gains `EXT-X-ENDLIST` ends the import once its last segment is in,
 	/// including one published alongside the end, and the finished import keeps serving it,
 	/// catalog included, while it is held.
@@ -2230,7 +2308,7 @@ mod tests {
 
 	/// A rendition that has stopped making progress is dropped after a few consecutive
 	/// failures, which closes its recorders and retires its catalog entries.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_persistently_failing_rendition_is_evicted() {
 		let (init, fragments) = fmp4_parts(2);
 		let mut resource = init.clone();
@@ -2266,7 +2344,7 @@ mod tests {
 
 	/// A segment the importer refuses ends the import, unwrapped or CMAF: it is not retried, and
 	/// the rendition is not evicted and rejoined as fresh tracks.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_malformed_segment_ends_the_import() {
 		for cmaf in [false, true] {
 			let dir = temp_dir();
@@ -2300,7 +2378,7 @@ mod tests {
 
 	/// A segment that fails before the importer reads any of it leaves the generation to retry,
 	/// while one that fails part way retires it, and the next pass rejoins through a new importer.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_segment_cut_short_retires_its_generation() {
 		let dir = temp_dir();
 		write_synth(&dir, &synth(true), "video", &[5_000_000, 7_000_000]);
@@ -2346,7 +2424,7 @@ mod tests {
 	}
 
 	/// A playlist or init segment, which must be held whole, is refused once it passes its bound.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn oversized_playlist_and_init_are_refused() {
 		let dir = temp_dir();
 		let path = dir.join("big.m3u8");
@@ -2376,7 +2454,7 @@ mod tests {
 
 	/// An ended rendition is never fetched again, so losing its playlist while its siblings
 	/// are still running cannot evict the finished rendition.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_ended_rendition_is_not_evicted() {
 		let (resource, playlist) = recording(2, false);
 		let dir = temp_dir();
@@ -2393,7 +2471,7 @@ mod tests {
 		for _ in 0..MAX_RENDITION_FAILURES {
 			assert!(import.step(OnError::Warn).await.unwrap().ended);
 		}
-		assert!(import.video[0].generation.is_some(), "the ended rendition is kept");
+		assert!(import.video[0].finished.is_some(), "the ended rendition is kept");
 	}
 
 	/// A live window longer than `ANCHOR_SEGMENTS` is joined mid-playlist, which means the
@@ -2401,13 +2479,9 @@ mod tests {
 	/// prefix. m3u8-rs attaches `EXT-X-MAP` only to the segment right after the tag, so
 	/// without that replay the importer is never built and every segment fails with
 	/// `MissingMap`; the offset-less byte ranges would not resolve either.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn joins_mid_window_using_prefix_map_and_byte_ranges() {
-		// Every HLS segment starts a decodable group, as a real one does. The fixture
-		// interleaves per-track moofs, so only fragments 0, 1, 2 and 4 open a group;
-		// fragment 3 continues an earlier one and is left out of the byte layout.
-		let (init, fragments) = fmp4_parts(5);
-		let segments: Vec<&Vec<u8>> = [0, 1, 2, 4].iter().map(|&k| &fragments[k]).collect();
+		let (init, segments) = fmp4_parts(4);
 
 		let mut resource = init.clone();
 		for segment in &segments {
@@ -2441,7 +2515,7 @@ mod tests {
 		assert_eq!(catalog.snapshot().video.renditions.len(), 1);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn map_change_replaces_importer_and_catalog_generation() {
 		let (init, fragments) = fmp4_parts(2);
 		let second_init = init.len() + fragments[0].len();
@@ -2698,7 +2772,7 @@ mod tests {
 
 	/// A contiguous `EXT-X-MAP` change while a TTML cue waits for the fragment that ends it fails
 	/// only the text track: the rendition keeps importing under the new init.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn contiguous_map_change_fails_only_a_held_cue() {
 		let dir = temp_dir();
 		let muxer = synth(false);
@@ -2744,7 +2818,7 @@ mod tests {
 
 	/// A segment truncated mid-sample right before a contiguous `EXT-X-MAP` change still stops the
 	/// import: only a held cue fails just its own track.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn contiguous_map_change_reports_a_truncated_segment() {
 		let dir = temp_dir();
 		let muxer = synth(false);
@@ -2784,7 +2858,7 @@ mod tests {
 		std::fs::remove_dir_all(dir).unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn forward_discontinuity_preserves_source_time_and_identity() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -2799,7 +2873,7 @@ mod tests {
 
 	/// A playlist that moved past segments rejoins at the next one, and every later keyframe still
 	/// opens a group of its own.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_media_sequence_jump_keys_each_later_group_at_its_keyframe() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -2939,7 +3013,7 @@ mod tests {
 	/// CMAF, with or without the discontinuity the source should have signalled, and
 	/// without publishing anything for it: the track keeps its media and its name, and no group
 	/// (not even an aborted one) opens for the refused segment.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn timestamp_reset_is_refused() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -2961,7 +3035,7 @@ mod tests {
 
 	/// A decode failure, here a rewind, ends the import at once, even while a sibling rendition
 	/// is healthy: it is not retried, and the rendition is not evicted and rejoined as fresh tracks.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_decode_failure_ends_the_import() {
 		let dir = temp_dir();
 		write_synth(&dir, &synth(true), "video", &[5_000_000, 7_000_000]);
@@ -2997,7 +3071,7 @@ mod tests {
 			.await
 			.expect("a decode failure is not retried");
 		assert!(
-			matches!(&run, Err(Error::Decode { rendition, .. }) if rendition == "audio"),
+			matches!(&run, Err(Error::Decode { rendition, .. }) if rendition == "audio[0]"),
 			"{run:?}"
 		);
 		std::fs::remove_dir_all(dir).unwrap();
@@ -3006,7 +3080,7 @@ mod tests {
 	/// A different `EXT-X-MAP` resource, even with identical bytes.
 	const CHANGED_MAP: &str = "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"other.mp4\"\n";
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn changed_map_discontinuity_publishes_a_fresh_identity() {
 		for video in [false, true] {
 			for cmaf in [false, true] {
@@ -3120,7 +3194,7 @@ mod tests {
 
 	/// A master with a separate audio rendition: variants publish video only, the
 	/// alternate rendition publishes audio only.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn discover_splits_separate_audio() {
 		let master = "#EXTM3U\n\
 			#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"en\",URI=\"audio.m3u8\"\n\
@@ -3131,11 +3205,11 @@ mod tests {
 		assert_eq!(hls.video.len(), 1);
 		assert!(hls.video[0].select.has_video() && !hls.video[0].select.has_audio());
 
-		let audio = hls.audio.as_ref().expect("separate audio rendition");
+		let audio = hls.audio.first().expect("separate audio rendition");
 		assert!(audio.select.has_audio() && !audio.select.has_video());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn discovery_logs_redact_playlist_credentials() {
 		let audio = signed(&Url::parse("https://example.com/audio.m3u8").unwrap());
@@ -3146,7 +3220,7 @@ mod tests {
 			video.m3u8?jwt=s3cret#f4ag\n"
 		);
 		let hls = discover(&master).await;
-		assert_eq!(hls.audio.as_ref().unwrap().playlist, audio);
+		assert_eq!(hls.audio[0].playlist, audio);
 
 		assert!(logs_contain("selected master playlist renditions"));
 		assert!(logs_contain("audio=\"https://example.com/audio.m3u8\""));
@@ -3157,7 +3231,7 @@ mod tests {
 
 	/// A master whose variant carries muxed A/V (no separate audio group) publishes
 	/// every track.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn discover_muxed_variant_keeps_both() {
 		let master = "#EXTM3U\n\
 			#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"avc1.4d401f\"\n\
@@ -3166,7 +3240,7 @@ mod tests {
 
 		assert_eq!(hls.video.len(), 1);
 		assert!(hls.video[0].select.has_video() && hls.video[0].select.has_audio());
-		assert!(hls.audio.is_none());
+		assert!(hls.audio.is_empty());
 	}
 
 	/// The catalog consumer jumps to the newest snapshot, so this looks while the second
@@ -3174,6 +3248,7 @@ mod tests {
 	/// already the first catalog, and it must list every rendition.
 	#[tokio::test]
 	async fn first_catalog_lists_every_rendition() {
+		kio::clock::host_time(); // real TCP sockets
 		let (init, fragments) = fmp4_parts(2);
 		let mut media = init.clone();
 		media.extend_from_slice(&fragments[0]);

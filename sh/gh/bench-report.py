@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert measured nightly results to github-action-benchmark's JSON format and render its history."""
+"""Convert measured nightly results into benchmark reports, record their history, and render it."""
 
 import argparse
 import csv
@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-BIGGER = {"MB/s", "MiB/s", "B/s", "ops/s", "frames/s", "frames"}
+BIGGER = {"MB/s", "MiB/s", "B/s", "ops/s", "frames/s", "frames", "vmaf"}
 SMALLER = {
     "ns",
     "us",
@@ -64,104 +64,181 @@ def write(path, entries):
     path.write_text(json.dumps(entries, indent=2) + "\n")
 
 
+def swole_reports(directory):
+    """Each label's swole `--report`, by the label its file is named for.
+
+    swole's `bench` reports are schema version 2, 3, or 4; `quick` and `sim` stay at 1.
+    """
+    paths = sorted((directory / "swole").glob("*.json"))
+    if not paths:
+        raise ValueError(f"no swole reports in {directory / 'swole'}")
+    reports = {}
+    for path in paths:
+        data = json.loads(path.read_text())
+        if data.get("schema_version") not in (2, 3, 4) or data.get("mode") != "bench":
+            raise ValueError(f"not a swole bench report of schema version 2, 3, or 4: {path}")
+        reports[path.stem] = data
+    return reports
+
+
+def nanoseconds(side, label):
+    """A side's median nanoseconds per call."""
+    time = side["time"]
+    if time.get("unit") != "ns":
+        raise ValueError(f"unexpected time unit in {label}: {time.get('unit')!r}")
+    return value(time["value"])
+
+
 def rust(directory):
-    manifest = directory / "criterion-runs.txt"
-    runs = [Path(line) for line in manifest.read_text().splitlines() if line]
-    if not runs:
-        raise ValueError(f"no measured Criterion runs in {manifest}")
     entries = []
-    for run in runs:
-        metadata = json.loads((run / "metadata.json").read_text())
-        if metadata["mode"] != "--criterion":
-            raise ValueError(f"not a measured Criterion run: {run}")
-        label = metadata["environment"].get("BENCH_LABEL")
-        if not isinstance(label, str) or not label:
-            raise ValueError(f"missing Criterion source label: {run}")
-        estimates = sorted((run / "criterion").glob("**/new/estimates.json"))
-        if not estimates:
-            raise ValueError(f"Criterion produced no measured estimates: {run}")
-        for path in estimates:
-            benchmark = json.loads(path.with_name("benchmark.json").read_text())
-            estimate = json.loads(path.read_text())["mean"]
-            interval = estimate["confidence_interval"]
-            low, high = value(interval["lower_bound"]), value(interval["upper_bound"])
+    for label, data in swole_reports(directory).items():
+        timed = [(name, benchmark["head"]) for name, benchmark in data["benchmarks"].items() if "head" in benchmark]
+        # A label that timed nothing at this commit, as a target whose every case skipped, fails.
+        if not timed:
+            raise ValueError(f"swole timed no benchmark at this commit for {label}")
+        for name, head in timed:
             entries.append(
                 {
-                    "name": f"rust/{label}/{benchmark['full_id']}",
+                    "name": f"rust/{label}/{name}",
                     "unit": "ns",
-                    "value": value(estimate["point_estimate"]),
-                    "range": f"{low:.4g}..{high:.4g}",
-                    # Criterion does not record a target's measurement, so the clock is left to the README.
-                    "extra": f"Mean nanoseconds per iteration; {metadata['revision']}",
+                    "value": nanoseconds(head, label),
+                    # Times compare only on hosts sharing a fingerprint.
+                    "extra": f"Median nanoseconds per call; {data['fingerprint']}",
                 }
             )
     return checked(entries)
 
 
-def paired(directory):
-    """Combine each run's paired comparison under its trend series names; None when no run was paired."""
-    runs = [Path(line) for line in (directory / "criterion-runs.txt").read_text().splitlines() if line]
-    metadata = [json.loads((run / "metadata.json").read_text()) for run in runs]
-    bases = {data["base"] for data in metadata}
-    if bases == {""}:
+# A paired change whose whole 95% interval lies beyond this fails the nightly. Load that slows
+# one side more than the other shifts a change past what its interval holds, which a hosted
+# runner's neighbors can do, so the bar stays wide.
+THRESHOLD_PCT = 10
+
+
+def verdict(change):
+    if change["lower"] > 1 + THRESHOLD_PCT / 100:
+        return "regression"
+    if change["upper"] < 1 - THRESHOLD_PCT / 100:
+        return "faster"
+    return "unchanged"
+
+
+def unpaired(directory):
+    """The base of each label whose pair failed and whose head nightly.sh then timed alone."""
+    path = directory / "unpaired"
+    if not path.exists():
+        return {}
+    labels = {}
+    for line in path.read_text().splitlines():
+        base, label = line.split()
+        labels[label] = base
+    return labels
+
+
+def paired(directory, commit):
+    """Combine each label's paired times under its trend series names; None when no label was paired."""
+    reports = swole_reports(directory)
+    alone = unpaired(directory)
+    if missing := alone.keys() - reports.keys():
+        raise ValueError(f"no swole report for unpaired labels: {sorted(missing)}")
+    bases = {data.get("base") for label, data in reports.items() if label not in alone} | set(alone.values())
+    if bases == {None}:
         return None
     if len(bases) != 1:
-        raise ValueError(f"Criterion runs disagree on their paired base: {sorted(bases)}")
-    combined = {"unavailable": [], "cases": []}
-    for run, data in zip(runs, metadata):
-        comparison = json.loads((run / "paired.json").read_text())
-        for key in ("commit", "base", "threshold_pct", "rounds"):
-            if combined.setdefault(key, comparison[key]) != comparison[key]:
-                raise ValueError(f"paired run disagrees on {key}: {run}")
-        label = data["environment"]["BENCH_LABEL"]
-        combined["unavailable"] += [
-            {"name": f"rust/{label}/{entry['target']}", "reason": entry["reason"]}
-            for entry in comparison["unavailable"]
-        ]
-        for case in comparison["cases"]:
-            case = dict(case)
-            combined["cases"].append({"name": f"rust/{label}/{case.pop('id')}", **case})
-    return combined
+        raise ValueError(f"swole reports disagree on their paired base: {sorted(map(str, bases))}")
+    if commit is None:
+        raise ValueError(f"paired swole reports need the commit they measured in {directory / 'commit'}")
+    cases = []
+    for label, data in reports.items():
+        if label in alone:
+            # Its pair failed, so its head's times stand without a comparison.
+            for name, benchmark in data["benchmarks"].items():
+                head = benchmark.get("head")
+                if head is None:
+                    continue
+                cases.append(
+                    {
+                        "name": f"rust/{label}/{name}",
+                        "base_ns": None,
+                        "current_ns": nanoseconds(head, label),
+                        "verdict": "unpaired",
+                    }
+                )
+            continue
+        for name, benchmark in data["benchmarks"].items():
+            base, head = benchmark.get("base"), benchmark.get("head")
+            case = {
+                "name": f"rust/{label}/{name}",
+                "base_ns": nanoseconds(base, label) if base else None,
+                "current_ns": nanoseconds(head, label) if head else None,
+            }
+            if "change" in benchmark:
+                change = {key: value(benchmark["change"][key]) for key in ("value", "lower", "upper")}
+                if benchmark["change"].get("verdict") == "unresolved":
+                    case.update(
+                        change=change,
+                        verdict="unresolved",
+                        reason=benchmark["change"].get("reason"),
+                    )
+                else:
+                    case.update(change=change, verdict=verdict(change))
+            elif base is None:
+                case["verdict"] = "new"
+            elif head is None:
+                case["verdict"] = "removed"
+            else:
+                raise ValueError(f"swole paired rust/{label}/{name} without a change")
+            cases.append(case)
+    return {"commit": commit, "base": bases.pop(), "threshold_pct": THRESHOLD_PCT, "cases": cases}
+
+
+def change_pct(ratio):
+    return f"{100 * (ratio - 1):+.1f}%"
 
 
 def gate(directory):
-    """Print confirmed paired regressions and what was not compared.
-
-    Nonzero on a regression or a comparison that could not run.
-    """
+    """Print paired regressions and failed pairs; nonzero on any."""
     path = directory / "paired.json"
     if not path.exists():
         raise ValueError(f"no paired comparison in {directory}")
     comparison = json.loads(path.read_text())
     regressions = [case for case in comparison["cases"] if case["verdict"] == "regression"]
-    identical = sum(case["verdict"] == "identical" for case in comparison["cases"])
+    alone = [case for case in comparison["cases"] if case["verdict"] == "unpaired"]
     lines = [
         f"Paired comparison of {comparison['commit'][:9]} against {comparison['base'][:9]}: "
-        f"{len(regressions)} confirmed regressions, {len(comparison['unavailable'])} targets not compared, "
-        f"{identical} cases not compared as the same build on both sides",
+        f"{len(regressions)} regressions beyond {comparison['threshold_pct']}%"
+        + (f", {len(alone)} benchmarks whose pair failed and whose head timed alone" if alone else ""),
         "",
     ]
+    lines += [f"- `{case['name']}`: its pair failed" for case in alone]
     for case in regressions:
-        rounds = ", ".join(f"{delta:+.1f}%" for delta in case["rounds"]["paired_deltas_pct"])
-        lines.append(f"- `{case['name']}`: {case['rounds']['delta_pct']:+.1f}% (rounds {rounds})")
-    lines += [f"- `{entry['name']}` not compared: {entry['reason']}" for entry in comparison["unavailable"]]
+        change = case["change"]
+        lines.append(
+            f"- `{case['name']}`: {change_pct(change['value'])} "
+            f"(95% interval {change_pct(change['lower'])} to {change_pct(change['upper'])})"
+        )
     text = "\n".join(lines) + "\n"
     print(text, end="")
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as stream:
             stream.write(text)
-    return 1 if regressions or comparison["unavailable"] else 0
+    return 1 if regressions or alone else 0
 
 
 def measurement_unit(column):
     """The unit a benchmark CSV column measures, or None for a workload dimension."""
-    if column in ("size_bytes", "peak_bytes"):
+    if column in ("size_bytes", "peak_bytes", "wire_bytes", "retained_bytes"):
         return "bytes"
     # Named exactly: other benchmarks print frame and stream counts as workload dimensions.
     if column == "delivered_frames":
         return "frames"
-    if column == "evicted_streams":
+    if column in ("evicted_streams", "announce_streams"):
         return "streams"
+    # The video-quality rows' grade: a VMAF score, and the worst GoP boundary's pop ratio.
+    if column in ("vmaf_mean", "vmaf_min"):
+        return "vmaf"
+    if column == "pop_ratio":
+        return "x"
     if column == "mib_per_s" or column.endswith("_mib_per_s"):
         return "MiB/s"
     if column.endswith("_packets"):
@@ -250,8 +327,20 @@ def sizes(directory):
     )
 
 
+def video_quality(directory):
+    """Each video-quality row's mean and minimum VMAF and worst pop ratio, from run.py's rows.json."""
+    rows = json.loads((directory / "rows.json").read_text())["rows"]
+    return checked(
+        [
+            {"name": f"video-quality/{row}/{column}", "unit": measurement_unit(column), "value": value(number)}
+            for row, numbers in sorted(rows.items())
+            for column, number in sorted(numbers.items())
+        ]
+    )
+
+
 def completed(directory):
-    """Each nightly source that succeeded, as its name, its checked entries, and its paired comparison or None."""
+    """Yield each successful source, its measurements, any paired comparison and any external origin."""
     for source in sorted(directory.glob("bench-*")):
         # Other nightly artifacts share the prefix; only a recorded outcome marks a chart source.
         status = source / "outcome.json"
@@ -269,30 +358,36 @@ def completed(directory):
         entries = checked(json.loads(report.read_text()))
         print(f"{source.name}: {len(entries)} measured entries")
         paired = source / "paired.json"
-        yield source.name, entries, json.loads(paired.read_text()) if paired.exists() else None
+        origin = source / "origin.json"
+        yield (
+            source.name,
+            entries,
+            json.loads(paired.read_text()) if paired.exists() else None,
+            json.loads(origin.read_text()) if origin.exists() else None,
+        )
 
 
 def prepare(directory, output):
-    costs, rates, comparisons = [], [], {}
-    for source, entries, comparison in completed(directory):
-        for entry in entries:
-            target = rates if entry["unit"] in BIGGER else costs
-            target.append({**entry, "name": f"{source}/{entry['name']}"})
+    """Validate every completed source into one night's report.json and its paired comparisons."""
+    entries, comparisons, imported = [], {}, {}
+    for source, measured, comparison, origin in completed(directory):
+        rows = [{**entry, "name": f"{source}/{entry['name']}"} for entry in measured]
+        if origin:
+            imported[source] = {**origin, "entries": rows}
+        else:
+            entries += rows
         if comparison is not None:
             comparisons[source] = comparison
-    if not costs and not rates:
+    if entries:
+        checked(entries)
+    else:
         # The table still rebuilds from stored history and marks every source stale.
         print("no completed benchmark reports; no history point")
     output.mkdir(parents=True, exist_ok=True)
+    (output / "imported.json").write_text(json.dumps(imported) + "\n")
     # Tonight's paired comparisons replace the published ones, even when none finished.
     (output / "paired.json").write_text(json.dumps({"sources": comparisons}, indent=2) + "\n")
-    for name, entries in [("costs", costs), ("rates", rates)]:
-        (output / f"{name}.json").write_text(json.dumps(entries, indent=2) + "\n")
-        if entries:
-            checked(entries)
-        if target := os.environ.get("GITHUB_OUTPUT"):
-            with open(target, "a") as stream:
-                stream.write(f"{name}={str(bool(entries)).lower()}\n")
+    (output / "report.json").write_text(json.dumps(entries, indent=2) + "\n")
 
 
 # Kixel Quest reads at most this many bytes of each inflated metrics file.
@@ -318,7 +413,8 @@ def kixel(head, bases):
         result = {}
         for entry in checked(entries):
             benchmark, _, column = entry["name"].rpartition("/")
-            if not benchmark or measurement_unit(column) != entry["unit"]:
+            # A CSV column is an identifier; a swole benchmark's name holds `::` and brackets.
+            if not benchmark or not re.fullmatch(r"\w+", column) or measurement_unit(column) != entry["unit"]:
                 benchmark, measure = entry["name"], MEASURES.get(entry["unit"], entry["unit"])
             else:
                 measure = column
@@ -348,49 +444,153 @@ def kixel(head, bases):
 def nightly_metrics(directory):
     """Kixel Quest's metrics of each successful source, with each paired comparison's base; None when none succeeded."""
     head, bases = [], {}
-    for _, entries, comparison in completed(directory):
-        head += entries
+    for _, entries, comparison, origin in completed(directory):
+        if origin and origin["commit"] != os.getenv("GITHUB_SHA"):
+            bases.setdefault(origin["commit"], []).extend(entries)
+        else:
+            head += entries
         if comparison is not None:
             measured = [case for case in comparison["cases"] if case["base_ns"] is not None]
             bases.setdefault(comparison["base"], []).extend(
                 {"name": case["name"], "unit": "ns", "value": case["base_ns"]} for case in measured
             )
-    # A comparison of only identical builds measured no base.
+    # A comparison whose base timed nothing, as one from before swole's harness, adds no base.
     return kixel(head, {commit: entries for commit, entries in bases.items() if entries}) if head else None
 
 
-HISTORY_PREFIX = "window.BENCHMARK_DATA = "
 BASELINE = 7
 TREND = 30
 
 
-def history(directory):
-    """Read github-action-benchmark's stored runs into one point per series and commit."""
+def order(commit):
+    """Commits sort by their own timestamp, then by when the nightly recorded them."""
+    return datetime.fromisoformat(commit["timestamp"].replace("Z", "+00:00")), commit["date"]
+
+
+def load(path):
+    """Read the compact history into commits by ID and each series' unit and values by commit ID.
+
+    On disk, `commits` lists each recorded commit oldest first, and each series holds one value or
+    null per commit from its first point (`first`, an index into `commits`) to its last, so names and
+    commit IDs are stored once and a retired series costs only its own span.
+    """
+    data = json.loads(path.read_text())
+    if data.get("version") != 1:
+        raise ValueError(f"unrecognized benchmark history: {path}")
+    commits = {commit["id"]: {"timestamp": commit["timestamp"], "date": commit["date"]} for commit in data["commits"]}
+    if len(commits) != len(data["commits"]):
+        raise ValueError(f"duplicate commit in benchmark history: {path}")
     series = {}
-    for kind in ("costs", "rates"):
-        path = directory / "bench" / kind / "data.js"
-        if not path.exists():
-            continue
-        text = path.read_text()
-        if not text.startswith(HISTORY_PREFIX):
-            raise ValueError(f"unrecognized benchmark history: {path}")
-        for runs in json.loads(text[len(HISTORY_PREFIX) :])["entries"].values():
-            for run in runs:
-                commit = run["commit"]
-                when = datetime.fromisoformat(commit["timestamp"].replace("Z", "+00:00"))
-                for bench in run["benches"]:
-                    point = {
-                        "commit": commit["id"],
-                        "order": (when, run["date"]),
-                        "date": run["date"],
-                        "unit": bench["unit"],
-                        "value": value(bench["value"]),
-                    }
-                    points = series.setdefault(bench["name"], {})
-                    # Re-running the site job records the same commit again; the latest run wins.
-                    if commit["id"] not in points or points[commit["id"]]["date"] < run["date"]:
-                        points[commit["id"]] = point
-    return {name: sorted(points.values(), key=lambda point: point["order"]) for name, points in series.items()}
+    for name, stored in data["series"].items():
+        first, values = stored["first"], stored["values"]
+        if not isinstance(first, int) or first < 0 or first + len(values) > len(data["commits"]):
+            raise ValueError(f"series {name} spans commits outside {path}")
+        points = {
+            data["commits"][first + offset]["id"]: value(number)
+            for offset, number in enumerate(values)
+            if number is not None
+        }
+        series[name] = {"unit": stored["unit"], "points": points}
+    return {"commits": commits, "series": series}
+
+
+def save(path, stored):
+    """Write the compact history, dropping commits and series left without a value."""
+    series = {name: entry for name, entry in sorted(stored["series"].items()) if entry["points"]}
+    used = {commit for entry in series.values() for commit in entry["points"]}
+    ids = sorted(used, key=lambda commit: order(stored["commits"][commit]))
+    position = {commit: index for index, commit in enumerate(ids)}
+    spans = {}
+    for name, entry in series.items():
+        indices = sorted(position[commit] for commit in entry["points"])
+        spans[name] = {
+            "unit": entry["unit"],
+            "first": indices[0],
+            "values": [entry["points"].get(ids[index]) for index in range(indices[0], indices[-1] + 1)],
+        }
+    data = {"version": 1, "commits": [{"id": commit, **stored["commits"][commit]} for commit in ids], "series": spans}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, separators=(",", ":")) + "\n")
+
+
+def store(stored, commit, timestamp, date, entries):
+    """Record one run's entries at a commit; a re-run of the commit replaces the points it measured."""
+    stored["commits"][commit] = {"timestamp": timestamp, "date": date}
+    for entry in entries:
+        series = stored["series"].setdefault(entry["name"], {"unit": entry["unit"], "points": {}})
+        # A series that changed its unit starts its history over.
+        if series["unit"] != entry["unit"]:
+            series.update(unit=entry["unit"], points={})
+        series["points"][commit] = value(entry["value"])
+
+
+def imports(report):
+    """Read the measurements imported alongside this run's reports."""
+    path = report.with_name("imported.json")
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def record(path, report, commit, timestamp, date=None):
+    """Record each source at the commit it measured."""
+    stored = load(path)
+    for source in imports(report).values():
+        store(stored, source["commit"], source["timestamp"], source["date"], checked(source["entries"]))
+    entries = json.loads(report.read_text())
+    if entries:
+        store(stored, commit, timestamp, round(time.time() * 1000) if date is None else date, checked(entries))
+    save(path, stored)
+
+
+# Labels that moved from rust-extra to rust-standalone keep their stored history. Temporary:
+# delete with migrate once gh-pages is gone.
+MOVED = {
+    f"bench-rust-extra/rust/{label}/": f"bench-rust-standalone/rust/{label}/"
+    for label in ("qmux", "msf", "gst", "auth")
+}
+DATA_PREFIX = "window.BENCHMARK_DATA = "
+
+
+def renamed(name):
+    for old, new in MOVED.items():
+        if name.startswith(old):
+            return new + name[len(old) :]
+    return name
+
+
+def migrate(sources, path):
+    """Convert github-action-benchmark's data.js files into the compact history. Temporary: delete with gh-pages."""
+    runs = []
+    for source in sources:
+        text = source.read_text()
+        if not text.startswith(DATA_PREFIX):
+            raise ValueError(f"unrecognized benchmark history: {source}")
+        for stored_runs in json.loads(text[len(DATA_PREFIX) :])["entries"].values():
+            runs += stored_runs
+    stored = {"commits": {}, "series": {}}
+    # Oldest run first, so a re-run's later points replace its earlier ones.
+    for run in sorted(runs, key=lambda run: order({"timestamp": run["commit"]["timestamp"], "date": run["date"]})):
+        entries = [{**bench, "name": renamed(bench["name"])} for bench in run["benches"]]
+        store(stored, run["commit"]["id"], run["commit"]["timestamp"], run["date"], entries)
+    save(path, stored)
+
+
+def history(path):
+    """Read the stored history into each series' points, oldest first."""
+    stored = load(path)
+    series = {}
+    for name, entry in stored["series"].items():
+        points = [
+            {
+                "commit": commit,
+                "order": order(stored["commits"][commit]),
+                "date": stored["commits"][commit]["date"],
+                "unit": entry["unit"],
+                "value": number,
+            }
+            for commit, number in entry["points"].items()
+        ]
+        series[name] = sorted(points, key=lambda point: point["order"])
+    return series
 
 
 def assess(points):
@@ -456,17 +656,25 @@ def table(rows):
 
 def paired_table(cases):
     body = []
-    for case in sorted(cases, key=lambda case: -abs(case.get("delta_pct") or 0)):
+    for case in sorted(cases, key=lambda case: -abs(case["change"]["value"] - 1) if "change" in case else 0):
         sides = [number(case[side], "ns") if case[side] is not None else "" for side in ("base_ns", "current_ns")]
         status = {"regression": "worse", "faster": "better"}.get(case["verdict"], "")
-        change = f"{case['delta_pct']:+.1f}%" if "delta_pct" in case else case["verdict"]
-        rounds = " ".join(f"{delta:+.1f}%" for delta in case["rounds"]["paired_deltas_pct"]) if "rounds" in case else ""
+        if change := case.get("change"):
+            median, interval = (
+                change_pct(change["value"]),
+                f"{change_pct(change['lower'])} to {change_pct(change['upper'])}",
+            )
+        else:
+            median, interval = case["verdict"], ""
+        if case["verdict"] == "unresolved":
+            median = f"unresolved ({case.get('reason') or 'unknown reason'})"
+            interval = f"{change_pct(case['change']['lower'])} to {change_pct(case['change']['upper'])}"
         body.append(
             f'<tr class="paired"><td>{html.escape(case["name"])}<td>{sides[0]}<td>{sides[1]}'
-            f'<td class="{status}">{change}<td>{rounds}'
+            f'<td class="{status}">{median}<td>{interval}'
         )
     return (
-        "<table><thead><tr><th>Series<th>Base<th>Current<th>Screen<th>Rounds</thead><tbody>"
+        "<table><thead><tr><th>Series<th>Base<th>Current<th>Change<th>95% interval</thead><tbody>"
         + "\n".join(body)
         + "</tbody></table>"
     )
@@ -474,25 +682,23 @@ def paired_table(cases):
 
 # Paired verdicts by section: open sections hold what needs a look tonight.
 PAIRED_SECTIONS = [
-    ({"regression"}, "Confirmed regressions", True),
-    ({"unavailable"}, "Not compared", True),
-    ({"faster"}, "Faster in the screen", True),
-    ({"unconfirmed", "noise"}, "Slower in the screen, not confirmed", False),
+    ({"regression"}, "Regressions", True),
+    ({"unpaired"}, "Pair failed, timed alone", True),
+    ({"faster"}, "Faster", True),
     ({"new", "removed"}, "Measured on one side only", False),
     ({"unchanged"}, "Unchanged", False),
-    ({"identical"}, "Same build on both sides, not compared", False),
+    ({"unresolved"}, "Unresolved", True),
 ]
 
 
-def paired_section(directory):
-    """Render the published paired comparisons: tonight's commit against the previous nightly's, per source."""
-    path = directory / "bench" / "paired.json"
-    if not path.exists():
+def paired_section(path):
+    """Render the night's paired comparisons: its commit against the previous nightly's, per source."""
+    if path is None:
         return ""
     sources = json.loads(path.read_text())["sources"]
     if not sources:
-        return '<h2>Paired comparison</h2><p class="muted">No paired comparison finished on the latest nightly.</p>'
-    cases, notes, unavailable = [], [], []
+        return '<h2>Paired comparison</h2><p class="muted">No paired comparison finished on the latest weekly run.</p>'
+    cases, notes = [], []
     for source, comparison in sorted(sources.items()):
         commit, base = comparison["commit"], comparison["base"]
         notes.append(
@@ -500,20 +706,14 @@ def paired_section(directory):
             f"{base[:9]}...{commit[:9]}</a>"
         )
         cases += [{**case, "name": f"{source}/{case['name']}"} for case in comparison["cases"]]
-        unavailable += [
-            f"<li>{html.escape(source)}/{html.escape(entry['name'])}: {html.escape(entry['reason'])}"
-            for entry in comparison["unavailable"]
-        ]
-    threshold, rounds = comparison["threshold_pct"], comparison["rounds"]
+    threshold = comparison["threshold_pct"]
     parts = [
         f"""<h2>Paired comparison</h2>
-<p>Each source built the previous nightly's commit beside this one and ran both on one runner, alternating
-which went first. A quick screen flags a change beyond {threshold}%; each slowdown then reruns in {rounds}
-alternating rounds of longer measurements, and fails the nightly when every round is slower and their median
-exceeds {threshold}%. {"; ".join(notes)}</p>"""
+<p>Each source built the previous benchmark's commit beside this one and timed both on one runner with swole,
+in alternating pairs of samples. A change is the median of the pairs' ratios with its 95% interval, and fails
+the weekly run when the whole interval is more than {threshold}% slower. A label whose pair failed lists its head's
+times alone, as unpaired, and fails the weekly run too. {"; ".join(notes)}</p>"""
     ]
-    if unavailable:
-        parts.append(f'<p class="worse">Targets not compared:</p><ul>{"".join(unavailable)}</ul>')
     for verdicts, label, flagged in PAIRED_SECTIONS:
         rows = [case for case in cases if case["verdict"] in verdicts]
         if rows or flagged:
@@ -522,12 +722,12 @@ exceeds {threshold}%. {"; ".join(notes)}</p>"""
                 f"<details{attributes}><summary>{label} ({len(rows)})</summary>"
                 f"{paired_table(rows) if rows else ''}</details>"
             )
-    return "\n".join(parts) + "\n<h2>Nightly trend</h2>\n"
+    return "\n".join(parts) + "\n<h2>Weekly trend</h2>\n"
 
 
-def regressions(directory, commit=None, now=None):
+def regressions(path, commit=None, now=None, paired_path=None):
     """Render every series' newest point against its own baseline as one static table."""
-    series = history(directory)
+    series = history(path)
     if not series:
         raise ValueError("no benchmark history to publish")
     now = time.time() if now is None else now
@@ -539,12 +739,16 @@ def regressions(directory, commit=None, now=None):
         source = name.split("/", 1)[0]
         if source not in sources or sources[source]["order"] < points[-1]["order"]:
             sources[source] = points[-1]
+    # Only imports selected for this run are current. Without a retained report
+    # the prior measurement stays in history, but cannot trigger a new flag.
+    origins = {name: data["commit"] for name, data in imports(paired_path).items()} if paired_path else {}
+    stale = {name for name, point in sources.items() if point["commit"] != origins.get(name, commit)}
     flagged, sections = [], {source: [] for source in sorted(sources)}
     for name, points in sorted(series.items()):
         source = name.split("/", 1)[0]
         if points[-1]["commit"] != sources[source]["commit"]:
             continue
-        row = {**assess(points), "name": name, "stale": sources[source]["commit"] != commit}
+        row = {**assess(points), "name": name, "stale": source in stale}
         if row["stale"]:
             row.pop("flag", None)
         (flagged if "flag" in row else sections[source]).append(row)
@@ -556,7 +760,7 @@ def regressions(directory, commit=None, now=None):
     for source, rows in sections.items():
         newest = sources[source]
         label = f"{html.escape(source)} ({len(rows)})"
-        if newest["commit"] != commit:
+        if source in stale:
             measured = datetime.fromtimestamp(newest["date"] / 1000, timezone.utc)
             days = math.floor((now - newest["date"] / 1000) / 86400)
             label += (
@@ -577,15 +781,15 @@ tr:nth-child(even){{background:#f6f6f6}}
 td{{font-variant-numeric:tabular-nums}}polyline{{fill:none;stroke:#555}}.worse{{background:#fcc}}
 .better{{background:#cec}}.muted{{color:#888;font-weight:400}}input{{font:inherit;width:100%;padding:.3rem}}
 </style>
-<h1>MoQ nightly benchmarks</h1>
-<p>Nightly <a href="https://github.com/moq-dev/moq/commit/{commit}">{commit[:9]}</a>, {len(flagged)} flagged
+<h1>MoQ weekly benchmarks</h1>
+<p>Weekly <a href="https://github.com/moq-dev/moq/commit/{commit}">{commit[:9]}</a>, {len(flagged)} flagged
 of {sum(map(len, sections.values())) + len(flagged)} series. Each series compares its newest point with the median
 of its previous {BASELINE}. Red is worse and green is better by more than 10% and 3 times that window's median
-absolute deviation. Grey rows lack history or come from a source that did not finish tonight.
-<a href="https://github.com/moq-dev/moq/blob/main/bench/README.md#nightly-trends">Metrics and local
+absolute deviation. Grey rows lack history or come from a source missing from this run.
+<a href="https://github.com/moq-dev/moq/blob/main/bench/README.md#weekly-trends">Metrics and local
 reproduction</a></p>
 <input id="filter" type="search" placeholder="Filter series">
-{paired_section(directory)}{"".join(parts)}
+{paired_section(paired_path)}{"".join(parts)}
 <script>
 const filter = document.getElementById('filter');
 filter.oninput = () => {{
@@ -602,45 +806,48 @@ filter.oninput = () => {{
 """
 
 
-def index(directory, commit=None, paired_path=None):
-    destination = directory / "bench"
-    destination.mkdir(parents=True, exist_ok=True)
+def index(path, output, commit=None, paired_path=None):
+    """Render the table from the history at PATH into OUTPUT, the site's bench/ directory."""
+    output.mkdir(parents=True, exist_ok=True)
     if paired_path is not None:
-        (destination / "paired.json").write_text(paired_path.read_text())
-    (destination / "index.html").write_text(regressions(directory, commit))
-    # The table replaces the action's chart pages, which it only writes when missing.
+        (output / "paired.json").write_text(paired_path.read_text())
+    (output / "index.html").write_text(regressions(path, commit, paired_path=paired_path))
+    # The table replaced github-action-benchmark's chart pages, whose URLs redirect to it.
     for kind in ("costs", "rates"):
-        if (destination / kind).is_dir():
-            (destination / kind / "index.html").write_text(
-                '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=../">'
-                '<title>MoQ benchmarks</title><a href="../">MoQ benchmarks</a>\n'
-            )
-    # gh-pages hosts every nightly report, each in its own directory with its own writer.
+        (output / kind).mkdir(exist_ok=True)
+        (output / kind / "index.html").write_text(
+            '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=../">'
+            '<title>MoQ benchmarks</title><a href="../">MoQ benchmarks</a>\n'
+        )
+
+
+def root(site):
+    """Write the site's landing page, listing every report directory by its page title."""
     reports = []
-    for page in sorted(directory.glob("*/index.html")):
+    for page in sorted(site.glob("*/index.html")):
         title = re.search(r"<title>(.*?)</title>", page.read_text(), re.S)
         label = title.group(1).strip() if title else page.parent.name
         reports.append(f'<li><a href="{page.parent.name}/">{html.escape(label)}</a></li>')
-    (directory / "index.html").write_text(
+    (site / "index.html").write_text(
         """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>MoQ nightly reports</title>
+<title>MoQ reports</title>
 <style>body{font:18px system-ui;max-width:48rem;margin:4rem auto;padding:0 1rem;line-height:1.6}a{color:#066fbb}</style>
-<h1>MoQ nightly reports</h1>
+<h1>MoQ reports</h1>
 <ul>"""
         + "".join(reports)
         + """</ul>
-<p><a href="https://github.com/moq-dev/moq/actions/workflows/nightly.yml">Nightly runs</a></p>
+<p><a href="https://github.com/moq-dev/moq/actions/workflows/weekly.yml">Weekly runs</a></p>
 </html>
 """
     )
-    (directory / ".nojekyll").touch()
+    (site / ".nojekyll").touch()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("rust", "rust-test", "js", "size", "prepare", "nightly-metrics"):
+    for command in ("rust", "rust-test", "js", "size", "video-quality", "prepare", "nightly-metrics"):
         sub = commands.add_parser(command)
         sub.add_argument("directory", type=Path)
         sub.add_argument("output", type=Path)
@@ -649,14 +856,29 @@ def main():
     sub.add_argument("directory", type=Path)
     sub = commands.add_parser("gate")
     sub.add_argument("directory", type=Path)
-    sub = commands.add_parser("index")
-    sub.add_argument("directory", type=Path)
+    sub = commands.add_parser("record", help="append a prepared report.json to the history")
+    sub.add_argument("history", type=Path)
+    sub.add_argument("report", type=Path)
+    sub.add_argument("--commit", required=True, help="the commit the night measured")
+    sub.add_argument("--timestamp", required=True, help="that commit's ISO 8601 commit time")
+    sub = commands.add_parser("index", help="render the table from the history into the site's bench/ directory")
+    sub.add_argument("history", type=Path)
+    sub.add_argument("output", type=Path)
     sub.add_argument("--commit", help="the nightly commit; sources without a point for it are stale")
-    sub.add_argument("--paired", type=Path, help="tonight's prepared paired comparisons, replacing the published ones")
+    sub.add_argument("--paired", type=Path, help="the night's prepared paired comparisons")
+    sub = commands.add_parser("root", help="write the site's landing page")
+    sub.add_argument("site", type=Path)
+    sub = commands.add_parser("migrate", help="convert github-action-benchmark data.js files into the history")
+    sub.add_argument("history", type=Path)
+    sub.add_argument("sources", type=Path, nargs="+")
     args = parser.parse_args()
     if args.command == "rust":
         write(args.output, rust(args.directory))
-        if (comparison := paired(args.directory)) is not None:
+        # The commit the run measured, which the run records as it starts: the checkout
+        # converting it may have moved on since.
+        path = args.directory / "commit"
+        commit = path.read_text().strip() if path.exists() else None
+        if (comparison := paired(args.directory, commit)) is not None:
             args.output.with_name("paired.json").write_text(json.dumps(comparison, indent=2) + "\n")
     elif args.command == "gate":
         raise SystemExit(gate(args.directory))
@@ -666,6 +888,8 @@ def main():
         write(args.output, javascript(args.directory))
     elif args.command == "size":
         write(args.output, sizes(args.directory))
+    elif args.command == "video-quality":
+        write(args.output, video_quality(args.directory))
     elif args.command == "prepare":
         prepare(args.directory, args.output)
     elif args.command == "nightly-metrics":
@@ -676,8 +900,14 @@ def main():
     elif args.command == "status":
         args.directory.mkdir(parents=True, exist_ok=True)
         (args.directory / "outcome.json").write_text(json.dumps({"status": args.status}) + "\n")
+    elif args.command == "record":
+        record(args.history, args.report, args.commit, args.timestamp)
+    elif args.command == "index":
+        index(args.history, args.output, args.commit, args.paired)
+    elif args.command == "root":
+        root(args.site)
     else:
-        index(args.directory, args.commit, args.paired)
+        migrate(args.sources, args.history)
 
 
 if __name__ == "__main__":

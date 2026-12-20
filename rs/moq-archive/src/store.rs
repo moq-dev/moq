@@ -32,15 +32,16 @@ impl<T: ObjectStore> Store<T> {
 		&self.prefix
 	}
 
-	/// Write a track's `.info` with `mode`. A create accepts an existing object with the same
-	/// parsed properties, and refuses one in another format version with [`Error::Version`].
-	pub(crate) async fn put_info(&self, track: &str, info: &Info, mode: PutMode) -> Result<()> {
+	/// Write a track's `.info` with `mode`, returning the bytes stored and whether this wrote
+	/// them. A create accepts an existing object with the same parsed properties, and refuses one
+	/// in another format version with [`Error::Version`].
+	pub(crate) async fn put_info(&self, track: &str, info: &Info, mode: PutMode) -> Result<(Bytes, bool)> {
 		let path = self.info_path(track)?;
 		let bytes = info.encode()?;
-		match self.inner.put_opts(&path, PutPayload::from(bytes), mode.into()).await {
-			Ok(_) => Ok(()),
-			Err(object_store::Error::AlreadyExists { .. }) => {
-				let existing = Info::decode(&self.get_bytes(&path).await?)?;
+		match self.write(&path, &bytes, mode).await? {
+			None => Ok((bytes, true)),
+			Some(stored) => {
+				let existing = Info::decode(&stored)?;
 				if existing.priority != info.priority {
 					return Err(Error::Priority {
 						existing: existing.priority,
@@ -53,8 +54,21 @@ impl<T: ObjectStore> Store<T> {
 						intended: info.timescale,
 					});
 				}
-				Ok(())
+				Ok((stored, false))
 			}
+		}
+	}
+
+	/// Return the previous bytes on a conditional-create collision. The first
+	/// attempt may have committed before losing its response.
+	pub(crate) async fn write(&self, path: &Path, bytes: &Bytes, mode: PutMode) -> Result<Option<Bytes>> {
+		match self
+			.inner
+			.put_opts(path, PutPayload::from(bytes.clone()), mode.into())
+			.await
+		{
+			Ok(_) => Ok(None),
+			Err(object_store::Error::AlreadyExists { .. }) => Ok(Some(self.get_bytes(path).await?)),
 			Err(err) => Err(err.into()),
 		}
 	}

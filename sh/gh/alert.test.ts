@@ -13,9 +13,18 @@ const condition = (run: { name: string; event: string; conclusion: string }) =>
 for (const event of ["pull_request", "pull_request_target", "push", "schedule", "workflow_dispatch", "workflow_run"]) {
 	test(`Discord alert policy for ${event}`, () => {
 		for (const conclusion of ["failure", "timed_out", "success", "cancelled", "skipped"]) {
-			for (const name of ["Release JS", "moq.sh", "release-brew", "apt-repo", "rpm-repo"]) {
-				// `queue: max` never cancels a package-repo publish, so a cancelled one is a dropped release.
-				const queued = ["release-brew", "apt-repo", "rpm-repo"].includes(name);
+			const publishers = [
+				"Release FFI",
+				"Release Go",
+				"Release Swift Lib",
+				"release-brew",
+				"apt-repo",
+				"rpm-repo",
+			];
+			for (const name of ["Release JS", "moq.sh", ...publishers]) {
+				// A cancelled tag coordinator or package publisher means a dropped release.
+				const queued =
+					publishers.includes(name) && !(name === "Release Swift Lib" && event === "workflow_dispatch");
 				const expected =
 					!["pull_request", "pull_request_target"].includes(event) &&
 					(["failure", "timed_out"].includes(conclusion) || (queued && conclusion === "cancelled"));
@@ -40,9 +49,21 @@ test("cron workflows only alert on scheduled failures", async () => {
 });
 
 test("ordinary CI never subscribes to Discord alerts", () => {
-	for (const name of ["Check", "OBS", "Platform", "Quest"]) {
+	for (const name of ["Check", "Platform", "Quest", "Queue"]) {
 		expect(watched).not.toContain(name);
 	}
+});
+
+test("post-land NVIDIA alerts Discord on failure or timeout without filing release issues", () => {
+	expect(watched).toContain("NVIDIA");
+	for (const conclusion of ["failure", "timed_out"]) {
+		expect(condition({ name: "NVIDIA", event: "push", conclusion })).toBe(true);
+	}
+	for (const conclusion of ["success", "cancelled", "skipped"]) {
+		expect(condition({ name: "NVIDIA", event: "push", conclusion })).toBe(false);
+	}
+	const fileIssueStep = workflow.jobs.alert.steps.find((step: { name?: string }) => step.name === "File an issue");
+	expect(fileIssueStep.if).toContain("github.event.workflow_run.name != 'NVIDIA'");
 });
 
 test("alert coverage excludes CI-only workflows and retains release and nightly workflows", () => {
@@ -51,11 +72,19 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 		mkdirSync(join(root, "sh/gh"), { recursive: true });
 		mkdirSync(join(root, ".github/workflows"), { recursive: true });
 		copyFileSync("sh/gh/alert.sh", join(root, "sh/gh/alert.sh"));
+		copyFileSync("sh/jq.sh", join(root, "sh/jq.sh"));
 		const configs = {
 			alert: { name: "Alert", on: { workflow_run: { workflows: ["Release", "Nightly"] } } },
 			check: { name: "Check", on: { pull_request: null } },
 			quest: { name: "Quest", on: { push: { branches: ["quest/**"] } } },
-			obs: { name: "OBS", on: { push: { branches: ["main"] } } },
+			queue: {
+				name: "Queue",
+				on: {
+					merge_group: { types: ["checks_requested"] },
+					push: { branches: ["quest-queue/main/candidate"] },
+				},
+			},
+			platform: { name: "Platform", on: { push: { branches: ["release"] } } },
 			release: { name: "Release", on: { pull_request: null, push: null } },
 			nightly: { name: "Nightly", on: "schedule" },
 		};
@@ -120,7 +149,13 @@ esac
 	}
 };
 
+test("only chained shipping size failures alert", () => {
+	expect(condition({ name: "Shipping sizes", event: "workflow_run", conclusion: "failure" })).toBe(true);
+	expect(condition({ name: "Shipping sizes", event: "workflow_dispatch", conclusion: "failure" })).toBe(false);
+});
+
 test("a failed cron run files no issue", async () => {
+	expect(await fileIssue({ name: "Shipping sizes", event: "workflow_run", ref: "main" }, [])).toEqual([]);
 	expect(await fileIssue({ name: "Nightly", event: "schedule", ref: "main" }, [])).toEqual([]);
 });
 

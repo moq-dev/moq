@@ -26,6 +26,7 @@ mod rate;
 pub mod scream;
 mod unlimited;
 
+pub use pacer::payload::Pacer;
 pub use rate::{Delivery, Packet};
 pub use unlimited::Unlimited;
 
@@ -115,6 +116,16 @@ pub trait Controller: Send + Sync {
         ack_eliciting_threshold: u64,
         requested_max_ack_delay: Duration,
     ) {
+    }
+
+    /// Whether the controller currently needs dense acknowledgements, for example during
+    /// initial window growth.
+    ///
+    /// Transports use this to keep the default dense feedback before their first
+    /// ACK-frequency reduction. Returning `true` again afterward does not undo that
+    /// reduction. Later updates follow [`Controller::window`].
+    fn needs_dense_acks(&self) -> bool {
+        false
     }
 
     /// Number of ack-eliciting bytes that may be in flight
@@ -387,7 +398,7 @@ const BASE_DATAGRAM_SIZE: u64 = 1200;
 
 /// Sends a packet through a controller that keeps no use for [`Delivery`], as the tests of
 /// controllers other than BBR3 do.
-#[cfg(test)]
+#[cfg(all(test, feature = "lab"))]
 pub(crate) trait StampSent: Controller {
     /// [`Controller::on_sent`] with an empty stamp, returned with whatever the controller wrote.
     fn stamp_sent(&mut self, sent: Sent) -> Packet {
@@ -397,7 +408,7 @@ pub(crate) trait StampSent: Controller {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lab"))]
 impl<T: Controller + ?Sized> StampSent for T {}
 
 #[cfg(test)]
@@ -410,6 +421,7 @@ mod tests {
     fn factories() -> Vec<(&'static str, Arc<dyn Factory>)> {
         vec![
             ("bbr3", Arc::new(bbr3::Config::default())),
+            ("kbr", Arc::new(bbr3::Config::kbr())),
             ("cubic", Arc::new(cubic::Config::default())),
             #[cfg(feature = "lab")]
             ("gcc", Arc::new(gcc::Config::default())),
@@ -444,3 +456,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod invariants;

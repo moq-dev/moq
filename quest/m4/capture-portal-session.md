@@ -59,4 +59,3 @@ Public API: additive. Wire: none.
 ## Related
 
 - [The cursor apart from the frame](/quest/m4/capture-cursor.md) - needs the metadata cursor mode this session carries
-- [Linux capture parity](/quest/m3/capture-linux.md) - the rest of Wayland capture

@@ -12,11 +12,20 @@ a fresh identity per session.
 
 ## Library
 
-`Client::pull` ingests exactly one session into a broadcast and catalog you
-supply, and never reconnects. It returns `End::Closed` when the server ends the
-session and `End::Jumped` when the session's RTP time jumps, finishing its
-tracks either way, or an error after aborting them. Dropping the future stops
-the session and finishes its tracks.
+By default, `Client::pull` ingests one continuous session into a broadcast
+and catalog you supply. Set `config.on_demand = true` before constructing the
+client to let a camera idle between viewers. The initial pull learns the
+catalog, including each video's first keyframe. When the last media reader
+leaves, the client sends TEARDOWN and keeps the catalog available. A relay
+reading only the catalog costs no camera traffic.
+
+Demand for any media track starts a new RTSP session on the original tracks.
+Video resumes at a fresh keyframe on the catalog clock. With video present,
+audio waits for the first video keyframe. The client returns `End::Jumped` if
+the streams or decoder parameters change in on-demand mode, or if a running
+session's RTP timeline jumps. A server close returns `End::Closed`. The client
+never retries failures. Dropping the future stops the pull and finishes its
+tracks.
 
 A broadcast name always means the same content, so a restarted timeline must
 not continue the old broadcast: finish it and publish a fresh one under a new
@@ -30,24 +39,30 @@ loop {
 	let route = origin.route("camera", moq_net::origin::RouteOptions::default())?;
 	let mut catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), Default::default())?;
 
-	let end = client.pull(route.broadcast(), &catalog).await;
+	// A failed pull aborted its tracks: return, which drops the catalog unfinished too.
+	client.pull(route.broadcast(), &catalog).await?;
 	catalog.finish()?;
 	route.broadcast().close();
-	end?;
 }
 ```
 
-Each frame lands on the catalog's clock at its capture, so `sync.clock` gives
-its wall time: where the camera's RTCP sender report for its stream says it was
-taken, or, for a stream without a usable report, no later than any of its
-frames arrived, which trails the capture by the camera's encoding and the
-network. A session waits up to 5 s after its first frame (RFC 3550's minimum
-report interval; a camera reporting less often is placed on its arrivals) for
-every stream's report to agree with its arrivals, holding the catalog and each
-stream's frames since its latest keyframe meanwhile. It stops waiting sooner
-once it holds 1024 frames or 32 MiB, or when the session ends or its timeline
-jumps. Each stream is placed
-on its own, since a camera's `rtptime` need not align them.
+Compatible RTCP sender reports preserve the capture offset between audio and
+video. If the camera clock is wrong, the earliest arrival relative to capture
+bounds a common correction. Streams with missing or incompatible reports are
+timed independently. The client ignores RTP-Info until
+[Retina exposes each stream's PLAY origin](https://github.com/scottlamb/retina/issues/175).
+
+The client holds the catalog and frames for up to 5 s after the first frame.
+Live arrivals can reveal a fast camera clock hidden by replayed video. The
+wait ends early when every stream has a usable report and its media clock
+keeps pace with arrivals for at least 250 ms. If media time advances more
+than 50 ms faster or slower than arrivals over that window, the stream
+starts a new window. Only frames that advance presentation time count
+toward pacing. All frames still bound the capture time.
+
+The wait also ends at 1024 frames or 32 MiB, on session end, or on a timestamp
+jump. Frames before the catalog clock's zero are dropped and video starts at
+the next keyframe.
 
 A clock fixed before the session, by a shared catalog or
 `Config::with_clock`, is shifted onto. Two sessions, such as a camera's SD and

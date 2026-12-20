@@ -24,15 +24,16 @@ forward or back without any time passing, so it never measures elapsed time.
 
 Async code reads the ambient clock: `now()`, `wall()`, `sleep()`,
 `sleep_until()`, `timeout()`, `interval()`, and `drive()` resolve to the
-current runtime's clock. That is tokio's, including paused tokio. Nothing is
-plumbed through. Every unpaused runtime and every plain thread share one
-clock, so their instants compare. A paused tokio runtime has its own clock,
-and its wall time moves with its instants. The simulator is its own clock
-too. A runtime that reads the time itself, like a moq-uring worker, enters a
-`Deadlines` queue on its thread, and the ambient clock is that queue.
+current clock. Unpaused Tokio runtimes and plain threads share the host
+clock. Paused Tokio and the simulator each have their own timeline.
 
-Host timers need the `runtime` feature, which is off by default so a kio user
-that never waits on the host clock compiles no runtime backend:
+An event loop can enter `LiveDeadlines`
+once and schedule one host alarm. Park a waiter to learn when to reschedule
+it and call `fire()` when it rings. Time stays live without Tokio. A loop
+that supplies one timestamp per turn, like a moq-uring worker, enters
+`Deadlines` and advances it explicitly.
+
+For Tokio timers, enable the `runtime` feature.
 
 ```toml
 [dependencies]
@@ -62,6 +63,11 @@ instant to be polled by. `drive()` runs such a machine on the ambient clock.
 To test one directly, step a `Manual` clock and pass `manual.now()` in.
 `advance()` moves both instant and wall time. `step_wall()` moves only wall
 time, so a test can show that a clock correction never creates elapsed time.
+
+Code that reads the ambient `wall()` or `origin()` instead, such as token
+stamping, runs inside a queue made with `Deadlines::with_wall(now, wall)` and
+entered. Its wall time moves with the instants the queue is handed, and needs
+no runtime or installed clock, so a plain `#[test]` can drive it.
 
 ## Testing on the simulator
 
@@ -97,11 +103,65 @@ sleeps the host, moving wall time but not the instant, and `sim::attach(&deadlin
 `Deadlines` queue in step until it drops.
 
 Draw jitter and other randomness from `kio::clock::rng()`. Inside the simulator
-it comes from one seed per run, picked at random or set with `KIO_SIM_SEED`. A
-run that panics prints its seed, so rerunning the test with `KIO_SIM_SEED` set to
-that seed replays it bit-exact. A sweep that derives each case's seed itself
-passes it to `sim::run_seeded(seed, future)` instead, so one setting replays a
-case. Outside the simulator `rng()` is rand's thread generator.
+it comes from one seed per run, picked at random or set with `KIO_SIM_SEED`.
+On panic, `sim::run` prints the seed. Set `KIO_SIM_SEED` to that value to
+replay the simulator's schedule, clock, and `rng()` draws. A sweep that derives
+its own seeds passes each to `sim::run_seeded(seed, future)` and must report
+the failing seed itself. Outside the simulator `rng()` is rand's thread generator.
+
+The seed alone does not cover the code under test's other randomness: std's
+`HashMap` and `HashSet` iteration order, tokio's `select!` branch order, and
+counters that earlier runs in the same process advanced. For a failing seed
+that replays exactly, poll for poll, run each case through `sim::Replay`
+(Linux with glibc, with the default `unsafe` feature enabled):
+
+```rust
+kio::clock::sim::replayable!();
+
+#[test]
+fn sweep() {
+    // Each case runs here, in a fresh process of this test binary.
+    let replay = kio::clock::sim::Replay::new(|faults: Vec<Fault>| run_case(faults));
+    for seed in 0..16 {
+        replay.run(seed, &faults_for(seed));
+    }
+}
+```
+
+`replayable!()` defines the test binary's `getrandom`, so the thread running a
+case draws std's hash keys and tokio's generator from the case's seed. Never
+invoke it in a library or production binary. `Replay::run` serializes the input
+and runs the case twice at once, each in a fresh process of the test binary, and
+fails naming the first poll, wake, or output where the two differ. A case that
+fails prints a command that replays it in another fresh process. A property test
+that shrinks calls `run` once per candidate, so every shrink step runs fresh too.
+`sim::trace(note)` adds the case's own lines to the schedule the two runs must
+agree on.
+
+### Simulation assertions
+
+`kio::sim_always!(cond, "site")` and `kio::sim_sometimes!(cond, "site")` mark
+invariants and edge cases in library code. With kio's `sim` feature enabled for
+tests and benchmarks, a false `sim_always!` panics naming its site. The run
+fails even if the task catches the panic. A true `sim_sometimes!` records a hit
+inside a simulated run, excluding extra polls by the lost-wakeup probe.
+Without `sim` both macros type-check their arguments and compile to nothing.
+
+A sweep names the sites it must reach, observes its runs, and fails if a refactor
+left one dead:
+
+```rust
+let mut sites = kio::clock::sim::Assertions::new(["retried", "reconnected"]);
+sites.observe(|| {
+    for seed in 0..16 {
+        replay.run(seed, &faults_for(seed)); // or sim::run_seeded(seed, ...)
+    }
+});
+sites.verify(); // panics naming each site no run hit
+```
+
+`observe` counts runs on the calling thread. For each `Replay` case it counts
+one replica's hits after both fresh processes agree.
 
 ## Driving a tokio runtime by hand
 

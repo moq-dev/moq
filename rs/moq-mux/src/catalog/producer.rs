@@ -97,6 +97,7 @@ impl<E: CatalogExt> State<E> {
 		catalog.video.enabled().next().is_some()
 			|| catalog.audio.enabled().next().is_some()
 			|| !catalog.text.renditions.is_empty()
+			|| !catalog.thumbnail.is_empty()
 			|| !catalog.json.tracks.is_empty()
 			|| !catalog.binary.tracks.is_empty()
 			|| self.ext_tracks.as_ref().is_some_and(|lists| lists(&mut catalog.ext))
@@ -252,33 +253,6 @@ impl Declared {
 	}
 }
 
-/// The producer's `clock` re-based on a `sync.clock` of `advertised`, or `None` when that is the
-/// mapping it already has. A changed mapping is adopted while nothing has `anchored` the clock and
-/// refused once something has. Clearing it is a change like any other: a derivative of a source with
-/// no `sync.clock` advertises none rather than a host wall clock the source never had.
-fn adopt(
-	clock: &crate::Clock,
-	anchored: bool,
-	advertised: Option<hang::catalog::Clock>,
-) -> crate::Result<Option<crate::Clock>> {
-	if advertised == clock.wall() {
-		return Ok(None);
-	}
-	let refuse = |why: &str| crate::Error::UnmappableTimestamp(format!("media clock {advertised:?} {why}"));
-	let wall = advertised.map(crate::Clock::exact).transpose()?;
-	// The same mapping in other units needs no host time, which may be unset or behind PTS zero.
-	if wall == clock.wall() {
-		return Ok(None);
-	}
-	if anchored {
-		return Err(refuse("changes the producer's clock after it was fixed"));
-	}
-	Ok(Some(match wall {
-		Some(wall) => clock.adopted(wall)?,
-		None => clock.unmapped(),
-	}))
-}
-
 /// `at` on clock `from` moved onto clock `to`, a re-basing of it: shifted by what separates their
 /// readings at one instant, so it names the same moment. Needs no wall mapping, which a clock placed
 /// on arrival without a host wall clock lacks.
@@ -314,9 +288,9 @@ fn shifted(
 /// Take the shared state, ignoring a poisoned lock.
 ///
 /// A panic under this lock comes from code we hand the catalog to: a [`RenditionConfig::insert`]
-/// implementation, or serializing an extension during a publish. Neither leaves the state
-/// inconsistent (at worst the catalog is missing an entry, while `owned` and `gate` still
-/// describe exactly what is live), so poisoning protects nothing here. It would only turn the next
+/// implementation, or serializing an extension during a publish. At worst the catalog keeps a
+/// partial entry that the next publish sends, while `owned` and `gate` still describe exactly what
+/// is live, so poisoning protects nothing here. It would only turn the next
 /// [`Rendition`](super::Rendition) drop into a panic during unwinding, which aborts the process.
 fn take<E: CatalogExt>(state: &Mutex<State<E>>) -> MutexGuard<'_, State<E>> {
 	state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -332,7 +306,7 @@ fn owner_key<C: 'static>(name: &str) -> (std::any::TypeId, String) {
 /// A live `Reserved` counts as one reserver; a [`Rendition`](super::Rendition) holds its own
 /// `Reserved` clone until it's fulfilled (or dropped), so an unresolved rendition keeps the gate
 /// shut too. See [`Reserved`](super::Reserved).
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 enum Gate {
 	/// Nothing ever reserved: an incremental producer publishes as it goes.
 	#[default]
@@ -558,6 +532,8 @@ pub struct Producer<E: CatalogExt = ()> {
 	order: super::estimate::Order,
 	/// What each media track minted under this catalog has written. See [`stats`](Self::stats).
 	pub(crate) sent: Arc<crate::stats::Registry<crate::stats::Sent>>,
+	/// Which importer publishes each CEA-608 caption channel of the broadcast.
+	captions: crate::container::captions::Owners,
 }
 
 // Manual Clone so a producer is cheaply clonable regardless of whether `E` is.
@@ -574,6 +550,7 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			bandwidth: self.bandwidth.clone(),
 			order: self.order.clone(),
 			sent: self.sent.clone(),
+			captions: self.captions.clone(),
 		}
 	}
 }
@@ -611,8 +588,8 @@ impl Default for Config<()> {
 impl<E: CatalogExt> Config<E> {
 	/// Start from an extended catalog rather than the media-only one, e.g. the untyped
 	/// [`Extra`] for the by-name / FFI path. Set application sections through
-	/// [`Producer::modify`](Producer::modify) afterwards. A `sync.clock` in it is adopted, not
-	/// replaced (see [`Producer::new`]).
+	/// [`Producer::modify`](Producer::modify) afterwards. A `sync.clock` in it is retained as
+	/// informal source metadata.
 	pub fn with_catalog<F: CatalogExt>(self, catalog: Catalog<F>) -> Config<F> {
 		Config {
 			report: self.report,
@@ -628,9 +605,12 @@ impl<E: CatalogExt> Config<E> {
 	///
 	/// The clock's wall mapping is advertised as the catalog's `sync.clock` and fixed from the start, so
 	/// every container importer (fMP4, MPEG-TS, FLV, MKV) shifts its stream's timestamps onto it,
-	/// its first frame landing at the clock's reading on arrival. Without this, the catalog starts
-	/// a fresh clock, and the first importer to receive a frame before anything fixes the clock
-	/// places it there instead, keeping its own timestamps verbatim (see [`Timebase`](super::Timebase)).
+	/// its first frame landing at the clock's reading on arrival, or at its send time for an MPEG-TS
+	/// import told it (see [`ts::Import::decode_at`](crate::container::ts::Import::decode_at)).
+	/// Without this, the
+	/// catalog starts a fresh clock, and the first importer to receive a frame before anything fixes
+	/// the clock places it there instead, keeping its own timestamps verbatim (see
+	/// [`Timebase`](super::Timebase)).
 	///
 	/// The `sync.clock` is this clock: a derivative that only learns its input's mapping later
 	/// writes it through [`Producer::modify`] instead, before anything fixes the clock.
@@ -673,9 +653,8 @@ impl<E: CatalogExt> Config<E> {
 impl<E: CatalogExt> Producer<E> {
 	/// Create a new catalog producer from a full [`Config`].
 	///
-	/// A `sync.clock` seeded through [`Config::with_catalog`] is adopted under the same rules as
-	/// [`modify`](Self::modify): the producer runs on it, unless [`Config::with_clock`] fixed a
-	/// different mapping, which is refused.
+	/// A `sync.clock` seeded through [`Config::with_catalog`] is retained as informal metadata. The
+	/// producer's capture clock is selected independently by [`Config::with_clock`].
 	pub fn new(broadcast: &mut moq_net::broadcast::Producer, config: Config<E>) -> crate::Result<Self> {
 		// The broadcast clock is advertised as `sync.clock` from the first snapshot. A host with an
 		// unset wall clock advertises none.
@@ -695,11 +674,9 @@ impl<E: CatalogExt> Producer<E> {
 		}
 		// An unseeded catalog runs on the configured clock, or a fresh one.
 		let clock = config.clock.unwrap_or_default();
-		let clock = match catalog.sync.clock {
-			None => clock,
-			seeded => adopt(&clock, anchored, seeded)?.unwrap_or(clock),
-		};
-		catalog.sync.clock = clock.wall();
+		if catalog.sync.clock.is_none() {
+			catalog.sync.clock = clock.wall();
+		}
 
 		// Compressed, as `default_track_info` sets: catalog JSON is small and repetitive. Fresh as
 		// long as the media, so a reader as far behind holds each update until its timestamp.
@@ -751,6 +728,7 @@ impl<E: CatalogExt> Producer<E> {
 			bandwidth: config.bandwidth,
 			order: Default::default(),
 			sent,
+			captions: Default::default(),
 		})
 	}
 
@@ -782,8 +760,8 @@ impl<E: CatalogExt> Producer<E> {
 	/// on return the result is published, a no-op if the closure changed nothing. Independent owners
 	/// can each edit only their own sections, so they compose instead of clobbering one another.
 	///
-	/// This is [`modify`](Self::modify) opened at `timestamp` and committed for you; take the guard
-	/// to hold the lock across several edits, or to reach a [`Guard`] method like
+	/// On error the edit is discarded before releasing the lock. Use [`modify`](Self::modify)
+	/// to keep a failed edit for repair, or to reach a [`Guard`] method like
 	/// [`set_section`](Guard::set_section).
 	pub fn mutate(
 		&mut self,
@@ -792,7 +770,24 @@ impl<E: CatalogExt> Producer<E> {
 	) -> crate::Result<()> {
 		let mut guard = self.modify(timestamp)?;
 		f(&mut guard);
-		guard.commit()
+		let state = &guard.state;
+		let before = (state.clock.clone(), state.anchored, state.gate);
+		guard.hold = Some(kio::hold());
+		guard
+			.publish()
+			.and_then(|()| {
+				// A reservation can defer emission and its validation. Refuse invalid
+				// renditions while the caller can still correct this edit.
+				if matches!(guard.state.gate, Gate::Buffering { .. }) {
+					guard.check_renditions()?;
+				}
+				Ok(())
+			})
+			.inspect_err(|_| {
+				guard.restore();
+				let state = &mut *guard.state;
+				(state.clock, state.anchored, state.gate) = before;
+			})
 	}
 
 	/// Get mutable access to the catalog, publishing it after any changes stamped at `timestamp`.
@@ -804,13 +799,8 @@ impl<E: CatalogExt> Producer<E> {
 	/// other publish can slip between choosing the stamp and using it. Fails with
 	/// [`TimestampRewind`](crate::container::TimestampRewind) before any edit unless `timestamp` is
 	/// past the last published catalog's, or the stamp of a change still waiting on the initial
-	/// publish; batch the edits at one frame into one guard. An edit that re-bases the clock by
-	/// writing `sync.clock` is stamped on the clock it adopts, unmoved: a derivative times it on its
-	/// input's timeline, the one it republishes; `None` stamps it on the adopted clock. So while a
-	/// change waits on the initial publish and nothing has fixed the clock, the guard checks its timestamp
-	/// when it publishes instead, against that change's stamp moved onto the clock the edit leaves. A
-	/// rewind there discards the edit, leaving the catalog and clock as they were: [`Guard::commit`]
-	/// returns it, and a drop logs it with the tracks left open. A guard with no edit publishes
+	/// publish; batch the edits at one frame into one guard. Catalog `sync.clock` metadata does not
+	/// alter the producer's capture clock. A guard with no edit publishes
 	/// nothing, so it checks nothing then.
 	///
 	/// The publish happens when the returned [`Guard`] drops. Use [`mutate`](Self::mutate) for a
@@ -822,18 +812,19 @@ impl<E: CatalogExt> Producer<E> {
 	/// stale catalog, and the next `modify` returns the error here.
 	/// Call [`Guard::commit`] to get the error back immediately instead.
 	///
-	/// The in-memory catalog is already mutated, so a panic while the guard is held still
-	/// publishes: skipping would leave `snapshot` ahead of the wire with no dirty flag to catch up.
+	/// A panic that unwinds through the guard while it is held publishes nothing and puts the
+	/// catalog back as the guard found it, so a torn edit never reaches the wire. A panic in the
+	/// extension's own `Clone` or `Serialize` while the guard publishes on drop is not undone. A
+	/// guard opened while already unwinding, such as in a cleanup `Drop`, publishes as usual.
 	///
-	/// The `sync.clock` is the producer's [`clock`](Self::clock). Writing a different one re-bases
-	/// the clock on it until something fixes the clock ([`Config::with_clock`], taking
-	/// [`clock`](Self::clock), an importer's first frame, or the first publish), so a derivative
-	/// adopts its input's mapping, or the lack of one. After that a changed `clock` is refused; writing
-	/// the same mapping again is no change. Writes through
+	/// The `sync.clock` is informal wall-clock metadata. Writing it never re-bases the producer's
+	/// capture clock, so derivatives can mirror a source mapping even when the local host cannot map
+	/// its PTS zero. Writes through
 	/// [`Reserved::video`](super::Reserved::video) and the codec producers keep their timestamps
 	/// verbatim, so they mean something only under the mapping they were written for.
 	pub fn modify(&mut self, timestamp: impl Into<Option<moq_net::Timestamp>>) -> crate::Result<Guard<'_, E>> {
 		let mut guard = self.edit()?;
+		guard.undo = Undo::Armed;
 		if let Some(timestamp) = timestamp.into() {
 			guard.stamp(timestamp)?;
 		}
@@ -869,6 +860,8 @@ impl<E: CatalogExt> Producer<E> {
 			hold: None,
 			updated: false,
 			stamp: Stamp::Unstamped,
+			undo: Undo::Internal,
+			unwinding: std::thread::panicking(),
 		})
 	}
 
@@ -960,6 +953,16 @@ impl<E: CatalogExt> Producer<E> {
 	/// through it directly, so they all shift by one offset. See [`Timebase`](super::Timebase).
 	pub fn timebase(&self) -> super::Timebase<E> {
 		super::Timebase::new(self.clone())
+	}
+
+	/// The broadcast this catalog publishes in, for an importer that mints tracks as it finds them.
+	pub(crate) fn broadcast(&self) -> moq_net::broadcast::Producer {
+		self.broadcast.clone()
+	}
+
+	/// Which importer publishes each CEA-608 caption channel, shared by every clone.
+	pub(crate) fn caption_owners(&self) -> crate::container::captions::Owners {
+		self.captions.clone()
 	}
 
 	/// Begin reserving the initial track set, returning a clonable [`Reserved`](super::Reserved).
@@ -1182,7 +1185,7 @@ impl<E: CatalogExt> Producer<E> {
 		let member = (role == std::any::TypeId::of::<hang::catalog::VideoConfig>()
 			|| role == std::any::TypeId::of::<hang::catalog::AudioConfig>())
 		.then(|| self.join(interval));
-		let sent = self.sent(rendition.name());
+		let sent = self.counters(rendition.name());
 		let mut producer = crate::container::Producer::with_rendition(track, container, rendition)
 			.with_member(member)
 			.with_bandwidth(self.bandwidth.clone())
@@ -1203,7 +1206,7 @@ impl<E: CatalogExt> Producer<E> {
 		C: crate::container::Container,
 		crate::Error: From<C::Error>,
 	{
-		let sent = self.sent(track.name());
+		let sent = self.counters(track.name());
 		Ok(crate::container::Producer::new(track, container)
 			.with_bandwidth(self.bandwidth.clone())
 			.with_sent(sent))
@@ -1211,8 +1214,16 @@ impl<E: CatalogExt> Producer<E> {
 
 	/// The counters a track writing under catalog key `name` bumps, for one that writes its groups
 	/// by hand rather than through a [`container::Producer`](crate::container::Producer).
-	pub(crate) fn sent(&self, name: &str) -> Arc<crate::stats::Sent> {
+	pub(crate) fn counters(&self, name: &str) -> Arc<crate::stats::Sent> {
 		self.sent.track(name)
+	}
+
+	/// Read the entry for catalog key `name` from [`stats`](Self::stats) without building the map.
+	///
+	/// Returns `None` if the key is absent. At the 1,024-key limit, new keys can evict ended
+	/// tracks. If every entry is live, a new key goes unreported.
+	pub fn sent(&self, name: &str) -> Option<hang::stats::Rendition> {
+		self.sent.get(name)
 	}
 
 	/// What each media track minted under this catalog has written, keyed by its catalog key: the
@@ -1395,7 +1406,10 @@ impl<E: CatalogExt> Producer<E> {
 /// end with [`Dropped`](moq_net::Error::Dropped) rather than wait on a stale catalog, and the next
 /// [`Producer::modify`] returns the error. A stamp [refused](Producer::modify) on publishing is
 /// the exception: the edit is undone, so it is logged and the tracks stay open. Call
-/// [`commit`](Self::commit) when the caller can act on the failure itself.
+/// [`commit`](Self::commit) when the caller can act on the failure itself. A panic while the guard
+/// is held publishes nothing and puts the catalog back as the guard found it, so a torn edit never
+/// reaches the wire. That costs one copy of the catalog on the guard's first edit. A guard opened
+/// while the thread is already unwinding publishes as usual.
 pub struct Guard<'a, E: CatalogExt = ()> {
 	state: MutexGuard<'a, State<E>>,
 	/// Holds back the wakes a publish or a failure (dropping the tracks) causes until `state`
@@ -1404,37 +1418,66 @@ pub struct Guard<'a, E: CatalogExt = ()> {
 	/// so the caller's own edit wakes whatever it signals.
 	hold: Option<kio::Hold>,
 	updated: bool,
-	stamp: Stamp<E>,
+	stamp: Stamp,
+	/// What an unwinding panic restores.
+	undo: Undo<E>,
+	/// Whether the guard opened during an unwind, as a cleanup `Drop` does: that edit is whole and
+	/// publishes as usual. Only a panic that began while the guard was held tears an edit.
+	unwinding: bool,
+}
+
+/// What a guard puts back if a panic unwinds it mid-edit.
+enum Undo<E> {
+	/// A crate-internal edit, which keeps the catalog whole on its own: nothing is copied, and
+	/// the edit goes out with the next publish.
+	Internal,
+	/// A caller's edit that has not begun, so nothing is copied yet.
+	Armed,
+	/// The catalog as it was before the caller's first edit.
+	Saved(Box<Catalog<E>>),
 }
 
 /// When a guard's publish lands, and whether that was checked yet.
-enum Stamp<E> {
+enum Stamp {
 	/// Stamped on publishing.
 	Unstamped,
 	/// At the caller's timestamp, checked before the edit.
 	Checked(moq_net::Timestamp),
-	/// At the caller's timestamp, checked on publishing against the staged stamp: the edit may
-	/// re-base the clock, and only then are both on the clock `at` was given on. `before` is the
-	/// catalog to restore if it is refused.
-	Deferred {
-		at: moq_net::Timestamp,
-		before: Box<Catalog<E>>,
-	},
-	/// The deferred check refused the edit, which was undone.
-	Refused,
 }
 
-impl<E> Stamp<E> {
+impl Stamp {
 	/// The caller's timestamp, if it gave one.
 	fn at(&self) -> Option<moq_net::Timestamp> {
 		match self {
-			Self::Checked(at) | Self::Deferred { at, .. } => Some(*at),
-			Self::Unstamped | Self::Refused => None,
+			Self::Checked(at) => Some(*at),
+			Self::Unstamped => None,
 		}
 	}
 }
 
 impl<E: CatalogExt> Guard<'_, E> {
+	/// The catalog to edit, marked for publishing, and copied first for a caller's guard so an
+	/// unwinding panic can put it back.
+	fn catalog_mut(&mut self) -> &mut Catalog<E> {
+		self.save();
+		self.updated = true;
+		&mut self.state.catalog
+	}
+
+	/// Copy the catalog as a caller's guard found it, once, before its first edit.
+	fn save(&mut self) {
+		if let Undo::Armed = self.undo {
+			self.undo = Undo::Saved(Box::new(self.state.catalog.clone()));
+		}
+	}
+
+	/// Discard an edit before releasing the catalog lock.
+	fn restore(&mut self) {
+		if let Undo::Saved(before) = std::mem::replace(&mut self.undo, Undo::Internal) {
+			self.state.catalog = *before;
+		}
+	}
+
 	/// Update the MSFTS track in the same revision as its Hang passthrough entry.
 	pub(crate) fn mpeg2ts(&mut self, track: Option<moq_msf::Track>) {
 		self.state.msf.mpeg2ts = track;
@@ -1456,22 +1499,12 @@ impl<E: CatalogExt> Guard<'_, E> {
 	/// [`TimestampRewind`](crate::container::TimestampRewind) unless it passes the last published
 	/// catalog's, or the stamp still waiting on the initial publish.
 	///
-	/// Checked before any edit, unless a stamp is staged on a clock nothing fixed yet: the edit may
-	/// re-base that clock by writing `sync.clock`, stamping itself on the clock it adopts, so
-	/// [`publish`](Self::publish) checks it once the staged stamp moved there, and a refusal there
-	/// discards the edit.
+	/// Checked before any edit against the producer's capture clock.
 	fn stamp(&mut self, timestamp: moq_net::Timestamp) -> crate::Result<()> {
 		// The guard holds the lock every publish runs under, so nothing lands before this one.
 		// Nothing is on the wire yet while buffering, but the initial publish will be stamped at the
 		// staged timestamp, which this one must pass.
 		self.stamp = match self.state.gate {
-			Gate::Buffering { at: Some(_), .. } if !self.state.anchored => {
-				self.passes(timestamp, None)?;
-				Stamp::Deferred {
-					at: timestamp,
-					before: Box::new(self.state.catalog.clone()),
-				}
-			}
 			Gate::Buffering { at: floor, .. } => {
 				self.passes(timestamp, floor)?;
 				Stamp::Checked(timestamp)
@@ -1512,21 +1545,10 @@ impl<E: CatalogExt> Guard<'_, E> {
 		}
 	}
 
-	/// The floor a [deferred](Stamp::Deferred) stamp must pass: the staged stamp, moved onto the clock
-	/// an edit `adopted`, or `None` when none is staged or it moved before that clock's PTS zero.
-	fn floor(&self, adopted: Option<&crate::Clock>) -> crate::Result<Option<moq_net::Timestamp>> {
-		let Gate::Buffering { at: Some(staged), .. } = self.state.gate else {
-			return Ok(None);
-		};
-		// Before PTS zero, every timestamp on the clock passes it.
-		shifted(&self.state.clock, adopted.unwrap_or(&self.state.clock), staged)
-	}
-
-	/// Move the producer onto `clock`, a re-basing of the one it has, before anything fixed it.
+	/// Move the producer onto `clock` when an importer anchors its media timestamps.
 	///
 	/// The stamp staged for the initial publish was given on the old clock, so it moves onto the same
-	/// moment on the new one, and one that can't is refused, leaving the clock as it was. This guard's
-	/// own stamp stays: the edit adopting `clock` timed itself on it.
+	/// moment on the new one, and one that can't is refused, leaving the clock as it was.
 	fn retime(&mut self, clock: crate::Clock) -> crate::Result<()> {
 		let staged = self.staged_on(&clock)?;
 		if let (Gate::Buffering { at, .. }, Some(staged)) = (&mut self.state.gate, staged) {
@@ -1536,35 +1558,12 @@ impl<E: CatalogExt> Guard<'_, E> {
 		Ok(())
 	}
 
-	/// Check a [deferred](Stamp::Deferred) stamp against the staged one, both on the clock this edit
-	/// runs on: `adopted` if it re-bases the clock, else the clock as it is.
-	fn check(&self, adopted: Option<&crate::Clock>) -> crate::Result<()> {
-		match &self.stamp {
-			Stamp::Deferred { at, .. } => self.passes(*at, self.floor(adopted)?),
-			_ => Ok(()),
-		}
-	}
-
 	/// Publish a mutated catalog once, clearing the flag so it isn't published again.
 	fn publish(&mut self) -> crate::Result<()> {
 		if !self.updated {
 			return Ok(());
 		}
 		self.updated = false;
-
-		// The `sync.clock` is the producer's clock: never advertise one it disagrees with.
-		let adopted = adopt(&self.state.clock, self.state.anchored, self.state.catalog.sync.clock).and_then(|clock| {
-			self.check(clock.as_ref())?;
-			clock.map_or(Ok(()), |clock| self.retime(clock))
-		});
-		if adopted.is_err() && matches!(self.stamp, Stamp::Deferred { .. }) {
-			// Refused whole, as a stamp checked before the edit is.
-			if let Stamp::Deferred { before, .. } = std::mem::replace(&mut self.stamp, Stamp::Refused) {
-				self.state.catalog = *before;
-			}
-		}
-		self.state.catalog.sync.clock = self.state.clock.wall();
-		adopted?;
 
 		// Withhold every emit while still buffering the initial reserved set, or until a reserved
 		// catalog names a track; the mutation stays in `current` and `pending` marks it for the
@@ -1654,6 +1653,8 @@ impl<E: CatalogExt> Guard<'_, E> {
 		self.state.msf.hints.remove(&owner_key::<C>(name));
 
 		if present {
+			// Not saved for an unwind to restore: the name is already free, so an entry put back
+			// would strand it, while a half-removed entry goes out with the next edit.
 			C::remove(&mut self.state.catalog, name);
 			self.updated = true;
 		}
@@ -1670,18 +1671,16 @@ impl<E: CatalogExt> Deref for Guard<'_, E> {
 
 impl<E: CatalogExt> DerefMut for Guard<'_, E> {
 	fn deref_mut(&mut self) -> &mut Self::Target {
-		self.updated = true;
-		&mut self.state.catalog
+		self.catalog_mut()
 	}
 }
 
 impl Guard<'_, Extra> {
 	/// Set (or replace) a top-level application catalog section, republished on drop.
 	///
-	/// Errors if `name` is a HANG root (`video`, `audio`, `sync`, `text`, `json`, `binary`,
-	/// `stats`, `echo`, `include`, or the retired `archive`, `clock`, `media`, and `timeline`) or an
-	/// MSF root (`version`, `generatedAt`, `isComplete`, `tracks`, or `initDataList`).
+	/// [`Extra::set`] rejects reserved Hang and MSF root names, including retired sections.
 	pub fn set_section(&mut self, name: impl Into<String>, value: serde_json::Value) -> crate::Result<()> {
+		self.save();
 		self.state.catalog.ext.set(name, value)?;
 		self.updated = true;
 		Ok(())
@@ -1691,26 +1690,22 @@ impl Guard<'_, Extra> {
 	///
 	/// Returns the section's previous value, or `None` if it was absent.
 	pub fn remove_section(&mut self, name: &str) -> Option<serde_json::Value> {
-		let removed = self.state.catalog.ext.remove(name);
-		if removed.is_some() {
-			self.updated = true;
-		}
-		removed
+		self.state.catalog.ext.get(name)?;
+		self.catalog_mut().ext.remove(name)
 	}
 }
 
 impl<E: CatalogExt> Drop for Guard<'_, E> {
 	fn drop(&mut self) {
 		self.hold.get_or_insert_with(kio::hold);
+		if std::thread::panicking() && !self.unwinding {
+			// The edit may be half done: publish nothing, and put back a caller's edit so the next
+			// publish doesn't carry it either.
+			self.restore();
+			return;
+		}
 		if let Err(err) = self.publish() {
-			if matches!(self.stamp, Stamp::Refused) {
-				// Undone, so the catalog is as it was: the next edit can go out.
-				tracing::error!(%err, "refused a catalog edit on guard drop");
-				return;
-			}
-			if !std::thread::panicking() {
-				tracing::error!(%err, "failed to publish the catalog on guard drop, dropping its tracks");
-			}
+			tracing::error!(%err, "failed to publish the catalog on guard drop, dropping its tracks");
 			self.state.fail(err);
 		}
 	}
@@ -1762,10 +1757,9 @@ pub(crate) fn to_msf<E: CatalogExt>(catalog: &Catalog<E>, base: &moq_net::Path) 
 
 /// Convert the base media sections of a hang catalog into MSF tracks.
 ///
-/// MSF names a track by its absolute namespace and wire name. An unresolvable reference, one
-/// a reader would take as the catalog itself ([`names_catalog`](crate::catalog::msf::names_catalog)),
-/// is refused instead of advertising the track on the catalog's broadcast. A later rendition with
-/// the same identity replaces the earlier one.
+/// MSF names a track by its absolute namespace and wire name. Refuse references that current
+/// or older readers would mistake for the catalog broadcast, including shorter suffixes.
+/// A later rendition with the same identity replaces the earlier one.
 fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) -> moq_msf::Catalog<E> {
 	let mut tracks = Vec::new();
 	let reference = |id: &str, config: &dyn Reference| {
@@ -1779,8 +1773,11 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 				};
 				if target == *base {
 					None
-				} else if crate::catalog::msf::names_catalog(&target, base) {
-					tracing::error!(rendition = id, %rel, %base, "MSF readers would take this namespace as the catalog's own");
+				} else if super::msf::names_catalog(&target, base)
+					// Older readers also treat shorter suffixes as self. Remove once moq-mux and @moq/watch ship.
+					|| super::msf::names_catalog(base, &target)
+				{
+					tracing::error!(rendition = id, %rel, %base, "some MSF readers would take this namespace as the catalog's own");
 					return None;
 				} else {
 					Some(target.to_string())
@@ -1790,8 +1787,11 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		Some((name.to_string(), namespace))
 	};
 
-	let has_multiple_video = catalog.video.renditions.len() > 1;
-	for (name, config) in &catalog.video.renditions {
+	// MSF has no disabled flag, so listing a disabled rendition would make it selectable.
+	// Map order rather than `enabled()`'s ranking, so a later duplicate identity still wins below.
+	let video = || catalog.video.renditions.iter().filter(|(_, config)| config.enabled);
+	let has_multiple_video = video().nth(1).is_some();
+	for (name, config) in video() {
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {
@@ -1813,7 +1813,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.codec = Some(config.codec.to_string());
 		track.width = config.coded_width;
 		track.height = config.coded_height;
-		track.framerate = config.framerate;
+		track.framerate = config.framerate.filter(|fps| *fps != 0.0);
 		track.bitrate = config.bitrate;
 		track.init_data = init_data.map(Into::into);
 		track.render_group = Some(1);
@@ -1825,8 +1825,7 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		tracks.push(track);
 	}
 
-	let has_multiple_audio = catalog.audio.renditions.len() > 1;
-	for (name, config) in &catalog.audio.renditions {
+	for (name, config) in catalog.audio.renditions.iter().filter(|(_, config)| config.enabled) {
 		let packaging = packaging_of(&config.container);
 
 		let init_data = match &config.container {
@@ -1844,13 +1843,13 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.namespace = namespace;
 		track.is_live = true;
 		track.role = Some(moq_msf::Role::Audio);
+		track.lang = config.lang.clone();
 		track.codec = Some(config.codec.to_string());
 		track.samplerate = Some(config.sample_rate);
 		track.channel_config = Some(config.channel_count.to_string());
 		track.bitrate = config.bitrate;
 		track.init_data = init_data.map(Into::into);
 		track.render_group = Some(1);
-		track.alt_group = if has_multiple_audio { Some(1) } else { None };
 		track.max_grp_sap_starting_type = Some(1);
 		track.max_obj_sap_starting_type = Some(1);
 		track.jitter = config.jitter.filter(|jitter| !jitter.is_zero());
@@ -1890,11 +1889,30 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 			}
 		}
 	}
+	if unique
+		.iter()
+		.filter(|track| track.role == Some(moq_msf::Role::Audio))
+		.nth(1)
+		.is_some()
+	{
+		// IDs group tracks within this catalog snapshot. ID 1 is reserved for the video ladder.
+		let mut groups = HashMap::new();
+		for track in unique
+			.iter_mut()
+			.filter(|track| track.role == Some(moq_msf::Role::Audio))
+		{
+			let lang = track.lang.as_ref().map(|lang| lang.to_ascii_lowercase());
+			let next = groups.len() as u32 + 2;
+			track.alt_group = Some(*groups.entry(lang).or_insert(next));
+		}
+	}
 	moq_msf::Catalog::with_ext(unique, E::default())
 }
 
 #[cfg(test)]
 mod test {
+	mod framerate;
+
 	use std::collections::BTreeMap;
 
 	use super::super::hang::Consumer;
@@ -1906,6 +1924,69 @@ mod test {
 	use hang::catalog::{AudioCodec, AudioConfig, Container, H264, VideoConfig};
 
 	use super::*;
+
+	#[test]
+	fn msf_preserves_audio_language_and_groups_only_alternates() {
+		let mut catalog = hang::Catalog::default();
+		for name in ["video-hd", "video-sd"] {
+			let config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+			catalog.video.insert(name, config).unwrap();
+		}
+		for (name, lang) in [
+			("disabled", Some("fr")),
+			("english-hd", Some("en-US")),
+			("english-sd", Some("EN-us")),
+			("spanish", Some("es-419")),
+			("untagged", None),
+		] {
+			let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+			config.lang = lang.map(str::to_owned);
+			config.enabled = name != "disabled";
+			catalog.audio.insert(name, config).unwrap();
+		}
+		let base = moq_net::Path::empty();
+		let msf = to_msf_media::<()>(&catalog, &base);
+		let groups: Vec<_> = msf.tracks.iter().map(|track| track.alt_group.unwrap()).collect();
+		assert_eq!(groups, [1, 1, 2, 2, 3, 4]);
+
+		let wire = serde_json::to_vec(&msf).unwrap();
+		let decoded: moq_msf::Catalog = serde_json::from_slice(&wire).unwrap();
+		let restored = crate::catalog::msf::from_msf(&decoded, &base).unwrap();
+		assert!(!restored.audio.renditions.contains_key("disabled"));
+		for (name, config) in catalog.audio.enabled() {
+			assert_eq!(restored.audio.renditions[name].lang, config.lang);
+		}
+
+		catalog.audio.renditions.get_mut("disabled").unwrap().enabled = true;
+		let msf = to_msf_media::<()>(&catalog, &base);
+		assert!(msf.tracks.iter().any(|track| track.name == "disabled"));
+	}
+
+	#[test]
+	fn msf_omits_disabled_video_and_its_alternate_group() {
+		let mut catalog = hang::Catalog::default();
+		for name in ["video-hd", "video-sd"] {
+			let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
+			config.enabled = name != "video-sd";
+			catalog.video.insert(name, config).unwrap();
+		}
+		let msf = to_msf_media::<()>(&catalog, &moq_net::Path::empty());
+		let tracks: Vec<_> = msf
+			.tracks
+			.iter()
+			.map(|track| (track.name.as_str(), track.alt_group))
+			.collect();
+		assert_eq!(tracks, [("video-hd", None)]);
+
+		catalog.video.renditions.get_mut("video-sd").unwrap().enabled = true;
+		let msf = to_msf_media::<()>(&catalog, &moq_net::Path::empty());
+		let tracks: Vec<_> = msf
+			.tracks
+			.iter()
+			.map(|track| (track.name.as_str(), track.alt_group))
+			.collect();
+		assert_eq!(tracks, [("video-hd", Some(1)), ("video-sd", Some(1))]);
+	}
 
 	#[tokio::test(start_paused = true)]
 	async fn msf_publishes_the_referenced_namespace() {
@@ -1982,7 +2063,7 @@ mod test {
 	/// before any media is useful, and they're small enough that sitting above media can't starve
 	/// it. Regression: the MSF track was minted with no `Info` at all, so one broadcast advertised
 	/// its hang catalog at 100 and the same catalog in MSF at 0.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn non_media_tracks_rank_above_media() {
 		use hang::catalog::PRIORITY;
 
@@ -2089,19 +2170,24 @@ mod test {
 		}
 	}
 
-	/// A reader takes a namespace aligned with the catalog's tail as the catalog itself, so a
-	/// reference to such a broadcast is refused rather than read from the catalog's broadcast.
 	#[test]
-	fn msf_refuses_references_readers_would_take_as_the_catalog() {
-		let base = moq_net::Path::from_static("room/catalog");
-		for reference in ["../catalog", "./catalog/room/catalog"] {
-			let mut catalog = hang::Catalog::<()>::default();
+	fn msf_omits_self_namespace_and_refuses_ambiguous_references() {
+		let base = moq_net::Path::from_static("composition/composition");
+		let mut catalog = hang::Catalog::<()>::default();
+		for (id, reference) in [
+			("self", "composition"),
+			("parent", "."),
+			("longer", "guest/composition/composition"),
+		] {
 			let mut config = VideoConfig::new(hang::catalog::VideoCodec::VP8);
 			config.container = Container::Loc;
 			config.broadcast = Some(moq_net::path::Relative::new(reference).unwrap());
-			catalog.video.renditions.insert("video".into(), config);
-			assert!(to_msf_media::<()>(&catalog, &base).tracks.is_empty(), "{reference}");
+			catalog.video.renditions.insert(id.into(), config);
 		}
+		let msf = to_msf_media::<()>(&catalog, &base);
+		assert_eq!(msf.tracks.len(), 1);
+		assert_eq!(msf.tracks[0].name, "self");
+		assert_eq!(msf.tracks[0].namespace, None);
 	}
 
 	/// MSF names a track by namespace and name, but a reader keys renditions by name alone, so
@@ -2147,6 +2233,7 @@ mod test {
 
 	#[test]
 	fn media_tracks_take_the_catalogs_max_age() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 
 		// Unset, a catalog mints hang's media max age, sized so a segmented egress can serve a
@@ -2194,6 +2281,7 @@ mod test {
 
 	#[test]
 	fn publishes_one_compressed_catalog_track() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2227,8 +2315,75 @@ mod test {
 		assert_eq!(got, expected);
 	}
 
+	/// A panic while the guard is held publishes nothing, and puts back what it had edited so the
+	/// next edit doesn't publish the torn half either.
+	#[test]
+	fn a_panicking_edit_is_discarded() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		catalog
+			.mutate(
+				|c| {
+					c.video.renditions.insert("video0".to_string(), h264_config());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		let published = catalog.snapshot();
+		assert_eq!(sent(&catalog), Some(0));
+
+		let at = catalog.next_timestamp();
+		let mut edited = catalog.clone();
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			let mut guard = edited.modify(at).unwrap();
+			guard.video.renditions.clear();
+			panic!("half way through an edit");
+		}));
+		assert!(panicked.is_err());
+		assert_eq!(sent(&catalog), Some(0), "the torn edit never published");
+		assert_eq!(catalog.snapshot(), published, "the torn edit was put back");
+
+		catalog.mutate(|_| {}, catalog.next_timestamp()).unwrap();
+		assert_eq!(sent(&catalog), Some(0), "nothing left over to publish");
+	}
+
+	/// A guard a cleanup `Drop` opens while a panic unwinds holds a whole edit, so it publishes.
+	#[test]
+	fn an_edit_opened_while_unwinding_publishes() {
+		let _clock = crate::clock::mock();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		catalog
+			.mutate(
+				|c| {
+					c.video.renditions.insert("video0".to_string(), h264_config());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		assert_eq!(sent(&catalog), Some(0));
+
+		struct Cleanup(Producer);
+		impl Drop for Cleanup {
+			fn drop(&mut self) {
+				let at = self.0.next_timestamp();
+				self.0.mutate(|c| c.video.renditions.clear(), at).unwrap();
+			}
+		}
+		let cleanup = Cleanup(catalog.clone());
+		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+			let _cleanup = cleanup;
+			panic!("the task failed");
+		}));
+		assert!(panicked.is_err());
+		assert_eq!(sent(&catalog), Some(1), "the cleanup published");
+		assert!(catalog.snapshot().video.renditions.is_empty());
+	}
+
 	#[test]
 	fn mutate_composes_independent_owners() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut plain = Consumer::new(catalog.tracks().hang_track.consume());
@@ -2274,6 +2429,7 @@ mod test {
 	/// first: there is no window between reading a timestamp and taking the lock.
 	#[test]
 	fn an_untimed_edit_never_rewinds_past_a_stamped_one() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut plain: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -2312,6 +2468,7 @@ mod test {
 
 	#[test]
 	fn modify_refuses_a_finished_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2333,6 +2490,7 @@ mod test {
 	/// importers' clones still live, so readers end instead of waiting on a stale catalog.
 	#[test]
 	fn a_dropped_failed_edit_drops_every_catalog_track() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2421,6 +2579,7 @@ mod test {
 	/// track, unread, ended cleanly.
 	#[test]
 	fn a_reader_opened_after_an_unread_failure_sees_it() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2436,6 +2595,7 @@ mod test {
 	/// lands at once, so a caller waiting on its acknowledgement doesn't stall.
 	#[test]
 	fn an_open_guard_lets_other_wakes_through() {
+		let _clock = crate::clock::mock();
 		struct Flag(std::sync::atomic::AtomicBool);
 		impl std::task::Wake for Flag {
 			fn wake(self: Arc<Self>) {
@@ -2472,6 +2632,7 @@ mod test {
 	/// reader woken inline can reach the catalog through a clone.
 	#[test]
 	fn a_failed_edit_wakes_readers_after_unlocking() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2493,6 +2654,7 @@ mod test {
 	/// The same for a buffered initial publish that fails when its last reservation resolves.
 	#[test]
 	fn a_failed_initial_publish_wakes_readers_after_unlocking() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2518,6 +2680,7 @@ mod test {
 	/// A reader opened through a clone while a guard is held needs no lock, and sees the edit.
 	#[test]
 	fn a_reader_opens_while_a_guard_is_held() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let copy = catalog.clone();
@@ -2546,6 +2709,7 @@ mod test {
 	/// catalog it rendered is the one the retry renders: the refused edit was Hang-only metadata.
 	#[test]
 	fn a_retried_commit_publishes_the_msf_catalog_the_failure_skipped() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2577,6 +2741,7 @@ mod test {
 
 	#[test]
 	fn a_failed_commit_leaves_the_catalog_open() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::<Extra>::new(&mut broadcast, config).unwrap();
@@ -2606,34 +2771,42 @@ mod test {
 	/// refuses to publish one.
 	#[test]
 	fn a_cross_kind_duplicate_id_is_refused() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
-		let result = catalog.mutate(
-			|catalog| {
-				catalog.video.renditions.insert(
-					"main".to_string(),
-					hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
-				);
-				catalog.audio.renditions.insert(
-					"main".to_string(),
-					hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
-				);
-			},
-			catalog.next_timestamp(),
-		);
-		assert!(matches!(
-			result,
-			Err(crate::Error::Hang(hang::Error::DuplicateRendition(id))) if id == "main"
-		));
-		assert!(
-			catalog.tracks().hang_track.largest().is_none(),
-			"the refused catalog reached the wire"
-		);
+		for buffered in [false, true] {
+			let reservation = buffered.then(|| catalog.reserve());
+			let before = catalog.snapshot();
+			let result = catalog.mutate(
+				|catalog| {
+					catalog.video.renditions.insert(
+						"main".to_string(),
+						hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8),
+					);
+					catalog.audio.renditions.insert(
+						"main".to_string(),
+						hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+					);
+				},
+				catalog.next_timestamp(),
+			);
+			assert!(matches!(
+				result,
+				Err(crate::Error::Hang(hang::Error::DuplicateRendition(id))) if id == "main"
+			));
+			assert!(
+				catalog.tracks().hang_track.largest().is_none(),
+				"the refused catalog reached the wire"
+			);
+			assert_eq!(catalog.snapshot(), before);
+			drop(reservation);
+		}
 	}
 
 	#[test]
 	fn commit_publishes_once() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 
@@ -2684,6 +2857,7 @@ mod test {
 	/// name stays free for a container it can write.
 	#[test]
 	fn a_decode_only_container_publishes_no_rendition() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
@@ -2889,9 +3063,24 @@ mod test {
 		video
 	}
 
+	/// `sent` reads one track's counters as `stats` reports them, and enrolls no unknown key.
+	#[tokio::test(start_paused = true)]
+	async fn sent_reads_one_tracks_stats() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let _video = video0(&mut broadcast, &catalog, &[0, 2_000]);
+
+		let sent = catalog.sent("video0").unwrap();
+		assert_eq!((sent.frames, sent.bytes), (2, 2 * b"keyframe".len() as u64));
+		assert_eq!(Some(sent), catalog.stats().remove("video0"));
+		assert_eq!(catalog.sent("audio0"), None);
+		assert!(!catalog.stats().contains_key("audio0"));
+	}
+
 	/// A hinted track declares its hint, not what it measured, once a window has closed.
 	#[test]
 	fn a_hint_declares_the_join_interval() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let net = broadcast
@@ -2930,7 +3119,7 @@ mod test {
 
 	/// Without a hint, the interval is measured over a second or a group, whichever is longer,
 	/// then declared and never changed.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_unhinted_track_declares_its_measured_interval() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
@@ -2960,6 +3149,7 @@ mod test {
 	/// publication is still HLS-renderable.
 	#[test]
 	fn a_short_track_declares_its_interval_when_it_finishes() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let video = video0(&mut broadcast, &catalog, &[0, 500]);
@@ -2974,6 +3164,7 @@ mod test {
 	/// A text track groups only when it has something to say, so it never holds the interval back.
 	#[test]
 	fn a_text_track_does_not_join_the_interval() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let net = broadcast
@@ -3028,6 +3219,7 @@ mod test {
 	/// A publisher that declares `sync.interval` itself keeps it.
 	#[test]
 	fn a_seeded_interval_stands() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut seeded = Catalog::<()>::default();
 		seeded.sync.interval = Some(std::time::Duration::from_secs(6));
@@ -3041,6 +3233,7 @@ mod test {
 
 	#[test]
 	fn clock_is_advertised_under_media() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::<()>::new(&mut broadcast, Config::default()).unwrap();
 
@@ -3050,6 +3243,7 @@ mod test {
 
 	#[test]
 	fn sibling_broadcasts_share_a_clock_and_capture_time() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let captured = kio::clock::now();
@@ -3249,6 +3443,7 @@ mod test {
 	/// verbatim; its clones share that, while another timebase offsets onto the placed clock.
 	#[test]
 	fn the_first_input_places_the_clock() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3288,6 +3483,7 @@ mod test {
 	/// Taking the clock fixes it, so a copy handed to a capture never goes stale.
 	#[test]
 	fn taking_the_clock_fixes_it() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let clock = catalog.clock();
@@ -3307,6 +3503,7 @@ mod test {
 	/// copied. A stream at PTS zero would otherwise step it back ten seconds.
 	#[test]
 	fn the_first_publish_fixes_the_clock() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		catalog
@@ -3336,6 +3533,7 @@ mod test {
 	/// or one already fixed alike, so two importers of one stream publish identical timestamps.
 	#[test]
 	fn a_placed_input_lands_where_it_says() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let wall = kio::clock::Wall::now() - Duration::from_secs(2);
@@ -3372,6 +3570,7 @@ mod test {
 	/// the placed clock.
 	#[test]
 	fn a_placement_alone_publishes_nothing() {
+		let _clock = crate::clock::mock();
 		use std::time::Duration;
 
 		let wall = kio::clock::Wall::now() - Duration::from_secs(2);
@@ -3396,46 +3595,37 @@ mod test {
 		assert_eq!(wire(&catalog).sync.clock, catalog.clock().wall());
 	}
 
-	/// Fake this thread's host now a day past the moq epoch, returning a `sync.clock` an hour
-	/// before it in `scale` units.
+	/// Step the simulated host wall clock to a day past the moq epoch, returning a `sync.clock` an
+	/// hour before it in `scale` units.
 	fn an_hour_ago(scale: moq_net::Timescale) -> hang::catalog::Clock {
 		use std::time::Duration;
 
 		let now = Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
+		kio::clock::sim::step_wall(moq_net::clock::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 3600).unwrap();
 		hang::catalog::Clock::new(zero.convert(scale).unwrap()).unwrap()
 	}
 
-	/// A derivative writes its input's mapping through `modify()` before anything fixes the clock,
-	/// and the producer's clock re-bases on it: what it stamps lands under the input's mapping.
-	#[tokio::test(start_paused = true)]
-	async fn a_root_clock_written_before_the_clock_is_fixed_rebases_it() {
+	/// A derivative writes its input's mapping through `modify()` without re-basing the capture clock.
+	#[kio::test]
+	async fn a_root_clock_written_before_the_clock_is_fixed_keeps_capture_clock() {
 		let input = an_hour_ago(moq_net::Timescale::MICRO);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		// Stamped on its input's timeline, which the adopted clock runs on, the edit stays put.
+		// The catalog edit remains on the producer's local capture timeline.
 		let at = moq_net::Timestamp::from_secs(3_590).unwrap();
 		catalog.mutate(|c| c.sync.clock = Some(input), at).unwrap();
 		assert_eq!(starts(&catalog), [Some(start(&catalog, 3_590_000)); 2]);
 
 		assert_eq!(catalog.snapshot().sync.clock, Some(input), "advertised unchanged");
 		let clock = catalog.clock();
-		assert_eq!(clock.wall(), Some(input));
-		assert_eq!(
-			clock.now(),
-			moq_net::Timestamp::from_secs(3600)
-				.unwrap()
-				.convert(crate::Clock::TIMESCALE)
-				.unwrap()
-		);
+		assert_ne!(clock.wall(), Some(input));
 
-		// The faked host wall clock moves with time, as a real one does.
-		tokio::time::advance(std::time::Duration::from_secs(3)).await;
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + std::time::Duration::from_secs(86_403));
+		// The simulated host wall clock moves with time, as a real one does.
+		kio::clock::sleep(std::time::Duration::from_secs(3)).await;
 		assert_eq!(
 			catalog.timestamp(None).unwrap(),
-			moq_net::Timestamp::from_micros(3_603_000_000).unwrap()
+			moq_net::Timestamp::from_micros(13_000_000).unwrap()
 		);
 
 		// Re-applying the same mapping once fixed changes nothing.
@@ -3445,125 +3635,9 @@ mod test {
 		assert_eq!(catalog.clock(), clock);
 	}
 
-	/// An importer stages a change on the fresh clock, which reads ten seconds, then a derivative
-	/// adopts an input mapping whose clock reads five: returns the producer and that mapping.
-	fn staged_before_an_adoption() -> (
-		moq_net::broadcast::Producer,
-		Producer,
-		super::super::Reserved,
-		hang::catalog::Clock,
-	) {
-		let now = std::time::Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
-		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 5).unwrap();
-		let input = hang::catalog::Clock::new(zero.convert(moq_net::Timescale::MICRO).unwrap()).unwrap();
-
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let reserved = catalog.reserve();
-		let staged = catalog.next_timestamp();
-		assert_eq!(staged, ms(10_000).convert(crate::Clock::TIMESCALE).unwrap());
-		opus(&mut catalog, "a", staged).unwrap();
-		(broadcast, catalog, reserved, input)
-	}
-
-	/// An edit adopting a `sync.clock` is stamped on the clock it adopts, so it passes the staged
-	/// stamp once that moves onto the same clock, though it reads earlier than the old one.
-	#[tokio::test(start_paused = true)]
-	async fn an_adopting_edit_passes_a_staged_stamp_on_the_clock_it_adopts() {
-		let (_broadcast, mut catalog, reserved, input) = staged_before_an_adoption();
-
-		// Six seconds on the input's clock: past the staged stamp's five there, short of its ten.
-		catalog
-			.mutate(
-				|c| {
-					c.sync.clock = Some(input);
-					c.audio
-						.renditions
-						.insert("b".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
-				},
-				ms(6_000),
-			)
-			.unwrap();
-		drop(reserved);
-		assert_eq!(starts(&catalog), [Some(start(&catalog, 6_000)); 2]);
-		assert_eq!(audio(&catalog), ["a", "b"]);
-		assert_eq!(catalog.snapshot().sync.clock, Some(input));
-	}
-
-	/// An adopting edit stamped before the staged stamp, once both are on the clock it adopts, is a
-	/// rewind: refused with the catalog, clock, and staged stamp unchanged.
-	#[tokio::test(start_paused = true)]
-	async fn an_adopting_edit_before_the_staged_stamp_is_refused() {
-		let (_broadcast, mut catalog, reserved, input) = staged_before_an_adoption();
-		let clock = catalog.current_clock();
-
-		let result = catalog.mutate(
-			|c| {
-				c.sync.clock = Some(input);
-				c.audio
-					.renditions
-					.insert("b".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
-			},
-			ms(4_000),
-		);
-		assert!(matches!(result, Err(crate::Error::TimestampRewind(_))), "{result:?}");
-		assert_eq!(audio(&catalog), ["a"], "the refused edit stayed");
-		assert_eq!(catalog.current_clock(), clock, "the refused edit moved the clock");
-
-		drop(reserved);
-		assert_eq!(starts(&catalog), [Some(start(&catalog, 10_000)); 2]);
-	}
-
-	/// A dropped guard whose stamp the publish refuses undoes its edit and leaves the tracks open, as
-	/// a refusal before the edit does.
-	#[tokio::test(start_paused = true)]
-	async fn a_dropped_guard_refused_on_publish_keeps_the_tracks_open() {
-		let (_broadcast, mut catalog, reserved, _input) = staged_before_an_adoption();
-
-		let mut guard = catalog.modify(ms(4_000)).unwrap();
-		guard
-			.audio
-			.renditions
-			.insert("b".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
-		drop(guard);
-		assert!(catalog.closed().is_none(), "a refused edit closed the catalog");
-		assert_eq!(audio(&catalog), ["a"]);
-
-		let next = catalog.next_timestamp();
-		opus(&mut catalog, "c", next).unwrap();
-		drop(reserved);
-		assert_eq!(audio(&catalog), ["a", "c"]);
-	}
-
-	/// A change staged before the adopted clock's PTS zero precedes every timestamp on it, PTS zero
-	/// included.
-	#[tokio::test(start_paused = true)]
-	async fn an_adopting_edit_at_zero_passes_a_stamp_staged_before_zero() {
-		let day = std::time::Duration::from_secs(86_400);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + day);
-		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let reserved = catalog.reserve();
-		let staged = catalog.next_timestamp();
-		opus(&mut catalog, "a", staged).unwrap();
-
-		// The input starts two seconds later, its PTS zero now.
-		tokio::time::advance(std::time::Duration::from_secs(2)).await;
-		let now = day + std::time::Duration::from_secs(2);
-		crate::clock::fake_host_wall(moq_net::clock::EPOCH + now);
-		let zero = moq_net::Timestamp::from_secs(now.as_secs()).unwrap();
-		let input = hang::catalog::Clock::new(zero.convert(moq_net::Timescale::MICRO).unwrap()).unwrap();
-
-		catalog.mutate(|c| c.sync.clock = Some(input), ms(0)).unwrap();
-		drop(reserved);
-		assert_eq!(starts(&catalog), [Some(0); 2]);
-	}
-
-	/// A `sync.clock` seeded through `with_catalog` is adopted like one written through `modify()`,
-	/// never replaced by a fresh clock; one that disagrees with `with_clock` is refused.
-	#[test]
-	fn a_seeded_root_clock_is_adopted() {
+	/// A seeded `sync.clock` is retained independently from the producer's capture clock.
+	#[kio::test]
+	async fn a_seeded_root_clock_is_informal_metadata() {
 		use std::time::Duration;
 
 		let input = an_hour_ago(moq_net::Timescale::MICRO);
@@ -3572,14 +3646,14 @@ mod test {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default().with_catalog(seed.clone())).unwrap();
 		assert_eq!(catalog.snapshot().sync.clock, Some(input));
-		assert_eq!(catalog.clock().wall(), Some(input));
+		assert_ne!(catalog.clock().wall(), Some(input));
 
 		// The same mapping from `with_clock` agrees in any units, without reading the host's wall
 		// clock, which may be unset.
 		let zero = moq_net::clock::EPOCH + Duration::from_micros(input.wall().as_micros().unwrap() as u64);
 		let fixed = crate::Clock::at(kio::clock::now(), zero).unwrap();
 		seed.sync.clock = Some(an_hour_ago(moq_net::Timescale::MILLI));
-		crate::clock::fake_host_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
+		kio::clock::sim::step_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
 		let config = Config::default().with_catalog(seed.clone()).with_clock(fixed.clone());
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -3587,54 +3661,49 @@ mod test {
 		catalog
 			.mutate(|c| c.sync.clock = seed.sync.clock, catalog.next_timestamp())
 			.unwrap();
-		assert_eq!(catalog.snapshot().sync.clock, Some(input));
+		assert_eq!(catalog.snapshot().sync.clock, seed.sync.clock);
 
-		// A different one is refused before any catalog track exists.
+		// A different metadata value is accepted before any catalog track exists.
 		let other = crate::Clock::at(kio::clock::now(), zero + Duration::from_secs(1)).unwrap();
+		let metadata = seed.sync.clock;
 		let config = Config::default().with_catalog(seed).with_clock(other);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
-		assert!(matches!(
-			Producer::new(&mut broadcast, config),
-			Err(crate::Error::UnmappableTimestamp(_))
-		));
-		broadcast
-			.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
-			.expect("a refused seed leaves the broadcast untouched");
+		let catalog = Producer::new(&mut broadcast, config).unwrap();
+		assert_eq!(catalog.snapshot().sync.clock, metadata);
 	}
 
-	/// A millisecond wall is the same mapping in the clock's microseconds, advertised as such.
-	#[test]
-	fn a_millisecond_root_clock_converts() {
+	/// Catalog metadata keeps the source's original timescale and does not move the capture clock.
+	#[kio::test]
+	async fn a_millisecond_root_clock_converts() {
 		let input = an_hour_ago(moq_net::Timescale::MILLI);
-		let micro = an_hour_ago(moq_net::Timescale::MICRO);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		catalog
 			.mutate(|c| c.sync.clock = Some(input), catalog.next_timestamp())
 			.unwrap();
-		assert_eq!(catalog.snapshot().sync.clock, Some(micro));
-		assert_eq!(catalog.clock().wall(), Some(micro));
+		assert_eq!(catalog.snapshot().sync.clock, Some(input));
+		assert_ne!(catalog.clock().wall(), Some(input));
 
 		// The millisecond spelling of the fixed mapping is no change.
 		catalog
 			.mutate(|c| c.sync.clock = Some(input), catalog.next_timestamp())
 			.unwrap();
-		assert_eq!(catalog.snapshot().sync.clock, Some(micro));
+		assert_eq!(catalog.snapshot().sync.clock, Some(input));
 	}
 
-	/// A root `clock` the producer cannot run on is refused, and the catalog keeps advertising the
-	/// producer's own.
-	#[test]
-	fn an_unadoptable_root_clock_is_refused() {
+	/// Any structurally valid root `clock` is accepted as informal metadata, including an inexact
+	/// timescale and a PTS zero ahead of the host.
+	#[kio::test]
+	async fn an_informal_root_clock_is_accepted() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
-		let own = catalog.current_clock().wall();
-		let refused = |catalog: &mut Producer, clock: Option<hang::catalog::Clock>| {
-			let err = catalog
+		let own = catalog.current_clock();
+		let accepted = |catalog: &mut Producer, clock: Option<hang::catalog::Clock>| {
+			catalog
 				.mutate(|c| c.sync.clock = clock, catalog.next_timestamp())
-				.unwrap_err();
-			assert!(matches!(err, crate::Error::UnmappableTimestamp(_)), "{err}");
-			assert_eq!(catalog.snapshot().sync.clock, own);
+				.unwrap();
+			assert_eq!(catalog.snapshot().sync.clock, clock);
+			assert_eq!(catalog.current_clock(), own);
 		};
 
 		// One 90 kHz tick is no whole microsecond.
@@ -3642,23 +3711,23 @@ mod test {
 			.wall()
 			.convert(moq_net::Timescale::new(90_000).unwrap());
 		let inexact = moq_net::Timestamp::new(inexact.unwrap().value() + 1, moq_net::Timescale::new(90_000).unwrap());
-		refused(&mut catalog, Some(hang::catalog::Clock::new(inexact.unwrap()).unwrap()));
+		accepted(&mut catalog, Some(hang::catalog::Clock::new(inexact.unwrap()).unwrap()));
 
 		// PTS zero a minute after this host's now.
 		let future = an_hour_ago(moq_net::Timescale::SECOND).wall().value() + 3660;
 		let future = hang::catalog::Clock::new(moq_net::Timestamp::from_secs(future).unwrap()).unwrap();
-		refused(&mut catalog, Some(future));
+		accepted(&mut catalog, Some(future));
 
 		// A change once the clock is handed out, clearing it included.
 		let taken = catalog.clock();
-		refused(&mut catalog, Some(an_hour_ago(moq_net::Timescale::MICRO)));
-		refused(&mut catalog, None);
+		accepted(&mut catalog, Some(an_hour_ago(moq_net::Timescale::MICRO)));
+		accepted(&mut catalog, None);
 		assert_eq!(catalog.clock(), taken);
 	}
 
 	/// A derivative of a source with no `sync.clock` clears the producer's host wall clock before
 	/// anything fixes it, and advertises none, on the same timeline. Once fixed, a mapping is refused.
-	#[tokio::test(start_paused = true)]
+	#[kio::test]
 	async fn a_cleared_root_clock_before_the_clock_is_fixed_advertises_none() {
 		let _ = an_hour_ago(moq_net::Timescale::MICRO);
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
@@ -3671,30 +3740,29 @@ mod test {
 			.unwrap();
 		assert_eq!(catalog.snapshot().sync.clock, None, "no wall is invented");
 		let clock = catalog.clock();
-		assert_eq!(clock.wall(), None);
+		assert!(clock.wall().is_some());
 		assert_eq!(clock, before, "the timeline is unchanged");
 
-		// Clearing it again is no change; adopting a mapping now is refused.
+		// Clearing it again is no change; metadata can be restored without moving the clock.
 		catalog
 			.mutate(|c| c.sync.clock = None, catalog.next_timestamp())
 			.unwrap();
-		let err = catalog
+		catalog
 			.mutate(
 				|c| c.sync.clock = Some(an_hour_ago(moq_net::Timescale::MICRO)),
 				catalog.next_timestamp(),
 			)
-			.unwrap_err();
-		assert!(matches!(err, crate::Error::UnmappableTimestamp(_)), "{err}");
+			.unwrap();
 	}
 
 	/// A host whose wall clock reads before 2020 (booted before NTP sync) publishes its media on the
 	/// monotonic timeline with no root `clock`, rather than advertise a false one. Placing a source's
 	/// wall time is refused, whether it would place the clock or offset onto it.
-	#[test]
-	fn an_unset_host_clock_publishes_without_a_wall() {
+	#[kio::test]
+	async fn an_unset_host_clock_publishes_without_a_wall() {
 		use std::time::Duration;
 
-		crate::clock::fake_host_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
+		kio::clock::sim::step_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		assert_eq!(catalog.snapshot().sync.clock, None);
@@ -3763,6 +3831,7 @@ mod test {
 	// the moq-dev/moq#1979 convergence race.
 	#[test]
 	fn reservation_gates_until_all_renditions_resolve() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -3796,6 +3865,7 @@ mod test {
 
 	#[test]
 	fn live_rendition_owns_its_name_without_gating_the_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -3819,6 +3889,7 @@ mod test {
 
 	#[test]
 	fn metadata_alone_does_not_publish_the_initial_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -3867,6 +3938,7 @@ mod test {
 	/// A live rendition holds its name before its config arrives, which lists no track yet.
 	#[test]
 	fn an_unconfigured_rendition_does_not_publish_the_initial_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let mut catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -3906,6 +3978,7 @@ mod test {
 	/// A disabled rendition promises no frames, so it lists no track until it is enabled.
 	#[test]
 	fn a_disabled_rendition_does_not_publish_the_initial_catalog() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let config = Config::default().with_catalog(Catalog::<Extra>::default());
 		let catalog = Producer::new(&mut broadcast, config).unwrap();
@@ -3945,6 +4018,7 @@ mod test {
 	// the gate, publishing whatever did resolve.
 	#[test]
 	fn reservation_gate_opens_when_unresolved_reservation_is_dropped() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -3973,6 +4047,7 @@ mod test {
 	// intermediate snapshot leaks out.
 	#[test]
 	fn staged_change_waits_for_a_held_reservation() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		let mut consumer: Consumer = Consumer::new(catalog.tracks().hang_track.consume());
@@ -4597,6 +4672,7 @@ mod test {
 	/// A change MSF doesn't carry republishes hang but not MSF.
 	#[test]
 	fn identical_msf_content_publishes_once() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
 		catalog

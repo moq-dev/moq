@@ -48,10 +48,11 @@ fun BroadcastRequests.requestedTracks(): Flow<TrackRequest> =
     pull({ cancel() }) { requestedTrack() }
 
 /**
- * Stream of the fills readers of one track need; an aborted track throws its cause, and a closed
- * broadcast throws [MoqException.Cancelled] or completes. It completes once the track ends: when
- * its producer closes unfinished, or for a finished track, which its broadcast keeps for late
- * readers, when the broadcast closes. The handler doesn't keep the track open.
+ * Stream of fills that completes when the broadcast closes, or when a reader still on the track
+ * renews it, whose next producer's own handler serves it. An aborted track throws its cause and
+ * explicit cancellation of the handle throws [MoqException.Cancelled]. The handler doesn't keep the
+ * track live: once the track closes, finished or not, it goes on serving the groups below where the
+ * track ended until then.
  */
 fun TrackRequests.requestedFills(): Flow<Fill> = pull({ cancel() }) { requestedFill() }
 
@@ -92,19 +93,26 @@ fun AnnounceConsumer.updates(): Flow<AnnounceEvent> = pull({ cancel() }) { next(
  * Collect it once: the consumer is cancelled when collection ends, however it ends. Completes when
  * the session shuts down, and throws its close reason otherwise.
  */
-fun GrantConsumer.updates(): Flow<Grant?> =
+fun GrantConsumer.updates(): Flow<Grant?> = updates(::read, ::changed, ::cancel)
+
+/**
+ * Emit the current token status and changes until shutdown. Ending collection cancels the watch.
+ */
+fun TokenWatch.updates(): Flow<TokenStatus> = updates({ read() }, { changed() }, { cancel() })
+
+private fun <T> updates(current: () -> T, changed: suspend () -> T, cancel: () -> Unit): Flow<T> =
     flow {
-            emit(grant())
+            emit(current())
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val grant =
+                val value =
                     try {
                         changed()
                     } catch (e: MoqException) {
                         if (e.isShutdown) break
                         throw e
                     }
-                emit(grant)
+                emit(value)
             }
         }
         .onCompletion { cancel() }

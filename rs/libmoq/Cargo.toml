@@ -48,7 +48,7 @@ url = { workspace = true }
 cbindgen = "0.29"
 
 [dev-dependencies]
-kio = { path = "../kio", features = ["runtime"] }
+kio = { path = "../kio", features = ["manual"] }
 # A peer without MoQ Solicit.
 moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }
 # The tests encode with OpenH264, the one encoder a GPU-less host has, so they

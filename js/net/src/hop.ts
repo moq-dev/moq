@@ -9,6 +9,7 @@
  */
 import type { Credential } from "./auth.ts";
 import * as Identity from "./identity.ts";
+import { intern } from "./mint.ts";
 import { isLeadingOnes, type StreamVersion } from "./stream.ts";
 
 /**
@@ -98,6 +99,26 @@ export const Cost = {
 	},
 };
 
+const brand = Symbol("incarnation");
+
+/** An opaque stream identity and epoch. Compare with `===` or use as a map key. */
+export type Incarnation = {
+	/** Brands the type, so only an incarnation the library minted is accepted. */
+	readonly [brand]: true;
+};
+
+// Signals compare class instances by identity, but plain objects by their string keys.
+class Token implements Incarnation {
+	readonly [brand] = true;
+}
+
+const token = intern(() => Object.freeze(new Token()));
+
+/** The kind and decimal epoch precede the arbitrary identity text so keys cannot collide. @internal */
+export function incarnation(identity: Identity.Valid, epoch = 0n): Incarnation {
+	return token(`${Identity.isMinted(identity)}:${epoch}:${Identity.text(identity)}`);
+}
+
 /**
  * The stream a received route serves and what using it costs: read-only facts on an
  * announcement. Mirrors `RouteInfo` in rs/moq-net.
@@ -112,6 +133,11 @@ export interface RouteInfo {
 	 * pin this stream.
 	 */
 	readonly identity: Identity.Valid;
+	/**
+	 * Match a resolved broadcast to this route, distinguishing reconnects with a new epoch.
+	 * Present on every route the library returns. Optional for existing implementations.
+	 */
+	readonly incarnation?: Incarnation;
 	/** What pulling content via this route costs; lower wins. */
 	readonly cost: Cost;
 	/**
@@ -125,8 +151,9 @@ export interface RouteInfo {
 	/**
 	 * Whether the route ranks below every other available one, whatever its cost, yet above one
 	 * held unavailable, and still serves when nothing else does: the session it arrived on is
-	 * going away (the peer sent a GOAWAY), or a lite-07 path to its origin crosses such a session.
-	 * A ranking state, never a saturated cost.
+	 * going away (the peer sent a GOAWAY), or its peer went unheard past twice its probe interval
+	 * (stale) until it is heard again, or a lite-07 path to its origin crosses such a session. A
+	 * ranking state, never a saturated cost; follow it with the origin's `routes(scope)`.
 	 */
 	readonly draining: boolean;
 }
@@ -139,8 +166,10 @@ export interface RouteInfo {
  */
 export function routeInfo(route: WireRoute): RouteInfo {
 	if (route.identity === undefined) throw new Error("a delivered route has an identity");
+	const { identity, epoch } = route;
 	return {
-		identity: route.identity,
+		identity,
+		incarnation: incarnation(identity, epoch),
 		cost: route.cost,
 		available: route.available ?? true,
 		draining: route.draining ?? false,
@@ -233,6 +262,16 @@ export const WireRoute = {
 		};
 	},
 };
+
+/**
+ * `route` draining exactly when `draining` says, or `route` itself when it already does.
+ *
+ * @internal
+ */
+export function withDraining(route: WireRoute, draining: boolean): WireRoute {
+	if ((route.draining ?? false) === draining) return route;
+	return { ...route, draining: draining || undefined };
+}
 
 /**
  * Whether this route passed through an anonymous hop (id 0) at any depth.

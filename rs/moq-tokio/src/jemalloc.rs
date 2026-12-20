@@ -81,6 +81,16 @@ fn sampling() -> bool {
 /// `prof_active:true` is optional: without it the first signal starts sampling, so a process only
 /// pays for profiling once someone asks for it.
 pub async fn run() -> crate::Result<()> {
+	listen(|| None).await
+}
+
+/// Include the relay's non-Tokio worker tasks in each heap report.
+#[cfg(feature = "_relay")]
+pub async fn run_with_workers(tasks: impl Fn() -> u64) -> crate::Result<()> {
+	listen(|| Some(tasks())).await
+}
+
+async fn listen(worker_tasks: impl Fn() -> Option<u64>) -> crate::Result<()> {
 	crate::runtime::scope(async move {
 		// Register before inspecting jemalloc. SIGUSR1's default action is process
 		// termination, so even a build or configuration without profiling must own it.
@@ -99,7 +109,7 @@ pub async fn run() -> crate::Result<()> {
 
 		loop {
 			sig.recv().await;
-			report();
+			report(worker_tasks());
 			dump(ready).await;
 			#[cfg(test)]
 			signal_handled().notify_one();
@@ -109,12 +119,17 @@ pub async fn run() -> crate::Result<()> {
 }
 
 /// Log the bytes the application holds and the bytes jemalloc keeps resident for it.
-fn report() {
+fn report(worker_tasks: Option<u64>) {
 	// The counters are a snapshot taken at the last epoch advance.
 	let stats =
 		tikv_jemalloc_ctl::epoch::advance().and_then(|_| Ok((stats::allocated::read()?, stats::resident::read()?)));
 	match stats {
-		Ok((allocated, resident)) => tracing::info!(allocated, resident, "jemalloc heap"),
+		Ok((allocated, resident)) => {
+			let tasks = tokio::runtime::Handle::try_current()
+				.ok()
+				.map(|handle| handle.metrics().num_alive_tasks());
+			tracing::info!(allocated, resident, tasks, worker_tasks, "jemalloc heap");
+		}
 		Err(err) => tracing::error!(%err, "failed to read jemalloc stats"),
 	}
 }
@@ -234,7 +249,7 @@ mod tests {
 			.build()
 			.unwrap()
 			.block_on(async {
-				let runner = tokio::spawn(super::run());
+				let runner = tokio::spawn(crate::runtime::boxed(super::run()));
 				super::signal_ready().notified().await;
 				unsafe { libc::raise(libc::SIGUSR1) };
 
@@ -262,7 +277,7 @@ mod tests {
 			.build()
 			.unwrap()
 			.block_on(async {
-				let runner = tokio::spawn(super::run());
+				let runner = tokio::spawn(crate::runtime::boxed(super::run()));
 				super::signal_ready().notified().await;
 				unsafe { libc::raise(libc::SIGUSR1) };
 				super::signal_handled().notified().await;

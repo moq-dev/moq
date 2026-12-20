@@ -120,7 +120,7 @@ impl Cubic {
 
         if self.state.window < self.state.ssthresh {
             // Slow start
-            self.state.window += bytes;
+            self.state.window = self.state.window.saturating_add(bytes);
         } else {
             // Congestion avoidance.
             let ca_start_time;
@@ -175,7 +175,7 @@ impl Cubic {
             // Keep the excess credit for later ACKs instead of discarding it.
             // https://www.rfc-editor.org/rfc/rfc9002.html#section-7.3.3
             if self.state.cwnd_inc >= self.current_mtu {
-                self.state.window += self.current_mtu;
+                self.state.window = self.state.window.saturating_add(self.current_mtu);
                 self.state.cwnd_inc -= self.current_mtu;
             }
         }
@@ -269,6 +269,11 @@ impl Controller for Cubic {
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.current_mtu = new_mtu as u64;
         self.state.window = self.state.window.max(self.minimum_window());
+    }
+
+    /// Slow start until a congestion event sets ssthresh, and again after an undo restores it
+    fn needs_dense_acks(&self) -> bool {
+        self.state.ssthresh == u64::MAX
     }
 
     fn window(&self) -> u64 {

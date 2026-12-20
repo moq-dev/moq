@@ -94,16 +94,43 @@ relay.with_web(web).run().await?;
 - `run` drains on SIGTERM or SIGINT from the moment it serves. Before that they
   keep their default action, and still do after a startup error. To own the signals, for
   example to leave DNS before draining, call `with_signals(false)` and fire
-  `shutdown_trigger()` yourself. The drain reaches only MoQ sessions, so stop any extra listener
-  (RTMP, SRT, ...) on your own deadline.
+  `shutdown_trigger()` yourself. To keep `cluster.listen` and peer dials running
+  while public ports refuse new connections, set `Config::cluster_shutdown`
+  to a separate observer and fire its trigger when peers should drain.
+  Stop extra listeners on your own deadline.
 - To serve MoQ from your own `moq_tokio::server::Config`, set its `admission`
   from `relay.shutdown().admission()` and pass `relay.shutdown().clone()` to
   `Connection::with_shutdown`, so the drain waits for its handshakes too.
 - To serve a session from any other moq-net transport, such as the in-memory
   one in tests, enable the `test-support` feature, read its SETUP with `moq_net::Server::handshake` and pass
-  `Accepted::new(handshake, transport)` to `Connection::accepted`. The client must
+  `Accepted::new(handshake, transport)` to `Connection::accepted`, adding
+  `.with_identity(identity)` when that transport verified the peer (see
+  [Embedded transports](/bin/relay/auth#embedded-transports)). The client must
   send its path in the SETUP. The server's accept timeout (`moq_net::Server::with_timeout`)
   bounds admission and, on moq-lite 01/02, the SETUP reply too.
+- To accept a session on your own transport, as a client or a cluster peer,
+  take its lease from `relay.auth().admit(request)`, or `auth::Lease::new`
+  with a grant you decided (`link = Peer` for a peer), and pass it to
+  `relay.cluster().scope(lease, &request)`. Read the session's SETUP with
+  `moq_net::Server::handshake` and pass it to the returned `Admitted::serve`,
+  which applies the session's origins, stats, and limits (clearing any origin
+  your `Server` set that the session may not use), counts it in the drain,
+  abandons a SETUP reply still pending at the drain deadline, and supervises it
+  with re-checks, revocation, and the drain's GOAWAY.
+- To dial a peer by URL, keep the handle from `relay.cluster().connect(peer)?`.
+  Dropping it withdraws your registration. If only handles supply peers, set
+  credentials with `Peer::with_token`. The shared `cluster.token` requires a
+  static peer or an API list.
+- To dial a cluster peer on your own transport, take one
+  `relay.cluster().peer_link(Link::Peer)` (or `Link::Upstream`) per link and
+  call `link.run(PeerLinkConfig::default(), dial)`. Each dial receives a configured
+  `moq_net::Client`. Pin the peer node from the identity your transport
+  authenticated, start the session driver, and return the session. The link
+  retries with backoff even at startup, handles GOAWAY as a peer restart,
+  and stops dialing and drains when `cluster_shutdown` (by default
+  `relay.shutdown()`) starts. If you manage sessions yourself, stop redialing
+  then and pass the live session to `PeerLink::drain` or drop an idle link.
+  Shutdown waits for every `PeerLink` indefinitely. Never count it with `serve()`.
 - To decide admissions yourself, leave `[auth]` empty and answer
   `relay.admissions()`; see [Authentication](/bin/relay/auth#in-process).
 - To serve WebRTC media (WHIP, WHEP) on the QUIC port, take `relay.webrtc()`:

@@ -3,20 +3,26 @@ import type * as Catalog from "@moq/hang/catalog";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { SupportProbe } from "../support-probe.ts";
+import type { Origin } from "../sync.ts";
 import { decoderConfigKey } from "./config.ts";
-import { supported } from "./supported.ts";
+import { choose } from "./selection.ts";
+import { accepted } from "./supported.ts";
 
 /** What the viewer wants from the audio rendition. */
 export type Target = {
-	// Optional manual override for the selected rendition name.
+	/** Prefer this rendition by name when it is enabled and supported. */
 	name?: string;
+
+	/** Prefer this exact BCP-47 language tag when the named rendition is unavailable or unset. */
+	lang?: string;
 };
 
 /** Signals the source reads. */
 export type SourceInput = {
+	/** The broadcast to read audio from. */
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The desired rendition/bitrate of the audio.
+	/** The desired audio rendition or language. */
 	target: Getter<Target | undefined>;
 };
 
@@ -25,14 +31,20 @@ export type SourceProps = Inputs<SourceInput>;
 
 /** Signals the source derives. */
 export type SourceOutput = {
+	/** The catalog's audio section, or undefined when it has none. */
 	catalog: Getter<Catalog.Audio | undefined>;
+	/** The renditions this browser can decode, keyed by ID. */
 	available: Getter<Record<string, Catalog.AudioConfig>>;
 
-	// Why no rendition can be chosen, or undefined while healthy or still probing. A
-	// `NotSupportedError` means the browser can decode none of the catalog's renditions.
+	/**
+	 * Why no rendition can be chosen, or undefined while healthy or still probing. A
+	 * `NotSupportedError` means the browser can decode none of the catalog's renditions.
+	 */
 	error: Getter<Error | undefined>;
 
+	/** The active rendition's ID. */
 	track: Getter<string | undefined>;
+	/** The active rendition's config. */
 	config: Getter<Catalog.AudioConfig | undefined>;
 
 	/**
@@ -52,11 +64,11 @@ export class Source {
 	readonly in: Readonlys<SourceInput>;
 
 	// Renditions the WebCodecs decoder, or its polyfill, cannot play are filtered out.
-	#probe = new SupportProbe<Catalog.AudioConfig>("audio", { supported, key: decoderConfigKey });
+	#probe = new SupportProbe<Catalog.AudioConfig>("audio", { accepted, key: decoderConfigKey });
 
 	readonly #out = {
 		catalog: new Signal<Catalog.Audio | undefined>(undefined),
-		available: new Signal<Record<string, Catalog.AudioConfig>>({}),
+		available: this.#probe.available,
 		error: this.#probe.error,
 		track: new Signal<string | undefined>(undefined),
 		config: new Signal<Catalog.AudioConfig | undefined>(undefined),
@@ -64,8 +76,14 @@ export class Source {
 	};
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<SourceOutput> = this.#out;
-	/** Whether rendition support is still being resolved. @internal */
+	/** Whether startup still needs a playable rendition. @internal */
 	readonly pending: Getter<boolean> = this.#probe.pending;
+	readonly #origin = new Signal<Origin | undefined>(undefined);
+	/** The timeline origin of the catalog snapshot the selection came from, set with it. @internal */
+	readonly origin: Getter<Origin | undefined> = this.#origin;
+	readonly #snapshot = new Signal<number | undefined>(undefined);
+	/** The sequence of the catalog snapshot the selection came from, set with it. @internal */
+	readonly snapshot: Getter<number | undefined> = this.#snapshot;
 
 	#signals = new Effect();
 
@@ -94,37 +112,33 @@ export class Source {
 		// Read the catalog from the broadcast itself, so the probe result is tagged with the right one.
 		const broadcast = effect.get(this.in.broadcast);
 		const renditions = (broadcast && effect.get(broadcast.out.catalog)?.audio?.renditions) ?? {};
-		this.#probe.run(effect, renditions, (available) => this.#out.available.set(available));
+		const target = this.in.target.peek();
+		const languages = globalThis.navigator?.languages ?? [];
+		const lang = target?.lang?.toLowerCase();
+		const order = Object.keys(renditions);
+		if (lang !== undefined) {
+			const matches = (name: string) => Number(renditions[name].lang?.toLowerCase() === lang);
+			order.sort((a, b) => matches(b) - matches(a));
+		}
+		const tag = broadcast ? { origin: effect.get(broadcast.origin), snapshot: effect.get(broadcast.snapshot) } : {};
+		this.#probe.run(effect, renditions, (candidates) => choose(candidates, target, languages), order, tag);
 	}
 
 	#runSelected(effect: Effect): void {
 		const target = effect.get(this.in.target);
 
-		// A disabled rendition has no frames coming, so it is never selected, even by name.
-		const available = Object.fromEntries(
-			Object.entries(effect.get(this.#out.available)).filter(([, config]) => config.enabled !== false),
-		);
-
-		const track = target?.name && target.name in available ? target.name : this.#select(available);
-		if (!track) return;
+		const available = effect.get(this.#out.available);
+		const { origin, snapshot } = effect.get(this.#probe.tag);
+		const track = choose(available, target, globalThis.navigator?.languages ?? []);
+		// Even an empty selection belongs to its catalog, so a seek to it moves on.
+		effect.set(this.#origin, origin);
+		effect.set(this.#snapshot, snapshot);
+		if (track === undefined) return;
 
 		const config = available[track];
 		effect.set(this.#out.track, track);
 		effect.set(this.#out.config, config);
 		effect.set(this.#out.jitter, config.jitter !== undefined ? Duration.millis(config.jitter) : undefined);
-	}
-
-	/**
-	 * Select rendition based on the configured strategy.
-	 */
-	#select(renditions: Record<string, Catalog.AudioConfig>): string | undefined {
-		const entries = Object.entries(renditions);
-		// Raw and CTS time frames by the transport alone, so they are picked only when nothing else fits.
-		for (const kind of ["legacy", "loc", "cmaf", "raw", "cts"]) {
-			const found = entries.find(([, config]) => config.container.kind === kind);
-			if (found) return found[0];
-		}
-		return undefined;
 	}
 
 	/** Stop and release everything this holds. */

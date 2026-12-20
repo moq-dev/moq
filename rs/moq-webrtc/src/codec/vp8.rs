@@ -42,6 +42,8 @@ mod tests {
 
 	#[test]
 	fn keyframe_publishes_catalog_dimensions() {
+		let _clock =
+			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let mut bridge = super::Bridge::new(broadcast, catalog.clone()).unwrap();

@@ -7,10 +7,11 @@
  * @module
  */
 
-import { Prefix } from "@moq/net/prefix";
+import { Prefix, parts } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import * as Path from "./path.ts";
 import {
+	MAX_SEGMENTS,
 	paths,
 	UnixSecondsSchema,
 	WireAccessSchema,
@@ -19,20 +20,29 @@ import {
 	writtenPublish,
 } from "./wire.ts";
 
-// A path the relay could name: no `*`, no empty segment, valid escapes, at most 32 segments.
-const PathSchema = z.string().check(
-	z.refine(
-		(path) => {
-			try {
-				Prefix.parse(path);
-				return true;
-			} catch {
-				return false;
-			}
-		},
-		{ message: "invalid path" },
-	),
-);
+function pathSchema(validate: (path: string) => void) {
+	return z.string().check(
+		z.refine(
+			(path) => {
+				try {
+					validate(path);
+					return true;
+				} catch {
+					return false;
+				}
+			},
+			{ message: "invalid path" },
+		),
+	);
+}
+
+const PathSchema = pathSchema(Prefix.parse);
+
+// Roots and mounts are literal paths, so a star is ordinary segment content.
+const GrantPathSchema = pathSchema((path) => {
+	Path.signable(path);
+	if (parts(path).length > MAX_SEGMENTS) throw new Error("too many path segments");
+});
 
 // A refusal's root, attribution only: read normalized, and as absent when no path can spell it, so
 // a server copying a legacy token's root never costs the reason, as `moq_auth::Refusal` reads it.
@@ -49,10 +59,19 @@ const RefusalRootSchema = z.pipe(
 	}),
 );
 
+/** An application's name for why it refused: 1 to 32 of `a-z`, `0-9`, `_`, and `-`, so it never carries prose or a credential. */
+export const RefusalDetailSchema = z.string().check(z.regex(/^[a-z0-9_-]{1,32}$/, "invalid refusal detail"));
+
 // A relay renders the tier as a metrics label; empty is the default tier.
 const TierSchema = z.string().check(z.regex(/^([A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*)?$/, "invalid tier"));
 
-/** How a session reached the relay; `http` is a one-shot request on the relay's web listener. */
+/**
+ * How a session reached the relay; `http` is a one-shot request on the relay's web listener.
+ *
+ * Rust's `moq_auth::Transport` also has `embedded`, a transport the application embedding the
+ * relay accepts sessions on itself. This union lacks it until the next API-breaking release, so
+ * such a session parses as `unknown` here; its `identity`, when set, still tells it apart.
+ */
 export const TransportSchema = z.pipe(
 	z.string(),
 	z.catch(
@@ -112,6 +131,8 @@ export const PeerSchema = z.object({
 	expires: z.optional(UnixSecondsSchema),
 	/** The issuer's distinguished name. */
 	issuer: z.string(),
+	/** Leaf certificate serial in lowercase hex without leading zeros, or "0" for zero. */
+	serial: z.optional(z.string()),
 });
 /** A value parsed by {@link PeerSchema}. */
 export type Peer = z.infer<typeof PeerSchema>;
@@ -184,6 +205,13 @@ const BaseRequestSchema = z.object({
 	implementation: z.optional(z.string()),
 	/** The verified client certificate, when one was presented. */
 	tls: z.optional(PeerSchema),
+	/**
+	 * The peer's identity as a transport outside X.509 verified it, such as a public key its
+	 * handshake proved. Verified by the transport, never client-chosen: an embedder accepting
+	 * sessions on a transport of its own sets it, and none of the relay's own listeners do. Like
+	 * `tls`, it admits nothing by itself. Absent from a relay that predates it.
+	 */
+	identity: z.optional(z.string()),
 });
 
 /**
@@ -222,16 +250,56 @@ export const RequestSchema = z.discriminatedUnion("event", [
 		event: z.literal("end"),
 		/** The attached credential that ended; absent when the connection did. */
 		auth: z.optional(z.string()),
-		/** Why it closed: `dropped`, `expired`, `refused`, `invalid`, `narrowed`, `shutdown`, or the session's own classification. */
+		/** Why it closed: `dropped`, `expired`, `refused`, `forbidden` (a re-check found the credential no longer reaching this path), `invalid`, `narrowed`, `shutdown`, `reconnect`, or the session's own classification. */
 		reason: z.string(),
 		/** How long it was admitted, in seconds. */
 		duration: z.number().check(z.nonnegative()),
 		/** What it moved. */
 		bytes: BytesSchema,
+		/** On a `forbidden` end, the detail of the refusal that ended it. Absent otherwise, and from a relay that predates it. */
+		detail: z.optional(RefusalDetailSchema),
 	}),
 ]);
 /** A value parsed by {@link RequestSchema}. */
 export type Request = z.infer<typeof RequestSchema>;
+
+/**
+ * The fields of a {@link Grant} as the wire spells them, before {@link GrantSchema} checks them.
+ * `corpus.test.ts` checks its keys, read through {@link GrantSchema}'s input, against the corpus
+ * `fields` list Rust checks too. Not exported: `index.ts` re-exports this module with `*`.
+ */
+const GrantWireSchema = z.strictObject({
+	/** What the session may publish, relative to the root; see {@link PublishSchema}. */
+	publish: z.optional(PublishSchema),
+	/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
+	subscribe: z.optional(WrittenAccessSchema),
+	/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
+	root: z.optional(GrantPathSchema),
+	/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
+	mounts: z.optional(z.record(GrantPathSchema, GrantPathSchema)),
+	/** When the session closes, as whole unix seconds. */
+	expires: z.optional(UnixSecondsSchema),
+	/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
+	revalidate: z.optional(z.int().check(z.positive())),
+	/** The stats tier this session's traffic is bucketed under: `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
+	tier: z.optional(TierSchema),
+	/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
+	label: z.optional(PathSchema),
+	/**
+	 * How the session, another relay, links into the cluster; absent for a client. A `peer`'s
+	 * announcements entered the cluster elsewhere, and it discovers hidden routes without asking;
+	 * an `upstream` is a peer that is never offered a route learned from another upstream.
+	 * A client certificate alone is not a link.
+	 */
+	link: z.optional(LinkSchema),
+	/**
+	 * TEMPORARY(0.22): set it to `true` beside any `link`, since a relay before 0.22 reads it in
+	 * place of `link`, as a plain peer even for an `upstream`: refuse such a relay (a request with
+	 * no `relay`) when that matters. Alone, `true` reads as `link: "peer"`. A grant that names a
+	 * `link` while this is `false` is refused, and parsing writes `true` beside any `link`. Removed at the next version migration.
+	 */
+	peer: z.optional(z.boolean()),
+});
 
 /**
  * What a session may do, as the auth server answered.
@@ -254,50 +322,17 @@ export type Request = z.infer<typeof RequestSchema>;
  * beside any `link` for a relay before 0.22, as the Rust crate does; `peer: false` alone is dropped.
  */
 export const GrantSchema = z.pipe(
-	z
-		.strictObject({
-			/** What the session may publish, relative to the root; see {@link PublishSchema}. */
-			publish: z.optional(PublishSchema),
-			/** What the session may subscribe to, relative to the root: prefixes, or `{path, rate}` with a bitrate cap. */
-			subscribe: z.optional(WrittenAccessSchema),
-			/** The path the prefixes are relative to, replacing the dialed one. Absent means the dialed path. */
-			root: z.optional(z.string()),
-			/** Subtrees read from elsewhere: each path, relative to the root, resolves at the absolute path it maps to. Read-only. */
-			mounts: z.optional(z.record(z.string(), z.string())),
-			/** When the session closes, as whole unix seconds. */
-			expires: z.optional(UnixSecondsSchema),
-			/** How long until the relay asks again, in whole seconds. Zero would be a tight loop. */
-			revalidate: z.optional(z.int().check(z.positive())),
-			/** The stats tier this session's traffic is bucketed under: `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`. */
-			tier: z.optional(TierSchema),
-			/** The literal path this session's stats record under, independent of its root. Absent records under the empty label. */
-			label: z.optional(PathSchema),
-			/**
-			 * How the session, another relay, links into the cluster; absent for a client. A `peer`'s
-			 * announcements entered the cluster elsewhere, and it discovers hidden routes without asking;
-			 * an `upstream` is a peer that is never offered a route learned from another upstream.
-			 * A client certificate alone is not a link.
-			 */
-			link: z.optional(LinkSchema),
-			/**
-			 * TEMPORARY(0.22): set it to `true` beside any `link`, since a relay before 0.22 reads it in
-			 * place of `link`, as a plain peer even for an `upstream`: refuse such a relay (a request with
-			 * no `relay`) when that matters. Alone, `true` reads as `link: "peer"`. A grant that names a
-			 * `link` while this is `false` is refused, and parsing writes `true` beside any `link`. Removed at the next version migration.
-			 */
-			peer: z.optional(z.boolean()),
-		})
-		.check(
-			z.refine((grant) => paths(grant.publish).length > 0 || paths(grant.subscribe).length > 0, {
-				message: "a grant must name something",
-			}),
-			z.refine((grant) => grant.revalidate === undefined || grant.expires !== undefined, {
-				message: "a grant that asks to be revalidated must expire",
-			}),
-			z.refine((grant) => grant.link === undefined || grant.peer !== false, {
-				message: "a grant that names a link must not say it is not a peer",
-			}),
-		),
+	GrantWireSchema.check(
+		z.refine((grant) => paths(grant.publish).length > 0 || paths(grant.subscribe).length > 0, {
+			message: "a grant must name something",
+		}),
+		z.refine((grant) => grant.revalidate === undefined || grant.expires !== undefined, {
+			message: "a grant that asks to be revalidated must expire",
+		}),
+		z.refine((grant) => grant.link === undefined || grant.peer !== false, {
+			message: "a grant that names a link must not say it is not a peer",
+		}),
+	),
 	z.transform(linked),
 );
 /** A value parsed by {@link GrantSchema}. */
@@ -317,6 +352,11 @@ export const RefusalSchema = z.object({
 	root: z.optional(RefusalRootSchema),
 	/** The tier resolved by the decider, as in a grant; absent uses the default tier. */
 	tier: z.optional(TierSchema),
+	/**
+	 * The application's name for the refusal. An invalid detail is ignored,
+	 * preserving the reason.
+	 */
+	detail: z.optional(z.catch(z.optional(RefusalDetailSchema), undefined)),
 });
 /** A typed refusal returned by an admission decider. */
 export type Refusal = z.infer<typeof RefusalSchema>;

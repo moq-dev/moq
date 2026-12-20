@@ -399,3 +399,27 @@ async fn the_installed_provider_runs_every_primitive() {
 		drop(connection);
 	}
 }
+
+/// An identity created before choosing the listener and client providers must use
+/// each role's own signer and fingerprint implementation.
+#[test]
+fn identity_uses_the_configured_provider() {
+	let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
+	let provider = Arc::new(counting());
+	let mut listen = moq_tokio::tls::Listen::default();
+	listen.provider = Some(provider.clone());
+	assert!(listen.configured());
+	listen.identity = Some(identity.clone());
+	COUNTS.reset();
+	let serve = listen.load().unwrap();
+	assert!(COUNTS.key.load(Ordering::Relaxed) > 0);
+	assert!(COUNTS.fingerprint.load(Ordering::Relaxed) > 0);
+	assert_eq!(serve.certificates().fingerprints(), [identity.fingerprint()]);
+
+	let mut connect = moq_tokio::tls::Connect::default();
+	connect.provider = Some(provider);
+	connect.identity = Some(identity);
+	COUNTS.reset();
+	connect.build().unwrap();
+	assert!(COUNTS.key.load(Ordering::Relaxed) > 0);
+}

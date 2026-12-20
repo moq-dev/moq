@@ -12,29 +12,17 @@ function prefix(pattern: string): string {
 }
 
 /**
- * The scope a supported Rust CLI printed, each grant as prefixes. The current CLI prints the token's
- * JSON payload, spelling each prefix as a subtree pattern. A released CLI prints the claims' Rust
- * Debug form, holding prefixes or patterns.
+ * The scope a supported Rust CLI printed, each grant as prefixes. Every supported CLI prints the
+ * token's JSON payload, spelling each prefix as a subtree pattern.
  */
 export function scope(text: string): [string | undefined, string[], string[]] {
-	if (text.trimStart().startsWith("{")) {
-		const claims = JSON.parse(text);
-		const grant = (field: string) => {
-			const access = claims[field];
-			if (access === undefined) throw new Error(`no ${field} in ${text}`);
-			return (Array.isArray(access) ? access : access.path).map(prefix);
-		};
-		return [claims.root ?? "", grant("publish"), grant("subscribe")];
-	}
-	// The CLI's internal Access wrapper exposes the same permission paths.
-	const compact = text.replace(/\s+/g, "");
+	const claims = JSON.parse(text);
 	const grant = (field: string) => {
-		const block = compact.match(new RegExp(`${field}:(?:Access\\{path:)?(Prefixes|Patterns)\\(\\[(.*?)\\]`));
-		if (!block) throw new Error(`no ${field} in ${text}`);
-		if (block[1] === "Prefixes") return [...block[2].matchAll(/"([^"]*)"/g)].map((match) => match[1]);
-		return [...block[2].matchAll(/Pattern\("([^"]*)"\)/g)].map(([, pattern]) => prefix(pattern));
+		const access = claims[field];
+		if (access === undefined) throw new Error(`no ${field} in ${text}`);
+		return (Array.isArray(access) ? access : access.path).map(prefix);
 	};
-	return [compact.match(/root:"([^"]*)"/)?.[1], grant("publish"), grant("subscribe")];
+	return [claims.root ?? "", grant("publish"), grant("subscribe")];
 }
 
 /**

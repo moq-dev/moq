@@ -93,7 +93,11 @@ A route resolving a path is chosen in this order:
    takes over from its lingering session at once.
 
 `Consumer::request` in Rust and `origin.request` in JavaScript resolve by this
-order, and so does every relay deciding what to advertise.
+order, and so does every relay deciding what to advertise. A node with
+[standbys](/bin/relay/cluster) on is the one exception: it passes over a
+publisher it found silent at a path for one it found live there, for its own
+requests, followers, and listings, while the claims it forwards to moq-lite 07
+peers keep this order.
 
 ## Routes over older wires
 
@@ -176,7 +180,7 @@ they resolve. See [renditions in another broadcast](/concept/hang#catalog).
 | No expectation | Whichever identity wins | Whichever announcement wins |
 
 The identity also travels on requests: on moq-lite 07, TRACK, TRACKS,
-SUBSCRIBE and FETCH name the identity their route announced, and a publisher
+and SUBSCRIBE name the identity their route announced, and a publisher
 or relay now serving another refuses them rather than answer with the wrong
 stream. A catalog names no identity: its references follow or pin whichever
 stream the announcements resolve.
@@ -265,10 +269,9 @@ claim goes the same way when its session closes or drains.
 
 Within one stream, recovery is about which groups are still worth having.
 
-- **Subscriptions and fetches.** A subscription follows the live track and,
-  after a route change within its identity, continues from the first frame it
-  lacks. A fetch asks for one group by its start, which a relay fills upstream
-  when its cache misses. Both are bound to the identity they resolved.
+- **[Addressing by time](/concept/time-addressing).** A subscription can
+  follow the live track or read a bounded range. After a route change within
+  its identity, it continues from the first frame it lacks.
 - **Publisher max age bounds freshness; a live join's max bounds interest.** A
   track's `max_age` (`maxAge` in JavaScript, `--max-age` on `moq import`) is the
   longest a non-latest group stays fresh at any hop for late joiners, fetches,
@@ -309,6 +312,6 @@ A relay that keeps this contract:
   holds no route without an identity.
 - Drops its copy of a stream once another replaces it at the path.
 
-See [clustering](/bin/relay/cluster) for how `moq-relay` applies this across a
-mesh, and [redundant ingest](/setup/redundancy) for choosing between publisher
+See [routing and federation](/concept/routing) for how relays rank paths
+across a mesh, [clustering](/bin/relay/cluster) for how `moq-relay` applies it, and [redundant ingest](/setup/redundancy) for choosing between publisher
 switching, subscriber selection, and several routes to one publisher.

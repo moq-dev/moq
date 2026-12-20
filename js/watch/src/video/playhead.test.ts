@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { Duration } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
+import { caughtUp, renditionDelay, renditionJitter, switchJitter } from "./playhead.ts";
 
 // `jitter` is a branded u53 in the catalog schema, so build the config through a cast.
 function config(props: { jitter?: number; delay?: number; framerate?: number }): Catalog.VideoConfig {
@@ -11,6 +11,9 @@ function config(props: { jitter?: number; delay?: number; framerate?: number }):
 const ms = (value: number) => Duration.millis(value);
 
 describe("renditionJitter", () => {
+	it("splits network spread from catalog delay", () => {
+		expect(renditionDelay(config({ delay: 200, jitter: 60 }))).toEqual({ network: ms(60), extra: ms(200) });
+	});
 	it("prefers the catalog value", () => {
 		expect(renditionJitter(config({ jitter: 2000, framerate: 30 }))).toEqual(ms(2000));
 	});

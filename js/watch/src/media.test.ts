@@ -2,9 +2,11 @@ import { expect, test } from "bun:test";
 import { Duration, yieldNow } from "@moq/clock";
 import { Container } from "@moq/hang";
 import * as Moq from "@moq/net";
-import { Effect, Once, Signal } from "@moq/signals";
+import { Derived, Effect, Once, Signal } from "@moq/signals";
 import { hooks } from "../../net/src/internal.ts";
-import { nextMedia, subscribeMedia } from "./media.ts";
+import { manual } from "../../net/src/mock.ts";
+import { mediaOrder, nextMedia, subscribeDvr, subscribeMedia } from "./media.ts";
+import { Sync } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
 test("media joins live at its min delay, retunes only the join's max, and updates its priority", async () => {
@@ -54,8 +56,73 @@ test("media joins live at its min delay, retunes only the join's max, and update
 	priority.set(-3);
 	await waitFor(current, (value) => value?.ranges?.[0]?.priority === -3);
 	expect(updates.at(-1)).toEqual({ ranges: live(500, -3) });
-
 	effect.close();
+
+	// A replacement stays at the same media time even when its delay changes.
+	const replacement = new Effect();
+	const group = new Once<bigint>();
+	subscribeMedia(replacement, { broadcast, track: "replacement", seek: { time: 375n, group }, priority, delay });
+	expect(initial?.ranges).toEqual([{ start: 375n, priority: -3 }]);
+	delay.set({ max: Duration.millis(200) });
+	priority.set(5);
+	await yieldNow();
+	expect(updates.at(-1)?.ranges).toEqual([{ start: 375n, priority: 5 }]);
+
+	// Once the containing group arrives, restore expiry there without resolving a new lag.
+	group.set(300n);
+	await yieldNow();
+	expect(updates.at(-1)?.placed?.get(0)).toBe(300n);
+	expect(updates.at(-1)?.ranges).toEqual([
+		{ start: { live: { min: Duration.millis(200), max: Duration.millis(200) } }, priority: 5 },
+	]);
+	delay.set({ max: Duration.ZERO });
+	await yieldNow();
+	expect(updates.at(-1)?.placed?.get(0)).toBe(300n);
+	expect(updates.at(-1)?.ranges).toEqual([
+		{ start: { live: { min: Duration.millis(200), max: Duration.ZERO } }, priority: 5 },
+	]);
+	replacement.close();
+});
+
+test("media asks its group order on the request and carries a change of it in an update", async () => {
+	let initial: Moq.Track.Subscription | undefined;
+	const current = new Signal<Moq.Track.Subscription | undefined>(undefined);
+	const subscriber = {
+		close: () => undefined,
+		subscription: current,
+		update: (subscription: Moq.Track.Subscription) => current.set(subscription),
+	} as unknown as Moq.Track.Subscriber;
+	const broadcast = {
+		closed: new Once<Error | null>(),
+		track: () => ({
+			subscribe: (subscription: Moq.Track.Subscription) => {
+				initial = subscription;
+				current.set(subscription);
+				return subscriber;
+			},
+		}),
+	} as unknown as Moq.Broadcast.Consumer;
+	const delay = new Signal<Container.Delay>({ min: Duration.millis(100), max: Duration.millis(250) });
+	const buffered = new Signal(true);
+	const effect = new Effect();
+	try {
+		subscribeMedia(effect, {
+			broadcast,
+			track: "media",
+			priority: 1,
+			delay,
+			order: new Derived([buffered], mediaOrder),
+		});
+		const start = { live: { min: Duration.millis(100), max: Duration.millis(250) } };
+		expect(initial).toEqual({ ranges: [{ start, priority: 1, order: "ascending" }] });
+
+		// Going live keeps the join where it started and only turns the order newest first.
+		buffered.set(false);
+		await waitFor(current, (value) => value?.ranges?.[0]?.order === "descending");
+		expect(current.peek()).toEqual({ ranges: [{ start, priority: 1, order: "descending" }] });
+	} finally {
+		effect.close();
+	}
 });
 
 for (const end of [
@@ -116,5 +183,49 @@ test("media does not subscribe through a closed broadcast handle", () => {
 	} finally {
 		effect.close();
 		handle.close();
+	}
+});
+
+test("DVR widens one timed range with the playhead and keeps its bound while paused", async () => {
+	using clock = manual();
+	const publisher = new Moq.Broadcast.Producer();
+	publisher.createTrack("sound", { timescale: Moq.Time.Timescale.MILLI });
+	const broadcast = publisher.consume();
+	const sync = new Sync({ mode: "dvr", delay: Duration.ZERO });
+	const audio = sync.track({ target: new Signal(undefined) });
+	const priority = new Signal(5);
+	const effect = new Effect();
+	try {
+		await clock.advance(Duration.ZERO);
+		const { sub, refill } = await subscribeDvr(effect, sync, { broadcast, track: "sound", priority });
+		const range = (end: bigint): Moq.Track.Range[] => [
+			{ start: 0n, end, order: "ascending", priority: priority.peek() },
+		];
+		expect(sub.subscription.peek()?.ranges).toEqual(range(1000n));
+		await refill.next(false);
+		expect(sub.subscription.peek()?.ranges).toEqual(range(2000n));
+		await refill.next(false);
+		expect(sub.subscription.peek()?.ranges).toEqual(range(4000n));
+		await refill.next(false);
+		expect(sub.subscription.peek()?.ranges).toEqual(range(8000n));
+		audio.received(Duration.millis(4500));
+		refill.open(4500n);
+		expect(sub.subscription.peek()?.ranges).toEqual(range(5500n));
+		await clock.advance(Duration.ZERO);
+		sync.pause(true);
+		const waiting = refill.next(true);
+		priority.set(4);
+		await clock.advance(Duration.secs(60));
+		expect(sub.subscription.peek()?.ranges).toEqual(range(5500n));
+		sync.pause(false);
+		await clock.advance(Duration.millis(500));
+		expect(await waiting).toBe(true);
+		expect(sub.subscription.peek()?.ranges).toEqual(range(6000n));
+	} finally {
+		effect.close();
+		audio.close();
+		sync.close();
+		broadcast.close();
+		publisher.close();
 	}
 });

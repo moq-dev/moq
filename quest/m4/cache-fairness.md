@@ -32,7 +32,7 @@ limits (`rs/moq-relay/src/limits.rs`) bound each session, not a tenant's
 total across sessions.
 
 Decided 2026-10-28 (maintainer): measure first, then propose. Waits for
-[unbounded groups](/quest/m3/unbounded-groups/README.md), which bounds each
+[unbounded groups](/quest/0.22.x/unbounded-groups/README.md), which bounds each
 group copy at a 32 MB tail and lets front eviction shed a live latest group, so
 the measurement runs against the final eviction rules. Show with a test
 whether a heavy tenant (many sessions and tracks, or a stopped publisher)
@@ -42,8 +42,18 @@ as per-tenant accounts in the pool with debt charged to the tenant over its
 share, before building.
 
 Open, for the design: what keys a tenant, such as the grant root, which
-exists today. Pick the same key as
-[broadcast fairness](/quest/m5/broadcast-fairness.md)'s tenant keying.
+exists today (cluster broadcast fairness in
+[moq-dev/moq#11267](https://github.com/moq-dev/moq/issues/11267) was closed as
+speculative until auth carries tenant identity).
+
+Decided 2026-12-14 (afk, /quest-afk): Fold the
+[relay audit](https://github.com/moq-dev/moq/pull/11621) observation into
+this measurement. Run `just rs test -p moq-relay --lib -E 'test(session_limits_do_not_add_up_to_a_tenant_limit)'`.
+Two tokens and two IPs on one root each pass a one-session limit and pin
+at least 2 KiB against a 1 KiB target. The sibling root still sees only its
+own route. This gives the measurement a reproducible starting point, but
+doesn't demonstrate a failed admission or eviction for another tenant.
+Keep the tenant key question here until that harm is measured.
 
 Decided 2026-11-22 (/quest-plan on evicting the latest group and reordering
 the LRU; the maintainer confirmed that goal, then asked the agent to judge
@@ -108,13 +118,17 @@ per ledger, which let the globally oldest entries survive, and
 [PIP-430](https://github.com/apache/pulsar/blob/master/pip/pip-430.md)
 replaced it.
 
+Note (2026-12-06): the tiered live-group cache ([moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988)) unpins already-read live-group bytes (Tiers 1-3) on reflyable copies from `Pool::pinned`, keeping Tier 0 (unread pacing bytes) plus origin floors and consumer pins protected and retaining per-session `live_edges` to bound Tier 0. That supersedes the 2026-11-22 notes above calling for recency-only eviction across all tiers and removing `live_edges`; the measurement here runs once `unbounded-groups` closes. Tiers order shedding within one track only; pool-wide tier queues are [moq-dev/moq#11121](https://github.com/moq-dev/moq/issues/11121).
+
+Decided 2026-12-07 (maintainer, `/quest-import` of [#11121](https://github.com/moq-dev/moq/issues/11121)): ✅ fold cross-track tier-ordered shedding into this quest's post-`dynamic-tail` mixed-workload measurement (rejected: a standalone quest introducing pool-wide per-tier LRU queues ahead of measurement, which also collides with [moq-dev/moq#2526](https://github.com/moq-dev/moq/pull/2526)'s removal of write-path global locks). Include cross-track tier inversion (an active live track shedding its Tier 2/3 under `pay_debt` while a quiet track keeps Tier 4/5) in the measurement, and propose a lock-free cross-track mechanism only if measurements show real harm.
+
 Public API: likely a relay cache setting if per-tenant shares need a knob.
 Wire: none.
 
 ## Required
 
-- [Unbounded groups](/quest/m3/unbounded-groups/README.md) - each group copy holds a 32 MB tail and front eviction can shed a live latest group
+- [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - the epic's last test; its two-relay measurement of the tier order is `just test mixed-cache` (`test/mixed-cache`), which this quest's measurement can extend
 
-## Related
+## Closes
 
-- [Broadcast fairness](/quest/m5/broadcast-fairness.md) - the same tenant fair share on cluster links
+- [#11121](https://github.com/moq-dev/moq/issues/11121)

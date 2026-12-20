@@ -39,7 +39,7 @@ public final class GrantConsumer: AsyncSequence, Sendable {
     public func makeAsyncIterator() -> AsyncThrowingStream<Grant?, Swift.Error>.Iterator {
         let first = First()
         return moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] () async throws -> Grant?? in
-            if first.take() { return .some(ffi.grant()) }
+            if first.take() { return .some(ffi.read()) }
             do {
                 return .some(try await ffi.changed())
             } catch let error as MoqError where error.isShutdown {
@@ -49,7 +49,7 @@ public final class GrantConsumer: AsyncSequence, Sendable {
     }
 }
 
-/// Whether the current grant is still to be delivered, taken once.
+/// Whether the initial snapshot is still to be delivered, taken once.
 private final class First: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = true
@@ -83,8 +83,16 @@ public final class Tokens: Sendable {
         try ffi.set(tokens: tokens)
     }
 
+    /// Follow one token without presenting it. An empty token throws `MoqError.Config`.
+    public func watch(_ token: String) throws -> TokenWatch {
+        TokenWatch(try ffi.watch(token: token))
+    }
+
     /// Suspend until the peer's first verdict on the tokens the last `set` newly presented:
     /// return once each is granted, in band or as a later dial's connection credential.
+    ///
+    /// On moq-transport a request can use the old grant, so a replacement primary may
+    /// wait until the next dial.
     ///
     /// A token the set kept counts only once refused, and nothing is re-checked after the
     /// answer. Throws the peer's refusal as `MoqError.Protocol` carrying its code,
@@ -93,6 +101,44 @@ public final class Tokens: Sendable {
     /// calling task.
     public func answered() async throws {
         try await ffi.answered()
+    }
+}
+
+/// One token's latest verdict and its grant on the live session.
+public typealias TokenStatus = MoqFFI.MoqTokenStatus
+
+/// The peer's answer for a token, including the reason for refusal or revocation.
+public typealias TokenVerdict = MoqFFI.MoqTokenVerdict
+
+/// Iterate for the current status, then changes until cancellation or connection shutdown.
+public final class TokenWatch: AsyncSequence, Sendable {
+    /// One snapshot of the watched token.
+    public typealias Element = TokenStatus
+
+    let ffi: MoqTokenWatch
+
+    init(_ ffi: MoqTokenWatch) { self.ffi = ffi }
+
+    /// Read the current status without consuming a change, even after cancellation.
+    public func status() -> TokenStatus { ffi.status() }
+
+    /// Wait for a status change. Refusals arrive as values.
+    public func changed() async throws -> TokenStatus { try await ffi.changed() }
+
+    /// End current and future waits without withdrawing the token.
+    public func cancel() { ffi.cancel() }
+
+    /// Cancelling the consuming task also cancels the native wait.
+    public func makeAsyncIterator() -> AsyncThrowingStream<TokenStatus, Swift.Error>.Iterator {
+        let first = First()
+        return moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] () async throws -> TokenStatus? in
+            do {
+                if first.take() { return ffi.read() }
+                return try await ffi.changed()
+            } catch let error as MoqError where error.isShutdown {
+                return nil
+            }
+        }.makeAsyncIterator()
     }
 }
 

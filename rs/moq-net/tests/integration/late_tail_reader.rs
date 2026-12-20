@@ -332,10 +332,13 @@ async fn a_latest_reader_reads_a_finished_untimed_group() {
 /// Readers asking a lite-06 relay for every group still within their max of a finished
 /// track, as a reader with no start does there, get its last group whatever order the relay's
 /// copy learns the group and the end in: untimed, as a health track, and timed, as media.
+///
+/// A round only staggers the reads by `round % 4` and `1 + round % 8` ms, so eight rounds
+/// take every stagger.
 #[kio::test]
 async fn late_readers_read_a_finished_track_in_any_order() {
 	use crate::WithMax as _;
-	for round in 0..32u64 {
+	for round in 0..8u64 {
 		for (timed, warm) in [(false, false), (true, false), (false, true), (true, true)] {
 			for version in ["moq-lite-07", "moq-lite-06"] {
 				let publisher = produce_origin(1);

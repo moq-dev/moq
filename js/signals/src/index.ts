@@ -632,8 +632,9 @@ export type Readonlys<T extends SignalMap> = {
  * readonly out = readonlys(this.#out); // status is now a Getter to callers
  * ```
  */
-export function readonlys<T extends SignalMap>(signals: T): Readonlys<T> {
-	return signals as unknown as Readonlys<T>;
+export function readonlys<T extends SignalMap>(signals: T): Readonlys<T>;
+export function readonlys(signals: SignalMap): SignalMap {
+	return signals;
 }
 
 /**
@@ -724,15 +725,19 @@ export type Inputs<I extends SignalMap> = { [K in keyof I]?: GetterInit<GetterTy
 
 /** Listener options for {@link Effect.event}; a `signal` is merged with the effect's own. */
 export interface EventOptions {
+	/** Listen in the capture phase. */
 	capture?: boolean;
+	/** Remove the listener after its first call. */
 	once?: boolean;
+	/** Promise the listener never calls `preventDefault()`. */
 	passive?: boolean;
+	/** Remove the listener when this signal aborts, as well as when the effect reruns or closes. */
 	signal?: AbortSignal;
 }
 
 /** Any object with a DOM-style `addEventListener`: an element, `window`, a `WebSocket`, or an `EventTarget`. */
 export interface EventTargetLike {
-	// `never` accepts every target's listener type: their overloads differ, and only the call is typed.
+	/** Register `listener` for `type`. It is typed `never` so every target's overloads match: only the call is typed. */
 	addEventListener(type: string, listener: never, options?: boolean | EventOptions): void;
 }
 
@@ -743,17 +748,14 @@ export interface EventTargetLike {
  */
 export type EventOf<T, K extends string> = T extends { [P in `on${K}`]: ((event: infer E) => unknown) | null }
 	? Exclude<E, string>
-	: T extends { addEventListener(type: string, listener: infer L, ...rest: never[]): unknown }
+	: T extends {
+				/** The generic overload whose listener the event is inferred from. */
+				addEventListener(type: string, listener: infer L, ...rest: never[]): unknown;
+			}
 		? L extends (event: infer E) => unknown
 			? E
 			: never
 		: never;
-
-// The animation frame API, present on browser and worker globals but not in Node or Bun's types.
-interface AnimationFrames {
-	requestAnimationFrame(fn: (now: number) => void): number;
-	cancelAnimationFrame(id: number): void;
-}
 
 /**
  * Runs a function that reads signals via `effect.get(...)` and reruns whenever
@@ -975,11 +977,25 @@ export class Effect {
 		}
 
 		const abort = new AbortController();
+		const cancel = () => abort.abort();
 		// The wakeup can already be queued when cleanup aborts, so check again before running.
 		void sleep(duration, { signal: abort.signal }).then(() => {
-			if (!abort.signal.aborted) fn();
+			if (abort.signal.aborted) return;
+			this.#release(cancel);
+			fn();
 		}, noop);
-		this.cleanup(() => abort.abort());
+		this.cleanup(cancel);
+	}
+
+	/**
+	 * Drops a cleanup that has nothing left to cancel, so a self-rearming timer or frame loop keeps
+	 * one entry per pending callback instead of one per run. Newest first: it is almost always last.
+	 * Safe mid-drain: the drain pops from the end, so every entry left is still pending.
+	 */
+	#release(dispose: Dispose) {
+		const disposers = this.#dispose;
+		const index = disposers?.lastIndexOf(dispose) ?? -1;
+		if (disposers !== undefined && index !== -1) disposers.splice(index, 1);
 	}
 
 	/** Runs `fn` on the next animation frame, unless the effect reruns or closes first. */
@@ -989,14 +1005,16 @@ export class Effect {
 			return;
 		}
 
-		const frames = globalThis as unknown as AnimationFrames;
-		let animate: number | undefined = frames.requestAnimationFrame((now) => {
-			fn(now);
+		let animate: number | undefined;
+		const cancel = () => {
+			if (animate !== undefined) globalThis.cancelAnimationFrame(animate);
+		};
+		animate = globalThis.requestAnimationFrame((now) => {
 			animate = undefined;
+			this.#release(cancel);
+			fn(now);
 		});
-		this.cleanup(() => {
-			if (animate !== undefined) frames.cancelAnimationFrame(animate);
-		});
+		this.cleanup(cancel);
 	}
 
 	/**
@@ -1054,10 +1072,7 @@ export class Effect {
 			effect.close();
 
 			// Drop our disposer from the parent so repeated run()/dispose() cycles don't pile up.
-			// Safe mid-drain too: the drain pops from the end, so every entry left is still pending.
-			const disposers = this.#dispose;
-			const index = disposers?.indexOf(dispose) ?? -1;
-			if (disposers !== undefined && index !== -1) disposers.splice(index, 1);
+			this.#release(dispose);
 		};
 	}
 
@@ -1329,7 +1344,8 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 
 	/** Returns the current derived value without subscribing. */
 	peek(): T {
-		return this.#fn(...(this.#sources.map((source) => source.peek()) as unknown as GetterValues<S>));
+		const values = this.#sources.map((source) => source.peek()) as [...GetterValues<S>];
+		return this.#fn(...values);
 	}
 
 	/** Calls `fn` with the derived value every time any source notifies. */

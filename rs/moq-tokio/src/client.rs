@@ -5,6 +5,7 @@
 //! accept side is [`crate::server`].
 
 use crate::{Addrs, Connecting, Error, Restart};
+use rustls::pki_types::CertificateDer;
 use std::future::Future;
 use url::Url;
 
@@ -14,7 +15,7 @@ use url::Url;
 /// this pairs that half with the [`quic::Config`](crate::quic::Config) a binary shares
 /// between dialing and listening, because a `Client` needs both and neither owns the
 /// other. Grouping them here is what lets a future knob land as a field rather than as
-/// another [`Client::new`] parameter.
+/// another constructor parameter.
 ///
 /// Most callers want the [`crate::connect::Config::init`] shorthand instead.
 #[derive(Clone, Debug, Default)]
@@ -25,6 +26,12 @@ pub struct Config {
 
 	/// QUIC socket and transport settings, shared with [`crate::Server`].
 	pub quic: crate::quic::Config,
+
+	/// Dial QUIC from this server's listening socket instead of binding one, so peers see
+	/// the address they reach the server at; see [`crate::quic::Dialer`]. `None` binds
+	/// [`connect.bind`](crate::connect::Config::bind), which must be unset otherwise. The client inherits
+	/// the listener's TLS provider unless explicitly set to the same handle.
+	pub dialer: Option<crate::quic::Dialer>,
 
 	/// What the client dials from in place of real sockets, for tests on `kio::clock::sim`.
 	/// `None` dials over sockets.
@@ -88,16 +95,223 @@ impl From<moq_net::setup::Token> for Credentials {
 	}
 }
 
+enum Transports {
+	Sockets {
+		quic: bool,
+		websocket: bool,
+	},
+	#[cfg(feature = "test-support")]
+	Host {
+		quic: bool,
+	},
+	#[cfg(any(test, feature = "test-support"))]
+	Network,
+}
+
+impl Transports {
+	fn dialable(self, url: &Url, client_cert: bool) -> crate::Result<()> {
+		let scheme = url.scheme();
+		// A configured certificate is never silently dropped. `http://` trusts a fingerprint
+		// fetched over plaintext and falls back to `ws://`, and `ws://`, `tcp://`, and
+		// `unix://` carry no TLS, so none can present it to an authenticated server.
+		if client_cert && matches!(scheme, "http" | "ws" | "tcp" | "unix") {
+			return Err(Error::ClientCertScheme(scheme.to_string()));
+		}
+		let (quic, websocket) = match self {
+			Self::Sockets { quic, websocket } => (quic, websocket),
+			#[cfg(any(test, feature = "test-support"))]
+			Self::Network => return Ok(()),
+			#[cfg(feature = "test-support")]
+			Self::Host { quic } => {
+				if !simulated_scheme(scheme) {
+					return Err(Error::SimScheme(scheme.to_string()));
+				}
+				return match quic {
+					true => Ok(()),
+					false => Err(Error::Undialable {
+						scheme: scheme.to_string(),
+						missing: Missing::Quic,
+					}),
+				};
+			}
+		};
+		let missing = match scheme {
+			"tcp" | "tls" => None,
+			"unix" if cfg!(unix) => None,
+			"ws" | "wss" => (!websocket).then_some(Missing::WebSocket),
+			"http" | "https" => (!quic && !websocket).then_some(Missing::QuicOrWebSocket),
+			"moqt" | "moql" => (!quic).then_some(Missing::Quic),
+			_ => Some(Missing::Transport),
+		};
+		match missing {
+			None => Ok(()),
+			Some(missing) => Err(Error::Undialable {
+				scheme: scheme.to_string(),
+				missing,
+			}),
+		}
+	}
+}
+
 impl Config {
-	/// Build the [`Client`] this config describes.
+	// A dialer replaces the socket these would pick, so neither may be quietly ignored.
+	fn checked_provider(&self) -> crate::Result<Option<crate::crypto::Provider>> {
+		if let Some(dialer) = &self.dialer {
+			if self.connect.bind.is_some() {
+				return Err(Error::DialerConflict("connect.bind"));
+			}
+			#[cfg(feature = "test-support")]
+			if self.sim.is_some() {
+				return Err(Error::DialerConflict("sim"));
+			}
+			return Ok(Some(dialer.provider(self.connect.tls.provider.as_ref())?));
+		}
+		Ok(self.connect.tls.provider.clone())
+	}
+
+	/// Check whether the configured transports can carry this URL without opening sockets
+	/// or loading certificates. [Initialization](Self::init) can still fail.
+	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
+		let provider = self.checked_provider()?.unwrap_or_else(crate::crypto::provider);
+		let quic = kuic::crypto::runs_quic(&provider);
+		if !quic && self.dialer.is_some() {
+			return Err(missing_quic_suite());
+		}
+		let quic = quic && self.dialer.as_ref().is_none_or(crate::quic::Dialer::is_running);
+		let client_cert = crate::tls::has_client_cert(&self.connect.tls);
+		#[cfg(feature = "test-support")]
+		{
+			if matches!(self.sim, Some(Sim::Host(_)))
+				|| self.dialer.as_ref().is_some_and(crate::quic::Dialer::is_simulated)
+			{
+				return Transports::Host { quic }.dialable(url, client_cert);
+			}
+			if matches!(self.sim, Some(Sim::Network(_))) {
+				return Transports::Network.dialable(url, client_cert);
+			}
+		}
+		Transports::Sockets {
+			quic,
+			websocket: self.connect.websocket.resolve().enabled,
+		}
+		.dialable(url, client_cert)
+	}
+
+	/// Build the [`Client`] this config describes, binding the QUIC socket up front.
 	pub fn init(self) -> crate::Result<Client> {
-		Client::new(self)
+		let provider = self.checked_provider()?;
+		let Config {
+			connect: mut config,
+			quic,
+			dialer,
+			#[cfg(feature = "test-support")]
+			sim,
+		} = self;
+
+		// Refuse here, where every client is built, so a caller that skipped its own check
+		// can't reach a dial that quietly ignored half of what it was given.
+		let mut deprecated = config.deprecated();
+		deprecated.extend(quic.deprecated());
+		if !deprecated.is_empty() {
+			return Err(Error::Deprecated(deprecated));
+		}
+
+		quic.validate()?;
+		config.backoff.validate()?;
+		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
+			return Err(Error::ZeroBound("connect.timeout"));
+		}
+		config.tls.provider = provider;
+
+		// Only the rustls-backed transports use this. The plaintext qmux
+		// transports must not require a rustls crypto provider.
+		let tls = config.tls.build()?;
+
+		let qmux = crate::qmux_config(&quic.resolve());
+		// A provider that can't run QUIC still dials the stream transports.
+		let provider = tls.crypto_provider().clone();
+		let runs_quic = kuic::crypto::runs_quic(&provider);
+		let quic = match (runs_quic, dialer) {
+			(true, Some(dialer)) => Some(crate::quic::Client::shared(&config, &quic, provider, dialer)?),
+			// A dialer serves only QUIC, so it is never quietly left unused.
+			(false, Some(_)) => return Err(missing_quic_suite()),
+			(runs_quic, None) => match runs_quic {
+				// Every dial goes through the network, so a bound socket would only run its
+				// driver on a real runtime beside the simulator.
+				#[cfg(feature = "test-support")]
+				_ if matches!(sim, Some(Sim::Network(_))) => None,
+				#[cfg(not(feature = "test-support"))]
+				true => Some(crate::quic::Client::new(&config, &quic, provider)?),
+				#[cfg(feature = "test-support")]
+				true => Some(match sim.clone() {
+					Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, provider, host)?,
+					_ => crate::quic::Client::new(&config, &quic, provider)?,
+				}),
+				// A simulated host reaches its network only over QUIC.
+				#[cfg(feature = "test-support")]
+				false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
+				false => None,
+			},
+		};
+
+		let versions = config.versions();
+		// Read before the struct literal below moves fields out of `config`.
+		let resolved = config.resolve();
+		let failover_delay = resolved.race;
+		let resolution_delay = resolved.resolution_delay;
+		let tls_host_name = config.tls.host_name.clone();
+		let client_cert = crate::tls::has_client_cert(&config.tls);
+		let trust = config.tls.clone();
+		let mut policy = moq_net::reconnect::Config::default();
+		policy.backoff = config.backoff.resolve();
+		policy.goaway = config.goaway.resolve();
+		policy.timeout = resolved.timeout;
+		policy.pinned = !config.tls.fingerprint.is_empty();
+
+		let mut moq = moq_net::Client::new().with_versions(versions.clone());
+		#[cfg(feature = "_relay")]
+		{
+			moq = moq.with_ietf(config.ietf);
+		}
+		#[cfg(feature = "test-support")]
+		{
+			moq = moq.with_solicit(!config.decline_solicit);
+		}
+		if let Some(implementation) = &config.implementation {
+			moq = moq.with_implementation(implementation);
+		}
+
+		Ok(Client {
+			moq,
+			peer_node: None,
+			versions,
+			credentials: Credentials::default(),
+			policy,
+			client_cert,
+			failover_delay,
+			resolution_delay,
+			websocket: config.websocket,
+			tls_host_name,
+			tls,
+			trust,
+			quic,
+			qmux,
+			#[cfg(test)]
+			dialer: None,
+			#[cfg(test)]
+			prober: None,
+			#[cfg(feature = "test-support")]
+			network: match sim {
+				Some(Sim::Network(network)) => Some(network),
+				_ => None,
+			},
+		})
 	}
 }
 
 /// Client for establishing MoQ connections over QUIC, WebTransport, or WebSocket.
 ///
-/// Create via [`crate::connect::Config::init`] or [`Client::new`].
+/// Create via [`crate::connect::Config::init`] or [`Config::init`].
 #[derive(Clone)]
 pub struct Client {
 	pub(crate) moq: moq_net::Client,
@@ -105,7 +319,7 @@ pub struct Client {
 	pub(crate) peer_node: Option<moq_net::NodeId>,
 	/// The single resolved set of protocol versions, used for credentials and moq ALPNs across
 	/// every transport (passed into the QUIC backend's `connect` and used directly for
-	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Client::new`] so the ALPN list
+	/// raw TCP/UDS qmux and WebSocket). Resolved once in [`Config::init`] so the ALPN list
 	/// can't diverge between transports.
 	pub(crate) versions: moq_net::Versions,
 	/// What each new connection presents, from [`Client::with_credentials`].
@@ -123,8 +337,10 @@ pub struct Client {
 	tls_host_name: Option<String>,
 	/// Only the TLS-based dials read this; the plaintext qmux transports have none.
 	tls: rustls::ClientConfig,
+	/// What `tls` was built from, which names the server each TLS dial verified.
+	trust: crate::tls::Connect,
 	/// `None` when the TLS config's provider can't run QUIC, so only the stream transports dial.
-	quic: Option<crate::quic::Client>,
+	pub(crate) quic: Option<crate::quic::Client>,
 	/// The settings each qmux dial starts from: the `[quic]` windows and stream count, so a
 	/// qmux session takes the same per-session numbers as a QUIC one.
 	qmux: qmux::Config,
@@ -155,102 +371,9 @@ pub(crate) type Prober = dyn Fn(crate::connect::Addr) -> std::pin::Pin<Box<dyn F
 
 impl Client {
 	/// Build a client from its config, binding the QUIC socket up front.
+	#[deprecated(note = "use `client::Config::init`")]
 	pub fn new(config: Config) -> crate::Result<Self> {
-		let Config {
-			connect: config,
-			quic,
-			#[cfg(feature = "test-support")]
-			sim,
-		} = config;
-
-		// Refuse here rather than in `init`, so a caller that skipped its own check
-		// can't reach a dial that quietly ignored half of what it was given.
-		let mut deprecated = config.deprecated();
-		deprecated.extend(quic.deprecated());
-		if !deprecated.is_empty() {
-			return Err(Error::Deprecated(deprecated));
-		}
-
-		quic.validate()?;
-		config.backoff.validate()?;
-		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
-			return Err(Error::ZeroBound("connect.timeout"));
-		}
-
-		// Only the rustls-backed transports use this. The plaintext qmux
-		// transports must not require a rustls crypto provider.
-		let tls = config.tls.build()?;
-
-		let qmux = crate::qmux_config(&quic.resolve());
-		// A provider that can't run QUIC still dials the stream transports.
-		let quic = match kuic::crypto::runs_quic(tls.crypto_provider()) {
-			// Every dial goes through the network, so a bound socket would only run its
-			// driver on a real runtime beside the simulator.
-			#[cfg(feature = "test-support")]
-			_ if matches!(sim, Some(Sim::Network(_))) => None,
-			#[cfg(not(feature = "test-support"))]
-			true => Some(crate::quic::Client::new(&config, &quic)?),
-			#[cfg(feature = "test-support")]
-			true => Some(match sim.clone() {
-				Some(Sim::Host(host)) => crate::quic::Client::simulated(&config, &quic, host)?,
-				_ => crate::quic::Client::new(&config, &quic)?,
-			}),
-			// A simulated host reaches its network only over QUIC.
-			#[cfg(feature = "test-support")]
-			false if matches!(sim, Some(Sim::Host(_))) => return Err(missing_quic_suite()),
-			false => None,
-		};
-
-		let versions = config.versions();
-		// Read before the struct literal below moves fields out of `config`.
-		let resolved = config.resolve();
-		let failover_delay = resolved.race;
-		let resolution_delay = resolved.resolution_delay;
-		let tls_host_name = config.tls.host_name.clone();
-		let client_cert = config.tls.has_client_cert();
-		let mut policy = moq_net::reconnect::Config::default();
-		policy.backoff = config.backoff.resolve();
-		policy.goaway = config.goaway.resolve();
-		policy.timeout = resolved.timeout;
-		policy.pinned = !config.tls.fingerprint.is_empty();
-
-		let mut moq = moq_net::Client::new().with_versions(versions.clone());
-		#[cfg(feature = "_relay")]
-		{
-			moq = moq.with_ietf(config.ietf);
-		}
-		#[cfg(feature = "test-support")]
-		{
-			moq = moq.with_solicit(!config.decline_solicit);
-		}
-		if let Some(implementation) = &config.implementation {
-			moq = moq.with_implementation(implementation);
-		}
-
-		Ok(Self {
-			moq,
-			peer_node: None,
-			versions,
-			credentials: Credentials::default(),
-			policy,
-			client_cert,
-			failover_delay,
-			resolution_delay,
-			websocket: config.websocket,
-			tls_host_name,
-			tls,
-			quic,
-			qmux,
-			#[cfg(test)]
-			dialer: None,
-			#[cfg(test)]
-			prober: None,
-			#[cfg(feature = "test-support")]
-			network: match sim {
-				Some(Sim::Network(network)) => Some(network),
-				_ => None,
-			},
-		})
+		config.init()
 	}
 
 	/// Publish the given origin to every session this client opens.
@@ -312,6 +435,20 @@ impl Client {
 		self
 	}
 
+	/// Run congestion control on every QUIC connection this client dials with `congestion`, in
+	/// place of the `[quic] congestion_control` it was built with.
+	///
+	/// Each clone keeps its own choice. Every dial of this client starts on it from its first
+	/// packet: each Happy Eyeballs attempt, each redial, and each dial a GOAWAY sends it on.
+	/// Does nothing to qmux dials (WebSocket, `tcp://`, `tls://`, `unix://`), which have no
+	/// congestion control of their own.
+	pub fn with_congestion(mut self, congestion: crate::quic::CongestionControl) -> Self {
+		if let Some(quic) = &mut self.quic {
+			quic.transport.congestion = congestion.into();
+		}
+		self
+	}
+
 	/// Override whether this client redials after a session drop.
 	///
 	/// Defaults to true. Each clone can choose its own reconnect policy.
@@ -342,42 +479,30 @@ impl Client {
 		Connecting::new(self.clone(), addrs.into())
 	}
 
-	/// Whether this client has a transport that can ever dial `url`, decided from its scheme
-	/// and the backends and certificate it was built with, not from a failed dial.
-	pub(crate) fn reaches(&self, url: &Url) -> bool {
+	/// Whether this client can ever dial `url`, decided from its scheme and the transports
+	/// and certificate it was built with, not from a failed dial.
+	///
+	/// [`Self::connect`] fails an attempt with the same error, which never succeeds on retry.
+	/// Check a configured peer here to refuse it up front rather than redial it forever.
+	pub fn dialable(&self, url: &Url) -> crate::Result<()> {
+		let quic = self.quic.as_ref().is_some_and(|quic| !quic.is_closed());
+		#[cfg(feature = "test-support")]
+		if self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
+			return Transports::Host { quic }.dialable(url, self.client_cert);
+		}
 		#[cfg(test)]
 		if self.dialer.is_some() {
-			return true;
+			return Transports::Network.dialable(url, self.client_cert);
 		}
 		#[cfg(feature = "test-support")]
 		if self.network.is_some() {
-			return true;
+			return Transports::Network.dialable(url, self.client_cert);
 		}
-		let scheme = url.scheme();
-		if self.client_cert && matches!(scheme, "http" | "ws" | "tcp" | "unix") {
-			return false;
+		Transports::Sockets {
+			quic,
+			websocket: self.websocket.resolve().enabled,
 		}
-		// An explicitly closed QUIC endpoint cannot open another socket.
-		let quic = self.quic.as_ref().is_some_and(|quic| !quic.is_closed());
-		#[cfg(feature = "test-support")]
-		if self.simulated() {
-			return quic && simulated_scheme(scheme);
-		}
-		let websocket = self.websocket.resolve().enabled;
-		match scheme {
-			"tcp" | "tls" => true,
-			"unix" => cfg!(unix),
-			"ws" | "wss" => websocket,
-			"http" | "https" => quic || websocket,
-			"moqt" | "moql" => quic,
-			_ => false,
-		}
-	}
-
-	/// Whether QUIC binds on a simulated host, where no other transport can dial.
-	#[cfg(feature = "test-support")]
-	fn simulated(&self) -> bool {
-		self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated)
+		.dialable(url, self.client_cert)
 	}
 
 	/// The QUIC endpoint, or why there is none.
@@ -392,22 +517,30 @@ impl Client {
 		Ok(())
 	}
 
-	/// Close every QUIC connection this client dialed, once each peer has been sent the
-	/// close.
+	/// Close every QUIC connection this client dialed now; await the returned future to wait
+	/// until each peer has been sent the close.
 	///
-	/// Clones share ownership of their endpoints, so this closes theirs too, including
-	/// fresh sockets opened after failed dials. Dropping the connections
+	/// The close is issued by this call, not on the future's first poll, so it is each
+	/// connection's first close even when a dropped session's own close would otherwise run
+	/// before the future is polled.
+	///
+	/// Clones share their dials, so this closes theirs too, including fresh sockets
+	/// opened after failed dials. A [`Dialer`](crate::quic::Dialer) leaves the server's
+	/// listener and connections from other clients open. Dropping the connections
 	/// only queues the close, which nothing sends once the runtime stops: a process
 	/// that exits without this leaves each peer waiting out its idle timeout.
 	///
 	/// This closes at once, discarding stream data the peer has not acknowledged yet.
 	/// Call [`Connection::close`](crate::Connection::close) on each connection first to deliver it.
 	///
-	/// Only the QUIC endpoint is closed. WebSocket, TCP, and UDS sessions end when their
+	/// Only QUIC is closed. WebSocket, TCP, and UDS sessions end when their
 	/// [`Connection`](crate::Connection) is dropped (the kernel closes the socket on exit).
-	pub async fn close(self) {
-		if let Some(quic) = self.quic {
-			quic.close().await;
+	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
+		let quic = self.quic.map(crate::quic::Client::close);
+		async move {
+			if let Some(quic) = quic {
+				quic.await;
+			}
 		}
 	}
 
@@ -423,45 +556,38 @@ impl Client {
 		&self,
 		attempt: moq_net::reconnect::Attempt<crate::connect::Addr>,
 	) -> crate::Result<Dialed> {
-		let (addr, client) = self.attempt(&attempt);
-		// A configured certificate is never silently dropped. `http://` trusts a fingerprint
-		// fetched over plaintext and falls back to `ws://`, and `ws://`, `tcp://`, and
-		// `unix://` carry no TLS, so none can present it to an authenticated server.
-		if self.client_cert && matches!(addr.url().scheme(), "http" | "ws" | "tcp" | "unix") {
-			return Err(Error::ClientCertScheme(addr.url().scheme().to_string()));
-		}
-		#[cfg(feature = "test-support")]
-		if self.simulated() && !simulated_scheme(addr.url().scheme()) {
-			return Err(Error::SimScheme(addr.url().scheme().to_string()));
-		}
+		let (addr, moq) = self.attempt(&attempt);
+		// The walk already skips such an address; failing here names the cause rather than
+		// whichever backend tripped first, and lets `Error::retry` answer that it never works.
+		self.dialable(addr.url())?;
 		#[cfg(test)]
 		if let Some(dialer) = &self.dialer {
-			return dialer(addr, client.moq.clone()).await;
+			return dialer(addr, moq).await;
 		}
 		#[cfg(feature = "test-support")]
 		if let Some(network) = &self.network {
 			let link = network.dial(addr.url().clone(), self.versions.clone()).await?;
-			// As a socket dial does, so a SETUP that carries the target carries this one.
-			let moq = client.moq.clone().with_url(addr.url().clone());
 			let (session, driver) = moq.connect(moq_net::clock::Instant::now(), link).await?;
 			crate::runtime::Spawner::current().spawn(moq_net::clock::run(driver));
 			// What the link stands in for: a session the relay labels as QUIC.
-			return Ok(Dialed::new(session, crate::Transport::Quic));
+			return Ok(Dialed::new(session, crate::Transport::Quic, None));
 		}
 
 		// Each compiled backend adds state to this dispatch future. Keep it off the
 		// caller's stack so all-feature builds remain safe on standard 2 MiB threads.
-		let dialed = Box::pin(client.connect_inner(addr)).await?;
-		tracing::info!(version = %dialed.session.version(), transport = %dialed.transport, "connected");
+		let dialed = Box::pin(self.connect_inner(&moq, addr)).await?;
+		tracing::info!(version = %dialed.session.version(), transport = %dialed.info.transport, "connected");
 		Ok(dialed)
 	}
 
-	/// The address an attempt dials, and this client presenting the attempt's credential.
-	fn attempt(&self, attempt: &moq_net::reconnect::Attempt<crate::connect::Addr>) -> (crate::connect::Addr, Self) {
-		let mut client = self.clone();
-		client.moq = attempt.client(&self.moq);
-		let url = client.moq.url().expect("an attempt sets the URL").clone();
-		(attempt.target().with_url(url), client)
+	/// The address an attempt dials, and the MoQ client presenting the attempt's URL and credential.
+	fn attempt(
+		&self,
+		attempt: &moq_net::reconnect::Attempt<crate::connect::Addr>,
+	) -> (crate::connect::Addr, moq_net::Client) {
+		let moq = attempt.client(&self.moq);
+		let url = moq.url().expect("an attempt sets the URL").clone();
+		(attempt.target().with_url(url), moq)
 	}
 
 	/// Whether a session dialed at `url` over `transport` sits on the WebSocket fallback of
@@ -480,28 +606,29 @@ impl Client {
 		&self,
 		attempt: moq_net::reconnect::Attempt<crate::connect::Addr>,
 	) -> crate::Result<std::pin::Pin<Box<crate::connection::Handshake>>> {
-		let (addr, client) = self.attempt(&attempt);
-		let url = addr.url().clone();
-		let transport = quic_transport(&url);
-		let moq = client.moq.clone().with_url(url);
+		let (addr, moq) = self.attempt(&attempt);
+		let transport = quic_transport(addr.url());
 		#[cfg(test)]
 		if let Some(prober) = &self.prober {
 			let session = prober(addr).await?;
 			return Ok(Box::pin(async move {
-				Ok(Dialed::new(connect_session(&moq, session).await?, transport))
+				Ok(Dialed::new(connect_session(&moq, session).await?, transport, None))
 			}));
 		}
-		let session = self.quic()?.connect(&client.tls, addr, &client.versions).await?;
+		let reached = self.quic()?.connect(&self.tls, addr, &self.versions).await?;
+		let identity = self.identity(reached.chain);
 		Ok(Box::pin(async move {
-			Ok(Dialed::new(connect_session(&moq, session).await?, transport))
+			Ok(
+				Dialed::new(connect_session(&moq, reached.session).await?, transport, identity)
+					.with_watch(reached.watch),
+			)
 		}))
 	}
 
-	async fn connect_inner(&self, addr: crate::connect::Addr) -> crate::Result<Dialed> {
+	/// Dial `addr` with `moq`, which already carries the attempt's URL: each session's transport
+	/// says whether its own request URI carries the target or the SETUP has to.
+	async fn connect_inner(&self, moq: &moq_net::Client, addr: crate::connect::Addr) -> crate::Result<Dialed> {
 		let url = addr.url().clone();
-		// Each session's transport says whether its own request URI carries the target or
-		// the SETUP has to, so every dial below shares this builder.
-		let moq = self.moq.clone().with_url(url.clone());
 
 		// Plain TCP (qmux, no TLS). Explicit opt-in scheme; never raced against
 		// QUIC, which can't speak it. Use only on a trusted network.
@@ -514,8 +641,8 @@ impl Client {
 				self.resolution_delay,
 			)
 			.await?;
-			let session = connect_session(&moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Tcp));
+			let session = connect_session(moq, session).await?;
+			return Ok(Dialed::new(session, crate::Transport::Tcp, None));
 		}
 
 		// Qmux over TLS over TCP, for links that need neither QUIC nor a WebSocket.
@@ -530,8 +657,10 @@ impl Client {
 				self.resolution_delay,
 			)
 			.await?;
-			let session = connect_session(&moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Tls));
+			let reached = Reached::from(session);
+			let identity = self.identity(reached.chain);
+			let session = connect_session(moq, reached.session).await?;
+			return Ok(Dialed::new(session, crate::Transport::Tls, identity));
 		}
 
 		// Unix domain socket (qmux, no TLS). Same-host only; the server can
@@ -539,15 +668,15 @@ impl Client {
 		#[cfg(unix)]
 		if url.scheme() == "unix" {
 			let session = crate::unix::connect(url, &self.versions.alpns(), &self.qmux).await?;
-			let session = connect_session(&moq, session).await?;
-			return Ok(Dialed::new(session, crate::Transport::Unix));
+			let session = connect_session(moq, session).await?;
+			return Ok(Dialed::new(session, crate::Transport::Unix, None));
 		}
 
 		// A WebSocket URL names its transport. No QUIC backend can dial it, so there is
 		// nothing to race and the fallback's answer is the connect's verdict. Without a QUIC
 		// endpoint the same holds for an HTTP URL, which skips QUIC's head start.
 		if matches!(url.scheme(), "ws" | "wss") || (self.quic.is_none() && matches!(url.scheme(), "http" | "https")) {
-			return self.connect_websocket(&moq, addr).await;
+			return self.connect_websocket(moq, addr).await;
 		}
 
 		let quic_addr = addr.clone();
@@ -560,18 +689,19 @@ impl Client {
 
 		// A simulated host has no TCP for the fallback to race.
 		if !self.quic.as_ref().is_some_and(crate::quic::Client::is_simulated) {
-			return self.race_moq_connect(&moq, addr, quic_handle).await;
+			return self.race_moq_connect(moq, addr, quic_handle).await;
 		}
 
-		let session = quic_handle.await?;
-		let session = connect_session(&moq, session).await?;
-		Ok(Dialed::new(session, quic_transport(&url)))
+		let reached = quic_handle.await?;
+		let identity = self.identity(reached.chain);
+		let session = connect_session(moq, reached.session).await?;
+		Ok(Dialed::new(session, quic_transport(&url), identity).with_watch(reached.watch))
 	}
 
 	/// Connect over WebSocket alone.
 	async fn connect_websocket(&self, moq: &moq_net::Client, addr: crate::connect::Addr) -> crate::Result<Dialed> {
 		let alpns = self.versions.alpns();
-		let session = crate::websocket::connect(
+		let reached = crate::websocket::connect(
 			&self.websocket,
 			&self.tls,
 			self.tls_host_name.as_deref(),
@@ -580,8 +710,9 @@ impl Client {
 			&self.qmux,
 		)
 		.await?;
-		let session = connect_session(moq, session).await?;
-		Ok(Dialed::new(session, crate::Transport::WebSocket))
+		let identity = self.identity(reached.chain);
+		let session = connect_session(moq, reached.session).await?;
+		Ok(Dialed::new(session, crate::Transport::WebSocket, identity))
 	}
 
 	/// Race the QUIC dial against the WebSocket fallback, handshaking whichever wins.
@@ -593,7 +724,7 @@ impl Client {
 		quic: Q,
 	) -> crate::Result<Dialed>
 	where
-		Q: Future<Output = crate::Result<S>>,
+		Q: Future<Output = crate::Result<Reached<S>>>,
 		S: moq_net::transport::poll::Boxable,
 	{
 		let url = addr.url().clone();
@@ -616,13 +747,26 @@ impl Client {
 			.map(|res| res.map_err(Error::from))
 		};
 
-		match race_transport_connect(&url, quic, websocket).await? {
-			TransportRace::Quic(quic) => Ok(Dialed::new(connect_session(moq, quic).await?, transport)),
-			TransportRace::WebSocket(session) => {
-				let session = connect_session(moq, session).await?;
-				Ok(Dialed::new(session, crate::Transport::WebSocket))
-			}
-		}
+		let (session, transport, chain, watch) = match race_transport_connect(&url, quic, websocket).await? {
+			TransportRace::Quic(quic) => (
+				connect_session(moq, quic.session).await?,
+				transport,
+				quic.chain,
+				quic.watch,
+			),
+			TransportRace::WebSocket(websocket) => (
+				connect_session(moq, websocket.session).await?,
+				crate::Transport::WebSocket,
+				websocket.chain,
+				None,
+			),
+		};
+		Ok(Dialed::new(session, transport, self.identity(chain)).with_watch(watch))
+	}
+
+	/// The server a TLS dial reached, from the `chain` its handshake verified.
+	fn identity(&self, chain: Option<Vec<CertificateDer<'static>>>) -> Option<crate::tls::PeerIdentity> {
+		self.trust.peer(chain?)
 	}
 }
 
@@ -630,6 +774,33 @@ impl Client {
 fn missing_quic_suite() -> Error {
 	let missing = crate::quic::driver::ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
 	crate::quic::Error::Config(missing).into()
+}
+
+/// What a [`Client`] lacks to dial a scheme, in [`Error::Undialable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Missing {
+	/// No transport carries the scheme: dial `https://`, `http://`, `moqt://`, `moql://`,
+	/// `wss://`, `ws://`, `tls://`, `tcp://`, or, on Unix, `unix://`.
+	Transport,
+	/// Only QUIC carries it, and this client has no QUIC endpoint: its crypto provider can't
+	/// run QUIC, or [`Client::close`] closed it.
+	Quic,
+	/// Only WebSocket carries it, and `connect.websocket.enabled` turned WebSocket off.
+	WebSocket,
+	/// QUIC or WebSocket carries it, and this client has neither.
+	QuicOrWebSocket,
+}
+
+impl std::fmt::Display for Missing {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(match self {
+			Self::Transport => "no transport carries it",
+			Self::Quic => "it needs QUIC, and this client has no QUIC endpoint",
+			Self::WebSocket => "it needs WebSocket, which connect.websocket.enabled turned off",
+			Self::QuicOrWebSocket => "it needs QUIC or WebSocket, and this client has neither",
+		})
+	}
 }
 
 /// What a QUIC dial to `url` runs on: WebTransport for `https://` (and the `http://`
@@ -644,13 +815,59 @@ fn quic_transport(url: &Url) -> crate::Transport {
 /// A session [`Client::dial`] brought up.
 pub(crate) struct Dialed {
 	pub session: moq_net::Session,
-	/// What `session` runs on.
+	pub info: DialInfo,
+}
+
+/// Properties that must switch together when the serving session changes.
+#[derive(Clone)]
+pub(crate) struct DialInfo {
+	pub watch: Option<crate::quic::driver::connection::Watch>,
+	/// What the session runs on.
 	pub transport: crate::Transport,
+	/// The server its TLS handshake verified against the configured trust.
+	pub identity: Option<crate::tls::PeerIdentity>,
 }
 
 impl Dialed {
-	fn new(session: moq_net::Session, transport: crate::Transport) -> Self {
-		Self { session, transport }
+	pub(crate) fn new(
+		session: moq_net::Session,
+		transport: crate::Transport,
+		identity: Option<crate::tls::PeerIdentity>,
+	) -> Self {
+		Self {
+			session,
+			info: DialInfo {
+				transport,
+				identity,
+				watch: None,
+			},
+		}
+	}
+
+	fn with_watch(mut self, watch: Option<crate::quic::driver::connection::Watch>) -> Self {
+		self.info.watch = watch;
+		self
+	}
+}
+
+/// A transport a dial brought up, and the server certificate chain its TLS handshake
+/// verified against the configured trust.
+pub(crate) struct Reached<S> {
+	pub session: S,
+	pub watch: Option<crate::quic::driver::connection::Watch>,
+	/// `None` off TLS, or when something other than the configured trust, such as an
+	/// `http://` fingerprint fetched over plaintext, verified the chain.
+	pub chain: Option<Vec<CertificateDer<'static>>>,
+}
+
+impl From<qmux::Session> for Reached<qmux::Session> {
+	fn from(session: qmux::Session) -> Self {
+		let chain = session.peer_certificates().map(<[_]>::to_vec);
+		Self {
+			session,
+			chain,
+			watch: None,
+		}
 	}
 }
 
@@ -667,55 +884,45 @@ where
 	Q: Future<Output = crate::Result<QT>>,
 	W: Future<Output = Option<crate::Result<WT>>>,
 {
+	let quic = async {
+		quic.await
+			.inspect(|_| crate::websocket::forget(url))
+			.inspect_err(|err| tracing::warn!(%err, "QUIC connection failed"))
+	};
+	let websocket = async {
+		let res = websocket.await?;
+		Some(res.inspect_err(|err| tracing::warn!(%err, "WebSocket connection failed")))
+	};
 	tokio::pin!(quic);
 	tokio::pin!(websocket);
 
-	let mut quic_err = None;
-	let mut websocket_err = None;
-	let mut quic_done = false;
-	let mut websocket_done = false;
-
-	loop {
-		tokio::select! {
-			res = &mut quic, if !quic_done => {
-				match res {
-					Ok(session) => {
-						crate::websocket::forget(url);
-						return Ok(TransportRace::Quic(session));
-					}
-					Err(err) => {
-						tracing::warn!(%err, "QUIC connection failed");
-						quic_err = Some(err);
-						quic_done = true;
-					}
-				}
-			}
-			res = &mut websocket, if !websocket_done => {
-				match res {
-					Some(Ok(session)) => return Ok(TransportRace::WebSocket(session)),
-					Some(Err(err)) => {
-						tracing::warn!(%err, "WebSocket connection failed");
-						websocket_err = Some(err);
-						websocket_done = true;
-					}
-					None => {
-						websocket_done = true;
-					}
-				}
-			}
-			else => break,
+	// Until one arm finishes, either may win; once one loses, the other decides.
+	let websocket_err = tokio::select! {
+		res = &mut quic => {
+			let quic_err = match res {
+				Ok(session) => return Ok(TransportRace::Quic(session)),
+				Err(err) => err,
+			};
+			return match websocket.await {
+				Some(Ok(session)) => Ok(TransportRace::WebSocket(session)),
+				Some(Err(err)) => Err(race_error(quic_err, err)),
+				None => Err(quic_err),
+			};
 		}
+		res = &mut websocket => match res {
+			Some(Ok(session)) => return Ok(TransportRace::WebSocket(session)),
+			res => res.and_then(Result::err),
+		},
+	};
 
-		if quic_done && websocket_done {
-			break;
-		}
-	}
-
-	match (quic_err, websocket_err) {
-		(Some(quic), Some(websocket)) => Err(race_error(quic, websocket)),
-		(Some(err), None) | (None, Some(err)) => Err(err),
-		(None, None) => Err(Error::ConnectFailed),
-	}
+	let quic_err = match quic.await {
+		Ok(session) => return Ok(TransportRace::Quic(session)),
+		Err(err) => err,
+	};
+	Err(match websocket_err {
+		Some(websocket_err) => race_error(quic_err, websocket_err),
+		None => quic_err,
+	})
 }
 
 /// Whether a client on a simulated host can dial `scheme`: only QUIC's, without the `http://`
@@ -799,8 +1006,77 @@ mod tests {
 				matches!(scheme, "http" | "ws" | "tcp" | "unix"),
 				"{scheme}: {err}"
 			);
+			let retry = if refused {
+				moq_net::Retry::Never
+			} else {
+				moq_net::Retry::Same
+			};
+			assert_eq!(err.retry(), retry, "{scheme}: {err}");
 		}
 		assert_eq!(*dialed.lock().unwrap(), ["https", "wss", "moqt", "moql", "tls"]);
+	}
+
+	/// A URL none of the client's transports dials fails before any backend runs, naming the
+	/// scheme and what the client lacks, and never works.
+	#[tokio::test]
+	async fn an_undialable_url_never_works() {
+		let mut config = Config::default();
+		config.connect.websocket.enabled = Some(false);
+		let client = config.clone().init().unwrap().with_reconnect(false);
+		for (url, missing) in [
+			("wss://relay.invalid/", Missing::WebSocket),
+			("ws://relay.invalid/", Missing::WebSocket),
+			("ftp://relay.invalid/", Missing::Transport),
+			("iroh://relay.invalid/", Missing::Transport),
+		] {
+			let url: Url = url.parse().unwrap();
+			let scheme = url.scheme().to_string();
+			let want = Error::Undialable {
+				scheme: scheme.clone(),
+				missing,
+			};
+			for result in [config.dialable(&url), client.dialable(&url)] {
+				assert_eq!(result.map_err(|err| err.to_string()), Err(want.to_string()));
+			}
+			let Err(err) = client.connect(url.clone()).await else {
+				panic!("{url} connected");
+			};
+			assert!(
+				matches!(&err, Error::Undialable { scheme: s, missing: m } if *s == scheme && *m == missing),
+				"{url}: {err}"
+			);
+			assert!(err.to_string().contains(&format!("{scheme}://")), "{err}");
+			assert_eq!(err.retry(), moq_net::Retry::Never, "{url}: {err}");
+		}
+		// Every scheme a transport carries stays dialable.
+		let config = Config::default();
+		let client = config.clone().init().unwrap();
+		for scheme in ["http", "https", "moqt", "moql", "ws", "wss", "tcp", "tls"] {
+			let url: Url = format!("{scheme}://relay.invalid/").parse().unwrap();
+			assert!(config.dialable(&url).is_ok(), "{url}");
+			assert!(client.dialable(&url).is_ok(), "{url}");
+		}
+		#[cfg(unix)]
+		assert!(client.dialable(&"unix:///tmp/moq.sock".parse().unwrap()).is_ok());
+	}
+
+	/// A client with neither QUIC nor WebSocket names both for an HTTP URL.
+	#[tokio::test]
+	async fn a_closed_quic_endpoint_without_websocket_dials_no_http() {
+		let mut config = crate::connect::Config::default();
+		config.websocket.enabled = Some(false);
+		let client = config.init(Default::default()).unwrap();
+		client.clone().close().await;
+		for (url, missing) in [
+			("https://relay.invalid/", Missing::QuicOrWebSocket),
+			("moqt://relay.invalid/", Missing::Quic),
+		] {
+			let err = client.dialable(&url.parse().unwrap()).unwrap_err();
+			assert!(
+				matches!(err, Error::Undialable { missing: m, .. } if m == missing),
+				"{url}: {err}"
+			);
+		}
 	}
 
 	#[tokio::test]
@@ -829,13 +1105,13 @@ mod tests {
 		let peer = server.local_addr().unwrap();
 		let origin = crate::origin::spawn();
 		let server_origin = origin.clone();
-		let accepted = tokio::spawn(async move {
+		let accepted = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.unwrap();
 			assert_eq!(request.path(), "/room");
 			assert_eq!(request.query(), Some("jwt=secret"));
 			let session = request.with_publisher(&server_origin).ok().await.unwrap();
 			(server, session)
-		});
+		}));
 		let mut config = crate::connect::Config::default();
 		config.tls.insecure = Some(true);
 		let client = config
@@ -867,6 +1143,7 @@ mod tests {
 		let result = connection.closed().await;
 		if pinned {
 			assert!(matches!(result, Err(crate::Error::PinnedRedirect)));
+			assert_eq!(result.unwrap_err().retry(), moq_net::Retry::Never);
 		} else {
 			assert!(result.is_ok());
 		}
@@ -1213,7 +1490,7 @@ tls.insecure = true
 
 		let listener = tokio::net::TcpListener::bind("[::]:0").await.unwrap();
 		let ws_port = listener.local_addr().unwrap().port();
-		let forbid = tokio::spawn(async move {
+		let forbid = tokio::spawn(crate::runtime::boxed(async move {
 			let (mut stream, _) = listener.accept().await?;
 			let mut buf = [0; 1024];
 			let _ = stream.read(&mut buf).await?;
@@ -1221,7 +1498,7 @@ tls.insecure = true
 				.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 				.await?;
 			Ok::<_, std::io::Error>(())
-		});
+		}));
 
 		let mut listen = crate::listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
@@ -1231,14 +1508,14 @@ tls.insecure = true
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let quic_port = server.local_addr().unwrap().port();
 		let origin = crate::origin::spawn();
-		let accepted = tokio::spawn(async move {
+		let accepted = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.expect("no incoming connection");
 			request
 				.with_publisher(&origin)
 				.ok()
 				.await
 				.map(|session| (server, session))
-		});
+		}));
 
 		let mut config = crate::connect::Config::default();
 		config.tls.insecure = Some(true);
@@ -1266,7 +1543,7 @@ tls.insecure = true
 		.expect("client connect timed out")
 		.expect("a fallback refused on auth must not end a connect whose QUIC arm succeeds");
 
-		assert_eq!(dialed.transport, crate::Transport::WebTransport);
+		assert_eq!(dialed.info.transport, crate::Transport::WebTransport);
 		drop(dialed);
 		accepted.await.unwrap().expect("server handshake failed");
 	}
@@ -1298,10 +1575,10 @@ tls.insecure = true
 			.expect("failed to bind WebSocket listener");
 		let ws_port = ws_listener.local_addr().expect("failed to get ws addr").port();
 		let (connected, quic_connected) = tokio::sync::oneshot::channel();
-		let websocket_handle = tokio::spawn(async move {
+		let websocket_handle = tokio::spawn(crate::runtime::boxed(async move {
 			quic_connected.await.expect("QUIC connected");
 			ws_listener.accept().await
-		});
+		}));
 
 		let mut server_config = crate::listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
@@ -1327,7 +1604,7 @@ tls.insecure = true
 		// Keep this aligned with the newest default Lite version, as in tests/integration/broadcast.rs.
 		let expected_version: moq_net::Version = "moq-lite-07".parse().expect("invalid version");
 
-		let server_handle = tokio::spawn(async move {
+		let server_handle = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.expect("no incoming connection");
 			assert_eq!(
 				request.transport(),
@@ -1340,7 +1617,7 @@ tls.insecure = true
 			let _track = track;
 			let _ = session.closed().await;
 			Ok::<_, anyhow::Error>(())
-		});
+		}));
 
 		let client = client.with_subscriber(sub_origin);
 		let dialer = client.clone();

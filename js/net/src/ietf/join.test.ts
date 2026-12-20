@@ -411,10 +411,9 @@ test("a whole group for a headed sequence is refused, with its head", async () =
 	await accept(fetching);
 
 	await subscriber.handleFetch(await head(fetch.requestId, ["h0", "h1"]));
-	await subscriber.handleGroup(...liveStream(GROUP, 0, ["w0"]));
-
 	const group = await consumer.ordered().nextGroup();
 	expect(group?.start).toBe(GROUP);
+	await subscriber.handleGroup(...liveStream(GROUP, 0, ["w0"]));
 	expect(await group?.closed).toBeInstanceOf(Error);
 });
 
@@ -424,9 +423,9 @@ test("a head that does not meet its tail is refused", async () => {
 
 	await subscriber.handleFetch(await head(fetch.requestId, ["h0", "h1"]));
 	// Object 2 is missing.
-	await subscriber.handleGroup(...liveStream(GROUP, 3, ["t3"]));
-
 	const group = await consumer.ordered().nextGroup();
+	expect(group?.start).toBe(GROUP);
+	await subscriber.handleGroup(...liveStream(GROUP, 3, ["t3"]));
 	expect(await group?.closed).toBeInstanceOf(Error);
 });
 
@@ -467,8 +466,9 @@ test("a head that repeats an Object ID is dropped", async () => {
 
 	await subscriber.handleFetch(await deltaHead(fetch.requestId, ["h0", "h0"], 0));
 
-	const group = await consumer.ordered().nextGroup();
-	expect(await group?.closed).toBeInstanceOf(Error);
+	expect(consumer.tryRecvGroup()).toBeUndefined();
+	await subscriber.handleGroup(...liveStream(GROUP + 1n, 0, ["next"]));
+	expect(await frames(await consumer.recvGroup())).toEqual(["next"]);
 });
 
 test("a tail that is only an End of Group finishes the head", async () => {
@@ -505,8 +505,9 @@ test("a joining FETCH spanning another group drops the head", async () => {
 	});
 	await subscriber.handleFetch(new Reader(undefined, bytes, VERSION));
 
-	const group = await consumer.ordered().nextGroup();
-	expect(await group?.closed).toBeInstanceOf(Error);
+	expect(consumer.tryRecvGroup()).toBeUndefined();
+	await subscriber.handleGroup(...liveStream(GROUP + 1n, 0, ["next"]));
+	expect(await frames(await consumer.recvGroup())).toEqual(["next"]);
 });
 
 // Drafts 20 and 22 fill the current group; only draft 18 sends a joining FETCH.
@@ -624,11 +625,11 @@ async function publishing(version: IetfVersion) {
 	// Written once, before anyone subscribed, and left open: only the head can deliver it.
 	const catalog = defined(broadcast.createTrack("catalog.json", { timescale: Timescale.MILLI }));
 	hooks.appendNext(catalog).writeFrame(textFrame("catalog", Timestamp.fromMillis(0)));
-	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const group = hooks.appendNext(video);
 	// Frame 0 at the group's key 0, which names it.
 	group.writeFrame(textFrame("v0", Timestamp.fromMillis(0)));
-	group.writeFrame(textFrame("v1"));
+	group.writeFrame(textFrame("v1", Timestamp.fromMillis(10)));
 
 	const sent = jest.spyOn(Fetch.prototype, "encode");
 	onTestFinished(() => sent.mockRestore());
@@ -636,6 +637,19 @@ async function publishing(version: IetfVersion) {
 }
 
 for (const version of VERSIONS) {
+	test(`${versionName(version)}: a late join reads a finished group with GROUP_FIN and an empty frame`, async () => {
+		const { remote, group } = await publishing(version);
+		group.writeFrame(textFrame("", Timestamp.fromMillis(10)));
+		group.finishAt(10n);
+		const video = remote.track("video").subscribe({
+			ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }],
+		});
+		const received = await video.recvGroup();
+		expect(await frames(received)).toEqual(["v0", "v1", ""]);
+		expect(received?.end).toBe(10n);
+		video.close();
+	});
+
 	test(`${versionName(version)}: a late JS subscriber gets a JS publisher's current groups from object 0`, async () => {
 		const { remote, group, sent } = await publishing(version);
 		const catalogGroup = await remote.track("catalog.json").subscribe().recvGroup();
@@ -644,7 +658,7 @@ for (const version of VERSIONS) {
 
 		const videoGroup = await remote.track("video").subscribe().recvGroup();
 		expect(videoGroup?.start).toBe(0n);
-		group.writeFrame(textFrame("v2"));
+		group.writeFrame(textFrame("v2", Timestamp.fromMillis(20)));
 		group.finish();
 		expect(await frames(videoGroup)).toEqual(["v0", "v1", "v2"]);
 		// Draft 18 sends a joining FETCH per track; drafts 20 and 22 request a fill.

@@ -33,6 +33,9 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sig
 toml = { workspace = true }
 
 [dev-dependencies]
+# A real WebRTC session through the shaper (tests/webrtc.rs), on rind's crypto.
+rind-str0m = { workspace = true }
+str0m = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 workspace-hack = { path = "../workspace-hack" }
 

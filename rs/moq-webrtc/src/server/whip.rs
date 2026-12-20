@@ -114,8 +114,9 @@ pub struct Request<'a> {
 	/// A live cap on the media the publisher sends, or `None` (the default) to never cap it.
 	///
 	/// [`accept`] steers the encoder under it with TIAS and REMB and closes a session that runs
-	/// past the cap plus its burst. Clones share the cap, so every session handed a clone is
-	/// capped at it, each on its own.
+	/// past the cap plus its burst. This counts authenticated RTP payload even for
+	/// incomplete frames, excluding padding and redundant RTX probes. Clones
+	/// share the cap, with independent credit for each session.
 	pub rate: Option<moq_net::bandwidth::Limit>,
 }
 
@@ -166,7 +167,7 @@ impl<'a> Request<'a> {
 /// starts uncapped steers only through REMB, and raising or lifting a starting cap frees the
 /// publisher only as far as that TIAS allows.
 ///
-/// A peer that ends the session with a `DELETE` leaves its finished broadcast up for the
+/// A peer that ends the session with a `DELETE` or DTLS close_notify leaves its finished broadcast up for the
 /// ingest's [linger](moq_mux::Ingest::linger).
 pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let Request {
@@ -176,7 +177,11 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		ingest,
 		rate,
 	} = request;
-	let (offer, refused) = sdp::parse_offer(offer, sdp::Lines::Every)?;
+	let sdp::Offer {
+		sdp: offer,
+		refused,
+		password,
+	} = sdp::parse_offer(offer, sdp::Lines::Every)?;
 
 	// Create the broadcast hidden up front, so an out-of-scope offer is refused before
 	// any mux work. It announces only once negotiation succeeds (below).
@@ -189,7 +194,9 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// and a guard the session task holds for its lifetime (unregisters on exit).
 	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register();
+	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config()
+		.enable_raw_packets(raw_packets)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
 	for addr in mux.candidates() {
@@ -208,8 +215,10 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let identity = route.identity();
 
 	let resource_id = sdp::new_resource_id();
-	let socket = crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?;
-	let mut session = session::Session::ingest(rtc, socket, sink)?;
+	let socket =
+		crate::ice::Socket::new(mux.socket(), mux.candidates().to_vec(), inbound)?.with_stats(publisher.stats());
+	let mut session = session::Session::ingest(rtc, socket, sink, raw_packets)?;
+	session.set_peer_password(password);
 	let mut cap = None;
 	if let Some(mut rate) = rate {
 		cap = rate.get();
@@ -272,6 +281,7 @@ mod tests {
 	/// a description str0m still parses, and an uncapped one carries no bandwidth line.
 	#[tokio::test]
 	async fn a_capped_answer_carries_tias() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();
@@ -294,6 +304,7 @@ mod tests {
 	/// forward another public port to the bound one; a port of 0 takes the bound port.
 	#[tokio::test]
 	async fn an_advertised_candidate_keeps_its_port() {
+		kio::clock::host_time(); // real sockets
 		let config = crate::server::Config {
 			ice_candidates: vec!["203.0.113.1:5000".parse().unwrap(), "[2001:db8::1]:0".parse().unwrap()],
 		};
@@ -313,10 +324,10 @@ mod tests {
 		assert_eq!(hosts, ["203.0.113.1 5000".to_string(), format!("2001:db8::1 {bound}")]);
 	}
 
-	/// A session that ends without a DELETE, here one that never connects, drops its tracks
+	/// A session that never connects drops its tracks
 	/// unfinished rather than ending them cleanly.
 	#[tokio::test(start_paused = true)]
-	async fn a_session_ending_without_a_delete_drops_its_tracks() {
+	async fn a_session_that_never_connects_drops_its_tracks() {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();
@@ -353,6 +364,7 @@ mod tests {
 	/// it leaves.
 	#[tokio::test]
 	async fn a_reconnect_replaces_the_stale_session() {
+		kio::clock::host_time(); // real sockets
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), crate::server::Config::default())
 			.await
 			.unwrap();

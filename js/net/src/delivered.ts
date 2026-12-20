@@ -28,6 +28,9 @@ export class Delivered {
 	// range added later owes each it holds (see {@link reopen}). Always within `#runs`, and never
 	// more runs than {@link foldBelow} leaves. Mirrors the Rust `Delivered::unjudged`.
 	#unjudged: Delivered | undefined;
+	// Span a budget fold closed without necessarily telling the wire. Only the
+	// publisher's exact record can say which verdicts it already reported.
+	#unreported: Run | undefined;
 	// How many times {@link remove} took keys back.
 	#removals = 0;
 
@@ -54,6 +57,19 @@ export class Delivered {
 		if (start >= end) return true;
 		const index = this.#below(start);
 		return index >= 0 && end - 1n <= this.#runs[index][1];
+	}
+
+	/** Whether a new time range can skip placement without overlooking folded history. */
+	judged(start: bigint, end: bigint): boolean {
+		return this.covers(start, end) && !this.hasUnjudged(start, end);
+	}
+
+	/** Whether any key in the interval was folded outside the reader's ranges. */
+	hasUnjudged(start: bigint, end: bigint): boolean {
+		const folded = this.#unjudged;
+		if (!folded || start >= end) return false;
+		const index = folded.#below(end - 1n);
+		return index >= 0 && folded.#runs[index][1] >= start;
 	}
 
 	/** Record `key` as handed out; `false` when it already was. */
@@ -114,6 +130,18 @@ export class Delivered {
 		if (next < end) yield { start: next, end };
 	}
 
+	/** A lowered start rescans actual verdicts inside budget folds too. */
+	*reportGaps(start: bigint, end: bigint): Generator<Run> {
+		const folded = this.#unreported;
+		if (!folded || folded.start >= end || folded.end <= start) {
+			yield* this.gaps(start, end);
+			return;
+		}
+		yield* this.gaps(start, folded.start);
+		yield { start: max(start, folded.start), end: min(end, folded.end) };
+		yield* this.gaps(folded.end, end);
+	}
+
 	/**
 	 * Count every key below `floor` as handed out, as a fold past the reader's budget does: each gap
 	 * it closes that `judged` doesn't hold, or every one while the ranges are still being placed, a
@@ -125,7 +153,12 @@ export class Delivered {
 	 * rather than miss one never handed out.
 	 */
 	foldBelow(floor: bigint, judged: Judged | undefined): void {
-		const gaps = [...this.gaps(this.runEnd(0n) ?? 0n, floor)];
+		const previous = this.runEnd(0n) ?? 0n;
+		const gaps = [...this.gaps(previous, floor)];
+		if (previous < floor) {
+			const old = this.#unreported;
+			this.#unreported = { start: min(previous, old?.start ?? previous), end: max(floor, old?.end ?? floor) };
+		}
 		for (const gap of gaps) {
 			let from = gap.start;
 			for (const held of judged?.placed(gap.start, gap.end) ?? []) {
@@ -189,6 +222,17 @@ export class Delivered {
 			}
 		}
 		for (const run of held) this.remove(run.start, run.end);
+	}
+
+	/**
+	 * Count every key below `floor` as handed out and judged, as an ordered read handing out `floor`
+	 * passes them: it never goes back, so no range added later owes one again. Mirrors the Rust
+	 * `Delivered::pass_below`.
+	 */
+	passBelow(floor: bigint): void {
+		if (floor <= 0n) return;
+		this.forgetBelow(floor);
+		this.#unjudged?.remove(0n, floor);
 	}
 
 	/** Count every key below `floor` as handed out. */

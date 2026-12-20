@@ -10,12 +10,14 @@
 //! node gets a key of its own, and the two halves only share the streams.
 
 use std::{
+	collections::BTreeMap,
 	sync::Arc,
 	task::{Poll, ready},
 };
 
 use crate::{
 	Error, Path, SessionError, coding,
+	discovery::Change,
 	driver::Transport,
 	lite::{self, AnnounceBroadcast as Msg, Version},
 	origin,
@@ -24,8 +26,9 @@ use crate::{
 	transport::poll::Session as _,
 };
 
-use super::{Subscriber, routed::Routed};
+use super::{Subscriber, protocol_violation, routed::Routed};
 use crate::lite::publisher::routed::Answer;
+use coding::{Recv, ResetKind};
 
 /// The stream this session's messages go out on.
 pub(in crate::lite) type Writer = coding::Writer<crate::transport::boxed::SendStream, Version>;
@@ -38,9 +41,20 @@ pub(in crate::lite) struct Publish {
 	pub origin: origin::Consumer,
 	pub auth: crate::auth::Link,
 	pub withdrawal: crate::session::Withdrawal,
-	/// Whether this side's SETUP declared a Node ID: it forwards, and trusts the peer
-	/// with the whole tree.
-	pub routing: bool,
+	pub start: Start,
+}
+
+/// When this side's route layer first asks the peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::lite) enum Start {
+	/// Its SETUP declared a Node ID: it forwards and trusts the peer with the whole tree,
+	/// so it waits for the grant and the peer's SETUP to say how the two route.
+	Routing,
+	/// Its SETUP carried a token: it waits for that token's grant, so it never asks for
+	/// more than the token earns.
+	Granted,
+	/// In its first flight.
+	Now,
 }
 
 /// How long the peer may leave this side's stream unread before the session closes.
@@ -84,6 +98,17 @@ enum Sending {
 	Closed,
 }
 
+/// What reading the peer's stream waits on.
+enum Reading {
+	/// The setup token's answer, so an answer starts from the grant it earns, and the
+	/// link's price when the session asked before learning it, since what the peer sends
+	/// is charged it.
+	Setup {
+		priced: bool,
+	},
+	Open,
+}
+
 /// The route layer of a running session.
 struct Running {
 	writer: Writer,
@@ -92,13 +117,12 @@ struct Running {
 	reader: Option<Reader>,
 	/// The peer finished its stream.
 	finished: bool,
+	reading: Reading,
 	/// The session's keys on the route nodes: the subscribe origin's, then the publish
 	/// origin's when that is another node.
 	streams: Vec<Arc<node::Stream>>,
 	routed: Routed,
 	answer: Answer,
-	/// The subscribe permit's epoch last applied.
-	epoch: u64,
 	/// Whether the route layer last heard the peer is stale.
 	stale: bool,
 	stall: Stall,
@@ -109,7 +133,7 @@ struct Running {
 enum State {
 	/// Opening this side's stream.
 	Opening,
-	/// Waiting for what the route layer files the session under: the grant, and the
+	/// Waiting for what a routing session's route layer files it under: the grant, and the
 	/// peer's SETUP.
 	Setup(Box<Writer>),
 	Running(Box<Running>),
@@ -123,8 +147,16 @@ pub(super) struct RouteStream {
 	withdrawing: Option<crate::session::Withdrawing>,
 	open: crate::transport::open::Open,
 	/// What the origin wanted before the route layer started.
-	wants: Vec<(Path, crate::model::Snapshot)>,
+	wants: BTreeMap<Path, crate::model::Snapshot>,
 	state: State,
+}
+
+impl kio::Task for RouteStream {
+	type Output = Error;
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
+		RouteStream::poll(self, waiter)
+	}
 }
 
 impl RouteStream {
@@ -134,24 +166,22 @@ impl RouteStream {
 			subscriber,
 			publish,
 			open: Default::default(),
-			wants: Vec::new(),
+			wants: BTreeMap::new(),
 			state: State::Opening,
 		}
 	}
 
-	/// The origin wants `prefix` of the peer, holding `snapshot` until its initial set is in.
-	pub(super) fn want(&mut self, prefix: Path, snapshot: crate::model::Snapshot) {
-		match &mut self.state {
-			State::Running(running) => running.routed.want(prefix, snapshot),
-			_ => self.wants.push((prefix, snapshot)),
+	/// Keep just the current demand while the session is still starting.
+	pub(super) fn update(&mut self, changes: impl Iterator<Item = Change>) {
+		if let State::Running(running) = &mut self.state {
+			running.routed.update(changes);
+			return;
 		}
-	}
-
-	/// The origin no longer wants `prefix` of the peer.
-	pub(super) fn unwant(&mut self, prefix: &Path) {
-		match &mut self.state {
-			State::Running(running) => running.routed.unwant(prefix),
-			_ => self.wants.retain(|(want, _)| want != prefix),
+		for change in changes {
+			match change {
+				Change::Open(prefix, snapshot) => self.wants.insert(prefix, snapshot),
+				Change::Close(prefix) => self.wants.remove(&prefix),
+			};
 		}
 	}
 
@@ -162,7 +192,7 @@ impl RouteStream {
 			self.withdrawing = None;
 		}
 		match res {
-			Poll::Ready(Err(err)) => Poll::Ready(lite::error::control(&mut self.subscriber.session.clone(), err)),
+			Poll::Ready(Err(err)) => Poll::Ready(err),
 			Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
 		}
 	}
@@ -205,24 +235,39 @@ impl RouteStream {
 		}
 	}
 
-	/// File the session with the route nodes, once the grant and the peer's SETUP say how.
+	/// File the session with the route nodes once [`Start`] allows, reading the peer's
+	/// answers once [`Reading`] does.
 	fn poll_setup(&mut self, waiter: &kio::Waiter) -> Poll<Result<Running, Error>> {
 		let subscriber = &self.subscriber;
-		// Start from the grant the setup token earns, so the initial set never
-		// advertises something it would end a moment later.
-		ready!(self.publish.auth.poll_setup_answered(waiter));
-		let link_cost = ready!(subscriber.poll_link_cost(waiter));
-		// Two endpoints that both declared a Node ID exchange routes.
-		let peer = ready!(subscriber.peer_setup.poll_node(waiter));
-		let permit = subscriber.auth.permit(crate::auth::Direction::Subscribe);
+		if self.publish.start == Start::Granted {
+			ready!(self.publish.auth.poll_setup_answered(waiter));
+		}
+		let (link_cost, routing, priced) = match self.publish.start {
+			Start::Routing => {
+				// Start from the grant the setup token earns, so the initial set never
+				// advertises something it would end a moment later.
+				ready!(self.publish.auth.poll_setup_answered(waiter));
+				let link_cost = ready!(subscriber.poll_link_cost(waiter));
+				// Two endpoints that both declared a Node ID exchange routes.
+				let peer = ready!(subscriber.peer_setup.poll_node(waiter));
+				(link_cost, peer, true)
+			}
+			// No routes to exchange, so nothing waits on the peer's SETUP: the link is priced
+			// at the default until it says otherwise, before anything it sends is read.
+			Start::Granted | Start::Now => match subscriber.poll_link_cost(waiter) {
+				Poll::Ready(link_cost) => (link_cost, None, true),
+				Poll::Pending => (lite::DEFAULT_COST, None, false),
+			},
+		};
+		let permit = subscriber.auth.view(crate::auth::Direction::Subscribe);
 
 		let answering = self.publish.origin.route_node();
 		let shared = answering.same(&subscriber.origin.route_node());
-		let routing = peer.filter(|_| self.publish.routing && shared);
+		let routing = routing.filter(|_| shared);
 		let mut routed = Routed::new(
 			subscriber,
 			link_cost,
-			&permit,
+			permit,
 			shared.then_some(&self.publish.origin),
 			routing,
 		)?;
@@ -242,11 +287,11 @@ impl RouteStream {
 			let stats = self.publish.origin.stats();
 			let stream = (answering.connect(subscriber.peer_setup.tag(), port))
 				.map_err(|err| {
-					stats.route_closed(err.close());
+					stats.route_closed(crate::route::close(err));
 					Error::ProtocolViolation
 				})?
 				.with_clock(subscriber.runtime.clone())
-				.with_stats(stats.clone());
+				.with_stats(Arc::new(stats.clone()));
 			streams.push(Arc::new(stream));
 		}
 		let main = streams.last().expect("the session's key").clone();
@@ -258,12 +303,15 @@ impl RouteStream {
 		);
 		// A routing peer is sent everything and sends anything, so neither grant may
 		// leave part of the tree out.
-		if routing.is_some() && !(answer.whole() && super::routed::whole(&permit)) {
+		if routing.is_some() && !(answer.whole() && routed.whole()) {
 			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
-		for (prefix, snapshot) in self.wants.drain(..) {
-			routed.want(prefix, snapshot);
-		}
+		let wants = std::mem::take(&mut self.wants);
+		routed.update(
+			wants
+				.into_iter()
+				.map(|(prefix, snapshot)| Change::Open(prefix, snapshot)),
+		);
 		let State::Setup(writer) = std::mem::replace(&mut self.state, State::Opening) else {
 			unreachable!("polled in setup");
 		};
@@ -272,10 +320,10 @@ impl RouteStream {
 			sending: Sending::Open,
 			reader: None,
 			finished: false,
+			reading: Reading::Setup { priced },
 			streams,
 			routed,
 			answer,
-			epoch: 0,
 			stale: false,
 			stall: Stall {
 				session: subscriber.session.clone(),
@@ -300,15 +348,27 @@ impl Running {
 			self.stale = stale;
 			self.routed.stale(stale);
 		}
-		let direction = crate::auth::Direction::Subscribe;
-		while let Poll::Ready(permit) = subscriber.auth.poll_permit(direction, &mut self.epoch, waiter) {
-			if let Err(err) = self.routed.limit(&permit) {
-				// A narrowed grant is not the route layer's; only what the node refused is.
-				if let Some(kind) = self.routed.cause() {
-					subscriber.origin.stats().route_closed(kind);
-				}
-				return Poll::Ready(Err(err));
+		// Before the grant below, so the grant the answer earns applies before any read.
+		if let Reading::Setup { priced } = &mut self.reading {
+			if !*priced && let Poll::Ready(link_cost) = subscriber.poll_link_cost(waiter) {
+				// As `Routed::new` prices it.
+				self.routed.stream().price(link_cost.max(1)).map_err(|err| {
+					subscriber.origin.stats().route_closed(crate::route::close(err));
+					Error::ProtocolViolation
+				})?;
+				*priced = true;
 			}
+			if *priced && publish.auth.poll_setup_answered(waiter).is_ready() {
+				self.reading = Reading::Open;
+			}
+		}
+
+		if let Err(err) = self.routed.poll_permit(&subscriber.auth, waiter) {
+			// A narrowed grant is not the route layer's; only what the node refused is.
+			if let Some(kind) = self.routed.cause() {
+				subscriber.origin.stats().route_closed(kind);
+			}
+			return Poll::Ready(Err(err));
 		}
 
 		// What the node queued goes out before the peer's next messages are read, and
@@ -435,10 +495,10 @@ impl Running {
 			// The peer opens one stream for the session.
 			if self.reader.replace(reader).is_some() {
 				subscriber.origin.stats().route_closed(RouteClose::Malformed);
-				return Err(Error::ProtocolViolation);
+				return Err(protocol_violation(&subscriber.session, Error::ProtocolViolation));
 			}
 		}
-		if self.reader.is_none() || self.finished {
+		if self.reader.is_none() || self.finished || !matches!(self.reading, Reading::Open) {
 			return Ok(false);
 		}
 		// Each message goes into the node, so a peer streaming them must not hold the
@@ -468,41 +528,43 @@ impl Running {
 			}
 			// Whatever the peer sends that closes the session counts as a route-layer close.
 			let stats = subscriber.origin.stats();
-			match reader.poll_decode_maybe::<Msg>(waiter) {
-				Poll::Ready(Ok(Some(Msg::Request { more, remove, add }))) => {
+			match reader.poll_recv::<Msg>(waiter) {
+				Poll::Ready(Recv::Message(Msg::Request { more, remove, add })) => {
 					if let Err(err) = self.answer.request(more, remove, add) {
 						stats.route_closed(self.answer.closed());
 						return Err(err);
 					}
 				}
 				// Nothing comes between the ANNOUNCE_REQUESTs of one edit.
-				Poll::Ready(Ok(Some(_))) if self.answer.continuing() => {
+				Poll::Ready(Recv::Message(_)) if self.answer.continuing() => {
 					stats.route_closed(RouteClose::Malformed);
-					return Err(Error::ProtocolViolation);
+					return Err(protocol_violation(&subscriber.session, Error::ProtocolViolation));
 				}
-				Poll::Ready(Ok(Some(announce))) => {
+				Poll::Ready(Recv::Message(announce)) => {
 					if let Err(err) = self.routed.receive(announce) {
 						stats.route_closed(self.routed.closed());
 						return Err(err);
 					}
 				}
 				// The peer is leaving: what it sent ended, and it asks for nothing more.
-				Poll::Ready(Ok(None)) => {
+				Poll::Ready(Recv::Ended) => {
 					self.finished = true;
 					self.routed.finish();
 					return Ok(true);
 				}
-				// The peer may only finish the stream: while the session lives, whatever else
-				// broke it lost what the peer said. An ending session's own end says why, which a
-				// read can report before the session's close is seen: `transport_error` makes an
-				// `Error::Session` only of the transport's session close, never of a stream reset.
-				Poll::Ready(Err(err)) => {
-					if matches!(err, Error::Session(_)) || subscriber.session.poll_ending(waiter).is_ready() {
-						return Err(err);
-					}
-					tracing::debug!(%err, "the peer's Announce Stream broke");
+				// The Announce Stream lives as long as the session. Its reset loses routes,
+				// but a session close may reach the reader before the session reports it.
+				Poll::Ready(Recv::Reset(err, ResetKind::Session)) => return Err(err),
+				Poll::Ready(Recv::Reset(err, _)) if subscriber.session.poll_ending(waiter).is_ready() => {
+					return Err(err);
+				}
+				Poll::Ready(Recv::Reset(err, _) | Recv::Truncated(err)) => {
 					stats.route_closed(RouteClose::Malformed);
-					return Err(Error::ProtocolViolation);
+					return Err(protocol_violation(&subscriber.session, err));
+				}
+				Poll::Ready(Recv::Malformed(err)) => {
+					stats.route_closed(RouteClose::Malformed);
+					return Err(protocol_violation(&subscriber.session, err));
 				}
 				Poll::Pending => return Ok(read),
 			}
@@ -522,7 +584,7 @@ impl Publish {
 				.consume(),
 			auth: crate::auth::Link::new(false),
 			withdrawal: Default::default(),
-			routing: false,
+			start: Start::Now,
 		}
 	}
 }

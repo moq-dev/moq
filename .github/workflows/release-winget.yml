@@ -18,8 +18,9 @@ name: release-winget
 #   1. A maintainer lands the first manifest once via `wingetcreate new` (or a
 #      manual PR) for each PackageIdentifier below.
 #   2. Set the WINGET_TOKEN secret in the `publish` Environment: a classic PAT
-#      with `public_repo` scope, owned by an account that has forked
-#      microsoft/winget-pkgs. The fork is looked up under the token owner
+#      with `public_repo` and `workflow` scopes (fast-forwarding the fork
+#      moves winget-pkgs' own workflow files), owned by an account that has
+#      forked microsoft/winget-pkgs. The fork is looked up under the token owner
 #      (winget-releaser would default to this repo's owner, which has no fork).
 # After that every release is hands-off. Until the secret exists the real
 # submit is a clean no-op (the dry run still works without it).
@@ -55,6 +56,12 @@ jobs:
     environment: ${{ github.ref_type == 'tag' && 'publish' || '' }}
 
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
       - name: Resolve mode and tag
         id: mode
         shell: bash
@@ -103,23 +110,14 @@ jobs:
       # submission would match, then stop without opening a PR.
       - name: Dry run (validate, do not submit)
         if: steps.mode.outputs.dry_run == 'true'
+        id: dry
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.parse.outputs.tag }}
           IDENTIFIER: ${{ steps.parse.outputs.identifier }}
           VERSION: ${{ steps.parse.outputs.version }}
-        run: |
-          names=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          matched=$(echo "$names" | grep -E -e "$INSTALLERS_REGEX" || true)
-          if [[ -z "$matched" ]]; then
-            echo "No asset on $TAG matches $INSTALLERS_REGEX" >&2
-            echo "Available assets:" >&2
-            echo "$names" >&2
-            exit 1
-          fi
-          echo "Dry run OK. Would submit $IDENTIFIER $VERSION with installer(s):"
-          echo "$matched"
+        run: just gh winget dry-run
 
       - name: Check for WINGET_TOKEN
         if: steps.mode.outputs.dry_run == 'false'
@@ -137,19 +135,20 @@ jobs:
 
       # The PR comes from the token owner's winget-pkgs fork, so look the fork
       # up under that account rather than winget-releaser's default (this
-      # repo's owner).
-      - name: Resolve the winget-pkgs fork owner
+      # repo's owner). Sync it here, fast-forward only, so a stale fork or an
+      # under-scoped token fails as a sync, not inside winget-releaser, whose
+      # own `komac sync-fork` then only has the last few upstream commits left.
+      - name: Sync the winget-pkgs fork
         if: steps.gate.outputs.enabled == 'true'
         id: fork
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
-        run: |
-          user=$(gh api user --jq .login)
-          echo "user=$user" >> "$GITHUB_OUTPUT"
+        run: just gh winget sync
 
       - name: Submit to winget-pkgs
         if: steps.mode.outputs.dry_run == 'false' && steps.gate.outputs.enabled == 'true'
+        id: submit
         uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: ${{ steps.parse.outputs.identifier }}

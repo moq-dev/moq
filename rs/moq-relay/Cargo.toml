@@ -7,12 +7,7 @@ license = "MIT OR Apache-2.0"
 
 version = "0.22.3"
 edition = "2024"
-# sysinfo 0.39 (cache governor cgroup limits) needs 1.95, above the 1.91
-# workspace floor. moq-relay is lib+bin, so this applies to its library target
-# too. Workspace applications that depend on it (moq-cli) declare 1.95 as well;
-# keeping the bump per-crate holds it off the libraries others build on rather
-# than raising the whole workspace.
-rust-version = "1.95"
+rust-version.workspace = true
 
 keywords = ["quic", "http3", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
@@ -39,7 +34,7 @@ doc = false
 # network of named relays, and `cluster::Options::sim`, a `moq_tokio::client::Sim`
 # that routes peer dials over in-memory links or binds them on a simulated QUIC host.
 test-support = ["kio/sim", "moq-tokio/test-support"]
-jemalloc = ["moq-tokio/jemalloc"]
+jemalloc = ["moq-tokio/jemalloc", "moq-uring/_probe"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
@@ -76,6 +71,7 @@ rustls = { version = "0.23", features = ["std"], default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["json", "base64"] }
+socket2 = { workspace = true }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -103,16 +99,18 @@ libc = { workspace = true }
 sd-notify = { workspace = true }
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
 # An HTTP/2 client, so the admission bench can hold many requests on one connection.
 h2 = { workspace = true }
 # Clocks only the test moves, wall time included, so a grant's life is exact.
 kio = { path = "../kio", features = ["manual", "sim"] }
+kla = { workspace = true }
 kongest = { path = "../kongest" }
+# relay_sim counts the STREAM bytes every simulated relay sends again across a failover.
+kuic = { path = "../kuic", features = ["_retransmits"] }
 moq-auth = { path = "../moq-auth", features = ["client", "serve"] }
 # The shared session bench fills FETCH runs through the `fuzz` module and sets the
 # extensions each side offers.
-moq-net = { path = "../moq-net", features = ["_relay", "fuzz", "test-support"] }
+moq-net = { path = "../moq-net", features = ["_relay", "_fuzz", "test-support"] }
 moq-shaper = { path = "../moq-shaper", features = ["test"] }
 # The tests dial and serve bare QUIC and WebTransport through moq-tokio's driver.
 moq-tokio = { path = "../moq-tokio", features = ["test-support"] }
@@ -120,6 +118,7 @@ pem = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
 rind-rcgen = { workspace = true }
 rind-rustls = { workspace = true }
+swole = { workspace = true }
 tempfile = { workspace = true }
 # Runs the tests that need a variable set or unset in a child process given it.
 test-env = { path = "../test-env" }
@@ -139,7 +138,7 @@ socket2 = { workspace = true, features = ["all"] }
 # `raise(SIGINT)` at ourselves, so the shutdown test exercises the real signal
 # path rather than the trigger behind it.
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [[bench]]
 name = "http_idle"
@@ -155,6 +154,22 @@ harness = false
 
 [[bench]]
 name = "session"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "relay_endpoints"
+harness = false
+required-features = ["test-support"]
+
+# A relay crashing under a reconnecting fleet, on kio's simulator.
+[[bench]]
+name = "relay_reconnect_burst"
+harness = false
+required-features = ["test-support"]
+
+[[bench]]
+name = "relay_sim"
 harness = false
 required-features = ["test-support"]
 

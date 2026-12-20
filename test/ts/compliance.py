@@ -37,11 +37,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
 
+import tslib
+from tslib import PCR_WRAP, crc32_mpeg, timestamp
+
 # PCR runs on the 27 MHz system clock; PTS/DTS on the 90 kHz clock.
 PCR_HZ = 27_000_000
 PTS_HZ = 90_000
-# The PCR base field is 33 bits at 90 kHz, so the full 27 MHz PCR wraps here.
-PCR_WRAP = (1 << 33) * 300
 
 
 class Status(Enum):
@@ -555,41 +556,54 @@ def read_pmts(ts_path: str) -> list[dict]:
     return json.loads(proc.stdout or "[]")
 
 
-def read_programs(ts_path: str) -> list[tuple[int, list[Stream]]]:
-    """(PCR PID, elementary streams) of each program's first PMT, as TSDuck decodes it."""
-    programs: dict[int, tuple[int, list[Stream]]] = {}
+def descriptor_names(node: dict) -> set[str]:
+    """TSDuck's names for a PMT component's descriptors, with the details the model reads."""
+    descriptors = [d for d in node.get("#nodes", []) if isinstance(d, dict)]
+    names = {d["#name"] for d in descriptors}
+    names |= {f"registration:{d['format_identifier']}" for d in descriptors if "format_identifier" in d}
+    names |= {"hrd_management_valid" for d in descriptors if d.get("hrd_management_valid") is True}
+    names |= {"leak_invalid" for d in descriptors if d["#name"] == "STD_descriptor" and d.get("leak_valid") is False}
+    names |= {
+        "temporal_poc_clock" for d in descriptors if d.get("fixed_frame_rate") is True and d.get("temporal_poc") is True
+    }
+    names |= {
+        f"tag{d['tag']}:" + "".join(d.get("#nodes", [])).replace(" ", "").lower()
+        for d in descriptors
+        if d["#name"] == "generic_descriptor"
+    }
+    return names
+
+
+def read_programs(ts_path: str) -> tuple[list[tuple[int, list[Stream]]], dict[int, str]]:
+    """(PCR PID, elementary streams) of each program across every PMT revision, as TSDuck decodes
+    them, and the PIDs no single model fits, with why.
+
+    A stream a revision adds joins its program's streams, and one a revision drops stays, since
+    its packets before the drop still went through the decoder's buffers. A PID whose stream type
+    or descriptors a revision changes, or a program whose revision moves its PCR, has no one model
+    for the whole capture.
+    """
+    programs: dict[int, tuple[int, dict[int, Stream]]] = {}
+    refused: dict[int, str] = {}
+    moved: dict[int, str] = {}  # program -> why its clock has no one model
     for pmt in read_pmts(ts_path):
-        if pmt.get("service_id") in programs:
-            continue
-        streams = []
+        number = pmt.get("service_id")
+        pcr_pid, streams = programs.setdefault(number, (pmt["pcr_pid"], {}))
+        if pmt["pcr_pid"] != pcr_pid:
+            moved.setdefault(
+                number, f"program {number}'s PCR moves from PID {pcr_pid} to {pmt['pcr_pid']} in a revision"
+            )
         for node in pmt.get("#nodes", []):
             if node.get("#name") != "component":
                 continue
-            descriptors = [d for d in node.get("#nodes", []) if isinstance(d, dict)]
-            names = {d["#name"] for d in descriptors}
-            names |= {f"registration:{d['format_identifier']}" for d in descriptors if "format_identifier" in d}
-            names |= {"hrd_management_valid" for d in descriptors if d.get("hrd_management_valid") is True}
-            names |= {
-                "leak_invalid" for d in descriptors if d["#name"] == "STD_descriptor" and d.get("leak_valid") is False
-            }
-            names |= {
-                "temporal_poc_clock"
-                for d in descriptors
-                if d.get("fixed_frame_rate") is True and d.get("temporal_poc") is True
-            }
-            names |= {
-                f"tag{d['tag']}:" + "".join(d.get("#nodes", [])).replace(" ", "").lower()
-                for d in descriptors
-                if d["#name"] == "generic_descriptor"
-            }
-            streams.append(Stream(node["elementary_pid"], node["stream_type"], names))
-        programs[pmt.get("service_id")] = (pmt["pcr_pid"], streams)
-    return list(programs.values())
-
-
-def _stamp(b: bytes) -> int:
-    """A 33-bit PTS/DTS from its 5-byte PES encoding."""
-    return ((b[0] >> 1) & 0x07) << 30 | b[1] << 22 | (b[2] >> 1) << 15 | b[3] << 7 | b[4] >> 1
+            stream = Stream(node["elementary_pid"], node["stream_type"], descriptor_names(node))
+            known = streams.setdefault(stream.pid, stream)
+            if (known.stream_type, known.descriptors) != (stream.stream_type, stream.descriptors):
+                refused[stream.pid] = "a PMT revision changes its stream type or descriptors"
+    # Every stream of a program whose clock moved, those a later revision added included.
+    for number, why in moved.items():
+        refused |= dict.fromkeys(programs[number][1], why)
+    return [(pcr_pid, list(streams.values())) for pcr_pid, streams in programs.values()], refused
 
 
 def read_pes(data: bytes, packet_size: int, streams: dict[int, Stream]) -> dict[int, str]:
@@ -632,8 +646,8 @@ def read_pes(data: bytes, packet_size: int, streams: dict[int, Stream]) -> dict[
                 continue
             header = 9 + payload[8]
             flags = payload[7]
-            pts = _stamp(payload[9:14]) if flags & 0x80 else None
-            dts = _stamp(payload[14:19]) if flags & 0xC0 == 0xC0 else None
+            pts = timestamp(payload[9:14]) if flags & 0x80 else None
+            dts = timestamp(payload[14:19]) if flags & 0xC0 == 0xC0 else None
             if pts is None and not stream.pes:
                 stream.packets.append((index, 0, 0, 0))
                 continue
@@ -1434,14 +1448,15 @@ def check_tstd(ts_path: str, packet_size: int, scan: Scan) -> Check:
     """
     with open(ts_path, "rb") as handle:
         data = handle.read()
-    programs = read_programs(ts_path)
+    programs, refused = read_programs(ts_path)
 
     grades: list[Grade] = []
-    refused: dict[int, str] = {}
     skipped: list[int] = []
     for pcr_pid, streams in programs:
         kinds: dict[int, str] = {}
         for stream in streams:
+            if stream.pid in refused:
+                continue
             try:
                 kind = stream_kind(stream)
             except Refused as err:
@@ -1536,27 +1551,6 @@ def packets_on(data: bytes, packet_size: int, pids: set[int]) -> dict[int, list[
         index += 1
         offset += packet_size
     return out
-
-
-def _crc_table() -> list[int]:
-    table = []
-    for byte in range(256):
-        crc = byte << 24
-        for _ in range(8):
-            crc = (crc << 1) ^ 0x04C11DB7 if crc & 0x80000000 else crc << 1
-        table.append(crc & 0xFFFFFFFF)
-    return table
-
-
-CRC_TABLE = _crc_table()
-
-
-def crc32_mpeg(data: bytes) -> int:
-    """The PSI section CRC (ISO 13818-1 Annex A): 0 over a whole section, its CRC included."""
-    crc = 0xFFFFFFFF
-    for byte in data:
-        crc = ((crc << 8) & 0xFFFFFFFF) ^ CRC_TABLE[(crc >> 24) ^ byte]
-    return crc
 
 
 def sections(packets: list[tuple[int, bytes]]) -> list[tuple[int, bytes]]:
@@ -1949,17 +1943,49 @@ def source_duration(ts_path: str) -> float:
     return pcr_span_seconds(scan)
 
 
-def check_duration_fidelity(captured_s: float, reference_s: float) -> Check:
+VIDEO_STREAM_TYPES = {0x01, 0x02, 0x1B, 0x24}
+
+
+def first_video_pts(path: str) -> int | None:
+    """PTS of the first PES on the first video stream a PMT lists, or None."""
+    video = None
+    for pkt in tslib.read(path):
+        if video is None:
+            section = tslib.single_section(pkt)
+            if section is not None and section[0] == 0x02:
+                video = next((pid for kind, pid, _ in tslib.pmt(section)[1] if kind in VIDEO_STREAM_TYPES), None)
+        elif tslib.pid(pkt) == video and tslib.pusi(pkt) and (times := tslib.pes_times(pkt)):
+            return times[0]
+    return None
+
+
+def acquisition_prefix(ts_path: str, reference_path: str) -> float | None:
+    """Seconds of the source's video before the capture's first picture, or None unmeasured."""
+    captured, source = first_video_pts(ts_path), first_video_pts(reference_path)
+    if captured is None or source is None:
+        return None
+    return tslib.delta(captured, source) / 90_000
+
+
+def check_duration_fidelity(
+    captured_s: float, reference_s: float, joined_late: bool = False, prefix_s: float | None = None
+) -> Check:
     """The exported stream's duration must track the source it was muxed from.
 
     Every timing check above reads the stream's own PCR, so a PCR emitted on the
     wrong clock rate stays internally consistent and passes them all. Comparing
     the exported PCR span against the source's independent duration is the one
-    check that pins the absolute rate. The exporter joins at the live edge once
-    the catalog appears, and import holds the catalog for its two-second mux-rate
-    window, so the captured span runs up to that window plus a GOP short, never
-    materially long; the band is wide enough to ignore that yet catch a gross
-    scale error.
+    check that pins the absolute rate. The import publishes its catalog with its
+    first media, but an export that pads waits for the import's two-second
+    mux-rate measurement and then joins at a group, so the captured span runs up
+    to that window plus a GOP short, never materially long; the band is wide
+    enough to ignore that yet catch a gross scale error.
+
+    A source only seconds long, such as a short real capture, can lose most of
+    itself to that wait. With `joined_late`, a measured `prefix_s`, the source
+    video the capture's first picture came after, lowers the floor to the source
+    after it. Only a prefix inside the source counts; without one, as for a
+    capture with no video, the band holds.
     """
     metrics = {"captured_s": round(captured_s, 2), "reference_s": round(reference_s, 2)}
     if reference_s <= 0:
@@ -1967,18 +1993,30 @@ def check_duration_fidelity(captured_s: float, reference_s: float) -> Check:
     ratio = captured_s / reference_s
     metrics["ratio"] = round(ratio, 3)
     detail = f"captured {captured_s:.1f}s vs source {reference_s:.1f}s (ratio {ratio:.2f})"
-    status = Status.PASS if 0.6 <= ratio <= 1.25 else Status.FAIL
+    floor_s = 0.6 * reference_s
+    if joined_late:
+        metrics["prefix_s"] = None if prefix_s is None else round(prefix_s, 2)
+        if prefix_s is not None and 0 <= prefix_s < reference_s:
+            floor_s = min(floor_s, reference_s - prefix_s)
+            detail += f", joined {prefix_s:.2f}s in"
+        else:
+            why = "unmeasured" if prefix_s is None else f"{prefix_s:.2f}s, outside the source"
+            detail += f"; join {why}, so the band holds"
+    status = Status.PASS if floor_s <= captured_s <= 1.25 * reference_s else Status.FAIL
     return Check("duration-fidelity", Severity.HARD, status, detail, metrics)
 
 
 # ------------------------------------------------------------------------ driver
 
 
-def analyze(ts_path: str, reference_seconds: float | None = None) -> list[Check]:
+def analyze(
+    ts_path: str, reference_seconds: float | None = None, joined_late: bool = False, prefix_s: float | None = None
+) -> list[Check]:
     """Run every check against `ts_path` and return the ordered results.
 
     `reference_seconds` (the source's PCR span, round-trip only) enables the
-    duration-fidelity check that pins the exported stream's absolute rate.
+    duration-fidelity check that pins the exported stream's absolute rate;
+    `joined_late` and `prefix_s` are as there.
     """
     analysis = run_tsanalyze(ts_path)
     packet_size = detect_packet_size(analysis)
@@ -1998,7 +2036,7 @@ def analyze(ts_path: str, reference_seconds: float | None = None) -> list[Check]
     checks.append(check_pcr_presence(analysis, clock_by_pid))
     checks.append(check_pcr_monotonic(scan))
     if reference_seconds is not None:
-        checks.append(check_duration_fidelity(pcr_span_seconds(scan), reference_seconds))
+        checks.append(check_duration_fidelity(pcr_span_seconds(scan), reference_seconds, joined_late, prefix_s))
 
     checks.append(check_service_descriptors(analysis))
     checks.append(check_tstd(ts_path, packet_size, scan))
@@ -2042,11 +2080,19 @@ def main() -> int:
         "--reference",
         help="source TS the capture was muxed from; enables the duration-fidelity check",
     )
+    parser.add_argument(
+        "--joined-late",
+        action="store_true",
+        help="with --reference, a short source: duration-fidelity owes only the source after the "
+        "capture's first picture, measured by video PTS; with no video, the 60-125%% band holds",
+    )
     args = parser.parse_args()
 
     try:
         reference_seconds = source_duration(args.reference) if args.reference else None
-        checks = analyze(args.ts, reference_seconds)
+        joined_late = bool(args.reference and args.joined_late)
+        prefix_s = acquisition_prefix(args.ts, args.reference) if joined_late else None
+        checks = analyze(args.ts, reference_seconds, joined_late, prefix_s)
     except (RuntimeError, FileNotFoundError, json.JSONDecodeError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2

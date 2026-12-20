@@ -20,7 +20,7 @@ typedef struct {
     pthread_cond_t changed;
     int32_t broadcast, catalog;
     int request_done, catalog_done, decode_done;
-    uint32_t format, channels;
+    uint32_t format, channels, retained;
     size_t frames;
 } Context;
 
@@ -87,9 +87,8 @@ static void on_read(void *data, int32_t id) {
         // Continuous PCM loses nothing, and a whole last frame needs no end marker.
         CHECK(read.kind == MOQ_DECODE_READ_FRAME);
         check_frame(c, &read.frame);
-        CHECK(moq_decode_audio_read_free((uint32_t)id) == 0);
-        CHECK(moq_decode_audio_read((uint32_t)id, &read) < 0);
-        CHECK(moq_decode_audio_read_free((uint32_t)id) < 0);
+        if (c->retained) CHECK(moq_decode_audio_read_free(c->retained) == 0);
+        c->retained = (uint32_t)id;
     }
     pthread_cond_broadcast(&c->changed);
     pthread_mutex_unlock(&c->mutex);
@@ -142,7 +141,7 @@ int main(void) {
     for (size_t format = 0; format < sizeof(formats) / sizeof(formats[0]); format++) {
         for (uint32_t channels = 1; channels <= 2; channels++) {
             c.format = formats[format]; c.channels = channels; c.frames = 0; c.decode_done = 0;
-            moq_audio_decoder_output decoded = {c.format, 48000, channels, {.max_us = 30000000}};
+            moq_audio_decoder_output decoded = {c.format, 0, channels == 2 ? 0 : channels, {.max_us = 30000000}};
             int32_t decoder = moq_decode_audio((uint32_t)c.catalog, 0, &decoded, on_read, &c);
             CHECK(decoder > 0);
             pthread_mutex_lock(&c.mutex);
@@ -150,6 +149,11 @@ int main(void) {
             CHECK(c.frames == 960);
             pthread_mutex_unlock(&c.mutex);
             CHECK(moq_decode_audio_cancel((uint32_t)decoder) < 0); // A completed task is already released.
+            CHECK(moq_decode_audio_read_free(c.retained) == 0);
+            moq_audio_read read;
+            CHECK(moq_decode_audio_read(c.retained, &read) < 0);
+            CHECK(moq_decode_audio_read_free(c.retained) < 0);
+            c.retained = 0;
         }
     }
     CHECK(moq_consume_catalog_free((uint32_t)c.catalog) == 0);

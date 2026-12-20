@@ -129,6 +129,8 @@ impl Histogram {
 /// grow and subtracts them when it drops, so the gauges sum every live socket.
 #[derive(Default)]
 pub(crate) struct Counters {
+	#[cfg(feature = "_probe")]
+	pub tasks: AtomicU64,
 	pub rx_datagrams: Counter,
 	pub rx_receives: Counter,
 	pub rx_enobufs: Counter,
@@ -136,6 +138,7 @@ pub(crate) struct Counters {
 	pub tx_datagrams: Counter,
 	pub tx_sends: Counter,
 	pub tx_stalls: Counter,
+	pub tx_oversized: Counter,
 	pub submissions: Counter,
 	pub completions: Counter,
 	pub enters: Counter,
@@ -175,6 +178,12 @@ impl Counters {
 pub struct Metrics(Arc<Counters>);
 
 impl Metrics {
+	/// Live local tasks as of the last completed worker turn, for the relay profiler.
+	#[cfg(feature = "_probe")]
+	pub fn tasks(&self) -> u64 {
+		self.0.tasks.load(Ordering::Relaxed)
+	}
+
 	pub(crate) fn counters(&self) -> &Arc<Counters> {
 		&self.0
 	}
@@ -193,6 +202,7 @@ impl Metrics {
 			tx_datagrams: self.0.tx_datagrams.get(),
 			tx_sends: self.0.tx_sends.get(),
 			tx_stalls: self.0.tx_stalls.get(),
+			tx_oversized: self.0.tx_oversized.get(),
 			submissions: self.0.submissions.get(),
 			completions: self.0.completions.get(),
 			enters: self.0.enters.get(),
@@ -249,6 +259,10 @@ pub struct Snapshot {
 	/// Times the send-buffer pool became drained at its ceiling and an
 	/// acquisition had to wait. Send-side backpressure.
 	pub tx_stalls: u64,
+	/// Datagrams of data sends the kernel refused with `EMSGSIZE` as too large for the route,
+	/// counting each segment of a GSO train, so each is a lost packet. MTU probes, which PLPMTUD expects a narrow route to refuse, are not counted, so
+	/// any rise means packets outgrew the path: a route change or a sizing bug.
+	pub tx_oversized: u64,
 	/// Submission queue entries the kernel accepted.
 	pub submissions: u64,
 	/// Completion queue entries dispatched.

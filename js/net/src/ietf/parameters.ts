@@ -253,6 +253,11 @@ export class Parameters {
 		this.#repeated.set(id, values);
 	}
 
+	/** Every AUTHORIZATION TOKEN the decoded block carried. */
+	get tokens(): readonly Token[] {
+		return this.#tokens;
+	}
+
 	/**
 	 * Whether the message carried a Range Filter. We advertise no MAX_FILTER_RANGES, so a
 	 * request with one is refused rather than served unfiltered.
@@ -446,6 +451,9 @@ export class Parameters {
 					await w.write(value);
 					break;
 				}
+				case "namespace":
+					// Decoded into `namespacePrefix`, never sent; a raw entry would go out without a value.
+					throw new Error(`cannot encode namespace message parameter: ${key.toString()}`);
 			}
 		}
 	}
@@ -541,6 +549,17 @@ export class Parameters {
 		}
 
 		unique(params.#tokens);
+		// Check duplicates before dropping parameters the session ignores. In particular,
+		// decoding then encoding an answer must not restate a peer's expiry or timeouts.
+		if (message === "request-ok" || message === "publish") params.vars.delete(MSG_PARAM_EXPIRES);
+		if (message === "subscribe-update" || message === "publish") {
+			params.vars.delete(MSG_PARAM_DELIVERY_TIMEOUT);
+			params.vars.delete(MSG_PARAM_SUBGROUP_DELIVERY_TIMEOUT);
+		}
+		if (message === "publish") {
+			params.vars.delete(MSG_PARAM_SUBSCRIBE_TRACKS_ID);
+			params.bytes.delete(MSG_PARAM_FILL_PARAMETERS);
+		}
 		return params;
 	}
 }

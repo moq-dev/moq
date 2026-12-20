@@ -44,7 +44,7 @@ use ndk::media::media_codec::{
 use ndk::media::media_format::MediaFormat;
 use ndk::media_error::MediaError;
 
-use super::super::encoder::{Applied, Codec, Config, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
 use super::{Backend, Encoded};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::{Error, Frame, I420};
@@ -200,6 +200,14 @@ fn ended() -> Error {
 
 impl MediaCodec {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		// Plain CBR rather than `BITRATE_MODE_CBR_FD` only asks for no frame
+		// drops: a vendor's rate control may still drop one.
+		if config.frame_drops == FrameDrops::Never {
+			return Err(super::refuse_frame_drops(
+				NAME,
+				"a vendor's rate control may drop frames under CBR",
+			));
+		}
 		let format = encoder_format(config, mime(config.codec))?;
 		let codec = start(config.codec, &format)?;
 
@@ -502,6 +510,7 @@ impl Backend for MediaCodec {
 
 	fn applied(&self) -> Applied {
 		// Hints an older device drops silently, and the NDK does not say which.
+		// Frame drops stay allowed: open refuses `FrameDrops::Never`.
 		let qp = match (self.qp.min, self.qp.max) {
 			(Some(min), Some(max)) => format!(", QP {min}-{max} requested"),
 			(Some(min), None) => format!(", QP floor {min} requested"),
@@ -826,76 +835,5 @@ mod tests {
 			assert_eq!(format.i32(KEY_VIDEO_QP_MIN), floor.map(i32::from), "{qp:?}");
 			assert_eq!(format.i32(KEY_VIDEO_QP_MAX), qp.max.map(i32::from), "{qp:?}");
 		}
-	}
-
-	/// A ceiling sharpens a still, detailed picture's periodic keyframe on a
-	/// codec that honors it. Reported rather than asserted: the bounds are
-	/// requests a codec may ignore.
-	#[test]
-	#[ignore = "needs an Android device or emulator: just rs android-test"]
-	fn a_qp_ceiling_requests_a_sharper_keyframe() {
-		use super::super::test_util::still_keyframe;
-
-		let at = |qp| Config {
-			backend: crate::encode::Backend::Named(NAME.into()),
-			qp,
-			..Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let (held, _) = still_keyframe(&at(Qp::default())).expect("a MediaCodec encoder");
-		let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).expect("a MediaCodec encoder");
-		assert!(controls.contains("QP ceiling 34 requested"), "{controls}");
-		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34 requested");
-	}
-
-	#[test]
-	#[ignore = "needs an Android device or emulator: just rs android-test"]
-	fn encodes_a_keyframe_with_parameter_sets_inline() {
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		let mut backend = MediaCodec::open(&config).expect("a MediaCodec encoder");
-
-		let size = config.size();
-		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(timestamp(0), crate::Surface::I420(i420));
-
-		// One frame into a codec that just started, so it lands before the codec may
-		// have handed out an input buffer, and it must not be dropped for that.
-		let mut encoded = backend.encode_all(&frame, true).unwrap();
-		encoded.extend(backend.flush_all().unwrap());
-		let first = encoded.first().expect("the only frame was encoded");
-		assert!(first.keyframe);
-		moq_mux::codec::h264::config(&first.payload).expect("a keyframe carrying its own parameter sets");
-	}
-
-	/// The pictures after a flush still encode, and the group cut after it opens
-	/// with a keyframe. That holds whether the flush drained a held frame through
-	/// end of stream, reopening the codec, or found nothing held and skipped it.
-	#[test]
-	#[ignore = "needs an Android device or emulator: just rs android-test"]
-	fn encodes_again_after_a_flush() {
-		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		let mut backend = MediaCodec::open(&config).expect("a MediaCodec encoder");
-
-		let size = config.size();
-		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-		// Each run is a group, cut at its first frame, as a publisher flushing at
-		// group boundaries does.
-		let mut run = |frames: std::ops::Range<u64>| {
-			let mut encoded = Vec::new();
-			let start = frames.start;
-			for index in frames {
-				let frame = Frame::new(timestamp(index * 33_333), crate::Surface::I420(i420.clone()));
-				encoded.extend(backend.encode_all(&frame, index == start).unwrap());
-			}
-			encoded.extend(backend.flush_all().unwrap());
-			encoded
-		};
-
-		// The encoder may drop a picture when no input buffer frees in time, so
-		// count none exactly; a codec stuck at end of stream encodes nothing.
-		assert!(!run(0..5).is_empty(), "nothing encoded before the flush");
-		let after = run(5..10);
-		let first = after.first().expect("nothing encoded after the flush");
-		assert!(first.keyframe, "the group after a flush opens with a keyframe");
-		assert!(after.iter().all(|unit| unit.timestamp >= timestamp(5 * 33_333)));
 	}
 }

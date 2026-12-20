@@ -306,30 +306,9 @@ unsafe fn adopt_plane(
 /// would produce, with pixels it chose itself.
 #[cfg(all(test, feature = "vaapi"))]
 pub(super) mod fixture {
-	use std::sync::Arc;
 
 	use super::*;
 	use crate::frame::DmaBufLayout;
-
-	/// The VA-API fourcc naming the same layout as a DRM format.
-	///
-	/// DRM spells a packed pixel from its most significant byte down and VA-API
-	/// from its first byte in memory, so one layout has two reversed names. The
-	/// planar formats' two vocabularies agree.
-	fn va_fourcc(format: DrmFormat) -> Result<u32, Error> {
-		match format {
-			DrmFormat::XRGB8888 => Ok(kodecs_vaapi::VA_FOURCC_BGRX),
-			DrmFormat::ARGB8888 => Ok(kodecs_vaapi::VA_FOURCC_BGRA),
-			DrmFormat::XBGR8888 => Ok(kodecs_vaapi::VA_FOURCC_RGBX),
-			DrmFormat::ABGR8888 => Ok(kodecs_vaapi::VA_FOURCC_RGBA),
-			DrmFormat::NV12 => Ok(kodecs_vaapi::VA_FOURCC_NV12),
-			DrmFormat::YUV420 => Ok(kodecs_vaapi::VA_FOURCC_I420),
-			format => Err(err(format!(
-				"no VA-API format for DMA-BUF format {:#x}",
-				format.as_raw()
-			))),
-		}
-	}
 
 	/// The rows and row length of each plane of `format` at `size`, tightly
 	/// packed, in the order the format lists them.
@@ -348,13 +327,14 @@ pub(super) mod fixture {
 
 	/// A DMA-BUF of `format` and `size` holding `pixels`, which are the planes
 	/// tightly packed one after another.
-	///
-	/// `None` when the host has no VA-API device or its driver will not allocate
-	/// or export such a surface, which is how this skips on a builder rather
-	/// than failing there. It says which on the way out.
-	pub(in crate::render) fn surface(format: DrmFormat, size: Size, pixels: &[u8]) -> Option<DmaBuf> {
-		let fourcc = va_fourcc(format).expect("a VA-API format");
-		let display = kodecs_vaapi::Display::open()?;
+	pub(in crate::render) fn surface(format: DrmFormat, size: Size, pixels: &[u8]) -> DmaBuf {
+		let fourcc = match format {
+			DrmFormat::NV12 => kodecs_vaapi::VA_FOURCC_NV12,
+			DrmFormat::YUV420 => kodecs_vaapi::VA_FOURCC_I420,
+			_ => panic!("unknown fixture format {format:?}"),
+		};
+		let display =
+			kodecs_vaapi::Display::open_drm_display(crate::frame::vaapi::test_node()).expect("open VA-API display");
 		let mut surface = display
 			.create_surfaces::<()>(
 				kodecs_vaapi::VA_RT_FORMAT_YUV420,
@@ -367,18 +347,15 @@ pub(super) mod fixture {
 				Some(kodecs_vaapi::UsageHint::USAGE_HINT_DECODER | kodecs_vaapi::UsageHint::USAGE_HINT_EXPORT),
 				vec![()],
 			)
-			.map_err(|e| eprintln!("no {fourcc:#x} surface on this driver: {e}"))
-			.ok()?
+			.expect("allocate VA-API surface")
 			.pop()
 			.expect("one surface");
 
-		upload(&display, &mut surface, format, size, pixels)?;
+		upload(&display, &mut surface, fourcc, rows(format, size), pixels);
 
-		let exported = surface
-			.export_prime()
-			.map_err(|e| eprintln!("this driver will not export a {fourcc:#x} surface: {e}"))
-			.ok()?;
-		Some(adopt(&exported, format, size))
+		surface.sync().expect("complete the upload before export");
+		let exported = surface.export_prime().expect("export VA-API surface");
+		adopt(&exported, format, size)
 	}
 
 	/// Wrap a VA-API surface export as the [`DmaBuf`] the renderer consumes.
@@ -393,11 +370,7 @@ pub(super) mod fixture {
 	/// When the driver splits the surface across objects, which is a shape the
 	/// importer cannot read: the offsets would address memory it never sees, and
 	/// the comparison would fail somewhere far from the cause.
-	pub(in crate::render) fn adopt(
-		exported: &kodecs_vaapi::DrmPrimeSurfaceDescriptor,
-		format: DrmFormat,
-		size: Size,
-	) -> DmaBuf {
+	fn adopt(exported: &kodecs_vaapi::DrmPrimeSurfaceDescriptor, format: DrmFormat, size: Size) -> DmaBuf {
 		let [object] = exported.objects.as_slice() else {
 			panic!(
 				"the fixture needs one object holding every plane, got {}",
@@ -405,6 +378,7 @@ pub(super) mod fixture {
 			);
 		};
 		let layer = exported.layers.first().expect("an exported layer");
+		assert_eq!(layer.drm_format, format.as_raw());
 		let planes = (0..layer.num_planes as usize)
 			.map(|index| DmaBufPlane::new(layer.offset[index], layer.pitch[index]))
 			.collect();
@@ -421,31 +395,26 @@ pub(super) mod fixture {
 	/// offsets and pitches. A `vaCreateImage` upload rather than a derived one,
 	/// so the driver writes the pixels into whatever layout the surface has.
 	fn upload(
-		display: &Arc<kodecs_vaapi::Display>,
+		display: &kodecs_vaapi::Display,
 		surface: &mut kodecs_vaapi::Surface<()>,
-		format: DrmFormat,
-		size: Size,
+		fourcc: u32,
+		planes: Vec<(usize, usize)>,
 		pixels: &[u8],
-	) -> Option<()> {
-		let fourcc = va_fourcc(format).expect("a VA-API format");
+	) {
 		let image_format = display
 			.query_image_formats()
 			.expect("query image formats")
 			.into_iter()
 			.find(|image| image.fourcc == fourcc)
-			.or_else(|| {
-				eprintln!("this driver has no {fourcc:#x} image format");
-				None
-			})?;
+			.expect("matching VA-API image format");
 
-		let mut image = kodecs_vaapi::ImageMut::create_uninitialized(surface, image_format)
-			.map_err(|e| eprintln!("this driver will not create a {fourcc:#x} image: {e}"))
-			.ok()?;
+		let mut image =
+			kodecs_vaapi::ImageMut::create_uninitialized(surface, image_format).expect("create VA-API image");
 		let va_image = *image.image();
 		let destination: &mut [u8] = image.as_mut();
 
 		let mut source = pixels;
-		for (plane, (rows, length)) in rows(format, size).into_iter().enumerate() {
+		for (plane, (rows, length)) in planes.into_iter().enumerate() {
 			let (pitch, offset) = (va_image.pitches[plane] as usize, va_image.offsets[plane] as usize);
 			for row in 0..rows {
 				let start = offset + row * pitch;
@@ -455,7 +424,6 @@ pub(super) mod fixture {
 		}
 
 		image.put().expect("put the uploaded image");
-		Some(())
 	}
 }
 

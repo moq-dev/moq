@@ -1,3 +1,5 @@
+mod pace;
+
 use bytes::Bytes;
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
@@ -62,7 +64,7 @@ pub(crate) async fn serve_ws(
 	options.quic = state.quic.clone();
 
 	let upgrade = hyper::upgrade::on(&mut request);
-	tokio::spawn(async move {
+	tokio::spawn(crate::task::boxed(async move {
 		let upgraded = match upgrade.await {
 			Ok(upgraded) => upgraded,
 			Err(err) => {
@@ -71,7 +73,7 @@ pub(crate) async fn serve_ws(
 			}
 		};
 		serve_upgraded(upgraded, options, state).await;
-	});
+	}));
 	Ok(switching_protocols(&key, &protocol))
 }
 
@@ -87,7 +89,8 @@ fn upgrade_key(request: &Request) -> Option<HeaderValue> {
 				.any(|item| item.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
 		})
 	};
-	let upgrade = request.method() == Method::GET
+	let upgrade = request.version() == axum::http::Version::HTTP_11
+		&& request.method() == Method::GET
 		&& lists(header::CONNECTION, "upgrade")
 		&& lists(header::UPGRADE, "websocket")
 		&& headers
@@ -135,9 +138,16 @@ async fn serve_upgraded(
 		Ok(parts) => {
 			#[cfg(test)]
 			RECLAIMED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			serve_socket(parts.io.into_inner().into_inner(), parts.read_buf, options, state).await
+			serve_socket(
+				parts.io.into_inner().into_inner(),
+				Some(Stream::tcp),
+				parts.read_buf,
+				options,
+				state,
+			)
+			.await
 		}
-		Err(upgraded) => serve_socket(TokioIo::new(upgraded), Bytes::new(), options, state).await,
+		Err(upgraded) => serve_socket(TokioIo::new(upgraded), None, Bytes::new(), options, state).await,
 	}
 }
 
@@ -147,7 +157,7 @@ where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	let (setup, driver) = moq_tokio::websocket::accept(io, options).await?;
-	tokio::spawn(driver);
+	tokio::spawn(crate::task::boxed(driver));
 	setup.read().await
 }
 
@@ -156,8 +166,13 @@ where
 ///
 /// A client sends no frame until it has the 101, so bytes already read past the request
 /// came from a peer that broke the handshake, and the connection is dropped.
-async fn serve_socket<S>(io: S, read: Bytes, options: moq_tokio::websocket::Options, state: Arc<WebState>)
-where
+async fn serve_socket<S>(
+	io: S,
+	tcp: Option<fn(&S) -> &tokio::net::TcpStream>,
+	read: Bytes,
+	options: moq_tokio::websocket::Options,
+	state: Arc<WebState>,
+) where
 	S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	if !read.is_empty() {
@@ -167,7 +182,9 @@ where
 		);
 		return;
 	}
-	let Some(request) = state.shutdown.until_deadline(accept(io, options)).await else {
+	let (io, pacer) = pace::Paced::new(io, tcp);
+	// Keep the two pacing timers out of the nested handshake futures on debug stacks.
+	let Some(request) = state.shutdown.until_deadline(accept(Box::new(io), options)).await else {
 		return;
 	};
 	let request = match request {
@@ -178,7 +195,7 @@ where
 		}
 	};
 	// Numbered like a QUIC accept, so its `conn{id=...}` never reuses a QUIC one's id.
-	crate::connection::Connection::new(request, state.cluster.clone(), state.auth.clone())
+	crate::connection::Connection::websocket(request, state.cluster.clone(), state.auth.clone(), pacer)
 		.with_id(state.cluster.next_connection_id())
 		.with_shutdown(state.shutdown.clone())
 		.with_sessions(state.sessions.clone())
@@ -487,13 +504,13 @@ mod tests {
 				let wire = negotiate_subprotocol(request.headers(), &moq_net::Versions::default())?;
 				let upgrade = hyper::upgrade::on(&mut request);
 				let response = switching_protocols(&key, &wire);
-				tokio::spawn(async move {
+				tokio::spawn(crate::task::boxed(async move {
 					let upgraded = upgrade.await.expect("upgrade");
 					let (session, driver) = qmux::ws::Upgraded::new(TokioIo::new(upgraded), &wire)
 						.accept()
 						.await
 						.expect("the upgrade selected a QMux subprotocol");
-					tokio::spawn(driver);
+					tokio::spawn(crate::task::boxed(driver));
 					let _ = tx.send(Observed {
 						wire: Some(wire),
 						app: session.protocol().map(str::to_owned),
@@ -501,7 +518,7 @@ mod tests {
 					// Hold the session open so the client stays alive long enough
 					// to observe the negotiated subprotocol.
 					let _ = session.closed().await;
-				});
+				}));
 				Ok::<_, StatusCode>(response)
 			}
 		});
@@ -511,9 +528,9 @@ mod tests {
 			.await
 			.expect("bind listener");
 		let addr = listener.local_addr().expect("local addr");
-		tokio::spawn(async move {
+		tokio::spawn(crate::task::boxed(async move {
 			axum::serve(listener, app).await.expect("axum serve");
-		});
+		}));
 		(addr, rx)
 	}
 
@@ -545,7 +562,7 @@ mod tests {
 			.connect(&format!("ws://{addr}/"))
 			.await
 			.expect("qmux client connect");
-		tokio::spawn(driver);
+		tokio::spawn(crate::task::boxed(driver));
 
 		assert_eq!(
 			session.protocol(),
@@ -585,7 +602,7 @@ mod tests {
 				.connect(&url)
 				.await
 				.unwrap_or_else(|e| panic!("server rejected advertised pair {entry}: {e}"));
-			tokio::spawn(driver);
+			tokio::spawn(crate::task::boxed(driver));
 
 			let observed = next_observed(&mut rx).await;
 			assert_eq!(
@@ -606,7 +623,7 @@ mod tests {
 			.connect(&url)
 			.await
 			.expect("qmux-00.moqt-18 should downgrade to a bare fallback, not fail");
-		tokio::spawn(driver);
+		tokio::spawn(crate::task::boxed(driver));
 
 		let observed = next_observed(&mut rx).await;
 		assert_eq!(
@@ -694,7 +711,10 @@ mod tests {
 			admission.enter().unwrap(),
 		);
 		options.link.alpn = Some(alpn.clone());
-		let server = tokio::spawn(accept(Pipe::new(server_io, frozen.clone()), options));
+		let server = tokio::spawn(crate::task::boxed(accept(
+			Pipe::new(server_io, frozen.clone()),
+			options,
+		)));
 
 		// A real qmux peer, so the transport handshake completes and its 10s
 		// timeout is out of the picture before we go silent. It never speaks moq,
@@ -704,7 +724,7 @@ mod tests {
 			.connect()
 			.await
 			.unwrap();
-		tokio::spawn(driver);
+		tokio::spawn(crate::task::boxed(driver));
 
 		// Paused time only advances once every task is idle, so this resolves
 		// exactly when both ends have settled.
@@ -742,14 +762,17 @@ mod tests {
 		);
 		options.link.alpn = Some(alpn.clone());
 		let start = kio::clock::now();
-		let server = tokio::spawn(accept(Pipe::new(server_io, Arc::new(AtomicBool::new(false))), options));
+		let server = tokio::spawn(crate::task::boxed(accept(
+			Pipe::new(server_io, Arc::new(AtomicBool::new(false))),
+			options,
+		)));
 
 		// A live qmux peer that answers keep-alives but never speaks moq.
 		let (client, driver) = qmux::ws::Upgraded::new(Pipe::new(client_io, Arc::new(AtomicBool::new(false))), &alpn)
 			.connect()
 			.await
 			.unwrap();
-		tokio::spawn(driver);
+		tokio::spawn(crate::task::boxed(driver));
 
 		let err = server
 			.await

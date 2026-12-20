@@ -85,6 +85,12 @@ export class Framer {
 		return output;
 	}
 
+	/** The unfinished frame at a format change, before new samples arrive on another grid. */
+	get partial(): AudioFrame | undefined {
+		if (!this.#written) return undefined;
+		return { timestamp: this.next, channels: this.#buffer.map((plane) => plane.subarray(0, this.#written)) };
+	}
+
 	/** Where the next frame will start. Throws until the first input sets the origin. */
 	get next(): Duration {
 		return this.#timestamp();

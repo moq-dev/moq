@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 # Build and package moq-ffi native libraries for release.
 # Usage: ./build.sh [--target TARGET] [--version VERSION] [--output DIR] [--bindings-only [--library PATH]]
@@ -16,7 +18,7 @@ WORKSPACE_DIR="$(cd "$RS_DIR/.." && pwd)"
 
 # Resolve cargo target directory (respects CARGO_TARGET_DIR, .cargo/config, etc.)
 TARGET_BASE_DIR=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps |
-    jq -er .target_directory)
+    jq --binary -er '.target_directory | gsub("\\\\"; "/")')
 
 # Defaults
 TARGET=""
@@ -93,11 +95,6 @@ is_android() {
     [[ "$1" == *"-android"* || "$1" == *"-androideabi"* ]]
 }
 
-# Check if target is an iOS target
-is_ios() {
-    [[ "$1" == *"-apple-ios"* ]]
-}
-
 # Check if target can run on the host (for binding generation)
 can_run_on_host() {
     local target="$1"
@@ -111,7 +108,7 @@ can_run_on_host() {
 check_android_library() {
     local clang bin
     # The NDK cargo-ndk built with, which it may have found without ANDROID_NDK_HOME.
-    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq -er .CLANG_PATH)
+    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq --binary -er '.CLANG_PATH | gsub("\\\\"; "/")')
     bin=$(dirname "$clang")
     if [[ ! -x "$bin/llvm-nm" || ! -x "$bin/llvm-readelf" ]]; then
         echo "Error: no llvm-nm / llvm-readelf beside the NDK's clang ('$clang')" >&2
@@ -159,6 +156,19 @@ build_target() {
         if [[ "$target" == "aarch64-unknown-linux-gnu" && "$target" != "$HOST_TARGET" ]]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
         fi
+        if [[ "$target" == "x86_64-pc-windows-gnu" && "$target" != "$HOST_TARGET" ]]; then
+            if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+                mingw_cc=x86_64-w64-mingw32-gcc
+            elif [[ "$HOST_TARGET" == *-windows-* ]] && command -v gcc >/dev/null 2>&1; then
+                mingw_cc=gcc
+            else
+                echo "Error: x86_64-pc-windows-gnu needs a MinGW gcc linker" >&2
+                exit 1
+            fi
+            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$mingw_cc"
+            export CC_x86_64_pc_windows_gnu="$mingw_cc"
+            export CXX_x86_64_pc_windows_gnu="${mingw_cc/gcc/g++}"
+        fi
 
         # An explicit host --target changes dependency cache identities too.
         if [[ "$target" != "$HOST_TARGET" ]]; then
@@ -172,7 +182,7 @@ build_target() {
         *-windows-*) library=moq_ffi.dll ;;
         *) library=libmoq_ffi.so ;;
     esac
-    BUILT_LIBRARY=$(jq -ers --arg root "$TARGET_BASE_DIR" --arg target "$target" \
+    BUILT_LIBRARY=$(jq --binary -ers --arg root "$TARGET_BASE_DIR" --arg target "$target" \
         --arg host "$HOST_TARGET" --arg profile release --arg library "$library" \
         -f "$WORKSPACE_DIR/sh/rs/ffi-artifact.jq" <<<"$messages")
 }
@@ -186,8 +196,10 @@ generate_bindings() {
 
     for lang in kotlin swift python; do
         echo "  Generating $lang bindings..."
+        local config=()
+        [[ "$lang" != kotlin ]] || config=(--config "$SCRIPT_DIR/uniffi-kotlin.toml")
         cargo run --locked --release --package uniffi-bindgen --features cli --manifest-path "$WORKSPACE_DIR/Cargo.toml" -- \
-            generate --library "$lib_path" \
+            generate --library "$lib_path" ${config[@]+"${config[@]}"} \
             --language "$lang" --out-dir "$OUTPUT_DIR/bindings/$lang"
     done
 
@@ -199,15 +211,6 @@ generate_bindings() {
         uniffi-bindgen-go --library "$lib_path" --out-dir "$OUTPUT_DIR/bindings/go"
     else
         echo "  Skipping go bindings: uniffi-bindgen-go not on PATH"
-    fi
-
-    if command -v uniffi_bindgen_dart >/dev/null 2>&1; then
-        echo "  Generating dart bindings..."
-        uniffi_bindgen_dart --library "$lib_path" \
-            --config "$WORKSPACE_DIR/dart/uniffi.toml" \
-            --out-dir "$OUTPUT_DIR/bindings/dart"
-    else
-        echo "  Skipping dart bindings: uniffi_bindgen_dart not on PATH"
     fi
 
     # C++ uses a third-party bindgen too: a fork carrying LiveKit's async support
@@ -223,7 +226,7 @@ generate_bindings() {
     fi
 
     if [[ "$ARCHIVE" == true ]]; then
-        for lang in kotlin swift python go dart cpp; do
+        for lang in kotlin swift python go cpp; do
             if [[ -d "$OUTPUT_DIR/bindings/$lang" ]]; then
                 local archive="moq-ffi-${VERSION}-${lang}.tar.gz"
                 tar -czf "$OUTPUT_DIR/$archive" -C "$OUTPUT_DIR/bindings" "$lang"
@@ -267,18 +270,14 @@ rm -rf "$PACKAGE_DIR"
 mkdir -p "$PACKAGE_DIR/lib"
 TARGET_DIR=$(dirname "$BUILT_LIBRARY")
 
-if [[ "$TARGET" == *"-windows-"* ]]; then
+if [[ "$TARGET" == "x86_64-pc-windows-gnu" ]]; then
+    # MinGW cgo links GNU archives. MSVC consumers use the separate target.
+    cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
+
+elif [[ "$TARGET" == *"-windows-"* ]]; then
     cp "$TARGET_DIR/moq_ffi.dll" "$PACKAGE_DIR/lib/"
     cp "$TARGET_DIR/moq_ffi.dll.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
     cp "$TARGET_DIR/moq_ffi.lib" "$PACKAGE_DIR/lib/" 2>/dev/null || true
-
-elif is_ios "$TARGET"; then
-    # Both, like macOS below: Swift links the staticlib, while Dart's Native
-    # Assets hook bundles the cdylib (the SDK does not implement static
-    # linking). rustc emits a PLATFORM_IOS dylib for device and simulator
-    # alike, so this is a packaging choice rather than a platform limit.
-    cp "$TARGET_DIR/libmoq_ffi.a" "$PACKAGE_DIR/lib/"
-    cp "$TARGET_DIR/libmoq_ffi.dylib" "$PACKAGE_DIR/lib/"
 
 elif is_android "$TARGET"; then
     # Android: shared library only

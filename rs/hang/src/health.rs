@@ -36,15 +36,22 @@ pub enum Role {
 
 /// The broadcast a report was read from, which observed every number in it.
 #[serde_with::serde_as]
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Observer {
 	/// The publisher's media broadcast, or the viewer's echo broadcast.
+	#[serde(deserialize_with = "deserialize_path")]
 	pub path: moq_net::Path,
 	/// The reporting broadcast's identity, when it was resolved through an origin.
 	#[serde_as(as = "Option<serde_with::DisplayFromStr>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub identity: Option<moq_net::Identity>,
+}
+
+/// A path read back from its string, refused where [`moq_net::Path::new`] refuses it.
+fn deserialize_path<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<moq_net::Path, D::Error> {
+	let path = String::deserialize(deserializer)?;
+	moq_net::Path::new(&path).map_err(serde::de::Error::custom)
 }
 
 impl Observer {
@@ -267,7 +274,7 @@ pub enum Input {
 }
 
 /// One input's value and the grade it earned.
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Evidence {
 	/// The input graded.
@@ -280,7 +287,7 @@ pub struct Evidence {
 }
 
 /// The reporting connection's grade and its loss over the interval.
-#[derive(Serialize, Debug, Clone, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Connection {
@@ -289,7 +296,7 @@ pub struct Connection {
 	/// Every input graded for the role, in a fixed order.
 	pub evidence: Vec<Evidence>,
 	/// The transport sample plus the report's age exceeds [Thresholds::stale], so its evidence grades unknown.
-	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub stale: bool,
 	/// Bytes lost over the interval.
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -300,7 +307,7 @@ pub struct Connection {
 }
 
 /// One rendition's grade and its delivery over the interval.
-#[derive(Serialize, Debug, Clone, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub struct Rendition {
 	/// The worst graded evidence, or unknown when none was graded.
@@ -320,7 +327,7 @@ pub struct Rendition {
 
 /// A client's health over one sample, every number observed by [Health::observer].
 #[serde_with::serde_as]
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Health {
 	/// Which client wrote the reports.
@@ -330,7 +337,7 @@ pub struct Health {
 	/// The worst verdict of the connection and every rendition.
 	pub verdict: Verdict,
 	/// The report is older than [Thresholds::stale], so every verdict is unknown.
-	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub stale: bool,
 	/// The interval the deltas span; absent without a previous report to diff against.
 	#[serde_as(as = "Option<Millis>")]
@@ -733,6 +740,15 @@ mod tests {
 		for case in cases() {
 			let actual = serde_json::to_value(health(&case, &Thresholds::default())).unwrap();
 			assert_eq!(numeric(actual), numeric(case.health.clone()), "{}", case.name);
+		}
+	}
+
+	/// The verdicts the shared fixtures record, written by either library, read back as graded.
+	#[test]
+	fn shared_fixtures_deserialize_as_graded() {
+		for case in cases() {
+			let recorded: Health = serde_json::from_value(case.health.clone()).unwrap();
+			assert_eq!(recorded, health(&case, &Thresholds::default()), "{}", case.name);
 		}
 	}
 

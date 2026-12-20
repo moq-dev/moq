@@ -12,6 +12,8 @@ mod consumer;
 mod container;
 mod echo;
 mod ext;
+#[cfg(test)]
+mod fields;
 mod hex;
 mod include;
 mod json;
@@ -23,6 +25,7 @@ mod root;
 mod skipped;
 mod stats;
 mod text;
+mod thumbnail;
 mod timeline;
 mod video;
 
@@ -42,6 +45,7 @@ pub use root::*;
 pub use skipped::Skipped;
 pub use stats::*;
 pub use text::*;
+pub use thumbnail::*;
 pub use timeline::*;
 pub use video::*;
 
@@ -127,6 +131,23 @@ impl<'de, T, U: serde_with::DeserializeAs<'de, T>> serde_with::DeserializeAs<'de
 	}
 }
 
+/// Take the member `key` out of `object`, keeping the others in order.
+///
+/// `Map::remove` moves the last member into the removed one's place once any crate in the build
+/// enables serde_json's `preserve_order` (qlog does), which would reorder the members a catalog
+/// keeps verbatim every time a relay decodes and re-encodes it.
+pub(crate) fn take(object: &mut serde_json::Map<String, serde_json::Value>, key: &str) -> Option<serde_json::Value> {
+	let mut taken = None;
+	object.retain(|name, value| {
+		if name != key {
+			return true;
+		}
+		taken = Some(value.take());
+		false
+	});
+	taken
+}
+
 /// An entry of a catalog map keyed by ID (a rendition, data track, or include), checked as it
 /// decodes and versioned as it encodes.
 pub(crate) trait Entry: serde::de::DeserializeOwned + serde::Serialize {
@@ -167,7 +188,7 @@ where
 
 	let decode = |mut value: serde_json::Value| -> crate::Result<Option<T>> {
 		// Taken out rather than left to the entry: written versions are computed, never carried.
-		if let Some(version) = value.as_object_mut().and_then(|entry| entry.remove("version"))
+		if let Some(version) = value.as_object_mut().and_then(|entry| take(entry, "version"))
 			&& serde_json::from_value::<u64>(version)? > VERSION
 		{
 			return Ok(None);
@@ -214,6 +235,13 @@ where
 		return Err(serde::ser::Error::custom(format!(
 			"catalog entry {id} must not carry a member `version`"
 		)));
+	}
+
+	// Refuse what decoding would, so a catalog built by hand never writes an entry readers drop.
+	for (id, config) in entries {
+		config
+			.check()
+			.map_err(|err| serde::ser::Error::custom(format!("malformed entry {id}: {err}")))?;
 	}
 
 	serializer.collect_map(entries.iter().map(|(id, config)| {

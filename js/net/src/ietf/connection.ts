@@ -3,7 +3,11 @@ import { type GetPromise, type Getter, Once, race, Signal } from "@moq/signals";
 import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
+import type { Audience } from "../bandwidth.ts";
+import type * as Broadcast from "../broadcast.ts";
+import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway } from "../connection/goaway.ts";
+import type { Carried } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, transportStats } from "../connection/stats.ts";
@@ -14,6 +18,7 @@ import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, type Stream } from "../stream.ts";
 import { withTimeout } from "../util/timeout.ts";
+import { Budget } from "../util/yield.ts";
 import { registerWire } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
 import { IetfSessionCode, type RequestKind } from "./error.ts";
@@ -32,6 +37,9 @@ import { Subscriber } from "./subscriber.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusRequest } from "./track.ts";
 import { type IetfVersion, Version, versionName } from "./version.ts";
+
+/** Shared by every session, so many reading GOAWAYs at once still yield. */
+const goawayBudget = new Budget();
 
 // The PADDING stream type (draft-18+): bytes a peer sends to probe for bandwidth.
 const PADDING = 0x132b3e28n;
@@ -83,6 +91,9 @@ export class Connection implements Session {
 	// the dialing side fails loud on a publication its grant does not cover.
 	#client: boolean;
 
+	// Draft 18's client GOAWAY names the first odd ID past the server's requests.
+	#nextServerId = 1n;
+
 	// Opens request streams and allocates request IDs.
 	#session: NativeSession;
 
@@ -91,6 +102,9 @@ export class Connection implements Session {
 
 	// Module for distributing tracks.
 	#subscriber: Subscriber;
+
+	// Broadcasts consumed directly, shared per path and ended with the session.
+	#direct = new DirectBroadcasts();
 
 	// The Hop IDs this session declared; see {@link Cluster}.
 	#cluster?: Cluster.Hops;
@@ -133,6 +147,8 @@ export class Connection implements Session {
 		liveness,
 		linkCost,
 		priority = 0,
+		carry,
+		audience,
 	}: {
 		url: URL;
 		quic: WebTransport;
@@ -165,6 +181,10 @@ export class Connection implements Session {
 		linkCost?: Cost;
 		/** This link's rank, which every route the peer sends carries. Defaults to 0. */
 		priority?: number;
+		/** What this dialer's requests carry as the session credential. */
+		carry?: Carried;
+		/** The connection whose allocator counts the subscriptions this session serves. */
+		audience?: Audience;
 	}) {
 		this.liveness = liveness;
 		this.url = url;
@@ -190,6 +210,8 @@ export class Connection implements Session {
 			handle,
 			draining: () => this.#goaway.peek() !== undefined || this.#phase.kind !== "open",
 		});
+		// Each request also carries the session credential, for a peer that reads tokens only there.
+		if (client && carry) this.#auth.carry(carry.token, carry.pinned);
 		// Left before anything observes the close, so a successor on the same handle never
 		// finds this session still active.
 		const leave = () => this.#auth.close();
@@ -198,7 +220,6 @@ export class Connection implements Session {
 			(info) => this.#closed.set(fromClose(info)),
 			(err: unknown) => this.#closed.set(error(err)),
 		);
-		this.#client = client;
 
 		this.#auth.violated.subscribe((err) => {
 			if (err) this.#violated(err);
@@ -214,6 +235,7 @@ export class Connection implements Session {
 			cluster,
 			grant: this.#auth.scope,
 			auth: this.#auth,
+			audience,
 		});
 		this.#cluster = cluster;
 		this.#subscriber = new Subscriber({
@@ -221,30 +243,47 @@ export class Connection implements Session {
 			quic,
 			cluster,
 			hidden,
-			activeCount,
 			goaway: this.#goaway,
+			liveness,
 			grant: this.#auth.scope,
 			auth: this.#auth,
 			link: { cost: linkCost ?? Cost.zero, priority },
 		});
 		registerWire(this, {
 			consume: (path) => this.#subscriber.consume(path),
-			// The drafts refuse overlapping SUBSCRIBE_NAMESPACEs (PREFIX_OVERLAP). A peer that
-			// declared MoQ Solicit is ours and holds both; any other may enforce it.
-			exclusive: solicit === undefined,
-			// Drained locally only: this compatibility layer sends no client GOAWAY.
+			// SOLICIT only governs unsolicited advertisements.
+			exclusive: true,
+			// No message ends the peer's routes before its close.
+			onPeerLeaving: () => () => {},
 			leave: () => {
-				if (this.#phase.kind === "open") this.#phase = { kind: "leaving" };
+				if (this.#phase.kind !== "open") return;
+				this.#phase = { kind: "leaving" };
+				if (!client) return;
+				const msg = new GoAway({
+					newSessionUri: "",
+					requestId: version === Version.DRAFT_18 ? this.#nextServerId : undefined,
+				});
+				// The session may close before the peer reads the drain signal.
+				Message.write(control.writer, GoAway.id, msg, version).catch((err: unknown) =>
+					console.debug("failed to send GOAWAY:", err),
+				);
 			},
 			auth: this.#auth,
 		});
 
+		void this.closed.then(() => this.#direct.end());
 		void this.#run(early);
 	}
 
 	/** Snapshot the transport's counters; see {@link Session.stats}. */
 	async stats(): Promise<Stats> {
 		return transportStats(this.#quic);
+	}
+
+	/** Consume a named broadcast directly over this session without discovery; see {@link Session.consumeBroadcast}. */
+	consumeBroadcast(path: Path.Valid | string): Broadcast.Consumer {
+		const valid = Path.from(path);
+		return this.#direct.consume(valid, () => this.#subscriber.consumeDirect(valid));
 	}
 
 	/** Withdraw announcements and wait up to one second for delivery before closing. */
@@ -327,12 +366,12 @@ export class Connection implements Session {
 
 	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
 	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(prefix, options));
+		return announce.list(this.#subscriber.wireRoutes(prefix, options));
 	}
 
-	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
-	routes(prefix?: Path.Valid, options?: announce.Options): announce.Routes {
-		return this.#subscriber.routes(prefix, options);
+	/** Coalesced route changes at or beneath `prefix`, for code that forwards routes. @internal */
+	wireRoutes(prefix?: Path.Valid, options?: announce.Options): announce.WireRoutes {
+		return this.#subscriber.wireRoutes(prefix, options);
 	}
 
 	/** Accepts request streams and dispatches them. */
@@ -378,16 +417,17 @@ export class Connection implements Session {
 			case BigInt(SUBSCRIBE_TRACKS_ID): {
 				// We list no tracks by PUBLISH, so each listing is refused on its own. Only its
 				// Request ID is read; the rest of the body goes unread.
-				const requestId = await Message.decode(stream.reader, async (body) => {
-					const id = await body.u62();
+				await Message.decode(stream.reader, async (body) => {
+					await body.u62();
 					await body.discard();
-					return id;
 				}).catch((err: unknown) => {
 					throw malformed(err, "subscribe_tracks");
 				});
-				this.#spend(requestId);
 				await handed(
-					this.#refuseUnsupported(stream, "subscribe_namespace", "SUBSCRIBE_TRACKS is not supported"),
+					refuse(stream, this.#session.version, "subscribe_namespace", {
+						condition: "not_supported",
+						reasonPhrase: "SUBSCRIBE_TRACKS is not supported",
+					}),
 				);
 				break;
 			}
@@ -400,8 +440,7 @@ export class Connection implements Session {
 			case BigInt(Fetch.id): {
 				const decoded = Fetch.decode(stream.reader, this.#session.version);
 				const msg = await this.#request(stream, "fetch", decoded);
-				// Only a relay answers a FETCH, from its cache.
-				if (msg) await handed(this.#refuseUnsupported(stream, "fetch", "FETCH is not supported"));
+				if (msg) await handed(this.#publisher.runFetch(msg, stream));
 				break;
 			}
 
@@ -443,22 +482,22 @@ export class Connection implements Session {
 			msg = await decoded;
 		} catch (err) {
 			if (!(err instanceof MalformedAuthToken) || err.requestId === undefined) throw malformed(err, kind);
-			this.#spend(err.requestId);
 			await this.#refuseToken(stream, kind);
 			return undefined;
 		}
-		this.#spend(msg.requestId);
+		if (this.#client && this.#session.version === Version.DRAFT_18) {
+			if (msg.requestId % 2n !== 1n || msg.requestId >= 1n << 62n) {
+				throw new ProtocolViolation("invalid server request ID", { code: IetfSessionCode.InvalidRequestId });
+			}
+			// A reordered request below the advertised cutoff can still finish.
+			if (msg.requestId < this.#nextServerId) return msg;
+			if (this.#phase.kind !== "open") {
+				await refuse(stream, this.#session.version, kind, { condition: "going_away", reasonPhrase: "leaving" });
+				return undefined;
+			}
+			this.#nextServerId = msg.requestId + 2n;
+		}
 		return msg;
-	}
-
-	/** Spend a request's ID, closing the session if it was already used. */
-	#spend(requestId: bigint) {
-		this.#session.checkRequestId(requestId);
-	}
-
-	/** Refuse a request we never serve NOT_SUPPORTED, ending its stream. */
-	async #refuseUnsupported(stream: Stream, kind: RequestKind, reasonPhrase: string) {
-		await refuse(stream, this.#session.version, kind, { condition: "not_supported", reasonPhrase });
 	}
 
 	/** Refuse a request MALFORMED_AUTH_TOKEN, ending its stream. Mirrors Rust's `token::reject`. */
@@ -543,7 +582,7 @@ export class Connection implements Session {
 	 * Reads GOAWAY from the SETUP stream.
 	 *
 	 * The session keeps serving after a GOAWAY so its groups in flight can finish while the
-	 * caller migrates; only the stream ending, or a second GOAWAY, closes it here.
+	 * caller migrates; only the stream ending closes it here, and any GOAWAY after the first is ignored.
 	 */
 	async #runGoAway(controlStream: Stream, version: IetfVersion) {
 		try {
@@ -555,25 +594,10 @@ export class Connection implements Session {
 					const msg = await this.#readGoAway(controlStream, version).catch((err: unknown) => {
 						throw malformed(err, "setup stream message");
 					});
-					if (this.#goaway.peek() !== undefined) throw new ProtocolViolation("duplicate GOAWAY");
-					// A client may leave, but only the server may name where to go.
-					if (!this.#client && msg.newSessionUri !== "") {
-						throw new ProtocolViolation("client GOAWAY must not name a redirect");
-					}
-					// Draft-18's Request ID names our IDs: even when we are the client, odd for a server.
-					// It is required here, on the control stream.
-					if (version === Version.DRAFT_18 && msg.requestId === undefined) {
-						throw new ProtocolViolation("draft-18 GOAWAY on the control stream lacks a Request ID");
-					}
-					if (msg.requestId !== undefined && msg.requestId % 2n !== (this.#client ? 0n : 1n)) {
-						throw new ProtocolViolation("GOAWAY Request ID has the wrong parity", {
-							code: IetfSessionCode.InvalidRequestId,
-						});
-					}
-					// Reject bytes already behind GOAWAY before a caller can close on the drain.
-					if (controlStream.reader.tryDecode((c) => c.u8()) !== undefined)
-						throw new ProtocolViolation("message after control stream GOAWAY");
-					this.#goaway.set(msg.drain());
+					if (this.#goaway.peek() === undefined) this.#goaway.set(msg.drain());
+					// A peer may send any number of GOAWAYs, so reading them must not hold the host.
+					const pause = goawayBudget.poll();
+					if (pause !== undefined) await pause;
 				}
 			};
 			const stopped = controlStream.writer.closed.then(() => {

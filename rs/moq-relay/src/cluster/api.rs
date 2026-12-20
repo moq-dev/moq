@@ -5,14 +5,15 @@ use std::path::PathBuf;
 
 /// Dynamic peer-list source, independent from mesh TLS trust.
 #[serde_with::serde_as]
-#[derive(usage_rs::Args, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(usage_rs::Args, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
 	/// Fetch peers from HTTPS, loopback HTTP, or a local file, refusing redirects,
 	/// reloading at runtime without a restart. The source returns a JSON array
 	/// of peers: bare URL strings and/or objects with `url`, `cost`, `token`,
-	/// and `upstream`, exactly as `--cluster-connect` accepts, e.g.
+	/// `upstream`, `priority`, `root`, `mounts`, `import`, and `export`, exactly as
+	/// `--cluster-connect` accepts, e.g.
 	/// `["https://a.pop.example/?cost=1", {"url": "https://b.pop.example/", "cost": 2}]`.
 	/// An http(s) URL is re-checked on a fixed cadence, with caching, conditional revalidation
 	/// (`ETag` / `Last-Modified`), and stale-if-error handled by the shared HTTP
@@ -36,4 +37,20 @@ pub struct Config {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "serde_with::OneOrMany<_>")]
 	pub root: Vec<PathBuf>,
+}
+
+impl std::fmt::Debug for Config {
+	/// Redact the URL: `Config::load` traces the whole resolved config, and an
+	/// endpoint may carry userinfo or a `?jwt=` token. A local path or unparseable
+	/// value prints as `...`, since it could be a mangled URL with the same secrets.
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		let url = self.url.as_deref().map(|url| match url::Url::parse(url) {
+			Ok(url) => moq_tokio::RedactedUrl::new(&url).to_string(),
+			Err(_) => "...".to_string(),
+		});
+		f.debug_struct("Config")
+			.field("url", &url)
+			.field("root", &self.root)
+			.finish()
+	}
 }

@@ -10,6 +10,24 @@ import type { Kind, Rendition } from "./rendition.ts";
  * with it. A class, so a signal holding one changes with each new slot.
  */
 export class Slot<Config = unknown> {
+	/** The track and immutable config the catalog committed together. */
+	readonly listed = new Signal<{ name: string; identity: Identity } | undefined>(undefined);
+
+	/** Open the replacement before it is discoverable, under a name reserved by this publication. */
+	prepare?: (media: Identity) => void;
+	readonly prepared = new Signal<
+		{ track: Moq.Track.Producer; identity: Identity; ready: Signal<boolean> } | undefined
+	>(undefined);
+
+	/** Retire an unlisted replacement superseded by another config or owner. */
+	discard(): void {
+		const pending = this.prepared.peek();
+		if (!pending) return;
+		this.prepared.set(undefined);
+		pending.track.finish();
+		pending.track.close();
+	}
+
 	/** The coded-size ceiling of the largest accepted probe (video). */
 	ceiling?: { width: number; height: number };
 
@@ -110,13 +128,28 @@ export class Publication {
 		return entry;
 	}
 
+	/** Reserve a replacement without moving the catalog or retiring the outgoing track. */
+	prepare(entry: Entry, media: Identity, create: (name: string) => Moq.Track.Producer): void {
+		const slot = entry.slot;
+		if (Json.deepEqual(slot.prepared.peek()?.identity, media)) return;
+		slot.discard();
+		if (Json.deepEqual(slot.listed.peek()?.identity, media)) return;
+		const name = this.#mint(entry.id);
+		const track = create(name);
+		this.#names.set(name, { id: entry.id, identity: media });
+		slot.prepared.set({ track, identity: media, ready: new Signal(false) });
+	}
+
 	/**
 	 * The track name `rendition` would serve its config's `identity` under: its current one, or a
 	 * fresh one for a new identity. Everything else updates the served track in place. Changes
 	 * nothing until {@link commit}, so a catalog edit that fails leaves the tracks alone.
 	 */
 	name(rendition: Rendition<unknown>, identity: Identity): string {
-		const current = this.#entries.get(rendition.name)?.name ?? rendition.name;
+		const entry = this.#entries.get(rendition.name);
+		const prepared = entry?.slot.prepared.peek();
+		if (prepared && Json.deepEqual(prepared.identity, identity)) return prepared.track.name;
+		const current = entry?.name ?? rendition.name;
 		const listed = this.#names.get(current)?.identity;
 		if (listed && !Json.deepEqual(listed, identity)) return this.#mint(rendition.name);
 		return current;
@@ -128,6 +161,7 @@ export class Publication {
 		if (entry.name !== name) this.#move(entry, name);
 		const listed = this.#names.get(name);
 		if (listed && !listed.identity) listed.identity = identity;
+		entry.slot.listed.set({ name, identity });
 	}
 
 	/**
@@ -157,7 +191,11 @@ export class Publication {
 
 	/** End every track. */
 	close(): void {
-		for (const { track } of this.#entries.values()) track?.finish();
+		for (const { slot, track } of this.#entries.values()) {
+			slot.prepare = undefined;
+			slot.discard();
+			track?.finish();
+		}
 		for (const { track } of this.#entries.values()) track?.close();
 	}
 }
@@ -171,7 +209,7 @@ export type Identity = Record<string, unknown>;
 const IDENTITY: Record<Kind, readonly string[]> = {
 	video: ["codec", "description", "container", "displayAspectWidth", "displayAspectHeight", "interlaced"],
 	audio: ["codec", "description", "container", "sampleRate", "numberOfChannels"],
-	text: ["format", "container"],
+	text: ["format", "container", "channel"],
 };
 
 /**

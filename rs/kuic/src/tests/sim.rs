@@ -1,7 +1,8 @@
 //! Random workloads over a seeded, impaired network, asserting what must hold on any path
 //!
 //! `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick the workloads, and `just rs quic-sim` sweeps a fresh
-//! seed. A failure prints the shrunken case, whose `seed` replays the run exactly.
+//! seed. A failure prints the shrunken case, whose `seed` regenerates the run, though std hash
+//! order may still run it in another order.
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestCaseResult, TestRunner};
@@ -313,6 +314,8 @@ fn spec() -> impl Strategy<Value = Spec> {
 struct Outcome {
 	/// Whether each side, client then server, sent in a way priority alone orders
 	prioritized: [bool; 2],
+	/// The forced key updates each side, client then server, started
+	key_updates: [usize; 2],
 	elapsed: Duration,
 	client: String,
 	server: String,
@@ -639,6 +642,7 @@ fn run(case: &Case) -> Result<Outcome, TestCaseError> {
 
 	Ok(Outcome {
 		prioritized,
+		key_updates: extra.as_ref().map_or([0; 2], workloads::Run::key_updates),
 		elapsed: pair.time - start,
 		client: format!("{:?}", pair.client_conn_mut(client_ch).stats()),
 		server: format!("{:?}", pair.server_conn_mut(server_ch).stats()),
@@ -663,4 +667,39 @@ fn check_priority(sends: &[Sending], recvs: &[Receiving]) -> Result<(), TestCase
 		}
 	}
 	Ok(())
+}
+
+#[test]
+fn reconnect_during_drain() {
+	let _guard = subscribe();
+	// Split the ClientHello over two Initials, as with a hybrid key share.
+	let alpn: Vec<Vec<u8>> = (0..4).map(|i| vec![b'a' + i; 255]).collect();
+	let server = server::Config::new(Arc::new(server_crypto_with_alpn(alpn.clone())));
+	let mut pair = Pair::new(Default::default(), server);
+	let config = client::Config::new(Arc::new(client_crypto_with_alpn(alpn)));
+	let (client, server) = pair.connect_with(config.clone());
+	let now = pair.time;
+	pair.client_conn_mut(client).close(now, VarInt(0), String::new());
+	pair.drive_client();
+	pair.drive_server();
+	assert!(pair.server_conn_mut(server).is_closed());
+	assert!(!pair.server_conn_mut(server).is_drained());
+
+	let next = pair.begin_connect(config);
+	pair.drive_client();
+	// Only the tail arrives intact. Its ACK is corrupt too, so the client retries
+	// with the original destination ID after the old connection drains.
+	*pair.server.inbound[0].2.last_mut().unwrap() ^= 1;
+	pair.drive_server();
+	if pair.client.inbound.is_empty() {
+		pair.time = pair.client.next_wakeup().unwrap();
+		pair.drive_client();
+		pair.drive_server();
+	}
+	let accepted = pair.server.assert_accept();
+	assert_ne!(accepted, server);
+	*pair.client.inbound[0].2.last_mut().unwrap() ^= 1;
+	pair.drive();
+	pair.server.assert_no_accept();
+	pair.finish_connect(next, accepted);
 }

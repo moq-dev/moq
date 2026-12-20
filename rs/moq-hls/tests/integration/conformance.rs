@@ -52,13 +52,13 @@ const HOLD: Duration = Duration::from_secs(1);
 /// estimate update and once the broadcast ends.
 const RELOAD: usize = 8;
 
-#[tokio::test(start_paused = true)]
-#[ignore = "runs ffmpeg and ffprobe; `just rs hls-conformance` runs it"]
-async fn segments_match_their_manifests() {
-	let dir = tempfile::tempdir().expect("tempdir");
-	let ts = encode(dir.path()).await;
-
-	let pair = Pair::connect().await;
+pub(super) fn publish(
+	pair: &Pair,
+) -> (
+	moq_net::origin::Route,
+	moq_mux::catalog::Producer,
+	moq_mux::import::Demuxer,
+) {
 	let publication = pair
 		.publisher
 		.route("live", moq_net::origin::RouteOptions::default())
@@ -66,12 +66,23 @@ async fn segments_match_their_manifests() {
 	let mut broadcast = publication.broadcast().clone();
 	let mut seeded = moq_mux::catalog::hang::Catalog::<()>::default();
 	seeded.sync.interval = Some(DURATION);
-	let mut catalog =
+	let catalog =
 		moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default().with_catalog(seeded))
 			.expect("catalog");
 	let init = moq_mux::import::ContainerInit::new(moq_mux::import::ContainerFormat::Ts, Bytes::new());
-	let mut import = moq_mux::import::Demuxer::new(broadcast, catalog.reserve(), &init).expect("import");
+	let import = moq_mux::import::Demuxer::new(broadcast, catalog.reserve(), &init).expect("import");
 
+	(publication, catalog, import)
+}
+
+#[tokio::test(start_paused = true)]
+#[ignore = "runs ffmpeg and ffprobe; `just rs hls-conformance` runs it"]
+async fn segments_match_their_manifests() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let ts = encode(dir.path(), SECONDS, &[], &[], &[]).await;
+
+	let pair = Pair::connect().await;
+	let (_publication, mut catalog, mut import) = publish(&pair);
 	let mut config = moq_hls::export::Config::default();
 	config.window = WINDOW;
 	let server = Server::new(pair.subscriber.consume(), config.into());
@@ -125,29 +136,30 @@ async fn settle() {
 }
 
 /// Encode the ladder as one transport stream in `dir`.
-async fn encode(dir: &Path) -> Vec<u8> {
-	// video1 in two halves, each opening with its own parameter sets, so the stream reconfigures.
+pub(super) async fn encode(dir: &Path, seconds: u32, low: &[&str], high: &[&str], mux: &[&str]) -> Vec<u8> {
+	// video1 in two parts, each opening with its own parameter sets, so the stream reconfigures.
 	// One level for both keeps the codec string, so the rendition keeps its name and the export
 	// replaces its identity rather than adding a rendition.
 	let mut halves = Vec::new();
-	for (start, size) in [(0, "320x180"), (RECONFIGURE, "480x270")] {
+	for (start, end, size) in [(0, RECONFIGURE, "320x180"), (RECONFIGURE, seconds, "480x270")] {
 		let path = dir.join(format!("video1.{start}.h264"));
-		ffmpeg(&[
-			"-f",
-			"lavfi",
-			"-i",
-			&format!("testsrc2=size={size}:rate=30"),
-			"-t",
-			&(SECONDS - RECONFIGURE).to_string(),
-			"-c:v",
-			"libx264",
-			"-preset",
-			"ultrafast",
-			"-x264-params",
-			"keyint=90:min-keyint=90:scenecut=0:bframes=0:level=3.0",
-			"-f",
-			"h264",
-			path.to_str().expect("utf-8"),
+		ffmpeg([
+			&[
+				"-f",
+				"lavfi",
+				"-i",
+				&format!("testsrc2=size={size}:rate=30"),
+				"-t",
+				&(end - start).to_string(),
+				"-c:v",
+				"libx264",
+				"-preset",
+				"ultrafast",
+				"-x264-params",
+				"keyint=90:min-keyint=90:scenecut=0:bframes=0:level=3.0",
+			],
+			low,
+			&["-f", "h264", path.to_str().expect("utf-8")],
 		])
 		.await;
 		halves.extend(std::fs::read(&path).expect("read half"));
@@ -156,53 +168,57 @@ async fn encode(dir: &Path) -> Vec<u8> {
 	std::fs::write(&video1, halves).expect("write video1");
 
 	let ts = dir.join("ladder.ts");
-	ffmpeg(&[
-		"-f",
-		"lavfi",
-		"-i",
-		"testsrc2=size=640x360:rate=30",
-		"-f",
-		"lavfi",
-		"-i",
-		"sine=frequency=440:sample_rate=48000",
-		"-framerate",
-		"30",
-		"-i",
-		video1.to_str().expect("utf-8"),
-		"-t",
-		&SECONDS.to_string(),
-		"-map",
-		"0:v",
-		"-map",
-		"2:v",
-		"-map",
-		"1:a",
-		"-c:v:0",
-		"libx264",
-		"-preset:v:0",
-		"veryfast",
-		"-x264-params:v:0",
-		"keyint=60:min-keyint=60:scenecut=0:bframes=2",
-		"-c:v:1",
-		"copy",
-		"-c:a",
-		"aac",
-		"-b:a",
-		"96k",
-		"-max_interleave_delta",
-		"0",
-		"-f",
-		"mpegts",
-		ts.to_str().expect("utf-8"),
+	ffmpeg([
+		&[
+			"-f",
+			"lavfi",
+			"-i",
+			"testsrc2=size=640x360:rate=30",
+			"-f",
+			"lavfi",
+			"-i",
+			"sine=frequency=440:sample_rate=48000",
+			"-framerate",
+			"30",
+			"-i",
+			video1.to_str().expect("utf-8"),
+			"-t",
+			&seconds.to_string(),
+			"-map",
+			"0:v",
+			"-map",
+			"2:v",
+			"-map",
+			"1:a",
+			"-c:v:0",
+			"libx264",
+			"-preset:v:0",
+			"veryfast",
+			"-x264-params:v:0",
+			"keyint=60:min-keyint=60:scenecut=0:bframes=2",
+		],
+		high,
+		&[
+			"-c:v:1",
+			"copy",
+			"-c:a",
+			"aac",
+			"-b:a",
+			"96k",
+			"-max_interleave_delta",
+			"0",
+		],
+		mux,
+		&["-f", "mpegts", ts.to_str().expect("utf-8")],
 	])
 	.await;
 	std::fs::read(&ts).expect("read ladder")
 }
 
-async fn ffmpeg(args: &[&str]) {
+async fn ffmpeg<const N: usize>(args: [&[&str]; N]) {
 	let output = tokio::process::Command::new("ffmpeg")
 		.args(["-hide_banner", "-loglevel", "error", "-y"])
-		.args(args)
+		.args(args.into_iter().flatten())
 		.output()
 		.await
 		.expect("run ffmpeg");
@@ -460,10 +476,10 @@ impl Seen {
 					discontinuity: std::mem::take(&mut discontinuity),
 					gap: std::mem::take(&mut gap),
 				};
-				// A gap is a grid slot an overrunning GOP covered, never longer than one interval.
+				// The fixture has continuous media. A covered slot keeps its number but adds no time.
 				assert!(
-					!segment.gap || segment.duration <= DURATION.as_secs_f64() + TOLERANCE,
-					"{uri} lists segment {number} as a gap longer than the interval:\n{body}"
+					!segment.gap || segment.duration <= TOLERANCE,
+					"{uri} lists segment {number} as missing media:\n{body}"
 				);
 				listed.push((number, segment));
 				number += 1;
@@ -657,14 +673,8 @@ impl Seen {
 					continue;
 				};
 				let at = format!("{uri} segment {number}");
-				// Every segment opens on a keyframe, advertised or not: the export doesn't emit
-				// `EXT-X-INDEPENDENT-SEGMENTS`, but players switch renditions at any boundary.
 				probe.check_sync(&at, &mut fail);
-				// A segment followed by media lasts exactly until it; one an overrun leaves gaps
-				// after is listed at its first line, so its EXTINF understates its media.
-				let overrun = segments.get(index + 1).is_some_and(|(_, next)| next.gap);
-				let short = probe.duration() - segment.duration;
-				if short.abs() > TOLERANCE && !(overrun && short > 0.0) {
+				if (probe.duration() - segment.duration).abs() > TOLERANCE {
 					fail(format!(
 						"{at}: EXTINF {} but decodes {:.6}",
 						segment.duration,

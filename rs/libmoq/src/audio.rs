@@ -158,9 +158,9 @@ pub struct moq_audio_decoder_output {
 	/// join reaches back by the estimate's cold start plus the warmup, and skips
 	/// aggressively (the moq-mux default).
 	pub delay: crate::api::moq_delay,
-	/// `moq_decode_start` discriminant: where to start on a track that already
-	/// holds groups. 0 = the oldest, decoding everything cached; a live player
-	/// sets `MOQ_DECODE_START_LATEST`.
+	/// Zero selects `MOQ_DECODE_START_OLDEST`, reaching back by `delay.max_us` plus audio warmup.
+	/// To decode every cached group, set `delay.max_unlimited = true` and leave
+	/// `delay.min_stated` false. Live players use `MOQ_DECODE_START_LATEST`.
 	pub start: u32,
 	/// Hold exactly `delay.min_us` as the playout delay. False measures it from arrival
 	/// timing, never below `delay.min_us`, and reports it in each read's `delay_us`.
@@ -217,13 +217,17 @@ pub(crate) struct AudioEncoder {
 
 type AudioProducer = Shared<AudioEncoder>;
 
+struct AudioRead {
+	read: Read<moq_audio::Frame>,
+	delay: std::time::Duration,
+}
+
 #[derive(Default)]
 /// The audio encoder, decoder, and decoded frame handle tables.
 pub struct Audio {
 	producers: NonZeroSlab<AudioProducer>,
 	consumer_tasks: NonZeroSlab<Task>,
-	/// Each read with the playout delay when it was delivered.
-	reads: NonZeroSlab<(Read<moq_audio::Frame>, std::time::Duration)>,
+	reads: NonZeroSlab<AudioRead>,
 }
 
 impl Audio {
@@ -231,20 +235,23 @@ impl Audio {
 	pub fn publish(
 		&mut self,
 		target: crate::publish::Target<'_>,
-		input: moq_audio::encode::Input,
-		options: moq_audio::encode::Options,
+		opened: moq_audio::encode::Opened,
+		options: &moq_audio::encode::Options,
 		reserve: bool,
 	) -> Result<Id, Error> {
-		let producer = moq_audio::encode::Producer::new(target.producer, target.catalog.clone(), input, &options)?;
-		self.insert(target.children, producer, &options, reserve)
+		let producer = opened.publish(target.producer, target.catalog.clone())?;
+		self.insert(target.children, producer, options, reserve)
 	}
 
 	/// Encode PCM frames onto the track a subscriber's `request` asks for and return its handle.
+	///
+	/// An encoder that failed to open rejects the request as not found: this configuration
+	/// won't be served.
 	pub(crate) fn publish_requested(
 		&mut self,
 		requested: crate::publish::Requested,
-		input: moq_audio::encode::Input,
-		options: moq_audio::encode::Options,
+		opened: Result<moq_audio::encode::Opened, moq_audio::Error>,
+		options: &moq_audio::encode::Options,
 		reserve: bool,
 	) -> Result<Id, Error> {
 		let crate::publish::Requested {
@@ -252,8 +259,14 @@ impl Audio {
 			catalog,
 			children,
 		} = requested;
-		let producer = moq_audio::encode::Producer::requested(request, catalog, input, &options)?;
-		self.insert(&children, producer, &options, reserve)
+		let producer = match opened {
+			Ok(opened) => opened.requested(request, catalog)?,
+			Err(err) => {
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+				return Err(err.into());
+			}
+		};
+		self.insert(&children, producer, options, reserve)
 	}
 
 	fn insert(
@@ -323,7 +336,7 @@ impl Audio {
 			driver,
 		} = rendition;
 
-		// `decode::Consumer::new` subscribes (blocking on SUBSCRIBE_OK), so run it
+		// Decoder setup subscribes (blocking on SUBSCRIBE_OK), so run it
 		// inside the task to keep this entrypoint non-blocking.
 		self.consumer_tasks.spawn(
 			on_frame,
@@ -334,8 +347,9 @@ impl Audio {
 						// The rendition may live in a sibling broadcast that is never announced, and
 						// SUBSCRIBE_OK may never come, so the close races both steps.
 						let setup = async {
+							let prepared = moq_audio::decode::Consumer::prepare(&catalog, config)?;
 							let binding = crate::consume::Rendition::resolve(broadcast, origin, &catalog)?;
-							Ok(moq_audio::decode::Consumer::from_binding(&binding, &catalog, name, config).await?)
+							Ok(prepared.subscribe(&binding, name).await?)
 						};
 						let Some(consumer) = crate::consume::Consume::until_closed(&mut close, setup).await? else {
 							return Ok(());
@@ -364,19 +378,15 @@ impl Audio {
 					// A read this binding predates carries nothing its callback can report.
 					Ok(Some(_)) => continue,
 					Ok(None) => return Ok(()),
-					// One packet the codec rejected is that packet's problem: the
-					// decoder stays usable, so drop it and keep the subscription rather
-					// than ending the caller's stream over a single bad frame.
-					Err(moq_audio::Error::Decode(err)) => {
-						tracing::warn!(%err, "dropping an audio frame");
-						continue;
-					}
 					Err(err) => return Err(err.into()),
 				},
 			};
 
 			// Hold the lock only to buffer the read; release it before the callback.
-			let read_id = State::lock().audio.reads.insert((read, consumer.delay()))?;
+			let read_id = State::lock().audio.reads.insert(AudioRead {
+				read,
+				delay: consumer.delay(),
+			})?;
 			callback.call(Ok(read_id));
 		}
 	}
@@ -388,7 +398,7 @@ impl Audio {
 
 	/// Borrow a delivered read, and a frame's samples, until its handle is freed.
 	pub fn read_info(&self, id: Id, dst: &mut moq_audio_read) -> Result<(), Error> {
-		let (read, delay) = self.reads.get(id).ok_or(Error::FrameNotFound)?;
+		let AudioRead { read, delay, .. } = self.reads.get(id).ok_or(Error::FrameNotFound)?;
 		let (kind, gap, end) = read.info();
 		let frame = match read {
 			Read::Frame(frame) => moq_audio_frame {
@@ -449,12 +459,22 @@ pub unsafe extern "C" fn moq_encode_audio(
 		encode.track = name;
 
 		let bandwidth = unsafe { encode_bandwidth(options)? };
-		let mut state = State::lock();
-		if let Some(id) = bandwidth {
-			encode.bandwidth = state.bandwidth.allocator(id)?;
+		{
+			let mut state = State::lock();
+			// Looked up first, so a stale handle opens nothing.
+			state.publish.target(broadcast)?;
+			if let Some(id) = bandwidth {
+				encode.bandwidth = state.bandwidth.allocator(id)?;
+			}
 		}
+		// With the global lock released, so every other call doesn't wait behind the codec.
+		let opened = moq_audio::encode::Opened::new(input, &encode)?;
+
+		// Published and registered under one lock, so a racing close either finds the track among
+		// the broadcast's children or comes first and leaves no track to publish on.
+		let mut state = State::lock();
 		let State { publish, audio, .. } = &mut *state;
-		audio.publish(publish.target(broadcast)?, input, encode, bandwidth.is_some())
+		audio.publish(publish.target(broadcast)?, opened, &encode, bandwidth.is_some())
 	})
 }
 
@@ -483,12 +503,28 @@ pub unsafe extern "C" fn moq_track_request_encode_audio(
 		let (input, mut encode) = unsafe { encode_options(input, output)? };
 
 		let bandwidth = unsafe { encode_bandwidth(options)? };
-		let mut state = State::lock();
-		if let Some(id) = bandwidth {
-			encode.bandwidth = state.bandwidth.allocator(id)?;
+		{
+			let mut state = State::lock();
+			// A request that can't be served is refused first, so it opens nothing.
+			state.publish.track_request_check(request)?;
+			if let Some(id) = bandwidth {
+				encode.bandwidth = state.bandwidth.allocator(id)?;
+			}
 		}
+		// Opened with the global lock released, as moq_encode_audio does, and before the request
+		// is taken, so a racing close finds it still pending.
+		let opened = moq_audio::encode::Opened::new(input, &encode);
+
+		// Taken, accepted, and registered under one lock: a close that came first rejects the
+		// request as `Unroutable`, and one that comes after finds the track among its children.
+		let mut state = State::lock();
 		let State { publish, audio, .. } = &mut *state;
-		audio.publish_requested(publish.track_request_take(request)?, input, encode, bandwidth.is_some())
+		audio.publish_requested(
+			publish.track_request_take(request)?,
+			opened,
+			&encode,
+			bandwidth.is_some(),
+		)
 	})
 }
 
@@ -528,7 +564,13 @@ pub(crate) fn encoder_config(
 ) -> Result<moq_audio::encode::Config, Error> {
 	// The C ABI spells "unset" as 0, so map it onto the Rust options here rather than leaking
 	// the convention.
-	let mut config = moq_audio::encode::Config::from_input(audio_codec_from_u32(output.codec)?, input);
+	// Defaults derive at the output rate, so an AAC frame left 0 is 1024 samples of that rate.
+	let mut rated = input.clone();
+	if let Some(sample_rate) = zeroable(output.sample_rate) {
+		rated.sample_rate = sample_rate;
+	}
+	let mut config = moq_audio::encode::Config::from_input(audio_codec_from_u32(output.codec)?, &rated);
+	// Opus snaps the rated input to a rate it codes, so an explicit rate still wins here.
 	if let Some(sample_rate) = zeroable(output.sample_rate) {
 		config.sample_rate = sample_rate;
 	}

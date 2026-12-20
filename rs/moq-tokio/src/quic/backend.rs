@@ -6,7 +6,8 @@ use crate::connect;
 use crate::listen;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
-use crate::tls::FingerprintVerifier;
+use futures::future::BoxFuture;
+use moq_crypto::tls::FingerprintVerifier;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -195,11 +196,12 @@ pub enum Error {
 	#[error("{0}")]
 	Server(String),
 
-	/// The QUIC handshake never completed for an incoming connection.
+	/// The QUIC handshake never completed for an incoming raw QUIC connection.
 	#[error("failed to establish QUIC connection: {0}")]
 	Establish(String),
 
-	/// The client connected but never sent a valid WebTransport CONNECT request.
+	/// A WebTransport client never completed the QUIC handshake or never sent a valid CONNECT
+	/// request: the server starts HTTP/3 before the handshake completes, so both end here.
 	#[error("failed to receive WebTransport request: {0}")]
 	RecvRequest(String),
 
@@ -269,10 +271,12 @@ pub(crate) struct Client {
 	pub quic: driver::endpoint::Endpoint,
 	/// Each reconnect loop may replace its endpoint without moving other sessions.
 	/// Weak handles let close reach all of them without retaining abandoned sockets.
+	/// A client on a [`Dialer`] owns no endpoint, so close reaches its connections instead.
 	endpoints: Arc<Mutex<Endpoints>>,
+	pub(crate) owner: Option<crate::connection::CloseGuard>,
 	bind: Bind,
 	pub transport: driver::transport::Config,
-	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::Connect::allows_http_bootstrap]).
+	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
 	/// Optional TLS SNI / verification hostname override (from config).
 	pub host_name: Option<String>,
@@ -289,45 +293,103 @@ pub(crate) struct Client {
 	keylog: Option<Arc<crate::tls::KeyLog>>,
 }
 
+/// Dials QUIC from a server's own endpoint, so each connection leaves from, and is
+/// answered on, the server's listening socket.
+///
+/// Get one from [`Server::dialer`](crate::Server::dialer) and hand it to a client in
+/// [`client::Config::dialer`](crate::client::Config::dialer). A peer then observes the
+/// address it would dial to reach the server, which is the one a NAT admits replies to.
+/// The server owns the socket: closing a client that dials from it closes only the
+/// connections that client dialed, and closing the server closes those too.
+#[derive(Clone)]
+pub struct Dialer {
+	endpoint: driver::endpoint::Endpoint,
+	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
+	dual_stack: bool,
+	/// Whether the server listens on a simulated host, where only QUIC reaches the network.
+	#[cfg(feature = "test-support")]
+	simulated: bool,
+}
+
+impl Dialer {
+	pub(crate) fn provider(&self, requested: Option<&crate::crypto::Provider>) -> Result<crate::crypto::Provider> {
+		let provider = self.endpoint.provider();
+		if requested.is_some_and(|requested| !Arc::ptr_eq(requested, &provider)) {
+			return Err(driver::endpoint::ConnectError::ProviderMismatch.into());
+		}
+		Ok(provider)
+	}
+
+	pub(crate) fn is_running(&self) -> bool {
+		self.endpoint.is_running()
+	}
+	#[cfg(feature = "test-support")]
+	pub(crate) fn is_simulated(&self) -> bool {
+		self.simulated
+	}
+
+	/// The listening address every dial leaves from.
+	pub fn local_addr(&self) -> net::SocketAddr {
+		self.endpoint.local_addr()
+	}
+}
+
+impl std::fmt::Debug for Dialer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Dialer")
+			.field("local_addr", &self.local_addr())
+			.finish()
+	}
+}
+
 /// Where a client's endpoints get their sockets
 #[derive(Clone)]
-enum Bind {
+struct Bind {
+	socket: Socket,
+	/// kuic requires the same handle as the dial's TLS config, including on redial.
+	provider: crate::crypto::Provider,
+}
+
+#[derive(Clone)]
+enum Socket {
 	/// A UDP socket at this address
 	Udp(net::SocketAddr),
 	/// This port, or an ephemeral one for 0, on a simulated host
 	#[cfg(feature = "test-support")]
 	Sim(driver::sim::Host, u16),
+	/// A server's endpoint, which the client shares and never replaces or closes
+	Server(Dialer),
 }
 
 impl Bind {
-	fn port(&self) -> u16 {
-		match self {
-			Self::Udp(addr) => addr.port(),
+	/// Whether each endpoint takes an ephemeral port, which a fresh one can replace.
+	fn ephemeral(&self) -> bool {
+		match &self.socket {
+			Socket::Udp(addr) => addr.port() == 0,
 			#[cfg(feature = "test-support")]
-			Self::Sim(_, port) => *port,
+			Socket::Sim(_, port) => *port == 0,
+			Socket::Server(_) => false,
 		}
 	}
 
 	/// A new endpoint, and whether its socket reaches IPv4 destinations as well as its own family
-	#[cfg_attr(
-		not(feature = "test-support"),
-		allow(unused_mut, reason = "only a simulated socket seeds the endpoint")
-	)]
 	fn endpoint(&self) -> Result<(driver::endpoint::Endpoint, bool)> {
 		let mut config = driver::endpoint::Config::default();
-		let (socket, dual_stack): (driver::endpoint::Socket, _) = match self {
-			Self::Udp(addr) => {
+		config.provider = Some(self.provider.clone());
+		let (socket, dual_stack): (driver::endpoint::Socket, _) = match &self.socket {
+			Socket::Udp(addr) => {
 				let socket = crate::bind::udp(crate::bind::Udp::new(*addr)).map_err(Error::BindSocket)?;
 				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
 				(socket.into(), dual_stack)
 			}
 			#[cfg(feature = "test-support")]
-			Self::Sim(host, port) => {
+			Socket::Sim(host, port) => {
 				let (socket, seed) = host.bind(*port).map_err(Error::BindSocket)?;
 				config.rng_seed = Some(seed);
 				// A host has one concrete address, so it reaches only its own family.
 				(socket.into(), false)
 			}
+			Socket::Server(dialer) => return Ok((dialer.endpoint.clone(), dialer.dual_stack)),
 		};
 		let endpoint = driver::endpoint::Endpoint::new(config, socket).map_err(endpoint_error)?;
 		Ok((endpoint, dual_stack))
@@ -336,31 +398,82 @@ impl Bind {
 
 struct Endpoints {
 	closed: bool,
+	/// The endpoints this client bound, none on a server's.
 	all: Vec<driver::endpoint::WeakEndpoint>,
+	/// The connections this client dialed from a server's endpoint, which close closes
+	/// in place of the endpoint the server owns.
+	dialed: Vec<driver::connection::Watch>,
 }
 
 impl Client {
 	pub fn is_closed(&self) -> bool {
-		self.endpoints.lock().unwrap().closed
+		// A server can close its listener independently of this client. No retry
+		// can replace that socket, unlike an ephemeral client endpoint.
+		let closed = self.endpoints.lock().unwrap().closed;
+		closed || (matches!(self.bind.socket, Socket::Server(_)) && !self.quic.is_running())
 	}
 
 	/// Whether each endpoint binds on a simulated host rather than a UDP socket.
 	pub fn is_simulated(&self) -> bool {
-		match self.bind {
-			Bind::Udp(_) => false,
+		match &self.bind.socket {
+			Socket::Udp(_) => false,
 			#[cfg(feature = "test-support")]
-			Bind::Sim(..) => true,
+			Socket::Sim(..) => true,
+			#[cfg(feature = "test-support")]
+			Socket::Server(dialer) => dialer.simulated,
+			#[cfg(not(feature = "test-support"))]
+			Socket::Server(_) => false,
 		}
 	}
 
-	pub fn new(config: &connect::Config, quic: &crate::quic::Config) -> Result<Self> {
-		Self::bound(config, quic, Bind::Udp(config.resolve().bind))
+	pub fn new(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+	) -> Result<Self> {
+		Self::bound(
+			config,
+			quic,
+			Bind {
+				socket: Socket::Udp(config.resolve().bind),
+				provider,
+			},
+		)
+	}
+
+	/// [`Self::new`], dialing from `dialer`'s endpoint instead of binding a socket.
+	pub fn shared(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+		dialer: Dialer,
+	) -> Result<Self> {
+		Self::bound(
+			config,
+			quic,
+			Bind {
+				socket: Socket::Server(dialer),
+				provider,
+			},
+		)
 	}
 
 	/// [`Self::new`], binding each endpoint on `host` at the configured port.
 	#[cfg(feature = "test-support")]
-	pub fn simulated(config: &connect::Config, quic: &crate::quic::Config, host: driver::sim::Host) -> Result<Self> {
-		Self::bound(config, quic, Bind::Sim(host, config.resolve().bind.port()))
+	pub fn simulated(
+		config: &connect::Config,
+		quic: &crate::quic::Config,
+		provider: crate::crypto::Provider,
+		host: driver::sim::Host,
+	) -> Result<Self> {
+		Self::bound(
+			config,
+			quic,
+			Bind {
+				socket: Socket::Sim(host, config.resolve().bind.port()),
+				provider,
+			},
+		)
 	}
 
 	fn bound(config: &connect::Config, quic: &crate::quic::Config, bind: Bind) -> Result<Self> {
@@ -377,17 +490,23 @@ impl Client {
 			.map(Arc::new);
 
 		let quic = endpoint;
+		let owned = match &bind.socket {
+			Socket::Server(_) => Vec::new(),
+			_ => vec![quic.downgrade()],
+		};
 		let endpoints = Arc::new(Mutex::new(Endpoints {
 			closed: false,
-			all: vec![quic.downgrade()],
+			all: owned,
+			dialed: Vec::new(),
 		}));
 
 		Ok(Self {
 			quic,
 			endpoints,
+			owner: None,
 			bind,
 			transport,
-			http_bootstrap: config.tls.allows_http_bootstrap(),
+			http_bootstrap: crate::tls::allows_http_bootstrap(&config.tls),
 			host_name: config.tls.host_name.clone(),
 			failover_delay: resolved.race,
 			resolution_delay: resolved.resolution_delay,
@@ -396,9 +515,10 @@ impl Client {
 		})
 	}
 
-	/// Give only this clone a fresh ephemeral socket; fixed bind ports never move.
+	/// Give only this clone a fresh ephemeral socket; fixed bind ports and a server's
+	/// socket never move.
 	pub fn fresh_port(&mut self) -> Result<()> {
-		if self.bind.port() != 0 {
+		if !self.bind.ephemeral() {
 			return Ok(());
 		}
 		let mut endpoints = self.endpoints.lock().unwrap();
@@ -415,21 +535,49 @@ impl Client {
 		Ok(())
 	}
 
-	/// Close every connection, including endpoints replaced by reconnect loops.
-	pub async fn close(self) {
-		let closes: Vec<_> = {
+	/// Close every connection now, including endpoints replaced by reconnect loops; the
+	/// returned future waits until each has sent its close. On a server's endpoint, only the
+	/// connections this client dialed close.
+	pub fn close(self) -> impl Future<Output = ()> + Send + 'static {
+		let code = driver::VarInt::from_u32(0);
+		let reason = "client shutdown";
+		let closes: Vec<futures::future::BoxFuture<'static, ()>> = {
 			let mut endpoints = self.endpoints.lock().unwrap();
 			endpoints.closed = true;
-			endpoints
+			let owned = endpoints
 				.all
 				.iter()
 				.filter_map(|endpoint| endpoint.upgrade())
-				.map(|endpoint| async move {
-					endpoint.close(driver::VarInt::from_u32(0), "client shutdown").await;
-				})
-				.collect()
+				.map(|endpoint| Box::pin(endpoint.close(code, reason)) as _);
+			let dialed = endpoints
+				.dialed
+				.iter()
+				.map(|conn| Box::pin(conn.close(code, reason)) as _);
+			owned.chain(dialed).collect()
 		};
-		futures::future::join_all(closes).await;
+		async move {
+			futures::future::join_all(closes).await;
+		}
+	}
+
+	/// Keep `connecting` for [`Self::close`] when the endpoint is a server's, which close
+	/// leaves open. A dial that raced a close is closed at once.
+	fn dialed(&self, connecting: &driver::connection::Connecting) {
+		if !matches!(self.bind.socket, Socket::Server(_)) {
+			return;
+		}
+		if let Some(owner) = &self.owner {
+			owner.lock().unwrap().dialed(connecting.watch());
+		}
+		let conn = connecting.watch();
+		let mut endpoints = self.endpoints.lock().unwrap();
+		if endpoints.closed {
+			drop(endpoints);
+			drop(conn.close(driver::VarInt::from_u32(0), "client shutdown"));
+			return;
+		}
+		endpoints.dialed.retain(driver::connection::Watch::is_live);
+		endpoints.dialed.push(conn);
 	}
 
 	pub async fn connect(
@@ -437,9 +585,11 @@ impl Client {
 		tls: &rustls::ClientConfig,
 		addr: crate::connect::Addr,
 		versions: &moq_net::Versions,
-	) -> Result<web::Session> {
+	) -> Result<crate::client::Reached<web::Session>> {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
+		// Whether the configured trust verifies the server, rather than a pin fetched over plaintext.
+		let mut trusted = true;
 
 		let target = url.host().ok_or(Error::InvalidDnsName)?;
 		// URL brackets delimit IPv6 literals, but aren't part of the TLS server name.
@@ -498,10 +648,12 @@ impl Client {
 					.text()
 					.await
 					.map_err(|err| Error::ReadFingerprint(crate::error::message(err)))?;
-				let fingerprint = hex::decode(fingerprint.trim())?;
+				let fingerprint = crate::tls::parse_fingerprint(&fingerprint)
+					.map_err(|err| Error::InvalidFingerprint(err.to_string()))?;
 
-				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint]);
+				let verifier = FingerprintVerifier::new(config.crypto_provider().clone(), vec![fingerprint])?;
 				config.dangerous().set_certificate_verifier(Arc::new(verifier));
+				trusted = false;
 			} else {
 				tracing::warn!(
 					"ignoring insecure http:// fingerprint bootstrap; using the configured TLS verification"
@@ -532,10 +684,14 @@ impl Client {
 		// addresses were dialed.
 		let connection = crate::failover::race(candidates, self.failover_delay, |addr| {
 			let connecting = self.quic.connect(&config, addr, &host_name);
+			if let Ok(connecting) = &connecting {
+				self.dialed(connecting);
+			}
 			async move { Ok::<_, Error>(connecting?.await?) }
 		})
 		.await?;
 		tracing::Span::current().record("id", connection.stable_id());
+		let chain = connection.peer_identity().filter(|_| trusted);
 
 		let session = match url.scheme() {
 			"https" => {
@@ -551,11 +707,24 @@ impl Client {
 			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 		};
 
-		Ok(session)
+		Ok(crate::client::Reached {
+			watch: Some(session.connection().watch()),
+			session,
+			chain,
+		})
 	}
 }
 
 impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::InvalidDnsName | Self::InvalidScheme | Self::UnsupportedScheme(_) => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+
 	pub(crate) fn connect_error(&self) -> Option<crate::ConnectError> {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
@@ -630,6 +799,11 @@ fn client_status(err: &web::Error) -> Option<u16> {
 
 pub(crate) struct Server {
 	pub quic: driver::endpoint::Endpoint,
+	/// Whether the listening socket reaches IPv4 destinations as well as its own family.
+	dual_stack: bool,
+	/// Whether it listens on a simulated host.
+	#[cfg(feature = "test-support")]
+	simulated: bool,
 	/// Builds each accepted client's identity against the listener's current roots.
 	pub(crate) tls: crate::tls::Serve,
 	/// Reloads the QUIC-LB peers for as long as the server runs.
@@ -767,38 +941,51 @@ impl Server {
 			Some(host) => {
 				let (socket, seed) = host.bind(listen.port()).map_err(Error::BindSocket)?;
 				endpoint_config.rng_seed = Some(seed);
-				Some(Box::new(socket) as Box<dyn driver::endpoint::AsyncUdpSocket>)
+				Some(driver::endpoint::Socket::from(socket))
 			}
 			None => None,
 		};
 		#[cfg(not(feature = "test-support"))]
 		let simulated = None;
-		let socket = match simulated {
-			Some(socket) => socket,
+		#[cfg(feature = "test-support")]
+		let on_sim = simulated.is_some();
+		// A simulated host has one concrete address, so it reaches only its own family.
+		let (socket, dual_stack) = match simulated {
+			Some(socket) => (socket, false),
 			None => {
 				let socket = match member {
 					Some(member) => member.into_inner(),
 					None => crate::bind::udp(crate::bind::Udp::new(listen)).map_err(Error::BindSocket)?,
 				};
-				driver::wrap_udp_socket(socket).map_err(Error::CreateEndpoint)?
+				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
+				(socket.into(), dual_stack)
 			}
 		};
-		let socket = demux.wrap(socket);
-		let (quic, peers) = match forward {
-			Some(Forwarding { forward, watcher }) => (
-				driver::endpoint::Endpoint::forwarding(endpoint_config, socket, forward),
-				Some(watcher),
-			),
-			None => (driver::endpoint::Endpoint::new(endpoint_config, socket), None),
-		};
-		let quic = quic.map_err(endpoint_error)?;
+		let (forward, peers) = forward
+			.map(|Forwarding { forward, watcher }| (forward, watcher))
+			.unzip();
+		let quic = driver::endpoint::Endpoint::start(endpoint_config, socket, forward, |socket| demux.wrap(socket))
+			.map_err(endpoint_error)?;
 		demux.attach(&quic);
 
 		Ok(Self {
 			quic,
+			dual_stack,
+			#[cfg(feature = "test-support")]
+			simulated: on_sim,
 			tls: served,
 			_peers: peers,
 		})
+	}
+
+	/// Dial from this server's endpoint; see [`Dialer`].
+	pub fn dialer(&self) -> Dialer {
+		Dialer {
+			endpoint: self.quic.clone(),
+			dual_stack: self.dual_stack,
+			#[cfg(feature = "test-support")]
+			simulated: self.simulated,
+		}
 	}
 
 	pub fn accept(&self) -> impl std::future::Future<Output = Option<driver::endpoint::Incoming>> + '_ {
@@ -850,93 +1037,95 @@ impl Closer {
 /// URL and validated mTLS identity (both captured before the response consumes the
 /// request), and the dialed authority (the CONNECT authority on WebTransport, the TLS
 /// SNI on raw QUIC). Raw QUIC carries no request URL (the path rides the SETUP instead).
-pub(crate) async fn accept(
+pub(crate) fn accept(
 	conn: driver::endpoint::Incoming,
 	alpns: Vec<&'static str>,
 	tls: crate::tls::Serve,
-) -> Result<crate::server::Accepted<web::Session>> {
-	let mut conn = conn.accept()?;
+) -> BoxFuture<'static, Result<crate::server::Accepted<web::Session>>> {
+	Box::pin(async move {
+		let mut conn = conn.accept()?;
 
-	let handshake = conn.handshake_data().await?;
-	let alpn = handshake.alpn.ok_or(Error::MissingAlpn)?;
-	let alpn = String::from_utf8(alpn)?;
-	let host = handshake.server_name.unwrap_or_default();
+		let handshake = conn.handshake_data().await?;
+		let alpn = handshake.alpn.ok_or(Error::MissingAlpn)?;
+		let alpn = String::from_utf8(alpn)?;
+		let host = handshake.server_name.unwrap_or_default();
 
-	let remote = conn.remote_address();
-	tracing::debug!(%host, ip = %remote, %alpn, "accepting");
+		let remote = conn.remote_address();
+		tracing::debug!(%host, ip = %remote, %alpn, "accepting");
 
-	// Wait for the QUIC connection to be established.
-	let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
+		let link = crate::server::Link {
+			remote: Some(remote),
+			local: None,
+			server_name: (!host.is_empty()).then(|| host.clone()),
+			alpn: None,
+		};
 
-	let span = tracing::Span::current();
-	span.record("id", conn.stable_id());
-	tracing::debug!(%host, ip = %remote, %alpn, "accepted");
+		match alpn.as_str() {
+			web::ALPN => {
+				// Start HTTP/3 before the handshake completes, so our SETTINGS go out as 0.5-RTT
+				// data. Wait for the CONNECT request, then capture its URL and mTLS identity before
+				// the response consumes it.
+				let conn = conn.into_half_rtt();
+				tracing::Span::current().record("id", conn.stable_id());
+				let request = web::Request::accept(conn)
+					.await
+					.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
+				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
+				let url = Some(request.request().url.clone());
+				let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
+				// The authority the client put in its CONNECT URL.
+				let authority = request
+					.request()
+					.url
+					.host_str()
+					.filter(|h| !h.is_empty())
+					.map(str::to_owned);
 
-	let link = crate::server::Link {
-		remote: Some(remote),
-		local: None,
-		server_name: (!host.is_empty()).then(|| host.clone()),
-		alpn: None,
-	};
-
-	match alpn.as_str() {
-		web::ALPN => {
-			// Wait for the CONNECT request, then capture its URL and mTLS identity before
-			// the response consumes it.
-			let request = web::Request::accept(conn)
-				.await
-				.map_err(|err| Error::RecvRequest(crate::error::message(err)))?;
-			let url = Some(request.request().url.clone());
-			let identity = request.connection().peer_identity().map(|chain| tls.peer(chain));
-			// The authority the client put in its CONNECT URL.
-			let authority = request
-				.request()
-				.url
-				.host_str()
-				.filter(|h| !h.is_empty())
-				.map(str::to_owned);
-
-			let mut response = web::ConnectResponse::new(http::StatusCode::OK);
-			let mut link = link;
-			if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
-				response = response.with_protocol(protocol);
-				link.alpn = Some(protocol.clone());
+				let mut response = web::ConnectResponse::new(http::StatusCode::OK);
+				let mut link = link;
+				if let Some(protocol) = request.request().protocols.iter().find(|p| alpns.contains(&p.as_str())) {
+					response = response.with_protocol(protocol);
+					link.alpn = Some(protocol.clone());
+				}
+				let session = request
+					.respond(response)
+					.await
+					.map_err(|err| Error::Server(crate::error::message(err)))?;
+				Ok(crate::server::Accepted {
+					session,
+					url,
+					identity,
+					authority,
+					link,
+				})
 			}
-			let session = request
-				.respond(response)
-				.await
-				.map_err(|err| Error::Server(crate::error::message(err)))?;
-			Ok(crate::server::Accepted {
-				session,
-				url,
-				identity,
-				authority,
-				link,
-			})
+			// Recognize any moq ALPN this server actually offered (its configured versions),
+			// not the global default set. rustls only negotiates an ALPN the server offered, so
+			// this also covers versions omitted from `moq_net::ALPNS` but enabled
+			// in this server's configuration.
+			alpn if alpns.contains(&alpn) => {
+				let conn = conn.await.map_err(|err| Error::Establish(crate::error::message(err)))?;
+				tracing::Span::current().record("id", conn.stable_id());
+				tracing::debug!(%host, ip = %remote, %alpn, "accepted");
+				let identity = conn.peer_identity().map(|chain| tls.peer(chain));
+				// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
+				// only authority the client can offer here, and it is optional.
+				let authority = (!host.is_empty()).then_some(host);
+				let session = web::Session::raw(conn);
+				Ok(crate::server::Accepted {
+					session,
+					url: None,
+					identity,
+					authority,
+					link: crate::server::Link {
+						alpn: Some(alpn.to_string()),
+						..link
+					},
+				})
+			}
+			_ => Err(Error::UnsupportedAlpn(alpn)),
 		}
-		// Recognize any moq ALPN this server actually offered (its configured versions),
-		// not the global default set. rustls only negotiates an ALPN the server offered, so
-		// this also covers versions omitted from `moq_net::ALPNS` but enabled
-		// in this server's configuration.
-		alpn if alpns.contains(&alpn) => {
-			let identity = conn.peer_identity().map(|chain| tls.peer(chain));
-			// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
-			// only authority the client can offer here, and it is optional.
-			let authority = (!host.is_empty()).then_some(host);
-			let session = web::Session::raw(conn);
-			Ok(crate::server::Accepted {
-				session,
-				url: None,
-				identity,
-				authority,
-				link: crate::server::Link {
-					alpn: Some(alpn.to_string()),
-					..link
-				},
-			})
-		}
-		_ => Err(Error::UnsupportedAlpn(alpn)),
-	}
+	})
 }
 
 // ── Forwarding ──────────────────────────────────────────────────────
@@ -1056,21 +1245,22 @@ mod tests {
 
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
-		tokio::spawn(async move {
+		tokio::spawn(crate::runtime::boxed(async move {
 			let (mut socket, _) = listener.accept().await.unwrap();
 			let mut buf = [0; 1024];
 			let _ = socket.read(&mut buf).await;
 			let _ = socket
 				.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
 				.await;
-		});
+		}));
 
 		let config = connect::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &crate::quic::Config::default()).expect("client init");
+		let client =
+			Client::new(&config, &crate::quic::Config::default(), tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let result = kio::clock::timeout(Duration::from_secs(5), client.connect(&tls, url.into(), &versions))
@@ -1094,10 +1284,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some("[::]:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1114,7 +1301,9 @@ mod tests {
 		let port = server.local_addr().port();
 		let addr = net::SocketAddr::from((net::Ipv4Addr::LOCALHOST, port));
 
+		// Connected, so stray loopback traffic from parallel tests can't reach the peer.
 		let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		peer.connect(addr).await.unwrap();
 		let check: &[u8] = &[
 			0x00, 0x01, 0x00, 0x08, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x00, 0x06, 0x00,
 			0x03, b'a', b':', b'b', 0,
@@ -1122,9 +1311,9 @@ mod tests {
 		let query = &check[..20];
 		let query = [&[0x00, 0x01, 0x00, 0x00][..], &query[4..]].concat();
 		let sent: [&[u8]; 3] = [check, &[0x16, 0xfe, 0xfd, 1], &[0x80, 0x00, 0, 1]];
-		peer.send_to(&query, addr).await.unwrap();
+		peer.send(&query).await.unwrap();
 		for datagram in sent {
-			peer.send_to(datagram, addr).await.unwrap();
+			peer.send(datagram).await.unwrap();
 		}
 
 		let mut tls_config = crate::tls::Connect::default();
@@ -1135,7 +1324,7 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic).expect("client init");
+		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("moqt://localhost:{port}/test").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
@@ -1186,10 +1375,7 @@ mod tests {
 		let quic = crate::quic::Config::default();
 		let config = listen::Config {
 			bind: Some(bind.parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 		let tls = config.tls.load().unwrap();
@@ -1214,7 +1400,7 @@ mod tests {
 			..Default::default()
 		};
 		let tls = config.tls.build().expect("tls config");
-		let client = Client::new(&config, &quic).expect("client init");
+		let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 		let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
 		let versions = moq_net::Versions::default();
 		let dial = client.connect(&tls, url.into(), &versions);
@@ -1272,6 +1458,10 @@ mod tests {
 		assert!(cubic.metrics().ssthresh.is_some());
 		assert!(!cubic.probes());
 
+		let kbr = build(CongestionControl::Kbr);
+		assert!(kbr.probes());
+		assert!(kbr.metrics().pacing_rate.is_some());
+
 		let bbr = build(CongestionControl::Bbr);
 		assert!(bbr.probes());
 		assert!(bbr.metrics().pacing_rate.is_some());
@@ -1307,10 +1497,7 @@ mod tests {
 	async fn live(quic: crate::quic::Config) -> Live {
 		let server_config = listen::Config {
 			bind: Some("127.0.0.1:0".parse().unwrap()),
-			tls: crate::tls::Listen {
-				generate: vec!["localhost".into()],
-				..Default::default()
-			},
+			tls: crate::tls::generated(),
 			..Default::default()
 		};
 
@@ -1327,11 +1514,11 @@ mod tests {
 		.expect("server init");
 		let addr = server.local_addr();
 
-		let accepted = tokio::spawn(async move {
+		let accepted = tokio::spawn(crate::runtime::boxed(async move {
 			let incoming = server.accept().await.expect("no incoming connection");
 			let conn = incoming.accept().expect("accept").await.expect("handshake");
 			Controller::of(&conn)
-		});
+		}));
 
 		// tls::Connect has a private field, so it can't be built with a struct literal.
 		let mut tls_config = crate::tls::Connect::default();
@@ -1344,7 +1531,7 @@ mod tests {
 		};
 
 		let tls = client_config.tls.build().expect("tls config");
-		let client = Client::new(&client_config, &quic).expect("client init");
+		let client = Client::new(&client_config, &quic, tls.crypto_provider().clone()).expect("client init");
 		// Dial the loopback IP directly so the system resolver is never involved.
 		let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
 
@@ -1354,7 +1541,8 @@ mod tests {
 			let session = client
 				.connect(&tls, url.into(), &moq_net::Versions::default())
 				.await
-				.expect("connect failed");
+				.expect("connect failed")
+				.session;
 			Live {
 				client: Controller::of(session.connection()),
 				server: accepted.await.expect("server task panicked"),

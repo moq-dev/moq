@@ -1,4 +1,4 @@
-import { Broadcast } from "../dist/index.js";
+import { Broadcast, Connection } from "../dist/index.js";
 import { Lister } from "../dist/listing.js";
 import { wireOf } from "../dist/wire.js";
 
@@ -15,3 +15,7 @@ const lister: Lister = wireOf(broadcast).lister();
 lister.synced();
 lister.close();
 broadcast.close();
+
+const dials = new Connection.Dials();
+// @ts-expect-error A connection takes either a signer or fixed tokens.
+new Connection({ tokens: [dials, "fixed"] });

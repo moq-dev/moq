@@ -280,3 +280,13 @@ test("SETUP parameter count is bounded by the message instead of a separate coun
 	entries.push(entries[0]);
 	await expect(decodeParams(entries)).rejects.toThrow("duplicate parameter id");
 });
+
+test("track resync is an empty offer on lite-07", async () => {
+	const version = Version.DRAFT_07;
+	const msg = new Setup({ trackResync: true });
+	expect([...(await bytes((w) => msg.encode(w, version), version))]).toEqual([3, 1, 8, 0]);
+	expect((await roundTrip(msg, version)).trackResync).toBe(true);
+	expect((await roundTrip(new Setup(), version)).trackResync).toBe(false);
+	await expect(decodeParam(8n, new Uint8Array([1]), version)).rejects.toThrow();
+	await expect(roundTrip(msg, Version.DRAFT_06)).rejects.toThrow();
+});

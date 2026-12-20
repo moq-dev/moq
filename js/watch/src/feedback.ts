@@ -115,6 +115,18 @@ export class Tally {
 	}
 }
 
+/** What a decoder received of each rendition in a catalog, keyed by rendition ID. */
+export interface Feedback {
+	/** Report what was received of the renditions in the catalog of the broadcast at `path`. */
+	feedback(path: Moq.Path.Valid): Record<string, Received>;
+}
+
+/** What `sources` received of the renditions in the catalog of the broadcast at `path`, keyed by rendition ID. */
+export function collect(sources: Feedback[], path: Moq.Path.Valid): Record<string, Received> {
+	// Not Object.assign, which sets the prototype for an ID like `__proto__` instead of copying it.
+	return Object.fromEntries(sources.flatMap((source) => Object.entries(source.feedback(path))));
+}
+
 /**
  * The wall time of a frame's monotonic ingress time, as a received frame records it before
  * reordering or decoder backpressure, so a frame read late still reports when it arrived.

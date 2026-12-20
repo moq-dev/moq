@@ -15,7 +15,13 @@ export class SessionError extends Error {
 	/** Always `null`: a session failure carries no stream error code. */
 	readonly streamErrorCode = null;
 
-	constructor(message: string, options?: { cause?: unknown }) {
+	constructor(
+		message: string,
+		options?: {
+			/** The error that led to this one, if any. */
+			cause?: unknown;
+		},
+	) {
 		super(message, options);
 		this.name = "WebTransportError";
 	}

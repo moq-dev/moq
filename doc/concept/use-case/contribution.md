@@ -44,7 +44,7 @@ route is a restart.
 Contribution and distribution are the same problem with the arrows flipped:
 client to server versus server to client, 1:1 versus 1:N. One protocol for
 both means one implementation to optimize, one relay to deploy, and QUIC's
-congestion control (this project's relay defaults to BBR) instead of a bespoke
+congestion control (this project's relay defaults to KBR, a BBR v3 variant) instead of a bespoke
 UDP stack.
 
 Existing encoders still work: the [OBS plugin](/bin/obs) publishes MoQ

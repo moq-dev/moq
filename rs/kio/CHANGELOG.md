@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Mutex` is an inline, non-poisoning mutex, and `Lock` now uses `parking_lot` for its
+  cloneable shared storage. Both preserve unwind safety and participate in lock-order checks.
+- `clock::LiveDeadlines` lets an event loop enter the live host clock, park a waiter for earlier deadlines, and fire due sleeps without enabling Tokio.
+
+- `KIO_DENY_HOST_WALL=1` exits a test process that reads `clock::wall()` (or a host `Clock` capture's `wall()`) or `clock::origin()` from the running host clock, as `KIO_DENY_HOST_TIMERS=1` does for timers; `clock::host_time()` opts out of both, with or without the `runtime` feature.
+- `sim_always!(cond, site)` and `sim_sometimes!(cond, site)` mark invariants and edge cases in library code: with the `sim` feature, a broken `sim_always!` panics naming its site, and `clock::sim::Assertions` counts `sim_sometimes!` hits across in-process simulated runs and `sim::Replay` cases, failing `verify()` on any expected site no run hit. Without `sim` both compile to nothing.
+- `Deadlines::with_wall(now, wall)` makes a queue with its own wall time: entered, `clock::wall()` moves with the instants it is handed, `clock::origin()` is `(now, wall)`, and `Clock::current()` captures the queue, with no runtime or installed `Manual`.
+- `Producer::write_any()` writes whether or not the channel closed, leaving a closed channel closed: for a writer that still owns part of a value its consumers saw end.
+- `Weak::write_any()` does the same while another handle keeps the state allocated.
+
+### Changed
+
+- `clock::sim` reads `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` once per process instead of on every run, so a benchmark timing whole simulated runs counts no environment lookup.
+
 ## [0.7.2](https://github.com/moq-dev/moq/compare/kio-v0.7.1...kio-v0.7.2) - 2026-12-08
 
 ### Other

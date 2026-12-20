@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use hang::catalog::{AudioCodec, AudioConfig, Container, H264, H265, VP9, VideoCodec, VideoConfig};
+use hang::catalog::{AudioConfig, Container, VideoConfig};
 use moq_net::Timestamp;
 use mp4_atom::{Atom, DecodeMaybe, Encode, Moof, Moov, Trak};
 use std::collections::{HashMap, HashSet};
@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use super::{Error, Kind, edit::Edit, sample};
 use crate::Result;
 use crate::catalog::Estimator;
+use crate::container::isobmff::Captioned;
 use crate::container::producer::{Streamed, finish_group};
 
 /// Imports fragmented MP4 (fMP4/CMAF) into a MoQ broadcast.
@@ -53,6 +54,9 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 
 	// Which track roles to publish. `None` imports every supported track.
 	select: Option<crate::select::Broadcast>,
+
+	audio_lang: Option<String>,
+	audio_label: Option<String>,
 
 	// Republish each fragment whole as CMAF instead of unwrapping its samples.
 	cmaf: bool,
@@ -149,6 +153,12 @@ struct Fmp4Track<E: crate::catalog::hang::CatalogExt> {
 	span: Option<(Timestamp, Timestamp)>,
 
 	output: Output<E>,
+
+	/// The CEA-608 captions in an H.264 or H.265 track's SEI.
+	captions: Option<Box<Captioned>>,
+
+	/// An unwrapped AV1 track's sequence header, restored to each sync sample without one.
+	av1: Option<super::av1::Av1>,
 }
 
 /// Where a track's samples are published.
@@ -427,6 +437,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			timebase: reserved.producer().timebase(),
 			initial_reservation: Some(reserved),
 			select: None,
+			audio_lang: None,
+			audio_label: None,
 			cmaf: false,
 			tracks: HashMap::default(),
 			text: HashMap::default(),
@@ -490,6 +502,26 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self
 	}
 
+	/// BCP-47 language for every audio track. When set, overrides any container metadata.
+	/// Blank values are ignored.
+	pub fn with_audio_lang(mut self, lang: impl Into<String>) -> Self {
+		let lang = lang.into();
+		if !lang.trim().is_empty() {
+			self.audio_lang = Some(lang);
+		}
+		self
+	}
+
+	/// Display label for every audio track. When set, overrides any container metadata.
+	/// Blank values are ignored.
+	pub fn with_audio_label(mut self, label: impl Into<String>) -> Self {
+		let label = label.into();
+		if !label.trim().is_empty() {
+			self.audio_label = Some(label);
+		}
+		self
+	}
+
 	/// Republish each fragment whole as one [`Cmaf`](Container::Cmaf) frame instead of
 	/// unwrapping it into one [`Legacy`](Container::Legacy) frame per sample.
 	///
@@ -519,14 +551,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// bounded: a `moov` or `moof` body larger than 2 MiB, or a text sample larger than the
 	/// transport's 32 MiB frame bound, is
 	/// refused before it is held. A fragment's final text sample with no duration is held until
-	/// its track's next fragment ends it, so it is refused above 128 KiB. A `moof` declaring more than 131,072 samples, or more than its
+	/// its track's next fragment ends it, so it is refused above 128 KiB. An unwrapped AV1 sync
+	/// sample holds back at most its first 64 KiB to find where its sequence header goes; one whose
+	/// leading OBUs run longer publishes as it came. A `moof` declaring more than 131,072 samples, or more than its
 	/// size accepts, is refused before they are planned, and a `moov` declaring more than 256
 	/// tracks before any is created.
 	///
 	/// A decode error is terminal: later decodes, cuts, rejoins and discontinuities return the same
 	/// error without reading input or changing the tracks.
 	/// The refusing call may leave bytes unread, so even box-aligned callers must replace the
-	/// importer to resume. [`finish`](Self::finish) still ends the tracks with what was accepted.
+	/// importer to resume. [`finish`](Self::finish) returns the error and drops the tracks unfinished.
 	pub fn decode(&mut self, data: &[u8]) -> Result<()> {
 		self.input.check()?;
 		let result = self.drain(data);
@@ -728,6 +762,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				false => self.init_unwrap(trak, &moov, &reserved, kind)?,
 			};
 
+			let captions = match kind {
+				Kind::Video => Captioned::new(trak, &self.catalog),
+				_ => None,
+			};
+			// A passthrough fragment keeps its init segment's av1C, which the decoder reads.
+			let av1 = match (&output, super::config::sample_entry(trak)?) {
+				(Output::Video(_), mp4_atom::Codec::Av01(av01)) => Some(super::av1::Av1::new(&av01.av1c.config_obus)),
+				_ => None,
+			};
+
 			self.tracks.insert(
 				track_id,
 				Fmp4Track {
@@ -742,6 +786,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					segment: None,
 					span: None,
 					output,
+					captions,
+					av1,
 				},
 			);
 		}
@@ -794,7 +840,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		};
 
 		Ok(Passthrough {
-			sent: self.catalog.sent(track.name()),
+			sent: self.catalog.counters(track.name()),
 			rendition,
 			track,
 			group: Group::Empty,
@@ -845,7 +891,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			_ => return Ok(false),
 		};
 		let edit = Edit::new(trak, moov.mvhd.timescale)?;
-		config.lang = Some(trak.mdia.mdhd.language.clone());
+		config.lang = super::config::lang(trak);
 		// The picker label is the HandlerBox name; `vlab` is an opaque source identifier.
 		config.label = (!trak.mdia.hdlr.name.is_empty()).then(|| trak.mdia.hdlr.name.clone());
 		let wire = crate::catalog::hang::Wire::new(&config.container, crate::container::Kind::Data)?;
@@ -926,288 +972,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn init_video(&mut self, trak: &Trak, moov: &Moov) -> Result<VideoConfig> {
 		let container = self.container(trak, moov)?;
-		let stsd = &trak.mdia.minf.stbl.stsd;
-
-		let codec = match stsd.codecs.len() {
-			0 => return Err(Error::MissingCodec.into()),
-			1 => &stsd.codecs[0],
-			_ => return Err(Error::MultipleCodecs.into()),
-		};
-
-		let (mut config, colr, pasp, spatial) = match codec {
-			mp4_atom::Codec::Avc1(avc1) => (
-				self.init_h264(false, &avc1.avcc, &avc1.visual, container)?,
-				avc1.colr.as_slice(),
-				avc1.pasp.as_ref(),
-				avc1.spatial.as_deref(),
-			),
-			mp4_atom::Codec::Avc3(avc3) => (
-				self.init_h264(true, &avc3.avcc, &avc3.visual, container)?,
-				avc3.colr.as_slice(),
-				avc3.pasp.as_ref(),
-				avc3.spatial.as_deref(),
-			),
-			mp4_atom::Codec::Hev1(hev1) => (
-				self.init_h265(true, &hev1.hvcc, &hev1.visual, container)?,
-				hev1.colr.as_slice(),
-				hev1.pasp.as_ref(),
-				hev1.spatial.as_deref(),
-			),
-			mp4_atom::Codec::Hvc1(hvc1) => (
-				self.init_h265(false, &hvc1.hvcc, &hvc1.visual, container)?,
-				hvc1.colr.as_slice(),
-				hvc1.pasp.as_ref(),
-				hvc1.spatial.as_deref(),
-			),
-			mp4_atom::Codec::Vp08(vp08) => {
-				let mut config = VideoConfig::new(VideoCodec::VP8);
-				// vpcC carries VP8's colour too; its range is always explicit.
-				let vpcc = &vp08.vpcc;
-				config.color = crate::codec::color::cicp(
-					vpcc.color_primaries,
-					vpcc.transfer_characteristics,
-					vpcc.matrix_coefficients,
-					Some(vpcc.video_full_range_flag),
-				);
-				config.coded_width = Some(vp08.visual.width as _);
-				config.coded_height = Some(vp08.visual.height as _);
-				config.container = container;
-				(
-					config,
-					vp08.colr.as_slice(),
-					vp08.pasp.as_ref(),
-					vp08.spatial.as_deref(),
-				)
-			}
-			mp4_atom::Codec::Vp09(vp09) => {
-				// https://github.com/gpac/mp4box.js/blob/325741b592d910297bf609bc7c400fc76101077b/src/box-codecs.js#L238
-				let vpcc = &vp09.vpcc;
-
-				let vp9 = VP9 {
-					profile: vpcc.profile,
-					level: vpcc.level,
-					bit_depth: vpcc.bit_depth,
-					color_primaries: vpcc.color_primaries,
-					chroma_subsampling: vpcc.chroma_subsampling,
-					transfer_characteristics: vpcc.transfer_characteristics,
-					matrix_coefficients: vpcc.matrix_coefficients,
-					full_range: vpcc.video_full_range_flag,
-				};
-				let mut config = VideoConfig::new(vp9.clone());
-				config.color = crate::codec::vp9::color(&vp9);
-				config.coded_width = Some(vp09.visual.width as _);
-				config.coded_height = Some(vp09.visual.height as _);
-				config.container = container;
-				(
-					config,
-					vp09.colr.as_slice(),
-					vp09.pasp.as_ref(),
-					vp09.spatial.as_deref(),
-				)
-			}
-			mp4_atom::Codec::Av01(av01) => {
-				let mut config = VideoConfig::new(crate::codec::av1::av1_from_av1c(&av01.av1c));
-				config.color = crate::codec::av1::color(&av01.av1c.config_obus);
-				config.coded_width = Some(av01.visual.width as _);
-				config.coded_height = Some(av01.visual.height as _);
-				config.container = container;
-				(
-					config,
-					av01.colr.as_slice(),
-					av01.pasp.as_ref(),
-					av01.spatial.as_deref(),
-				)
-			}
-			mp4_atom::Codec::Unknown(unknown, _) => return Err(Error::UnknownCodec(unknown.to_string()).into()),
-			unsupported => return Err(Error::unsupported_codec(unsupported).into()),
-		};
-		// The codec config outranks the colr box a muxer added, which only fills its gaps.
-		for entry in colr {
-			let color = super::colr_color(entry)?;
-			crate::codec::color::fill(&mut config.color, color.as_ref(), "colr");
-		}
-		(config.projection, config.stereo) = super::spatial(spatial)?;
-		if let Some(pasp) = pasp {
-			let width = config.coded_width.ok_or(Error::InvalidAspect("missing width"))?;
-			let height = config.coded_height.ok_or(Error::InvalidAspect("missing height"))?;
-			let aspect = crate::codec::video::reduce_aspect(
-				u128::from(width) * u128::from(pasp.h_spacing),
-				u128::from(height) * u128::from(pasp.v_spacing),
-			)
-			.ok_or(Error::InvalidAspect("invalid or unrepresentable pasp"))?;
-			// Square samples add no catalog field, but can still contradict an SPS.
-			if pasp.h_spacing != pasp.v_spacing || config.display_aspect_width.is_some() {
-				crate::codec::video::fill_display_aspect(&mut config, aspect, "pasp");
-			}
-		}
-
-		Ok(config)
-	}
-
-	/// The avcC stays the description even for avc3, where it may list no parameter
-	/// sets: it still carries the NAL length size the samples are framed with.
-	fn init_h264(
-		&mut self,
-		inline: bool,
-		avcc: &mp4_atom::Avcc,
-		visual: &mp4_atom::Visual,
-		container: Container,
-	) -> Result<VideoConfig> {
-		let mut description = BytesMut::new();
-		avcc.encode_body(&mut description).map_err(crate::Error::mp4)?;
-		let description = description.freeze();
-
-		// Start from everything the avcC's SPS signals, so no field is dropped by a copy list.
-		let mut config = crate::codec::h264::config(&description)?;
-		config.codec = H264 {
-			profile: avcc.avc_profile_indication,
-			constraints: avcc.profile_compatibility,
-			level: avcc.avc_level_indication,
-			in_band: inline,
-		}
-		.into();
-		// An avc1 entry's SPS pins the size the decoder outputs, where the entry can disagree, as one
-		// declaring 640x359 for 640x360 pictures does. An avc3 picture resizes in band, so its entry's
-		// size stays the ceiling the catalog declares unless the SPS exceeds it. The entry stands in
-		// when no SPS parses.
-		let ceiling = |sps: Option<u32>, entry: u16| match sps {
-			Some(sps) if inline => sps.max(entry.into()),
-			Some(sps) => sps,
-			None => entry.into(),
-		};
-		config.coded_width = Some(ceiling(config.coded_width, visual.width));
-		config.coded_height = Some(ceiling(config.coded_height, visual.height));
-		config.description = Some(description);
-		config.container = container;
-		Ok(config)
-	}
-
-	fn init_h265(
-		&mut self,
-		in_band: bool,
-		hvcc: &mp4_atom::Hvcc,
-		visual: &mp4_atom::Visual,
-		container: Container,
-	) -> Result<VideoConfig> {
-		let mut description = BytesMut::new();
-		hvcc.encode_body(&mut description).map_err(crate::Error::mp4)?;
-
-		let mut config = VideoConfig::new(H265 {
-			in_band,
-			profile_space: hvcc.general_profile_space,
-			profile_idc: hvcc.general_profile_idc,
-			profile_compatibility_flags: hvcc.general_profile_compatibility_flags,
-			tier: match hvcc.general_tier_flag {
-				true => hang::catalog::Tier::High,
-				false => hang::catalog::Tier::Main,
-			},
-			level_idc: hvcc.general_level_idc,
-			constraint_flags: hvcc.general_constraint_indicator_flags,
-		});
-		config.description = Some(description.freeze());
-		config.coded_width = Some(visual.width as _);
-		config.coded_height = Some(visual.height as _);
-		crate::codec::h265::apply_hvcc_sps(hvcc, &mut config)?;
-		config.container = container;
-		Ok(config)
+		super::config::video(super::config::sample_entry(trak)?, container)
 	}
 
 	fn init_audio(&mut self, trak: &Trak, moov: &Moov) -> Result<AudioConfig> {
 		let container = self.container(trak, moov)?;
-		let stsd = &trak.mdia.minf.stbl.stsd;
-
-		let codec = match stsd.codecs.len() {
-			0 => return Err(Error::MissingCodec.into()),
-			1 => &stsd.codecs[0],
-			_ => return Err(Error::MultipleCodecs.into()),
-		};
-
-		let config = match codec {
-			mp4_atom::Codec::Mp4a(mp4a) => {
-				let desc = &mp4a.esds.es_desc.dec_config;
-
-				// TODO Also support mp4a.67
-				if desc.object_type_indication != 0x40 {
-					return Err(Error::UnsupportedMpeg2.into());
-				}
-
-				// The descriptor's bitrate is optional: a 0 means "unknown", so leave the field unset
-				// and let the frame-size detector fill it instead of publishing a bogus 0.
-				let bitrate = desc.avg_bitrate.max(desc.max_bitrate);
-				let dec_specific = desc.dec_specific.as_ref().ok_or(Error::MissingDecoderSpecific)?;
-
-				// The AudioSpecificConfig, kept whole so SBR/PS extensions reach the decoder, also
-				// holds the rate and channels: the sample entry's 16-bit fields can't hold 96 kHz,
-				// and describe the core rather than what SBR and PS decode to.
-				let mut config = crate::codec::aac::config(&dec_specific.raw)?;
-				if bitrate > 0 {
-					config.bitrate = Some(bitrate.into());
-				}
-				config.container = container;
-				config
-			}
-			mp4_atom::Codec::Opus(opus) => {
-				// dOps carries the OpusHead fields in ISOBMFF byte order; republish them as the
-				// OpusHead description so decoders apply its pre-skip, gain, and channel mapping.
-				let dops = &opus.dops;
-				let mut head =
-					crate::codec::opus::Config::new(dops.input_sample_rate, dops.output_channel_count as u32)
-						.with_pre_skip(dops.pre_skip);
-				head.output_gain = dops.output_gain;
-				head.mapping = dops.channel_mapping.as_ref().map(super::opus_mapping).transpose()?;
-
-				// The shared conversion sets the decoder's 48 kHz output rate and Opus warmup,
-				// whatever the sample entry or the informational input rate claims.
-				let description = head.encode()?;
-				let mut config: AudioConfig = head.into();
-				config.description = Some(description);
-				config.container = container;
-				config
-			}
-			mp4_atom::Codec::Flac(flac) => {
-				// Rate/channels come from STREAMINFO, not the sample entry's `Audio`
-				// box: the latter's sample rate is 16.16 fixed point and can't carry
-				// FLAC's high rates (96k/192k). STREAMINFO is also where the decoder
-				// description comes from.
-				let info = flac
-					.dfla
-					.blocks
-					.iter()
-					.find_map(|block| match block {
-						mp4_atom::FlacMetadataBlock::StreamInfo {
-							minimum_block_size,
-							maximum_block_size,
-							minimum_frame_size,
-							maximum_frame_size,
-							sample_rate,
-							num_channels_minus_one,
-							bits_per_sample_minus_one,
-							number_of_interchannel_samples,
-							md5_checksum,
-						} => Some(crate::codec::flac::Config {
-							min_block_size: *minimum_block_size,
-							max_block_size: *maximum_block_size,
-							min_frame_size: u32::from(*minimum_frame_size),
-							max_frame_size: u32::from(*maximum_frame_size),
-							sample_rate: *sample_rate,
-							channel_count: *num_channels_minus_one as u32 + 1,
-							bits_per_sample: *bits_per_sample_minus_one as u32 + 1,
-							total_samples: *number_of_interchannel_samples,
-							md5: md5_checksum.as_slice().try_into().unwrap_or([0; 16]),
-						}),
-						_ => None,
-					})
-					.ok_or(crate::codec::flac::Error::MissingStreamInfo)?;
-
-				let mut config = AudioConfig::new(AudioCodec::Flac, info.sample_rate, info.channel_count);
-				config.description = Some(info.description());
-				config.container = container;
-				config
-			}
-			mp4_atom::Codec::Unknown(unknown, _) => return Err(Error::UnknownCodec(unknown.to_string()).into()),
-			unsupported => return Err(Error::unsupported_codec(unsupported).into()),
-		};
-
+		let mut config = super::config::audio(trak, container)?;
+		config.lang = self.audio_lang.clone().or(config.lang);
+		config.label = self.audio_label.clone().or(config.label);
 		Ok(config)
 	}
 
@@ -1385,6 +1157,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				run,
 				placement,
 				fragment,
+				lead: BytesMut::new(),
 				writer: None,
 			});
 		}
@@ -1445,17 +1218,34 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							}
 						}
 						output => {
+							let mut bytes = &data[..count];
 							if pending.writer.is_none() {
-								if *sample_index == 0 {
-									pending.placement.new_segment = track.segment != Some(self.segment);
-								}
-								let (sample, opened) = open_sample(output, pending, *sample_index, track.timescale)?;
-								pending.writer = Some(sample);
-								if opened {
-									track.segment = Some(self.segment);
+								let sample = &pending.run.samples[*sample_index];
+								let staged = match &mut track.av1 {
+									Some(av1) if sample.sync => {
+										av1.stage(&mut pending.lead, &mut bytes, sample.range.len())
+									}
+									_ => Some(super::av1::Staged {
+										lead: Bytes::new(),
+										header: None,
+									}),
+								};
+								// An AV1 sync sample opens once its leading OBUs have arrived.
+								if let Some(staged) = staged {
+									open_staged(
+										output,
+										&mut track.segment,
+										track.timescale,
+										pending,
+										*sample_index,
+										self.segment,
+										&staged,
+									)?;
 								}
 							}
-							pending.writer.as_mut().expect("opened writer").write(&data[..count])?;
+							if let Some(writer) = &mut pending.writer {
+								writer.write(bytes)?;
+							}
 							if complete {
 								media!(output, producer => {
 									producer.commit(pending.writer.take().expect("opened writer"))?;
@@ -1464,6 +1254,25 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 										producer.burst(span.try_into()?)?;
 									}
 								}, _ => unreachable!());
+							}
+						}
+					}
+					if let Some(captioned) = &mut track.captions {
+						captioned.scanner.push(&data[..count]);
+						if complete {
+							let access = captioned.scanner.finish();
+							let sample = &pending.run.samples[*sample_index];
+							let offset = pending.placement.offset;
+							// The video already placed this sample on the catalog clock.
+							if let Ok(pts) = offset.apply(sample.timestamp) {
+								// A sample decoding when it presents still has a decode time to wait on; one
+								// before the clock's zero leaves only the presentation time.
+								let decode = match sample.decode() {
+									Some(decode) => offset.apply(decode).ok(),
+									None if sample.pts == sample.dts => Some(pts),
+									None => None,
+								};
+								captioned.captions.push(pts, decode, sample.sync, access);
 							}
 						}
 					}
@@ -1525,6 +1334,8 @@ struct PendingTrack {
 	run: Run,
 	placement: Placement,
 	fragment: Option<PendingFragment>,
+	/// The leading bytes of an AV1 sync sample, held until they show where its header goes.
+	lead: BytesMut,
 	writer: Option<Streamed>,
 }
 
@@ -1995,12 +1806,43 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	}
 }
 
+/// Open `pending`'s sample `index`, writing the bytes staging held back and any header it restores,
+/// and record that the track has published into `segment`.
+fn open_staged<E: crate::catalog::hang::CatalogExt>(
+	output: &mut Output<E>,
+	published: &mut Option<u64>,
+	timescale: moq_net::Timescale,
+	pending: &mut PendingTrack,
+	index: usize,
+	segment: u64,
+	staged: &super::av1::Staged,
+) -> Result<()> {
+	if index == 0 {
+		pending.placement.new_segment = *published != Some(segment);
+	}
+	let (mut writer, opened) = open_sample(output, pending, index, timescale, staged.added())?;
+	match &staged.header {
+		Some((at, header)) => {
+			writer.write(&staged.lead[..*at])?;
+			writer.write(header)?;
+			writer.write(&staged.lead[*at..])?;
+		}
+		None => writer.write(&staged.lead)?,
+	}
+	pending.writer = Some(writer);
+	if opened {
+		*published = Some(segment);
+	}
+	Ok(())
+}
+
 /// Open one sample's frame without retaining its payload in the importer.
 fn open_sample<E: crate::catalog::hang::CatalogExt>(
 	output: &mut Output<E>,
 	pending: &PendingTrack,
 	index: usize,
 	timescale: moq_net::Timescale,
+	added: usize,
 ) -> Result<(Streamed, bool)> {
 	let kind = if matches!(output, Output::Video(_)) {
 		Kind::Video
@@ -2034,7 +1876,8 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 			payload: bytes::Bytes::new(),
 			keyframe,
 		};
-		let streamed = producer.open(frame, sample.range.len())?;
+		// A restored sequence header lengthens the sample.
+		let streamed = producer.open(frame, sample.range.len() + added)?;
 		Ok((streamed, keyframe))
 	}, _ => unreachable!("passthrough tracks write whole fragments"))
 }
@@ -2042,42 +1885,39 @@ fn open_sample<E: crate::catalog::hang::CatalogExt>(
 impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Finish all tracks, flushing current groups, and return the [`Finished`] import.
 	///
-	/// A fragment whose samples are still arriving was truncated: its open frames abort, failing
-	/// their groups, every track still finishes, and this returns
-	/// [`UnexpectedEof`](mp4_atom::Error::UnexpectedEof). After a decode error, this ends the
-	/// accepted media without reading more input. Either way every track has ended, so a failed
-	/// finish can't be retried. A text cue that no fragment ended fails only its own track, which
-	/// [`Finished::failed`] lists.
+	/// Ending inside a `moov` or `moof`, or before a listed sample arrives, returns
+	/// [`UnexpectedEof`](mp4_atom::Error::UnexpectedEof). A refused [`decode`](Self::decode)
+	/// returns its original error here. Both drop the tracks unfinished, so readers see
+	/// complete groups followed by an incomplete end. A text cue that no fragment ended
+	/// fails only its own track, which [`Finished::failed`] lists.
 	pub fn finish(mut self) -> Result<Finished<E>> {
-		let failed = self.finish_in_place()?;
-		Ok(Finished { _import: self, failed })
-	}
-
-	/// Returns the text tracks that failed rather than ended.
-	fn finish_in_place(&mut self) -> Result<Vec<String>> {
-		match &self.input {
-			crate::container::Input::Finished => return Ok(Vec::new()),
-			crate::container::Input::Failed(err) => return Err(err.clone()),
-			crate::container::Input::Open | crate::container::Input::Refused(_) => {}
-		}
-		// No input follows, so the buffer that waited for the rest of an atom is done.
-		self.buffer = BytesMut::new();
-		// A rejoin or discontinuity waiting on the truncated fragment has no fragment left to land on.
-		self.deferred = Deferred::default();
-		let truncated = match self.body.take() {
-			Some(Body::Media(mut mdat)) if !mdat.chunks.is_empty() => {
-				mdat.abort(&mut self.tracks);
-				true
+		self.input.check()?;
+		let truncated = match &self.body {
+			Some(Body::Media(mdat)) => !mdat.chunks.is_empty(),
+			Some(Body::Metadata { .. }) => true,
+			// An extended-size header already names its box before the size arrives.
+			None => matches!(self.buffer.get(4..8), Some(b"moov" | b"moof")),
+			Some(Body::Skip(_)) => false,
+		};
+		if truncated
+			|| self.moof.as_ref().is_some_and(|moof| {
+				moof.traf
+					.iter()
+					.flat_map(|traf| &traf.trun)
+					.any(|run| !run.samples.is_empty())
+			}) {
+			// A sync sample still held to read its AV1 lead opens with the bytes that arrived, as
+			// it would have without the hold, so the group before it closes whole. The input's
+			// truncation is the error to report either way.
+			if let Err(err) = self.open_held() {
+				tracing::warn!(%err, "could not open the AV1 sample held when input ended");
 			}
-			_ => false,
-		};
-		let mut result = match truncated {
-			true => Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof)),
-			false => Ok(()),
-		};
-		// End every track even on refusal, keeping the first error. A text cue nothing ended fails
-		// only its own track, which is reported rather than failing the input, and dropped now so
-		// its readers see it end unfinished rather than wait on it.
+			return Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof));
+		}
+		self.buffer = BytesMut::new();
+		self.body = None;
+		self.deferred = Deferred::default();
+		let mut result = Ok(());
 		let mut failed = Vec::new();
 		self.text.retain(|_, track| match track.finish() {
 			Ok(true) => {
@@ -2093,16 +1933,47 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// No frame follows to anchor the clock, so publish the declared track set now.
 		self.initial_reservation = None;
 		for track in self.tracks.values_mut() {
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.end();
+			}
 			result =
 				result.and(media!(&mut track.output, producer => producer.end(), passthrough => passthrough.end()));
 		}
-		match &result {
-			// A refusal keeps refusing input with its own cause.
-			Ok(()) if matches!(self.input, crate::container::Input::Refused(_)) => {}
-			Ok(()) => self.input = crate::container::Input::Finished,
-			Err(err) => self.input = crate::container::Input::Failed(err.clone()),
+		result?;
+		Ok(Finished { _import: self, failed })
+	}
+
+	/// Open the sample whose leading bytes staging holds, if input stopped inside one.
+	fn open_held(&mut self) -> Result<()> {
+		let Some(Body::Media(mdat)) = &mut self.body else {
+			return Ok(());
+		};
+		let Some(Chunk {
+			output: ChunkOutput::Media { track: index, sample },
+			..
+		}) = mdat.chunks.front()
+		else {
+			return Ok(());
+		};
+		let (index, sample) = (*index, *sample);
+		let pending = &mut mdat.tracks[index];
+		if pending.writer.is_some() || pending.lead.is_empty() {
+			return Ok(());
 		}
-		result.map(|()| failed)
+		let track = self.tracks.get_mut(&pending.id).expect("planned media track");
+		let staged = super::av1::Staged {
+			lead: pending.lead.split().freeze(),
+			header: None,
+		};
+		open_staged(
+			&mut track.output,
+			&mut track.segment,
+			track.timescale,
+			pending,
+			sample,
+			self.segment,
+			&staged,
+		)
 	}
 
 	/// Close the current group on every track, keying the groups after it at their own times: for
@@ -2127,10 +1998,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			track.rejoin();
 			track.producer.cut(None)?;
 		}
+		for captioned in self.tracks.values_mut().filter_map(|track| track.captions.as_mut()) {
+			captioned.captions.rejoin();
+		}
 		for track in self.tracks.values_mut() {
 			// The next group opens on a sync sample, so video drops the samples before one.
 			if track.kind == Kind::Video {
 				track.orphaned = true;
+			}
+			// What the gap carried is unknown, a new sequence header included, so restoration falls
+			// back to the av1C's until a sample carries one.
+			if let Some(av1) = &mut track.av1 {
+				av1.reset();
 			}
 			media!(&mut track.output, producer => producer.cut(None)?, passthrough => passthrough.rejoin()?);
 		}
@@ -2173,6 +2052,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		for track in self.tracks.values_mut() {
 			track.last_decode_time = None;
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.discontinuity();
+			}
 		}
 	}
 
@@ -2247,6 +2129,11 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	/// Drop each track unfinished, unless [`Import::finish`] ended it, with its HLS records:
 	/// every track takes a fresh name, so nothing publishes it again.
 	fn drop(&mut self) {
+		// As in `finish`, a sync sample held for its AV1 lead opens first, so the group before it
+		// closes whole even when the publisher drops the import after a read error.
+		if let Err(err) = self.open_held() {
+			tracing::debug!(%err, "could not open the AV1 sample held when the import dropped");
+		}
 		if let Some(Body::Media(mdat)) = &mut self.body {
 			mdat.abort(&mut self.tracks);
 		}
@@ -2262,6 +2149,7 @@ mod tests {
 	use super::*;
 
 	fn importer() -> Import {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		Import::new(broadcast, catalog.reserve())
@@ -2298,6 +2186,7 @@ mod tests {
 
 	/// An import of `count` copies of the test file's audio track, returning their ids.
 	fn initialized_tracks(passthrough: bool, count: u32) -> (Import, Vec<u32>, moq_net::cache::Pool) {
+		let _clock = crate::clock::mock();
 		use mp4_atom::Decode;
 		let mut info = moq_net::broadcast::Info::new();
 		info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024 * 1024));
@@ -2395,8 +2284,8 @@ mod tests {
 			assert!(matches!(err, crate::Error::Cmaf(Error::BackwardsDataOffset)), "{err:?}");
 			assert!(consumer.recv_group().now_or_never().is_none());
 			assert_eq!(import.decode(&[0xA5; 8]).unwrap_err().to_string(), err.to_string());
-			let _finished = import.finish().unwrap();
-			assert!(consumer.recv_group().now_or_never().unwrap().unwrap().is_none());
+			assert!(import.finish().is_err());
+			assert!(consumer.recv_group().now_or_never().unwrap().is_err());
 		}
 	}
 
@@ -2429,8 +2318,7 @@ mod tests {
 			assert_eq!(import.cut().unwrap_err().to_string(), first);
 			assert_eq!(import.rejoin().unwrap_err().to_string(), first);
 			assert_eq!(import.discontinuity().unwrap_err().to_string(), first);
-			// The accepted media still ends cleanly.
-			let _import = import.finish().unwrap();
+			assert!(import.finish().is_err());
 		}
 	}
 
@@ -2525,7 +2413,7 @@ mod tests {
 				import.decode(&box_header(b"mdat", Some(4))).unwrap_err().to_string(),
 				err.to_string()
 			);
-			let _finished = import.finish().unwrap();
+			assert!(import.finish().is_err());
 		}
 
 		// A short moof declares one field-less sample per body byte past the base, and no more.
@@ -3023,7 +2911,18 @@ mod tests {
 	}
 
 	#[test]
-	fn truncated_sample_fails_its_group_and_finishes_the_track() {
+	fn truncated_metadata_or_missing_media_fails_finish() {
+		let data = include_bytes!("test_data/bbb.mp4");
+		// Inside moov, inside moof, and after a complete moof without its mdat.
+		for end in [50, 2050, 2139] {
+			let mut import = importer();
+			import.decode(&data[..end]).unwrap();
+			assert!(matches!(import.finish(), Err(crate::Error::Mp4(_))), "cut at {end}");
+		}
+	}
+
+	#[test]
+	fn truncated_sample_fails_its_group_and_leaves_the_track_unfinished() {
 		const SIZE: usize = 64;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);
@@ -3041,28 +2940,22 @@ mod tests {
 				.decode(&media_header(id, 5_512, &[0], SIZE as u32, Some(SIZE)))
 				.unwrap();
 			import.decode(&[0xA5; SIZE / 2]).unwrap();
-			// In place, so the tracks can be inspected after the failure.
-			let err = import.finish_in_place().unwrap_err();
-			assert!(matches!(err, crate::Error::Mp4(_)), "{err:?}");
-			// The failed group was given up before the reader took it, so it is never handed out.
+			assert!(matches!(import.finish(), Err(crate::Error::Mp4(_))));
 			assert_eq!(groups(&mut consumer), [(0, Some(2))], "passthrough: {passthrough}");
-			let finished = match &import.tracks[&id].output {
-				Output::Audio(output) => output.finished(),
-				Output::Passthrough(output) => output.track.finished(),
-				_ => unreachable!(),
-			};
-			assert!(finished.is_some(), "passthrough: {passthrough}");
+			use futures::FutureExt;
+			assert!(matches!(consumer.recv_group().now_or_never(), Some(Err(_))));
 		}
 	}
 
 	#[test]
-	fn refused_fragment_ends_its_import() {
+	fn refused_fragment_leaves_the_track_unfinished() {
+		use futures::FutureExt;
 		const SIZE: usize = 64;
 		for passthrough in [false, true] {
 			let (mut import, id, _) = initialized(passthrough);
 			let mut consumer = replay(&import.tracks[&id].output);
 			import
-				.decode(&media_header(id, 48_000, &[0], SIZE as u32, Some(SIZE)))
+				.decode(&media_header_lasting(id, 48_000, 4_410, &[0], SIZE as u32, Some(SIZE)))
 				.unwrap();
 			import.decode(&[0xA5; SIZE]).unwrap();
 			// A new timeline that restarts below the published one is refused at its first sample,
@@ -3080,9 +2973,10 @@ mod tests {
 				import.decode(&[0xA5; SIZE / 2]).unwrap_err().to_string(),
 				err.to_string()
 			);
-			let _finished = import.finish().unwrap();
+			assert!(import.finish().is_err());
 			let first = start(&consumer, 48_000);
 			assert_eq!(groups(&mut consumer), [(first, Some(1))], "passthrough: {passthrough}");
+			assert!(matches!(consumer.recv_group().now_or_never(), Some(Err(_))));
 		}
 	}
 }

@@ -53,15 +53,44 @@ const COPY_DST = 0x08;
 // The deprecated spelling Chrome shipped before GPUAdapterInfo carried it.
 type LegacyAdapter = GPUAdapter & { isFallbackAdapter?: boolean };
 
-/**
- * Check WebGPU can render a `VideoFrame`, and return the device it used.
- *
- * Resolves with a reason string when any check fails, so `"auto"` can log why it fell back.
- */
-export async function probe(): Promise<GPUDevice | string> {
-	if (!navigator.gpu) return "navigator.gpu is missing";
+// One device per realm, keyed by `navigator.gpu` so a replaced GPU object starts fresh. Every
+// renderer draws through it: destroying a device while another surface or an in-flight frame
+// still uses it crashes Chrome's GPU process on macOS, so surfaces never destroy it.
+const shared = new WeakMap<GPU, Promise<GPUDevice | string>>();
 
-	const adapter = await navigator.gpu.requestAdapter();
+/**
+ * Check WebGPU can render a `VideoFrame`, and return the shared device that passed.
+ *
+ * Concurrent callers share one probe. The device is reused until it is lost, then the next call
+ * probes again. Resolves with a reason string when any check fails, so `"auto"` can log why it
+ * fell back; a failure is not cached.
+ */
+export function probe(): Promise<GPUDevice | string> {
+	const gpu = navigator.gpu;
+	if (!gpu) return Promise.resolve("navigator.gpu is missing");
+
+	const cached = shared.get(gpu);
+	if (cached !== undefined) return cached;
+
+	// A rejection becomes a reason too, so it falls back and is forgotten like any other failure.
+	const pending = request(gpu).catch((err: unknown) => `probing WebGPU failed: ${err}`);
+	shared.set(gpu, pending);
+
+	// Registered before any caller sees the device, so a lost device is forgotten before the
+	// renderers it wakes ask for a replacement.
+	const forget = () => {
+		if (shared.get(gpu) === pending) shared.delete(gpu);
+	};
+	void pending.then((device) => {
+		if (typeof device === "string") forget();
+		else void device.lost.then(forget);
+	});
+
+	return pending;
+}
+
+async function request(gpu: GPU): Promise<GPUDevice | string> {
+	const adapter = await gpu.requestAdapter();
 	if (!adapter) return "no adapter";
 	if (adapter.info?.isFallbackAdapter ?? (adapter as LegacyAdapter).isFallbackAdapter) {
 		return "the adapter is a software fallback";
@@ -88,6 +117,7 @@ export async function probe(): Promise<GPUDevice | string> {
 	const invalid = await device.popErrorScope();
 
 	if (thrown !== undefined || invalid) {
+		// No caller has seen this device yet, so nothing can be using it.
 		device.destroy();
 		return `importExternalTexture(VideoFrame) failed: ${thrown ?? invalid?.message}`;
 	}
@@ -95,7 +125,35 @@ export async function probe(): Promise<GPUDevice | string> {
 	return device;
 }
 
-/** Draws frames into a configured WebGPU canvas context with one device. */
+type Pipeline = { pipeline: GPURenderPipeline; sampler: GPUSampler };
+
+// Surfaces on one device share the compiled pipeline and sampler; only the uniforms differ. Every
+// surface draws in the realm's preferred canvas format, so the device alone keys the pipeline.
+const pipelines = new WeakMap<GPUDevice, Pipeline>();
+
+function pipeline(device: GPUDevice): Pipeline {
+	let entry = pipelines.get(device);
+	if (!entry) {
+		const module = device.createShaderModule({ code: SHADER });
+		entry = {
+			pipeline: device.createRenderPipeline({
+				layout: "auto",
+				vertex: { module, entryPoint: "vertex" },
+				fragment: {
+					module,
+					entryPoint: "fragment",
+					targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }],
+				},
+				primitive: { topology: "triangle-list" },
+			}),
+			sampler: device.createSampler({ magFilter: "linear", minFilter: "linear" }),
+		};
+		pipelines.set(device, entry);
+	}
+	return entry;
+}
+
+/** Draws frames into a configured WebGPU canvas context through a shared device. */
 export class Gpu {
 	#context: GPUCanvasContext;
 	#device: GPUDevice;
@@ -111,14 +169,7 @@ export class Gpu {
 		this.#device = device;
 		this.#format = navigator.gpu.getPreferredCanvasFormat();
 
-		const module = device.createShaderModule({ code: SHADER });
-		this.#pipeline = device.createRenderPipeline({
-			layout: "auto",
-			vertex: { module, entryPoint: "vertex" },
-			fragment: { module, entryPoint: "fragment", targets: [{ format: this.#format }] },
-			primitive: { topology: "triangle-list" },
-		});
-		this.#sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+		({ pipeline: this.#pipeline, sampler: this.#sampler } = pipeline(device));
 		this.#params = device.createBuffer({ size: 48, usage: UNIFORM | COPY_DST });
 
 		this.#configure("srgb");
@@ -181,7 +232,7 @@ export class Gpu {
 		this.#device.queue.submit([encoder.finish()]);
 	}
 
-	/** Release the GPU resources this surface created. The caller owns the device. */
+	/** Release this surface's uniforms and canvas configuration, leaving the shared device alive. */
 	close() {
 		this.#params.destroy();
 		this.#context.unconfigure();

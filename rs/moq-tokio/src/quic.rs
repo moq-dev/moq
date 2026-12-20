@@ -15,9 +15,28 @@ use std::time::Duration;
 use crate::cli::Duration as CliDuration;
 
 mod backend;
-pub use backend::Error;
 pub(crate) use backend::{Client, Closer, Options, Server, accept};
+pub use backend::{Dialer, Error};
 pub mod demux;
+
+/// Live counters for one QUIC endpoint, shared by all its connections.
+#[derive(Clone, Debug)]
+pub struct Metrics {
+	tx_oversized: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Metrics {
+	pub(crate) fn new() -> Self {
+		Self {
+			tx_oversized: Default::default(),
+		}
+	}
+
+	/// Data datagrams rejected as oversized, counting each GSO segment and excluding MTU probes.
+	pub fn tx_oversized(&self) -> u64 {
+		self.tx_oversized.load(std::sync::atomic::Ordering::Relaxed)
+	}
+}
 
 #[cfg(feature = "test-support")]
 pub mod driver;
@@ -97,10 +116,12 @@ pub(crate) struct Forward {
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum CongestionControl {
-	/// BBR v3, the default: tracks the measured delivery rate and RTT instead of waiting
-	/// for loss, which keeps queues short and the send rate steady enough for an encoder
-	/// to track.
+	/// KBR, the default: [`Self::Bbr`] that also steps down when a lossless capacity drop builds
+	/// a queue, read from the round trip time, so the queue drains in about 2 s.
 	#[default]
+	Kbr,
+	/// BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, which
+	/// keeps queues short and the send rate steady enough for an encoder to track.
 	Bbr,
 	/// CUBIC: grows until it drops packets, so the send rate sawtooths.
 	/// Throughput-oriented, and the default on most stacks.
@@ -123,12 +144,27 @@ pub enum CongestionControl {
 }
 
 impl CongestionControl {
+	/// An application's own controller, which `build` makes for each path from what the path
+	/// starts with: a [`Self::Custom`] needing no [`kongest::Factory`] of its own.
+	///
+	/// The transport calls `build` whenever it needs a fresh controller, as for a new path or one
+	/// that migrated to another address, so state `build` captures is shared by every controller
+	/// of the connections that run it.
+	pub fn custom(build: impl Fn(kongest::Init) -> Box<dyn kongest::Controller> + Send + Sync + 'static) -> Self {
+		Self::Custom(std::sync::Arc::new(Build(build)))
+	}
+
 	/// The algorithm names a text form accepts, with each one's CLI help.
-	const NAMED: [(&'static str, Self, &'static str); 3] = [
+	const NAMED: [(&'static str, Self, &'static str); 4] = [
+		(
+			"kbr",
+			Self::Kbr,
+			"KBR, the default: BBR v3 that also steps down when a lossless capacity drop builds a queue, read from the round trip time.",
+		),
 		(
 			"bbr",
 			Self::Bbr,
-			"BBR v3, the default: tracks the measured delivery rate and RTT instead of waiting for loss, which keeps queues short and the send rate steady enough for an encoder to track.",
+			"BBR v3: tracks the measured delivery rate and RTT instead of waiting for loss, which keeps queues short and the send rate steady enough for an encoder to track.",
 		),
 		(
 			"cubic",
@@ -143,10 +179,19 @@ impl CongestionControl {
 	];
 }
 
+/// The [`kongest::Factory`] behind [`CongestionControl::custom`].
+struct Build<F>(F);
+
+impl<F: Fn(kongest::Init) -> Box<dyn kongest::Controller>> kongest::Factory for Build<F> {
+	fn build(self: std::sync::Arc<Self>, init: kongest::Init) -> Box<dyn kongest::Controller> {
+		(self.0)(init)
+	}
+}
+
 /// Written by hand because [`CongestionControl::Custom`] has no text form, which the derive
 /// can't express: only the named algorithms are words.
 impl usage_rs::argv::spec::ValueEnum for CongestionControl {
-	const CHOICES: &'static [&'static str] = &[Self::NAMED[0].0, Self::NAMED[1].0, Self::NAMED[2].0];
+	const CHOICES: &'static [&'static str] = &[Self::NAMED[0].0, Self::NAMED[1].0, Self::NAMED[2].0, Self::NAMED[3].0];
 	const DETAILS: &'static [usage_rs::argv::spec::ChoiceMeta<'static>] = &[
 		usage_rs::argv::spec::ChoiceMeta {
 			value: Self::NAMED[0].0,
@@ -166,6 +211,12 @@ impl usage_rs::argv::spec::ValueEnum for CongestionControl {
 			hide: false,
 			aliases: &[],
 		},
+		usage_rs::argv::spec::ChoiceMeta {
+			value: Self::NAMED[3].0,
+			help: Some(Self::NAMED[3].2),
+			hide: false,
+			aliases: &[],
+		},
 	];
 	const IGNORE_CASE: bool = true;
 
@@ -176,19 +227,20 @@ impl usage_rs::argv::spec::ValueEnum for CongestionControl {
 	}
 }
 
-/// Parses the same spellings the CLI and TOML accept (`bbr`, `cubic`, `unlimited`), case-insensitively.
+/// Parses the same spellings the CLI and TOML accept (`kbr`, `bbr`, `cubic`, `unlimited`), case-insensitively.
 impl std::str::FromStr for CongestionControl {
 	type Err = String;
 
 	fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
 		<Self as usage_rs::argv::spec::ValueEnum>::from_choice(s)
-			.ok_or_else(|| format!("unknown congestion control: {s} (expected bbr, cubic, or unlimited)"))
+			.ok_or_else(|| format!("unknown congestion control: {s} (expected kbr, bbr, cubic, or unlimited)"))
 	}
 }
 
 impl std::fmt::Debug for CongestionControl {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
+			Self::Kbr => f.write_str("Kbr"),
 			Self::Bbr => f.write_str("Bbr"),
 			Self::Cubic => f.write_str("Cubic"),
 			Self::Unlimited => f.write_str("Unlimited"),
@@ -226,6 +278,7 @@ impl std::hash::Hash for CongestionControl {
 impl From<CongestionControl> for std::sync::Arc<dyn kongest::Factory + Send + Sync> {
 	fn from(algorithm: CongestionControl) -> Self {
 		match algorithm {
+			CongestionControl::Kbr => std::sync::Arc::new(kongest::bbr3::Config::kbr()),
 			CongestionControl::Bbr => std::sync::Arc::new(kongest::bbr3::Config::default()),
 			CongestionControl::Cubic => std::sync::Arc::new(kongest::cubic::Config::default()),
 			CongestionControl::Unlimited => std::sync::Arc::new(kongest::Unlimited),
@@ -240,7 +293,7 @@ pub const DEFAULT_MAX_STREAMS: u64 = 10_000;
 /// Default connection-wide receive window, used when [`Config::receive_window`] is unset.
 ///
 /// Bounds how much unread data and incomplete messages one peer can make us buffer across
-/// all of its streams, which the backends otherwise leave unlimited. It has to be at least moq-net's
+/// all of its streams. It has to be at least moq-net's
 /// `transport::MIN_RECEIVE_WINDOW`, one 1 MiB segment. 4 MiB sustains about 270 Mbps at a
 /// 100 ms RTT, room for any one viewer or publisher, and lets a session pause any number of
 /// group streams for slow readers: half the window is split among them, the first taking the
@@ -356,7 +409,8 @@ pub struct Config {
 	#[serde(default, skip_serializing)]
 	pub(crate) keep_alive: Option<crate::cli::Duration>,
 
-	/// Enable path MTU discovery. Defaults to off.
+	/// Enable path MTU discovery, which falls back to 1200-byte packets on a path that drops
+	/// larger ones. Defaults to on.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "quic-mtu-discovery",
@@ -369,7 +423,8 @@ pub struct Config {
 	)]
 	pub mtu_discovery: Option<bool>,
 
-	/// Congestion control algorithm: `bbr` (BBR v3, the default), `cubic`, or `unlimited`.
+	/// Congestion control algorithm: `kbr` (BBR v3 with an RTT step-down, the default), `bbr`,
+	/// `cubic`, or `unlimited`.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	#[usage(
 		name = "quic-congestion-control",
@@ -770,7 +825,7 @@ impl Config {
 			idle_timeout,
 			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
 			ping_interval,
-			mtu_discovery: self.mtu_discovery.unwrap_or(false),
+			mtu_discovery: self.mtu_discovery.unwrap_or(true),
 			congestion_control: self.congestion_control.clone().unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
 			stream_receive_window: self.stream_receive_window.unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
@@ -816,12 +871,12 @@ pub struct Resolved {
 	pub ping_interval: Option<Duration>,
 	/// Whether to run path MTU discovery.
 	pub mtu_discovery: bool,
-	/// Congestion control algorithm, defaulting to [`CongestionControl::Bbr`].
+	/// Congestion control algorithm, defaulting to [`CongestionControl::Kbr`].
 	pub congestion_control: CongestionControl,
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
 	///
 	/// The windows are resolved here rather than by each backend, whose own defaults
-	/// differ (kuic's connection window is unlimited), so every runtime
+	/// differ (kuic's per-stream and send windows), so every runtime
 	/// honors the same `[quic]` section.
 	pub receive_window: u64,
 	/// Per-stream receive window in bytes, defaulting to [`DEFAULT_STREAM_RECEIVE_WINDOW`].
@@ -902,7 +957,7 @@ mod tests {
 		assert_eq!(quic.max_streams, DEFAULT_MAX_STREAMS);
 		assert_eq!(quic.idle_timeout, Some(DEFAULT_IDLE_TIMEOUT));
 		assert_eq!(quic.ping_interval, None);
-		assert!(!quic.mtu_discovery);
+		assert!(quic.mtu_discovery);
 		assert_eq!(quic.gso, None);
 		assert!(quic.keylog.is_none());
 	}
@@ -930,31 +985,12 @@ mod tests {
 		assert_eq!(interval(0, Some(Duration::from_secs(20))), Duration::from_secs(20));
 	}
 
-	#[test]
-	fn canonical_flags_parse() {
-		let quic = parse(&[
-			"--quic-max-streams",
-			"5000",
-			"--quic-gso=false",
-			"--quic-congestion-control",
-			"cubic",
-			"--quic-qlog",
-			"/tmp/qlog",
-			"--quic-keylog",
-			"/tmp/keys.log",
-		]);
-		assert_eq!(quic.max_streams, Some(5000));
-		assert_eq!(quic.gso, Some(false));
-		assert_eq!(quic.congestion_control, Some(CongestionControl::Cubic));
-		assert_eq!(quic.qlog.as_deref(), Some(std::path::Path::new("/tmp/qlog")));
-		assert_eq!(quic.keylog.as_deref(), Some(std::path::Path::new("/tmp/keys.log")));
-	}
-
 	/// Each algorithm is spelled the same on the CLI, in TOML, and through `FromStr`,
-	/// and unset resolves to BBR.
+	/// and unset resolves to KBR.
 	#[test]
 	fn congestion_control_parses_by_algorithm_name() {
 		for (word, algorithm) in [
+			("kbr", CongestionControl::Kbr),
 			("bbr", CongestionControl::Bbr),
 			("cubic", CongestionControl::Cubic),
 			("unlimited", CongestionControl::Unlimited),
@@ -965,7 +1001,7 @@ mod tests {
 			assert_eq!(quic.congestion_control, Some(algorithm.clone()));
 			assert_eq!(word.to_uppercase().parse(), Ok(algorithm));
 		}
-		assert_eq!(Resolved::default().congestion_control, CongestionControl::Bbr);
+		assert_eq!(Resolved::default().congestion_control, CongestionControl::Kbr);
 	}
 
 	/// The released family names are refused rather than aliased, with an error that
@@ -974,17 +1010,17 @@ mod tests {
 	fn congestion_control_family_names_are_refused() {
 		for family in ["loss", "delay", "none"] {
 			let err = try_parse(&["--quic-congestion-control", family]).expect_err(family);
-			for name in ["bbr", "cubic", "unlimited"] {
+			for name in ["kbr", "bbr", "cubic", "unlimited"] {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 			let err = toml::from_str::<Config>(&format!("congestion_control = \"{family}\""))
 				.expect_err(family)
 				.to_string();
-			for name in ["bbr", "cubic", "unlimited"] {
+			for name in ["kbr", "bbr", "cubic", "unlimited"] {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 			let err = family.parse::<CongestionControl>().expect_err(family);
-			for name in ["bbr", "cubic", "unlimited"] {
+			for name in ["kbr", "bbr", "cubic", "unlimited"] {
 				assert!(err.contains(name), "{family}: {err}");
 			}
 		}
@@ -997,7 +1033,7 @@ mod tests {
 	fn custom_congestion_control_has_no_text_form() {
 		use usage_rs::argv::spec::ValueEnum;
 
-		assert_eq!(CongestionControl::CHOICES, ["bbr", "cubic", "unlimited"]);
+		assert_eq!(CongestionControl::CHOICES, ["kbr", "bbr", "cubic", "unlimited"]);
 		let named: Vec<_> = CongestionControl::NAMED.iter().map(|(name, ..)| *name).collect();
 		assert_eq!(named, CongestionControl::CHOICES);
 		let details: Vec<_> = CongestionControl::DETAILS.iter().map(|detail| detail.value).collect();

@@ -1,4 +1,6 @@
 * text=auto eol=lf
-quest/** merge=quest
+# Fuzz regression files preserve exact fixture bytes, including SDP line endings and hex text.
+rs/*/fuzz/regressions/** -text
+quest/**/*.md merge=quest
 .github/actions/nextest/VERSION text eol=lf
-nix/Cargo.nix linguist-generated
+rs/Cargo.nix linguist-generated

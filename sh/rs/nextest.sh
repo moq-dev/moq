@@ -21,6 +21,13 @@ if [[ -n "${NEXTEST_NO_FAIL_FAST:-}" ]]; then
     esac
 fi
 
+# Bound multi-thread Tokio runtimes inside local nextest runs so parallel test
+# binaries do not each spawn `nproc` worker threads; explicit `.worker_threads`
+# calls and caller overrides take precedence.
+if [[ "${GITHUB_ACTIONS:-}" != true ]]; then
+    export TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS-2}"
+fi
+
 # Rings share the user's locked-memory accounting across processes. Hosted CI
 # can raise its hard limit; local shells use the hard limit the host grants.
 if [[ "$(uname -s)" == Linux ]]; then

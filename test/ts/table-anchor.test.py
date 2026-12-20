@@ -9,6 +9,8 @@ import unittest
 from importlib import import_module
 from pathlib import Path
 
+import tslib
+
 fixtures = import_module("tstd-controls")
 PKT, PMT, VIDEO = fixtures.packet, 0x1000, 0x100
 CLOCK = 27_000_000
@@ -17,9 +19,9 @@ CLOCK = 27_000_000
 def capture(
     path, *, start=0, phase=0, drift=0, loss=None, interleave=False, bootstrap=False, wrap=False, extra_program=False
 ):
-    pat = fixtures.section(0, 1, bytes.fromhex("0001f0000002f001" if extra_program else "0001f000"))
-    pmt = fixtures.section(2, 1, bytes.fromhex("e100f0001be100f000"))
-    sdt = fixtures.section(0x42, 1, bytes.fromhex("0001ff"))
+    pat = tslib.long_section(0, 1, bytes.fromhex("0001f0000002f001" if extra_program else "0001f000"))
+    pmt = tslib.long_section(2, 1, bytes.fromhex("e100f0001be100f000"))
+    sdt = tslib.long_section(0x42, 1, bytes.fromhex("0001ff"))
     # A packet per millisecond; PCR every 25 packets, independently of tables/PES.
     events = {}
     for at in range(7, 30000, 2000):
@@ -39,7 +41,7 @@ def capture(
             elif at % 500 == 3:
                 pid, payload, pusi = PMT, b"\0" + pmt, True
             elif extra_program and at % 500 == 4:
-                pid, payload, pusi = 0x1001, b"\0" + fixtures.section(2, 2, bytes.fromhex("e100f0001be100f000")), True
+                pid, payload, pusi = 0x1001, b"\0" + tslib.long_section(2, 2, bytes.fromhex("e100f0001be100f000")), True
             elif at in events:
                 pid, payload, pusi = events[at], b"\0" + sdt, True
             elif at % 20 == 10:
@@ -48,7 +50,7 @@ def capture(
                 pid = 0x101 if audio else VIDEO
                 pts = (at + (600 if audio else 200)) * 90
                 payload = bytes.fromhex("000001") + bytes([0xC0 if audio else 0xE0])
-                payload += bytes.fromhex("0000808005") + fixtures.stamp(2, pts) + b"media"
+                payload += bytes.fromhex("0000808005") + tslib.timestamp_field(2, pts) + b"media"
                 pusi = True
                 adaptation = b"\x40" if not audio and at % 1000 == 10 else None
             if pid == 0x11 and (loss == "all" or loss == "tail" and at > 14000 or loss == "sparse" and at % 4000 != 7):

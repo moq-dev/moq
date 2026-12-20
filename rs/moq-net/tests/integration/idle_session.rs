@@ -15,7 +15,7 @@ use std::{
 };
 
 use moq_net::{Version, bandwidth::Rate, origin};
-use support::harness::{MockConnectOptions, MockPair, connect_mock};
+use support::harness::{DriverWork, MockConnectOptions, MockPair, connect_mock};
 use support::mock::MockStats;
 
 const VERSIONS: [&str; 2] = ["moq-lite-06", "moq-lite-07"];
@@ -35,7 +35,7 @@ const STATS: MockStats = MockStats {
 async fn viewer(
 	version: &str,
 	origin: &origin::Producer,
-	polls: Option<Arc<AtomicUsize>>,
+	work: Option<DriverWork>,
 ) -> (MockPair, moq_net::bandwidth::Consumer) {
 	let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
 	options.server_publish = Some(origin.consume());
@@ -45,7 +45,7 @@ async fn viewer(
 	support::harness::spawn(driver);
 	options.client_subscribe = Some(subscribe);
 	options.stats = STATS;
-	options.server_polls = polls;
+	options.server_work = work;
 	let pair = connect_mock(options).await;
 
 	let mut probe = pair.client.recv_bandwidth().expect("lite carries PROBE");
@@ -66,15 +66,14 @@ fn origin() -> origin::Producer {
 async fn idle_viewer_does_not_wake_the_server() {
 	for version in VERSIONS {
 		let origin = origin();
-		let polls = Arc::new(AtomicUsize::new(0));
-		let (pair, _probe) = viewer(version, &origin, Some(polls.clone())).await;
+		let work = DriverWork::default();
+		let (_pair, _probe) = viewer(version, &origin, Some(work.clone())).await;
 
-		let reads = &pair.server_transport;
-		let (start_polls, start_reads) = (polls.load(Ordering::Relaxed), reads.stats_reads());
+		let (start_polls, start_reads) = (work.polls(), work.stats_reads());
 		assert!(start_polls > 0, "the requested poll counter must observe the handshake");
 		kio::clock::sleep(IDLE).await;
-		let polls = polls.load(Ordering::Relaxed) - start_polls;
-		let reads = reads.stats_reads() - start_reads;
+		let polls = work.polls() - start_polls;
+		let reads = work.stats_reads() - start_reads;
 
 		// Nothing moves, so the only work left is the max-age refresh: one sample and
 		// one driver poll each. The deadline fires and re-arms inside that poll.
@@ -109,22 +108,27 @@ async fn busy_viewer_sees_the_estimate_move() {
 	}
 }
 
+/// The send estimate's sampling interval.
+const SAMPLE: Duration = Duration::from_millis(100);
+
 /// A transport estimate demanded locally still costs one poll per sampling deadline.
 #[kio::test]
 async fn ietf_stats_refresh_costs_one_driver_poll() {
 	for version in ["moq-transport-22", "moq-transport-23"] {
-		let polls = Arc::new(AtomicUsize::new(0));
+		let work = DriverWork::default();
 		let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
 		options.stats = STATS;
-		options.server_polls = Some(polls.clone());
+		options.server_work = Some(work.clone());
 		let pair = connect_mock(options).await;
 		let _bandwidth = pair.server.send_bandwidth().expect("transport estimate");
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		let start = polls.load(Ordering::Relaxed);
-		let reads = pair.server_transport.stats_reads();
-		kio::clock::sleep(Duration::from_secs(10)).await;
-		let polls = polls.load(Ordering::Relaxed) - start;
-		let reads = pair.server_transport.stats_reads() - reads;
+		// Open and close the window halfway between sampling deadlines, so no deadline ties
+		// either edge and the schedule cannot move a sample across it. The deadlines fall on
+		// whole `SAMPLE` steps from the `send_bandwidth()` call, at the zero-latency connect.
+		kio::clock::sleep(Duration::from_secs(1) + SAMPLE / 2).await;
+		let (start_polls, start_reads) = (work.polls(), work.stats_reads());
+		kio::clock::sleep(SAMPLE * 100).await;
+		let polls = work.polls() - start_polls;
+		let reads = work.stats_reads() - start_reads;
 		assert_eq!(reads, 100, "{version}: one sample per 100 ms");
 		assert_eq!(polls, reads, "{version}: one poll per refresh");
 	}
@@ -317,16 +321,17 @@ async fn probe_samples_clear_the_setup_seed() {
 async fn wire_collection_never_arms_the_idle_sampler() {
 	for version in ["moq-lite-06", "moq-lite-07", "moq-transport-22", "moq-transport-23"] {
 		let registry = moq_net::stats::Registry::new(Default::default());
-		let polls = Arc::new(AtomicUsize::new(0));
+		let work = DriverWork::default();
 		let mut options = MockConnectOptions::new(version.parse().unwrap());
 		options.server_stats = registry
 			.tier(Default::default())
 			.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("room")));
-		options.server_polls = Some(polls.clone());
+		options.server_work = Some(work.clone());
 		let pair = connect_mock(options).await;
 		kio::clock::sleep(Duration::from_secs(1)).await;
-		let start_polls = polls.load(Ordering::Relaxed);
-		let start_reads = pair.server_transport.stats_reads();
+		let (start_polls, start_reads) = (work.polls(), work.stats_reads());
+		// The report runs on this task, never inside a probe poll, so every transport read counts.
+		let start_transport_reads = pair.server_transport.stats_reads();
 		for tick in 1..=60 {
 			pair.server_transport.wire().set_sent_bytes(tick);
 			pair.server_transport.wire().set_received_bytes(tick * 2);
@@ -338,15 +343,12 @@ async fn wire_collection_never_arms_the_idle_sampler() {
 			);
 			kio::clock::sleep(Duration::from_secs(1)).await;
 		}
-		assert_eq!(
-			polls.load(Ordering::Relaxed),
-			start_polls,
-			"{version}: a tick woke the session"
-		);
+		assert_eq!(work.polls(), start_polls, "{version}: a tick woke the session");
+		assert_eq!(work.stats_reads(), start_reads, "{version}: a tick armed the sampler");
 		assert_eq!(
 			pair.server_transport.stats_reads(),
-			start_reads,
-			"{version}: a tick armed the sampler"
+			start_transport_reads,
+			"{version}: a tick read the transport's stats"
 		);
 	}
 }

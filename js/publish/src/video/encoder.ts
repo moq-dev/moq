@@ -9,7 +9,8 @@ import { Estimator, type Order } from "../order.ts";
 import { Slot } from "../publication.ts";
 import { hardwareReliable } from "../support/video.ts";
 import type { Capture } from "./capture.ts";
-import { codecKey, type EncodeOptions, probeScale, Quantizer, type Scale } from "./quantizer.ts";
+import { H264, type Probe, probeConfig, probeEncoder } from "./probe.ts";
+import { type EncodeOptions, Quantizer, type Scale } from "./quantizer.ts";
 import { normalizeSource, type Source } from "./types.ts";
 
 // The keyframe interval when the config sets none.
@@ -33,6 +34,7 @@ type Claim = { reservation: Moq.Bandwidth.Reservation; ceiling: number };
  * mode that is the applied bitrate, which can lag a grant drop by up to one GOP.
  */
 export type Stats = Required<Pick<Report.RenditionInput, "frames" | "bytes" | "keyframes" | "skipped">> & {
+	/** The bitrate the encoder targets, in bits per second, absent while none is resolved. */
 	bitrate?: NonNullable<Report.RenditionInput["bitrate"]>;
 };
 
@@ -82,33 +84,40 @@ export interface Config {
 
 	/**
 	 * Cap the encoded frame rate. If set below the captured rate, frames are dropped to hit this target.
-	 * Also feeds the bitrate calculation and the encoder config. If unset, the captured track's rate is used.
+	 * Also feeds the bitrate calculation and the encoder config. Defaults to the source's nominal rate,
+	 * or 30 fps when the source reports no usable rate.
 	 */
 	frameRate?: number;
 }
 
 /** Signals the encoder reads. */
 export type EncoderInput = {
-	// Whether to encode this rendition. Defaults to true. When false it stops encoding but stays in the
-	// catalog with `enabled: false` and its last config, and stays registered so a subscriber still gets
-	// an idle track.
+	/**
+	 * Whether to encode this rendition. Defaults to true. When false it stops encoding but stays in the
+	 * catalog with `enabled: false` and its last config, and stays registered so a subscriber still gets
+	 * an idle track.
+	 */
 	enabled: Getter<boolean>;
 
-	// The broadcast to register the rendition on. Undefined resolves the config for a local preview
-	// but has nowhere to publish.
+	/**
+	 * The broadcast to register the rendition on. Undefined resolves the config for a local preview
+	 * but has nowhere to publish.
+	 */
 	broadcast: Getter<Broadcast | undefined>;
 
-	// The capture pipeline supplying frames and the source track.
+	/** The capture pipeline supplying frames and the source track. */
 	capture: Getter<Capture | undefined>;
 
-	// The connection's bandwidth allocator. While a subscriber is attached, the encoder
-	// reserves its ceiling and follows the grant instead of the whole-session estimate.
+	/**
+	 * The connection's bandwidth allocator. While a subscriber is attached, the encoder
+	 * reserves its ceiling and follows the grant instead of the whole-session estimate.
+	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
 };
 
 /** Constructor options: the wired inputs plus the live-editable {@link Config} tuning knobs. */
 export type EncoderProps = Inputs<EncoderInput> & {
-	// User tuning knobs. Seed a value or wire a Signal; also live-editable via `encoder.config`.
+	/** User tuning knobs. Seed a value or wire a Signal; also live-editable via `encoder.config`. */
 	config?: Config | Signal<Config | undefined>;
 };
 
@@ -116,20 +125,28 @@ export type EncoderProps = Inputs<EncoderInput> & {
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
 	error: Getter<Error | undefined>;
-	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
-	// until one resolves.
+	/**
+	 * The catalog config published for this rendition, `enabled: false` while disabled, or undefined
+	 * until one resolves.
+	 */
 	catalog: Getter<Catalog.VideoConfig | undefined>;
-	// The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
-	// Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
-	// constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
-	// can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
-	// frame's QP to keep its output under `bitrate`, which follows the grant immediately.
+	/**
+	 * The resolved WebCodecs config (codec, bitrate, dimensions), available even with no subscriber.
+	 * Exposed so a local preview can re-encode with identical settings to mirror the wire output. In
+	 * constant mode `bitrate` is the applied rate, which takes a new grant at the next keyframe and so
+	 * can lag a grant drop by up to one GOP. In `bitrateMode: "quantizer"` the encoder picks each
+	 * frame's QP to keep its output under `bitrate`, which follows the grant immediately.
+	 */
 	resolved: Getter<VideoEncoderConfig | undefined>;
-	// True while encoding: enabled and the rendition has a track, which with the broadcast's
-	// `onDemand: "all"` also takes a subscriber.
+	/**
+	 * True while encoding: enabled and the rendition has a track, which with the broadcast's
+	 * `onDemand: "all"` also takes a subscriber.
+	 */
 	active: Getter<boolean>;
-	// Cumulative output totals (frames, bytes, keyframes, skipped) measured while serving, and the
-	// target bitrate.
+	/**
+	 * Cumulative output totals (frames, bytes, keyframes, skipped) measured while serving, and the
+	 * target bitrate.
+	 */
 	stats: Getter<Stats>;
 };
 
@@ -928,9 +945,7 @@ export class Encoder {
 
 			// H.264
 			// Almost always has hardware encoding and decoding.
-			"avc1.640028",
-			"avc1.4D401F",
-			"avc1.42E01E",
+			...H264,
 
 			// AV1
 			// One day will get moved higher up the list, but hardware decoding is rare.
@@ -949,9 +964,7 @@ export class Encoder {
 		const SOFTWARE_CODECS = [
 			// Now try software encoding for simple enough codecs.
 			// H.264
-			"avc1.640028", // High
-			"avc1.4D401F", // Main
-			"avc1.42E01E", // Baseline
+			...H264,
 
 			// VP8
 			"vp8",
@@ -984,35 +997,22 @@ export class Encoder {
 			// or bitrate. The bitrate is the ceiling rather than the grant, so a bandwidth estimate never
 			// re-probes. Constant is the fallback mode, so a codec without it is skipped; the default,
 			// variable, aims at an average with no peak, which would overshoot the price ABR pays.
-			const config: Probe["config"] = {
+			const config = probeConfig({
 				codec,
 				width: dimensions.width,
 				height: dimensions.height,
 				framerate: target.framerate,
 				bitrate: ceiling(codec, dimensions, target),
-				bitrateMode: "constant",
-				latencyMode: "realtime",
 				hardwareAcceleration,
-				// Annex B keeps the parameter sets in band, so the catalog carries no description and a
-				// keyframe can change the size. The probe refuses an encoder that ignores this.
-				avc: codec.startsWith("avc1") ? { format: "annexb" } : undefined,
-				// @ts-expect-error TypeScript's DOM lib lacks the HEVC codec registration's `hevc` config.
-				hevc: codec.startsWith("hev1") ? { format: "annexb" } : undefined,
-			};
+			});
 
 			const support = await effect.race([VideoEncoder.isConfigSupported(config)]);
 			if (!support) return;
 			if (!support.supported) continue;
 
-			// Constant quality under the cap where the encoder honors a per-frame quantizer.
-			const quantizer = await probeQuantizer(config, effect);
-			if (!quantizer) return;
-			const { scale } = quantizer;
-			if (scale) config.bitrateMode = "quantizer";
-
 			const probed = await probeEncoder(config, effect);
 			if (!probed) return;
-			if ("reported" in probed) return { config, reported: probed.reported, scale };
+			if ("reported" in probed) return probed;
 			console.warn(`moq-publish: skipping ${codec}: ${probed.refused}`);
 		}
 
@@ -1039,9 +1039,10 @@ export class Encoder {
 }
 
 // The source's nominal frame rate: what the capture device settled on, or what a frame stream
-// declared. Undefined when nothing reports one.
+// declared. A manually driven canvas can report zero when it has no nominal rate.
 function sourceFrameRate(source: Source): number | undefined {
-	return "frames" in source ? source.frameRate : normalizeSource(source).track.getSettings().frameRate;
+	const rate = "frames" in source ? source.frameRate : normalizeSource(source).track.getSettings().frameRate;
+	return rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : undefined;
 }
 
 // The knobs a probe encodes with, besides the dimensions.
@@ -1054,18 +1055,6 @@ type Target = {
 	maxBitrate?: number;
 };
 
-// A hardware probe result.
-type Probe = {
-	// The config the browser accepted and encoded a probe frame with. Its bitrate is the ceiling,
-	// before any bandwidth grant.
-	config: VideoEncoderConfig & { framerate: number; bitrate: number };
-	// The codec string the encoder reported for it, as the catalog advertises it: `avc3`/`hev1` for
-	// Annex B.
-	reported: string;
-	// How the encoder reads a per-frame quantizer, when the config runs in quantizer mode.
-	scale?: Scale;
-};
-
 // A probe and the slot it ran for; another slot starts its own ceiling.
 type Detected = Probe & { slot: Slot<Catalog.VideoConfig> };
 
@@ -1075,6 +1064,9 @@ type Detected = Probe & { slot: Slot<Catalog.VideoConfig> };
 // which levels off toward 10 Mbps (720p30 = 4.0, 1080p30 = 6.0, 4K30 = 8.5 Mbps), then the frame rate
 // and the codec's scale. Change them together.
 function ceiling(codec: string, dimensions: { width: number; height: number }, target: Target): number {
+	if (!Number.isFinite(target.framerate) || target.framerate <= 0)
+		throw new Error(`frameRate must be a finite number greater than 0: ${target.framerate}`);
+
 	// NOTE: dimensions already factors in user provided maxPixels.
 	const megapixels = (target.maxPixels ?? dimensions.width * dimensions.height) / 1e6;
 
@@ -1111,124 +1103,6 @@ function black(config: VideoEncoderConfig, timestamp: number): VideoFrame {
 	data.fill(0x10, 0, luma);
 	data.fill(0x80, luma);
 	return new VideoFrame(data, { format: "I420", codedWidth: width, codedHeight: height, timestamp });
-}
-
-// How many frames the probe encodes. Three are enough for a B-frame to come out of order; one more
-// is headroom.
-const PROBE_FRAMES = 4;
-
-// Encode a few frames with a throwaway encoder and return the codec string it reports, like
-// moq-video's `Config::probe`. The encoder picks the profile and level it actually writes, so reading
-// them back lets the rendition be advertised before a subscriber starts the real encoder, without a
-// claim the first keyframe would contradict. It closes before the config resolves, so it never
-// overlaps the first real encoder; only a re-probe while serving briefly holds two sessions.
-//
-// Refuses an encoder whose output the track can't carry, so the caller moves on to the next codec:
-// - Output that reorders. The catalog declares none, but Firefox's software H.264 still emits
-//   B-frames for High and Main under realtime latency.
-// - H.264 or HEVC that isn't Annex B. Safari 26 accepts `hevc: { format: "annexb" }` but emits
-//   length-prefixed NAL units with an hvcC description, which no subscriber can decode. A
-//   description means length-prefixed output (per the AVC and HEVC WebCodecs registrations), which
-//   also catches a four-byte length that happens to read as a start code, such as `00 00 01 2c`.
-async function probeEncoder(
-	config: VideoEncoderConfig,
-	effect: Effect,
-): Promise<{ reported: string } | { refused: string } | undefined> {
-	let reported: string | undefined;
-	let reordered = false;
-	let last: number | undefined;
-	let first: Uint8Array | undefined;
-	let described = false;
-	const encoder = new VideoEncoder({
-		output: (chunk, metadata) => {
-			reported ??= metadata?.decoderConfig?.codec;
-			if (last !== undefined && chunk.timestamp <= last) reordered = true;
-			last = chunk.timestamp;
-			if (metadata?.decoderConfig?.description) described = true;
-			if (!first) {
-				first = new Uint8Array(chunk.byteLength);
-				chunk.copyTo(first);
-			}
-		},
-		// flush() rejects with the same error.
-		error: () => {},
-	});
-
-	// A superseded probe must release its codec even if the browser never settles flush().
-	const close = () => {
-		if (encoder.state !== "closed") encoder.close();
-	};
-	effect.cleanup(close);
-
-	try {
-		encoder.configure(config);
-
-		// Mid-gray, since the pictures only have to make the encoder emit its config and pick an order.
-		const { width, height } = config;
-		const data = new Uint8Array((width * height * 3) / 2).fill(0x80);
-		for (let i = 0; i < PROBE_FRAMES; i++) {
-			const frame = new VideoFrame(data, {
-				format: "I420",
-				codedWidth: width,
-				codedHeight: height,
-				timestamp: Math.round((i * 1_000_000) / (config.framerate ?? 30)),
-			});
-			try {
-				encoder.encode(frame, { keyFrame: i === 0 });
-			} finally {
-				frame.close();
-			}
-		}
-
-		await effect.race([encoder.flush()]);
-		if (effect.abort.aborted) return;
-	} finally {
-		close();
-	}
-
-	if (!reported) throw new Error(`${config.codec} encoder reported no codec string`);
-	if (reordered) return { refused: "its encoder reorders frames despite realtime latency" };
-	if (requestsAnnexB(config.codec) && (described || !(first && startsWithStartCode(first)))) {
-		return { refused: "its encoder ignored the requested Annex B format" };
-	}
-	return { reported: requestsAnnexB(config.codec) ? inBand(reported) : reported };
-}
-
-// The codec string for Annex B output, which carries its parameter sets in band: `avc3`/`hev1`
-// rather than the `avc1`/`hvc1` an encoder reports, which would say they live in a description the
-// catalog doesn't carry. Only the catalog changes: Safari refuses `avc3` as an encoder string, and the
-// watcher opens an `avc3` rendition as `avc1` where it must.
-function inBand(codec: string): string {
-	if (codec.startsWith("avc1.")) return `avc3.${codec.slice(5)}`;
-	if (codec.startsWith("hvc1.")) return `hev1.${codec.slice(5)}`;
-	return codec;
-}
-
-// How `config`'s encoder reads a per-frame quantizer, when its codec has one and the encoder both
-// accepts quantizer mode and honors the value; a browser may accept the mode and ignore it.
-// Undefined when superseded.
-async function probeQuantizer(config: VideoEncoderConfig, effect: Effect): Promise<{ scale?: Scale } | undefined> {
-	const codec = codecKey(config.codec);
-	if (!codec) return {};
-	// Safari 26 doesn't know the mode, and throws rather than reporting it unsupported.
-	const supported = VideoEncoder.isConfigSupported({ ...config, bitrateMode: "quantizer" }).catch(() => ({
-		supported: false,
-	}));
-	const support = await effect.race([supported]);
-	if (!support) return;
-	if (!support.supported) return {};
-	return probeScale(config, codec, effect);
-}
-
-// The codecs the probe configures for Annex B output.
-function requestsAnnexB(codec: string): boolean {
-	return codec.startsWith("avc1") || codec.startsWith("hev1");
-}
-
-// Whether `data` opens with an Annex B start code: 00 00 01, with an optional leading zero byte.
-function startsWithStartCode(data: Uint8Array): boolean {
-	if (data[0] !== 0 || data[1] !== 0) return false;
-	return data[2] === 1 || (data[2] === 0 && data[3] === 1);
 }
 
 // Scale the bitrate for more efficient codecs, relative to H.264.

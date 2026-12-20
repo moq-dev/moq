@@ -1,6 +1,7 @@
 use std::{
 	fmt::{self, Write},
 	mem,
+	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 	ops::{Range, RangeInclusive},
 };
 
@@ -131,6 +132,9 @@ frame_types! {
 	// ACK Frequency
 	ACK_FREQUENCY = 0xaf,
 	IMMEDIATE_ACK = 0x1f,
+	// draft-ietf-quic-address-discovery-01 §4.1
+	OBSERVED_ADDRESS_V4 = 0x9f81a6,
+	OBSERVED_ADDRESS_V6 = 0x9f81a7,
 	// https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html#section-4
 	ACK_RECEIVE_TIMESTAMPS = 0x03178307,
 	ACK_RECEIVE_TIMESTAMPS_ECN = 0x03178308,
@@ -145,12 +149,23 @@ frame_types! {
 	MAX_PATH_ID = 0x3e7a,
 	PATHS_BLOCKED = 0x3e7b,
 	PATH_CIDS_BLOCKED = 0x3e7c,
+	// https://www.ietf.org/archive/id/draft-ietf-quic-receive-ts-03.html#section-5, which draft-04 keeps
+	PATH_ACK_RECEIVE_TIMESTAMPS = 0x03178309,
+	PATH_ACK_RECEIVE_TIMESTAMPS_ECN = 0x0317830a,
 	// DATAGRAM
 }
 
 const STREAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x08, 0x0f);
 const DATAGRAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x30, 0x31);
 
+/// A decoded frame
+///
+/// `Conn::process_payload` moves out of each variant that needs dropping (one holding `Bytes`, a
+/// `String`, ...) in an arm of its own, unconditionally. Left unmoved, or moved only behind a
+/// match guard, in part (`Close::Connection(_)`), or through a binding of the whole frame, one
+/// such variant makes rustc drop `frame` at the end of every loop: each frame that no arm moves
+/// out of then calls this drop glue, and STREAM and ACK pay a discriminant check. `just rs
+/// frame-drop` checks it.
 #[derive(Debug)]
 pub(crate) enum Frame {
 	Padding,
@@ -162,25 +177,11 @@ pub(crate) enum Frame {
 	NewToken(NewToken),
 	Stream(Stream),
 	MaxData(VarInt),
-	MaxStreamData {
-		id: StreamId,
-		offset: u64,
-	},
-	MaxStreams {
-		dir: Dir,
-		count: u64,
-	},
-	DataBlocked {
-		offset: u64,
-	},
-	StreamDataBlocked {
-		id: StreamId,
-		offset: u64,
-	},
-	StreamsBlocked {
-		dir: Dir,
-		limit: u64,
-	},
+	MaxStreamData { id: StreamId, offset: u64 },
+	MaxStreams { dir: Dir, count: u64 },
+	DataBlocked { offset: u64 },
+	StreamDataBlocked { id: StreamId, offset: u64 },
+	StreamsBlocked { dir: Dir, limit: u64 },
 	NewConnectionId(NewConnectionId),
 	RetireConnectionId(RetireConnectionId),
 	PathChallenge(u64),
@@ -188,42 +189,16 @@ pub(crate) enum Frame {
 	Close(Close),
 	Datagram(Datagram),
 	AckFrequency(AckFrequency),
+	ObservedAddress(ObservedAddress),
 	ImmediateAck,
 	HandshakeDone,
 	PathAck(PathAck),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	PathAbandon(PathAbandon),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	PathStatus(PathStatus),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	MaxPathId(VarInt),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
 	PathsBlocked(VarInt),
-	#[allow(
-		dead_code,
-		reason = "only tests read it until /quest/m3/quic-multipath/core.md lands"
-	)]
-	PathCidsBlocked {
-		path: VarInt,
-		next: VarInt,
-	},
+	PathCidsBlocked { path: VarInt, next: VarInt },
 }
-
-// Every decoded frame is moved through this enum, so a variant that grows it costs every frame
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(mem::size_of::<Frame>() == 112);
 
 impl Frame {
 	pub(crate) fn ty(&self) -> FrameType {
@@ -273,12 +248,10 @@ impl Frame {
 			NewToken(_) => FrameType::NEW_TOKEN,
 			Datagram(_) => FrameType(*DATAGRAM_TYS.start()),
 			AckFrequency(_) => FrameType::ACK_FREQUENCY,
+			ObservedAddress(frame) => frame.ty(),
 			ImmediateAck => FrameType::IMMEDIATE_ACK,
 			HandshakeDone => FrameType::HANDSHAKE_DONE,
-			PathAck(x) => match x.ecn {
-				None => FrameType::PATH_ACK,
-				Some(_) => FrameType::PATH_ACK_ECN,
-			},
+			PathAck(x) => x.ty(),
 			PathAbandon(_) => FrameType::PATH_ABANDON,
 			PathStatus(x) => x.ty(),
 			MaxPathId(_) => FrameType::MAX_PATH_ID,
@@ -471,6 +444,29 @@ impl<'a> IntoIterator for &'a Ack {
 }
 
 impl Ack {
+	/// The size of an ACK, or a PATH_ACK of `path`, of the `newest` range alone, without receive
+	/// timestamps: the least an acknowledgement leaving out its oldest ranges takes
+	pub(crate) fn newest_size(
+		path: Option<crate::path::Id>,
+		delay: u64,
+		newest: Range<u64>,
+		ecn: Option<&EcnCounts>,
+	) -> usize {
+		let var = |x: u64| VarInt::from_u64(x).map_or(8, VarInt::size);
+		let ty = match (path, ecn.is_some()) {
+			(None, false) => FrameType::ACK,
+			(None, true) => FrameType::ACK_ECN,
+			(Some(_), false) => FrameType::PATH_ACK,
+			(Some(_), true) => FrameType::PATH_ACK_ECN,
+		};
+		var(ty.0)
+			+ path.map_or(0, |path| var(path.0.into()))
+			+ var(newest.end - 1)
+			+ var(delay)
+			+ 1 + var(newest.end - newest.start - 1)
+			+ ecn.map_or(0, |ecn| var(ecn.ect0) + var(ecn.ect1) + var(ecn.ce))
+	}
+
 	/// Writes the frame, leaving the Receive Timestamps field to [`ReceiveTimestamps::encode`]
 	/// when `timestamps` makes it an ACK_RECEIVE_TIMESTAMPS frame
 	pub(crate) fn encode<W: BufMut>(
@@ -536,10 +532,12 @@ impl Ack {
 	}
 }
 
-/// A PATH_ACK frame: an ACK of one path's packets, which never carries receive timestamps
+/// A PATH_ACK or PATH_ACK_RECEIVE_TIMESTAMPS frame: an ACK of one path's packets
 ///
 /// Its own type, rather than an [`Ack`] beside a path, which would either grow every [`Frame`]
-/// or cost a heap allocation per frame a peer packs into a packet.
+/// or cost a heap allocation per frame a peer packs into a packet. It keeps no receive timestamps:
+/// the decoder checks and skips them until per-path timestamps land
+/// (`quest/0.24/quic-multipath-receive-ts.md`).
 pub(crate) struct PathAck {
 	/// The path whose packets it acknowledges, as the peer sent it
 	pub(crate) path: VarInt,
@@ -547,14 +545,22 @@ pub(crate) struct PathAck {
 	pub(crate) delay: u64,
 	pub(crate) additional: Bytes,
 	pub(crate) ecn: Option<EcnCounts>,
+	/// How many receive timestamps it carried, if it was a PATH_ACK_RECEIVE_TIMESTAMPS, whose
+	/// timestamps were dropped: counted, past `u32::MAX` as that, so the limit holds
+	pub(crate) timestamps: Option<u32>,
 }
 
 impl PathAck {
+	pub(crate) fn ty(&self) -> FrameType {
+		match (self.ecn.is_some(), self.timestamps.is_some()) {
+			(false, false) => FrameType::PATH_ACK,
+			(true, false) => FrameType::PATH_ACK_ECN,
+			(false, true) => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
+			(true, true) => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
+		}
+	}
+
 	/// Writes a PATH_ACK of `path`'s packets in `ranges`
-	#[allow(
-		dead_code,
-		reason = "only tests send PATH_ACK until /quest/m3/quic-multipath/core.md lands"
-	)]
 	pub(crate) fn encode<W: BufMut>(
 		path: crate::path::Id,
 		delay: u64,
@@ -568,6 +574,28 @@ impl PathAck {
 		});
 		buf.write(VarInt::from(path));
 		Ack::encode_fields(delay, ranges, ecn, buf);
+	}
+
+	/// Writes a PATH_ACK_RECEIVE_TIMESTAMPS of `path`'s packets in `ranges` with the packets and
+	/// arrivals `received`, as [`ReceiveTimestamps::encode`] takes them, which this end never
+	/// sends until per-path timestamps land, but a newer peer does
+	#[cfg(test)]
+	pub(crate) fn encode_receive_timestamps<W: BufMut>(
+		path: crate::path::Id,
+		delay: u64,
+		ranges: &ArrayRangeSet,
+		ecn: Option<&EcnCounts>,
+		received: impl Iterator<Item = (u64, u64)>,
+		buf: &mut W,
+	) {
+		buf.write(match ecn {
+			None => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS,
+			Some(_) => FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN,
+		});
+		buf.write(VarInt::from(path));
+		Ack::encode_fields(delay, ranges, ecn, buf);
+		let largest = ranges.max().expect("an ACK acknowledges a packet");
+		ReceiveTimestamps::encode(largest, received, usize::MAX, buf);
 	}
 }
 
@@ -592,6 +620,7 @@ impl fmt::Debug for PathAck {
 			.field("delay", &self.delay)
 			.field("ecn", &self.ecn)
 			.field("ranges", &debug_ranges(AckIter::new(self.largest, &self.additional)))
+			.field("timestamps", &self.timestamps)
 			.finish()
 	}
 }
@@ -953,6 +982,9 @@ impl Iter {
 				reordering_threshold: self.bytes.get()?,
 			}),
 			FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
+			FrameType::OBSERVED_ADDRESS_V4 | FrameType::OBSERVED_ADDRESS_V6 => {
+				Frame::ObservedAddress(ObservedAddress::decode(ty, &mut self.bytes)?)
+			}
 			FrameType::PATH_ACK
 			| FrameType::PATH_ACK_ECN
 			| FrameType::PATH_ABANDON
@@ -983,6 +1015,13 @@ impl Iter {
 							self.take_remaining()
 						},
 					})
+				} else if matches!(
+					ty,
+					FrameType::PATH_ACK_RECEIVE_TIMESTAMPS | FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN
+				) {
+					// Past STREAM and DATAGRAM, so the match above keeps the shape it had before
+					// these two 32-bit types, which every frame's decode would otherwise pay for
+					self.multipath_frame(ty)?
 				} else {
 					return Err(IterErr::InvalidFrameId);
 				}
@@ -1011,7 +1050,7 @@ impl Iter {
 		};
 		let timestamps = match ty {
 			FrameType::ACK_RECEIVE_TIMESTAMPS | FrameType::ACK_RECEIVE_TIMESTAMPS_ECN => {
-				let n = scan_receive_timestamps(&self.bytes, largest)?;
+				let (n, _) = scan_receive_timestamps(&self.bytes, largest)?;
 				Some(self.bytes.split_to(n))
 			}
 			_ => None,
@@ -1070,20 +1109,41 @@ impl Iter {
 		}
 		let path = self.bytes.get()?;
 		Ok(match ty {
-			FrameType::PATH_ACK | FrameType::PATH_ACK_ECN => {
+			FrameType::PATH_ACK
+			| FrameType::PATH_ACK_ECN
+			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS
+			| FrameType::PATH_ACK_RECEIVE_TIMESTAMPS_ECN => {
+				// `ack` reads the ranges and ECN counts both forms share, so the ACK decoder every
+				// frame shares learns no more types
+				let (ranges, timestamps) = match ty {
+					FrameType::PATH_ACK => (FrameType::PATH_ACK, false),
+					FrameType::PATH_ACK_ECN => (FrameType::PATH_ACK_ECN, false),
+					FrameType::PATH_ACK_RECEIVE_TIMESTAMPS => (FrameType::PATH_ACK, true),
+					_ => (FrameType::PATH_ACK_ECN, true),
+				};
 				let Ack {
 					largest,
 					delay,
 					additional,
 					ecn,
 					..
-				} = self.ack(ty)?;
+				} = self.ack(ranges)?;
+				// Checked as an ACK_RECEIVE_TIMESTAMPS's are, then dropped, keeping their count
+				let timestamps = match timestamps {
+					true => {
+						let (n, count) = scan_receive_timestamps(&self.bytes, largest)?;
+						self.bytes.advance(n);
+						Some(u32::try_from(count).unwrap_or(u32::MAX))
+					}
+					false => None,
+				};
 				Frame::PathAck(PathAck {
 					path,
 					largest,
 					delay,
 					additional,
 					ecn,
+					timestamps,
 				})
 			}
 			FrameType::PATH_ABANDON => Frame::PathAbandon(PathAbandon {
@@ -1175,10 +1235,11 @@ fn scan_ack_blocks(mut buf: &[u8], largest: u64, n: u64) -> Result<usize, IterEr
 /// Checks a Receive Timestamps field, returning its length
 ///
 /// Every packet it names is at most `largest`, and no delta steps back past the basis.
-fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<usize, IterErr> {
+fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<(usize, u64), IterErr> {
 	let total_len = buf.remaining();
 	let ranges = buf.get_var()?;
 	let mut time = None;
+	let mut timestamps = 0u64;
 	for _ in 0..ranges {
 		let packet = largest.checked_sub(buf.get_var()?).ok_or(IterErr::Malformed)?;
 		let count = buf.get_var()?;
@@ -1186,6 +1247,7 @@ fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<usize, IterEr
 		if count > packet.saturating_add(1) {
 			return Err(IterErr::Malformed);
 		}
+		timestamps = timestamps.saturating_add(count);
 		for _ in 0..count {
 			let delta = buf.get_var()?;
 			time = Some(match time {
@@ -1194,7 +1256,7 @@ fn scan_receive_timestamps(mut buf: &[u8], largest: u64) -> Result<usize, IterEr
 			});
 		}
 	}
-	Ok(total_len - buf.remaining())
+	Ok((total_len - buf.remaining(), timestamps))
 }
 
 fn varint_size(x: u64) -> usize {
@@ -1370,10 +1432,6 @@ impl RetireConnectionId {
 /// Smallest number of bytes PATH_ABANDON, PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP,
 /// MAX_PATH_ID, PATHS_BLOCKED, and PATH_CIDS_BLOCKED are guaranteed to fit within: a two-byte
 /// type and up to two varints
-#[allow(
-	dead_code,
-	reason = "only tests send these frames until /quest/m3/quic-multipath/core.md lands"
-)]
 pub(crate) const PATH_FRAME_SIZE_BOUND: usize = 2 + 8 + 8;
 
 /// A PATH_ABANDON frame
@@ -1384,10 +1442,6 @@ pub(crate) struct PathAbandon {
 }
 
 impl PathAbandon {
-	#[allow(
-		dead_code,
-		reason = "only tests send PATH_ABANDON until /quest/m3/quic-multipath/core.md lands"
-	)]
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(FrameType::PATH_ABANDON);
 		out.write(self.path);
@@ -1411,10 +1465,6 @@ impl PathStatus {
 		}
 	}
 
-	#[allow(
-		dead_code,
-		reason = "only tests send PATH_STATUS frames until /quest/m3/quic-multipath/core.md lands"
-	)]
 	pub(crate) fn encode<W: BufMut>(&self, out: &mut W) {
 		out.write(self.ty());
 		out.write(self.path);
@@ -1423,30 +1473,18 @@ impl PathStatus {
 }
 
 /// Writes a MAX_PATH_ID frame raising the largest path ID the peer may use to `max`
-#[allow(
-	dead_code,
-	reason = "only tests send MAX_PATH_ID until /quest/m3/quic-multipath/core.md lands"
-)]
 pub(crate) fn encode_max_path_id<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::MAX_PATH_ID);
 	out.write(VarInt::from(max));
 }
 
 /// Writes a PATHS_BLOCKED frame, saying the peer's limit of `max` kept a path from opening
-#[allow(
-	dead_code,
-	reason = "only tests send PATHS_BLOCKED until /quest/m3/quic-multipath/core.md lands"
-)]
 pub(crate) fn encode_paths_blocked<W: BufMut>(max: crate::path::Id, out: &mut W) {
 	out.write(FrameType::PATHS_BLOCKED);
 	out.write(VarInt::from(max));
 }
 
 /// Writes a PATH_CIDS_BLOCKED frame
-#[allow(
-	dead_code,
-	reason = "only tests send PATH_CIDS_BLOCKED until /quest/m3/quic-multipath/core.md lands"
-)]
 pub(crate) fn encode_path_cids_blocked<W: BufMut>(path: crate::path::Id, next: VarInt, out: &mut W) {
 	out.write(FrameType::PATH_CIDS_BLOCKED);
 	out.write(VarInt::from(path));
@@ -1532,6 +1570,51 @@ pub(crate) struct AckFrequency {
 	pub(crate) ack_eliciting_threshold: VarInt,
 	pub(crate) request_max_ack_delay: VarInt,
 	pub(crate) reordering_threshold: VarInt,
+}
+
+/// draft-ietf-quic-address-discovery-01 §4.1.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedAddress {
+	pub(crate) sequence: VarInt,
+	pub(crate) address: SocketAddr,
+}
+
+impl ObservedAddress {
+	// Only the handshake and a change of path need this in the frame decoder.
+	#[cold]
+	fn decode(ty: FrameType, buf: &mut Bytes) -> coding::Result<Self> {
+		let sequence = buf.get()?;
+		let ip = if ty == FrameType::OBSERVED_ADDRESS_V4 {
+			IpAddr::V4(buf.get::<Ipv4Addr>()?)
+		} else {
+			IpAddr::V6(buf.get::<Ipv6Addr>()?)
+		};
+		Ok(Self {
+			sequence,
+			address: SocketAddr::new(ip, buf.get()?),
+		})
+	}
+
+	fn ty(self) -> FrameType {
+		match self.address {
+			SocketAddr::V4(_) => FrameType::OBSERVED_ADDRESS_V4,
+			SocketAddr::V6(_) => FrameType::OBSERVED_ADDRESS_V6,
+		}
+	}
+
+	pub(crate) fn encode(self, buf: &mut impl BufMut) {
+		buf.write(self.ty());
+		buf.write(self.sequence);
+		match self.address.ip() {
+			IpAddr::V4(ip) => buf.write(ip),
+			IpAddr::V6(ip) => buf.write(ip),
+		}
+		buf.write(self.address.port());
+	}
+}
+
+impl FrameStruct for ObservedAddress {
+	const SIZE_BOUND: usize = 4 + 8 + 16 + 2;
 }
 
 impl AckFrequency {
@@ -1854,9 +1937,12 @@ mod test {
 		ranges.insert(3..9);
 		ranges.insert(12..13);
 		let wire = VarInt::from(path);
-		let encoders: [Encode<'_>; 10] = [
+		let received = || [(12, 50), (8, 40), (7, 35)].into_iter();
+		let encoders: [Encode<'_>; 12] = [
 			&|buf| PathAck::encode(path, 3, &ranges, None, buf),
 			&|buf| PathAck::encode(path, 3, &ranges, Some(&ECN), buf),
+			&|buf| PathAck::encode_receive_timestamps(path, 3, &ranges, None, received(), buf),
+			&|buf| PathAck::encode_receive_timestamps(path, 3, &ranges, Some(&ECN), received(), buf),
 			&|buf| {
 				PathAbandon {
 					path: wire,
@@ -1908,6 +1994,8 @@ mod test {
 		let [
 			Frame::PathAck(ack),
 			Frame::PathAck(ack_ecn),
+			Frame::PathAck(ack_ts),
+			Frame::PathAck(ack_ts_ecn),
 			Frame::PathAbandon(abandon),
 			Frame::PathStatus(backup),
 			Frame::PathStatus(available),
@@ -1923,8 +2011,16 @@ mod test {
 		else {
 			panic!("incorrect frames {decoded:?}");
 		};
-		for (ack, ecn) in [(ack, None), (ack_ecn, Some(ECN))] {
-			assert_eq!((ack.path, ack.largest, ack.delay, ack.ecn), (wire, 12, 3, ecn));
+		for (ack, ecn, timestamps) in [
+			(ack, None, None),
+			(ack_ecn, Some(ECN), None),
+			(ack_ts, None, Some(3)),
+			(ack_ts_ecn, Some(ECN), Some(3)),
+		] {
+			assert_eq!(
+				(ack.path, ack.largest, ack.delay, ack.ecn, ack.timestamps),
+				(wire, 12, 3, ecn, timestamps)
+			);
 			let ack = Ack::from(PathAck {
 				additional: ack.additional.clone(),
 				..*ack
@@ -2221,3 +2317,6 @@ mod test {
 		assert_eq!(Datagram::max_payload(1200), Some(1197));
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

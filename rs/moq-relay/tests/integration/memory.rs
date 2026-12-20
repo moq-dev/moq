@@ -28,7 +28,22 @@ pub async fn connect(
 	cluster: &cluster::Cluster,
 	auth: &auth::Auth,
 ) -> Result<moq_net::Session, moq_net::Error> {
-	let (session, driver) = connect_over(client, version, memory::Config::default(), cluster, auth).await?;
+	connect_as(client, version, cluster, auth, moq_auth::Transport::Quic, None).await
+}
+
+/// [`connect`], reported to the decider as arriving over `transport`, whose handshake
+/// verified the peer as `identity`.
+#[cfg(feature = "test-support")]
+pub async fn connect_as(
+	client: moq_net::Client,
+	version: moq_net::Version,
+	cluster: &cluster::Cluster,
+	auth: &auth::Auth,
+	transport: moq_auth::Transport,
+	identity: Option<String>,
+) -> Result<moq_net::Session, moq_net::Error> {
+	let config = memory::Config::default();
+	let (session, driver) = dial(client, version, config, cluster, auth, transport, identity).await?;
 	drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
 	Ok(session)
 }
@@ -38,9 +53,22 @@ pub async fn connect(
 pub async fn connect_over(
 	client: moq_net::Client,
 	version: moq_net::Version,
+	config: memory::Config,
+	cluster: &cluster::Cluster,
+	auth: &auth::Auth,
+) -> Result<(moq_net::Session, moq_net::Driver), moq_net::Error> {
+	dial(client, version, config, cluster, auth, moq_auth::Transport::Quic, None).await
+}
+
+#[cfg(feature = "test-support")]
+async fn dial(
+	client: moq_net::Client,
+	version: moq_net::Version,
 	mut config: memory::Config,
 	cluster: &cluster::Cluster,
 	auth: &auth::Auth,
+	transport: moq_auth::Transport,
+	identity: Option<String>,
 ) -> Result<(moq_net::Session, moq_net::Driver), moq_net::Error> {
 	config.protocol = Some(version.alpn().to_string());
 	let (client_link, relay_link) = memory::pair(config);
@@ -51,7 +79,11 @@ pub async fn connect_over(
 		let Ok(handshake) = server.handshake(moq_net::clock::Instant::now(), relay_link).await else {
 			return;
 		};
-		let request = Accepted::new(handshake, moq_auth::Transport::Quic);
+		let request = Accepted::new(handshake, transport);
+		let request = match identity {
+			Some(identity) => request.with_identity(identity),
+			None => request,
+		};
 		Connection::accepted(request, cluster, auth).run().await;
 	}));
 
@@ -84,7 +116,9 @@ pub fn cluster() -> cluster::Cluster {
 /// Build a cluster and drive it on a simulator task, as [`crate::spawn_cluster`]
 /// does on Tokio. A failed driver panics the run.
 #[cfg(feature = "test-support")]
-pub fn spawn_cluster(options: cluster::Options) -> cluster::Cluster {
+pub fn spawn_cluster(mut options: cluster::Options) -> cluster::Cluster {
+	// Unbounded unless the test brings a cache, so evictions never depend on host memory.
+	options.cache.get_or_insert_with(moq_relay::cache::Cache::unbounded);
 	let (cluster, driver) = cluster::Cluster::new(options).expect("cluster init");
 	drop(kio::clock::sim::spawn(async move {
 		if let Err(err) = driver.run().await {
@@ -152,6 +186,17 @@ pub fn run<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
 	std::thread::Builder::new()
 		.stack_size(32 * 1024 * 1024)
 		.spawn(move || kio::clock::sim::run(test()))
+		.expect("spawn test thread")
+		.join()
+		.expect("test thread panicked");
+}
+
+/// Run `test` on a fixed simulator seed for a reproducible regression.
+#[cfg(feature = "test-support")]
+pub fn run_seeded<F: std::future::Future<Output = ()> + 'static>(seed: u64, test: fn() -> F) {
+	std::thread::Builder::new()
+		.stack_size(32 * 1024 * 1024)
+		.spawn(move || kio::clock::sim::run_seeded(seed, test()))
 		.expect("spawn test thread")
 		.join()
 		.expect("test thread panicked");

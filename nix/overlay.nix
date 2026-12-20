@@ -76,13 +76,21 @@ in
     features = [ "jemalloc" ];
     rustflags = framePointers;
     rootAttrs = {
-      postInstall = caBundle;
+      # moq links Opus (kodecs-opus) through moq-audio and jpeg-encoder's IJG code
+      # through moq-video; their notices must ship.
+      postInstall = caBundle + ''
+        install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq/LICENSE-OPUS
+        install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq/LICENSE-IJG
+      '';
       # The crate is `moq-cli`, but its `[[bin]]` ships as `moq`.
       meta.mainProgram = "moq";
     };
   };
 
   moq-bench = crates.build { root = "moq-bench"; };
+
+  # The impairment relay, for harnesses outside this repository (moq-dev/bench).
+  moq-shaper = crates.build { root = "moq-shaper"; };
 
   moq-boy = crates.build {
     root = "moq-boy";
@@ -92,6 +100,12 @@ in
       "openh264"
     ];
     rustflags = framePointers;
+    # moq-boy links Opus (kodecs-opus) through moq-audio and jpeg-encoder's IJG code
+    # through moq-video; their notices must ship.
+    rootAttrs.postInstall = ''
+      install -Dm644 ${../LICENSE-OPUS} $out/share/doc/moq-boy/LICENSE-OPUS
+      install -Dm644 ${../LICENSE-IJG} $out/share/doc/moq-boy/LICENSE-IJG
+    '';
   };
 
   # Lay out the artifact tree the way release tarballs and downstream
@@ -112,8 +126,10 @@ in
       # keeps build.rs's OUT_DIR, where it writes the header.
       cp ${libmoqCrate.lib}/lib/libmoq-*.a $out/lib/libmoq.a
       cp ${libmoqCrate.lib}/lib/libmoq.out/include/moq.h $out/include/
-      # libmoq links Opus (kodecs-opus) through moq-audio; its BSD notice must ship.
+      # libmoq links Opus (kodecs-opus) through moq-audio and jpeg-encoder's IJG code
+      # through moq-video; their notices must ship.
       install -Dm644 ${../LICENSE-OPUS} $out/share/doc/libmoq/LICENSE-OPUS
+      install -Dm644 ${../LICENSE-IJG} $out/share/doc/libmoq/LICENSE-IJG
 
       # Rendered here rather than by build.rs: the template's paths are relative
       # to the .pc, which only holds once libmoq.a sits beside pkgconfig/.

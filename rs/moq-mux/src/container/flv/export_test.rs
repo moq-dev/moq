@@ -1430,8 +1430,9 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 }
 
 /// A rendition that declares its reorder depth decodes each group from that group's frames: its
-/// first frames a millisecond apart below its earliest presentation, and the rest at its
-/// presentation slots. The whole stream shifts by the depth, so those fit FLV's unsigned clock.
+/// first frames a frame period apart below its earliest presentation, and the rest at its
+/// presentation slots. The whole stream shifts by the depth, and the first group's leading frames
+/// step a millisecond apart, so those fit FLV's unsigned clock.
 #[tokio::test(start_paused = true)]
 async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let groups: [&[u64]; 2] = [
@@ -1447,8 +1448,8 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 			(2, 82),
 			(42, 42),
 			(82, 122),
-			(400, 402),
-			(401, 562),
+			(322, 402),
+			(362, 562),
 			(402, 482),
 			(442, 442),
 			(482, 522)
@@ -1456,10 +1457,14 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	);
 	assert_eq!(audio, [22]);
 
-	// A first group cut short leaves the next decoding where it would have.
-	let cut: [&[u64]; 2] = [&[0, 160_000, 80_000], groups[1]];
+	// A first group cut short shows no frame period, so the next one's leading frames step a
+	// millisecond apart above it, and the group after decodes where it would have.
+	let third: &[u64] = &[800_000, 960_000, 880_000, 840_000, 920_000];
+	let (whole, _) = export_declared(2, &[groups[0], groups[1], third], false).await.unwrap();
+	let cut: [&[u64]; 3] = [&[0, 160_000, 80_000], groups[1], third];
 	let (cut, _) = export_declared(2, &cut, false).await.unwrap();
-	assert_eq!(cut[3..], video[5..]);
+	assert_eq!(cut[3..5], [(400, 402), (401, 562)]);
+	assert_eq!(cut[8..], whole[10..]);
 
 	// A depth of zero decodes at presentation, and refuses a frame that reorders.
 	let (video, _) = export_declared(0, &[&[0, 40_000, 80_000]], false).await.unwrap();
@@ -1467,13 +1472,13 @@ async fn export_declared_reorder_decodes_each_group_from_its_frames() {
 	let err = export_declared(0, &[&[0, 80_000, 40_000]], false).await.unwrap_err();
 	assert!(err.to_string().contains("declared depth"), "{err}");
 
-	// Distinct timestamps within one millisecond present a tick apart; identical ones fail.
+	// Sub-millisecond and exact ties both present a tick apart.
 	let (video, _) = export_declared(0, &[&[0, 40_000, 40_011, 80_000]], false)
 		.await
 		.unwrap();
 	assert_eq!(video, [(0, 0), (40, 40), (41, 41), (80, 80)]);
-	let err = export_declared(0, &[&[0, 40_000, 40_000]], false).await.unwrap_err();
-	assert!(err.to_string().contains("one timestamp"), "{err}");
+	let (video, _) = export_declared(0, &[&[0, 40_000, 40_000]], false).await.unwrap();
+	assert_eq!(video, [(0, 0), (40, 40), (41, 41)]);
 
 	// A group that ends goes out whole while the track stays open, though fewer frames than the
 	// depth settle nothing.
@@ -1821,6 +1826,23 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 /// a group presenting from just past zero still decodes at or after it.
 #[tokio::test(start_paused = true)]
 async fn a_replacement_declaring_reorder_raises_the_shift() {
+	// Its leading frames fit a millisecond apart above the old track's last tag.
+	assert_eq!(
+		replace_declaring(&[0], &[1, 5, 3]).await,
+		[(0, 0), (1, 3), (2, 7), (3, 5)]
+	);
+	// Presenting within the depth of the old track's last tag, the least spacing of its frames
+	// held, two milliseconds, would decode at that tag: the step narrows so the track's DTS never
+	// rewinds.
+	assert_eq!(
+		replace_declaring(&[0, 40], &[41, 45, 43]).await,
+		[(0, 0), (39, 40), (41, 43), (42, 47), (43, 45)]
+	);
+}
+
+/// The `(DTS, PTS)` of every AVC tag of a video track presenting at `old` (ms, one group in decode
+/// order), replaced by one declaring a reorder depth of 2 presenting at `frames`.
+async fn replace_declaring(old: &[u64], frames: &[u64]) -> Vec<(u32, i64)> {
 	use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
 	use moq_net::Timestamp;
 
@@ -1861,7 +1883,14 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 		payload: Bytes::from_static(payload),
 		keyframe,
 	};
-	video.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
+	for (index, &ms) in old.iter().enumerate() {
+		let payload: &'static [u8] = if index == 0 {
+			&[0, 0, 0, 1, 0x65]
+		} else {
+			&[0, 0, 0, 1, 0x41]
+		};
+		video.write(frame(ms, payload, index == 0)).unwrap();
+	}
 	audio.write(frame(0, &[0xde, 0xad], true)).unwrap();
 	catalog
 		.modify(None)
@@ -1882,7 +1911,8 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 	video_config.reorder = Some(2);
 	let mut replacement = add_video(&mut producer, &mut catalog, &video_config);
 	assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
-	for (ms, keyframe) in [(1, true), (5, false), (3, false)] {
+	for (index, &ms) in frames.iter().enumerate() {
+		let keyframe = index == 0;
 		let payload: &'static [u8] = if keyframe {
 			&[0, 0, 0, 1, 0x65]
 		} else {
@@ -1896,15 +1926,14 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 
 	let end = drain_until_idle(&mut exporter, &mut exported).await;
 	assert!(matches!(end, Some(Ok(()))), "{end:?}");
-	let video: Vec<_> = parse_tags(&exported)
+	parse_tags(&exported)
 		.iter()
 		.filter(|tag| tag.tag_type == super::TAG_VIDEO && tag.body[1] == super::AVC_NALU)
 		.map(|tag| {
 			let pts = i64::from(tag.timestamp) + i64::from(super::read_i24(&tag.body[2..5]));
 			(tag.timestamp, pts)
 		})
-		.collect();
-	assert_eq!(video, [(0, 0), (1, 3), (2, 7), (3, 5)]);
+		.collect()
 }
 
 /// An audio-only export binds the best-ranked of two listed renditions. When that one fails it

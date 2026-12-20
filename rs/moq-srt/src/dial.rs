@@ -20,11 +20,11 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use srt_tokio::SrtSocket;
-use srt_tokio::options::KeySize;
+use kodecs_srt::options::{MediaDirection, StreamId};
 
-use crate::server::{configure, serve_publish, serve_subscribe, settled, track};
-use crate::{Config, Export, Import, Passphrase, Result};
+use crate::server::{options, serve_publish, serve_subscribe};
+use crate::srt::Connection;
+use crate::{Config, Encryption, Export, Import, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
 #[derive(Debug, Clone)]
@@ -33,8 +33,11 @@ pub struct Client {
 	addr: SocketAddr,
 	/// The resource to request, sent as the stream id's `r=` value.
 	resource: String,
-	/// The SRT receive latency, which [`publish`](Self::publish) also uses as the MPEG-TS
-	/// release delay, but no less than a second.
+	/// The stream id [`publish`](Self::publish) sends.
+	publish: StreamId,
+	/// The stream id [`pull`](Self::pull) sends.
+	request: StreamId,
+	/// The latency to request when dialing.
 	latency: Duration,
 }
 
@@ -42,34 +45,32 @@ impl Client {
 	/// Dial `addr` for `resource`, sent as the stream id's `r=` value, as `config` says.
 	///
 	/// Fails with [`Error::InvalidResource`](crate::Error::InvalidResource) if `resource`
-	/// contains `,` or `=`, which delimit the stream id.
+	/// contains `,` or `=`, which delimit the stream id, or makes a stream id longer than
+	/// SRT's 512 bytes.
 	pub fn new(addr: SocketAddr, resource: impl Into<String>, config: Config) -> Result<Self> {
 		let resource = resource.into();
 		if resource.contains([',', '=']) {
 			return Err(crate::Error::InvalidResource(resource));
 		}
+		let stream_id = |mode: Mode| StreamId::try_from(format!("#!::r={resource},m={}", mode.as_str())).ok();
+		let (Some(publish), Some(request)) = (stream_id(Mode::Publish), stream_id(Mode::Request)) else {
+			return Err(crate::Error::InvalidResource(resource));
+		};
 		let Config { latency } = config;
 		Ok(Self {
 			addr,
 			resource,
+			publish,
+			request,
 			latency,
 		})
 	}
 
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
 	pub async fn publish(&self, export: Export<'_>) -> Result<()> {
-		let mut socket = self.call(Mode::Publish, export.passphrase.as_ref()).await?;
-		let tracking = track(&mut socket, export.wire.clone());
-		let options = crate::ts::Options {
-			latency: self.latency,
-			follow: export.follow,
-			stitch: export.stitch,
-		};
-		settled(
-			tracking,
-			serve_subscribe(export.subscriber, export.broadcast.as_str(), socket, options),
-		)
-		.await
+		let encryption = export.encryption()?;
+		let socket = self.call(Mode::Publish, encryption.as_ref()).await?;
+		serve_subscribe(socket, export).await
 	}
 
 	/// Pull a remote MPEG-TS stream into the [`Import`]'s broadcast, published as its ingest
@@ -78,38 +79,37 @@ impl Client {
 	/// The finished broadcast then stays up for the ingest's [linger](moq_mux::Ingest::linger),
 	/// as [`Publish::accept`](crate::Publish::accept) describes, and the future resolves after that.
 	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
-		let Import {
-			publisher,
-			broadcast,
-			ingest,
-			program,
-			wire,
-			passphrase,
-		} = import;
-		let mut socket = self.call(Mode::Request, passphrase.as_ref()).await?;
-		let tracking = track(&mut socket, wire);
-		settled(
-			tracking,
-			serve_publish(publisher, broadcast.as_str(), socket, &ingest, program),
-		)
-		.await
+		import.selection()?;
+		let encryption = import.encryption()?;
+		let socket = self.call(Mode::Request, encryption.as_ref()).await?;
+		serve_publish(socket, import).await
 	}
 
 	/// Call the remote, encrypting with `passphrase` when there is one. It advertises AES-128,
-	/// the size it keys with, since an srt-protocol listener accepting without a passphrase
-	/// panics on a caller that advertises none.
-	async fn call(&self, mode: Mode, passphrase: Option<&Passphrase>) -> Result<SrtSocket> {
-		let stream_id = format!("#!::r={},m={}", self.resource, mode.as_str());
-		let mut builder = SrtSocket::builder().latency(self.latency).set(configure);
-		if let Some(passphrase) = passphrase {
-			builder = builder.set(|options| {
-				options.encryption.key_size = KeySize::AES128;
-				options.encryption.passphrase = Some(passphrase.options());
-			});
+	/// the size it keys with, as libsrt does by default.
+	async fn call(&self, mode: Mode, encryption: Option<&Encryption>) -> Result<Connection> {
+		let (stream_id, direction) = match mode {
+			Mode::Publish => (&self.publish, MediaDirection::Send),
+			Mode::Request => (&self.request, MediaDirection::Receive),
+		};
+		let mut options = options(self.latency);
+		if let Some(encryption) = encryption {
+			options.encryption.direction = direction;
+			let (passphrase, key_size) = encryption.options()?;
+			options.encryption.key_size = key_size;
+			options.encryption.passphrase = Some(passphrase);
 		}
-		let socket = builder.call(self.addr, Some(&stream_id)).await?;
-		let encrypted = passphrase.is_some();
-		tracing::info!(addr = %self.addr, resource = %self.resource, mode = mode.as_str(), encrypted, "SRT caller connected");
+		let socket = crate::srt::call(self.addr, Some(stream_id.clone()), options).await?;
+		let settings = socket.settings();
+		tracing::info!(
+			addr = %self.addr,
+			resource = %self.resource,
+			mode = mode.as_str(),
+			encrypted = encryption.is_some(),
+			send_latency = ?settings.send_tsbpd_latency,
+			recv_latency = ?settings.recv_tsbpd_latency,
+			"SRT caller connected",
+		);
 		Ok(socket)
 	}
 }
@@ -134,6 +134,7 @@ impl Mode {
 
 #[cfg(test)]
 mod tests {
+	use crate::Passphrase;
 	/// Build an origin producer, spawning its driver on the ambient runtime.
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
@@ -151,8 +152,8 @@ mod tests {
 	use std::net::SocketAddr;
 	use std::time::Duration;
 
-	use srt_protocol::protocol::pending_connection::ConnectionReject;
-	use srt_tokio::access::RejectReason;
+	use kodecs_srt::access::{RejectReason, ServerRejectReason};
+	use kodecs_srt::caller::ConnectionReject;
 
 	use super::*;
 	use crate::server::{Reject, Request, Server};
@@ -260,13 +261,8 @@ mod tests {
 		assert!(is_play, "m=request should route to a server Play request");
 	}
 
-	/// Reject a caller server-side and hand back the error it saw.
-	///
-	/// The server is driven inline rather than on its own task: [`Publish::reject`]
-	/// only hands the verdict to the listener, so dropping the [`Server`] before the
-	/// caller's handshake completes stops the listener that still owes it the
-	/// rejection packet, and the caller times out instead.
-	async fn rejected(mode: Mode, reason: Reject, code: i32) {
+	/// Reject a caller server-side and check the rejection it saw, and the code on the wire.
+	async fn rejected(mode: Mode, reason: Reject, expected: ServerRejectReason, code: i32) {
 		let (mut server, addr) = loopback().await;
 		let client = Client::new(addr, "cam0", Config::default()).unwrap();
 
@@ -291,8 +287,9 @@ mod tests {
 		assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
 		assert_eq!(
 			err.get_ref().and_then(|err| err.downcast_ref::<ConnectionReject>()),
-			Some(&ConnectionReject::Rejected(RejectReason::CoreUnrecognized(code)))
+			Some(&ConnectionReject::Rejected(RejectReason::Server(expected)))
 		);
+		assert_eq!(i32::from(RejectReason::Server(expected)), code);
 	}
 
 	/// A caller's passphrase reaches the listener, which connects it.
@@ -311,13 +308,13 @@ mod tests {
 					};
 					let mut import = Import::new(&origin, moq_net::Path::from_static("ingested/cam0"));
 					import.ingest.linger = Duration::ZERO;
-					import.passphrase = Some(PASSPHRASE.parse().unwrap());
+					import.encryption = Some(Encryption::new(PASSPHRASE.parse().unwrap()));
 					// Runs until the caller hangs up, which dropping its socket below does, and
 					// then fails for want of any media, which this test does not send.
 					publish.accept(import).await.ok();
 				},
 				async {
-					let called = client.call(Mode::Publish, Some(&passphrase)).await;
+					let called = client.call(Mode::Publish, Some(&Encryption::new(passphrase))).await;
 					called.map(drop)
 				},
 			)
@@ -327,13 +324,34 @@ mod tests {
 		called.expect("the caller with the passphrase connects");
 	}
 
+	// libsrt puts a rejection on the wire as 1000 plus its reason, so its predefined
+	// `SRT_REJX_UNAUTHORIZED` (1401) and `SRT_REJX_DOWN` (1503) travel as 2401 and 2503.
+
 	#[tokio::test]
 	async fn publish_rejection_carries_unauthorized_code() {
-		rejected(Mode::Publish, Reject::Unauthorized, 1401).await;
+		rejected(
+			Mode::Publish,
+			Reject::Unauthorized,
+			ServerRejectReason::Unauthorized,
+			2401,
+		)
+		.await;
 	}
 
 	#[tokio::test]
 	async fn play_rejection_carries_unavailable_code() {
-		rejected(Mode::Request, Reject::Unavailable, 1503).await;
+		rejected(Mode::Request, Reject::Unavailable, ServerRejectReason::Down, 2503).await;
+	}
+
+	#[test]
+	fn a_resource_too_long_for_the_stream_id_is_refused() {
+		let addr: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+		let fits = "a".repeat(512 - "#!::r=,m=publish".len());
+		Client::new(addr, fits.clone(), Config::default()).expect("a 512-byte stream id fits");
+		let err = Client::new(addr, format!("{fits}a"), Config::default()).unwrap_err();
+		assert!(matches!(err, crate::Error::InvalidResource(_)), "{err}");
 	}
 }
+
+#[cfg(test)]
+mod libsrt;

@@ -51,7 +51,7 @@ diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.
 diff --git a/rs/moq-net/src/lite/subscriber/routed.rs b/rs/moq-net/src/lite/subscriber/routed.rs
 --- a/rs/moq-net/src/lite/subscriber/routed.rs
 +++ b/rs/moq-net/src/lite/subscriber/routed.rs
-@@ -147,8 +147,8 @@ impl node::Orphan for Left {
+@@ -147,9 +147,9 @@ impl node::Orphan for Left {
  fn release(claim: crate::origin::Claim, gone: node::Gone) {
  	match gone {
  		// Dropped, it goes offline, while another copy serves.
@@ -62,7 +62,8 @@ diff --git a/rs/moq-net/src/lite/subscriber/routed.rs b/rs/moq-net/src/lite/subs
  		node::Gone::Ended => claim.retire(true),
  		node::Gone::Withdrawn => claim.withdrawn(),
  	}
-@@ -439,7 +439,7 @@ impl Routed {
+ }
+@@ -438,7 +438,7 @@ impl Routed {
  			let unavailable = served.route.route.clone().with_available(false).with_lane(lane);
  			served.route.update(unavailable);
  			served.route.dynamic.disown();
@@ -71,8 +72,9 @@ diff --git a/rs/moq-net/src/lite/subscriber/routed.rs b/rs/moq-net/src/lite/subs
  			self.stream.orphan(origin, &(path, identity), Box::new(left));
  		}
  	}
-@@ -839,7 +839,7 @@ impl Routed {
+@@ -1180,9 +1180,9 @@ impl Routed {
  				gone,
+ 				..
  			} => {
  				if let Some(served) = self.served.remove(&(origin, path, identity)) {
 -					release(served.route.dynamic, gone);
@@ -80,3 +82,4 @@ diff --git a/rs/moq-net/src/lite/subscriber/routed.rs b/rs/moq-net/src/lite/subs
  				}
  			}
  		}
+ 		self.trim();

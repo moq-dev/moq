@@ -41,10 +41,9 @@ export class Dial {
 	}
 
 	/**
-	 * Present `tokens` on this dial, as a fixed list would be; the first answer counts. Only the
-	 * first, the connection credential, is this dial's alone: the rest join the connection's
-	 * shared set, which a successor attaches to before its own answer replaces them, so a
-	 * single-use token belongs first.
+	 * Present `tokens` only on this dial's session. The first is the connection credential
+	 * and the rest ride AUTH. If the URL supplies `?jwt=`, all tokens ride AUTH.
+	 * Only the first answer counts.
 	 */
 	present(tokens: readonly string[]): void {
 		this.#answer.resolve({ tokens: [...tokens] });

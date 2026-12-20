@@ -21,6 +21,21 @@ ffi = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(ffi)
 
 
+class ReleasePin(unittest.TestCase):
+    def test_checked_in_archives(self):
+        package = REPO / "cpp/moq"
+        release = (package / "FFI_VERSION").read_text().strip()
+        hashes = json.loads((package / "FFI_SHA256.json").read_text())
+        if not release:
+            self.assertEqual(hashes, {})
+            return
+        self.assertRegex(release, r"^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$")
+        self.assertIsInstance(hashes, dict)
+        self.assertEqual(set(hashes), {ffi.name(release, target) + ".tar.gz" for target in ffi.TARGETS})
+        for digest in hashes.values():
+            self.assertRegex(digest, r"^[0-9a-f]{64}\Z")
+
+
 class Inputs(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -202,14 +217,29 @@ class Inputs(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 1, b"", b"release not found")
             return subprocess.CompletedProcess(args, 0)
 
+        notes_files = []
+
+        def run_recording_notes(args, **kwargs):
+            if args[2] == "create":
+                self.assertEqual(args[args.index("--notes-file") + 1], "-")
+                notes_files.append(kwargs["input"])
+            return run(args, **kwargs)
+
+        def check_output(args, **kwargs):
+            if args[1] == "notes":
+                return "notes since moq-ffi-v1.2.2\n"
+            return json.dumps({"assets": []})
+
         with (
-            patch.object(ffi.subprocess, "run", side_effect=run) as calls,
-            patch.object(ffi.subprocess, "check_output", return_value=json.dumps({"assets": []})),
+            patch.object(ffi.subprocess, "run", side_effect=run_recording_notes) as calls,
+            patch.object(ffi.subprocess, "check_output", side_effect=check_output) as outputs,
         ):
             ffi.publish("1.2.3", directory, "moq-ffi-v1.2.2")
-        create = next(call.args[0] for call in calls.call_args_list if call.args[0][2] == "create")
-        self.assertEqual(create[-3:], ["--generate-notes", "--notes-start-tag", "moq-ffi-v1.2.2"])
-        self.assertNotIn("--notes", create)
+        self.assertIn(
+            [str(ffi.RELEASE_SH), "notes", "moq-ffi-v1.2.3", "moq-ffi-v1.2.2"],
+            [call.args[0] for call in outputs.call_args_list],
+        )
+        self.assertEqual(notes_files, ["notes since moq-ffi-v1.2.2\n"])
         self.assertEqual(sum(call.args[0][2] == "upload" for call in calls.call_args_list), 8)
 
 

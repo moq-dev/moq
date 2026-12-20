@@ -17,18 +17,30 @@ use crate::{
 /// through [`Mut`], all registered consumers are automatically notified.
 /// Cloning a producer increments the producer reference count. When the last
 /// producer is dropped, the channel is closed.
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::Producer<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::Producer<std::rc::Rc<()>>>();
+/// ```
 #[derive(Debug)]
 pub struct Producer<T> {
 	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
 
+crate::channel::handle_traits!(Producer { state, counts });
+
 impl<T: Default> Default for Producer<T> {
+	#[cfg_attr(debug_assertions, track_caller)]
 	fn default() -> Self {
-		Self {
-			state: Arc::default(),
-			counts: Arc::new(Counts::default()),
-		}
+		Self::new(T::default())
 	}
 }
 
@@ -50,6 +62,7 @@ impl<T> Producer<T> {
 	pub const HEAP: usize = crate::arc_heap::<Channel<T>>() + crate::arc_heap::<Counts>();
 
 	/// Create a new producer with the given initial value.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
 		Self {
 			state: Arc::new(Channel::new(value)),
@@ -58,6 +71,7 @@ impl<T> Producer<T> {
 	}
 
 	/// Create a new [`Consumer`] that shares this producer's state.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn consume(&self) -> Consumer<T> {
 		consumer::consume(&self.state, &self.counts)
 	}
@@ -89,6 +103,7 @@ impl<T> Producer<T> {
 	/// Pair it with [`ProducerPassive::try_consume`], which refuses to mint a consumer for
 	/// a closed channel: between the two, a consumer either exists in time to
 	/// decline the teardown or is never handed out at all.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn write_unwanted(&self) -> Unwanted<'_, T> {
 		let state = self.state.read();
 		if state.is_closed() {
@@ -109,6 +124,7 @@ impl<T> Producer<T> {
 	/// Close the channel, notifying all consumers, or [`Closed`] if it already was.
 	///
 	/// Returns no guard, so a caller can't hold the lock by keeping the result.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn close(&self) -> Result<(), Closed> {
 		self.write().map_err(|_| Closed)?.close();
 		Ok(())
@@ -118,6 +134,7 @@ impl<T> Producer<T> {
 	///
 	/// Returns `Ok(Mut)` if the channel is open, or `Err(Ref)` with
 	/// read-only access if closed. Only locks once.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn write(&self) -> Result<Mut<'_, T>, Ref<'_, T>> {
 		let state = self.state.read();
 		if state.is_closed() {
@@ -125,6 +142,19 @@ impl<T> Producer<T> {
 		} else {
 			Ok(Mut::new(state))
 		}
+	}
+
+	/// Acquire mutable access whether or not the channel closed. A closed channel stays closed.
+	///
+	/// On an open channel it acts as [`Self::write`]: a modification wakes consumers as usual.
+	/// It is for a writer that still owns part of the value its consumers saw end, such as
+	/// history filled in below a feed that ended: a closed channel's value is final except for
+	/// writes made here. Closing ended every value wait, and a poll of a closed channel returns
+	/// rather than parks, so no write here to a closed channel wakes a consumer: one waiting on
+	/// such a write parks on something else, such as a channel of its own.
+	#[cfg_attr(debug_assertions, track_caller)]
+	pub fn write_any(&self) -> Mut<'_, T> {
+		Mut::new(self.state.read())
 	}
 
 	/// Poll a read-only predicate; on [`Poll::Ready`] hand back a [`Mut`] with the
@@ -140,7 +170,7 @@ impl<T> Producer<T> {
 	/// while pending.
 	///
 	/// Returns `Poll::Ready(Err(`[`Ref`]`))` if the channel is closed.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F>(&self, waiter: &Waiter, f: F) -> Poll<Result<Mut<'_, T>, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<()>,
@@ -169,7 +199,7 @@ impl<T> Producer<T> {
 	/// [`Mut`], so it never flags the state modified and never wakes consumers.
 	/// Use it to wait on a read condition from the producer side without creating
 	/// a [`Consumer`].
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll_ref<F, R>(&self, waiter: &Waiter, f: F) -> Poll<Result<R, Ref<'_, T>>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<R>,
@@ -222,6 +252,7 @@ impl<T> Producer<T> {
 	}
 
 	/// Get read-only access to the shared state.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		self.state.read()
 	}

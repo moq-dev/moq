@@ -42,7 +42,7 @@ permissions:
 # delay) a release.
 concurrency:
   group: release-swift-lib-${{ (github.event_name == 'push' || github.event_name == 'workflow_run') && 'publish' || github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   ffi-release:

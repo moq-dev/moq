@@ -3,7 +3,7 @@ use crate::origin;
 use crate::transport::poll::Session as _;
 use crate::{
 	Error, Hop, SessionError, bandwidth,
-	coding::{Reader, Stream, Writer},
+	coding::{Reader, Recv, ResetKind, Stream, Writer},
 	lite::SessionInfo,
 };
 
@@ -32,6 +32,8 @@ pub(crate) struct SessionStart {
 	/// Counts the datagrams the subscriber could route to no datagram track, on a version
 	/// with datagrams.
 	pub datagrams_unrouted: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+	/// Direct single-session broadcast handle served by the subscriber driver.
+	pub direct: crate::session::Direct,
 }
 
 /// Server: reads the peer's single SETUP message off its Setup Stream before starting
@@ -125,21 +127,22 @@ impl SetupAccept {
 			.as_mut()
 			.map(|reader| reader.poll_decode_sized::<Setup>(waiter))
 			.unwrap_or(Poll::Pending);
-		let (setup, size) = match result {
+		let (message, size) = match result {
 			Poll::Ready(result) => result?,
 			Poll::Pending => match accept_error {
 				Some(err) => return Poll::Ready(Err(err)),
 				None => return Poll::Pending,
 			},
 		};
-		if session.address() == crate::transport::Address::Uri && setup.path.is_some() {
+		if session.address() == crate::transport::Address::Uri && message.path.is_some() {
 			return Poll::Ready(Err(Error::ProtocolViolation));
 		}
 		// A stream need not have delivered even its type yet. Keep it intact for the
 		// session instead of letting it block SETUP or dropping it at the handoff.
 		early.append(pending);
 		Poll::Ready(Ok(AcceptedSetup {
-			setup,
+			setup: message,
+			stream: setup.take().expect("decoded SETUP"),
 			size,
 			early: std::mem::take(early),
 		}))
@@ -155,12 +158,25 @@ pub(crate) async fn accept_setup(session: &Transport, version: Version) -> Resul
 
 /// The peer's pre-read SETUP and the streams held until it arrived.
 pub struct AcceptedSetup {
+	/// Keep watching after admission, including any bytes buffered with SETUP.
+	pub stream: Reader<crate::transport::boxed::RecvStream, Version>,
 	/// The SETUP decoded before origin binding.
 	pub setup: Setup,
 	/// The SETUP's encoded size, counted once the session's stats are known.
 	pub size: usize,
 	/// Streams with their type still buffered for the session classifier.
 	pub early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
+}
+
+/// Only another byte proves a violation. The session can tear down before FIN arrives.
+pub(super) fn poll_trailing(
+	reader: &mut Reader<crate::transport::boxed::RecvStream, Version>,
+	waiter: &kio::Waiter,
+) -> Poll<Result<(), Error>> {
+	match ready!(reader.poll_has_more(waiter)) {
+		Ok(true) => Poll::Ready(Err(Error::ProtocolViolation)),
+		Ok(false) | Err(_) => Poll::Ready(Ok(())),
+	}
 }
 
 /// Everything one moq-lite session needs to start.
@@ -171,9 +187,10 @@ pub struct Config {
 	/// Where the session's control traffic is counted, even with neither origin set.
 	pub stats: crate::stats::Session,
 
-	/// Whether we dialed the session. Only the dialing side aborts on a publication
-	/// its grant does not cover: a server's publish origin is everything the peer
-	/// may read, not what it intends to push.
+	/// Whether we dialed the session. Only the dialing side, publishing from a
+	/// `Link::Local` handle, aborts on a publication its grant does not cover: a
+	/// server's publish origin is everything the peer may read, not what it intends
+	/// to push.
 	pub client: bool,
 
 	/// The transport carrying the session. Cloned into every loop that outlives
@@ -276,14 +293,13 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	};
 	let routing = our_setup.node.is_some();
 
-	// What the peer's connection credential earns by default: publishing what our
-	// subscribe half accepts, and subscribing to what our publish half serves. A
-	// missing half grants nothing.
-	let peer_grant = crate::auth::Grant {
-		publish: subscribe.as_ref().map(|origin| origin.allowed()).unwrap_or_default(),
-		subscribe: publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default(),
-		expires: None,
-	};
+	// Without a subscribe origin, only direct requests read from the peer, on any path.
+	let mut peer_grant = crate::auth::Grant::default();
+	peer_grant.publish = subscribe
+		.as_ref()
+		.map(|origin| origin.allowed())
+		.unwrap_or_else(crate::Prefixes::all);
+	peer_grant.subscribe = publish.as_ref().map(|origin| origin.allowed()).unwrap_or_default();
 
 	// Always run both loops so inbound control (Subscribe/Announce/Probe/Goaway)
 	// and GROUP streams are accepted regardless of which halves the caller wired.
@@ -291,13 +307,16 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	// (and answers the peer's announce-interest with an empty set), and an empty
 	// subscribe origin issues no ANNOUNCE_PLEASE.
 	let publish = publish.unwrap_or_else(|| origin::Producer::empty().consume().with_stats(stats.clone()));
+	let collect = subscribe.is_none();
 	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
 	// Budgets of its own, so what the peer publishes crowds out no other session.
 	let subscribe = subscribe.with_own_budgets(limits.live_edges);
+	let direct_params = subscribe.direct_params();
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
+	let tracks = crate::session::Slots::new(limits.tracks);
 
 	// Publisher and Subscriber each derive their identity from their own
 	// attached origin (publish.info / subscribe.info). This is what gets
@@ -311,6 +330,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let peer_implementation = crate::setup::PeerImplementation::default();
 	let mut peer_setup_slot = PeerSetup::new(client, session.address())
 		.offer_ietf(our_setup.ietf)
+		.offer_track_resync(our_setup.track_resync)
 		.with_implementation(peer_implementation.clone());
 	// Without AUTH, the server checks a client's credential before its SETUP, which the
 	// client reads only after going live. With AUTH, the AUTH_OK to the connection's own
@@ -327,11 +347,11 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	if !version.has_setup_stream() {
 		peer_implementation.set(None);
 	}
-	let early = if let Some(accepted) = peer_setup {
+	let (early, trailing) = if let Some(accepted) = peer_setup {
 		peer_setup_slot.set(accepted.setup)?;
-		accepted.early
+		(accepted.early, Some(accepted.stream))
 	} else {
-		Vec::new()
+		(Vec::new(), None)
 	};
 	let peer_setup = peer_setup_slot;
 
@@ -352,6 +372,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 
 	let estimate = kio::Producer::default();
 	let publisher = Publisher::new(PublisherConfig {
+		probe: our_setup.probe,
 		estimate: estimate.passive(),
 		runtime: runtime.clone(),
 		session: session.clone(),
@@ -378,13 +399,22 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		// configured a price; otherwise the subscriber charges what the peer declared
 		// for its own egress.
 		cost: our_cost,
-		going_away: goaway.going_away.clone(),
+		going_away: goaway.going_away().clone(),
 		auth: auth.clone(),
 		announces,
 		announce_bytes,
+		tracks,
 		viewers,
 	});
 	let datagrams_unrouted = version.has_datagrams().then(|| subscriber.datagrams_unrouted.clone());
+	let direct = crate::session::Direct {
+		queue: subscriber.direct.clone(),
+		params: direct_params,
+		kinds: version.has_datagram_tracks(),
+		meta: version.has_meta(),
+		live: Default::default(),
+		collect,
+	};
 
 	// SendSetup only logs a failure, so refuse a SETUP that cannot encode (one past the
 	// size bound, such as a long implementation or path) here rather than leave the peer waiting.
@@ -396,7 +426,14 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		)?;
 	}
 
-	let route_publish = publisher.route_publish(routing);
+	let route_publish = publisher.route_publish({
+		use super::subscriber::route_stream::Start;
+		match (routing, &our_setup.token) {
+			(true, _) => Start::Routing,
+			(false, Some(_)) => Start::Granted,
+			(false, None) => Start::Now,
+		}
+	});
 	let driver = Driver {
 		auth: Present {
 			stats: stats.clone(),
@@ -411,12 +448,12 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		},
 		setup: version
 			.has_setup_stream()
-			.then(|| SendSetup::new(session.clone(), our_setup, version, stats.clone())),
+			.then(|| Box::new(SendSetup::new(session.clone(), our_setup, version, stats.clone()))),
 		goaway: Some(SendGoaway::new(session.clone(), goaway, version, stats.clone())),
-		session_stream: setup_stream.map(|stream| stream.with_stats(&stats)),
+		session_stream: setup_stream.map(|stream| Box::new(stream.with_stats(&stats))),
 		ended: None,
 		publisher,
-		subscriber: SubscriberDriver::new(subscriber, early, client, route_publish),
+		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, route_publish),
 		session,
 	};
 
@@ -430,6 +467,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		credential: setup_token,
 		peer_implementation,
 		datagrams_unrouted,
+		direct,
 	})
 }
 
@@ -439,13 +477,14 @@ pub(crate) struct Driver {
 	/// Presenting our tokens, one AUTH stream each.
 	auth: Present,
 	/// Advertising our capabilities, or `None` once sent (or on a version with no
-	/// Setup Stream).
-	setup: Option<SendSetup>,
+	/// Setup Stream). Boxed, so the session keeps no room for it once sent.
+	setup: Option<Box<SendSetup>>,
 	/// Sending our single GOAWAY if the drain trigger fires, or `None` once done.
 	goaway: Option<SendGoaway>,
 	/// The legacy session stream (pre-lite-03). Only its *error* ends the race, so
-	/// the publisher and subscriber keep running while it sits idle.
-	session_stream: Option<Stream<Transport, Version>>,
+	/// the publisher and subscriber keep running while it sits idle. Boxed, so a
+	/// current version keeps no room for it.
+	session_stream: Option<Box<Stream<Transport, Version>>>,
 	/// How the session ended, once it did: received streams drain, then this is the result.
 	ended: Option<Result<(), Error>>,
 	publisher: Publisher,
@@ -480,6 +519,7 @@ impl Driver {
 
 	/// Close the transport over the protocol's result `res`, which ends the session.
 	fn end(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+		self.subscriber.close_direct();
 		self.auth.handle.close(match &res {
 			Ok(()) => Error::Stream(crate::StreamError::Cancel),
 			Err(err) => err.clone(),
@@ -490,7 +530,11 @@ impl Driver {
 				self.session.abort(err, SessionError::Internal.to_code(), "");
 			}
 			Err(err) => {
-				tracing::warn!(%err, "session error");
+				if self.session.closing().is_local() {
+					tracing::info!("session closed");
+				} else {
+					tracing::warn!(%err, "session error");
+				}
 				self.session.abort(
 					err,
 					crate::lite::error::to_session_code(&SessionError::from(err)),
@@ -569,7 +613,7 @@ struct Present {
 	handle: crate::auth::Link,
 	tokens: kio::Tasks<PresentToken>,
 	/// Set by a token whose peer broke the protocol, which ends the session.
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	/// Whether the first poll decided who answers the peer's tokens.
 	started: bool,
 	/// The connection's own credential, held for the life of the session.
@@ -615,13 +659,20 @@ struct PresentToken {
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
-	violation: kio::Shared<Option<Error>>,
+	violation: kio::Lock<Option<Error>>,
 	id: u64,
 	/// Its place in line for the peer's stream credit while a request stream opens.
 	open: crate::transport::open::Open,
 	state: PresentState,
 }
 
+#[cfg_attr(
+	target_pointer_width = "64",
+	expect(
+		clippy::large_enum_variant,
+		reason = "each active token holds its AUTH stream for the grant's lifetime, so boxing would add an allocation per presentation"
+	)
+)]
 enum PresentState {
 	Open {
 		token: bytes::Bytes,
@@ -654,20 +705,16 @@ impl kio::Task for PresentToken {
 					| PresentState::Run { answered: true, .. }
 					| PresentState::Retry { answered: true, .. }
 			);
-			// The transport evicting the stream here under receive pressure is no reply at all.
-			let evicted = matches!(&self.state, PresentState::Run { stream, .. } if stream.reader.evicted());
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
-			let err = match err {
-				// A peer that predates AUTH resets a stream type it does not know, and one
-				// that takes no tokens in band refuses the same way: either way, before any
-				// reply, this token earns nothing here.
-				Error::Stream(_) if !answered && !evicted => Error::Stream(crate::StreamError::NotSupported),
-				// A malformed reply, truncated ones included, is the peer breaking the session
-				// protocol, not refusing a token.
-				err => crate::auth::protocol_error(err),
-			};
+			// The session is ending, which took the stream with it: no verdict on the token.
+			// The driver's close ends every token with the real reason; ending it here would
+			// first empty the union, and a broadcast judged on that wakeup would read as
+			// published outside the grant.
+			if self.session.poll_ending(&kio::Waiter::noop()).is_ready() {
+				return Poll::Ready(());
+			}
 			if let Some(delay) = self.handle.retry(self.id, &err) {
 				tracing::debug!(%err, ?delay, "auth token presenting again");
 				self.state = PresentState::Retry {
@@ -676,19 +723,7 @@ impl kio::Task for PresentToken {
 				};
 				continue;
 			}
-			match &err {
-				Error::Stream(crate::StreamError::Cancel)
-				| Error::Stream(crate::StreamError::NotSupported)
-				| Error::Transport(_)
-				| Error::IdleTimeout
-				| Error::Session(_) => {
-					tracing::debug!(%err, "auth token ended")
-				}
-				err => tracing::warn!(%err, "auth token ended"),
-			}
-			if let Error::ProtocolViolation = err {
-				self.violation.lock().get_or_insert(err.clone());
-			}
+			tracing::debug!(%err,"auth token ended");
 			self.handle.ended(self.id, err);
 			return Poll::Ready(());
 		}
@@ -696,10 +731,20 @@ impl kio::Task for PresentToken {
 }
 
 impl PresentToken {
+	fn violation(&self) -> Poll<Error> {
+		self.violation.lock().get_or_insert(Error::ProtocolViolation);
+		Poll::Ready(Error::ProtocolViolation)
+	}
+
 	/// Run the stream, resolving with why the token ended.
 	fn poll_present(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			// Withdrawal must wake a presentation even while opening the stream
+			// or flushing AUTH. Neither wait has to make progress on its own.
+			if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
+				return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
+			}
 			match &mut self.state {
 				PresentState::Open { token, answered } => {
 					// After a GOAWAY, sent or received, the peer must not see new streams.
@@ -727,39 +772,36 @@ impl PresentToken {
 					if let Err(err) = ready!(stream.writer.poll_flush(waiter)) {
 						return Poll::Ready(err);
 					}
-					// Withdrawn: closing the stream is what tells the peer.
-					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
-					}
-					let reply = match ready!(stream.reader.poll_decode_maybe::<super::AuthReply>(waiter)) {
-						Ok(Some(reply)) => reply,
+					let reply = match ready!(stream.reader.poll_recv::<super::AuthReply>(waiter)) {
+						Recv::Message(reply) => reply,
 						// The peer ended the grant without revoking it, or closed without
 						// ever answering (mapped to unsupported by the caller).
-						Ok(None) if *answered => {
+						Recv::Ended if *answered => {
 							self.handle.finished(self.id);
 							return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 						}
-						Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
-						Err(err) => return Poll::Ready(err),
+						Recv::Ended => return Poll::Ready(Error::Stream(crate::StreamError::NotSupported)),
+						// Older peers refuse an unknown AUTH stream before any reply. Local eviction is retryable.
+						Recv::Reset(_, ResetKind::Stream(_)) if !*answered && !stream.reader.evicted() => {
+							return Poll::Ready(Error::Stream(crate::StreamError::NotSupported));
+						}
+						Recv::Reset(err, _) => return Poll::Ready(err),
+						Recv::Malformed(_) | Recv::Truncated(_) => return self.violation(),
 					};
 					match reply {
 						super::AuthReply::Ok(ok) => {
-							let now = kio::clock::wall();
 							// The expiry is the peer's number: one past the local clock's range
 							// is malformed, not a reason to panic.
-							let expires = match ok.expires.map(|expires| now.checked_add(expires)) {
-								Some(None) => return Poll::Ready(Error::ProtocolViolation),
+							let expires = match ok.expires.map(|expires| kio::clock::wall().checked_add(expires)) {
+								Some(None) => return self.violation(),
 								expires => expires.flatten(),
 							};
 							*answered = true;
-							self.handle.granted(
-								self.id,
-								crate::auth::Grant {
-									publish: ok.publish,
-									subscribe: ok.subscribe,
-									expires,
-								},
-							);
+							let mut grant = crate::auth::Grant::default();
+							grant.publish = ok.publish;
+							grant.subscribe = ok.subscribe;
+							grant.expires = expires;
+							self.handle.granted(self.id, grant);
 							// Each grant recomputes the session's permits, so a peer streaming
 							// them must not hold the session's other tasks.
 							ready!(budget.poll_yield(waiter));
@@ -767,25 +809,22 @@ impl PresentToken {
 						super::AuthReply::Error(refused) => {
 							// Session codes are u32 everywhere else, so a wider one is malformed.
 							let Ok(code) = u32::try_from(refused.code) else {
-								return Poll::Ready(Error::ProtocolViolation);
+								return self.violation();
 							};
 							let err = match crate::SessionError::from_code(code) {
 								crate::SessionError::Unsupported => Error::Stream(crate::StreamError::NotSupported),
-								code => Error::Session(code),
+								code => {
+									self.handle.refused(self.id, refused.undecided());
+									Error::Session(code)
+								}
 							};
 							tracing::warn!(%err, reason = %refused.reason, "auth token refused");
-							if !matches!(err, Error::Stream(crate::StreamError::NotSupported)) {
-								self.handle.refused(self.id, refused.undecided());
-							}
 							*answered = true;
 							return Poll::Ready(err);
 						}
 					}
 				}
 				PresentState::Retry { deadline, answered } => {
-					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
-					}
 					ready!(deadline.poll(waiter));
 					let answered = *answered;
 					let token = match self.handle.reopen(self.id) {
@@ -808,10 +847,11 @@ fn poll_session_stream(stream: &mut Stream<Transport, Version>, waiter: &kio::Wa
 	let mut budget = kio::coop::Budget::new(32);
 	loop {
 		ready!(budget.poll_yield(waiter));
-		match ready!(stream.reader.poll_decode_maybe::<SessionInfo>(waiter)) {
-			Ok(Some(_info)) => {}
-			Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
-			Err(err) => return Poll::Ready(err),
+		match ready!(stream.reader.poll_recv::<SessionInfo>(waiter)) {
+			Recv::Message(_) => {}
+			Recv::Ended => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
+			Recv::Reset(err, _) => return Poll::Ready(err),
+			Recv::Malformed(_) | Recv::Truncated(_) => return Poll::Ready(Error::ProtocolViolation),
 		}
 	}
 }
@@ -823,7 +863,7 @@ struct SendSetup {
 	stats: crate::stats::Session,
 	version: Version,
 	session: Transport,
-	setup: Box<Setup>,
+	setup: Setup,
 	open: crate::transport::open::Open,
 	state: SendSetupState,
 }
@@ -835,7 +875,7 @@ impl SendSetup {
 			stats,
 			version,
 			session,
-			setup: Box::new(setup),
+			setup,
 			open: Default::default(),
 			state: SendSetupState::Start,
 		}
@@ -856,7 +896,7 @@ impl SendSetup {
 		let mut writer: Writer<crate::transport::boxed::SendStream, Version> =
 			Writer::new(stream, self.version).with_stats(&self.stats);
 		writer.buffer(&super::DataType::Setup)?;
-		writer.buffer(&*self.setup)?;
+		writer.buffer(&self.setup)?;
 		// Flushing the buffered SETUP, then FIN and wait for the acknowledgement (a
 		// reset racing the FIN would discard the unacked message).
 		wait!(Flush => writer.poll_flush(waiter))?;
@@ -920,7 +960,7 @@ impl SendGoaway {
 		};
 		stream = stream.with_stats(&self.stats);
 		let msg = super::Goaway {
-			uri: std::borrow::Cow::Borrowed(payload.uri.as_str()),
+			uri: std::borrow::Cow::Borrowed(payload.uri()),
 		};
 		if let Err(err) = stream
 			.writer
@@ -946,598 +986,4 @@ impl SendGoaway {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::coding::Encode;
-	use crate::lite::test_transport::ScriptedSession;
-
-	#[kio::test]
-	async fn malformed_auth_replies_close_the_session() {
-		// Unknown reply, invalid code, truncated error, and trailing body bytes.
-		for script in [
-			vec![99],
-			vec![1, 9, 0xc0, 0, 0, 1, 0, 0, 0, 0, 0],
-			vec![1, 1, 1],
-			vec![1, 3, 1, 0, 0],
-		] {
-			malformed_auth_reply(script).await;
-		}
-	}
-
-	/// A protocol error on a live connection must end partial receive reads before
-	/// waiting for them, otherwise receive draining could wait for new peer data.
-	#[kio::test]
-	async fn malformed_auth_closes_before_draining_a_partial_group_header() {
-		assert_session_closes(
-			ScriptedSession::per_stream(vec![vec![99]]).with_incoming_unis(vec![vec![0]]),
-			Setup::default(),
-		)
-		.await;
-	}
-
-	/// After close, no stream can deliver the peer SETUP a GROUP stream waits on to read
-	/// its header, whether the SETUP stream was truncated or never opened.
-	#[kio::test]
-	async fn drain_ends_when_groups_wait_on_an_undeliverable_setup() {
-		let version = Version::Lite07;
-		let mut group = Vec::new();
-		DataType::Group
-			.encode(&mut crate::coding::Encoder::new(&mut group, version.into()), version)
-			.unwrap();
-		let mut setup = Vec::new();
-		DataType::Setup
-			.encode(&mut crate::coding::Encoder::new(&mut setup, version.into()), version)
-			.unwrap();
-		let ietf = Setup {
-			ietf: true,
-			..Default::default()
-		};
-		for unis in [vec![group.clone(), setup], vec![group]] {
-			assert_session_closes(
-				ScriptedSession::per_stream(vec![vec![99]]).with_incoming_unis(unis),
-				ietf.clone(),
-			)
-			.await;
-		}
-	}
-
-	async fn malformed_auth_reply(script: Vec<u8>) {
-		// The setup token's AUTH stream is the first one the session opens.
-		let transport = ScriptedSession::per_stream(vec![script]);
-		let log = transport.log.clone();
-
-		let start = start(Config {
-			runtime: crate::clock::sim(),
-			stats: Default::default(),
-			client: true,
-			limits: Default::default(),
-			viewers: Default::default(),
-			session: crate::driver::Transport::new(transport.clone()),
-			setup_stream: None,
-			publish: None,
-			subscribe: None,
-			peer_node: crate::NodeId::TEST_PEER,
-			version: Version::Lite07,
-			our_setup: Setup::default(),
-			peer_setup: None,
-			auth: crate::auth::Link::new(true),
-		})
-		.unwrap();
-		let mut driver = start.driver;
-
-		let res = kio::clock::timeout(
-			std::time::Duration::from_secs(10),
-			kio::wait(|waiter| driver.poll(waiter)),
-		)
-		.await
-		.expect("the session outlived a malformed AUTH_ERROR");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
-		assert_eq!(log.closes()[0].0, SessionError::ProtocolViolation.to_code());
-	}
-
-	/// An AUTH_OK granting nothing, forever.
-	fn empty_grant(version: Version) -> Vec<u8> {
-		let mut grant = Vec::new();
-		let mut w = crate::coding::Encoder::new(&mut grant, version.into());
-		w.varint(0).unwrap();
-		let prefix = w.prefix_varint();
-		for _ in 0..3 {
-			w.varint(0).unwrap();
-		}
-		w.fill(prefix).unwrap();
-		grant
-	}
-
-	/// Run a client session on a shared handle over `transport` for five simulated seconds,
-	/// presenting one token, and return it after checking the session still runs.
-	async fn present_on_shared_handle(transport: ScriptedSession) -> crate::auth::Credential {
-		let handle = crate::auth::Handle::new();
-		let start = start(Config {
-			runtime: crate::clock::sim(),
-			stats: Default::default(),
-			client: true,
-			limits: Default::default(),
-			viewers: Default::default(),
-			session: crate::driver::Transport::new(transport),
-			setup_stream: None,
-			publish: None,
-			subscribe: None,
-			peer_node: crate::NodeId::TEST_PEER,
-			version: Version::Lite07,
-			our_setup: Setup::default(),
-			peer_setup: None,
-			auth: crate::auth::Link::attach(&handle, true, false).unwrap(),
-		})
-		.unwrap();
-		let mut driver = start.driver;
-		let token = handle.add(bytes::Bytes::from_static(b"token")).unwrap();
-
-		let res = kio::clock::timeout(
-			std::time::Duration::from_secs(5),
-			kio::wait(|waiter| driver.poll(waiter)),
-		)
-		.await;
-		assert!(res.is_err(), "the session ended: {res:?}");
-		token
-	}
-
-	/// A granted token whose stream the peer resets is presented again on the same session,
-	/// backing off while each attempt is lost before a reply: at 0s, 1s, and 3s.
-	#[kio::test]
-	async fn a_lost_stream_is_presented_again() {
-		let grant = empty_grant(Version::Lite07);
-		let transport = ScriptedSession::per_stream(vec![grant.clone(), grant]);
-		transport.close(crate::lite::test_transport::Close::ResetStream(
-			crate::StreamError::Internal.to_code(),
-		));
-		let log = transport.log.clone();
-		let token = present_on_shared_handle(transport).await;
-
-		let writes = log.writes.lock().unwrap().clone();
-		assert_eq!(writes.windows(5).filter(|window| *window == b"token").count(), 3);
-		assert!(
-			futures::FutureExt::now_or_never(token.closed()).is_none(),
-			"a lost stream ended the token"
-		);
-	}
-
-	/// A token whose stream the transport evicts here before any reply was not refused: the
-	/// peer never answered, so it is presented again rather than ended as unsupported.
-	#[kio::test]
-	async fn a_locally_evicted_stream_is_presented_again() {
-		let transport = ScriptedSession::per_stream(Vec::new());
-		transport.close(crate::lite::test_transport::Close::Evicted);
-		let log = transport.log.clone();
-		let token = present_on_shared_handle(transport).await;
-
-		let writes = log.writes.lock().unwrap().clone();
-		assert!(writes.windows(5).filter(|window| *window == b"token").count() > 1);
-		assert!(
-			futures::FutureExt::now_or_never(token.closed()).is_none(),
-			"an eviction ended the token"
-		);
-	}
-
-	/// A retry's stream that ends before its reply is lost, not a peer without AUTH: the
-	/// peer already answered the token, so it is presented again, backing off from the
-	/// refusal's delay: at 0s, 1s, and 3s.
-	#[kio::test]
-	async fn a_lost_retry_is_presented_again() {
-		let version = Version::Lite07;
-		let mut busy = Vec::new();
-		let mut w = crate::coding::Encoder::new(&mut busy, version.into());
-		w.varint(1).unwrap();
-		let prefix = w.prefix_varint();
-		w.varint(SessionError::TooManyRequests.to_code().into()).unwrap();
-		w.bytes(b"busy").unwrap();
-		w.fill(prefix).unwrap();
-
-		// The setup token is granted and then closed, which settles it. Ours is refused
-		// transiently, and every retry's stream ends without a reply.
-		let transport = ScriptedSession::per_stream_eof(vec![empty_grant(version), busy]);
-		let log = transport.log.clone();
-		let token = present_on_shared_handle(transport).await;
-
-		assert_eq!(log.bi_opens(), 4, "the setup token once, ours three times");
-		assert!(
-			futures::FutureExt::now_or_never(token.closed()).is_none(),
-			"a lost retry ended the token"
-		);
-	}
-
-	#[kio::test]
-	async fn malformed_presenter_auth_closes_the_session() {
-		for script in [vec![7, 1, 2], vec![7, 1, 0, 0]] {
-			let transport = ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![script]);
-			let log = transport.log.clone();
-			let start = start(Config {
-				runtime: crate::clock::sim(),
-				stats: Default::default(),
-				client: false,
-				limits: Default::default(),
-				viewers: Default::default(),
-				session: crate::driver::Transport::new(transport.clone()),
-				setup_stream: None,
-				publish: None,
-				subscribe: None,
-				peer_node: crate::NodeId::TEST_PEER,
-				version: Version::Lite07,
-				our_setup: Setup::default(),
-				peer_setup: None,
-				auth: crate::auth::Link::new(true),
-			})
-			.unwrap();
-			let mut driver = start.driver;
-			let _ = driver.poll(&kio::Waiter::noop());
-			assert_eq!(
-				log.closes().first().map(|close| close.0),
-				Some(SessionError::ProtocolViolation.to_code())
-			);
-		}
-	}
-
-	#[kio::test]
-	async fn malformed_auth_ok_closes_the_session() {
-		for pattern in [
-			b"*/**".as_slice(),
-			b"/room",
-			vec!["room"; 33].join("/").as_bytes(),
-			b"\xff",
-		] {
-			let mut script = Vec::new();
-			let mut w = crate::coding::Encoder::new(&mut script, Version::Lite07.into());
-			w.varint(0).unwrap();
-			let prefix = w.prefix_varint();
-			w.varint(1).unwrap();
-			w.bytes(pattern).unwrap();
-			w.varint(0).unwrap();
-			w.varint(0).unwrap();
-			w.fill(prefix).unwrap();
-			assert_malformed_reply_closes(script).await;
-		}
-		let mut script = Vec::new();
-		let mut w = crate::coding::Encoder::new(&mut script, Version::Lite07.into());
-		w.varint(0).unwrap();
-		let prefix = w.prefix_varint();
-		w.varint(0).unwrap();
-		w.varint(0).unwrap();
-		w.varint(1 << 53).unwrap();
-		w.fill(prefix).unwrap();
-		assert_malformed_reply_closes(script).await;
-	}
-
-	/// A reply cut off inside its declared size fails to decode, unlike a peer that
-	/// resets before answering.
-	#[kio::test]
-	async fn truncated_auth_reply_closes_the_session() {
-		let mut script = Vec::new();
-		let mut w = crate::coding::Encoder::new(&mut script, Version::Lite07.into());
-		w.varint(0).unwrap();
-		w.varint(4).unwrap();
-		w.varint(0).unwrap();
-		assert_session_closes(ScriptedSession::per_stream_eof(vec![script]), Setup::default()).await;
-	}
-
-	#[kio::test]
-	async fn malformed_auth_error_reasons_close_the_session() {
-		for reason in [vec![0xff], vec![b'a'; 8193]] {
-			let mut script = Vec::new();
-			let mut w = crate::coding::Encoder::new(&mut script, Version::Lite07.into());
-			w.varint(1).unwrap();
-			let prefix = w.prefix_varint();
-			w.varint(SessionError::Unauthorized.to_code().into()).unwrap();
-			w.bytes(&reason).unwrap();
-			w.fill(prefix).unwrap();
-			assert_malformed_reply_closes(script).await;
-		}
-	}
-
-	async fn assert_malformed_reply_closes(script: Vec<u8>) {
-		assert_session_closes(ScriptedSession::per_stream(vec![script]), Setup::default()).await;
-	}
-
-	async fn assert_session_closes(transport: ScriptedSession, our_setup: Setup) {
-		let log = transport.log.clone();
-		let start = start(Config {
-			runtime: crate::clock::sim(),
-			stats: Default::default(),
-			client: true,
-			limits: Default::default(),
-			viewers: Default::default(),
-			session: crate::driver::Transport::new(transport.clone()),
-			setup_stream: None,
-			publish: None,
-			subscribe: None,
-			peer_node: crate::NodeId::TEST_PEER,
-			version: Version::Lite07,
-			our_setup,
-			peer_setup: None,
-			auth: crate::auth::Link::new(true),
-		})
-		.unwrap();
-		let mut driver = start.driver;
-		let res = kio::clock::timeout(
-			std::time::Duration::from_secs(10),
-			kio::wait(|waiter| driver.poll(waiter)),
-		)
-		.await
-		.expect("the session outlived a malformed AUTH reply");
-		assert!(matches!(res, Err(Error::ProtocolViolation)), "{res:?}");
-		assert_eq!(log.closes()[0].0, SessionError::ProtocolViolation.to_code());
-	}
-
-	#[kio::test]
-	async fn accept_setup_does_not_wait_on_an_early_stream_header() {
-		let version = Version::Lite05;
-		let mut setup = Vec::new();
-		DataType::Setup
-			.encode(&mut crate::coding::Encoder::new(&mut setup, version.into()), version)
-			.unwrap();
-		Setup::default()
-			.encode(&mut crate::coding::Encoder::new(&mut setup, version.into()), version)
-			.unwrap();
-		let session =
-			crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![Vec::new(), setup]);
-		let accepted = accept_setup(&crate::driver::Transport::new(session.clone()), version)
-			.await
-			.unwrap();
-		assert_eq!(accepted.early.len(), 1);
-	}
-
-	#[kio::test]
-	async fn accept_setup_refuses_two_incomplete_setup_streams() {
-		use futures::FutureExt;
-		let session =
-			crate::lite::test_transport::ScriptedSession::new(Vec::new()).with_incoming_unis(vec![vec![1], vec![1]]);
-		assert!(matches!(
-			accept_setup(&crate::driver::Transport::new(session.clone()), Version::Lite05).now_or_never(),
-			Some(Err(Error::ProtocolViolation))
-		));
-	}
-
-	#[kio::test]
-	async fn duplicate_setup_closes_the_session() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			for complete in [false, true] {
-				let mut first = Vec::new();
-				DataType::Setup
-					.encode(&mut crate::coding::Encoder::new(&mut first, version.into()), version)
-					.unwrap();
-				if complete {
-					Setup::default()
-						.encode(&mut crate::coding::Encoder::new(&mut first, version.into()), version)
-						.unwrap();
-				}
-				let session = crate::lite::test_transport::ScriptedSession::new(Vec::new())
-					.with_incoming_unis(vec![first.clone(), first]);
-				let log = session.log.clone();
-				let mut started = start(Config {
-					runtime: crate::clock::sim(),
-					stats: Default::default(),
-					session: crate::driver::Transport::new(session.clone()),
-					setup_stream: None,
-					publish: None,
-					subscribe: None,
-					peer_node: crate::NodeId::TEST_PEER,
-					version,
-					our_setup: Setup::default(),
-					peer_setup: None,
-					client: false,
-					auth: crate::auth::Link::new(version.has_auth()),
-					limits: Default::default(),
-					viewers: Default::default(),
-				})
-				.unwrap();
-				let _ = started.driver.poll(&kio::Waiter::noop());
-				assert!(
-					log.closes()
-						.iter()
-						.any(|(code, _)| *code == SessionError::ProtocolViolation.to_code()),
-					"{version:?}, complete={complete}: duplicate SETUP must close the session"
-				);
-			}
-		}
-	}
-
-	/// A SETUP that fails to decode leaves nothing to wait on, since the Setup Stream is
-	/// already claimed.
-	#[kio::test]
-	async fn malformed_setup_closes_the_session() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let mut truncated = Vec::new();
-			DataType::Setup
-				.encode(
-					&mut crate::coding::Encoder::new(&mut truncated, version.into()),
-					version,
-				)
-				.unwrap();
-
-			// Two empty parameters with the same ID.
-			let mut repeated = truncated.clone();
-			let mut w = crate::coding::Encoder::new(&mut repeated, version.into());
-			let prefix = w.prefix_varint();
-			w.varint(2).unwrap();
-			for _ in 0..2 {
-				w.varint(0).unwrap();
-				w.bytes(&[]).unwrap();
-			}
-			w.fill(prefix).unwrap();
-
-			for (case, setup) in [("truncated", truncated), ("repeated parameter", repeated)] {
-				let session =
-					crate::lite::test_transport::ScriptedSession::eof(Vec::new()).with_incoming_unis(vec![setup]);
-				let log = session.log.clone();
-				let mut started = start(Config {
-					runtime: crate::clock::sim(),
-					stats: Default::default(),
-					session: crate::driver::Transport::new(session.clone()),
-					setup_stream: None,
-					publish: None,
-					subscribe: None,
-					peer_node: crate::NodeId::TEST_PEER,
-					version,
-					our_setup: Setup::default(),
-					peer_setup: None,
-					client: false,
-					auth: crate::auth::Link::new(version.has_auth()),
-					limits: Default::default(),
-					viewers: Default::default(),
-				})
-				.unwrap();
-				let _ = started.driver.poll(&kio::Waiter::noop());
-				assert!(
-					log.closes()
-						.iter()
-						.any(|(code, _)| *code == SessionError::ProtocolViolation.to_code()),
-					"{version:?}, {case}: SETUP must close the session"
-				);
-			}
-		}
-	}
-
-	fn raw_session(
-		transport: ScriptedSession,
-		version: Version,
-		client: bool,
-		peer_setup: Option<AcceptedSetup>,
-	) -> SessionStart {
-		start(Config {
-			runtime: crate::clock::sim(),
-			stats: Default::default(),
-			client,
-			session: crate::driver::Transport::new(transport.clone()),
-			setup_stream: None,
-			publish: None,
-			subscribe: None,
-			peer_node: crate::NodeId::TEST_PEER,
-			version,
-			our_setup: Setup::default(),
-			peer_setup,
-			auth: crate::auth::Link::new(version.has_auth()),
-			limits: Default::default(),
-			viewers: Default::default(),
-		})
-		.unwrap()
-	}
-
-	#[kio::test]
-	async fn server_setup_client_parameters_close_the_session() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			for body in [vec![1, 2, 0], vec![1, 3, 1, 0], vec![1, 3, 1, 1], vec![1, 3, 1, 3]] {
-				let mut script = vec![1, body.len() as u8];
-				script.extend(body);
-				let transport = ScriptedSession::new(Vec::new()).with_incoming_unis(vec![script]);
-				let log = transport.log.clone();
-				let mut started = raw_session(transport, version, true, None);
-				let _ = started.driver.poll(&kio::Waiter::noop());
-				assert!(
-					log.closes()
-						.iter()
-						.any(|(code, _)| *code == SessionError::ProtocolViolation.to_code()),
-					"{version}"
-				);
-			}
-		}
-	}
-
-	#[kio::test]
-	async fn unknown_client_role_remains_bidirectional() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let transport = ScriptedSession::new(Vec::new()).with_incoming_unis(vec![vec![1, 4, 1, 3, 1, 3]]);
-			let setup = accept_setup(&crate::driver::Transport::new(transport.clone()), version)
-				.await
-				.unwrap();
-			assert_eq!(setup.setup.role, None);
-			let log = transport.log.clone();
-			let mut started = raw_session(transport, version, false, Some(setup));
-			let _ = started.driver.poll(&kio::Waiter::noop());
-			assert!(log.closes().is_empty(), "{version}");
-		}
-	}
-
-	#[kio::test]
-	async fn malformed_probe_reports_close_the_session() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let transport = if version.has_auth() {
-				let grant = super::super::AuthReply::Ok(super::super::AuthOk {
-					publish: Default::default(),
-					subscribe: Default::default(),
-					expires: None,
-				});
-				ScriptedSession::per_stream(vec![grant.encode_bytes(version).unwrap().to_vec(), vec![0]])
-			} else {
-				ScriptedSession::new(vec![0])
-			};
-			let log = transport.log.clone();
-			let peer_setup = AcceptedSetup {
-				setup: Setup {
-					probe: super::super::ProbeLevel::Report,
-					..Default::default()
-				},
-				size: 0,
-				early: Vec::new(),
-			};
-			let mut started = raw_session(transport, version, true, Some(peer_setup));
-			let _bandwidth = started.recv_bandwidth.take().unwrap().consume();
-			let _ = started.driver.poll(&kio::Waiter::noop());
-			assert!(
-				log.closes()
-					.iter()
-					.any(|(code, _)| *code == SessionError::ProtocolViolation.to_code()),
-				"{version}"
-			);
-		}
-	}
-
-	#[kio::test]
-	async fn malformed_group_headers_remain_per_stream() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let transport = ScriptedSession::new(Vec::new()).with_incoming_unis(vec![vec![0, 0]]);
-			let log = transport.log.clone();
-			let mut started = raw_session(transport, version, true, None);
-			let _ = started.driver.poll(&kio::Waiter::noop());
-			assert!(log.closes().is_empty(), "{version}");
-			assert!(!log.stops().is_empty(), "{version}: data stream was not refused");
-		}
-	}
-
-	// Refusing GOAWAY without credit would leave the peer unaware that we are draining.
-	#[kio::test]
-	async fn goaway_waits_for_stream_credit() {
-		let transport = ScriptedSession::new(Vec::new()).without_credit();
-		let log = transport.log.clone();
-		let mut server = raw_session(transport.clone(), Version::Lite07, false, None);
-		server.goaway.send(crate::goaway::Goaway::new()).unwrap();
-		let _ = server.driver.poll(&kio::Waiter::noop());
-		assert_eq!(log.bi_opens(), 0, "GOAWAY waits for stream credit");
-		transport.grant_credit();
-		let _ = server.driver.poll(&kio::Waiter::noop());
-		// The GOAWAY and the announce interest that waited beside it.
-		assert_eq!(log.bi_opens(), 2, "GOAWAY stream was not opened");
-		assert!(log.closes().is_empty());
-	}
-
-	#[kio::test]
-	async fn clients_never_emit_a_goaway_redirect() {
-		for version in [Version::Lite04, Version::Lite05, Version::Lite06, Version::Lite07] {
-			let client = raw_session(ScriptedSession::new(Vec::new()), version, true, None);
-			assert!(
-				matches!(
-					client
-						.goaway
-						.send(crate::goaway::Goaway::redirect("https://other.example/")),
-					Err(Error::ProtocolViolation)
-				),
-				"{version}"
-			);
-			let server = raw_session(ScriptedSession::new(Vec::new()), version, false, None);
-			assert!(
-				server
-					.goaway
-					.send(crate::goaway::Goaway::redirect("https://other.example/"))
-					.is_ok(),
-				"{version}"
-			);
-		}
-	}
-}
+mod tests;

@@ -19,14 +19,7 @@ author:
 normative:
   moqmsf: I-D.ietf-moq-msf
   moql: I-D.lcurley-moq-lite
-  moqflate:
-    title: "DEFLATE Compressed Tracks for MoQ"
-    target: https://datatracker.ietf.org/doc/draft-lcurley-moq-flate/
-    author:
-      -
-        ins: L. Curley
-        name: Luke Curley
-    date: false
+  moqflate: I-D.lcurley-moq-flate
   webcodecs:
     title: "WebCodecs"
     target: https://www.w3.org/TR/webcodecs/
@@ -58,10 +51,19 @@ informative:
     seriesinfo:
       CTA: 861.3
     date: false
+  cea608:
+    title: "Line 21 Data Services"
+    author:
+      - org: CTA
+    seriesinfo:
+      ANSI/CTA: 608-E
+    date: false
 
 --- abstract
 
-Hang is the media format built on top of moq-lite {{moql}}: a live JSON catalog describing a broadcast's audio, video, text, and data tracks, and a container framing each media payload with its presentation timestamp.
+Hang is a media format built on top of moq-lite {{moql}}.
+A live JSON catalog describes a broadcast's audio, video, text, thumbnail, and data tracks.
+Containers frame audio, video, and text payloads with their presentation timestamps.
 Every gateway shares this format so media ingested over one protocol can be served over another.
 
 --- note_Note_to_Readers
@@ -79,7 +81,7 @@ Every JSON frame is UTF-8 JSON {{!RFC8259}}; a reader MUST refuse any frame in w
 
 - **Catalog**: A live JSON track (`catalog.json`) describing a broadcast's tracks and renditions.
 - **Container**: Per-frame encapsulation pairing a media payload with its timestamp.
-- **Rendition**: One alternative encoding of a video, audio, or text track.
+- **Rendition**: One alternative encoding of video, audio, text, or a thumbnail.
 
 
 # Catalog {#catalog}
@@ -99,6 +101,7 @@ type Catalog = {
   "video": VideoSchema | undefined,
   "audio": AudioSchema | undefined,
   "text": TextSchema | undefined,
+  "thumbnail": ThumbnailSchema | undefined,
   "json": JsonTracks | undefined,
   "binary": BinaryTracks | undefined,
   "sync": TimelineSchema | undefined,
@@ -119,7 +122,7 @@ Dynamic data belongs in separate tracks ({{data}}), keeping catalog updates rare
 
 ## Version {#catalog-version}
 `version` is the oldest draft number of this specification that reads the enclosing object correctly (defaulting to `3` when absent).
-Both the root catalog and every map entry (audio, video, or text rendition, data track, or include) MAY carry `version`.
+Both the root catalog and every map entry (rendition, data track, or include) MAY carry `version`.
 
 - Consumers MUST ignore unknown fields.
 - Consumers MUST refuse any `version` that is not a non-negative integer, and MUST refuse a catalog whose root `version` exceeds the draft they implement (SHOULD prompt to upgrade).
@@ -139,7 +142,8 @@ A track name always refers to the same content. The following fields determine a
 
 - Video uses `codec`, `description`, `container`, `displayAspectWidth`, `displayAspectHeight`, and `interlaced`.
 - Audio uses `codec`, `description`, `container`, `sampleRate`, and `numberOfChannels`.
-- Text uses `format` and `container`.
+- Text uses `format`, `container`, and `channel`.
+- Thumbnails use `mime`, `width`, and `height`.
 
 Publishers MUST NOT change these fields for an existing track name, and MUST NOT reuse a removed track name with a different identity; identity changes require a new track name (optionally keeping the rendition ID via `track`) or a new broadcast Identity {{moql}}.
 Consumers MAY configure a decoder, demuxer, or cue parser once per track from the catalog.
@@ -147,17 +151,20 @@ Consumers MAY configure a decoder, demuxer, or cue parser once per track from th
 All other rendition fields (`codedWidth`, `codedHeight`, `bitrate`, `framerate`, `enabled`, `preference`, `color`, `projection`, `stereo`, `layout`, `jitter`, `delay`) and video `display`/`rotation`/`flip` are live state and MAY update in place within their own rules (picture size changes require a keyframe and no out-of-band parameter sets in `description`, within the declared `codec` profile/level).
 
 ## Malformed Renditions {#malformed}
-A consumer MUST refuse a catalog if any `renditions` value is not an object, or if any audio or video rendition it does not skip for its `version` ({{catalog-version}}) is not an object or has a defined field with the wrong type or out of range (unknown fields never make a rendition malformed).
+A consumer MUST refuse a catalog if any `renditions`, `tracks`, or `include` value is not an object, or if any entry it does not skip for its `version` ({{catalog-version}}) is not an object or has a defined field with the wrong type or out of range (unknown fields never make an entry malformed).
 
 Integer ranges:
-- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, `sampleRate`, `numberOfChannels`: `1..=2^32-1`.
-- `bitrate`, `jitter`, `warmup`, `delay`: `0..=2^53-1`.
+- `codedWidth`, `codedHeight`, `displayAspectWidth`, `displayAspectHeight`, thumbnail `width` and `height`, `sampleRate`, `numberOfChannels`, `sync.clock.timescale`: `1..=2^32-1`.
+- `display.width`, `display.height`: `0..=2^32-1`.
+- `sync.interval`: `1..=2^53-1`.
+- `bitrate`, `jitter`, `warmup`, `delay`, `sync.clock.wall`: `0..=2^53-1`.
+- `color.primaries`, `color.transfer`, `color.matrix`: `0..=255`; `color.contentLight.maxCll`, `maxFall`: `0..=65535`.
 
 A `codec` starting with a known prefix below MUST match its parameter syntax (unsigned decimal/hex digits) or the rendition is malformed; any other string is an unrecognized codec, not malformed:
 
 - `avc1.` or `avc3.`: exactly 6 hex digits.
 - `hvc1.` or `hev1.`: ISO/IEC 14496-15 fields: optional profile space (`A`-`C`) + decimal profile, up to 32-bit hex compatibility flags, `L`/`H` + decimal level, up to 6 hex constraint bytes (one trailing empty field tolerated).
-- `vp09.`: 3 or 8 two-digit decimal fields.
+- `vp09.`: 3 or 8 two-digit decimal fields. The eighth field, when present, MUST be `00` or `01`.
 - `av01.`: profile `0`–`2`, 2-digit level + tier `M`/`H`, 2-digit bit depth, and optionally all of monochrome, chroma, colour, and range fields.
 - `mp4a.40.`: decimal object type `0`–`255`.
 
@@ -184,7 +191,9 @@ The value is a relative path spelled per {{moql}} (no leading, trailing, or doub
 
 Publishers MUST NOT emit absolute paths or references escaping above the consumer's authorized root; consumers MUST reject any catalog containing one.
 
-An MSF {{moqmsf}} gateway maps the resolved path to absolute `namespace` (and derives a relative `broadcast` on import, treating an absent `namespace` or one matching the catalog path's trailing segments as the catalog broadcast itself).
+An MSF {{moqmsf}} gateway maps the resolved path to an absolute `namespace` and derives a relative `broadcast` on import.
+An absent `namespace`, an exact match, or a namespace ending in the entire nonempty catalog path on segment boundaries names the catalog broadcast.
+The gateway resolves all other namespaces from its connection root, so importing `composition` from `composition/composition` yields `.`.
 A gateway MUST preserve the namespace/track pair or refuse the rendition, never substituting the catalog broadcast for an unrepresentable reference.
 
 Within one Identity {{moql}} of the catalog broadcast, a consumer reads each referenced path from the first broadcast resolved there (keeping catalog and renditions aligned across replacements), or MAY follow that path's announcements, restarting the rendition on each Identity that serves it.
@@ -236,6 +245,7 @@ type VideoSchema = {
 type VideoDecoderConfigExtensions = {
   "displayAspectWidth": number | undefined,
   "displayAspectHeight": number | undefined,
+  "framerate": number | undefined,
   "preference": number | undefined,
   "reorder": number | undefined,
   "color": Color | undefined,
@@ -249,8 +259,9 @@ Each rendition extends {{webcodecs}} `VideoDecoderConfig` with {{common}} and `V
 
 - `display`: target render size in pixels (separate from decoder identity).
 - `displayAspectWidth` / `displayAspectHeight`: whole-picture display aspect ratio (not sample aspect ratio; omitted for square pixels). Both MUST appear together; a lone one MUST be ignored.
+- `framerate`: maximum frames per second, a non-negative number that MAY be fractional. Zero or absence means unknown.
 - `preference`: signed 32-bit integer (default `0`; write only when non-zero). Automatic selection MUST choose among enabled, decodable renditions with the highest `preference` before applying local criteria.
-- `reorder`: maximum decode-to-presentation reorder depth (`0`–`255`, matching H.264 `max_num_reorder_frames` / HEVC `sps_max_num_reorder_pics`; `0` means decode order equals presentation order; omit if unknown). Immutable once declared. Publishers MUST NOT exceed it; consumers authoring decode times derive the `n`-th frame's DTS from the group's `(n - reorder)`-th earliest PTS (with the first `reorder` frames placed just before the earliest PTS), MUST refuse deeper reordering, and SHOULD refuse values impossible for the codec/level.
+- `reorder`: maximum decode-to-presentation reorder depth (`0`–`255`, matching H.264 `max_num_reorder_frames` / HEVC `sps_max_num_reorder_pics`; `0` means decode order equals presentation order; omit if unknown). Immutable once declared. Publishers MUST NOT exceed it; consumers authoring decode times derive the `n`-th frame's DTS from the group's `(n - reorder)`-th earliest PTS (with the first `reorder` frames placed before the earliest PTS and after the previous group's last DTS), MUST refuse deeper reordering, and SHOULD refuse values impossible for the codec/level.
 - `color`: decoded pixel signaling (not part of track identity; omit unspecified fields, preferring elementary-stream values over container values):
   ~~~
   type Color = {
@@ -304,6 +315,7 @@ type AudioSchema = {
 }
 
 type AudioDecoderConfigExtensions = {
+  "lang": string | undefined,
   "layout": string | undefined,
   "warmup": number | undefined,
 }
@@ -312,8 +324,10 @@ type AudioDecoderConfigExtensions = {
 Each rendition extends {{webcodecs}} `AudioDecoderConfig` with {{common}} and `AudioDecoderConfigExtensions`.
 `sampleRate` and `numberOfChannels` describe decoded output (for HE-AAC, the SBR rate and 2 channels under parametric stereo).
 
+- `lang`: BCP-47 {{!RFC5646}} language tag, if known. MSF {{moqmsf}} conversion preserves it and assigns separate alternate groups to different audio languages.
 - `layout`: decoded channel layout (not part of track identity; absent = codec default; unrecognized MUST be treated as absent). `"ambisonic"` selects full-sphere AmbiX (ACN order, SN3D normalization) of order `N` where `numberOfChannels == (N+1)^2 >= 4` (otherwise malformed).
 - Opus timestamps include OpusHead pre-skip: consumers present decoded samples earlier by `pre_skip` at 48 kHz so the first kept sample plays at the first frame's timestamp.
+- An AAC frame's timestamp is the presentation time of its first decoded sample, encoder priming included: a publisher stamps frames earlier by its encoder's priming, so the priming lands before the first source sample, and consumers present decoded output at the frame timestamp without trimming.
 
 ### warmup {#field-warmup}
 Integer pre-roll in milliseconds (rounded up; absent or `0` = none) after a group start before decoded output is presentable without the previous group (e.g., `80` for Opus).
@@ -331,9 +345,10 @@ type TextSchema = {
 }
 
 type TextConfig = {
-  "format": "vtt" | "ttml" | "utf8" | "transcript" | string,
+  "format": "vtt" | "ttml" | "utf8" | "transcript" | "cea608" | string,
   "role": "subtitle" | "caption" | string | undefined,
   "lang": string | undefined,
+  "channel": string | undefined,
   // plus CommonExtensions except bitrate and enabled
 }
 ~~~
@@ -343,11 +358,13 @@ type TextConfig = {
   - `ttml`: complete W3C IMSC1 TTML document in the `media` time base clipped to the frame; `body` begin MUST match the frame timestamp and `body` end bounds presentation.
   - `utf8`: raw UTF-8 cue displayed from its frame timestamp until the next cue (empty payload clears).
   - `transcript`: one UTF-8 JSON segment revision per frame ({{transcript}}).
+  - `cea608`: one or more raw CEA-608 {{cea608}} byte pairs of the channel `channel` names, odd parity preserved and padding pairs omitted, stamped at the carrying access unit's presentation time. A group ends at the source video's next keyframe and starts at its first pair, so it need not start on a keyframe; decoding is stateful across groups (a pop-on caption loaded in one group may display in the next), so a consumer joining at a later group may miss a caption loaded earlier, and resets its decoder on a track switch, group gap, or discontinuity.
 - `role`: `"subtitle"` (default) or `"caption"`. Unrecognized values MUST NOT be rejected: treat as `"subtitle"` while preserving verbatim on republish.
 - `lang`: BCP-47 {{!RFC5646}} language tag (disambiguate duplicates with `label`).
+- `channel`: the in-band caption channel carried (`CC1` to `CC4` for `cea608`); `label` stays display-only. Unrecognized values MUST be preserved verbatim on republish.
 
-Each frame's container timestamp is the authoritative cue start time; every frame is self-contained, so groups MAY hold multiple frames.
-An MSF {{moqmsf}} gateway MUST map `codec` <-> `format` and preserve `role`, `lang`, `label`, packaging, and timing, refusing unrepresentable text packaging or missing codecs rather than guessing or dropping tracks.
+Each frame's container timestamp is the authoritative cue start time; every frame except `cea608` is self-contained, so groups MAY hold multiple frames.
+An MSF {{moqmsf}} gateway MUST map `codec` <-> `format` and preserve `role`, `lang`, `label`, packaging, and timing. A text track in a packaging no `container` represents (such as `eventtimeline`) becomes a rendition whose `container` `kind` is that packaging and whose `format` is its `codec`, else that packaging, which consumers ignore, rather than being refused or dropped; a missing codec refuses the catalog only for a packaging a `container` represents.
 
 ### Transcript {#transcript}
 
@@ -367,12 +384,36 @@ Each frame replaces the preceding revision of the same segment in that group. A 
 ~~~
 
 The required members are a nonnegative integer segment `id`, boolean `final`, string `text`, and `start` and `end` in nonnegative seconds on the source broadcast clock. No word or segment ends before its start. The frame timestamp carries `start`.
-A player displaying live captions compares each revision's end with the shared playhead, including on a join. A revision that has ended within the transcription lag can display for its own duration from arrival. Older revisions are history. The rendition's `delay`, when available, supplies the lag in milliseconds. Without it, watch allows three seconds.
+A player displaying live captions compares each revision's end with the shared playhead, including on a join. A revision that has ended within the transcription lag can display for its own duration from arrival. Older revisions are history. The rendition's `delay`, when available, supplies the lag in milliseconds. Without it, consumers SHOULD allow 3 seconds.
 
 Optional members are a BCP-47 `lang`, nonnegative integer `speaker` local to this recognition session, `words`, and `entities`.
 Each word has `text`, `start` and `end`, and MAY have a `speaker` and a `confidence` from zero to one.
 Each entity has string `label` and `value`, a `words` object, and optional `confidence` in the same range.
 An entity's `words.start` and `words.end` are integer word indices, not seconds. Readers MUST refuse a revision with entities unless it is final, words are present, and every entity satisfies `0 <= words.start < words.end <= n`, where `n` is the segment's word count.
+
+## Thumbnails {#thumbnail}
+
+~~~
+type ThumbnailSchema = {
+  "renditions": Map<RenditionId, {
+    "version": number | undefined,
+    "broadcast": string | undefined,
+    "track": string | undefined,
+    "mime": string,
+    "width": number,
+    "height": number,
+  }>,
+}
+~~~
+
+Each rendition names a timed track ({{field-broadcast}}, {{field-track}}) of still images of the broadcast.
+Each group MUST contain exactly one frame holding a complete image of the stated media type (`mime`, e.g., `image/png` or `image/jpeg`) and pixel dimensions, without a container prefix.
+Consumers ignore renditions they cannot decode.
+
+The group starts at the sampling time on the broadcast clock ({{clock}}), advanced by one track tick past the preceding start if necessary.
+For an on-demand track, a publisher advertises a refresh interval {{moql}} and samples the latest available picture when a request becomes due, even when the picture has not changed.
+The first live join requests the first image immediately. Subsequent requests within the interval coalesce.
+A relay can answer with an image already in flight. A consumer needing an image sampled after a particular event MUST check the timestamp.
 
 ## Data Tracks {#data}
 Non-media application tracks are split by payload encoding into `json` (UTF-8 JSON values) and `binary` (opaque bytes):
@@ -425,12 +466,11 @@ type TimelineSchema = {
 ~~~
 
 ### Clock {#clock}
-Maps the broadcast's shared PTS timeline to wall-clock time: `wall` is the wall time of PTS `0` in `timescale` units (default `1000000`, microseconds; `0` is invalid) since the MoQ epoch `2020-01-01T00:00:00Z`.
-`wall` MUST be a JSON-safe integer.
+Maps the broadcast's shared PTS timeline to wall-clock time: `wall` (`0..=2^53-1`) is the wall time of PTS `0` in `timescale` units (`1..=2^32-1`, default `1000000`, microseconds) since the MoQ epoch `2020-01-01T00:00:00Z`.
 The mapping is fixed for the broadcast's lifetime (unaffected by discontinuities or system clock adjustments).
 
 ### Interval {#sync-interval}
-Promises that every audio and video track starts a group at least every `interval` milliseconds (rounded up; `0` is invalid) outside pauses.
+Promises that every audio and video track starts a group at least every `interval` milliseconds (`1..=2^53-1`, rounded up) outside pauses.
 Fixed for the broadcast's lifetime so HLS/DASH edges derive an identical segment grid ({{hls}}); occasional overruns are tolerated.
 
 ## Includes {#include}
@@ -484,6 +524,8 @@ Rules:
 
 
 # Container {#container}
+These rules apply to container-framed tracks. Thumbnails ({{thumbnail}}) and application data ({{data}}) have their own group and frame layouts.
+
 ~~~
 type Container =
   { "kind": "legacy" } |
@@ -496,7 +538,7 @@ type Container =
 Consumers MUST ignore renditions with unrecognized `kind`; a missing string `kind` or missing required fields for a recognized `kind` is malformed ({{malformed}}).
 
 ## Group Rules
-- Every media group starts with a keyframe followed by zero or more frames decoding from earlier frames in the same group (codecs without delta frames, e.g., audio/text, MAY place multiple keyframes in a group).
+- Every media group starts with a keyframe followed by zero or more frames decoding from earlier frames in the same group (codecs without delta frames, e.g., audio/text, MAY place multiple keyframes in a group). `cea608` text is the exception: its decoder state carries across groups (see Text).
 - Empty groups (zero objects) are permitted and mean nothing.
 
 ## Discontinuities
@@ -514,9 +556,9 @@ Consumers MUST ignore renditions with unrecognized `kind`; a missing string `kin
 Default when `container` is absent.
 Each frame is a timestamp in microseconds, encoded as a QUIC variable-length integer ({{!RFC9000, Section 16}}), followed by the codec payload.
 That prefix is the frame's presentation time; consumers MUST read it rather than the transport timestamp.
-A Group's transport timestamps never decrease ({{moql}}), so a publisher stamps each frame's transport timestamp with the newest presentation time so far in its Group: a B-frame rides at the frame before it, and a Group starts at its keyframe's presentation time.
+A Group's transport timestamps never decrease ({{moql}}), so a publisher stamps each frame's transport timestamp with the newest presentation time so far in its Group: a B-frame rides at the frame before it, and a Group starts at its first frame's presentation time (its keyframe's, except on `cea608` tracks, whose groups need not start on a keyframe).
 
-- **Video**: an empty codec payload marks the exclusive presentation end of the preceding frame (SHOULD end each group when known; MAY estimate from cadence, never from batching/reorder delay; omit for reordered video if the preceding decode-order frame's end is unknown). Consumers skip it and MUST NOT pass it to a decoder. H.264 without `description` is Annex B; with `description`, AVCC.
+- **Video**: on timed tracks, publishers SHOULD declare the group end in `GROUP_END` when known and MAY estimate it from cadence, never from batching delay. It bounds the last picture in presentation order, which may differ from the last frame in decode order. Consumers MUST skip a legacy empty codec payload after a picture and use its timestamp as that picture's exclusive end. H.264 without `description` is Annex B; with `description`, AVCC.
 - **Audio**: an empty codec payload marks the exclusive source-media endpoint for terminal trimming, placed *before* any codec drain packets in the same group; consumers decode drain packets and discard samples at or after the endpoint until a later group. AAC (`mp4a.40.*`) without `description` is one ADTS frame per payload; with AudioSpecificConfig in `description`, one raw AAC access unit.
 - **Text**: cue bytes in the declared `format`.
 - **Data**: empty payloads are data, without endpoint semantics.
@@ -566,10 +608,10 @@ Compression is signaled by the transport, not the catalog or track name; session
 
 
 # HLS and DASH {#hls}
-An edge serves a broadcast as HLS/DASH using a fixed segment grid derived solely from `sync.interval` ({{sync-interval}}); broadcasts without `sync.interval` are not served.
+An edge serves a broadcast as HLS/DASH using a fixed segment grid derived solely from `sync.interval` ({{sync-interval}}); broadcasts without `sync.interval` are not served, and `cts` renditions are excluded because their group starts are decode times rather than presentation times.
 
 - **Segment length**: smallest whole multiple of `sync.interval` that is at least 1 second. Grid lines fall at every multiple of segment length in PTS time.
-- **Placement**: each group spans `[group_start, next_group_start)` (or first frame timestamp if untimed) and belongs to the segment of the first grid line it contains, or if it contains none, the line it starts after. Segments hold whole groups and share numbering across all renditions. A segment starts at its first group's start, or at its grid line when that group starts after it; a gap starts at its line; each lasts until the next segment starts. HLS addresses segments by segment number (media sequence and URL), DASH by `$Time$`.
+- **Placement**: each group spans `[group_start, next_group_start)` (or first frame timestamp if untimed). A group starting within `segment_length / 16` after a grid line belongs to that line's segment; otherwise it belongs to the first grid line it contains, or if it contains none, the line it starts after. Segments hold whole groups and share numbering across all renditions. A segment starts at its first group's start, or at its grid line when that group starts after it; a gap starts at its line; each lasts until the next segment starts. HLS addresses segments by segment number (media sequence and URL), DASH by `$Time$`.
 - **Gaps & overruns**: a grid line where no group starts a segment is emitted as HLS `EXT-X-GAP` and omitted from DASH `SegmentTimeline`. Overrunning groups stay at their first line; surrounding duration policy is up to the edge.
 - **Durations & listing**: `EXT-X-TARGETDURATION` is `ceil(2 * segment_length / 1000)` seconds (where `segment_length` is in milliseconds). A segment is listed once a later segment starts and, where the edge learns where groups end, its last group has ended, or once the track ends (joining mid-segment waits for the next segment start), so its duration and its media agree on where its content ends. Backwards timestamps start a per-rendition discontinuity (`EXT-X-PROGRAM-DATE-TIME` resynchronizes across renditions).
 
@@ -607,8 +649,14 @@ This document has no IANA actions.
 ## moq-hang-04
 {:numbered="false"}
 
+- Defined the range of video `framerate` and the meaning of zero.
+- Added the optional `thumbnail` section for still image renditions ({{thumbnail}}).
+- Restricted the VP9 full-range flag to `00` or `01`.
+- Added optional audio rendition `lang` and grouped MSF audio alternatives by language.
+- An AAC frame's timestamp includes encoder priming: publishers stamp frames earlier by the priming, which an AudioSpecificConfig cannot declare.
 - Added `transport.sentBytes` and `transport.uptime`.
 - `transport.rate` follows the direction of the reported media: a publisher's send estimate, a viewer's receive estimate.
+- Added the `cea608` text `format` and the text `channel` field, which is part of a text track's identity.
 - A Group's transport timestamps never decrease: a `legacy` or `loc` publisher stamps a reordered frame at the newest presentation time so far in its Group while its prefix keeps its own.
 - An HLS or DASH edge places a group on the segment grid by its start rather than its first frame's timestamp, and a hole between groups whose skipped starts the publisher declared is no playhead event.
 - A reader refuses a JSON frame in which an object repeats a member name.
@@ -626,11 +674,14 @@ This document has no IANA actions.
 - Added an optional `track` field to video, audio, text, `json`, and `binary` entries naming the track in its broadcast; the entry's key is its ID and names the track when `track` is absent. A consumer MUST reject a catalog using one ID for both a video and an audio rendition.
 - A `broadcast` reference and an echo `path` are spelled like a path: one with an empty segment or a lone `\` refuses the catalog instead of collapsing.
 - Specified conversion between relative broadcast references and MSF track namespaces without changing track identity.
+- MSF import resolves shorter namespaces from the connection root even when they match the end of the catalog path.
 - Fixed a track's identity for its name ({{identity}}), including `format` and `container` for text renditions. Other fields update in place within their own rules.
 - A malformed audio or video rendition ({{malformed}}) refuses the catalog.
 - Added the `transcript` text format ({{transcript}}).
+- MSF text tracks in a packaging no `container` represents convert to an unrecognized `container` `kind` instead of refusing the catalog.
 - Defined `bitrate`, `jitter`, `delay`, `enabled` (replacing `stalled`), video `preference`, `reorder`, `displayAspectWidth`/`displayAspectHeight`, `color`, `projection`, `stereo`, `interlaced`, audio `layout`, `warmup`, Opus pre-skip, ADTS vs raw AAC, `ttml` framing, and MSF text conversion.
 - Added optional `bitrate`, `jitter`, and `delay` fields to `json` and `binary` track entries.
+- Video groups use `GROUP_END` instead of a trailing empty codec payload to time the last picture.
 - Replaced the live-edge floor with non-overlapping group spans and open-GOP continuation rules.
 - A data track marks a discontinuity with a group of one object with no bytes; an object with no bytes on an audio or video track (outside `raw`), or sharing its group, is malformed.
 - Timed CMAF samples from the frame timestamp; `tfdt` is relative within the fragment.

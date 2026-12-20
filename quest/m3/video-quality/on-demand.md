@@ -24,7 +24,7 @@ Where rate control starts cold today:
 - A color-space change reopens the encoder.
 - moq-video's own capture publisher also starts its encoder on demand.
 
-Scenarios, each a transcode row in the [harness](/quest/m3/video-quality/harness.md):
+Scenarios, each a transcode row in the [harness](/test/video-quality/README.md):
 
 - Steady live rung from the first frame, as the baseline.
 - Subscribe mid-clip, unsubscribe, resubscribe.
@@ -43,6 +43,3 @@ Fix candidates, to be chosen by the measurements:
 
 Public API: none expected. Wire: none.
 
-## Required
-
-- [Harness](/quest/m3/video-quality/harness.md) - the scorer and pop metric

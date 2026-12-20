@@ -1,5 +1,46 @@
 [
 	{
+		"name": "thumbnail alternatives, unknown format and newer entry",
+		"catalog": {
+			"thumbnail": {
+				"renditions": {
+					"full": { "mime": "image/png", "width": 1920, "height": 1080 },
+					"small": { "mime": "image/jpeg", "width": 160, "height": 90 },
+					"other": { "mime": "image/example", "width": 1, "height": 1 },
+					"next": { "version": 5 }
+				}
+			}
+		},
+		"thumbnail": ["full", "other", "small"],
+		"skipped": { "thumbnail": { "next": 5 } }
+	},
+	{
+		"name": "thumbnail without a MIME type",
+		"catalog": { "thumbnail": { "renditions": { "still": { "width": 1, "height": 1 } } } },
+		"refused": true
+	},
+	{
+		"name": "thumbnail with zero height",
+		"catalog": { "thumbnail": { "renditions": { "still": { "mime": "image/png", "width": 1, "height": 0 } } } },
+		"refused": true
+	},
+	{
+		"name": "thumbnail with oversized width",
+		"catalog": {
+			"thumbnail": { "renditions": { "still": { "mime": "image/png", "width": 4294967296, "height": 1 } } }
+		},
+		"refused": true
+	},
+	{
+		"name": "thumbnail with a null reference",
+		"catalog": {
+			"thumbnail": {
+				"renditions": { "still": { "broadcast": null, "mime": "image/png", "width": 1, "height": 1 } }
+			}
+		},
+		"refused": true
+	},
+	{
 		"name": "video codec 'avc1.64001f'",
 		"catalog": {
 			"video": {
@@ -432,6 +473,32 @@
 		"video": ["ok", "probe"]
 	},
 	{
+		"name": "VP9 limited range",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "vp09.02.10.10.01.09.16.09.00"
+					}
+				}
+			}
+		},
+		"video": ["probe"]
+	},
+	{
+		"name": "VP9 invalid full range flag",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "vp09.02.10.10.01.09.16.09.02"
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
 		"name": "video codec 'vp09.0.10.8'",
 		"catalog": {
 			"video": {
@@ -838,6 +905,54 @@
 			}
 		},
 		"audio": ["ok", "probe"]
+	},
+	{
+		"name": "PCM mismatched bitrate",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"bitrate": 3071999
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "PCM empty description",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"description": ""
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "PCM bitrate overflows u64",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"probe": {
+						"codec": "pcm",
+						"sampleRate": 1073741824,
+						"numberOfChannels": 536870912,
+						"bitrate": 0
+					}
+				}
+			}
+		},
+		"refused": true
 	},
 	{
 		"name": "audio codec 'pcm'",
@@ -4677,6 +4792,20 @@
 					"probe": {
 						"codec": "avc1.64001f",
 						"interlaced": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "negative video framerate",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"framerate": -0.5
 					}
 				}
 			}

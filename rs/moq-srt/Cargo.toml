@@ -12,6 +12,10 @@ rust-version.workspace = true
 keywords = ["srt", "moq", "media", "live", "mpeg-ts"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
+[features]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = ["moq-mux/_fuzz"]
+
 # Pure library: the SRT <-> MoQ gateway. The CLI lives in `moq-cli` (the `srt`
 # subcommand); a relay can also embed `moq_srt::Server` against its own origin.
 [dependencies]
@@ -19,12 +23,17 @@ bytes = { workspace = true }
 futures = { workspace = true }
 # The media max age an ingest declares by default.
 hang = { workspace = true }
+# The SRT driver's clock and timers.
+kio = { workspace = true, features = ["runtime"] }
+# Pure-Rust sans-io SRT (no libsrt / ffmpeg), driven on tokio here. SRT carries MPEG-TS,
+# demuxed by moq-mux.
+kodecs-srt = { workspace = true }
+# The token bucket each capped connection draws its media from.
+kongest = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
-moq-net = { workspace = true }
-# Pure-Rust SRT (no libsrt / ffmpeg). SRT carries MPEG-TS, demuxed by moq-mux.
-# srt-protocol supplies the per-connection key settings srt-tokio does not re-export.
-srt-protocol = "0.4"
-srt-tokio = "0.4"
+moq-net = { workspace = true, features = ["async"] }
+# The OS-seeded RNG kodecs-srt draws socket ids, sequence numbers, and keys from.
+rand = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
@@ -32,9 +41,16 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
-kio = { path = "../kio", features = ["runtime"] }
+# The fuzz tests replay each target under its heap bound.
+moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 tracing-subscriber = { workspace = true }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

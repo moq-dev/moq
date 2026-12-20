@@ -3,11 +3,12 @@ set -euo pipefail
 
 # Stage the Go modules from THIS checkout: build moq-ffi for the host, run
 # uniffi-bindgen-go, and assemble the ffi + wrapper modules with the wrapper
-# wired to the local ffi by a `replace`.
+# wired to the local ffi and its lib modules by `replace`s.
 #
 # Progress goes to stderr. stdout is exactly two lines, the staged ffi module
 # directory then the staged wrapper module directory, so a caller can `replace`
-# its own module against them and build Go code against these bindings.
+# its own module against them (and the ffi's lib/<goos>_<goarch> modules) and
+# build Go code against these bindings.
 #
 # Usage:
 #   sh/go/stage.sh [--output DIR]
@@ -62,6 +63,15 @@ command -v uniffi-bindgen-go >/dev/null 2>&1 || {
 }
 
 HOST_TARGET=$(rustc -vV | awk '/^host:/ {print $2}')
+# Reject unsupported hosts before building, so a failed staging run cannot
+# leave a large partial build behind.
+case "$HOST_TARGET" in
+    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin | x86_64-pc-windows-msvc | x86_64-pc-windows-gnu) ;;
+    *)
+        echo "go stage: unsupported host target $HOST_TARGET" >&2
+        exit 1
+        ;;
+esac
 # Debug by default. This is a compile-and-test gate, not a benchmark, and a
 # release build of moq-ffi shares no artifacts with the debug ones `just ci` already produces, so it was a third full compile of the
 # dependency tree (~5 min of CI on its own, plus a whole target/release tree on
@@ -74,28 +84,54 @@ PROFILE="${MOQ_FFI_PROFILE:-debug}"
 CARGO_PROFILE=()
 [[ "$PROFILE" == "release" ]] && CARGO_PROFILE=(--release)
 
-echo "go stage: building moq-ffi for $HOST_TARGET..." >&2
+BUILD_TARGET="$HOST_TARGET"
+[[ "$HOST_TARGET" == "x86_64-pc-windows-msvc" ]] && BUILD_TARGET=x86_64-pc-windows-gnu
+echo "go stage: building moq-ffi for $BUILD_TARGET..." >&2
 # The shared default build (.cargo/config.toml), whose `openh264` the tests rely on.
 # Cargo resolves the alias, and a relative CARGO_TARGET_DIR, from the working
 # directory, so the build and the metadata below both run in the workspace.
 cd "$WORKSPACE_DIR"
-cargo build-ffi ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} >&2
+BUILD_ARGS=()
+[[ "$BUILD_TARGET" != "$HOST_TARGET" ]] && BUILD_ARGS+=(--target "$BUILD_TARGET")
+if [[ "$BUILD_TARGET" != "$HOST_TARGET" ]] && command -v rustup >/dev/null 2>&1; then
+    rustup target add "$BUILD_TARGET"
+fi
+if [[ "$BUILD_TARGET" == "x86_64-pc-windows-gnu" ]]; then
+    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+        MINGW_CC=x86_64-w64-mingw32-gcc
+    elif [[ "$HOST_TARGET" == *-windows-* ]] && command -v gcc >/dev/null 2>&1; then
+        MINGW_CC=gcc
+    else
+        echo "go stage: x86_64-pc-windows-gnu needs a MinGW gcc linker" >&2
+        exit 1
+    fi
+    export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$MINGW_CC"
+    export CC_x86_64_pc_windows_gnu="$MINGW_CC"
+    export CXX_x86_64_pc_windows_gnu="${MINGW_CC/gcc/g++}"
+fi
+cargo build-ffi ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} >&2
 
 TARGET_BASE=$(cargo metadata --format-version 1 --manifest-path "$WORKSPACE_DIR/Cargo.toml" --no-deps |
     sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+ARTIFACT_DIR="$TARGET_BASE/$PROFILE"
+[[ "$BUILD_TARGET" == "$HOST_TARGET" ]] || ARTIFACT_DIR="$TARGET_BASE/$BUILD_TARGET/$PROFILE"
 
-case "$HOST_TARGET" in
+case "$BUILD_TARGET" in
     *-apple-*)
-        CDYLIB="$TARGET_BASE/$PROFILE/libmoq_ffi.dylib"
-        STATICLIB="$TARGET_BASE/$PROFILE/libmoq_ffi.a"
+        CDYLIB="$ARTIFACT_DIR/libmoq_ffi.dylib"
+        STATICLIB="$ARTIFACT_DIR/libmoq_ffi.a"
+        ;;
+    x86_64-pc-windows-gnu)
+        CDYLIB="$ARTIFACT_DIR/moq_ffi.dll"
+        STATICLIB="$ARTIFACT_DIR/libmoq_ffi.a"
         ;;
     *-windows-*)
-        CDYLIB="$TARGET_BASE/$PROFILE/moq_ffi.dll"
-        STATICLIB="$TARGET_BASE/$PROFILE/moq_ffi.lib"
+        CDYLIB="$ARTIFACT_DIR/moq_ffi.dll"
+        STATICLIB="$ARTIFACT_DIR/moq_ffi.lib"
         ;;
     *)
-        CDYLIB="$TARGET_BASE/$PROFILE/libmoq_ffi.so"
-        STATICLIB="$TARGET_BASE/$PROFILE/libmoq_ffi.a"
+        CDYLIB="$ARTIFACT_DIR/libmoq_ffi.so"
+        STATICLIB="$ARTIFACT_DIR/libmoq_ffi.a"
         ;;
 esac
 
@@ -108,17 +144,7 @@ esac
     exit 1
 }
 
-# Reject unsupported hosts up front; package-ffi.sh derives the cgo
-# subdir name from the cargo target via its own mapping.
-case "$HOST_TARGET" in
-    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | aarch64-apple-darwin | x86_64-pc-windows-msvc) ;;
-    *)
-        echo "go stage: unsupported host target $HOST_TARGET" >&2
-        exit 1
-        ;;
-esac
-
-STAGE_LIBS="$STAGE_PARENT/go-libs/$HOST_TARGET"
+STAGE_LIBS="$STAGE_PARENT/go-libs/$BUILD_TARGET"
 STAGE_BINDINGS="$STAGE_PARENT/go-bindings"
 STAGE_FFI="$STAGE_PARENT/go-ffi-pkg"
 STAGE_WRAPPER="$STAGE_PARENT/go-wrapper-pkg"
@@ -138,19 +164,13 @@ if [[ -d "$STAGE_BINDINGS/uniffi/moq" && ! -d "$STAGE_BINDINGS/moq" ]]; then
 fi
 
 echo "go stage: assembling ffi module..." >&2
-# --skip-size-check because the lib above is a plain host build, unrelated to
-# what the mirror publishes. It is a debug build by default now, so it carries
-# full line-table debug info and measured 619 MiB against a 100 MiB limit; even
-# at MOQ_FFI_PROFILE=release this staging path is for local checks, not
-# publication. The release packager enforces the limit on shipped artifacts.
 bash "$SCRIPT_DIR/package-ffi.sh" \
     --version "0.0.0-dev" \
     --source-dir "$GO_DIR/ffi" \
     --lib-dir "$STAGE_PARENT/go-libs" \
     --bindings-dir "$STAGE_BINDINGS" \
     --output "$STAGE_FFI" \
-    --no-archive \
-    --skip-size-check >&2
+    --no-archive >&2
 FFI_PKG="$STAGE_FFI/moq-ffi-0.0.0-dev-go"
 
 echo "go stage: staging wrapper module..." >&2
@@ -167,9 +187,14 @@ bash "$SCRIPT_DIR/package-wrapper.sh" \
     --skip-tidy \
     --no-archive >&2
 WRAPPER_PKG="$STAGE_WRAPPER/moq-go-${WRAPPER_LINE}-wrapper"
-(
-    cd "$WRAPPER_PKG"
-    go mod edit -replace="moq.dev/moq-ffi=$FFI_PKG"
-)
+# The ffi requires every platform's lib module, so each gets a replace in both
+# staged modules (sh/go/audit.sh loads the ffi module on its own). Only the
+# host's holds an archive, and build tags keep the others out of the build.
+LIB_REPLACES=()
+for lib in "$FFI_PKG"/lib/*/; do
+    LIB_REPLACES+=(-replace="moq.dev/moq-ffi/lib/$(basename "$lib")=${lib%/}")
+done
+(cd "$FFI_PKG" && go mod edit "${LIB_REPLACES[@]}")
+(cd "$WRAPPER_PKG" && go mod edit -replace="moq.dev/moq-ffi=$FFI_PKG" "${LIB_REPLACES[@]}")
 
 printf '%s\n%s\n' "$FFI_PKG" "$WRAPPER_PKG"

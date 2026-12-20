@@ -44,7 +44,8 @@ const MOVED: Record<string, string> = {
 	"/lib/swift/moq": "/lib/swift/",
 	"/lib/go/moq": "/lib/go/",
 	"/lib/go/moq-ffi": "/lib/go/",
-	"/lib/dart/moq": "/lib/dart/",
+	"/lib/dart": "/lib/",
+	"/lib/dart/moq": "/lib/",
 };
 
 // Whole directories that were flattened one level.
@@ -101,23 +102,26 @@ export function prefersMarkdown(accept: string): boolean {
 
 // The Markdown twin the site builds for a page, or undefined for anything that is not a page.
 function twin(pathname: string): string | undefined {
-	// A directory's index is `dir.md`, and the home page has none.
-	if (pathname.endsWith("/")) return pathname === "/" ? undefined : `${pathname.slice(0, -1)}.md`;
+	// The error page and the Sphinx-built Python reference have no Markdown copy.
+	if (pathname === "/404" || pathname === "/404.html" || pathname.startsWith("/lib/py/api/")) return undefined;
+	if (pathname === "/") return "/index.md";
+	if (pathname.endsWith("/")) return `${pathname.slice(0, -1)}.md`;
 	const leaf = pathname.slice(pathname.lastIndexOf("/") + 1);
 	if (leaf.endsWith(".html")) return `${pathname.slice(0, -".html".length)}.md`;
 	return leaf.includes(".") ? undefined : `${pathname}.md`;
 }
 
-async function serve(request: Request, env: Env): Promise<Response> {
-	const url = new URL(request.url);
-	if (request.method === "GET" || request.method === "HEAD") {
-		const path = prefersMarkdown(request.headers.get("Accept") ?? "") && twin(url.pathname);
-		if (path) {
-			url.pathname = path;
-			const response = await env.ASSETS.fetch(new Request(url, request));
-			// Only a missing twin falls through: a 304 revalidates the Markdown the client holds.
-			if (response.status !== 404) return response;
-		}
+async function serve(request: Request, env: Env, path: string | undefined): Promise<Response> {
+	if (
+		path &&
+		(request.method === "GET" || request.method === "HEAD") &&
+		prefersMarkdown(request.headers.get("Accept") ?? "")
+	) {
+		const url = new URL(request.url);
+		url.pathname = path;
+		const response = await env.ASSETS.fetch(new Request(url, request));
+		// Only a missing twin falls through: a 304 revalidates the Markdown the client holds.
+		if (response.status !== 404) return response;
 	}
 	return env.ASSETS.fetch(request);
 }
@@ -130,10 +134,18 @@ export default {
 			url.pathname = target;
 			return Response.redirect(url.toString(), MOVED_PERMANENTLY);
 		}
-		// Every page has two representations, so a cache must key on `Accept`.
-		const served = await serve(request, env);
+		const path = twin(url.pathname);
+		const served = await serve(request, env, path);
 		const response = new Response(served.body, served);
 		response.headers.append("Vary", "Accept");
+		if (response.ok && response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() === "text/html") {
+			if (path) response.headers.append("Link", `<${path}>; rel="alternate"; type="text/markdown"`);
+			response.headers.append("Link", '</llms.txt>; rel="index"; type="text/plain"');
+			response.headers.append(
+				"Link",
+				'</.well-known/agent-skills/index.json>; rel="related"; type="application/json"',
+			);
+		}
 		return response;
 	},
 };

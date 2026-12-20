@@ -234,24 +234,32 @@ fn transport_error(conn: &mut Connection) -> TransportError {
 #[test]
 fn rejects_prohibited_frames() {
 	// PING, ACK, CRYPTO, HANDSHAKE_DONE
-	let frames: &[&[u8]] = &[&[0x01], &[0x02, 0x00, 0x00, 0x00, 0x00], &[0x06, 0x00, 0x00], &[0x1e]];
-	for frame in frames {
+	let frames: &[(&[u8], FrameType)] = &[
+		(&[0x01], FrameType::PING),
+		(&[0x02, 0x00, 0x00, 0x00, 0x00], FrameType::ACK),
+		(&[0x06, 0x00, 0x00], FrameType::CRYPTO),
+		(&[0x1e], FrameType::HANDSHAKE_DONE),
+	];
+	for &(frame, expected_ty) in frames {
 		let now = Instant::now();
 		let mut server = Connection::new(config(Version::QMux02), Side::Server, now);
 		server.handle_record(after_params(Version::QMux02, frame), now);
 		let err = transport_error(&mut server);
-		assert_eq!(err.code, TransportErrorCode::PROTOCOL_VIOLATION, "{frame:?}");
-		// The violation goes out as a CONNECTION_CLOSE after our parameters
+		assert_eq!(err.code, TransportErrorCode::FRAME_ENCODING_ERROR, "{frame:?}");
+		assert_eq!(err.frame, Some(expected_ty), "{frame:?}");
+		// The error goes out as a CONNECTION_CLOSE after our parameters
 		let record = server.transmit(now).unwrap();
 		let mut rest = record.clone();
 		assert!(matches!(
 			wire::next_frame(&mut rest).unwrap(),
 			Some(wire::Frame::TransportParameters(_))
 		));
-		assert!(matches!(
+		assert_matches::assert_matches!(
 			wire::next_frame(&mut rest).unwrap(),
-			Some(wire::Frame::Quic(frame::Frame::Close(Close::Connection(_))))
-		));
+			Some(wire::Frame::Quic(frame::Frame::Close(Close::Connection(close))))
+				if close.error_code == TransportErrorCode::FRAME_ENCODING_ERROR
+					&& close.frame_type == Some(expected_ty)
+		);
 		assert!(server.is_drained());
 	}
 }
@@ -490,6 +498,23 @@ fn reset_stream_at_delivers_the_prefix() {
 	assert_eq!(recv.received_reset(), Ok(Some(VarInt::from_u32(9))));
 	assert_eq!(recv.lease(1).unwrap_err(), recv::Error::Reset(VarInt::from_u32(9)));
 	assert_eq!(recv.received_reset(), Err(recv::Error::Closed));
+}
+
+#[test]
+fn plain_reset_at_skips_the_queued_prefix() {
+	let mut pair = Pair::new(config(Version::QMux01));
+	let id = pair.client.streams().open(Dir::Uni, send::Options::default()).unwrap();
+	let mut stream = pair.client.send_stream(id);
+	stream.write(&mut &b"header"[..]).unwrap();
+	stream.reset_at(stream.offset(), VarInt::from_u32(9)).unwrap();
+
+	let mut record = pair.client.transmit(pair.now).unwrap();
+	let Some(wire::Frame::Quic(frame::Frame::ResetStream(reset))) = wire::next_frame(&mut record).unwrap() else {
+		panic!("expected RESET_STREAM before any data");
+	};
+	assert_eq!(reset.reliable_size, None);
+	assert_eq!(reset.final_offset, VarInt::from_u32(6));
+	assert_eq!(pair.client.streams().send_streams(), 0);
 }
 
 /// On an ordered transport a RESET_STREAM_AT follows the data below its Reliable Size, or the
@@ -807,6 +832,36 @@ fn probe_every(conn: &mut Connection, interval: Duration) {
 	.unwrap();
 }
 
+/// After one overdue burst, both default RTT probes and keep-alives alone spread out.
+#[test]
+fn probes_spread_after_a_shared_stall() {
+	crate::entropy::reseed(11);
+	let interval = Duration::from_secs(1);
+	for rtt_interval in [Config::default().rtt_interval, None] {
+		let mut gaps = Vec::new();
+		for _ in 0..16 {
+			let mut pair = Pair::new(Config {
+				rtt_interval,
+				..Config::default()
+			});
+			if rtt_interval.is_none() {
+				probe_every(&mut pair.client, interval);
+			}
+			pair.advance(5 * interval);
+			pair.drive();
+			assert_eq!(pair.client.next_ping, 1);
+			let gap = pair.client.poll_timeout().unwrap() - pair.now;
+			assert!((interval * 7 / 8..=interval).contains(&gap), "{gap:?}");
+			pair.advance(gap);
+			pair.drive();
+			assert_eq!(pair.client.next_ping, 2);
+			gaps.push(gap);
+		}
+		let spread = *gaps.iter().max().unwrap() - *gaps.iter().min().unwrap();
+		assert!(spread >= interval / 16, "RTT {rtt_interval:?} bunched: {gaps:?}");
+	}
+}
+
 /// A silent peer turns stale after two probe intervals and live again on its next record, and
 /// only the idle timeout closes the session
 #[test]
@@ -843,7 +898,7 @@ fn a_silent_peer_turns_stale_then_live_and_only_idles_out() {
 		}
 	}
 	let stale_after = stale_at.expect("turned stale") - silent;
-	assert!(stale_after <= ms(2_000), "stale after {stale_after:?}");
+	assert_eq!(stale_after, ms(2_000));
 	assert_eq!(woken.wakes(), 1);
 	assert!(pair.server.poll_stale(&kio::Waiter::noop(), true).is_pending());
 
@@ -923,9 +978,13 @@ fn a_tiny_peer_idle_timeout_cant_raise_the_probe_rate() {
 		assert!(!pair.server.is_closed(), "{:?}", lost(&mut pair.server));
 		assert!(!pair.server.is_stale());
 	}
-	// 3/10 of the 1 s floor: a probe per 300 ms, not one per 300 µs.
+	// The 300 ms interval derived from the 1 s floor can fire up to an eighth early.
 	let pings = pair.server.next_ping - before;
-	assert!(pings <= 34, "{pings} pings in 10 s");
+	let min_gap = ms(300) * 7 / 8;
+	assert!(
+		u128::from(pings) <= ms(10_000).as_nanos() / min_gap.as_nanos(),
+		"{pings} pings in 10 s"
+	);
 }
 
 /// With neither side's idle timeout, and no configured interval or RTT probe, a quiet session
@@ -1218,4 +1277,35 @@ fn waits_drain_then_fail() {
 		recv.poll_lease(&accept, 1),
 		Poll::Ready(Err(recv::Error::ConnectionLost))
 	));
+}
+
+/// After MAX_DATA arrives there need be no more traffic to reclaim a dead writer's grant.
+#[test]
+fn late_writer_reclaims_idle_grant() {
+	let mut cfg = config(Version::QMux02);
+	cfg.limits.receive_window = NonZeroU64::new(1024);
+	let mut pair = Pair::new(cfg);
+	let c = &mut pair.client;
+	let first = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let late = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let bytes = [1; 1024];
+	c.send_stream(first).write(&mut &bytes[..]).unwrap();
+	let dead = Counter::new();
+	assert!(c.send_stream(first).poll_write(&dead, &mut &bytes[..]).is_pending());
+	pair.drive();
+	read_all(&mut pair.server, first);
+	pair.drive();
+	assert_eq!(dead.wakes(), 1);
+	let c = &mut pair.client;
+	let idle = c.poll_timeout();
+	let driver = Counter::new();
+	assert!(c.poll_transmit(&driver, pair.now).is_pending());
+	let writer = Counter::new();
+	assert!(c.send_stream(late).poll_write(&writer, &mut &bytes[..]).is_pending());
+	assert_eq!(driver.wakes(), 1);
+	let expiry = c.poll_timeout().unwrap();
+	assert!(idle.is_none_or(|at| expiry < at));
+	c.handle_timeout(expiry);
+	assert_eq!(writer.wakes(), 1);
+	assert_eq!(c.send_stream(late).write(&mut &bytes[..]).unwrap(), bytes.len());
 }

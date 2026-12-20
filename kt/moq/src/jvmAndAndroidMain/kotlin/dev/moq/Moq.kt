@@ -51,14 +51,21 @@ internal constructor(
         session.consume().follow(path, identity)
 
     /**
-     * Resolve one stream of the broadcast at [path] as soon as it can be served: a local broadcast
-     * at the exact path, the best announced route covering it, or a dynamic fallback on the origin.
+     * Unless pinned, a request waits for covering sessions' initial announcements. Resolve one
+     * stream of the broadcast at [path]: a local broadcast at the exact path, the best announced
+     * route covering it, or a dynamic fallback on the origin.
      *
      * Unlike [follow] this does not wait for a future announcement; it throws when neither can
      * serve the path. Pass an [identity] to refuse any other stream.
      */
     suspend fun request(path: String, identity: Identity? = null): BroadcastConsumer =
         session.consume().request(path, identity)
+
+    /**
+     * Consume a named broadcast directly over this session without waiting for prior announcements
+     * or discovery.
+     */
+    fun consumeBroadcast(path: String): BroadcastConsumer = session.consumeBroadcast(path)
 
     /**
      * The session's bandwidth allocator.
@@ -93,7 +100,8 @@ internal constructor(
      * [Tokens.set] replaces them, such as before the current ones expire: the next dial presents
      * them, and a live session with in-band AUTH presents them at once, withdrawing each replaced
      * token once its replacements are answered, even when one is refused. An empty token throws
-     * `MoqException.Config`. Suspend on [Tokens.answered] for the relay's verdict.
+     * `MoqException.Config`. Suspend on [Tokens.answered] for the relay's verdict. On moq-transport
+     * a request can use the old grant, so a replacement primary may wait until the next dial.
      */
     fun tokens(): Tokens = checkNotNull(session.tokens()) { "a client session presents tokens" }
 

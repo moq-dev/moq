@@ -38,6 +38,76 @@ impl BackendError {
 /// ppm, 3.5 cents. Twice the 1000 ppm a capture clock may be off, the bound capture already follows
 /// a device's stream clock within, so a device at that bound still has room to remove an offset.
 pub(crate) const MAX_ADJUST: f64 = 2e-3;
+pub(crate) const SINC_LEN: usize = 128;
+
+/// Converts interleaved `f32` PCM between speaker layouts and sample rates.
+///
+/// Mixes before resampling so a stereo downmix needs only two filter channels.
+/// Keep one converter across contiguous packets, including group boundaries.
+pub struct Converter {
+	channels: usize,
+	remix: Option<Remix>,
+	resampler: Option<Resampler>,
+}
+
+impl Converter {
+	/// Convert from `input_rate` Hz in `input` to `output_rate` Hz in `output`.
+	pub fn new(input_rate: u32, input: Layout, output_rate: u32, output: Layout) -> Result<Self, Error> {
+		if input_rate == 0 || output_rate == 0 {
+			return Err(Error::Unsupported("sample rates must be positive".into()));
+		}
+		let remix = (input != output).then(|| Remix::new(input, output)).transpose()?;
+		let resampler = if input_rate != output_rate {
+			// Keep at most 10 ms or one 48 kHz chunk, even for very high source rates.
+			let chunk = (input_rate as usize / 100).clamp(1, 480);
+			Some(Resampler::new(input_rate, output_rate, output.channels(), chunk)?)
+		} else {
+			None
+		};
+		Ok(Self {
+			channels: input.channels() as usize,
+			remix,
+			resampler,
+		})
+	}
+
+	/// Convert whole sample frames, borrowing unchanged input.
+	pub fn process<'a>(&mut self, samples: &'a [f32]) -> Result<std::borrow::Cow<'a, [f32]>, Error> {
+		if !samples.len().is_multiple_of(self.channels) {
+			return Err(Error::Misaligned {
+				got: samples.len(),
+				expected: samples.len().next_multiple_of(self.channels),
+			});
+		}
+		let mixed = match &self.remix {
+			Some(remix) => std::borrow::Cow::Owned(remix.process(samples)),
+			None => std::borrow::Cow::Borrowed(samples),
+		};
+		match &mut self.resampler {
+			Some(resampler) => Ok(std::borrow::Cow::Owned(resampler.process_inner(&mixed, None)?)),
+			None => Ok(mixed),
+		}
+	}
+
+	/// The filter's lookahead, excluding the variable wait for the next input chunk.
+	pub fn delay(&self) -> std::time::Duration {
+		self.resampler.as_ref().map_or(std::time::Duration::ZERO, |filter| {
+			std::time::Duration::from_secs_f64(filter.delay as f64 / f64::from(filter.output_rate))
+		})
+	}
+
+	/// Finish a continuous stream, returning its remaining samples and resetting the filter.
+	pub fn drain(&mut self) -> Result<Vec<f32>, Error> {
+		self.resampler.as_mut().map_or_else(|| Ok(Vec::new()), Resampler::drain)
+	}
+
+	/// Discard held samples and filter history after a loss.
+	pub fn reset(&mut self) {
+		if let Some(resampler) = &mut self.resampler {
+			resampler.reset();
+		}
+	}
+}
 
 /// Sample-rate converter over interleaved `f32` PCM.
 pub struct Resampler {
@@ -83,7 +153,9 @@ impl Resampler {
 			return Err(Error::Unsupported("chunk_frames must be > 0".into()));
 		}
 
-		let resampler = Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0);
+		let resampler = Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0)
+			.map(|r| Box::new(r) as _)
+			.map_err(BackendError::from);
 		Self::wrap(resampler, input_rate, output_rate, channels, chunk_frames).map_err(BackendError::into_public)
 	}
 
@@ -101,35 +173,36 @@ impl Resampler {
 				.map_err(BackendError::from),
 			// Rubato accepts `1 / max..=max`. Doubled so a ratio at either clamp, such as
 			// `1.0 - MAX_ADJUST`, stays inside after rounding.
-			false => Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0 + 2.0 * MAX_ADJUST),
+			false => Self::sinc(input_rate, output_rate, channels, chunk_frames, 1.0 + 2.0 * MAX_ADJUST)
+				.map(|r| Box::new(r) as _)
+				.map_err(BackendError::from),
 		};
 		Self::wrap(resampler, input_rate, output_rate, channels, chunk_frames).map_err(BackendError::into_public)
 	}
 
-	fn sinc(
+	pub(crate) fn sinc(
 		input_rate: u32,
 		output_rate: u32,
 		channels: u32,
 		chunk_frames: usize,
 		max_relative: f64,
-	) -> Result<Box<dyn RubatoTrait<f32> + Send>, BackendError> {
+	) -> Result<Async<f32>, rubato::ResamplerConstructionError> {
 		let params = SincInterpolationParameters {
-			sinc_len: 128,
+			sinc_len: SINC_LEN,
 			f_cutoff: Some(0.95),
 			interpolation: SincInterpolationType::Linear,
-			oversampling_factor: 128,
+			oversampling_factor: SINC_LEN,
 			window: WindowFunction::BlackmanHarris2,
 		};
 		let ratio = output_rate as f64 / input_rate as f64;
-		let resampler = Async::<f32>::new_sinc(
+		Async::<f32>::new_sinc(
 			ratio,
 			max_relative,
 			&params,
 			chunk_frames,
 			channels as usize,
 			FixedAsync::Input,
-		)?;
-		Ok(Box::new(resampler))
+		)
 	}
 
 	fn wrap(
@@ -328,6 +401,10 @@ impl Resampler {
 	/// Returns whatever the resampler can produce given the input and
 	/// the chunk size; remaining samples are buffered for the next call.
 	pub fn process(&mut self, samples: &[f32], at: moq_net::Timestamp) -> Result<Vec<f32>, Error> {
+		self.process_inner(samples, Some(at))
+	}
+
+	fn process_inner(&mut self, samples: &[f32], at: Option<moq_net::Timestamp>) -> Result<Vec<f32>, Error> {
 		if !samples.len().is_multiple_of(self.channels) {
 			return Err(Error::Misaligned {
 				got: samples.len(),
@@ -337,7 +414,7 @@ impl Resampler {
 
 		// Nothing buffered means the output resumes with these samples.
 		if self.pending.is_empty() {
-			self.held = Some(at);
+			self.held = at;
 		}
 
 		self.input_frames = self
@@ -355,7 +432,9 @@ impl Resampler {
 		// Earlier calls leave less than one chunk, so consuming any chunk also
 		// consumes all their samples. The remainder belongs to this packet.
 		// Convert its total consumed duration once to preserve fractional progress.
-		if self.pending.len() < buffered {
+		if let Some(at) = at
+			&& self.pending.len() < buffered
+		{
 			let consumed = (samples.len() - self.pending.len()) / self.channels;
 			let elapsed = moq_net::Timestamp::from_scale(consumed as u64, self.input_rate as u64)?
 				.convert(at.scale().ok_or(moq_net::TimeOverflow)?)?;
@@ -467,6 +546,21 @@ impl Remix {
 		})
 	}
 
+	/// A mix from channels feeding `input`'s speakers, in that order, into `output`,
+	/// for a codec whose channel arrangement no [`Layout`] names.
+	pub(crate) fn from_speakers(input: &[Speaker], output: Layout) -> Result<Self, Error> {
+		let to = output.speakers().ok_or_else(|| {
+			Error::Unsupported(format!(
+				"cannot mix {input:?} into {output:?} without speaker positions"
+			))
+		})?;
+		Ok(Self {
+			inputs: input.len(),
+			outputs: to.len(),
+			weights: weights(input, to),
+		})
+	}
+
 	/// Mix whole interleaved input frames into `output`, which holds as many
 	/// frames. Never allocates, so the audio thread can call it.
 	pub(crate) fn apply(&self, input: &[f32], output: &mut [f32]) {
@@ -558,6 +652,15 @@ fn weights(input: &[Speaker], output: &[Speaker]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn converter_resamples_without_a_timestamp() {
+		let mut converter = Converter::new(44_100, Layout::Stereo, 48_000, Layout::Mono).unwrap();
+		let mut samples = converter.process(&[0.5; 4410 * 2]).unwrap().into_owned();
+		samples.extend(converter.drain().unwrap());
+		assert_eq!(samples.len(), 4800);
+		assert!((samples[2400] - 0.5).abs() < 0.001);
+	}
 
 	fn remix(samples: &[f32], input: Layout, output: Layout) -> Result<Vec<f32>, Error> {
 		Ok(Remix::new(input, output)?.process(samples))

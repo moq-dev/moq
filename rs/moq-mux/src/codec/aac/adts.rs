@@ -38,6 +38,12 @@ pub enum Error {
 	/// A frame past ADTS's 13-bit frame length.
 	#[error("AAC frame of {0} bytes too large for ADTS framing")]
 	TooLarge(usize),
+	/// A protected frame whose raw data block positions don't lay out its blocks and their CRCs.
+	#[error("ADTS raw data block positions don't fit the frame")]
+	BlockPosition,
+	/// Several raw data blocks without the CRC whose position table says where each begins.
+	#[error("ADTS frame of {0} raw data blocks has no CRC to split them by")]
+	Unprotected(u8),
 }
 
 /// Bytes needed to attempt a header parse: the fixed header without a CRC.
@@ -91,14 +97,69 @@ impl Header {
 			return Err(Error::FrameLength);
 		}
 
-		Ok(Self {
+		let header = Self {
 			object_type: profile + 1,
 			sample_rate,
 			channel_config,
 			frame_len,
 			blocks,
 			header_len,
-		})
+		};
+		// The position table rides the header, so a frame whose blocks it can't lay out fails
+		// here, where a resync can still scan past it, rather than once the frame is published.
+		if blocks > 1 && header_len > MIN_HEADER_LEN && data.len() >= header_len {
+			for index in 0..blocks {
+				header.block_range(data, index)?;
+			}
+		}
+		Ok(header)
+	}
+
+	/// Whether the frame carries CRCs, and with several raw data blocks, the table locating them.
+	pub(crate) fn protected(&self) -> bool {
+		self.header_len > MIN_HEADER_LEN
+	}
+
+	/// The raw data block `index` (of [`blocks`](Self::blocks)) of the whole frame `frame`, without
+	/// the CRC that follows each block of a protected frame carrying several (ISO 13818-7 6.2.1).
+	/// An unprotected frame of several blocks says nowhere where each begins.
+	pub(crate) fn block<'a>(&self, frame: &'a [u8], index: u8) -> Result<&'a [u8], Error> {
+		if frame.len() != self.frame_len {
+			return Err(Error::PacketLength);
+		}
+		let range = self.block_range(frame, index)?;
+		Ok(&frame[range])
+	}
+
+	/// Where raw data block `index` lies in a frame whose header `data` holds whole.
+	fn block_range(&self, data: &[u8], index: u8) -> Result<std::ops::Range<usize>, Error> {
+		if index >= self.blocks {
+			return Err(Error::BlockPosition);
+		}
+		if self.blocks == 1 {
+			return Ok(self.header_len..self.frame_len);
+		}
+		if !self.protected() {
+			return Err(Error::Unprotected(self.blocks));
+		}
+		// raw_data_block_position[i] for i >= 1, measured from the first block's start.
+		let position = |i: u8| match i {
+			0 => 0,
+			i => {
+				let at = 7 + 2 * usize::from(i - 1);
+				usize::from(u16::from_be_bytes([data[at], data[at + 1]]))
+			}
+		};
+		let start = self.header_len + position(index);
+		let next = match index + 1 < self.blocks {
+			true => self.header_len + position(index + 1),
+			false => self.frame_len,
+		};
+		// Each block holds at least one byte, then its 2-byte CRC.
+		if next > self.frame_len || next < start + 3 {
+			return Err(Error::BlockPosition);
+		}
+		Ok(start..next - 2)
 	}
 	/// Borrow the payload after the header of one complete ADTS frame.
 	pub fn payload<'a>(&self, packet: &'a [u8]) -> Result<&'a [u8], Error> {
@@ -230,15 +291,62 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn protected_multi_block_frames_keep_their_position_table_in_the_header() {
-		let mut packet = write_header(2, 44_100, 1, 11).unwrap().to_vec();
+	/// A protected frame of `blocks`, each followed by its CRC, laid out by its position table.
+	fn protected(blocks: &[&[u8]]) -> Vec<u8> {
+		let table = 2 * blocks.len();
+		let body: usize = blocks.iter().map(|block| block.len() + 2).sum();
+		let mut packet = write_header(2, 44_100, 1, table + body).unwrap().to_vec();
 		packet[1] &= !1;
-		packet[6] |= 3;
-		packet.extend_from_slice(&[0; 8]);
-		packet.extend_from_slice(&[1, 2, 3]);
+		packet[6] = (packet[6] & !3) | (blocks.len() as u8 - 1);
+		let mut position = 0;
+		for block in &blocks[..blocks.len() - 1] {
+			position += block.len() + 2;
+			packet.extend_from_slice(&(position as u16).to_be_bytes());
+		}
+		packet.extend_from_slice(&[0xc0, 0xc0]); // header CRC
+		for block in blocks {
+			packet.extend_from_slice(block);
+			packet.extend_from_slice(&[0xcc, 0xcc]); // block CRC
+		}
+		packet
+	}
+
+	#[test]
+	fn protected_multi_block_frames_split_by_their_position_table() {
+		let blocks: [&[u8]; 4] = [&[1, 2, 3], &[4], &[5, 6], &[7, 8, 9, 10]];
+		let packet = protected(&blocks);
 		let header = Header::parse(&packet).unwrap();
-		assert_eq!(header.blocks, 4);
-		assert_eq!(header.payload(&packet).unwrap(), [1, 2, 3]);
+		assert_eq!((header.blocks, header.header_len), (4, 15));
+		for (index, block) in blocks.iter().enumerate() {
+			assert_eq!(header.block(&packet, index as u8).unwrap(), *block);
+		}
+		for past in [4, 9, 255] {
+			assert_eq!(header.block(&packet, past), Err(Error::BlockPosition));
+		}
+		assert_eq!(header.block(&packet[..packet.len() - 1], 0), Err(Error::PacketLength));
+	}
+
+	#[test]
+	fn block_positions_that_overrun_the_frame_fail_the_header() {
+		let mut packet = protected(&[&[1, 2, 3], &[4]]);
+		assert!(Header::parse(&packet).is_ok());
+		// The second block would start where the first does, leaving no room for its CRC.
+		packet[7..9].copy_from_slice(&[0, 0]);
+		assert_eq!(Header::parse(&packet).unwrap_err(), Error::BlockPosition);
+		// Or past the frame's end.
+		packet[7..9].copy_from_slice(&[0, 200]);
+		assert_eq!(Header::parse(&packet).unwrap_err(), Error::BlockPosition);
+		// A header cut before its table parses: the frame continues in the next PES.
+		assert!(Header::parse(&packet[..8]).is_ok());
+	}
+
+	#[test]
+	fn unprotected_multi_block_frames_cannot_be_split() {
+		let mut packet = write_header(2, 44_100, 1, 6).unwrap().to_vec();
+		packet[6] |= 1;
+		packet.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+		let header = Header::parse(&packet).unwrap();
+		assert_eq!(header.blocks, 2);
+		assert_eq!(header.block(&packet, 0), Err(Error::Unprotected(2)));
 	}
 }

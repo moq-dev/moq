@@ -41,18 +41,16 @@ find kt -type d \( -name build -o -name .gradle -o -name .kotlin \) -prune -exec
 rm -rf kt/local.properties \
     kt/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi \
     kt/moq-ffi/src/jvmMain/resources \
-    kt/moq-ffi/src/androidMain/jniLibs
+    kt/moq-ffi/src/androidMain/jniLibs \
+    kt/android-test/src/main/jniLibs
 
 # Swift: SwiftPM output plus the XCFramework and bindings sh/swift lays down.
 rm -rf swift/.build swift/.swiftpm swift/Package.resolved \
     swift/Sources/MoqFFI/Generated.swift swift/MoqFFI.xcframework
 
 # Go: the gitignored bindings, native libs, and vendoring in go/.
-rm -rf go/ffi/moq/moq.go go/ffi/moq/moq.h go/ffi/moq/lib go/ffi/go.sum \
+rm -rf go/ffi/moq/moq.go go/ffi/moq/moq.h go/ffi/go.sum \
     go/ffi/vendor go/wrapper/go.sum go/wrapper/vendor
-
-# Dart: tool state and build output.
-rm -rf dart/moq/.dart_tool dart/moq_ffi/.dart_tool dart/moq/build dart/moq_ffi/build
 
 # Rendered drafts and their reference cache.
 rm -rf drafts/draft-*.xml drafts/draft-*.txt drafts/draft-*.html drafts/.refcache

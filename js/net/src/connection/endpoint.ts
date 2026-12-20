@@ -71,8 +71,8 @@ function parseHost(hostname: string): Host {
 function parseIpv6(text: string): number[] | undefined {
 	const halves = text.split("::");
 	const words = (part: string) => (part === "" ? [] : part.split(":"));
-	const head = words(halves[0] ?? "");
-	const rest = halves.length === 2 ? words(halves[1] ?? "") : [];
+	const head = words(halves[0]);
+	const rest = halves.length === 2 ? words(halves[1]) : [];
 	const all = [...head, ...Array<string>(8 - head.length - rest.length).fill("0"), ...rest];
 	const segments = all.map((word) => Number.parseInt(word, 16));
 	return segments.length === 8 && !segments.some(Number.isNaN) ? segments : undefined;
@@ -128,12 +128,12 @@ function isLocalV4([a, b, c, d]: readonly number[]): boolean {
 function isLocalV6(segments: readonly number[]): boolean {
 	// An IPv4-mapped address reaches the same host as the v4 it wraps.
 	if (segments.slice(0, 5).every((s) => s === 0) && segments[5] === 0xffff) {
-		const [hi = 0, lo = 0] = segments.slice(6);
+		const [hi, lo] = segments.slice(6);
 		return isLocalV4([hi >> 8, hi & 0xff, lo >> 8, lo & 0xff]);
 	}
-	const first = segments[0] ?? 0;
+	const first = segments[0];
 	const zeroPrefix = segments.slice(0, 7).every((s) => s === 0);
-	const last = segments[7] ?? 0;
+	const last = segments[7];
 	return (
 		// Loopback (::1) and unspecified (::).
 		(zeroPrefix && (last === 1 || last === 0)) ||

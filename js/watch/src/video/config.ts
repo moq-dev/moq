@@ -43,3 +43,13 @@ export function decoderConfigKey(config: Catalog.VideoConfig): string {
 export function hardwareAcceleration(config: { interlaced?: boolean }): HardwareAcceleration | undefined {
 	return config.interlaced ? "prefer-software" : undefined;
 }
+
+/** WebCodecs throws a `TypeError` when only one display aspect dimension is set, so forward the pair or neither. */
+export function displayAspect(config: { displayAspectWidth?: number; displayAspectHeight?: number }): {
+	displayAspectWidth?: number;
+	displayAspectHeight?: number;
+} {
+	const { displayAspectWidth, displayAspectHeight } = config;
+	if (displayAspectWidth === undefined || displayAspectHeight === undefined) return {};
+	return { displayAspectWidth, displayAspectHeight };
+}

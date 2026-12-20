@@ -72,11 +72,8 @@ test("a failed write on the very first record still ends the track", async () =>
 		write.mockRestore();
 	}
 
-	// The consumer is handed the group that was already published, and reading it surfaces the
-	// abort. Without ending the track that group stays open and empty, so this read hangs instead.
-	const group = await subscriber.nextGroup();
-	expect(group).toBeDefined();
-	await expect(group?.readFrame()).rejects.toThrow(failure);
+	// The failed first group is withheld. The consumer sees the unfinished track close.
+	await expect(subscriber.nextGroup()).rejects.toMatchObject({ code: StreamCode.Cancel });
 });
 
 test("stream schema validates on both sides", () => {

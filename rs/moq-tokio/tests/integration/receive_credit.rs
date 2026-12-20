@@ -79,14 +79,14 @@ async fn setup_through(
 	transport: driver::transport::Config,
 	profile: Option<moq_shaper::Profile>,
 ) -> Setup {
-	setup_served(version, transport, profile, Default::default()).await
+	setup_served(version, transport, profile.map(|p| (p, Vec::new())), Default::default()).await
 }
 
 /// [`setup_through`], with the server's QUIC settings.
 async fn setup_served(
 	version: &str,
 	transport: driver::transport::Config,
-	profile: Option<moq_shaper::Profile>,
+	profile: Option<(moq_shaper::Profile, Vec<moq_shaper::Step>)>,
 	quic: moq_tokio::quic::Config,
 ) -> Setup {
 	let _ = rind_rustls::default_provider().install_default();
@@ -104,17 +104,17 @@ async fn setup_served(
 	let mut server = config.init(quic).expect("init server").listen().await.expect("listen");
 	let server_addr: std::net::SocketAddr = ([127, 0, 0, 1], server.local_addr().expect("addr").port()).into();
 	let shaper = match profile {
-		Some(profile) => Some(
-			moq_shaper::Shaper::bind(moq_shaper::Config {
+		Some((profile, steps)) => {
+			let mut setup = moq_shaper::Setup::from(moq_shaper::Config {
 				bind: "127.0.0.1:0".parse().unwrap(),
 				target: server_addr,
 				seed: rand_seed(),
 				up: profile.clone(),
 				down: profile,
-			})
-			.await
-			.expect("start the shaper"),
-		),
+			});
+			setup.up.steps = steps;
+			Some(moq_shaper::Shaper::bind(setup).await.expect("start the shaper"))
+		}
 		None => None,
 	};
 	let addr = shaper.as_ref().map_or(server_addr, |shaper| shaper.addr());
@@ -152,7 +152,9 @@ pub(crate) async fn dial(
 	addr: std::net::SocketAddr,
 	transport: driver::transport::Config,
 ) -> (driver::endpoint::Endpoint, driver::connection::Connection) {
-	let mut tls = rustls::ClientConfig::builder()
+	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.dangerous()
 		.with_custom_certificate_verifier(Arc::new(AnyCert))
 		.with_no_client_auth();
@@ -220,6 +222,47 @@ impl Setup {
 		let shaper = self.shaper.as_ref()?;
 		Some(shaper.verify().unwrap_or_else(|err| panic!("shaper: {err:#}")))
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn quic_frames_survive_a_shaper_rebind() {
+	use crate::fresh_port::socket_step;
+
+	let at = Duration::from_secs(5);
+	let step = moq_shaper::Step {
+		at,
+		rebind: true,
+		..Default::default()
+	};
+	let setup = socket_step(setup_served(
+		"moq-lite-07",
+		Default::default(),
+		Some((Default::default(), vec![step])),
+		Default::default(),
+	))
+	.await;
+	let (track, mut reader) = socket_step(setup.subscribe("voice", 0)).await;
+	let before = socket_step(setup.conn.observed_address_changed(None)).await.unwrap();
+	for id in 0..3u8 {
+		if id == 1 {
+			assert_eq!(setup.shaper.as_ref().unwrap().stats().rebinds, 0);
+			tokio::time::advance(at).await;
+			// A client request makes the new mapping known before the server sends again.
+			let _probe = socket_step(setup.subscribe("probe", 0)).await;
+			let after = socket_step(setup.conn.observed_address_changed(Some(before)))
+				.await
+				.unwrap();
+			assert_ne!(before.port(), after.port());
+		}
+		let payload = Bytes::from(vec![id; 8192]);
+		track
+			.append_group(Frame::new(Timestamp::from_millis(id.into()).unwrap(), payload.clone()))
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(socket_step(next_frame(&mut reader)).await, payload);
+	}
+	assert_eq!(setup.verify().unwrap().rebinds, 1);
 }
 
 /// The next group, which must arrive in time.
@@ -342,7 +385,10 @@ async fn bufferbloat_is_not_a_stuck_window() {
 	let payload = Bytes::from(vec![3u8; WINDOW / (2 * STREAMS)]);
 	let mut tasks = Vec::with_capacity(STREAMS);
 	for index in 0..STREAMS {
-		let (track, mut sub) = setup.subscribe(&index.to_string(), index as i8).await;
+		// One priority, so the link is shared and each group waits about one round. Strict
+		// priorities would leave the lowest stream's group waiting on every round of the others,
+		// which outlasts its timeout whenever the run's throughput sags.
+		let (track, mut sub) = setup.subscribe(&index.to_string(), 0).await;
 		let payload = payload.clone();
 		tasks.push(tokio::spawn(async move {
 			for _ in 0..ROUNDS {
@@ -459,7 +505,9 @@ async fn reversed(version: &str) -> Reversed {
 	})()
 	.expect("certificate");
 	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-	let mut tls = rustls::ServerConfig::builder()
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
 		.expect("tls");
@@ -473,7 +521,9 @@ async fn reversed(version: &str) -> Reversed {
 	.expect("server endpoint");
 	let addr = server.local_addr();
 
-	let mut tls = rustls::ClientConfig::builder()
+	let mut tls = rustls::ClientConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.dangerous()
 		.with_custom_certificate_verifier(Arc::new(AnyCert))
 		.with_no_client_auth();
@@ -853,17 +903,24 @@ async fn javascript_exhausts(
 	let mut partial = partial_frame(&mut low).await;
 	read_partial(&mut partial, window * 3 / 4).await;
 
-	// Half the window, which only fits once the low frame lets go.
-	commands.write_all(&b"high\n"[..]).await.unwrap();
-	assert_eq!(next_frame(&mut high).await, vec![2u8; window / 2], "{version}");
-	let err = kio::clock::timeout(TIMEOUT, partial.read_chunk())
-		.await
+	// On the current-thread runtime the driver wakes this read before the next I/O
+	// turn. Park it before asking for another half-window. Waiting for high first
+	// lets the publisher answer STOP_SENDING with a lite-06 SUBSCRIBE_DROP, which
+	// can settle a subsequent refill as Old instead of exposing the local eviction.
+	let (stopped, sent) = tokio::join!(
+		biased;
+		kio::clock::timeout(TIMEOUT, partial.read_chunk()),
+		commands.write_all(b"high\n"),
+	);
+	sent.unwrap();
+	let err = stopped
 		.expect("stop timed out")
 		.expect_err("the partial frame must be evicted");
 	assert!(
 		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
 		"{version}: {err}"
 	);
+	assert_eq!(next_frame(&mut high).await, vec![2u8; window / 2], "{version}");
 
 	// The session survives, and the low track keeps delivering what fits.
 	commands.write_all(&b"after\n"[..]).await.unwrap();
@@ -898,7 +955,9 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	let pem = dir.path().join("cert.pem");
 	std::fs::write(&pem, cert.pem()).expect("write certificate");
 	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-	let mut tls = rustls::ServerConfig::builder()
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
+		.with_safe_default_protocol_versions()
+		.unwrap()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
 		.expect("tls");
@@ -1412,7 +1471,7 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 		}),
 		..Default::default()
 	};
-	let setup = setup_served("moq-lite-06", transport, Some(profile), quic).await;
+	let setup = setup_served("moq-lite-06", transport, Some((profile, Vec::new())), quic).await;
 	// Groups in flight fall behind the live edge, so a zero budget would skip them.
 	let subscription = || {
 		Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {

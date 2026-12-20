@@ -12,11 +12,13 @@ use super::spaces::SentPacket;
 /// 25 ms of delay, about 40 Mbps of receive at 100 ms RTT. Its gap also reads as an acknowledged
 /// packet to persistent congestion detection, which can then go undeclared, as a skipped packet
 /// number's gap already can.
-const MAX_ACK_ONLY: usize = 256;
+pub(super) const MAX_ACK_ONLY: usize = 256;
 
 /// The packets sent in one space that are not yet acknowledged or declared lost.
 ///
-/// Ack-eliciting packets are bounded by the congestion window, plus loss probes that back off.
+/// Ack-eliciting packets are bounded by the congestion window plus loss probes. Once 1-RTT
+/// backoff reaches its cap, probes are PINGs sharing the keep-alive history of at most
+/// [`MAX_TRACKED_PROBES`](super::MAX_TRACKED_PROBES) packets.
 /// ACK-only packets skip the congestion window, so the oldest is forgotten past [`MAX_ACK_ONLY`].
 #[derive(Default)]
 pub(super) struct SentPackets {
@@ -73,9 +75,9 @@ impl SentPackets {
 		self.packets.range(range)
 	}
 
-	/// Mutably iterate present entries in increasing packet-number order.
-	pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> + '_ {
-		self.packets.values_mut()
+	/// Mutably iterate present entries numbered `low` or above, in increasing packet-number order.
+	pub(super) fn values_mut(&mut self, low: u64) -> impl Iterator<Item = &mut SentPacket> + '_ {
+		self.packets.values_mut(low)
 	}
 
 	/// Consume the map, yielding present entries in increasing packet-number order.
@@ -84,15 +86,15 @@ impl SentPackets {
 	}
 }
 
-/// Test support for the sent-packet bench, enabled by the `fuzz` feature: `SentPackets` over
+/// Test support for the sent-packet bench, enabled by the `_fuzz` feature: `SentPackets` over
 /// packets of only a size and an ACK-eliciting flag.
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub struct Bench {
 	packets: SentPackets,
 	time_sent: crate::Instant,
 }
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 impl Default for Bench {
 	fn default() -> Self {
 		Self {
@@ -102,7 +104,7 @@ impl Default for Bench {
 	}
 }
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 impl Bench {
 	/// Track `pn`, returning whether an ACK-only packet was forgotten to make room.
 	#[inline]
@@ -260,7 +262,7 @@ mod tests {
 			m.insert(pn, eliciting(pn as u16));
 		}
 		m.remove(1);
-		for v in m.values_mut() {
+		for v in m.values_mut(0) {
 			v.size += 100;
 		}
 		assert_eq!(m.get(0).map(|p| p.size), Some(100));

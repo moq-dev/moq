@@ -252,7 +252,7 @@ async fn listen(network: &Network, addr: SocketAddr, versions: &[moq_net::Versio
 }
 
 /// A drain deadline does not wait for a WebTransport peer that vanished to acknowledge
-/// the close capsule, which it never will, until the idle timeout. The listener closes
+/// the close capsule, which it never will. The listener closes
 /// after the drain, as `Relay::run`'s does.
 #[test]
 fn a_drain_waits_on_no_vanished_peer() {
@@ -444,6 +444,13 @@ fn a_group_carries_a_bulk_transfer_losslessly() {
 #[test]
 fn concurrent_groups_carry_bulk_transfers_losslessly() {
 	memory::run(|| bulk(SESSIONS, 64 * 1024, 1024 * 1024));
+}
+
+/// Replay the seed that exposed the relay wakeup regression. The sweep supplies
+/// `KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1` when checking the probe diagnostic.
+#[test]
+fn concurrent_groups_carry_bulk_transfers_losslessly_seeded() {
+	memory::run_seeded(2427050527938544249, || bulk(SESSIONS, 64 * 1024, 1024 * 1024));
 }
 
 /// [`concurrent_groups_carry_bulk_transfers_losslessly`] at [`MANY`] sessions, past what any

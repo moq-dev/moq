@@ -51,11 +51,6 @@ export class Interaction {
 		this.focused.set(undefined);
 		return true;
 	}
-
-	/** Truck whose e-stop must remain reachable through a covering modal. */
-	safetyTarget(): string | undefined {
-		return this.focused.peek() ?? this.driving.peek();
-	}
 }
 
 /** Read the focused truck from the URL fragment. */

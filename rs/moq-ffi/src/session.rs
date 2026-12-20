@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use url::Url;
 
-use crate::auth::{MoqCredential, MoqGrantConsumer};
+use crate::auth::{MoqCredential, MoqGrantConsumer, MoqTokenWatch};
 use crate::bandwidth::MoqAllocator;
+use crate::consumer::MoqBroadcastConsumer;
 use crate::error::MoqError;
 use crate::ffi::Task;
 use crate::origin::{MoqOriginConsumer, MoqOriginProducer};
@@ -139,7 +140,7 @@ pub struct MoqQuicConfig {
 	/// Path MTU discovery: probes for the largest packet size the path allows.
 	#[uniffi(default = None)]
 	pub mtu_discovery: Option<bool>,
-	/// The congestion control algorithm, BBR v3 when null.
+	/// The congestion control algorithm, KBR when null.
 	#[uniffi(default = None)]
 	pub congestion_control: Option<Arc<MoqCongestionControl>>,
 	/// Directory, which must exist, to write qlog traces into.
@@ -161,8 +162,15 @@ pub struct MoqCongestionControl(moq_tokio::quic::CongestionControl);
 
 #[uniffi::export]
 impl MoqCongestionControl {
-	/// BBR v3, the default: keeps queues short and the send rate steady enough for an encoder
-	/// to track.
+	/// KBR, the default: BBR v3 that also steps down when a lossless capacity drop builds a
+	/// queue, read from the round trip time.
+	#[uniffi::constructor]
+	pub fn kbr() -> Arc<Self> {
+		Arc::new(Self(moq_tokio::quic::CongestionControl::Kbr))
+	}
+
+	/// BBR v3 without KBR's step-down: keeps queues short and the send rate steady enough for
+	/// an encoder to track.
 	#[uniffi::constructor]
 	pub fn bbr() -> Arc<Self> {
 		Arc::new(Self(moq_tokio::quic::CongestionControl::Bbr))
@@ -236,7 +244,7 @@ pub struct MoqWebSocketConfig {
 /// failed attempt, and caps at `max`.
 /// After `timeout` of consecutive failures the connection gives up for good; the window
 /// resets whenever a session stays up past 1s. Each null field uses moq-tokio's default:
-/// 1s, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
+/// 200ms, x2, 5s, and no give-up. Zero means zero: retry at once, or give up at the first
 /// failure.
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct MoqBackoff {
@@ -372,17 +380,16 @@ pub(crate) fn parse_versions(versions: &[String]) -> Result<Vec<moq_net::Version
 		.collect()
 }
 
-fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqError> {
-	tokens
-		.into_iter()
-		.map(|token| {
-			token
-				.try_into()
-				.map_err(|err: moq_net::auth::EmptyToken| MoqError::Config {
-					reason: err.to_string(),
-				})
+fn parse_token(token: String) -> Result<moq_net::auth::Token, MoqError> {
+	token
+		.try_into()
+		.map_err(|err: moq_net::auth::EmptyToken| MoqError::Config {
+			reason: err.to_string(),
 		})
-		.collect()
+}
+
+fn parse_tokens(tokens: Vec<String>) -> Result<Vec<moq_net::auth::Token>, MoqError> {
+	tokens.into_iter().map(parse_token).collect()
 }
 
 /// Native QUIC/WebTransport client state: the configured endpoint and the wired origins.
@@ -506,6 +513,16 @@ pub(crate) fn map_closed_error(err: moq_tokio::Error) -> MoqError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn binding_revision_ignores_address_reports() {
+		let mut observation =
+			moq_tokio::connection::Observation::connected(moq_tokio::Transport::Quic, moq_net::Version::ALL[0]);
+		let initial = MoqConnectionState::from(observation.clone());
+		observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
+		observation.revision += 1;
+		assert_eq!(MoqConnectionState::from(observation).revision, initial.revision);
+	}
 
 	#[test]
 	fn maps_native_auth_connect_errors() {
@@ -746,8 +763,17 @@ impl MoqTokens {
 		}
 	}
 
+	/// Follow one token without presenting it. An unconfigured token stays pending unless
+	/// it was dialed or its grant is still held. An empty token errors with `Config`.
+	pub fn watch(&self, token: String) -> Result<Arc<MoqTokenWatch>, MoqError> {
+		Ok(Arc::new(MoqTokenWatch::new(&self.inner, &parse_token(token)?)))
+	}
+
 	/// Wait for the peer's first verdict on the tokens the last [`set`](Self::set) newly
 	/// presented: `Ok` once each is granted, in band or as a later dial's connection credential.
+	///
+	/// A moq-transport request can succeed under the previous grant, so a replacement may
+	/// wait until the next dial.
 	///
 	/// A token the set kept counts only once refused, and nothing is re-checked after the
 	/// answer. The peer's refusal is a [`MoqError::Protocol`] carrying its code,
@@ -862,7 +888,7 @@ impl From<moq_tokio::connection::Observation> for MoqConnectionState {
 		use moq_tokio::connection::Phase;
 		let failure = |failure: Option<moq_tokio::Error>| failure.map(map_closed_error);
 		Self {
-			revision: state.revision,
+			revision: state.lifecycle_revision,
 			connects: state.connects,
 			phase: match state.phase {
 				Phase::Connecting { failure: err, .. } => MoqConnectionPhase::Connecting { failure: failure(err) },
@@ -1124,7 +1150,7 @@ impl MoqSession {
 			match &*inner {
 				Inner::Connection(connection) => Ok(connection
 					.monitor()
-					.state_changed(after)
+					.lifecycle_changed(after)
 					.await
 					.map_err(map_closed_error)?
 					.into()),
@@ -1231,6 +1257,30 @@ impl MoqSession {
 	/// neither was set.
 	pub fn consume(&self) -> Arc<MoqOriginConsumer> {
 		self.consumer.clone()
+	}
+
+	/// Consume a named broadcast directly over this session without waiting for prior
+	/// announcements or discovery.
+	///
+	/// Track subscriptions, fetches, datagrams, and track listings opened on the returned
+	/// consumer go directly to the peer even when the peer sent no `PUBLISH_NAMESPACE` or
+	/// `ANNOUNCE` and refuses `SUBSCRIBE_NAMESPACE`.
+	///
+	/// The consumer resolves only renditions in this broadcast. Consume sibling broadcasts
+	/// separately. The consumer ends with the current session, so call again after reconnecting.
+	///
+	/// Fails with `Closed` while a reconnecting client session has no live connection, and
+	/// with the recorded close error (such as `Protocol`) once an accepted session has ended.
+	pub fn consume_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
+		let _guard = crate::ffi::enter();
+		let broadcast = match &self.inner {
+			Inner::Connection(connection) => connection.consume_broadcast(path)?,
+			Inner::Session(session) => session.consume_broadcast(path)?,
+		};
+		Ok(Arc::new(MoqBroadcastConsumer::standalone(
+			broadcast,
+			self.consumer.driver.clone(),
+		)))
 	}
 
 	/// The session's bandwidth allocator, used to divide the connection's send

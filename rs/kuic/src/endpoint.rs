@@ -185,6 +185,11 @@ impl Endpoint {
 					}
 				}
 			}
+			ForgetResetToken(path) => {
+				if let Some((remote, token)) = self.held_path_meta(ch, path).and_then(|meta| meta.reset_token.take()) {
+					self.index.connection_reset_tokens.remove(remote, token, (ch, path));
+				}
+			}
 			RetirePath(path) => self.retire_path(ch, path),
 			Draining => {}
 			Drained => {
@@ -233,6 +238,7 @@ impl Endpoint {
 			now,
 			arrival,
 			remote,
+			local_ip,
 			ecn,
 			first_decode,
 			remaining,
@@ -359,11 +365,7 @@ impl Endpoint {
 				Found::Connection(ch, path) => Some(DatagramEvent::ConnectionEvent(
 					ch,
 					ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::PathDatagram(
-						PathDatagram {
-							path,
-							local_ip: addresses.local_ip,
-							datagram: event,
-						},
+						PathDatagram { path, datagram: event },
 					)))),
 				)),
 			}
@@ -455,6 +457,17 @@ impl Endpoint {
 			server_name,
 		} = dial;
 		config.transport.validate()?;
+		// RFC 10069 section 2: multipath needs non-empty connection IDs and per-path packet
+		// protection. A client's receive timestamps go in its ClientHello before it knows whether
+		// the server takes multipath, whose ACKs carry them in a frame this end does not send yet.
+		// The provider is asked last, and only with a path limit, so it derives no keys otherwise.
+		if config.transport.max_paths.is_some()
+			&& (config.transport.receive_timestamps.is_some()
+				|| self.local_cid_generator.cid_len() == 0
+				|| !config.crypto.multipath())
+		{
+			return Err(ConfigError::Multipath.into());
+		}
 		if config
 			.crypto
 			.provider()
@@ -538,7 +551,7 @@ impl Endpoint {
 			});
 		}
 		ConnectionEvent(ConnectionEventInner::Other(Box::new(OtherEvent::NewIdentifiers(
-			path, ids, now,
+			path, ids, now, num,
 		))))
 	}
 
@@ -550,15 +563,20 @@ impl Endpoint {
 
 	/// A local connection ID no path of any connection held, which `reserve` routes unless one
 	/// does, or `None` once the generator's space is nearly held, where finding a free one could
-	/// take arbitrarily long
+	/// take arbitrarily long, or once a bounded search found none free
 	fn unused_cid(
 		&mut self,
 		mut reserve: impl FnMut(&mut ConnectionIndex, ConnectionId) -> bool,
 	) -> Option<ConnectionId> {
+		// A generator that overstates its `entropy_bits` can hold far fewer CIDs than `cids_full`
+		// counts on, so the search is bounded too. An honest one, at most 7/8 held below
+		// `cids_full`, misses all 64 tries with odds under (7/8)^64 (about 2e-4) at that edge,
+		// and far less below it; the caller then issues fewer CIDs or refuses the connection.
+		const MAX_CID_ATTEMPTS: usize = 64;
 		if self.cids_full() {
 			return None;
 		}
-		loop {
+		for _ in 0..MAX_CID_ATTEMPTS {
 			let cid = self.local_cid_generator.generate_cid();
 			if cid.is_empty() {
 				// Zero-length CID; nothing to track
@@ -569,6 +587,7 @@ impl Endpoint {
 				return Some(cid);
 			}
 		}
+		None
 	}
 
 	/// What this end keeps for path `path` of connection `ch`, added for a path it has none for
@@ -830,6 +849,11 @@ impl Endpoint {
 			&mut self.rng,
 		);
 		params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
+		// RFC 10069 section 2.1 has a client refuse the parameter with its own zero-length
+		// connection ID, so it goes only to a client that can take it
+		if src_cid.is_empty() {
+			params.initial_max_path_id = None;
+		}
 		params.original_dst_cid = Some(incoming.token.orig_dst_cid);
 		params.retry_src_cid = incoming.token.retry_src_cid;
 		let mut pref_addr_cid = None;
@@ -944,41 +968,67 @@ impl Endpoint {
 		} = accepted;
 		guard.dismiss();
 
-		let mut conn = match result {
-			Ok(conn) => conn,
-			Err(cause) => {
-				debug!("handshake failed: {}", cause);
-				let response = match &cause {
-					ConnectionError::TransportError(e) => {
-						Some(self.initial_close(version, addresses, &crypto, src_cid, e.clone(), buf))
-					}
-					_ => None,
-				};
-				// Release the routes and buffer slot reserved by `start_accept`
-				self.index.remove_initial_incoming(&addresses, init_cid);
-				self.index.retire(loc_cid);
-				if let Some(cid) = pref_addr_cid {
-					self.index.retire(cid);
+		match result {
+			Ok(conn) => {
+				let incoming_buffer = self.remove_incoming_buffer(incoming_idx);
+				if init_cid.is_empty() {
+					self.index.incoming_attempt_remotes.remove(&addresses);
 				}
-				self.remove_incoming_buffer(incoming_idx);
-				return Err(Box::new(AcceptError { cause, response }));
+				let ch = ConnectionHandle(self.connections.vacant_key());
+				self.register_connection(ch, init_cid, loc_cid, pref_addr_cid, addresses, Side::Server);
+				trace!(id = ch.0, icid = %init_cid, "new connection");
+				let mut conn = *conn;
+				for event in incoming_buffer.datagrams {
+					conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
+				}
+				Ok((ch, conn))
 			}
+			Err(cause) => self.finish_accept_error(
+				incoming_idx,
+				init_cid,
+				loc_cid,
+				pref_addr_cid,
+				addresses,
+				version,
+				src_cid,
+				crypto,
+				cause,
+				buf,
+			),
+		}
+	}
+
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "these values are the reserved accept state released together"
+	)]
+	fn finish_accept_error(
+		&mut self,
+		incoming_idx: usize,
+		init_cid: ConnectionId,
+		loc_cid: ConnectionId,
+		pref_addr_cid: Option<ConnectionId>,
+		addresses: FourTuple,
+		version: Version,
+		src_cid: ConnectionId,
+		crypto: Keys,
+		cause: ConnectionError,
+		buf: &mut Vec<u8>,
+	) -> Result<(ConnectionHandle, Connection), Box<AcceptError>> {
+		debug!("handshake failed: {}", cause);
+		let response = match &cause {
+			ConnectionError::TransportError(e) => {
+				Some(self.initial_close(version, addresses, &crypto, src_cid, e.clone(), buf))
+			}
+			_ => None,
 		};
-
-		let incoming_buffer = self.remove_incoming_buffer(incoming_idx);
-		if init_cid.is_empty() {
-			self.index.incoming_attempt_remotes.remove(&addresses);
+		self.index.remove_initial_incoming(&addresses, init_cid);
+		self.index.retire(loc_cid);
+		if let Some(cid) = pref_addr_cid {
+			self.index.retire(cid);
 		}
-		let ch = ConnectionHandle(self.connections.vacant_key());
-		// Re-points the routes reserved by `start_accept` at the connection
-		self.register_connection(ch, init_cid, loc_cid, pref_addr_cid, addresses, Side::Server);
-		trace!(id = ch.0, icid = %init_cid, "new connection");
-
-		for event in incoming_buffer.datagrams {
-			conn.handle_event(ConnectionEvent(ConnectionEventInner::Datagram(event)))
-		}
-
-		Ok((ch, conn))
+		self.remove_incoming_buffer(incoming_idx);
+		Err(Box::new(AcceptError { cause, response }))
 	}
 
 	/// Check if we should refuse an authenticated connection attempt by its header alone
@@ -1993,7 +2043,7 @@ impl Accepting {
 			.and_then(|tls| {
 				let mut conn = Connection::new(tls, args);
 				conn.handle_first_packet(now, remote, ecn, packet_number, packet, rest)
-					.map(|()| conn)
+					.map(|()| Box::new(conn))
 			});
 
 		Accepted {
@@ -2038,7 +2088,7 @@ pub struct Accepted {
 	version: Version,
 	src_cid: ConnectionId,
 	crypto: Keys,
-	result: Result<Connection, ConnectionError>,
+	result: Result<Box<Connection>, ConnectionError>,
 	guard: AcceptDropGuard,
 }
 

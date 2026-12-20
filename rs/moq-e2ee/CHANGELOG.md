@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Implement the finished profile `moq-e2ee-01`, which does not interoperate with `moq-e2ee-00`: keys and names bind the semantic broadcast name and the publisher's `moq_net::Identity`, each group and each run of `2^16` datagram timestamps has its own key, and the credential names its `Profile`.
-- `Epoch` and `Error::Exhausted` are removed; the wrappers take moq-net's names and shapes (`track(name)?.subscribe(..)`, `track::Subscriber`, `Frame.payload`, `abort(err)`), and a datagram consumer counts its rejects in `rejected()` in place of `datagram::Event`.
+- `Epoch` and `Error::Exhausted` are removed; the wrappers take moq-net's names and shapes (`track(name)?.subscribe(..)`, `track::Subscriber`, `Frame.payload`), and a datagram consumer counts its rejects in `rejected()` in place of `datagram::Event`.
 
 ### Added
 

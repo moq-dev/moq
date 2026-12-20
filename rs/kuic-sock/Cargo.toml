@@ -15,40 +15,40 @@ categories = ["network-programming"]
 [features]
 # Exposes the `fuzz/` harness's target body and seeds through the `udp::fuzz` module, on 64-bit
 # Linux. Off by default.
-fuzz = []
+_fuzz = []
 
 [dependencies]
 arc-swap = "1.9"
 core_affinity = "0.8"
 kio = { workspace = true, features = ["async"] }
 libc = { workspace = true }
-socket2 = { version = "0.6", features = ["all"] }
-thiserror = "2"
-tracing = "0.1"
+socket2 = { workspace = true, features = ["all"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
 
 [build-dependencies]
 cfg_aliases = "0.2"
 
 [dev-dependencies]
-criterion = { package = "bench-harness", path = "../bench-harness" }
-futures = "0.3"
+futures = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
-rand = "0.10"
-tracing-test = "0.2"
+rand = { workspace = true }
+swole = { workspace = true }
+tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
-nix = { workspace = true }
+nix = { workspace = true, features = ["net", "socket", "uio"] }
 
-# Writes the generated fuzzer corpus to disk. Needs the `fuzz` feature, so a default
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # `--all-targets` build skips it rather than failing to find the module.
 [[example]]
 name = "fuzz-seeds"
 path = "examples/fuzz-seeds.rs"
-required-features = ["fuzz"]
+required-features = ["_fuzz"]
 
 [[bench]]
 name = "admission"

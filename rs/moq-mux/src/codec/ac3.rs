@@ -11,7 +11,19 @@ pub(crate) static DESCRIPTOR: legacy::Descriptor = legacy::Descriptor {
 	codec: hang::catalog::AudioCodec::Ac3,
 	sync_byte: 0x0B,
 	min_header_len: 7,
-	parse: parse_header,
+	// A DVB AC-3 descriptor is known to label E-AC-3 too, and both share a sync word. Every Dolby
+	// sync frame parses, so the AC-3 frames are carried and E-AC-3 ones skipped by their length: a
+	// 7.1 stream of an AC-3 core and an E-AC-3 dependent substream imports as its core, and a pure
+	// E-AC-3 stream is refused once a resync budget of skipped frames goes by.
+	parse: super::eac3::frame_header,
+	carriage: |data| match (super::eac3::ac3_core(data), super::eac3::begins_unit(data)) {
+		(true, _) => legacy::Carriage::Carried,
+		// Only an E-AC-3 stream carries an independent substream 0 of its own: a 7.1 stream's
+		// E-AC-3 substreams extend its AC-3 core.
+		(false, true) => legacy::Carriage::Mislabelled,
+		(false, false) => legacy::Carriage::Beside,
+	},
+	refused: None,
 };
 
 // Bitrates in kbps indexed by frmsizecod >> 1 (A/52 Table 5.18).

@@ -185,8 +185,7 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 	let seq = 0;
 
 	const sample = () => {
-		// The graph root is rebuilt whenever the audio config changes, so re-hang the analyser rather
-		// than measuring a node that no longer feeds anything.
+		// A broadcast restart can replace the graph. Follow its root across lifetimes.
 		const current = el.audio.out.root.peek();
 		if (current !== root) {
 			root = current;

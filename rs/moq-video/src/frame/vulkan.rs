@@ -66,8 +66,8 @@ pub struct Handles {
 
 impl Handles {
 	#[cfg_attr(
-		not(feature = "nvidia"),
-		allow(dead_code, reason = "only the `nvidia` feature uses it")
+		not(any(feature = "nvidia", feature = "vulkan-video", all(test, feature = "render"))),
+		allow(dead_code, reason = "only Vulkan importers use it")
 	)]
 	fn try_clone(&self) -> Result<Self, Error> {
 		Ok(Self {
@@ -157,8 +157,8 @@ impl Timeline {
 }
 
 #[cfg_attr(
-	not(feature = "nvidia"),
-	allow(dead_code, reason = "only the `nvidia` feature uses it")
+	not(any(feature = "nvidia", feature = "vulkan-video")),
+	allow(dead_code, reason = "only Vulkan importers use it")
 )]
 struct Allocation {
 	handles: Handles,
@@ -185,6 +185,13 @@ impl<T: Send + Sync + 'static> fmt::Debug for Slot<T> {
 
 impl<T: Send + Sync + 'static> Slot<T> {
 	/// Own exported handles and retain their producer without opening a backend.
+	///
+	/// # Safety
+	///
+	/// The handles must be valid exports for this exact image and a timeline
+	/// semaphore starting at zero. The allocation size and memory type must
+	/// be those of the original allocation, and the image creation parameters
+	/// must match [`Image`]'s contract.
 	///
 	/// The producer guard must keep the Vulkan image, memory, and semaphore alive
 	/// and safely finish or cancel its own queued writes before destroying them.
@@ -221,6 +228,16 @@ impl<T: Send + Sync + 'static> Slot<T> {
 	/// export a new slot to replace it. Drop excess captures before publishing
 	/// instead. The guard must safely finish or cancel queued producer writes
 	/// before teardown, as required by [`Slot::new`].
+	///
+	/// # Safety
+	///
+	/// Before signalling `ready`, the producer must bring the full color
+	/// subresource to `GENERAL` and release ownership to
+	/// `VK_QUEUE_FAMILY_EXTERNAL` with both barrier layouts set to `GENERAL`.
+	/// It must neither touch the image nor signal this timeline again until a
+	/// successful completion. Before reusing the slot, it must order an acquire
+	/// from `VK_QUEUE_FAMILY_EXTERNAL` after `complete`, with the same layouts
+	/// and subresource range. Failed completion permits only teardown.
 	pub fn publish(self, timeline: Timeline) -> Result<(Frame, Completion<T>), PublishError<T>> {
 		if timeline.complete <= timeline.ready || timeline.ready <= self.last_complete {
 			return Err(PublishError::new(
@@ -293,7 +310,7 @@ impl Frame {
 		self.image().format
 	}
 
-	#[cfg(any(feature = "nvidia", all(test, feature = "render")))]
+	#[cfg(any(feature = "nvidia", feature = "vulkan-video", all(test, feature = "render")))]
 	pub(crate) fn handles(&self) -> Result<Handles, Error> {
 		self.inner.allocation.handles.try_clone()
 	}
@@ -303,7 +320,7 @@ impl Frame {
 		self.inner.timeline
 	}
 
-	#[cfg(feature = "nvidia")]
+	#[cfg(any(feature = "nvidia", feature = "vulkan-video"))]
 	pub(crate) fn import<T: Any + Send + Sync>(
 		&self,
 		create: impl FnOnce() -> Result<T, Error>,
@@ -317,7 +334,7 @@ impl Frame {
 		Ok(imported)
 	}
 
-	#[cfg(feature = "nvidia")]
+	#[cfg(any(feature = "nvidia", feature = "vulkan-video"))]
 	pub(crate) fn read(&self, imported: Arc<dyn Reader>) -> Result<(), Error> {
 		let mut reader = self.inner.reader.lock().expect("Vulkan reader poisoned");
 		if let Some(current) = reader.as_ref() {
@@ -351,11 +368,11 @@ impl Frame {
 
 pub(crate) trait Reader: Send + Sync {
 	#[cfg_attr(
-		not(feature = "nvidia"),
-		allow(dead_code, reason = "only the `nvidia` feature uses it")
+		not(any(feature = "nvidia", feature = "vulkan-video")),
+		allow(dead_code, reason = "only Vulkan importers use it")
 	)]
 	fn wait(&self, value: u64) -> Result<(), Error>;
-	fn finish(&self, value: u64, completion: Box<dyn Complete>);
+	fn finish(self: Arc<Self>, value: u64, completion: Box<dyn Complete>);
 }
 
 struct FrameInner {
@@ -416,12 +433,12 @@ impl<T: Send + Sync + 'static> Completion<T> {
 	}
 }
 
-/// the GPU failed before the producer slot became safe to reuse.
+/// The GPU failed before the producer slot became safe to reuse.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("Vulkan GPU completion failed; the producer slot was released")]
 pub struct CompletionError;
 
-/// A publish failure that returns the still-idle slot.
+/// A rejected timeline and the slot that was not published.
 pub struct PublishError<T: Send + Sync + 'static> {
 	error: Error,
 	slot: Slot<T>,
@@ -432,7 +449,7 @@ impl<T: Send + Sync + 'static> PublishError<T> {
 		Self { error, slot }
 	}
 
-	/// Split the error from the reusable slot.
+	/// Recover the slot to publish with the correct timeline or tear it down.
 	pub fn into_parts(self) -> (Error, Slot<T>) {
 		(self.error, self.slot)
 	}
@@ -458,9 +475,67 @@ pub(crate) fn uuid(bytes: [u8; 16]) -> String {
 	bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[cfg(all(test, feature = "nvidia"))]
+#[cfg(any(feature = "render", feature = "vulkan-video", all(test, feature = "nvidia")))]
+pub(crate) mod ash_contract {
+	use ash::vk;
+
+	pub(crate) const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+		vk::ImageUsageFlags::TRANSFER_DST.as_raw()
+			| vk::ImageUsageFlags::SAMPLED.as_raw()
+			| vk::ImageUsageFlags::STORAGE.as_raw(),
+	);
+
+	pub(crate) const RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
+		aspect_mask: vk::ImageAspectFlags::COLOR,
+		base_mip_level: 0,
+		level_count: 1,
+		base_array_layer: 0,
+		layer_count: 1,
+	};
+
+	pub(crate) fn image(size: crate::Size, format: super::Format) -> vk::ImageCreateInfo<'static> {
+		vk::ImageCreateInfo::default()
+			.image_type(vk::ImageType::TYPE_2D)
+			.format(match format {
+				super::Format::Rgba8 => vk::Format::R8G8B8A8_UNORM,
+				super::Format::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+			})
+			.extent(vk::Extent3D {
+				width: size.width,
+				height: size.height,
+				depth: 1,
+			})
+			.mip_levels(1)
+			.array_layers(1)
+			.samples(vk::SampleCountFlags::TYPE_1)
+			.tiling(vk::ImageTiling::OPTIMAL)
+			.usage(USAGE)
+			.sharing_mode(vk::SharingMode::EXCLUSIVE)
+			.initial_layout(vk::ImageLayout::UNDEFINED)
+	}
+
+	pub(crate) fn ownership(image: vk::Image, from: u32, to: u32) -> vk::ImageMemoryBarrier<'static> {
+		vk::ImageMemoryBarrier::default()
+			.old_layout(vk::ImageLayout::GENERAL)
+			.new_layout(vk::ImageLayout::GENERAL)
+			.src_queue_family_index(from)
+			.dst_queue_family_index(to)
+			.image(image)
+			.subresource_range(RANGE)
+	}
+}
+
+#[cfg(all(test, any(feature = "nvidia", feature = "vulkan-video")))]
 #[path = "vulkan_test.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) fn mock_frame(handles: Handles, image: Image) -> (Frame, Completion<()>) {
+	Slot::new(handles, image, ())
+		.unwrap()
+		.publish(Timeline::new(1, 2).unwrap())
+		.unwrap()
+}
 
 #[cfg(test)]
 mod unit_tests {
@@ -581,7 +656,7 @@ mod unit_tests {
 		assert_eq!(released.load(Ordering::SeqCst), 1);
 	}
 
-	#[cfg(feature = "nvidia")]
+	#[cfg(any(feature = "nvidia", feature = "vulkan-video"))]
 	#[tokio::test]
 	async fn caches_imports_by_slot_and_returns_only_after_last_reader() {
 		struct Import;
@@ -589,7 +664,7 @@ mod unit_tests {
 			fn wait(&self, _: u64) -> Result<(), Error> {
 				Ok(())
 			}
-			fn finish(&self, _: u64, completion: Box<dyn Complete>) {
+			fn finish(self: Arc<Self>, _: u64, completion: Box<dyn Complete>) {
 				completion.complete(true);
 			}
 		}

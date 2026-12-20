@@ -22,6 +22,9 @@ source "$AQ_DIR/../lib/harness.sh"
 RERUN="$(harness_env AQ_PROFILE RELAY_BIN)just test audio-quality$(harness_argv "$@")"
 
 ALL_PROFILES=(near-zero mild wide bursty step congestion fixed-250)
+# Audio beside a video ladder through an impaired downlink, shaped by the profiles under profiles/.
+# Run on their own (`--av`): they play longer than the tone rows, and only the browser plays video.
+AV_PROFILES=(av-bloat av-staircase av-wifi)
 ALL_RUNTIMES=(chromium native)
 ALL_CODECS=(opus aac)
 
@@ -34,13 +37,19 @@ done
 PROFILES=("${ALL_PROFILES[@]}" "${ALL_TRACES[@]}")
 RUNTIMES=("${ALL_RUNTIMES[@]}")
 CODECS=("${ALL_CODECS[@]}")
-DURATION=60
+DURATION=""
 SEED=7
 OUT=""
 LIST=0
 ENFORCE=0
 CAPTURE=0
 TRACE=0
+LISTEN=0
+PROFILES_SET=0
+# The listening lane: real clips (clips/README.md) through both players, recorded and exported.
+ALL_CLIPS=(speech music)
+LISTEN_PROFILES=(near-zero congestion evict drift-slow drift-fast bluetooth ptt)
+CLIPS=("${ALL_CLIPS[@]}")
 PROFILE="${AQ_PROFILE:-debug}"
 
 split() {
@@ -62,11 +71,16 @@ while [[ $# -gt 0 ]]; do
             need "$1" $# "${2:-}"
             split "$2"
             PROFILES=("${SPLIT[@]}")
+            PROFILES_SET=1
             shift 2
             ;;
         --replays)
             # Only the recorded traces: seconds, and no browser, relay, or shaper.
             PROFILES=("${ALL_TRACES[@]}")
+            shift
+            ;;
+        --av)
+            PROFILES=("${AV_PROFILES[@]}")
             shift
             ;;
         --runtimes)
@@ -113,6 +127,18 @@ while [[ $# -gt 0 ]]; do
             ENFORCE=1
             shift
             ;;
+        --listen)
+            # Real speech and music instead of the tone, recorded rather than graded. --profiles picks
+            # among the listening profiles.
+            LISTEN=1
+            shift
+            ;;
+        --clips)
+            need "$1" $# "${2:-}"
+            split "$2"
+            CLIPS=("${SPLIT[@]}")
+            shift 2
+            ;;
         *)
             echo "unknown arg: $1" >&2
             exit 2
@@ -120,6 +146,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Listening exports 30 s from the clip's first start past a 5 s warmup, so up to 17 s in, and
+# hears congestion's collapse at 25-26.5 s and its recovery. A minute otherwise, or 85 s with an
+# A/V profile: twenty seconds past the staircase's last change at 66 s.
+[[ $LISTEN -eq 0 || -n "$DURATION" ]] || DURATION=50
+if [[ -z "$DURATION" ]]; then
+    DURATION=60
+    for p in "${PROFILES[@]}"; do
+        [[ " ${AV_PROFILES[*]} " != *" $p "* ]] || DURATION=85
+    done
+fi
 if [[ ! "$DURATION" =~ ^[0-9]+$ ]] || ((DURATION <= 5)); then
     echo "error: --duration must be whole seconds, more than the 5s warmup (got '$DURATION')" >&2
     exit 2
@@ -139,11 +175,39 @@ valid() {
     echo "error: unknown $name '$want' (known: $*)" >&2
     exit 2
 }
+# The A/V profiles' last rate change, in whole seconds from shaper startup, rounded up.
+last_change() {
+    awk -F'"' '/^at = / {
+            v = $2
+            if (v ~ /^[0-9.]+ms$/) ms = v + 0
+            else if (v ~ /^[0-9.]+s$/) ms = (v + 0) * 1000
+            else { print "error: " FILENAME ": at = \"" v "\" is not in ms or s" > "/dev/stderr"; bad = 1; exit }
+            if (ms > last) last = ms
+        }
+        END { if (bad) exit 2; print int((last + 999) / 1000) }' "$AQ_DIR/profiles/$1.toml"
+}
+
+is_av() { [[ " ${AV_PROFILES[*]} " == *" $1 "* ]]; }
+
+if [[ $LISTEN -eq 1 ]]; then
+    # Every listening profile, unless --profiles named some of them.
+    [[ $PROFILES_SET -eq 1 ]] || PROFILES=("${LISTEN_PROFILES[@]}")
+    for p in "${PROFILES[@]}"; do valid "$p" "listening profile" "${LISTEN_PROFILES[@]}"; done
+    for c in "${CLIPS[@]}"; do valid "$c" clip "${ALL_CLIPS[@]}"; done
+fi
+
 for p in "${PROFILES[@]}"; do
-    valid "$p" profile "${ALL_PROFILES[@]}" "${ALL_TRACES[@]}"
-    if [[ "$p" == step || "$p" == congestion ]] && ((DURATION <= 30)); then
+    [[ $LISTEN -eq 1 ]] || valid "$p" profile "${ALL_PROFILES[@]}" "${AV_PROFILES[@]}" "${ALL_TRACES[@]}"
+    if [[ "$p" == step || "$p" == congestion || "$p" == evict ]] && ((DURATION <= 30)); then
         echo "error: --duration must exceed $p's change, which ends by 30s" >&2
         exit 2
+    fi
+    if is_av "$p"; then
+        last=$(last_change "$p")
+        if ((DURATION <= last)); then
+            echo "error: --duration must exceed $p's change, which ends by ${last}s" >&2
+            exit 2
+        fi
     fi
 done
 for r in "${RUNTIMES[@]}"; do valid "$r" runtime "${ALL_RUNTIMES[@]}"; done
@@ -179,18 +243,59 @@ shaper_of() {
         mild) echo "--delay 5ms --jitter 5ms --jitter-model gaussian --shared" ;;
         wide) echo "--delay 40ms --jitter 40ms --jitter-model gaussian --shared" ;;
         bursty | step | congestion) echo "--profile $1" ;;
+        # Listening: the relay evicts groups past a short max age while the same queue backs up.
+        evict) echo "--profile congestion" ;;
+        drift-slow | drift-fast | bluetooth) ;;
+        av-*) echo "--profile $AQ_DIR/profiles/$1.toml" ;;
+    esac
+}
+
+# What a row plays: the tone alone, or the media QA pattern's tone beside its picture as a ladder.
+broadcast_of() {
+    if is_clip "$1"; then
+        echo "clip-$1$(clip_variant "$2").hang"
+    elif is_av "$2"; then
+        echo "av-$1.hang"
+    else
+        echo "tone-$1.hang"
+    fi
+}
+
+# The publisher a listening profile needs: a short max age, or a fast or slow media clock.
+clip_variant() {
+    case "$1" in
+        evict) echo "-evict" ;;
+        drift-slow) echo "-slow" ;;
+        drift-fast) echo "-fast" ;;
     esac
 }
 
 ROWS=()
 TRACES=()
+# A listening row is `<runtime>-<clip>-48000-<profile>`: the clip stands where a tone row's codec does.
+is_clip() { [[ " ${ALL_CLIPS[*]} " == *" $1 "* ]]; }
 for profile in "${PROFILES[@]}"; do
+    if [[ $LISTEN -eq 1 ]]; then
+        for clip in "${CLIPS[@]}"; do
+            for runtime in "${RUNTIMES[@]}"; do
+                # Only the browser has a mute button to press.
+                [[ "$runtime" == native && "$profile" == bluetooth ]] && continue
+                # Push-to-talk is speech, published from a browser microphone that ptt.ts opens whichever
+                # players listen.
+                [[ "$profile" == ptt && "$clip" != speech ]] && continue
+                ROWS+=("$runtime-$clip-48000-$profile")
+            done
+        done
+        continue
+    fi
     if [[ " ${ALL_TRACES[*]} " == *" $profile "* ]]; then
         TRACES+=("$profile")
         continue
     fi
     for codec in "${CODECS[@]}"; do
         for runtime in "${RUNTIMES[@]}"; do
+            # The native player plays no video, so it has no A/V row.
+            [[ "$runtime" == native ]] && is_av "$profile" && continue
             ROWS+=("$runtime-$codec-$(rate_of "$codec")-$profile")
         done
     done
@@ -245,6 +350,10 @@ echo "installing the workspace..."
 (cd "$CLIENT" && uv run --no-project python "$WORKSPACE/sh/js/install.py" frozen)
 
 failed=0
+# The listening rows that played and were impaired as their profile says: what listen.ts exports.
+LISTENED=()
+# A listening run is evidence for ears, so keep it even when it passes.
+[[ $LISTEN -eq 0 ]] || export HARNESS_KEEP="${HARNESS_KEEP:-1}"
 
 # The live rows need the relay, the publishers, the shaper, and a player; replays need none of it.
 if [[ ${#ROWS[@]} -gt 0 ]]; then
@@ -310,8 +419,73 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             "$MOQ" --connect "$RELAY_URL" --broadcast "tone-aac.hang" import ts
     }
 
+    # The media QA pattern, as the native media QA publisher sends it (test/interop's
+    # `run_native_media`): a frame counter over a sweeping bar, and a tone stepping through its table,
+    # both off ffmpeg's timestamps. The picture goes out as three constant-rate rungs, so each rung's
+    # advertised bitrate is what it costs on the wire, and the player has a ladder to adapt along.
+    # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
+    publish_av() {
+        local codec="$1" picture tone encoder
+        picture=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts video)
+        tone=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts audio "$(rate_of "$codec")")
+        case "$codec" in
+            opus) encoder=(-c:a libopus -b:a 128k) ;;
+            aac) encoder=(-c:a aac -b:a 128k) ;;
+        esac
+        rung() { echo "-c:v:$1 libx264 -b:v:$1 $2 -minrate:v:$1 $2 -maxrate:v:$1 $2 -bufsize:v:$1 $3"; }
+        # shellcheck disable=SC2046  # each rung's flags are meant to split
+        ffmpeg -hide_banner -v error -re -f lavfi -i "$picture" -re -f lavfi -i "$tone" \
+            -filter_complex "[0:v]split=3[a][b][c];[a]scale=640:480[hi];[b]scale=480:360[mid];[c]null[lo]" \
+            -map '[hi]' -map '[mid]' -map '[lo]' -map 1:a \
+            $(rung 0 1200k 600k) $(rung 1 500k 250k) $(rung 2 200k 100k) \
+            -profile:v baseline -preset ultrafast -pix_fmt yuv420p \
+            -x264-params "keyint=30:min-keyint=30:scenecut=0:nal-hrd=cbr" "${encoder[@]}" \
+            -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - |
+            "$MOQ" --connect "$RELAY_URL" --broadcast "av-$codec.hang" import fmp4
+    }
+
+    # A clip looped, as Opus over fMP4 like the tone. `-evict` declares a 500 ms max age, so the
+    # relay drops what a congested queue holds longer; `-slow` and `-fast` run the media clock 0.1%
+    # off the wall clock, as a publisher's capture device drifts.
+    # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
+    publish_clip() {
+        local clip="$1" variant="$2" pace=(-re) age=()
+        case "$variant" in
+            -slow) pace=(-readrate 0.999) ;;
+            -fast) pace=(-readrate 1.001) ;;
+            -evict) age=(--max-age 500ms) ;;
+        esac
+        ffmpeg -hide_banner -v error "${pace[@]}" -stream_loop -1 -i "$AQ_DIR/clips/$clip.opus" \
+            -ac 2 -c:a libopus -b:a 128k \
+            -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - |
+            "$MOQ" --connect "$RELAY_URL" --broadcast "clip-$clip$variant.hang" import ${age[@]+"${age[@]}"} fmp4
+    }
+
+    if [[ $LISTEN -eq 1 ]]; then
+        declare -A started=()
+        for tag in "${ROWS[@]}"; do
+            IFS=- read -r _ clip _ profile <<<"$tag"
+            # Push-to-talk publishes from the page's microphone, not a file.
+            [[ "$profile" != ptt ]] || continue
+            variant=$(clip_variant "$profile")
+            [[ -z "${started[$clip$variant]:-}" ]] || continue
+            started[$clip$variant]=1
+            harness_spawn "pub-$clip$variant" "$HARNESS_RUN/pub-$clip$variant.log" publish_clip "$clip" "$variant"
+        done
+    fi
+
+    # Only the publishers some row plays.
     for codec in "${CODECS[@]}"; do
-        harness_spawn "pub-$codec" "$HARNESS_RUN/pub-$codec.log" "publish_$codec"
+        [[ $LISTEN -eq 0 ]] || break
+        tone=0
+        av=0
+        for tag in "${ROWS[@]}"; do
+            IFS=- read -r _ row_codec _ profile <<<"$tag"
+            [[ "$row_codec" == "$codec" ]] || continue
+            if is_av "$profile"; then av=1; else tone=1; fi
+        done
+        [[ $tone -eq 0 ]] || harness_spawn "pub-$codec" "$HARNESS_RUN/pub-$codec.log" "publish_$codec"
+        [[ $av -eq 0 ]] || harness_spawn "pub-av-$codec" "$HARNESS_RUN/pub-av-$codec.log" publish_av "$codec"
     done
 
     # ── rows ────────────────────────────────────────────────────────────────
@@ -325,6 +499,8 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
     for tag in "${ROWS[@]}"; do
         row=$((row + 1))
         IFS=- read -r _ codec _ profile <<<"$tag"
+        # Push-to-talk plays both players in one run, below.
+        [[ "$profile" != ptt ]] || continue
         echo ""
         echo "── $tag ──"
 
@@ -341,30 +517,38 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             fi
             sleep 0.05
         done
+        # A profile's steps are timed from here, which the analysis places on the page's clock.
+        date +%s%3N >"$HARNESS_RUN/shaper-$tag.start"
 
+        # A listening row records what the player rendered; the Bluetooth row mutes for 2 s in 6,
+        # waking a simulated Bluetooth sink on each unmute.
+        listen=()
+        if is_clip "$codec"; then
+            listen=(--record)
+            [[ "$profile" != bluetooth ]] || listen+=(--mute "6000,2000" --bluetooth 250)
+        fi
         status=0
         if [[ "$tag" == native-* ]]; then
-            # A null sink per row, so no row inherits another's device state. Numbered rather
-            # than tagged: its socket path has to fit a Unix socket's 108 bytes.
+            # A null sink per row, so no row inherits another's device state.
             harness_spawn "driver-$tag" "$HARNESS_RUN/driver-$tag.log" \
-                python3 "$AQ_DIR/../lib/pulse.py" --dir "$HARNESS_RUN/pulse-$row" -- \
+                python3 "$AQ_DIR/../lib/pulse.py" --dir "$HARNESS_RUN/pulse-$tag" -- \
                 bun "$CLIENT/native.ts" \
                 --moq "$MOQ" \
                 --url "https://127.0.0.1:$SHAPER_PORT" \
                 --fingerprint "$RELAY_URL/certificate.sha256" \
-                --broadcast "tone-$codec.hang" \
+                --broadcast "$(broadcast_of "$codec" "$profile")" \
                 --delay "$(delay_of "$profile")" \
                 --duration "$DURATION" \
                 --tag "$tag" \
-                --out "$HARNESS_RUN"
+                --out "$HARNESS_RUN" ${listen[@]+"${listen[@]}"}
         else
-            capture_args=()
-            [[ $CAPTURE -eq 0 ]] || capture_args=(--capture)
+            capture_args=(${listen[@]+"${listen[@]}"})
+            [[ $CAPTURE -eq 0 ]] || capture_args+=(--capture)
             [[ $TRACE -eq 0 ]] || capture_args+=(--trace)
             harness_spawn "driver-$tag" "$HARNESS_RUN/driver-$tag.log" bun "$CLIENT/driver.ts" \
                 --url "http://127.0.0.1:$SHAPER_PORT" \
                 --fingerprint "$RELAY_URL/certificate.sha256" \
-                --broadcast "tone-$codec.hang" \
+                --broadcast "$(broadcast_of "$codec" "$profile")" \
                 --page "$HARNESS_RUN/page" \
                 --delay "$(delay_of "$profile")" \
                 --duration "$DURATION" \
@@ -384,11 +568,43 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
         harness_wait "$shaper_pid" || shaper_status=$?
         echo "$shaper_status" >"$HARNESS_RUN/shaper-$tag.status"
 
-        bun "$CLIENT/analyze.ts" --run "$HARNESS_RUN" --row "$tag" >"$HARNESS_RUN/$tag.summary.md" || {
+        # A listening row is heard and scored from its recording, below, not graded, and only if its
+        # player played and its impairment acted.
+        if is_clip "$codec"; then
+            if [[ $shaper_status -ne 0 ]]; then
+                echo "$tag: the shaper's profile never acted (status $shaper_status); not a $profile recording" >&2
+                failed=1
+            elif [[ $status -eq 0 ]]; then
+                LISTENED+=("$tag")
+            fi
+            continue
+        fi
+        analyze=(bun "$CLIENT/analyze.ts" --run "$HARNESS_RUN" --row "$tag")
+        ! is_av "$profile" || analyze+=(--shaper-profile "$AQ_DIR/profiles/$profile.toml")
+        "${analyze[@]}" >"$HARNESS_RUN/$tag.summary.md" || {
             echo "analyze failed for $tag" >&2
             failed=1
         }
     done
+
+    # ── push-to-talk ────────────────────────────────────────────────────────
+    # One run plays both players at once, straight off the relay: the page publishes the speech clip
+    # from its microphone, presses and releases it, and records what each player rendered.
+    if [[ " ${ROWS[*]} " == *"-ptt "* ]]; then
+        echo ""
+        echo "── push-to-talk ──"
+        ptt=(bun "$CLIENT/ptt.ts" --relay "$RELAY_URL" --clip "$AQ_DIR/clips/speech.opus" --duration "$DURATION" --out "$HARNESS_RUN")
+        [[ " ${ROWS[*]} " != *" native-speech-48000-ptt "* ]] || ptt+=(--moq "$MOQ")
+        harness_spawn ptt "$HARNESS_RUN/ptt.log" "${ptt[@]}"
+        status=0
+        harness_wait "$HARNESS_PID" || status=$?
+        if [[ $status -ne 0 ]]; then
+            failed=1
+            sed 's/^/  ptt: /' "$HARNESS_RUN/ptt.log" >&2 || true
+        else
+            for tag in "${ROWS[@]}"; do [[ "$tag" != *-ptt ]] || LISTENED+=("$tag"); done
+        fi
+    fi
 fi
 
 # ── replays ─────────────────────────────────────────────────────────────────
@@ -405,15 +621,29 @@ if [[ ${#REPLAYS[@]} -gt 0 ]]; then
     done
 fi
 
+# ── listen ──────────────────────────────────────────────────────────────────
+# Aligned, loudness-matched WAVs of every recording beside its clip, a blinded A/B page, and the
+# click detector's counts, under listen/.
+if [[ $LISTEN -eq 1 ]]; then
+    echo ""
+    bun "$CLIENT/listen.ts" --run "$HARNESS_RUN" --clips "$AQ_DIR/clips" --out "$HARNESS_RUN/listen" \
+        --rows "$(joined ${LISTENED[@]+"${LISTENED[@]}"})" || failed=1
+fi
+
 # ── grade ───────────────────────────────────────────────────────────────────
-echo ""
-grade=(bun "$CLIENT/grade.ts" --run "$HARNESS_RUN" --budgets "$AQ_DIR/budgets.json")
-[[ $ENFORCE -eq 0 ]] || grade+=(--enforce)
-"${grade[@]}" || failed=1
+# A listening run has nothing to grade: its rows are for ears.
+if [[ $LISTEN -eq 0 ]]; then
+    echo ""
+    grade=(bun "$CLIENT/grade.ts" --run "$HARNESS_RUN" --budgets "$AQ_DIR/budgets.json")
+    [[ $ENFORCE -eq 0 ]] || grade+=(--enforce)
+    "${grade[@]}" || failed=1
+fi
 
 if [[ -n "$OUT" ]]; then
     mkdir -p "$OUT"
     cp -R "$HARNESS_RUN/." "$OUT/"
     echo "saved: $OUT"
 fi
+[[ $LISTEN -eq 0 ]] || echo "listen: open ${OUT:-$HARNESS_RUN}/listen/index.html"
+
 exit "$failed"

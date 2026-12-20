@@ -193,6 +193,13 @@ macro_rules! common_set_tests {
 common_set_tests!(range_set, RangeSet);
 common_set_tests!(array_range_set, ArrayRangeSet);
 
+#[test]
+fn array_insert_one_max_is_rejected() {
+	let mut set = ArrayRangeSet::new();
+	assert!(!set.insert_one(u64::MAX));
+	assert!(set.is_empty());
+}
+
 /// A very simple reference implementation of a RangeSet
 struct RefRangeSet {
 	data: Vec<bool>,
@@ -276,4 +283,40 @@ fn overlapping() {
 	assert_eq!(overlapping(1..5), [0..2, 4..6]);
 	assert_eq!(overlapping(2..9), [4..6, 8..10]);
 	assert_eq!(overlapping(1..1), []);
+}
+
+proptest::proptest! {
+	#[test]
+	fn transitions(ops in proptest::collection::vec((0..5u8, 0..=32u64, 0..=32u64), 1..100)) {
+		let mut set = RangeSet::new();
+		let mut reference = RefRangeSet::new(32);
+		let mut promoted = false;
+		for (op, a, b) in ops {
+			let x = a.min(b)..a.max(b);
+			match op {
+				0 | 1 => assert_eq!(set.insert(x.clone()), reference.insert(x.clone())),
+				2 | 3 => assert_eq!(set.remove(x.clone()), reference.remove(x.clone())),
+				_ => {
+					let first = reference.elts().first().copied().map(|start| {
+						let end = (start..32).find(|&i| !reference.data[i as usize]).unwrap_or(32);
+						reference.remove(start..end);
+						start..end
+					});
+					assert_eq!(set.pop_min(), first);
+				}
+			}
+			assert_eq!(set.elts().collect::<Vec<_>>(), reference.elts());
+			assert_eq!(set.len(), reference.len());
+			promoted = match reference.len() {
+				0 => false,
+				1 => promoted,
+				_ => true,
+			};
+			assert_eq!(matches!(set, RangeSet::Tree(_)), promoted);
+			assert_eq!(set.is_empty(), reference.is_empty());
+			assert_eq!(set.contains(a), reference.data.get(a as usize) == Some(&true));
+			let expected = reference.elts().into_iter().filter(|i| x.contains(i));
+			assert!(set.overlapping(x.clone()).flatten().filter(|i| x.contains(i)).eq(expected));
+		}
+	}
 }

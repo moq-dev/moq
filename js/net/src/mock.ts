@@ -79,6 +79,8 @@ type StreamSet = Set<(err: Error) => void>;
 /** The data one side writes, queued in order while {@link MockTransport.hold} stalls its delivery. */
 type Held = { queue?: (() => void)[] };
 
+type Written = { first?: number; bytes: number };
+
 /**
  * What the peer sees of a local reset or stop reason: only its code, as on a real wire.
  * WebTransport sends a `WebTransportError`'s `streamErrorCode` and 0 for anything else.
@@ -97,6 +99,7 @@ function newStream(
 	streams: StreamSet,
 	held: Held,
 	latency?: Duration,
+	written?: Written,
 ): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
 	let reader!: ReadableStreamDefaultController<Uint8Array>;
 	// On a link with latency each write, close and reset lands that long after it was made, in
@@ -148,6 +151,10 @@ function newStream(
 				controller.signal.addEventListener("abort", end);
 			},
 			async write(chunk) {
+				if (written) {
+					written.first ??= chunk[0];
+					written.bytes += chunk.byteLength;
+				}
 				// Copy each chunk to simulate real WebTransport's kernel-boundary copy.
 				// Without this, Writer's scratch buffer reuse corrupts queued data.
 				const copy = new Uint8Array(chunk);
@@ -204,6 +211,8 @@ function deliver(held: Held): void {
 
 /** A fake {@link WebTransport} backed by in-memory streams, paired with a peer. */
 export class MockTransport implements WebTransport {
+	#uniWrites?: Written[];
+	#bidiWrites?: Written[];
 	readonly protocol: string;
 	readonly ready: Promise<undefined>;
 	readonly closed: Promise<WebTransportCloseInfo>;
@@ -397,7 +406,12 @@ export class MockTransport implements WebTransport {
 		if (!peer) throw new Error("no peer");
 
 		// One stream for each direction
-		const c2s = newStream(this.#streams, this.#held, this.#latency);
+		let written: Written | undefined;
+		if (this.#bidiWrites) {
+			written = { bytes: 0 };
+			this.#bidiWrites.push(written);
+		}
+		const c2s = newStream(this.#streams, this.#held, this.#latency, written);
 		const s2c = newStream(this.#streams, peer.#held, this.#latency);
 
 		// Local side: writes to c2s, reads from s2c
@@ -421,6 +435,18 @@ export class MockTransport implements WebTransport {
 		return local;
 	}
 
+	/** Record the first byte and size of what this side writes on bidi streams it opens from now on. */
+	recordBidiWrites(): readonly Written[] {
+		this.#bidiWrites ??= [];
+		return this.#bidiWrites;
+	}
+
+	/** Record the first byte and payload size of outgoing uni streams opened from now on. */
+	recordUniWrites(): readonly Written[] {
+		this.#uniWrites ??= [];
+		return this.#uniWrites;
+	}
+
 	async createUnidirectionalStream(options?: WebTransportSendStreamOptions): Promise<WritableStream<Uint8Array>> {
 		const peer = this.#peer;
 		if (!peer) throw new Error("no peer");
@@ -430,7 +456,12 @@ export class MockTransport implements WebTransport {
 			held = { queue: [] };
 			this.#heldUnis.push(held);
 		}
-		const c2s = newStream(this.#streams, held, this.#latency);
+		let written: Written | undefined;
+		if (this.#uniWrites) {
+			written = { bytes: 0 };
+			this.#uniWrites.push(written);
+		}
+		const c2s = newStream(this.#streams, held, this.#latency, written);
 
 		// Record before handing the peer its end, so a peer that waits for the stream to arrive
 		// always finds it here.

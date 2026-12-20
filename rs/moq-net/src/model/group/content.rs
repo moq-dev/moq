@@ -1,5 +1,6 @@
 //! Weak indexed identity; delivery records and streaming readers own the bytes.
 use super::*;
+use kio::Mutex;
 use std::collections::hash_map::RandomState;
 use std::hash::Hash;
 use std::sync::atomic::AtomicU64;
@@ -87,7 +88,7 @@ impl Content {
 		transferred: Option<cache::Extra>,
 	) -> Result<frame::Shared> {
 		let Spec { key, size, inflated } = spec;
-		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut state = self.state.lock();
 		if let Some(row) = state.get(&key) {
 			if let Some(shared) = row.content.upgrade() {
 				let matches = shared.size() as u64 == size && row.inflated == inflated;
@@ -146,19 +147,21 @@ impl Content {
 		self.frame_charge.fetch_add(bytes, Ordering::Relaxed);
 	}
 
-	pub(in crate::model) fn forget_frame(&self, key: Key, address: usize, charge: u64) {
+	/// Release a dropped frame's `charge`, and the row at `key` if `owns` finds the row is
+	/// that frame's rather than a successor's.
+	pub(in crate::model) fn forget_frame(&self, key: Key, owns: impl FnOnce(&frame::SharedWeak) -> bool, charge: u64) {
 		self.frame_charge
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| total.checked_sub(charge))
 			.expect("canonical frame charge underflow");
-		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-		if state.get(&key).is_some_and(|row| row.content.address() == address) {
+		let mut state = self.state.lock();
+		if state.get(&key).is_some_and(|row| owns(&row.content)) {
 			remove(&mut state, &key, &self.bill);
 		}
 	}
 
 	pub(super) fn attach(&self, charge: &cache::Charge) -> Option<Arc<Plain>> {
 		self.siblings.update(charge);
-		let mut plain = self.plain.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut plain = self.plain.lock();
 		self.views.fetch_add(1, Ordering::Relaxed);
 		if plain.as_ref().is_some_and(|plain| plain.lock().released.is_some()) {
 			*plain = Some(Arc::new(Plain::new(charge.extra())));
@@ -167,7 +170,7 @@ impl Content {
 	}
 
 	pub(super) fn detach(&self, err: Error) {
-		let plain = self.plain.lock().unwrap_or_else(PoisonError::into_inner);
+		let plain = self.plain.lock();
 		if self.views.fetch_sub(1, Ordering::AcqRel) == 1
 			&& let Some(plain) = plain.as_ref()
 		{
@@ -179,7 +182,6 @@ impl Content {
 	fn frames(&self) -> Vec<frame::Shared> {
 		self.state
 			.lock()
-			.unwrap_or_else(PoisonError::into_inner)
 			.values()
 			.filter_map(|row| row.content.upgrade())
 			.collect()
@@ -198,25 +200,20 @@ impl Content {
 
 	pub(super) fn size(&self) -> u64 {
 		self.bill.size()
-			+ self
-				.plain
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner)
-				.as_ref()
-				.map_or(0, |plain| plain.bill.size())
+			+ self.plain.lock().as_ref().map_or(0, |plain| plain.bill.size())
 			+ self.frame_charge.load(Ordering::Relaxed)
 	}
 }
 
 impl Drop for Content {
 	fn drop(&mut self) {
-		if let Some(plain) = self.plain.get_mut().unwrap_or_else(PoisonError::into_inner)
+		if let Some(plain) = self.plain.get_mut()
 			&& plain.lock().released.is_none()
 		{
 			plain.release(Error::Dropped);
 		}
-		if let Some((index, key)) = self.index.get_mut().unwrap_or_else(PoisonError::into_inner).take() {
-			let mut state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some((index, key)) = self.index.get_mut().take() {
+			let mut state = index.state.lock();
 			if state.get(&key).is_some_and(|owner| std::ptr::eq(owner.as_ptr(), self)) {
 				remove(&mut state, &key, index.bill.get().expect("registered index is billed"));
 			}
@@ -237,22 +234,22 @@ struct Index {
 
 impl Contents {
 	pub(in crate::model) fn get(&self, key: u64) -> Option<Arc<Content>> {
-		let index = self.0.lock().unwrap_or_else(PoisonError::into_inner).upgrade()?;
-		let state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let index = self.0.lock().upgrade()?;
+		let state = index.state.lock();
 		state.get(&key).and_then(Weak::upgrade)
 	}
 
 	pub(in crate::model) fn remove(&self, key: u64) {
-		let Some(index) = self.0.lock().unwrap_or_else(PoisonError::into_inner).upgrade() else {
+		let Some(index) = self.0.lock().upgrade() else {
 			return;
 		};
-		let mut state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut state = index.state.lock();
 		remove(&mut state, &key, index.bill.get().expect("registered index is billed"));
 	}
 
 	pub(in crate::model) fn insert(&self, key: u64, content: &Arc<Content>, charge: &cache::Charge) {
 		let index = {
-			let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+			let mut current = self.0.lock();
 			match current.upgrade() {
 				Some(index) => index,
 				None => {
@@ -262,7 +259,7 @@ impl Contents {
 				}
 			}
 		};
-		let mut state = index.state.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut state = index.state.lock();
 		let bill = index.bill.get_or_init(|| {
 			let bill = charge.extra();
 			bill.add((2 * size_of::<usize>() + size_of::<Index>()) as u64);
@@ -270,21 +267,57 @@ impl Contents {
 		});
 		insert(&mut state, key, Arc::downgrade(content), bill);
 		drop(state);
-		*content.index.lock().unwrap_or_else(PoisonError::into_inner) = Some((index, key));
+		*content.index.lock() = Some((index, key));
 	}
 }
 
 /// The actual weak-index/strong-frame ownership used by canonical cache accounting.
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 pub(crate) struct StorageBench {
 	content: Arc<Content>,
 	_owners: Vec<Vec<frame::Shared>>,
 	_charge: cache::Charge,
 }
 
-#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 impl StorageBench {
+	#[cfg(feature = "_fuzz")]
+	pub(crate) fn group_heap(live: fn() -> usize) -> (usize, u64) {
+		let pool = cache::Pool::unbounded();
+		let account = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
+		let charge = account.charge();
+		let baseline = pool.used();
+		let before = live();
+		let contents = Contents::default();
+		let content = Content::new(&charge, None);
+		content.attach(&charge);
+		contents.insert(0, &content, &charge);
+		assert!(Arc::ptr_eq(&contents.get(0).unwrap(), &content));
+
+		let entry = Entry::plain(frame::Frame::new(Timestamp::ZERO, Bytes::new()).into(), 0);
+		entry.release();
+		let release = Release::new(charge.extra());
+		assert!(release.error.lock().is_none());
+
+		// Sibling vector capacity is separate from the content, index and release bills.
+		let siblings = content.siblings.heap();
+		assert!(siblings > 0);
+		let heap = live() - before - siblings;
+		let billed = pool.used() - baseline;
+		content.detach(Error::Dropped);
+		(heap, billed)
+	}
+
 	pub(crate) fn new(frames: usize, views: usize) -> Self {
+		Self::build(frames, views, false)
+	}
+
+	/// [`Self::new`] with one view, each frame streamed in two chunks rather than handed over whole.
+	pub(crate) fn chunked(frames: usize) -> Self {
+		Self::build(frames, 1, true)
+	}
+
+	fn build(frames: usize, views: usize, chunked: bool) -> Self {
 		let account = cache::Track::new(
 			cache::Pool::unbounded(),
 			Default::default(),
@@ -295,20 +328,26 @@ impl StorageBench {
 		let content = Content::new(&charge, None);
 		let mut owners = Vec::with_capacity(frames);
 		for index in 0..frames {
-			owners.push(
-				content
-					.row(
-						Spec {
-							key: Key::Frame(index as u64),
-							size: 64,
-							inflated: None,
-						},
-						Input::Whole(Bytes::from(vec![0; 64]).into()),
-						&charge,
-						None,
-					)
-					.unwrap(),
-			);
+			let spec = Spec {
+				key: Key::Frame(index as u64),
+				size: 64,
+				inflated: None,
+			};
+			let owner = match chunked {
+				false => content.row(spec, Input::Whole(Bytes::from(vec![0; 64]).into()), &charge, None),
+				true => {
+					let buf = FrameBuf::new(64);
+					let owner = content.row(spec, Input::Stream(Some(buf.clone())), &charge, None);
+					buf.append(&[0; 32]).unwrap();
+					buf.append(&[0; 32]).unwrap();
+					// Committing a frame freezes it, as `Producer::finish` and canonicalizing do.
+					if let Ok(owner) = &owner {
+						owner.freeze();
+					}
+					owner
+				}
+			};
+			owners.push(owner.unwrap());
 		}
 		let held = (0..views).map(|_| owners.clone()).collect();
 		Self {
@@ -324,54 +363,4 @@ impl StorageBench {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn weak_indexes_remove_final_owners_without_losing_replacements() {
-		let pool = cache::Pool::unbounded();
-		let account = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
-		let charge = account.charge();
-		let baseline = pool.used();
-		let contents = Contents::default();
-		let old = Content::new(&charge, None);
-		contents.insert(7, &old, &charge);
-		let current = Content::new(&charge, None);
-		contents.insert(7, &current, &charge);
-		drop(old);
-		assert!(Arc::ptr_eq(&contents.get(7).unwrap(), &current));
-		let mut frames = Vec::new();
-		for index in 0..1024 {
-			frames.push(
-				current
-					.row(
-						Spec {
-							key: Key::Frame(index),
-							size: 0,
-							inflated: None,
-						},
-						Input::Whole(Bytes::new().into()),
-						&charge,
-						None,
-					)
-					.unwrap(),
-			);
-		}
-		assert_eq!(current.cost().0, 1024);
-		// Unordered final releases exercise removal while other weak rows remain.
-		for index in (0..512).rev() {
-			frames.swap_remove(index);
-		}
-		assert_eq!(current.cost().0, 512);
-		drop(frames);
-		assert_eq!(current.cost().0, 0);
-		assert_eq!(current.state.lock().unwrap().allocation_size(), 0);
-		drop(current);
-		assert!(contents.get(7).is_none());
-		assert_eq!(
-			pool.used(),
-			baseline,
-			"frame and group weak indexes own no dead history"
-		);
-	}
-}
+mod tests;

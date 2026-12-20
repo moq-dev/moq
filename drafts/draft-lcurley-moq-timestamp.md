@@ -24,7 +24,8 @@ informative:
 
 --- abstract
 
-This document specifies how a {{moqt}} track carries transport-level decode timestamps in its Group IDs and Object IDs using two MOQ Properties: `ID_TIMESCALE` (`0x40B70`, Track scope) and `TIMESTAMP_TIE` (`0x40B72`, Object scope).
+This document specifies how a {{moqt}} track carries transport-level decode timestamps in its Group IDs and Object IDs using `ID_TIMESCALE` and `TIMESTAMP_TIE`.
+An empty object with the `GROUP_FIN` property carries a group's end time.
 On a track declaring `ID_TIMESCALE`, each Group ID is the group's start time and each object's timestamp is `Group ID + Object ID - TIMESTAMP_TIE` (with absent `TIMESTAMP_TIE` equal to `0`).
 Exposing media time in IDs avoids per-object property overhead in the common case, coexists cleanly with {{loc}}, and lets relays make consistent age-based drop decisions without inspecting payloads.
 
@@ -43,13 +44,14 @@ Submit an [issue](https://github.com/moq-dev/moq/issues) or [PR](https://github.
 {{moqt}} treats object payloads as opaque, leaving media timing to application containers.
 Relays still need to know *when* a group and its objects occur (for age-based dropping, consistent expiration across hops regardless of buffering or jitter, time-based addressing, and low-overhead containers that derive presentation time from transport timestamps) without inspecting payloads.
 
-This document gives Group IDs and Object IDs a unit via one track-level property, **ID_TIMESCALE** (`0x40B70`), paired with one optional object-level tie-breaker property, **TIMESTAMP_TIE** (`0x40B72`).
+This document gives Group IDs and Object IDs a unit via one track-level property, **ID_TIMESCALE** (`0x40B70`), and defines two Object Properties, **TIMESTAMP_TIE** (`0x40B72`) for equal timestamps and **GROUP_FIN** (`0x40B74`) for group ends.
 Using a dedicated Track Property instead of {{loc}}'s `TIMESCALE` (`0x08`) lets {{loc}} tracks and ID-timed tracks coexist without ambiguity: LOC's `0x08` and `0x10` properties pass through relays opaquely.
 
 Group IDs and Object IDs already ascend on the wire, require no per-object property bytes when timestamps strictly increase, and survive every hop and cache unchanged.
 Groups and objects need not be consecutive: a timed track skips unused Group IDs (and MAY declare group gaps with Prior Group ID Gap per {{moqt}}) and skips unused Object IDs between timestamps.
 
-No SETUP negotiation is required: a peer that understands `ID_TIMESCALE` uses it, and one that does not ignores both properties per {{moqt}}.
+No SETUP negotiation is required.
+A relay can forward these properties opaquely. Senders use `GROUP_FIN` on both SUBSCRIBE and FETCH without SETUP negotiation. Upgrade receivers first, since older receivers may deliver an extra empty frame or fail to decode it.
 There is deliberately no default timescale; a track without `ID_TIMESCALE` is untimed.
 
 
@@ -70,7 +72,7 @@ Common values include `1000` (milliseconds), `1000000` (microseconds), `48000` (
 A value of `0` is invalid; a receiver MUST treat a track declaring `0` as untimed.
 
 `ID_TIMESCALE` is fixed for the lifetime of the track and MUST NOT change.
-A receiver decides whether a track is timed when it accepts the track; a track accepted without Track Properties (for example, via `INCLUDE_PROPERTIES=0`) is untimed.
+It still applies when a subscriber suppresses Track Properties with `INCLUDE_PROPERTIES=0`; a subscriber SHOULD only suppress Track Properties when it already knows the track's `ID_TIMESCALE`.
 
 ## TIMESTAMP_TIE Object Property {#timestamp-tie}
 `TIMESTAMP_TIE` is an optional object-level Key-Value-Pair carried in an object's Properties (or inside `IMMUTABLE_PROPERTIES` `0x0b`).
@@ -84,14 +86,36 @@ TIMESTAMP_TIE Object Property {
 ~~~
 
 A publisher omits `TIMESTAMP_TIE` when its value is `0`, and MUST NOT include it more than once on an object (whether mutable or sealed).
-Receivers treat an absent `TIMESTAMP_TIE` as `0`, and MUST treat a duplicate `TIMESTAMP_TIE` or a value exceeding `Group ID + Object ID` as a malformed track.
+Receivers treat an absent `TIMESTAMP_TIE` as `0`, and MUST treat a duplicate `TIMESTAMP_TIE` or a value exceeding `Group ID + Object ID` as a malformed track (or silently drop the individual datagram on a datagram track).
+
+
+## GROUP_FIN Object Property {#group-fin}
+A publisher declaring a group's end time MUST send a final normal object with zero payload and the following property, optionally inside `IMMUTABLE_PROPERTIES`:
+
+~~~
+GROUP_FIN Object Property {
+  Type (vi64) = 0x40B74,
+  Value (vi64) = 0,
+}
+~~~
+
+This object has Object Status 0 on a subgroup stream. A FETCH stream carries it without a status.
+Its timestamp is the declared end, assigned as in {{encoding}} after the last frame, or with no predecessor for a group without frames.
+The end MUST be at least the last frame's timestamp (or the group start for an empty group) and MUST NOT exceed the next group's start.
+Every frame MUST precede the next group's start.
+
+A receiver MUST consume this object as timing metadata before delivering frames. An empty normal object without `GROUP_FIN` remains a frame.
+A receiver MUST treat a repeated or nonzero `GROUP_FIN`, its use on an untimed track or a nonempty object, or another normal object following it in the group as a malformed track.
+A receiver MUST discard a datagram carrying `GROUP_FIN`.
+An End of Group or End of Track indication MAY follow independently.
+Neither a stream FIN nor a status alone declares a timestamp. A receiver MUST NOT treat a partial group as whole merely because it received `GROUP_FIN`.
 
 
 # Timestamp Encoding and Decoding {#encoding}
 
 On a track declaring `ID_TIMESCALE`:
 
-- **Group ID**: the group's start time in `ID_TIMESCALE` ticks, which is its first object's timestamp: that object has `Object ID = 0` and no `TIMESTAMP_TIE`.
+- **Group ID**: the group's start time in `ID_TIMESCALE` ticks, which is its first frame's timestamp when present: that frame has `Object ID = 0` and no `TIMESTAMP_TIE`.
 - **Object timestamp (decode time)**: for each object in a group with `Group ID`, `Object ID`, and `TIMESTAMP_TIE` (`0` when absent):
 
 ~~~
@@ -108,8 +132,8 @@ For each frame with decode timestamp `dts` in a group starting at `group_id` (wi
 3. `tie = (group_id + oid) - dts`.
 4. Emit the object with Object ID `oid`; attach `TIMESTAMP_TIE = tie` if and only if `tie > 0`.
 
-Frame 0 has `dts == group_id`, so it takes `Object ID = 0` with no `TIMESTAMP_TIE`, and no later frame falls below it.
-A receiver MUST refuse a group whose first object's timestamp is not its Group ID.
+Frame 0 has `dts == group_id`, so a publisher assigns `Object ID = 0` with no `TIMESTAMP_TIE`, and no later frame falls below it.
+A receiver MUST refuse a group whose first frame's computed timestamp is not its Group ID.
 When later frames advance by at least 1 tick, `tie == 0` on every frame and zero object-property bytes are sent.
 When three consecutive frames tie at `dts = group_id` (e.g., parameter sets or multi-slice pictures), they take Object IDs `0, 1, 2` with `TIMESTAMP_TIE` omitted (`0`), `1`, and `2`, each decoding to `group_id`.
 A stream with B-frames stamps decode time and carries each frame's presentation offset in its media container (e.g., a `CTS` offset added to the transport timestamp).
@@ -120,7 +144,7 @@ An `OBJECT_DATAGRAM` carries `Object ID = 0` (typically omitted) and `Group ID` 
 ## Receivers and Relays
 A receiver computes `timestamp = Group ID + Object ID - tie` in `ID_TIMESCALE` units for every subgroup object, fetch object, and datagram.
 A receiver MAY refuse an object whose computed timestamp exceeds its representable range.
-A relay forwarding a timed track preserves `Group ID`, `Object ID`, and `TIMESTAMP_TIE` unchanged between {{moqt}} peers, and converts directly to or from transport timestamps when bridging with other MoQ dialects.
+A relay forwarding a timed track preserves `Group ID`, `Object ID`, `TIMESTAMP_TIE`, and `GROUP_FIN` unchanged between {{moqt}} peers, and converts directly to or from transport timestamps when bridging with other MoQ dialects.
 
 An object's ID depends on every earlier object in its group, so a relay assigns them from the group's first object in order.
 Any copy of a group then yields the same Object ID and `TIMESTAMP_TIE` for each object, including after failing over to another upstream.
@@ -163,6 +187,7 @@ Provisional registrations in the "MOQ Properties" registry ({{moqt}}) from the F
 | :--- | :--- | :--- | :--- | :--- |
 | `0x40B70` | `ID_TIMESCALE` | Track | varint | {{id-timescale}} |
 | `0x40B72` | `TIMESTAMP_TIE` | Object | varint | {{timestamp-tie}} |
+| `0x40B74` | `GROUP_FIN` | Object | varint | {{group-fin}} |
 
 
 --- back
@@ -170,23 +195,16 @@ Provisional registrations in the "MOQ Properties" registry ({{moqt}}) from the F
 # Appendix A: Changelog
 {:numbered="false"}
 
-## moq-timestamp-03
-{:numbered="false"}
-
-- Replaced LOC's `TIMESCALE` (`0x08`) with dedicated Track Property `ID_TIMESCALE` (`0x40B70`) so ID-timed tracks and LOC tracks coexist cleanly.
-- Added per-object transport decode timestamps via `Object ID` and optional `TIMESTAMP_TIE` (`0x40B72`): `timestamp = Group ID + Object ID - TIMESTAMP_TIE`.
-- A group's timestamps never decrease; B-frame streams stamp decode time.
-- Removed the relay rule for raising decreasing object timestamps from other protocols.
-- Object IDs are derived from a group's first object, so every copy of a group yields the same IDs.
-- A relay holding a group that lacks an object derives IDs only for the objects before it.
-- A group starts at its first object's timestamp, so that object is `Object ID = 0` with no `TIMESTAMP_TIE`, and a receiver refuses a group whose first object misses its Group ID.
-
 ## moq-timestamp-02
 {:numbered="false"}
 
-- A timed track's Group ID is its start time in the Timescale. The TIMESTAMP object property no longer carries an object's time, and a receiver ignores it.
-- Replaced the wall-clock arrival-time fallback with untimed tracks: a track without TIMESCALE has no media time, and a relay forwards it untimed. A relay MAY drop one of its groups once a later group arrived longer ago than the threshold.
-- A receiver ignores an object-scope TIMESCALE.
+- Added `GROUP_FIN` (`0x40B74`) on an empty normal object to declare a group's end time and required non-overlapping group spans.
+- Replaced LOC's `TIMESCALE` (`0x08`) with dedicated Track Property `ID_TIMESCALE` (`0x40B70`) so ID-timed tracks and LOC tracks coexist cleanly; ignored object-scope `TIMESCALE` and the `TIMESTAMP` object property.
+- Replaced the wall-clock arrival-time fallback with untimed tracks: a track without `ID_TIMESCALE` has no media time and is forwarded untimed; a relay MAY still drop superseded untimed groups by arrival age.
+- Defined Group ID as the group's start time (its first frame's timestamp when present) and added per-object decode timestamps via `Object ID` and optional `TIMESTAMP_TIE` (`0x40B72`): `timestamp = Group ID + Object ID - TIMESTAMP_TIE`.
+- Required non-decreasing timestamps within a group (B-frame streams stamp decode time) and removed relay timestamp raising.
+- Derived Object IDs deterministically from a group's first object so every copy yields the same IDs; a relay missing a prefix or interior object serves only what ends before the hole.
+- Required receivers to refuse a group whose first frame's timestamp does not match its Group ID, and clarified that `ID_TIMESCALE` still applies under `INCLUDE_PROPERTIES=0` and malformed datagrams are dropped.
 
 # Acknowledgments
 {:numbered="false"}

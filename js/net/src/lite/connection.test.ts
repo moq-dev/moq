@@ -16,7 +16,9 @@ import { Timescale, Timestamp } from "../time.ts";
 import { wireOf } from "../wire.ts";
 import { type AnnounceBroadcast, encodeAnnounceBroadcast } from "./announce.ts";
 import { AnnounceStream } from "./announce_stream.ts";
+import { announceWriter } from "./announce_writer.test-util.ts";
 import { Connection, probeLevel } from "./connection.ts";
+import { Datagrams } from "./datagram.ts";
 import { Goaway } from "./goaway.ts";
 import { Group as GroupMessage } from "./group.ts";
 import { ProbeLevel, Setup } from "./setup.ts";
@@ -53,28 +55,28 @@ function transport(getStats?: () => Promise<unknown>): WebTransport {
 // advertising Report and then holding the subscriber's PROBE stream open with
 // nothing on it is the state this avoids.
 test("no getStats advertises None", async () => {
-	expect(await probeLevel(transport(), Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(transport()), Version.DRAFT_05)).toBe(ProbeLevel.None);
 });
 
 // Having the method is not the same as having a measurement.
 test("getStats with no usable metric advertises None", async () => {
 	const quic = transport(async () => ({ estimatedSendRate: null }));
-	expect(await probeLevel(quic, Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(quic), Version.DRAFT_05)).toBe(ProbeLevel.None);
 });
 
 test("either metric alone is enough to advertise Report", async () => {
 	const rateOnly = transport(async () => ({ estimatedSendRate: 1_000_000 }));
-	expect(await probeLevel(rateOnly, Version.DRAFT_05)).toBe(ProbeLevel.Report);
+	expect(probeLevel(await inspect(rateOnly), Version.DRAFT_05)).toBe(ProbeLevel.Report);
 
 	const rttOnly = transport(async () => ({ estimatedSendRate: null, smoothedRtt: 12.34 }));
-	expect(await probeLevel(rttOnly, Version.DRAFT_05)).toBe(ProbeLevel.Report);
+	expect(probeLevel(await inspect(rttOnly), Version.DRAFT_05)).toBe(ProbeLevel.Report);
 });
 
 // lite-03's PROBE has no RTT field, so an RTT is not something we could report
 // there even though we can measure it.
 test("an RTT alone is not reportable on a version that cannot carry one", async () => {
 	const rttOnly = transport(async () => ({ estimatedSendRate: null, smoothedRtt: 12.34 }));
-	expect(await probeLevel(rttOnly, Version.DRAFT_03)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(rttOnly), Version.DRAFT_03)).toBe(ProbeLevel.None);
 });
 
 // A transport that cannot answer tells us nothing, which is itself an answer. A
@@ -83,19 +85,39 @@ test("a throwing getStats advertises None rather than propagating", async () => 
 	const quic = transport(async () => {
 		throw new Error("no stats for you");
 	});
-	expect(await probeLevel(quic, Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(quic), Version.DRAFT_05)).toBe(ProbeLevel.None);
 });
 
 // Safari's stub reports a 0 RTT and no rate; once inspect() flags it, the wire says None.
 test("a stub getStats found at setup advertises None", async () => {
 	const stub = transport(async () => ({ smoothedRtt: 0, estimatedSendRate: null }));
-	await inspect(stub);
-	expect(await probeLevel(stub, Version.DRAFT_05)).toBe(ProbeLevel.None);
+	expect(probeLevel(await inspect(stub), Version.DRAFT_05)).toBe(ProbeLevel.None);
 
 	// A 0 RTT alongside a rate is not a stub.
 	const rate = transport(async () => ({ smoothedRtt: 0, estimatedSendRate: 1_000_000 }));
-	await inspect(rate);
-	expect(await probeLevel(rate, Version.DRAFT_05)).toBe(ProbeLevel.Report);
+	expect(probeLevel(await inspect(rate), Version.DRAFT_05)).toBe(ProbeLevel.Report);
+});
+
+test("an early PROBE waits for stub detection before sampling", async () => {
+	using clock = manual();
+	const pair = createMockTransportPair(ALPN_04);
+	const sample = Promise.withResolvers<Awaited<ReturnType<typeof pair.client.getStats>>>();
+	const getStats = spyOn(pair.client, "getStats").mockImplementation(() => sample.promise);
+	const pending = connect({ url: new URL("https://example.com/"), transport: pair.client });
+	const probe = await Stream.open(pair.server, { version: Version.DRAFT_04 });
+	await probe.writer.u53(StreamId.Probe);
+	await clock.advance(Duration.ZERO);
+	sample.resolve({ datagrams: {}, smoothedRtt: 0 });
+	const client = await pending;
+	try {
+		const reset = probe.reader.done().catch(fromTransport);
+		expect(await settlesWithin(reset, clock)).toBe(true);
+		expect(await reset).toMatchObject({ code: StreamCode.NotSupported });
+		expect(getStats).toHaveBeenCalledTimes(1);
+	} finally {
+		probe.close();
+		client.abort();
+	}
 });
 
 async function sendGoaway(server: WebTransport, uri: string): Promise<void> {
@@ -638,6 +660,7 @@ async function servedRawSubscription(alpn: string = ALPN_07, version: Version = 
 		closed = true;
 	});
 	return {
+		pair,
 		server,
 		subscriber,
 		closed: () => closed,
@@ -731,7 +754,7 @@ test("close waits for a request served while withdrawals are in flight", async (
 		connect({ url, transport: pair.client, consume: destination }),
 		accept({ url, transport: pair.server, publish: source.consume() }),
 	]);
-	const announced = destination.routes();
+	const announced = destination.wireRoutes();
 	let closed = false;
 	void pair.server.closed.then(() => {
 		closed = true;
@@ -1089,42 +1112,6 @@ for (const [name, violate] of [
 	});
 }
 
-// Reach the Announce Stream `quic` opens: `reset` resets it with `code`, 0 as a browser reports a closing
-// session's, and `stop` fails its writes from then on with the error a peer's STOP_SENDING raises.
-function announceWriter(quic: MockTransport): { reset(code?: number): void; stop(): void } {
-	let announce: WritableStreamDefaultWriter<Uint8Array> | undefined;
-	let stopped = false;
-	const create = quic.createUnidirectionalStream.bind(quic);
-	quic.createUnidirectionalStream = async (options) => {
-		const stream = await create(options);
-		const getWriter = stream.getWriter.bind(stream);
-		stream.getWriter = () => {
-			const writer = getWriter();
-			const write = writer.write.bind(writer);
-			let first = true;
-			writer.write = (chunk) => {
-				if (first && chunk?.[0] === DataType.Announce) announce = writer;
-				first = false;
-				if (stopped && writer === announce) {
-					return Promise.reject(
-						Object.assign(new Error("stopped"), { source: "stream", streamErrorCode: 0 }),
-					);
-				}
-				return write(chunk);
-			};
-			return writer;
-		};
-		return stream;
-	};
-	return {
-		reset: (code = 0) =>
-			void defined(announce).abort(Object.assign(new Error("gone"), { source: "stream", streamErrorCode: code })),
-		stop: () => {
-			stopped = true;
-		},
-	};
-}
-
 // A server closing a session resets its Announce Stream and stops the client's before its close
 // arrives, with a code Chrome reports as an application's 0: the client takes the server for
 // leaving, its routes end, and the session's close says why.
@@ -1144,8 +1131,8 @@ for (const name of ["resets", "stops"] as const) {
 		]);
 		const cam = up.route(Path.from("up/cam"));
 		const room = down.route(Path.from("down/room"));
-		const atServer = fromClient.routes();
-		const atClient = fromServer.routes();
+		const atServer = fromClient.wireRoutes();
+		const atClient = fromServer.wireRoutes();
 		let closed = false;
 		void pair.client.closed.then(() => {
 			closed = true;
@@ -1154,6 +1141,8 @@ for (const name of ["resets", "stops"] as const) {
 		try {
 			expect(await atServer.next()).toMatchObject({ prefix: Path.from("up/cam"), kind: "start" });
 			expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "start" });
+			const ended = atClient.next();
+			while (!atClient.synced.peek()) await atClient.synced.changed();
 
 			if (name === "resets") {
 				serverAnnounce.reset();
@@ -1162,7 +1151,10 @@ for (const name of ["resets", "stops"] as const) {
 				// The client learns of the stop on its next send.
 				late.push(up.route(Path.from("up/late")));
 			}
-			expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "offline" });
+			expect(await ended).toMatchObject({ prefix: Path.from("down/room"), kind: "offline" });
+			// With no reconnect loop to discover it next, a leaving peer's routes are simply gone,
+			// and the listing stays synced (`Reload` holds its own across the departure).
+			expect(atClient.synced.peek()).toBe(true);
 			// What the peer still sends on its own stream about the routes that ended, such as a
 			// claim it now withdraws, is ignored.
 			if (name === "stops") room.broadcast.close();
@@ -1203,7 +1195,7 @@ for (const [code, transport] of [
 			accept({ url, transport: pair.server, publish: down.consume() }),
 		]);
 		const room = down.route(Path.from("down/room"));
-		const atClient = fromServer.routes();
+		const atClient = fromServer.wireRoutes();
 		try {
 			expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "start" });
 			serverAnnounce.reset(code);
@@ -1291,8 +1283,8 @@ test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 an
 	]);
 	const cam = up.route(Path.from("up/cam"));
 	const room = down.route(Path.from("down/room"));
-	const atServer = fromClient.routes();
-	const atClient = fromServer.routes();
+	const atServer = fromClient.wireRoutes();
+	const atClient = fromServer.wireRoutes();
 	let closed = false;
 	void pair.server.closed.then(() => {
 		closed = true;
@@ -1345,12 +1337,11 @@ test("a bidirectional stream of the Announce type is unknown to moq-lite-07", as
 	}
 });
 
-// FETCH (bidi 0x3) is served on no version: it resets only that stream with NOT_SUPPORTED, keeping
-// the session, and a fetch still gets the group (lite-05/06 through a copy's subscription, lite-07
-// through a one-shot SUBSCRIBE).
+// FETCH (bidi 0x3) is served only on lite-05/06 (see `fetch.test.ts`): elsewhere it resets only
+// that stream with NOT_SUPPORTED, keeping the session, and lite-07 still fetches the group through
+// a one-shot SUBSCRIBE.
 for (const [alpn, version] of [
-	[ALPN_05, Version.DRAFT_05],
-	[ALPN_06, Version.DRAFT_06],
+	[ALPN_04, Version.DRAFT_04],
 	[ALPN_07, Version.DRAFT_07],
 ] as const) {
 	test(`a bidirectional stream of FETCH's type 3 is refused with NOT_SUPPORTED: ${alpn}`, async () => {
@@ -1389,15 +1380,112 @@ for (const [alpn, version] of [
 			await settle();
 			expect(closed).toBe(false);
 
-			const fetched = await wireOf(client).consume(Path.from("room")).track("video").fetchGroup(0n);
-			const frame = await fetched.readFrame();
-			expect(new TextDecoder().decode(frame?.payload)).toBe("ok");
-			fetched.close();
+			// Lite-04 has no way to fetch at all.
+			if (version === Version.DRAFT_07) {
+				const fetched = await wireOf(client).consume(Path.from("room")).track("video").fetchGroup(0n);
+				const frame = await fetched.readFrame();
+				expect(new TextDecoder().decode(frame?.payload)).toBe("ok");
+				fetched.close();
+			}
 		} finally {
 			client.abort();
 			server.abort();
 			route.broadcast.close();
 			origin.close();
+		}
+	});
+}
+
+test("consumeBroadcast subscribes and fetches directly without announcements on moq-lite-07", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new Producer();
+	const route = origin.route(Path.from("direct/lite"));
+	const producer = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+	const g0 = hooks.appendNext(producer);
+	g0.writeFrame(textFrame("direct-lite", Timestamp.fromMillis(0)));
+	g0.finish();
+
+	const server = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.server,
+		version: Version.DRAFT_07,
+		publish: origin.consume(),
+	});
+	const client = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.client,
+		version: Version.DRAFT_07,
+	});
+	try {
+		const broadcast = client.consumeBroadcast("direct/lite");
+		const fetched = await broadcast.track("video").fetchGroup(0n);
+		const frame = await fetched.readFrame();
+		expect(new TextDecoder().decode(frame?.payload)).toBe("direct-lite");
+		fetched.close();
+		broadcast.close();
+	} finally {
+		client.abort();
+		server.abort();
+		route.broadcast.close();
+		origin.close();
+	}
+});
+
+test("consumeBroadcast shares one broadcast per path, stamps its path, and ends every clone with the session", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const server = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.server,
+		version: Version.DRAFT_07,
+	});
+	const client = new Connection({
+		url: new URL("https://relay.example/"),
+		quic: pair.client,
+		version: Version.DRAFT_07,
+	});
+	try {
+		const first = client.consumeBroadcast("direct/shared");
+		const second = client.consumeBroadcast("direct/shared");
+		expect(first.path).toBe(Path.from("direct/shared"));
+		expect(second.path).toBe(Path.from("direct/shared"));
+		// Shared: releasing one handle leaves the broadcast open for the other.
+		first.close();
+		expect(second.closed.peek()).toBeUndefined();
+
+		const clone = second.clone();
+		second.close();
+		expect(clone.closed.peek()).toBeUndefined();
+
+		client.abort();
+		expect(await clone.closed).toBeNull();
+		// A broadcast consumed after the session ended is already over.
+		expect(await client.consumeBroadcast("direct/late").closed).toBeNull();
+	} finally {
+		client.abort();
+		server.abort();
+	}
+});
+
+for (const live of [true, false]) {
+	test(`DATAGRAMS reusing a ${live ? "live" : "released"} SUBSCRIBE ID`, async () => {
+		const version = Version.DRAFT_07;
+		const served = await servedRawSubscription();
+		try {
+			if (!live) {
+				served.subscriber.writer.close();
+				await served.subscriber.reader.closed;
+			}
+			const stream = await Stream.open(served.pair.client, { version });
+			await stream.writer.u53(StreamId.Datagrams);
+			await new Datagrams({ id: 0n, broadcast: Path.from("room"), track: "audio", priority: 0 }).encode(
+				stream.writer,
+				version,
+			);
+			await settle();
+			expect(served.closed()).toBe(live);
+			if (live) expect((await served.pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
+		} finally {
+			served.cleanup();
 		}
 	});
 }

@@ -182,19 +182,19 @@ impl Metrics {
 		self.sample()
 	}
 
-	/// Note audio resuming after a declared silence at media `timestamp`.
-	pub(super) fn utterance(&mut self, timestamp: Duration) {
+	/// Note audio resuming after a declared silence.
+	pub(super) fn utterance(&mut self, utterance: moq_audio::playout::Utterance) {
 		self.utterances.push(Utterance {
-			at: ms(Instant::now().duration_since(self.start)),
-			timestamp: ms(timestamp),
+			at: ms(utterance.at.saturating_duration_since(self.start)),
+			timestamp: ms(utterance.start),
 		});
 	}
 
 	/// Count received audio the player discarded rather than handed to the
-	/// speaker, and whether that started a skip.
-	pub(super) fn trimmed(&mut self, audio: Duration, skip: bool) {
+	/// speaker, and the skips that started.
+	pub(super) fn trimmed(&mut self, audio: Duration, skips: u64) {
 		self.trimmed += audio;
-		self.skips += skip as u64;
+		self.skips += skips;
 	}
 
 	/// End the measurement: close any gap still open and write one last sample.

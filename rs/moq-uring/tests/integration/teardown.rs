@@ -254,3 +254,39 @@ fn a_driver_that_never_ran_fails_its_handshake() {
 		Poll::Ready(Err(quic::Error::Io(_)))
 	));
 }
+
+/// No operation need be in flight for a future to be waiting. A checked-out
+/// transmit slot, for example, can be held beyond the lifetime of the worker.
+#[test]
+fn shutdown_wakes_socket_and_endpoint_waiters() {
+	use test_env::schedule::Signal;
+
+	let Some(worker) = worker("teardown") else { return };
+	let handle = worker.handle();
+	let socket = || {
+		let mut config = udp::Config::default();
+		config.tx_buffers_max = 1;
+		handle.udp(UdpSocket::bind("127.0.0.1:0").unwrap(), config).unwrap()
+	};
+	let server = quic::Endpoint::new(
+		quic::endpoint::Config::default().with_server(server_config(&support::certs().unwrap())),
+		socket(),
+	)
+	.unwrap();
+	let raw = socket();
+	let std::task::Poll::Ready(Ok(_held)) = raw.poll_acquire(&kio::Waiter::noop()) else {
+		panic!("one slot")
+	};
+	let waits = [Signal::new(), Signal::new(), Signal::new()].map(|(signal, waker)| (signal, kio::Waiter::new(waker)));
+	assert!(raw.poll_acquire(&waits[0].1).is_pending());
+	assert!(raw.poll_recv(&waits[1].1).is_pending());
+	assert!(server.poll_accept(&waits[2].1).is_pending());
+	drop(worker);
+	assert_eq!(waits.each_ref().map(|(signal, _)| signal.take()), [true; 3]);
+	assert!(matches!(raw.poll_acquire(&waits[0].1), std::task::Poll::Ready(Err(_))));
+	assert!(matches!(raw.poll_recv(&waits[1].1), std::task::Poll::Ready(Err(_))));
+	assert!(matches!(
+		server.poll_accept(&waits[2].1),
+		std::task::Poll::Ready(Err(_))
+	));
+}

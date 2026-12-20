@@ -7,7 +7,7 @@ use crate::catalog::millis::MillisCeil;
 
 /// The binary tracks a broadcast publishes, keyed by track name.
 ///
-/// Each frame is an opaque blob: a thumbnail, a serialized state snapshot, a sequence of samples in
+/// Each frame is an opaque blob: a serialized state snapshot or a sequence of samples in
 /// some application format. Each entry says how to read the track (its [`mode`](BinaryConfig::mode))
 /// without a consumer having to know the application.
 /// Use [`Json`](crate::catalog::Json) instead when the payloads are JSON, so a generic consumer can
@@ -99,7 +99,7 @@ pub struct BinaryConfig {
 	#[serde_as(as = "serde_with::DisplayFromStr")]
 	pub mode: Mode,
 
-	/// An optional media type for each payload (e.g. `image/jpeg`). Purely descriptive: a consumer
+	/// An optional media type for each payload (e.g. `application/cbor`). Purely descriptive: a consumer
 	/// that doesn't recognize it can still read the track.
 	#[serde(default)]
 	#[serde_as(as = "crate::catalog::NotNull")]

@@ -43,7 +43,6 @@ const WheelProfileSchema = z.object({
 	/** `Gamepad.buttons` indices; omitted when the driver skipped the binding. */
 	gearUp: z.optional(z.number()),
 	gearDown: z.optional(z.number()),
-	estop: z.optional(z.number()),
 });
 type WheelProfile = z.infer<typeof WheelProfileSchema>;
 
@@ -62,10 +61,7 @@ export const DEFAULT_PROFILE: WheelProfile = {
 };
 
 /**
- * Rate limits in normalized units per second, deliberately much faster than
- * {@link module:input.RATES}: the wheel is absolute, so clamping it hard would
- * desync the rim from the commanded angle - the driver's hands would say one
- * thing and the truck another. These only bite on a yank or a source handoff.
+ * Limit abrupt changes on a yank or a source handoff.
  */
 export const WHEEL_RATES = {
 	/** Full lock to full lock in ~1.3 s. */
@@ -95,7 +91,7 @@ const MOVE_EPSILON = 0.02;
 const ARM_MAX_THROTTLE = 0.05;
 
 /** A control that can be bound to a wheel button. */
-type WheelButton = "gearUp" | "gearDown" | "estop";
+type WheelButton = "gearUp" | "gearDown";
 
 /** One poll of the wheel, already normalized into drive units. */
 export interface WheelSample {
@@ -169,17 +165,7 @@ export function applyWheel(
 }
 
 /** Which input source currently owns the drive axes. */
-export type InputSource = "keyboard" | "wheel";
-
-/** The outcome of one arbitration tick. */
-interface Arbitration {
-	source: InputSource;
-	/**
-	 * True on the single tick an armed wheel disappeared, so the caller can fail
-	 * safe exactly once rather than pinning the axes every frame afterwards.
-	 */
-	lost: boolean;
-}
+export type InputSource = "keyboard" | "wheel" | "disconnected";
 
 /**
  * Decide which source owns the axes this tick.
@@ -189,12 +175,10 @@ interface Arbitration {
  * what hands it control. Handing control back to the keyboard is the caller's
  * job (any drive key does it), since the wheel can't observe that.
  */
-export function arbitrate(current: InputSource, sample: WheelSample | undefined): Arbitration {
-	if (!sample) return { source: "keyboard", lost: current === "wheel" };
-	if (current !== "wheel" && sample.moved && sample.throttle <= ARM_MAX_THROTTLE) {
-		return { source: "wheel", lost: false };
-	}
-	return { source: current, lost: false };
+export function arbitrate(current: InputSource, sample: WheelSample | undefined): InputSource {
+	if (!sample) return current === "wheel" ? "disconnected" : current;
+	if (sample.moved && sample.throttle <= ARM_MAX_THROTTLE) return "wheel";
+	return current;
 }
 
 /**
@@ -205,55 +189,12 @@ export function arbitrate(current: InputSource, sample: WheelSample | undefined)
  * unplugged has taken the control surface that was setting throttle with it, so
  * holding its last command is the runaway case. Cut the throttle and brake.
  *
- * Steering deliberately *holds* rather than centering the way e-stop does: the
+ * Steering deliberately *holds* at its last angle: the
  * driver has lost their input device, and trading uncommanded throttle for an
  * uncommanded swerve mid-corner is not an improvement.
  */
 export function failSafe(current: DriveState): Pick<DriveState, "steering" | "throttle" | "brake"> {
 	return { steering: current.steering, throttle: 0, brake: 1 };
-}
-
-/**
- * Hold a takeover's pedals until a wheel pedal moves.
- *
- * A takeover starts at zero throttle and full brake, and the truck keeps them
- * until the driver changes a pedal. The wheel is absolute, so chasing pedals
- * that sit wherever they were left would release that brake, or ramp up an
- * accelerator held down across the handoff, without the driver touching either.
- * While held, the wheel steers but leaves the pedals alone.
- */
-export class PedalHold {
-	#held = false;
-	/** The wheel's pedals when the hold started, captured from the first sample. */
-	#baseline: Pick<WheelSample, "throttle" | "brake"> | undefined;
-
-	/** Start holding, after a takeover or calibration reset the pedals to rest. */
-	start() {
-		this.#held = true;
-		this.#baseline = undefined;
-	}
-
-	/** Stop holding, because another input changed the pedals. */
-	stop() {
-		this.#held = false;
-	}
-
-	/** Track this frame's sample and return whether the pedals are still held. */
-	update(sample: Pick<WheelSample, "throttle" | "brake"> | undefined): boolean {
-		if (!this.#held) return false;
-		if (!sample) {
-			// A replacement device has its own resting positions.
-			this.#baseline = undefined;
-		} else if (!this.#baseline) {
-			this.#baseline = { throttle: sample.throttle, brake: sample.brake };
-		} else if (
-			Math.abs(sample.throttle - this.#baseline.throttle) > MOVE_EPSILON ||
-			Math.abs(sample.brake - this.#baseline.brake) > MOVE_EPSILON
-		) {
-			this.#held = false;
-		}
-		return this.#held;
-	}
 }
 
 /** Device-id fragments that identify a wheel outright, lowercased. */
@@ -409,10 +350,9 @@ export class Wheel {
 	}
 
 	*#bindings(): Generator<[WheelButton, number]> {
-		const { gearUp, gearDown, estop } = this.#profile;
+		const { gearUp, gearDown } = this.#profile;
 		if (gearUp !== undefined) yield ["gearUp", gearUp];
 		if (gearDown !== undefined) yield ["gearDown", gearDown];
-		if (estop !== undefined) yield ["estop", estop];
 	}
 
 	#adopt(pad: PadLike) {
@@ -543,12 +483,6 @@ const CALIBRATION_STEPS: readonly CalibrationStep[] = [
 		prompt: "Press the paddle or button for SHIFT DOWN.",
 		optional: true,
 	},
-	{
-		key: "estop",
-		kind: "button",
-		prompt: "Press the button you want to use for E-STOP.",
-		optional: true,
-	},
 ];
 
 /**
@@ -652,7 +586,6 @@ export class Calibration {
 			brake,
 			gearUp: this.#draft.gearUp,
 			gearDown: this.#draft.gearDown,
-			estop: this.#draft.estop,
 		};
 	}
 
@@ -673,7 +606,7 @@ export class Calibration {
 
 	#usedButtons(): Set<number> {
 		const used = new Set<number>();
-		for (const index of [this.#draft.gearUp, this.#draft.gearDown, this.#draft.estop]) {
+		for (const index of [this.#draft.gearUp, this.#draft.gearDown]) {
 			if (index !== undefined) used.add(index);
 		}
 		return used;

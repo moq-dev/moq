@@ -15,7 +15,7 @@ mod endpoint;
 pub mod recv;
 pub mod send;
 
-pub use connection::Connection;
+pub use connection::{Connecting, Connection};
 pub use endpoint::Endpoint;
 
 pub(crate) use connection::Shared;
@@ -149,6 +149,7 @@ fn with_qlog(transport: &mut kuic::transport::Config, config: &transport::Config
 /// The per-connection knobs both roles share.
 fn transport_config(config: &transport::Config) -> Result<kuic::transport::Config, Error> {
 	let mut transport = kuic::transport::Config::default();
+	transport.address_discovery = config.address_discovery;
 	transport.idle_timeout = config.idle_timeout;
 	transport.handshake_timeout = config.handshake_timeout;
 	// Our defaults where the caller set none, rather than kuic's; the rate caps pass through.

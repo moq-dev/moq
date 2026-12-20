@@ -42,27 +42,27 @@ stands unread, so its frames are never observed. When it is
 [backlog](#the-joins-backlog), they report its arrival instead, which ends the
 join as late as its observed backlog would.
 
-Natively that holds only as far as the caller lets it. The container consumer
+A standalone native decoder uses a single container consumer. It
 reads groups in sequence order and applies its age budget inside `read()`, so a
 group skipped for age is never observed, and a frame queued behind a stalled
 group is observed when the stall clears. A missing group, one that has delivered
 no frame, is given up by the live join's `max` alone, like any stale
 group; its `min` only sets where the join starts. Each frame is timed by when it
 landed in the node's cache, not when the read reached it, so the frames a hole
-holds back read as on time rather than as jitter. The browser player leaves the hole to the transport: it reads its audio
+holds back read as on time rather than as jitter.
+
+The browser player and `moq play` leave the hole to the transport. Each reads audio
 through an ordered track reader whose own live join's `max` is what the ring holds of
 the delay plus the stretch threshold, past which the ring would skip the hole's
 audio anyway, and plays each gap that reader reports as the hole. The reader
 gives up on a missing group by the same two clocks as any stale group: once the
-newest frame is that far past where the group after it starts, or that group
-arrived that long ago. A late burst that fills a hole a moment after the group
+newest frame is that far past the earliest frame known in any group after it, or
+the group after it arrived that long ago. A late burst that fills a hole a moment after the group
 past it lands still plays it, and a viewer resuming behind a replayed backlog
 does not hold the live audio for the backlog's oldest group. That reader's
 budget is its own: a second subscription to the same track, read in arrival
 order, observes every frame its own wider budget receives, so the late groups
-the reader gives up on are still measured. A caller that estimates keeps the budget past the target, which is why
-`moq play` waits on a stalled audio group for the delay plus the estimate's 2 s
-ceiling. The observation is also only as honest as
+the reader gives up on are still measured. The observation is also only as honest as
 the caller is prompt: `read()` is timed when it resolves, so a player drains it
 as packets come and lets the playback buffer hold the target, rather than
 pacing reads to the speaker.
@@ -72,11 +72,9 @@ drop is not the receiver's own doing. The live join's max drops groups
 before any container sees them, at the relay and in the receiver's own transport
 subscriber, so a subscription cut to the target hides every frame later than
 the target: the estimate creeps up one bucket at a time while the frames it
-should have measured go unplayed. Both implementations subscribe with the delay
-plus the estimate's own 2 s ceiling, whatever the player's `stretch` setting:
-`moq play` through its age budget, and the browser through the audio
-subscription it observes arrivals on, beside the narrower ordered one it plays. So any lateness the estimator can measure is
-observed at once. A buffered browser player keeps its subscription at least the
+should have measured go unplayed. In automatic mode both implementations subscribe with the delay
+plus the estimate's own 2 s ceiling on the arrival reader, whatever the player's
+`stretch` setting. The ordered reader uses the shorter playback budget. A buffered browser player keeps its subscription at least the
 delay plus its lookahead.
 Browser video keeps the shared budget, because a longer one fetches whole stale
 groups, so a broadcast with no audio measures only the lateness that budget
@@ -312,6 +310,8 @@ timestamp holds them still, since a frame more than `WINDOW` behind the newest
 is not measured, and that holds its own stall open: it freezes its own
 broadcast's estimate, at no cost beyond the four numbers.
 
+<a id="the-joins-backlog"></a>
+
 ### The join's backlog
 
 A subscription opens with the backlog its relay holds, delivered faster than real
@@ -518,7 +518,7 @@ The shared playout is the largest requirement among the renditions actually
 subscribed:
 
 ```
-playout = max over subscribed renditions of (delay + target)
+playout = max over subscribed renditions of (network + extra)
 ```
 
 A receiver **must not** subtract one rendition's `delay` from another's. Each is
@@ -549,12 +549,13 @@ So each track's anchor follows its arrivals later on sustained evidence. A
 track's arrivals fall into back-to-back windows of `WINDOW` of arrival time, the
 arrival that closes one counting in it and opening the next. When a window
 closes and every arrival in it trailed the track's anchor by more than **half
-the delay**, the anchor moves later to the window's earliest arrival. The
+the network delay**, the anchor moves later to the window's earliest arrival. The
 reference is still the earliest anchor, so it moves fully once every arriving
 track has followed; a track that stops arriving keeps its anchor and holds the
 reference where it was.
 
-Half the delay is the deadband because a smaller trail is not worth a move: it
+Half the **network** delay is the deadband because presentation latency is already
+known and does not describe path jitter. A smaller network trail is not worth a move: it
 spends at most half the buffer, and a noisy path's fastest frame per window
 wanders by far less than the target that same spread sizes. Replayed through the
 Nightly's captured arrivals, a 10 or 20 ms deadband moved the reference two to
@@ -569,14 +570,20 @@ pads past it, and video holds a frame. No latency is added to absorb a step
 before it is evidence, so the frames between the step and the move are late.
 
 The `clock/corpus.json` cases hold `js/watch` `Sync` and `moq_mux::sync` to the
-same reference series. Each case fixes the delay and plays runs of arrivals,
+same reference series. Each case fixes the total delay and plays runs of arrivals,
 `frames` of them `every` milliseconds from `start`, cycling through `tracks` and
 the arrival-minus-media `offsets`, and gives the `reference` offset after each run.
+A fixed target uses half the configured delay. In auto mode, each track supplies
+`network` and `extra`. The largest sum sets presentation delay, while half the
+largest network term sets the deadband, even when different tracks supply them.
 
 A track that replaces another in the same slot and on the same broadcast path,
 such as the new name a codec change publishes under, continues the outgoing
-track's histogram, prior weight included, instead of starting over. The path's
-arrivals did not change with the name; a track on another path starts from the prior.
+track's histogram, prior weight included, instead of starting over. In the
+browser, a track without its own same-path predecessor continues an
+active sibling's histogram on that path. Unmuting can therefore use what video
+has learned. The rendition's resolved broadcast path counts, including any
+override. Without a match the track starts from the prior.
 Restarting would drop the target to the cold-start 100 ms at the switch, then
 raise it as the lateness is relearned, and the playout follows both moves. Only the
 reference window restarts, so the new track's frames are measured against its
@@ -587,7 +594,8 @@ if that interval closed at the switch, judged by the outgoing track's join: a sw
 and would otherwise drop the outage's one observation.
 
 A subscription the viewer stops and starts again on the same path, as a pause or
-a hidden tab does, continues the same way. The stop says nothing about the path,
+a hidden tab does, continues the same way. So does the arrival observer when
+returning from a fixed delay to auto. The stop says nothing about the path,
 as a [declared silence](#declared-silence) says nothing about it. Starting over
 would give the first outage after the resume a tenth of the histogram, so one
 late flush would hold the target near its own lateness for a half-life. A
@@ -619,9 +627,22 @@ raised to the output latency, as [Fixed targets](#fixed-targets) describes.
 
 ## Rise, fall, startup, and the ceiling
 
-There is **no separate rise or fall limiter**. The histogram is the only
-dynamic, and a second rate limit on top of it would be two knobs describing one
-behaviour.
+The **target** has no separate rise or fall limiter. Subscriptions, buffer
+sizes and the speaker clock use it immediately. A newly unmuted output needs
+its full lead even when video has been playing closer to live.
+
+During automatic browser playback, video absorbs a rise of up to 500 ms by
+playing at 90% speed until it reaches the target while audio is still cold.
+Once audio is established, video takes any increase in device latency immediately
+because the ring renders further ahead. The remaining rise can ease only within
+the ring's stretch bound (including lookahead unless stretch is zero), up to
+500 ms. Each change counts from
+the delay already reached, even if the previous target was higher. This trades
+a brief lead over newly joined audio for continuous motion. Larger rises,
+decreases below the current delay, startup, a new timeline
+and explicit delay changes take effect immediately. Native parity for this
+pacing and same-path handoff belongs in `moq_mux::sync` alongside
+[`moq_audio::playout`](/lib/rs/moq-audio).
 
 The asymmetry a playout target needs falls out of the shape rather than being
 dialled in. An underrun is an audible glitch and excess buffer is latency nobody
@@ -742,7 +763,15 @@ In the browser this is the numeric `delay` setting; natively it is
 `estimate` defaults to `true`, which runs the estimator instead and never goes
 below that `min`. The two spell the same thing the same way on purpose. It is
 distinct from `delay.max`, which is the live-edge skip budget and not a buffer.
-The same `min` is where a cold join starts.
+The same `min` is where a cold join starts. When driving a native shared clock,
+use the same duration for its fallback and for every active track's target.
+Leave the audio control's catalog offset unset for a fixed total.
+
+Fixed playback skips the extra 2 s observation budget. The browser uses one
+ordered subscription and waits only for audio it can still play within the
+stretch window or buffered lookahead. Switching to auto starts a separate
+arrival observer without restarting delivery or the codec. Native playback
+also limits the extra wait to the stretch window.
 
 ## Constants
 
@@ -780,7 +809,7 @@ sample-rate-locked ring buffers and WSOLA and packet loss concealment, where
 this is a few hundred lines of estimator whose shape would then be its. Neither
 `webrtc-rs` nor `str0m` implements playout at all, GStreamer's
 `rtpjitterbuffer` solves clock skew rather than target sizing and is LGPL, and
-no browser-usable port exists.
+`@meowdia/stray` offers a separate browser playout implementation.
 
 ## Conformance corpus
 
@@ -846,10 +875,12 @@ the `bun doc/concept/audio-jitter/corpus.ts` command above. It runs in
 
 Every player plays received PCM onto the shared clock by one rule driven by
 audio's lag behind that clock: native playback in `rs/moq-audio`, and the
-browser in the AudioWorklet's ring in `js/watch`, live or buffered. Neither
-generates replacement audio for a missing packet, so a hole in the media plays
-as a hole. The estimator above is unchanged. Both share the decision, the
-splice, and the [corpus](#stretch-corpus) below.
+browser in the AudioWorklet's ring in `js/watch`, live or buffered. A decoder
+with native packet loss concealment can fill a hole first. Native `libopus`
+conceals whole packets for up to 100 ms per loss and fades the last one only
+when silence remains. It never conceals across a declared end. Any remaining
+hole plays as silence. Both players share the decision, the splice, and the
+[corpus](#stretch-corpus) below.
 
 So in steady state audio plays on the shared clock at the playout delay. Audio
 off the clock by less than the `stretch` threshold plays faster or slower onto
@@ -858,7 +889,13 @@ content; past the threshold it snaps onto the clock, as video does. When the
 audio received ahead of the playhead is about to run out, playback slows down
 to bridge the gap, never trailing the clock past the threshold. A congestion
 stall within the threshold costs a slowdown, a gap, and a catch-up; one past it
-costs a skip. Audio that arrives trailing the clock past the threshold, such as a
+costs a skip. The default 200 ms threshold limits **media lag** before a
+skip. Silence can last longer while the network catches up. Once current
+audio returns, making up 200 ms at 10% takes about 2 s. It can take longer
+as the rate tapers near the clock or while the last 500 ms of buffer depth
+show too little room to speed up.
+
+Audio that arrives trailing the clock past the threshold, such as a
 publisher's replayed history ahead of the live edge, is decoded only to warm the
 codec and never reaches the playout buffer, so playback starts at the live edge
 instead of anchoring on the backlog. The exception is audio up to an end the
@@ -888,22 +925,29 @@ runs at the cap and a smaller one decays with a 500 ms time constant.
 
 ### Decision
 
-At each hop boundary a player decides on four inputs, in frames:
+At each hop boundary a player decides on five inputs, in frames:
 
 - `lag`: how far the playhead trails the shared clock, negative when it plays
   ahead of it. The clock is where it stands at that boundary, so it advances
   through a device read.
 - `depth`: the received audio ahead of the playhead, decoded or not.
+- `trough`: the least `depth` at the last 50 hop boundaries the player decided
+  (500 ms), this one included, each less the shifts splices took since, so
+  speeding up never takes the same room twice. A skip that drops what the
+  stretch holds starts it afresh. Arrivals spaced further apart than the
+  window still cycle.
 - `bound`: how far audio may trail the clock: the player's `stretch` setting
   (200 ms by default), or for a buffered player the larger of it and the
-  lookahead. It sizes nothing else.
+  lookahead. Fixed playback uses it to bound how long to wait for late audio.
+  The auto observer has its own 2 s reach.
 - `read`: what the device reads at once, the device period natively and the
   render quantum in the browser.
 
 With `cushion = 2 * hop + read` and `least = floor(hop / 2)`, the decision is a
-`pace` (the rate less real time: positive plays faster), the least and most one
-splice may shift the playhead (`low` and `high`; a positive shift skips ahead,
-a negative one repeats), and whether it is `urgent`:
+`pace` (the rate less real time: positive plays faster), the range one splice
+may shift the playhead (`low` and `high`, which the splice may widen toward
+zero; a positive shift skips ahead, a negative one repeats), and whether it is
+`urgent`:
 
 1. `bound <= 0`: hold.
 2. `depth < cushion` and `lag < bound`: bridge, with `pace = -CAP`,
@@ -911,15 +955,23 @@ a negative one repeats), and whether it is `urgent`:
 3. `|lag| <= least`: hold.
 4. Otherwise `pace = clamp(lag * 1000 / (R * GAIN), -CAP, CAP)`, not urgent.
    Behind the clock, `low = least` and
-   `high = floor(min(lag + least, depth - cushion))`; ahead of it,
+   `high = floor(min(lag + least, trough - cushion))`; ahead of it,
    `low = ceil(lag - least)` and `high = -least`.
 
-Hold is `pace = low = high = 0`, not urgent. So a splice moves the playhead at
-least half a hop, never carries it more than half a hop past the clock, never
-speeds up into the bridge's cushion, and a bridge never lets audio trail the
+Hold is `pace = low = high = 0`, not urgent. So a splice onto the clock moves
+the playhead at least half a hop, no splice carries it more than half a hop
+past the clock or speeds up into the bridge's cushion, and a bridge never lets audio trail the
 clock past the bound. The cushion is the stretch's window less the hop a splice
 plays, and one device read: a slowdown must start while a splice still has
 received audio to search.
+
+Speeding up reads the `trough` rather than the `depth`, since arrivals land a
+frame or a flush at a time: the depth peaks as one lands and falls to its
+trough before the next. Speeding up into a peak would leave the next trough
+inside the cushion for a bridge to repeat, and the two would cycle for as long
+as the clock asks for less depth than the cushion and that sawtooth, splicing
+every few hops for no net movement. On the trough, a playhead asked for less
+settles behind the clock by what the cushion needs, and stops splicing.
 
 A moved target moves the clock, so a rise leaves audio ahead of it and a fall
 leaves audio behind, and both become ordinary slowing down and speeding up
@@ -949,6 +1001,14 @@ when urgent. The shift's range is
 the decision's `[low, high]`, within ±`floor(allowance)`, at least `-head` (the
 history held) and at most what is held past the playhead less a hop; when not
 urgent, also within a hop of `owed`, `[ceil(owed) - hop, floor(owed) + hop]`.
+So a splice keeps a tone's phase, the range then widens toward zero. With
+`near` and `far` its ends' distances from zero in the pace's direction, a
+splice that is not urgent waits until `far >= hop`; then `near` becomes
+`min(near, max(far - hop, min(least, ceil(far / 2))))`. Every range from half
+its far end, or from `least`, to the far end holds a whole period of any tone it
+reaches, so a splice onto the clock keeps the phase of any period up to a hop,
+and a bridge, which cannot wait for a spent allowance to refill, that of any
+period up to its reach.
 An empty range, or a zero shift, splices nothing. A splice subtracts its shift
 from `owed`, clamped to ±`span`, and its size from the allowance, so past one
 span the stretch never moves the playhead faster than the cap.
@@ -964,7 +1024,9 @@ score(s) = sum(x[c][p+k] * x[c][p+s+k]) / sqrt(sum(x[c][p+k]^2) * sum(x[c][p+s+k
            summed over k in [0, hop) and every channel c
 ```
 
-or zero when either energy is zero. It first scores every shift from the near
+or zero when either energy is zero. When slowing down, a silent natural hop
+plays unchanged so the splice cannot repeat the preceding speech.
+The search first scores every shift from the near
 end of the range toward the far end, the near end being `low` when speeding up
 and `high` when slowing down, in steps of `max(1, floor(R / 8000))`; then every
 single shift within one step less a frame of the best, in the same direction.
@@ -1016,7 +1078,9 @@ them apart: it plays up to about a span longer than received.
 `depth` counts everything received ahead of the playhead, decoded or still
 encoded, in the browser. The browser holds the part of the target above its
 ring's floor encoded, and a buffered player its whole lookahead. Native
-playback decodes everything at once and counts only decoded PCM. The browser's
+playback counts only decoded PCM. It holds excess delay encoded once the
+ring can cover its opening latency, configured minimum and stretch window,
+within the available room. The browser's
 decode gate releases a playing ring's next frame while what it was given,
 landed or still decoding, reaches less than its floor and one window past the
 playhead, so the ring always holds a full window to stretch, and a hole in the
@@ -1035,7 +1099,7 @@ of about one window.
 ### Stretch corpus
 
 `audio-jitter/stretch/decisions.json` holds the rule's cases, each a device
-rate and the four inputs with the decision they produce. Compare exactly.
+rate and the five inputs with the decision they produce. Compare exactly.
 
 `audio-jitter/stretch/corpus.json` holds the splice's cases, each a device rate
 and channel count, interleaved input PCM, the decision for each hop boundary
@@ -1044,7 +1108,9 @@ interleaved output PCM. The input is fed as a player does, topped up to a
 window before each boundary. Compare shifts exactly and output within 1e-6
 absolute sample amplitude. It covers a hold, speeding up and slowing down on
 a voiced signal, a bridge through its allowance and the refill after, a pace
-that turns around, a narrow range, music, noise, silence, linked stereo,
+that turns around, a range too narrow to splice onto the clock, tones kept in
+phase by a widened range and by a bridge with a spent allowance, music, noise,
+silence, linked stereo,
 stereo in opposite phase, and splices at 8, 16, 44.1, and 48 kHz.
 
 `stretch/reference.ts` generated both, from this page and not from either

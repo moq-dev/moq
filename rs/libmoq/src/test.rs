@@ -2217,16 +2217,18 @@ fn timestamps_round_trip_exactly() {
 			..c_track_info(&moq_net::track::Info::default())
 		};
 		let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr().cast(), name.len(), &c_info) });
-		let datagram_track = id(unsafe {
-			moq_publish_datagrams(
-				broadcast,
-				name.as_ptr().cast(),
-				name.len(),
-				&moq_datagram_info {
-					priority: 0,
-					timescale: scale.unwrap_or_default(),
-				},
-			)
+		let datagram_track = with_frozen_datagram_clock(|| {
+			id(unsafe {
+				moq_publish_datagrams(
+					broadcast,
+					name.as_ptr().cast(),
+					name.len(),
+					&moq_datagram_info {
+						priority: 0,
+						timescale: scale.unwrap_or_default(),
+					},
+				)
+			})
 		});
 		let json_name = format!("{name}.json");
 		let json_track = create(&json_name);
@@ -2486,6 +2488,14 @@ fn raw_track_publish_consume() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A datagram track captures its clock at creation, including on the first request.
+/// Freeze just that clock so a descheduled callback cannot lose the only datagram to
+/// expiry. Leave the runtime and subscription deadlines alone.
+fn with_frozen_datagram_clock<T>(create: impl FnOnce() -> T) -> T {
+	let _clock = kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
+	create()
+}
+
 /// Wait until a datagram producer has a reader.
 fn wait_datagram_reader(track: u32) {
 	let mut datagrams = State::lock()
@@ -2665,15 +2675,17 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 	let stream_watcher = id(unsafe { moq_publish_track_demand(stream, Some(channel_callback), stream_demand.ptr) });
 	assert_eq!(stream_demand.recv(), moq_demand::MOQ_DEMAND_UNWANTED as i32);
 	let dg_cb = Callback::new();
-	let consumer = id(unsafe {
-		moq_consume_datagrams(
-			consume,
-			name.as_ptr() as *const c_char,
-			name.len(),
-			0,
-			Some(channel_callback),
-			dg_cb.ptr,
-		)
+	let consumer = with_frozen_datagram_clock(|| {
+		id(unsafe {
+			moq_consume_datagrams(
+				consume,
+				name.as_ptr() as *const c_char,
+				name.len(),
+				0,
+				Some(channel_callback),
+				dg_cb.ptr,
+			)
+		})
 	});
 	let request = id(request_cb.recv());
 	let track = id(unsafe {
@@ -2741,9 +2753,11 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 #[test]
 fn a_datagram_only_track_is_read() {
 	let broadcast = moq_net::broadcast::Info::new().produce();
-	let mut datagrams = broadcast
-		.create_datagrams("events", moq_net::datagram::Info::default())
-		.unwrap();
+	let mut datagrams = with_frozen_datagram_clock(|| {
+		broadcast
+			.create_datagrams("events", moq_net::datagram::Info::default())
+			.unwrap()
+	});
 	let consume = i32::from(State::lock().consume.start(broadcast.consume(), None).unwrap()) as u32;
 
 	let name = b"events";
@@ -2800,16 +2814,18 @@ fn raw_track_datagram_publish_consume() {
 	let broadcast = publish_broadcast(origin, path);
 
 	let track_name = b"events";
-	let track = id(unsafe {
-		moq_publish_datagrams(
-			broadcast,
-			track_name.as_ptr() as *const c_char,
-			track_name.len(),
-			&moq_datagram_info {
-				priority: 0,
-				timescale: 1_000_000,
-			},
-		)
+	let track = with_frozen_datagram_clock(|| {
+		id(unsafe {
+			moq_publish_datagrams(
+				broadcast,
+				track_name.as_ptr() as *const c_char,
+				track_name.len(),
+				&moq_datagram_info {
+					priority: 0,
+					timescale: 1_000_000,
+				},
+			)
+		})
 	});
 
 	let consume = request_broadcast(origin, path);
@@ -3190,6 +3206,109 @@ fn meta_reads_past_an_aborted_group() {
 		MetaEvent::End(0),
 		"only the track's end ends it"
 	);
+	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
+	drop(unsafe { Box::from_raw(tx) });
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A metadata subscription with its own preferences, as [consume_meta] opens one with the defaults.
+fn consume_meta_with(
+	consume: u32,
+	name: &[u8],
+	subscription: &moq_subscription,
+) -> (u32, mpsc::Receiver<MetaEvent>, *mut mpsc::Sender<MetaEvent>) {
+	let (tx, rx) = mpsc::channel::<MetaEvent>();
+	let tx = Box::into_raw(Box::new(tx));
+	let meta = id(unsafe {
+		moq_consume_meta(
+			consume,
+			name.as_ptr() as *const c_char,
+			name.len(),
+			subscription,
+			Some(meta_callback),
+			tx as *mut c_void,
+		)
+	});
+	(meta, rx, tx)
+}
+
+/// A group stalled mid-stream holds back no later group: once newer content is `delay.max` ahead,
+/// the metadata read gives it up as a gap and delivers the newer group's headers.
+#[test]
+fn meta_reads_past_a_stalled_group() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"meta-reads-past-a-stalled-group");
+	let name = b"video";
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &MICRO_TRACK) });
+	let consume = consume_local(broadcast);
+	let subscription = moq_subscription {
+		delay: moq_delay {
+			max_us: 1_000,
+			..moq_delay::default()
+		},
+		ranges: std::ptr::null(),
+		ranges_len: 0,
+	};
+	let (meta, rx, tx) = consume_meta_with(consume, name, &subscription);
+
+	// Group 0 sends one frame, then stalls unfinished.
+	let stalled = id(track_group(track, b"key", micros(0)));
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(0, 0, 3, 0));
+	assert_eq!(
+		unsafe { moq_publish_track_frame(track, b"next".as_ptr(), 4, &micros(5_000)) },
+		0
+	);
+	assert_eq!(rx.recv().expect("gap"), MetaEvent::Gap(0..1, MOQ_ERROR_MOQ));
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(5_000, 0, 4, 5_000));
+
+	assert_eq!(moq_publish_group_finish(stalled), 0);
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(rx.recv().expect("terminal"), MetaEvent::End(0));
+	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
+	drop(unsafe { Box::from_raw(tx) });
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A metadata read runs in start order as a raw read does, so groups the publisher dropped below
+/// a held one arrive as their gap before it, rather than being passed over in silence.
+#[test]
+fn meta_reads_dropped_groups_as_gaps() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"meta-reads-dropped-groups-as-gaps");
+	let name = b"video";
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &MICRO_TRACK) });
+	let consume = consume_local(broadcast);
+	// From the oldest group, so the read waits on the groups below the head.
+	let ranges = [moq_range {
+		start: time(0),
+		start_present: true,
+		..moq_range::default()
+	}];
+	let subscription = moq_subscription {
+		delay: moq_delay {
+			max_unlimited: true,
+			..moq_delay::default()
+		},
+		ranges: ranges.as_ptr(),
+		ranges_len: ranges.len(),
+	};
+	let (meta, rx, tx) = consume_meta_with(consume, name, &subscription);
+
+	let requests_cb = Callback::new();
+	let dynamic = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), requests_cb.ptr) });
+	assert_eq!(moq_publish_requests_drop(dynamic, 0, 3), 0);
+	assert_eq!(moq_publish_group_finish(id(append_group(track, 3))), 0);
+	assert_eq!(rx.recv().expect("gap"), MetaEvent::Gap(0..3, MOQ_ERROR_MOQ));
+	assert!(matches!(rx.recv().expect("header"), MetaEvent::Header(3, 0, _, 3)));
+
+	assert_eq!(moq_publish_requests_cancel(dynamic), 0);
+	assert_eq!(requests_cb.recv_terminal(), 0);
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(rx.recv().expect("terminal"), MetaEvent::End(0));
 	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
 	drop(unsafe { Box::from_raw(tx) });
 	assert_eq!(moq_publish_close(broadcast), 0);
@@ -5420,27 +5539,46 @@ fn closing_a_broadcast_ends_its_fill_handlers() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// A live fill handler keeps no track open: freeing the track unfinished ends it for its readers,
-/// and ends the handler with `0`.
+/// A fill handler live when its track is freed unfinished goes on serving the track's history, the
+/// groups below where it dropped, until its broadcast closes, which ends the handler with `0`.
 #[test]
-fn freeing_a_track_ends_its_fill_handler() {
+fn a_freed_track_s_fill_handler_serves_until_its_broadcast_closes() {
 	let origin = id(moq_origin_create());
 	let broadcast = publish_broadcast(origin, b"fill-handler-free");
 	let name = b"data";
-	let track =
-		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	// Kept past newer groups, so the history below the newest stays readable.
+	let info = moq_track_info {
+		max_age_unlimited: true,
+		..MICRO_TRACK
+	};
+	let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) });
 	let demand_cb = ProtocolCallback::new();
 	let _watcher = id(unsafe { moq_publish_track_demand(track, Some(protocol_callback), demand_cb.ptr) });
 	assert_eq!(demand_cb.recv().0, moq_demand::MOQ_DEMAND_UNWANTED as i32);
 	let fill_cb = Callback::new();
-	let _requests = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), fill_cb.ptr) });
+	let requests = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), fill_cb.ptr) });
+	// Created through the handler, so the groups below it stay owed rather than skipped.
+	let live = b"live";
+	let group = id(unsafe { moq_publish_requests_create_group(requests, live.as_ptr(), live.len(), &micros(10)) });
+	assert_eq!(moq_publish_group_finish(group), 0);
 
 	assert_eq!(moq_publish_track_free(track), 0);
-	assert_eq!(fill_cb.recv_terminal(), 0, "the handler ends with its track");
+	let fetch = fetch_group(broadcast, "data", 5, 0);
+	let request = id(fill_cb.recv());
+	let group = id(moq_group_request_accept(request));
+	let payload = b"history";
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(5)) },
+		0
+	);
+	assert_eq!(moq_publish_group_finish(group), 0);
+	assert_eq!(fetch.recv_timeout(TIMEOUT).unwrap().unwrap(), (0, payload.to_vec()));
+
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(fill_cb.recv_terminal(), 0, "the handler ends with its broadcast");
 	let (code, protocol) = demand_cb.recv();
 	assert_eq!(code, 0, "the released track nobody wants ends cleanly");
 	assert!(protocol.is_none());
-	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
@@ -5458,7 +5596,7 @@ fn closing_a_broadcast_ends_its_open_tracks_as_unroutable() {
 	let broadcast = publish_broadcast(origin, b"close-unroutable");
 	let consume = consume_local(broadcast);
 	let name = b"data";
-	let _track =
+	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
 	let (tx, rx) = mpsc::channel::<(i32, i32)>();
 	let tx = Box::into_raw(Box::new(tx));
@@ -5473,8 +5611,16 @@ fn closing_a_broadcast_ends_its_open_tracks_as_unroutable() {
 		)
 	});
 
+	// The reader subscribes asynchronously. Closing between lookup and subscription
+	// would seal an unwanted track cleanly instead of aborting a live reader.
+	let mut demand = State::lock()
+		.publish
+		.track_demand(Id::try_from(track).unwrap())
+		.unwrap();
+	crate::ffi::RUNTIME.block_on(async { while !demand.wanted_changed().await.unwrap() {} });
+
 	assert_eq!(moq_publish_close(broadcast), 0);
-	let (code, retry) = rx.recv_timeout(TIMEOUT).expect("the reader outlived its broadcast");
+	let (code, retry) = rx.recv().expect("reader callback channel closed");
 	assert!(code < 0, "the reader fails, got {code}");
 	assert_eq!(retry, moq_retry::MOQ_RETRY_REROUTE as i32);
 	assert_eq!(moq_consume_close(consume), 0);
@@ -5964,6 +6110,82 @@ fn track_request_accepted_after_the_broadcast_closes_is_refused() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// An encoder serving a track request after its broadcast closed refuses it, as a raw accept
+/// does, and its subscriber sees the publisher leave rather than a track that never carries frames.
+#[test]
+fn track_request_encoded_after_the_broadcast_closes_is_refused() {
+	let audio_input = moq_audio_encoder_input {
+		format: moq_audio_sample_format::MOQ_AUDIO_SAMPLE_FORMAT_F32 as u32,
+		sample_rate: 48_000,
+		channels: 1,
+	};
+	let audio_output = moq_audio_encoder_output {
+		codec: moq_audio_codec::MOQ_AUDIO_CODEC_OPUS as u32,
+		sample_rate: 0,
+		channels: 0,
+		bitrate: 0,
+		frame_duration_us: 0,
+	};
+	let video_input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: moq_video_frame_rate {
+			numerator: 30,
+			denominator: 1,
+		},
+	};
+	let video_output = moq_video_encoder_output {
+		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+		bitrate: 0,
+		join_us: 0,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
+		encoder: std::ptr::null(),
+		encoder_len: 0,
+	};
+	type Encode<'a> = &'a dyn Fn(u32) -> i32;
+	let encoders: [(&[u8], Encode); 2] = [
+		(b"encode-closed/audio", &|request| unsafe {
+			moq_track_request_encode_audio(request, &audio_input, &audio_output, std::ptr::null())
+		}),
+		(b"encode-closed/video", &|request| unsafe {
+			moq_track_request_encode_video(request, &video_input, &video_output, std::ptr::null())
+		}),
+	];
+	for (path, encode) in encoders {
+		let origin = id(moq_origin_create());
+		let broadcast = publish_broadcast(origin, path);
+		let request_cb = Callback::new();
+		let _dynamic = id(unsafe { moq_publish_requests(broadcast, Some(channel_callback), request_cb.ptr) });
+
+		let consume = consume_local(broadcast);
+		let frame_cb = ProtocolCallback::new();
+		let media = b"media";
+		id(unsafe {
+			moq_consume_track(
+				consume,
+				media.as_ptr() as *const c_char,
+				media.len(),
+				std::ptr::null(),
+				Some(protocol_callback),
+				frame_cb.ptr,
+			)
+		});
+
+		let request = id(request_cb.recv());
+		assert_eq!(moq_publish_close(broadcast), 0);
+		assert_eq!(encode(request), MOQ_ERROR_NOT_FOUND);
+		// `Unroutable`, which sends the subscriber to another route, not the encoder's `NotFound`.
+		let (code, protocol) = frame_cb.recv();
+		assert!(code < 0, "the subscription ended, got {code}");
+		let protocol = protocol.expect("the close carries its protocol code");
+		assert_eq!(protocol.kind, moq_protocol_kind::MOQ_PROTOCOL_KIND_UNROUTABLE as u32);
+		assert_eq!(request_cb.recv_terminal(), 0);
+		assert_eq!(moq_consume_close(consume), 0);
+		assert_eq!(moq_origin_close(origin), 0);
+	}
+}
+
 /// Fetch one group of a published track from Rust, since the C ABI has no fetch consumer yet,
 /// delivering the consumer's index at resolve and the first frame's payload, or the fetch error.
 fn fetch_group(
@@ -6167,13 +6389,14 @@ fn outstanding_group_request(path: &[u8]) -> Outstanding {
 	}
 }
 
-/// A handler that ends with its track withdraws a group request still unanswered, as it would
+/// A handler that ends with its broadcast withdraws a group request still unanswered, as it would
 /// once its reader left: nothing watches for that reader any more, and the request would hold its
-/// fill.
+/// fill. Freeing the track first ends neither: the handler goes on serving the track's history.
 #[test]
-fn a_handler_ended_by_its_track_withdraws_its_unanswered_group_request() {
+fn a_handler_ended_by_its_broadcast_withdraws_its_unanswered_group_request() {
 	let outstanding = outstanding_group_request(b"track-dynamic-withdrawn");
 	assert_eq!(moq_publish_track_free(outstanding.track), 0);
+	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
 	assert_eq!(outstanding.group_cb.recv_terminal(), 0);
 	let mut start = 0u64;
 	assert!(
@@ -6181,7 +6404,6 @@ fn a_handler_ended_by_its_track_withdraws_its_unanswered_group_request() {
 		"withdrawn with its handler"
 	);
 	drop(outstanding.reader);
-	assert_eq!(moq_publish_close(outstanding.broadcast), 0);
 	assert_eq!(moq_origin_close(outstanding.origin), 0);
 }
 
@@ -7515,6 +7737,21 @@ fn audio_raw_decode_reads_the_encoder_end() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A finite batch must wait for the asynchronous decoder to subscribe.
+fn wait_video_viewer(producer: u32) {
+	let cb = Callback::new();
+	let watcher = id(unsafe { moq_encode_video_demand(producer, Some(channel_callback), cb.ptr) });
+	let first = cb.recv();
+	let wanted = if first == moq_demand::MOQ_DEMAND_UNWANTED as i32 {
+		cb.recv()
+	} else {
+		first
+	};
+	assert_eq!(wanted, moq_demand::MOQ_DEMAND_WANTED as i32);
+	assert_eq!(moq_publish_demand_cancel(watcher), 0);
+	assert_eq!(cb.recv_terminal(), 0);
+}
+
 /// The publish-side mirror of [`video_raw_decode`]: hand raw RGBA to
 /// `moq_encode_video` and read decoded I420 back out of
 /// `moq_decode_video`, so the encode and decode halves meet on the wire.
@@ -7555,13 +7792,6 @@ fn video_raw_publish_consume() {
 		assert_eq!(unsafe { moq_encode_video_frame(producer, &frame) }, 0);
 	};
 
-	// The catalog rendition only exists once the importer has parsed the codec
-	// config out of an encoded keyframe, so publish before subscribing.
-	assert_eq!(moq_encode_video_cut(producer), 0);
-	for i in 0..5u64 {
-		publish(i);
-	}
-
 	let consume = request_broadcast(origin, path);
 	let catalog_cb = Callback::new();
 	let catalog_task = id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), catalog_cb.ptr) });
@@ -7580,10 +7810,9 @@ fn video_raw_publish_consume() {
 	};
 	let frame_cb = Callback::new();
 	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, &decoder, Some(channel_callback), frame_cb.ptr) });
-
-	// Keep feeding the encoder so the subscriber has frames to decode after it
-	// joins, whatever the group boundary it landed on.
-	for i in 5..20u64 {
+	wait_video_viewer(producer);
+	assert_eq!(moq_encode_video_cut(producer), 0);
+	for i in 0..20u64 {
 		publish(i);
 	}
 
@@ -7742,11 +7971,6 @@ fn decode_first_frame(output: &moq_video_decoder_output) -> (u32, u32, usize) {
 		assert_eq!(unsafe { moq_encode_video_frame(producer, &frame) }, 0);
 	};
 
-	assert_eq!(moq_encode_video_cut(producer), 0);
-	for i in 0..5u64 {
-		publish(i);
-	}
-
 	let consume = request_broadcast(origin, path);
 	let catalog_cb = Callback::new();
 	let catalog_task = id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), catalog_cb.ptr) });
@@ -7754,8 +7978,9 @@ fn decode_first_frame(output: &moq_video_decoder_output) -> (u32, u32, usize) {
 
 	let frame_cb = Callback::new();
 	let consumer = id(unsafe { moq_decode_video(catalog_id, 0, output, Some(channel_callback), frame_cb.ptr) });
-
-	for i in 5..20u64 {
+	wait_video_viewer(producer);
+	assert_eq!(moq_encode_video_cut(producer), 0);
+	for i in 0..20u64 {
 		publish(i);
 	}
 
@@ -7853,6 +8078,10 @@ fn video_raw_publish_from_many_threads() {
 	};
 	let producer = id(unsafe { moq_encode_video(broadcast, std::ptr::null(), 0, &input, &output, std::ptr::null()) });
 
+	let consume = request_broadcast(origin, b"video-raw-threads-test");
+	let (_reader, frames) = subscribe_named_track(consume, b"0.avc3");
+	wait_video_viewer(producer);
+
 	// A fresh caller thread per frame, never the one that published.
 	let rgba = std::sync::Arc::new(gray_rgba(320, 240));
 	for i in 0..8u64 {
@@ -7878,6 +8107,12 @@ fn video_raw_publish_from_many_threads() {
 		.join()
 		.unwrap();
 
+	// The group end times the last picture without adding a ninth frame.
+	for _ in 0..8 {
+		assert_eq!(moq_consume_track_read_free(id(frames.recv())), 0);
+	}
+	assert_eq!(frames.recv_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
@@ -7926,6 +8161,10 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 	let stalled = id(unsafe { moq_encode_video(broadcast, std::ptr::null(), 0, &input, &output, std::ptr::null()) });
 	let other = id(unsafe { moq_encode_video(broadcast, std::ptr::null(), 0, &input, &output, std::ptr::null()) });
 
+	let consume = consume_local(broadcast);
+	let (reader, frames) = subscribe_named_track(consume, b"1.avc3");
+	wait_video_viewer(other);
+
 	// Hold the lock a publish takes for the duration of its encode.
 	let handle = State::lock().video.producer(Id::try_from(stalled).unwrap()).unwrap();
 	let held = handle.lock();
@@ -7971,6 +8210,8 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 	drop(held);
 	assert_eq!(stalling.join().unwrap(), 0);
 
+	cancel_track(reader, &frames);
+	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_origin_close(id(created)), 0);
 	assert_eq!(moq_encode_video_finish(stalled), 0);
 	assert_eq!(moq_encode_video_finish(other), 0);
@@ -8548,6 +8789,7 @@ fn session_connect_invalid_url() {
 
 #[test]
 fn session_connect_and_close() {
+	crate::ffi::start_host_clock();
 	let cb = States::new();
 	let url = b"moqt://localhost:1";
 	let session = id(unsafe {
@@ -8576,6 +8818,7 @@ fn session_connect_and_close() {
 /// A failing first dial reaches `on_state` as the terminal snapshot, naming its failure.
 #[test]
 fn a_failing_dial_reports_its_failure() {
+	crate::ffi::start_host_clock();
 	// Hang up on every connection, so a WebSocket dial fails fast. Holding the listener
 	// keeps a parallel test from taking the port.
 	let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -8992,6 +9235,15 @@ fn config_rejects_unknown_congestion_control() {
 	config.quic_congestion_control = delay.as_ptr() as *const c_char;
 	config.quic_congestion_control_len = delay.len();
 	assert_eq!(dial(Some(&config)), Error::InvalidConfig(String::new()).code());
+
+	let kbr = "kbr";
+	let mut config = client_config();
+	config.quic_congestion_control = kbr.as_ptr() as *const c_char;
+	config.quic_congestion_control_len = kbr.len();
+	assert_eq!(
+		parsed(&config).quic.congestion_control,
+		Some(moq_tokio::quic::CongestionControl::Kbr)
+	);
 
 	let cubic = "cubic";
 	let mut config = client_config();
@@ -9620,6 +9872,7 @@ fn dial_pinned(url: &str, fingerprint: &str, publish: u32, consume: u32, user_da
 /// another session's broadcast only from a `proxy` origin.
 #[test]
 fn announce_route_crosses_a_relay_session() {
+	crate::ffi::start_host_clock();
 	let source = id(moq_origin_create());
 	let relay = id(unsafe { moq_origin_create_with(&moq_origin_config { proxy: true }) });
 	let sink = id(moq_origin_create());
@@ -9689,6 +9942,7 @@ fn announce_route_crosses_a_relay_session() {
 /// not its text, pins a request or a follower to that stream.
 #[test]
 fn a_minted_identity_pins_request_and_follow() {
+	crate::ffi::start_host_clock();
 	let source = id(moq_origin_create());
 	let sink = id(moq_origin_create());
 	let server_cb = Callback::new();
@@ -9800,6 +10054,7 @@ fn a_minted_identity_pins_request_and_follow() {
 /// the next producer's group instead of ending the track.
 #[test]
 fn raw_track_reads_past_a_group_a_drop_left_open() {
+	crate::ffi::start_host_clock();
 	let info = || moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 	let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
 	let payload = |frame_id: u32| {
@@ -9921,6 +10176,7 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 
 #[test]
 fn server_accepts_a_session() {
+	crate::ffi::start_host_clock();
 	let served = id(moq_origin_create());
 	let broadcast = publish_broadcast(served, b"demo");
 
@@ -10042,6 +10298,7 @@ fn server_accepts_a_session() {
 
 #[test]
 fn server_rejects_a_session() {
+	crate::ffi::start_host_clock();
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);
 
@@ -10851,14 +11108,14 @@ struct AuthServer {
 }
 
 impl AuthServer {
-	/// Listen over TCP for `version`, accepting no session until the first `admit`.
+	/// Bind over TCP for `version`, starting the handshake on the first `admit`.
 	fn new(version: &str) -> Self {
 		let version: moq_net::Version = version.parse().unwrap();
 		let mut config = moq_tokio::listen::Config::default();
 		config.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.version = vec![version];
 		let mut listener = crate::ffi::RUNTIME
-			.block_on(async { config.init(Default::default()).unwrap().listen().await })
+			.block_on(async { config.init(Default::default()).unwrap().bind().await })
 			.unwrap();
 		let addr = listener.tcp_local_addr().unwrap().to_string();
 		let (admit, mut admits) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -10913,6 +11170,7 @@ impl AuthServer {
 /// and swapping it renews the announcement on the same session, withdrawing the old token.
 #[test]
 fn a_route_credential_rides_and_renews_the_moq_transport_announce() {
+	crate::ffi::start_host_clock();
 	for version in ["moq-transport-18", "moq-transport-22"] {
 		let sink = id(moq_origin_create());
 		let (addr, seen) = base_moqt_server(version, sink);
@@ -10959,6 +11217,7 @@ fn a_route_credential_rides_and_renews_the_moq_transport_announce() {
 /// A claim's credential rides its announcement too, and zero takes it off again.
 #[test]
 fn a_claim_credential_rides_the_moq_transport_announce() {
+	crate::ffi::start_host_clock();
 	let sink = id(moq_origin_create());
 	let (addr, seen) = base_moqt_server("moq-transport-18", sink);
 	let source = id(moq_origin_create());
@@ -11024,6 +11283,7 @@ fn a_credential_needs_a_token_and_a_session() {
 /// On moq-lite 07 the peer's AUTH verdict answers a credential: a grant, or its refusal code.
 #[test]
 fn a_moq_lite_peer_answers_a_credential_over_auth() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	server.admit();
 	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
@@ -11059,6 +11319,7 @@ fn a_moq_lite_peer_answers_a_credential_over_auth() {
 /// moq-lite before 07 has no AUTH, and its requests carry no token, so nothing can.
 #[test]
 fn a_moq_lite_peer_without_auth_cannot_carry_a_credential() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-06");
 	server.admit();
 	let (client, states) = dial_once(&server.addr, "moq-lite-06", 0);
@@ -11075,6 +11336,7 @@ fn a_moq_lite_peer_without_auth_cannot_carry_a_credential() {
 /// A dialed session presents its credentials again on every reconnect, with no new mint.
 #[test]
 fn a_credential_rides_every_reconnect() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	server.admit();
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, false);
@@ -11105,14 +11367,17 @@ fn a_credential_rides_every_reconnect() {
 /// and ends its wait.
 #[test]
 fn freeing_a_credential_offline_cancels_it() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
-	// Nothing answers SETUP yet, so the session stays offline.
+	// The server cannot finish the transport handshake before its first admit.
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 
 	let cancelled = mint(client, b"cancelled");
-	let answer = answering(cancelled);
+	// Keep the verdict task unpolled until the peer has seen the next token.
+	let answer = ProtocolCallback::new();
+	let callback = unsafe { ffi::OnStatus::new(answer.ptr, Some(protocol_callback)).unwrap() };
+	let task = auth::answer_task(ffi::parse_id(cancelled).unwrap(), callback).unwrap();
 	assert_eq!(moq_credential_free(cancelled), 0);
-	assert_eq!(answer.recv().0, MOQ_ERROR_MOQ, "freeing ends the wait");
 
 	server.admit();
 	recv_connected(&states);
@@ -11122,6 +11387,8 @@ fn freeing_a_credential_offline_cancels_it() {
 		b"later",
 		"the freed token never reached the peer"
 	);
+	ffi::RUNTIME.spawn(task);
+	assert_eq!(answer.recv().0, MOQ_ERROR_MOQ, "freeing ends the wait");
 	assert_eq!(moq_credential_free(later), 0);
 	assert_eq!(moq_session_close(client), 0);
 	states.recv_terminal();
@@ -11131,6 +11398,7 @@ fn freeing_a_credential_offline_cancels_it() {
 /// its wait.
 #[test]
 fn freeing_a_credential_awaiting_auth_cancels_it() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	server.admit();
 	let (client, states) = dial_once(&server.addr, "moq-lite-07", 0);
@@ -11150,6 +11418,7 @@ fn freeing_a_credential_awaiting_auth_cancels_it() {
 /// Closing a session ends the wait of a credential still waiting for it.
 #[test]
 fn a_pending_credential_ends_with_its_session() {
+	crate::ffi::start_host_clock();
 	let server = AuthServer::new("moq-lite-07");
 	let (client, states) = dial_tcp(&server.addr, "moq-lite-07", 0, true);
 	let credential = mint(client, b"pending");

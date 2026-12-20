@@ -152,7 +152,7 @@ impl vulkan::Reader for Imported {
 	fn wait(&self, value: u64) -> Result<(), Error> {
 		self.wait(value)
 	}
-	fn finish(&self, value: u64, completion: Box<dyn vulkan::Complete>) {
+	fn finish(self: Arc<Self>, value: u64, completion: Box<dyn vulkan::Complete>) {
 		let signal_queued = self.signal(value).is_ok();
 		self.backend
 			.send(Reap::Synchronize(self.stream.clone(), completion, signal_queued));

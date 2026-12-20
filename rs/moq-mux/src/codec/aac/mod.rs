@@ -12,6 +12,8 @@ pub use import::*;
 
 use bytes::{Buf, Bytes};
 
+use super::BitWriter;
+
 /// AAC parsing errors.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
@@ -90,6 +92,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// AudioSpecificConfig.
 ///
 /// Marked `#[non_exhaustive]`: build one with [`new`](Self::new) or [`parse`](Self::parse).
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Config {
 	/// The leading audioObjectType: 2 for AAC-LC, 5 for HE-AAC (SBR), 29 for HE-AACv2 (PS).
@@ -420,7 +423,7 @@ fn read_general_audio<T: Buf>(reader: &mut BitReader<T>, core: u8) -> Result<boo
 /// its frameLengthFlag (512 or 480 for low delay), at the core's rate, which SBR and PS double
 /// along with the samples. `None` for an object type that codes frames of another length, or a
 /// config that doesn't parse.
-pub(crate) fn frame_duration(mut asc: &[u8]) -> Option<moq_net::Timestamp> {
+pub fn frame_duration(mut asc: &[u8]) -> Option<moq_net::Timestamp> {
 	let mut reader = BitReader::new(&mut asc);
 	let (object_type, core_rate, _) = read_header(&mut reader).ok()?;
 	let (core, _) = read_core(&mut reader, object_type, core_rate).ok()?;
@@ -639,33 +642,6 @@ impl<'a, T: Buf> BitReader<'a, T> {
 			record.write(n, value);
 		}
 		Ok(value)
-	}
-}
-
-/// MSB-first bit writer, the inverse of [`BitReader`].
-#[derive(Default)]
-struct BitWriter {
-	bytes: Vec<u8>,
-	/// Bits used in the last byte; 0 when the next write starts a new one.
-	used: u8,
-}
-
-impl BitWriter {
-	/// Write the low `n` bits (n <= 32) of `value`, MSB-first.
-	fn write(&mut self, n: u8, value: u32) {
-		for i in (0..n).rev() {
-			if self.used == 0 {
-				self.bytes.push(0);
-			}
-			let bit = ((value >> i) & 1) as u8;
-			*self.bytes.last_mut().expect("pushed above") |= bit << (7 - self.used);
-			self.used = (self.used + 1) % 8;
-		}
-	}
-
-	/// Pad the last byte with zeros.
-	fn align(&mut self) {
-		self.used = 0;
 	}
 }
 

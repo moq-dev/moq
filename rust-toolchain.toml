@@ -1,6 +1,6 @@
 [toolchain]
-# Pinned to the build toolchain, NOT the 1.91 workspace library floor or the
-# 1.95 relay MSRV in Cargo.toml. It has to be at least 1.98: below that, rustc
+# Cargo.toml sets the workspace MSRV to 1.96. Release builds need at least
+# Rust 1.98 on macOS. With earlier versions, rustc
 # strips Mach-O debuginfo with an llvm-objcopy that leaves the LINKEDIT string
 # pool 4-byte aligned, and macOS 27's dyld refuses to load such an image. That
 # makes every release-profile proc macro and cdylib (moq-ffi, moq-gst) a coin

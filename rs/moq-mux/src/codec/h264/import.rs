@@ -1,8 +1,8 @@
 //! H.264 importer.
 //!
 //! [`Import`] publishes already-split H.264 frames on a single moq track and
-//! resolves the catalog rendition. It is a pure frame publisher: byte parsing
-//! and framing live in [`Split`](super::Split), and whoever drives the import owns the split.
+//! resolves the catalog rendition. It adds a zero-reorder hint to eligible Annex-B SPSs after
+//! resolving the catalog from the original parameter sets.
 //! Frames arrive via [`decode`](Import::decode).
 //!
 //! The codec config comes from exactly one of two places: an avcC handed to
@@ -22,7 +22,7 @@ use crate::catalog::hang::CatalogExt;
 use crate::codec::annexb::NalIterator;
 use crate::container::Frame;
 
-/// H.264 importer: a pure frame publisher that resolves the catalog rendition.
+/// H.264 importer: a frame publisher that resolves the catalog rendition.
 ///
 /// Build it with [`new`](Self::new), passing the track producer and the
 /// [`catalog::Reserved`](crate::catalog::Reserved) it reserves its rendition from.
@@ -244,7 +244,7 @@ impl Import {
 	/// Write split frames to the track, resolving the avc3 config from the first
 	/// keyframe's inline SPS and refining the catalog jitter as it goes.
 	fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
-		for frame in frames {
+		for mut frame in frames {
 			// A delta between a new record and its keyframe decodes against neither, so it never
 			// reaches the open group, whose timestamps it is no part of.
 			if self.pending.is_some() && !frame.keyframe {
@@ -262,6 +262,11 @@ impl Import {
 				}
 			}
 
+			// The catalog and sequence identity describe the original SPS. Only the decoder
+			// sees the per-sequence hint, including on re-injected parameter sets.
+			if self.length_size.is_none() {
+				super::reorder::declare(&mut frame.payload);
+			}
 			self.track.write(frame)?;
 		}
 		Ok(())
@@ -343,7 +348,7 @@ pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::Video
 
 /// The config an inline SPS describes (`in_band: true`, the avc3 shape). No `description`: the
 /// parameter sets ride with every keyframe.
-fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
+pub(crate) fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
 	let sps = Sps::parse(sps_nal)?;
 
 	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {

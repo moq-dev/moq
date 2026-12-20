@@ -10,7 +10,11 @@ and release timing as separate assertions. Passing them establishes the named
 software profiles below; it does not certify a hardware IRD or every TS layout.
 
 - `decode.py` runs strict software FFmpeg decoding and compares captured content
-  with the source for generated closed-GOP H.264/AAC-LC streams.
+  with the source for generated closed-GOP H.264 or HEVC video with AAC-LC, Opus
+  or E-AC-3 audio.
+- `gst.py` demuxes source and capture with GStreamer, which shares no code with
+  FFmpeg, TSDuck or this harness, and holds every stream's access units and
+  timestamps to the source's.
 - `compliance.py` uses TSDuck for structure and a custom elementary-stream T-STD
   model for supported profiles.
 - `accuracy.py` requires measured PCRs within 500 ns of their CBR byte position.
@@ -20,10 +24,12 @@ software profiles below; it does not certify a hardware IRD or every TS layout.
 - `open-gop.py` checks the coded access units and leading pictures of open GOPs.
 - `overhead.py` counts the packets a capture spends on clocks and audio framing
   against its source.
+- `tslib.py` is the one packet, PES and PSI parser the Python graders and
+  fixtures share.
 - `holes.py` finds media missing from a generated clip's capture, from its
   presentation timestamps against the source's. The export derives each group's
-  decode timestamps from that group alone, so they step at group boundaries with
-  nothing lost.
+  decode timestamps from that group's frames, so they can step at the first group
+  with nothing lost.
 - `passthrough.py` places every packet of an `export ts --passthrough` capture
   at its source position and compares the compliance verdicts.
 - `first-byte.py` runs a late export, captures its output, and records how long
@@ -34,7 +40,7 @@ software profiles below; it does not certify a hardware IRD or every TS layout.
 ## Running
 
 ```bash
-just test ts-controls           # real FFmpeg/TSDuck positive and negative controls
+just test ts-controls           # the graders' unit tests, then real FFmpeg/TSDuck controls
 just test ts-tstd               # buffer-model controls
 just test ts                    # generate a clip, round-trip, analyze
 just test ts --source cap.ts    # round-trip a real capture instead
@@ -49,7 +55,7 @@ just test ts --headroom         # the same with four audio PIDs, muxed above the
 just test ts --leak             # 1080p video with no HRD, filling its level's 24 Mb/s leak
 just test ts --full             # the same with two audio PIDs, filling its multiplex with no nulls
 just test ts --fragment-pes    # legal headers split across packets, with FFmpeg/TSDuck grading
-just test ts --klv              # KLV and DVB AC-3 carried as whole PES, graded against the source
+just test ts --klv              # KLV carried as whole PES beside DVB AC-3, graded against the source
 just test ts --mpeg2            # MPEG-2 video carried as whole PES, decoded from the capture
 just test ts --revision         # the PMT revised mid-stream, a KLV stream joining and leaving
 just test ts --delay 2s         # pass the exporter's --delay
@@ -60,7 +66,29 @@ just test ts --passthrough --splice [forward] # the same across an unflagged enc
 just test ts --passthrough --restart 10 # SIGKILL the import 10 s in, restart it, grade the gap
 just test ts-passthrough-capture # the same over an in-repo capture the T-STD model passes
 just test ts --mpts --program 2 --join 5 # each program its own broadcast, one exported 5 s in
+just test ts --video hevc       # HEVC instead of H.264, decoded and compared
+just test ts --audio opus       # Opus (or eac3: E-AC-3) instead of AAC, compared packet by packet
+just test ts --wrap             # every clock and timestamp crosses its 33-bit wrap mid-clip
+just test ts --srt [--passthrough] # publish and subscribe over real libsrt, through moq-shaper
+just test ts --srt --squeeze    # the same, the ingest narrowed until SRT loses media, then restored
+just test ts-captures           # round-trip the two demuxed Kyrion captures
 ```
+
+`--video` and `--audio` change one codec of the default clip, and only one at a
+time. `decode.py` decodes HEVC and compares frame hashes as it does H.264. FFmpeg
+decodes Opus and E-AC-3 with state that depends on where it started, so those are
+compared packet by packet: every source packet from the capture's first through
+EOF, with the same payload hash and size, and timestamps under the video's one
+rebase.
+
+`--wrap` moves every PCR, OPCR, PTS and DTS of the generated clip (`wrap.py`) so
+that the program clock wraps halfway through it. The import, the export, and
+every grader then have to carry a clock and timestamps that go from just under
+2^33 back to zero.
+
+`ts-captures` round-trips two Kyrion captures from
+`rs/moq-mux/src/container/ts/test_data/` through `--source`, without passthrough: the
+importer demuxes them to tracks and the exporter remuxes them.
 
 `--fragment-pes` shifts generated audio/video PES bursts into their following
 null slots after splitting the header. It cycles through header-byte boundaries,
@@ -70,13 +98,14 @@ runs the same independent decode/content and transport checks as the default arm
 `--klv` muxes DVB AC-3 beside the AAC, several sync frames a PES, and `klv.py`
 fills null slots with asynchronous KLV (`stream_type` 0x06, `KLVA` registration, no
 PTS) and synchronous KLV (`stream_type` 0x15, `metadata_stream` 0xFC, a PTS per
-picture). The importer decodes none of them, so each PES rides its track whole.
+picture). The importer carries each KLV PES whole on its track, and decodes the
+AC-3 into its sync frames, which the export packs anew under its DVB descriptor.
 `klv.py grade` holds each KLV stream in the capture to its source: the same PID,
 `stream_type` and descriptors; every PES from the join to the end, in order and
 byte-equal outside its PTS and DTS, which move by one shift; none out before its
 source placement on the program clock, and none after its PTS; and FFmpeg reading
 each as KLV with the same PES and PTS. `holes.py` and the T-STD model grade the
-AC-3, whose buffer drains each sync frame at its own decode time.
+AC-3.
 
 `--mpeg2` publishes Main Profile at Main Level MPEG-2 video beside MPEG audio. The
 importer does not decode MPEG-2 video, so it rides its track whole while its PTS
@@ -90,7 +119,10 @@ one after drops it once its last packet is out. `revision.py grade` holds the
 capture's PMTs to the source's layouts in order, each at the version after the one
 before and the KLV entry byte-equal, every packet of the stream between the PMT
 listing it and the one dropping it, and every PES of the stream in order and
-byte-equal.
+byte-equal. The default revision arm runs the importer and exporter in one process
+on a paused clock driven by the input's constant bitrate. A host stall adds no
+media time to the decoded picture and audio comparisons. With `--rate`, the arm
+uses the live relay and shaper to grade the impaired path.
 
 `--live` swaps the analyzer, not the rig: the same round-trip runs, but the
 subscriber's stdout goes straight into `pcr-timing.py` instead of a capture file.
@@ -121,7 +153,8 @@ moq --connect http://localhost:4443 --broadcast live.hang export ts > sub.ts
 ```
 
 Requirements: `tsp`, `tsanalyze` and `tstables` (TSDuck) and `python3` for every mode; the
-round-trip modes also need `cargo`, `ffmpeg`, `ffprobe`, `curl`, and `timeout`.
+round-trip modes also need `cargo`, `ffmpeg`, `ffprobe`, `curl`, `timeout`, and GStreamer
+(`gst-launch-1.0`, with the openh264, faad and opus plugins for `gst.py`'s decode).
 `just test ts-tstd` also needs `ffmpeg` (with libx264) and `ffprobe` for its generated
 references.
 
@@ -145,7 +178,7 @@ Severities: **hard** checks fail the run by default; **shape** checks report as
 | `continuity` | hard | no continuity-counter discontinuities |
 | `pcr-presence` | hard | every program's declared PCR PID carries PCR (0x1FFF declares none) |
 | `pcr-monotonic` | hard | PCR strictly increases (one 33-bit wrap tolerated), except into a PCR that signals `discontinuity_indicator` |
-| `duration-fidelity` | hard | exported PCR span tracks the source's duration (round-trip only) |
+| `duration-fidelity` | hard | exported PCR span is 60–125 % of the source's; for a `--source` capture with video, the floor is at most the source after the capture's first picture (round-trip only) |
 | `service-descriptors` | shape | an SDT naming the service is present |
 | `tstd` | hard | the supported elementary-stream T-STD models: no TB, MB, EB or B overflow, no access unit incomplete at its decoding time (see [T-STD](#t-std)) |
 | `system-buffers` | hard | each program's TBsys and Bsys: neither overflows, and TBsys empties at least once a second (see [T-STD](#t-std)) |
@@ -155,7 +188,19 @@ clock rate stays internally consistent and passes them all. `duration-fidelity`
 is the exception: it compares the exported PCR span against the source's
 independent duration, which pins the absolute rate. It runs only on a round-trip
 (where a source exists); `run.sh` passes the source automatically, and
-`--analyze-only` skips it.
+`--analyze-only` skips it. The import publishes its catalog with its first
+media, but an export that pads waits for the import's two-second mux-rate
+measurement, then joins at a group, so a capture of a few seconds can lose most
+of itself. For a `--source` capture (`--joined-late`), the floor therefore never
+asks for more than the source after that join, measured from the first video
+PTS of each file. Only a measured prefix inside the source lowers the floor; a
+capture with no video, or a prefix outside the source, keeps the 60–125 % band.
+
+A PMT revision may add or drop streams. `tstd` models every stream any revision
+lists. It fails, naming the reason, for a PID whose `stream_type` or descriptors
+change across revisions, and for every PID of a program whose PCR PID moves
+(streams added in that revision included): one model cannot cover two codecs on a
+PID, or two clocks, so such a capture is refused rather than graded.
 
 `compliance.py` grades what TSDuck parses and the T-STD model, and leaves PCR
 spacing, byte schedule and release timing to `pcr-timing.py`, which honours
@@ -485,7 +530,7 @@ intervals, which a percentage alone would fail.
 Give the rate whenever it is known. The estimate is total bytes over total time,
 so a transient biases every interval by the same amount. `run.sh` passes the generated
 clip's rate (`--bitrate`) with `--schedule-pct-min 99`, and lets the grader estimate,
-and only report, for `--source`.
+and only report, for `--source`, a squeezed capture's recovered interval included.
 
 Every PCR interval is graded. Import holds the catalog until its initial two-second
 PCR window has measured a stable rate or established that the input is variable-rate.
@@ -648,8 +693,8 @@ runs `overhead.py` on the source and capture before the compliance report.
 
 ffmpeg pads its multiplex with nulls, so `drop_nulls.py` removes them before the PCRs
 are restamped at the rate the rest fill. Restamping alone would move each packet by the
-nulls' uneven spread before it, tens of milliseconds, and the DVB AC-3 the export carries
-at its source placement would arrive after it decodes. So every PID but the video keeps
+nulls' uneven spread before it, tens of milliseconds, and audio sent just in time would
+arrive after it decodes. So every PID but the video keeps
 its time in the padded clip, and the video, sent most of a second ahead, absorbs the rest.
 
 ```bash
@@ -660,14 +705,30 @@ It counts the packets on each audio PID and the PCR-only packets on each PID,
 scaling the capture's counts by how much of the source's elementary stream on the
 PID it carries, and fails when their total exceeds the source's.
 
-## Impaired path (`--rate`)
+## Impaired path (`--rate`, `--outage`)
 
-`--rate` puts [`moq-shaper`](../../rs/moq-shaper/README.md) between
-the relay and the subscriber, with 25 ms each way. Unlike `netem` in two network
+`--rate` or `--outage` puts [`moq-shaper`](../../rs/moq-shaper/README.md) between
+the relay and the subscriber, with 25 ms each way by default.
+`--rtt 100ms` sets the total round trip on each shaped link. Unlike `netem` in two network
 namespaces, the shaper needs no privileges and
 leaves the host's network alone. The run prints the shaper's counters beside the
 exporter's `dropped` (missed their deadline), `trimmed` (before the output began)
 and `gaps` (skipped upstream).
+
+`--outage 9s` drops every downstream datagram for nine seconds starting
+halfway through the configured duration on the shaper clock. Recovery is
+unlimited in bandwidth unless you also set `--rate`. The restore must fall
+before the clip ends. The capture deadline remains the clip duration plus 20 s. The shaper must report lost datagrams.
+With `--srt`, the subscriber dials through this independent QUIC shaper
+while the SRT ingest retains its own shaper. An impaired SRT capture is
+graded for media or packet gaps instead of clean-path arrival timing.
+Use the negotiated 1 s latency for SRT and omit `--delay` and `--squeeze`.
+
+For the [delivery-order comparison](https://github.com/moq-dev/moq/pull/12601),
+use this harness on [newest-first](https://github.com/moq-dev/moq/commit/6b7e4e562d3d36a80d7dd482e10755912ffc3e32)
+and [oldest-first](https://github.com/moq-dev/moq/commit/d69ea96160fd1ade7dd12e39b324eeda72761be7).
+The latter uses the playback budget for ordering even on a live join.
+The PR lists the commands, measurements and failures for both builds.
 
 ### Congested path (`--rate`, `--queue`)
 
@@ -693,8 +754,9 @@ unit, so it does not run, and `--open-gop`, which owes every leading picture, is
 refused. A passthrough grades its packets in place and reports its gaps
 (`passthrough.py --loss-ok`), but must still end on the source's last packet.
 
-The run fails unless the rate limit held datagrams back and the export shed
-something: a rate above the media's never narrows the path.
+The rate limit must hold datagrams back. Default-delay TS congestion tests
+also require the export to shed media. Delay sweeps, outages and shaped SRT
+runs report loss even when the playback buffer absorbs the entire backlog.
 
 The default queue is twice the export's delay, so a sender that kept it full
 would make every unit late. The delay-based default (BBRv3) does not: it keeps
@@ -770,6 +832,44 @@ Semantic loss also has paused-clock wire checks in `export_test.rs` and
 
 These run in `just rs test -p moq-mux --lib` and the selected Rust CI gate.
 The raw lane retains the unchanged-packet loss contract below.
+
+## SRT (`--srt`)
+
+`--srt` publishes over SRT and captures over SRT, using libsrt as linked into
+the pinned Nix FFmpeg (`-f data` makes it a raw byte pipe, so FFmpeg carries
+the transport stream untouched). `moq import srt --listen` and `moq export srt
+--listen` are the endpoints, both at a 1 s latency. The publish leg goes through
+`moq-shaper`: 25 ms each way by default, with an uplink token bucket at 110 % of the media
+rate behind a 250 ms queue, so the encoder's bursts queue against the round
+trip. The bucket must throttle, so the shaper is proved to be in the path. The
+capture is then graded as the default round trip's is, `decode.py` and `gst.py`
+included (`passthrough.py` and `decode.py` with `--passthrough`).
+
+It is also graded on arrival. FFmpeg writes the capture to a pipe that `tee`
+keeps whole while `pcr-timing.py --live --until-eof` stamps every packet as it
+arrives through FFmpeg's EOF, as in the `--live` arm; the capture's own timeout
+bounds it, and the duration still sets its coverage floor. A stall the export later caught up on leaves the file
+intact, but fails the release and drift checks.
+
+The export follows the finished broadcast for 3 s (`--follow 3s`) before
+closing. moq-srt's sender closes as soon as the receiver has acknowledged
+everything, but libsrt drops whatever its TSBPD buffer still holds when the close
+arrives, so an immediate close cost the capture its last second
+([moq-dev/kodecs#357](https://github.com/moq-dev/kodecs/issues/357)).
+
+`--squeeze` halves the uplink rate for 1.5 s halfway in, behind a 100 ms queue,
+more than SRT recovers inside its latency. The shaper must report overflow.
+`recovery.py` then requires the capture to have lost source access units, of
+any stream, by presentation time. From the first keyframe 6 s past the clip's
+midpoint, it also requires the source intact: that interval is cut out (with the
+PAT and PMT in force, for a semantic capture) and graded as a late join, by
+`decode.py` and `gst.py` or, with `--passthrough`, packet for packet by
+`passthrough.py`. The whole capture still goes through the compliance checks,
+but its `pcr-schedule` only reports: the export catches up on what the queue
+held without the stuffing it fell behind on, so its PCRs run ahead of the rate
+for a second or more. A semantic capture's recovered interval owes the
+schedule, and TSDuck's PCR accuracy, as a clean capture does, except for a
+`--source` capture, whose rate is unknown, so its schedule is estimated and only reports. A generated clip must run past the cut (`--duration 13` or more).
 
 ## Passthrough (`--passthrough`, `passthrough.py`)
 
@@ -975,7 +1075,8 @@ exporter reported: the `TS export release clock` counts (`dropped` late,
 `trimmed` before the output began, `gaps` skipped upstream) and each loss it
 logged.
 
-`just test ts-controls` exercises unchanged input, remuxing with new timestamps
+`just test ts-controls` first runs every grader's unit tests (`*.test.py`),
+then its controls. `decode.py`'s controls exercise unchanged input, remuxing with new timestamps
 and PES sizes, timestamp quantization, and a cold join. Negative controls require
 the intended failure for missing audio, changed pictures, changed audio, a lost
 tail, A/V skew, video clock drift, an audio gap, corrupted coded payload, and
@@ -984,12 +1085,45 @@ PCR against a wrong rate or an empty measurement. Process controls also require
 nonzero/timeout exit codes to fail despite nonempty output. A missing tool or
 an unexpected failure category is a failing test, not a successful negative.
 
-Other codecs, raw carriage, and arbitrary source captures do not yet have
-decoded-content comparisons; H.264 and HEVC loss, recovery and open-GOP
+`--video hevc`, `--audio opus` and `--audio eac3` swap one codec of the
+generated profile. Other codecs, raw carriage, and arbitrary source captures do
+not yet have decoded-content comparisons; H.264 and HEVC loss, recovery and open-GOP
 acquisition have them in `recovery_test.rs`. Their existing
 specific checks remain active and the harness explicitly reports the narrower
 coverage. VBR and independent-clock MPTS need applicable timing models before
 claiming the CBR PCR-accuracy profile.
+
+## Independent demux (`gst.py`)
+
+`compliance.py`, the T-STD model and the export's scheduler were all written
+here, and `decode.py` reads both files with FFmpeg's demuxer. A misreading of the
+transport stream that they share would pass every check. Every round trip that
+`decode.py` grades is also graded by `gst.py`, which runs `gst-launch-1.0` with
+`tsdemux` and `parsebin`.
+
+Where GStreamer has a decoder for every stream that shares no code with FFmpeg,
+it then decodes the capture through `decodebin`: openh264 for H.264, faad or
+fdk-aac for AAC, libopus for Opus. gst-libav, which is FFmpeg, is not in the
+shell. Each stream must decode to nonempty raw output through EOS, and the video
+to one picture per coded picture. HEVC and E-AC-3 have no such decoder, so those
+arms are graded on coded units only.
+
+GStreamer must reach EOS with no warning or error, for source and capture alike.
+Each unit's PTS and DTS are read from the debug log line of the pad pushing it
+into its sink, because `-v`'s last-message notifications drop units under load.
+The capture must carry the same streams, with the same media type and coded caps
+(size, rate, channels, profile). For every stream:
+
+- its decode times never go back;
+- in presentation order, its units are the source's units from the capture's
+  first through the source's last, each within one 90 kHz tick of its source
+  time less one offset;
+- that offset is the same for every stream (A/V sync). It is pinned at the last
+  video picture, which the capture must reach.
+
+`gst.test.py` checks that the source (decoded as well) and a late join pass, and that a picture
+dropped with its continuity counters renumbered fails `units`. It also checks
+that audio moved 10 ms against the video fails `sync`.
 
 ## CI
 
@@ -1004,6 +1138,9 @@ outcomes deterministically in Rust CI, without retries or implicit `--stitch`.
 browser interop. It runs nightly on `main`, and on demand:
 `just test ts-controls`, `just test ts-pair-controls`, the default and 2 Mb/s round trips, HRD, leak, full, headroom,
 open-GOP, KLV (strict), MPEG-2 video, PMT revision, passthrough (generated, Kyrion, MPTS, an encoder switch back and forward, and a restarted import), one program of the MPTS joined late, EIT, and T-STD controls. Each step runs even after another test fails.
+A second job runs in parallel, so that neither nears its hour: HEVC, Opus, E-AC-3,
+the clock wrap, `ts-captures`, and the four SRT arms (semantic and passthrough, each
+clean and squeezed).
 All recipes use the same pinned Nix FFmpeg and TSDuck locally and in CI.
 
 Nightly and manual runs also invoke `just test ts --pair`,

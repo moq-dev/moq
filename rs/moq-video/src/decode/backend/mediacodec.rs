@@ -490,8 +490,8 @@ impl Backend for MediaCodec {
 		Ok(())
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
@@ -588,71 +588,4 @@ fn reader_err(what: &str, error: MediaError) -> Error {
 	Error::codec(anyhow::anyhow!(
 		"failed to {what} on the decoder's ImageReader: {error}"
 	))
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// The round trip: encode a picture with the MediaCodec encoder and
-	/// decode it back, which is the only way to see that the surface output path
-	/// produces a frame at all.
-	#[test]
-	#[ignore = "needs an Android device or emulator: just rs android-test"]
-	fn decodes_what_the_encoder_produced() {
-		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
-
-		let size = crate::Size::new(320, 240);
-		let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
-		config.backend = EncodeBackend::Named(NAME.to_owned());
-		let mut encoder = crate::encode::Encoder::new(&config).expect("a MediaCodec encoder");
-
-		let i420 = crate::I420::new(size, vec![0x80; crate::I420::len(size).unwrap()]).unwrap();
-
-		let mut decoder = MediaCodec::open(&Codec::H264.into(), &Config::new()).expect("a MediaCodec decoder");
-		let mut frames = Vec::new();
-		for index in 0..30u64 {
-			let timestamp = Timestamp::from_micros(index * 33_333).unwrap();
-			let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
-			encoder.cut().unwrap();
-			for encoded in encoder.encode_all(&frame).unwrap() {
-				frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
-			}
-		}
-		for encoded in encoder.flush_all().unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
-		}
-		frames.extend(decoder.flush_all().unwrap());
-
-		// A flush drains the previous stream and leaves the same decoder reusable.
-		let timestamp = Timestamp::from_micros(1_000_000).unwrap();
-		let frame = Frame::new(timestamp, Surface::I420(i420.clone()));
-		encoder.cut().unwrap();
-		for encoded in encoder.encode_all(&frame).unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
-		}
-		for encoded in encoder.flush_all().unwrap() {
-			frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
-		}
-		frames.extend(decoder.flush_all().unwrap());
-
-		let frame = frames.first().expect("at least one decoded frame");
-		assert_eq!(frame.size(), size);
-		assert!(
-			matches!(frame.surface, Surface::HardwareBuffer(_)),
-			"a decoded picture should stay in its hardware buffer",
-		);
-
-		// And it has to survive the read-back, which is the arm every CPU
-		// consumer takes and the only exercise `download_i420`'s stride walking
-		// gets. Mid-gray in, mid-gray out.
-		let frames = frames.into_iter().next().expect("checked above");
-		let i420 = frames.surface.into_i420().expect("read back to I420");
-		assert_eq!(i420.data().len(), crate::I420::len(size).unwrap());
-		let luma = i420.y();
-		assert!(
-			luma.iter().all(|byte| byte.abs_diff(0x80) <= 8),
-			"the read-back luma plane should still be mid-gray",
-		);
-	}
 }

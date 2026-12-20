@@ -20,7 +20,7 @@ Recommended:
   it, so this needs a socket per path, bound with the NDK's
   `android_setsocknetwork` to a network handle the app obtained from
   `ConnectivityManager`. The
-  [protocol quest](/quest/m3/quic-multipath/core.md)'s opaque local handle
+  [path API quest](/quest/0.23/quic-multipath/path-api.md)'s opaque local handle
   exists for this.
 - The Kotlin API takes a network and a role, mirroring the Rust session
   handle's names. `AGENTS.md` asks that a binding feature reach every
@@ -38,8 +38,8 @@ Public API: additive in moq-ffi and the Kotlin package. Wire: none.
 
 ## Required
 
-- [moq-tokio opens extra paths on Linux, and relays accept them](/quest/m3/quic-multipath/paths-linux.md) - the session handle and a relay that accepts paths
+- [moq-tokio opens extra paths on Linux, and relays accept them](/quest/0.23/quic-multipath/paths-linux.md) - the session handle and a relay that accepts paths
 
 ## Related
 
-- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the decisions this builds on
+- [QUIC multipath](/quest/0.23/quic-multipath/README.md) - the decisions this builds on

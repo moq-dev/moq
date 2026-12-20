@@ -1,0 +1,63 @@
+# Raw tokio spawns left in library code: `<file> <count> <why it stays>`, which sh/rs/spawn.py
+# holds to these counts. Libraries run work as `kio::Tasks` children an owner polls; a spawn
+# stays only at a binding or runtime boundary, where nothing polls it without a public API
+# change, for blocking work, or as an exception its own row justifies and a reviewer accepts.
+# Convert one and lower its count.
+# `python3 sh/rs/spawn.py --write` rewrites the counts, keeping reasons.
+rs/libmoq/src/api.rs 1 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/auth.rs 2 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/bandwidth.rs 1 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/consume.rs 4 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/ffi.rs 2 libmoq's runtime: the C API's background tasks and session drivers, the binding boundary
+rs/libmoq/src/origin.rs 1 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/publish.rs 3 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/server.rs 1 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/session.rs 2 a C API call's task on libmoq's own runtime: the binding boundary
+rs/libmoq/src/task.rs 1 a C API call's task on libmoq's own runtime: the binding boundary
+rs/moq-audio/src/capture.rs 1 blocking audio device work on the blocking pool
+rs/moq-audio/src/playback/device.rs 1 blocking audio device work on the blocking pool
+rs/moq-auth/src/client.rs 1 public `Client::connect` and `attach` leave their driver running past the call on reqwest's runtime (settled 2026-11-08)
+rs/moq-ffi/src/ffi.rs 2 the bindings' root task, which polls every FFI operation as a `kio::Tasks` child, and the wake dispatch onto the blocking pool (moq-dev/moq#7720)
+rs/moq-ffi/src/video.rs 4 a UniFFI codec call's task on the bindings' runtime, delivering its result from the blocking pool so host code never runs on a worker, and blocking RGBA conversion
+rs/moq-gst/src/sink/imp.rs 1 the GStreamer element's tasks on its plugin runtime: the binding boundary between GStreamer's threads and tokio
+rs/moq-gst/src/sink/listed.rs 1 the GStreamer element's tasks on its plugin runtime: the binding boundary between GStreamer's threads and tokio
+rs/moq-gst/src/sink/request_pad.rs 1 the GStreamer element's tasks on its plugin runtime: the binding boundary between GStreamer's threads and tokio
+rs/moq-gst/src/sink/session.rs 1 the GStreamer element's tasks on its plugin runtime: the binding boundary between GStreamer's threads and tokio
+rs/moq-gst/src/source/imp.rs 5 the GStreamer element's tasks on its plugin runtime: the binding boundary between GStreamer's threads and tokio
+rs/moq-hls/src/server/mod.rs 1 0.22.x compatibility: `Server` starts the driver its caller never took (removed in 0.23 by quest/0.23/hls-server-no-tokio-spawn.md)
+rs/moq-relay/src/connection.rs 2 an io_uring worker's session handed to the shared runtime: a child the worker polled would keep it on the ring thread
+rs/moq-relay/src/relay.rs 1 one task per accepted connection: a child of the accept loop would serialize every session onto one thread
+rs/moq-relay/src/uring.rs 5 io_uring worker tasks on the worker's own executor (accept loop, connections, session driver, pacing) beside supervision on the shared runtime, and joining worker threads, which blocks
+rs/moq-relay/src/web.rs 1 one task per `tls://` connection on the HTTPS listener: a child of the acceptor would serialize every session onto one thread
+rs/moq-relay/src/websocket.rs 2 one task per upgraded WebSocket, and its QMux driver, which `moq_tokio::server::Request` gives the connection no way to poll
+rs/moq-rtsp/src/fake.rs 1 the `test-support` fake RTSP server's keepalive responder
+rs/moq-shaper/src/lib.rs 3 public `Shaper::bind` forwards datagrams on tokio sockets until its handle drops, with one `JoinSet` of reply and delivery tasks: a test and bench tool
+rs/moq-srt/src/srt.rs 2 the SRT socket's I/O task behind the public `Server`, `Published`, and `Played` handles, which nothing polls without a public driver
+rs/moq-tokio/src/abort.rs 1 moq-tokio's tokio edge: `Detached`, a task beside its caller that a guard aborts on drop
+rs/moq-tokio/src/client.rs 2 moq-tokio's tokio edge: public `Client::connect` runs the session driver it returns no handle for
+rs/moq-tokio/src/connection.rs 1 moq-tokio's tokio edge: the public reconnecting `Connection`'s run loop as a `Detached` task its handle aborts on drop
+rs/moq-tokio/src/jemalloc.rs 1 blocking jemalloc control calls on the blocking pool
+rs/moq-tokio/src/lib.rs 1 moq-tokio's tokio edge: a qmux session's driver, which its public session gives no way to poll
+rs/moq-tokio/src/origin.rs 1 moq-tokio's tokio edge: public `origin::spawn` runs the origin driver in the background
+rs/moq-tokio/src/quic/driver/connection.rs 1 each QUIC connection's I/O driver, which moq-tokio's public `Connection` runs in the background
+rs/moq-tokio/src/quic/driver/endpoint.rs 1 each QUIC endpoint's I/O driver, which moq-tokio's public `Server` and `Client` run in the background
+rs/moq-tokio/src/quic/web/session.rs 2 moq-tokio's tokio edge: a WebTransport session's receive and close tasks behind its public handle
+rs/moq-tokio/src/resolve.rs 1 blocking `getaddrinfo` on the blocking pool
+rs/moq-tokio/src/runtime.rs 2 moq-tokio's spawn helpers: the tokio edge that runs its public transport's background drivers
+rs/moq-tokio/src/runtime/quic.rs 1 moq-tokio's QUIC I/O runtime pool, holding each reactor's owner alive
+rs/moq-tokio/src/server.rs 6 moq-tokio's tokio edge: public `Server` handshakes in a `JoinSet` its accept polls, TCP accept loops, and the session driver `Request::ok` returns no handle for
+rs/moq-tokio/src/worker/group.rs 6 worker groups: each task on its worker's `LocalSet` with a forwarder on the caller's runtime, and joining worker threads, which blocks
+rs/moq-transcode/src/config.rs 1 an open holds its encoder session permit until it ends even if the waiting caller drops
+rs/moq-transcode/src/feed.rs 1 the shared decode loop, which serves listeners that join and leave independently and runs while any remains
+rs/moq-transcode/src/lib.rs 2 each rung's serve in a `JoinSet`, so rungs keep encoding while the catalog loop awaits encoder probes
+rs/moq-transcode/src/rung.rs 1 each fill in a `JoinSet`, so fills' synchronous decode and encode run in parallel instead of in turn on one owner
+rs/moq-uring/src/quic/driver/endpoint.rs 1 moq-uring is a runtime: the endpoint's driver and `Handle::spawn` run on its own worker executor
+rs/moq-uring/src/worker.rs 1 moq-uring is a runtime: the endpoint's driver and `Handle::spawn` run on its own worker executor
+rs/moq-video/src/capture/mod.rs 1 blocking capture setup on the blocking pool
+rs/moq-video/src/capture/pipewire.rs 1 Linux PipeWire `capture::open`: the ashpd portal session task closes the session after the returned stream drops (settled 2026-11-08)
+rs/moq-video/src/capture/screencapture.rs 1 blocking capture setup on the blocking pool
+rs/moq-webrtc/src/egress.rs 2 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
+rs/moq-webrtc/src/ice/wire.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
+rs/moq-webrtc/src/server/mux.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
+rs/moq-webrtc/src/server/whep.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
+rs/moq-webrtc/src/server/whip.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)

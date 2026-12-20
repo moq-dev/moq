@@ -1,10 +1,11 @@
-//! Test support, enabled by the `fuzz` feature: fuzz target bodies for the media parsers an
-//! untrusted publisher reaches (LOC frames included) and for the repair of a crashed recording, plus their seeds.
+//! Test support, enabled by the `_fuzz` feature: fuzz target bodies for the media parsers an
+//! untrusted publisher reaches (LOC frames included), for the exporters that serve its broadcast,
+//! and for the repair of a crashed recording, plus their seeds.
 //!
 //! Each target takes raw fuzzer bytes, drives one parser through its public entry point the way
 //! ingest or a subscriber does, and returns whether the input was accepted. [`run`] wraps a target
 //! with the invariant the fuzzer checks beyond "no panic": heap traffic bounded in proportion to
-//! the input. The bodies live here rather than in `fuzz/fuzz_targets/` so the tests below replay
+//! the input. The bodies live here rather than in the root `fuzz/` package's shims so the tests below replay
 //! them on stable, which is what turns a crash the fuzzer found into a regression `just check`
 //! runs.
 //!
@@ -12,6 +13,9 @@
 
 use moq_net::frame::Frame;
 use std::task::Poll;
+
+mod export;
+pub use export::mux_export;
 
 use bytes::Bytes;
 
@@ -22,9 +26,10 @@ use crate::import::{ContainerFormat, ContainerInit, Demuxer, StreamFormat, Track
 /// checked against.
 pub type Target = fn(&[u8]) -> bool;
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/moq-mux/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("fmp4", fmp4),
+	("mp4", mp4),
 	("mkv", mkv),
 	("ts", ts),
 	("flv", flv),
@@ -33,6 +38,7 @@ pub const TARGETS: &[(&str, Target)] = &[
 	("catalog", catalog),
 	("mp4_repair", mp4_repair),
 	("loc", loc),
+	("mux_export", mux_export),
 ];
 
 /// Bytes a target may allocate per input byte, summed over the whole run.
@@ -89,6 +95,7 @@ fn chunked(data: &[u8], selector: u8) -> std::slice::Chunks<'_, u8> {
 }
 
 fn broadcast() -> (moq_net::broadcast::Producer, crate::catalog::Producer) {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default())
 		.expect("a fresh broadcast takes a catalog");
@@ -116,6 +123,26 @@ fn container(format: ContainerFormat, data: &[u8]) -> bool {
 /// fMP4 import, as fMP4 and HLS ingest feed it.
 pub fn fmp4(data: &[u8]) -> bool {
 	container(ContainerFormat::Fmp4, data)
+}
+
+/// MP4 import, plain or fragmented, and the sample index a seekable reader builds of the same
+/// bytes, with every sample it lists read back while the reads stay within the input's size.
+pub fn mp4(data: &[u8]) -> bool {
+	if let Some((_, file)) = data.split_first()
+		&& let Ok(mut reader) = crate::container::mp4::Reader::new(std::io::Cursor::new(file))
+	{
+		// Samples may share bytes, so reading each could cost far more than the file holds.
+		let mut budget = file.len();
+		let tracks = reader.tracks().to_vec();
+		for sample in tracks.iter().flat_map(|track| &track.samples) {
+			let Some(left) = budget.checked_sub(sample.size as usize) else {
+				break;
+			};
+			budget = left;
+			let _ = reader.read(sample);
+		}
+	}
+	container(ContainerFormat::Mp4, data)
 }
 
 /// Matroska / WebM import.
@@ -345,13 +372,25 @@ pub fn seeds() -> Vec<Seed> {
 	let bbb = &include_bytes!("container/fmp4/test_data/bbb.mp4")[..2035];
 	for fmp4 in [
 		bbb,
-		include_bytes!("container/fmp4/test_data/av1.mp4"),
-		include_bytes!("container/fmp4/test_data/vp9.mp4"),
+		// Both fixtures end with a moof without media. AV1 has one complete fragment,
+		// VP9 only the initialization segment and index.
+		&include_bytes!("container/fmp4/test_data/av1.mp4")[..1160],
+		&include_bytes!("container/fmp4/test_data/vp9.mp4")[..834],
 	] {
 		add("fmp4", 0, fmp4);
 	}
 	// Small writes too, so the corpus covers an atom split across reads.
 	add("fmp4", 100, bbb);
+
+	for mp4 in [
+		&include_bytes!("container/mp4/test_data/faststart.mp4")[..],
+		include_bytes!("container/mp4/test_data/bframes.mp4"),
+		include_bytes!("container/mp4/test_data/hybrid.mp4"),
+		bbb,
+	] {
+		add("mp4", 0, mp4);
+	}
+	add("mp4", 100, include_bytes!("container/mp4/test_data/faststart.mp4"));
 
 	add("mkv", 0, include_bytes!("container/mkv/test_data/opus.webm"));
 	add("mkv", 100, include_bytes!("container/mkv/test_data/opus.webm"));
@@ -444,6 +483,8 @@ pub fn seeds() -> Vec<Seed> {
 		target: "loc",
 		data: vec![6, 0x0d, 2, 0xaa, 0xbb, 3, 1, b'x'],
 	});
+
+	seeds.extend(export::seeds());
 
 	seeds
 }

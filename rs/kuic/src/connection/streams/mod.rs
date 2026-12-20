@@ -24,15 +24,16 @@ pub(crate) use state::StreamsState;
 /// Access to streams
 pub struct Streams<'a> {
 	pub(super) state: &'a mut StreamsState,
+	pub(super) pending: &'a mut Retransmits,
 	/// The connection ended, so no stream opens
 	pub(super) closed: bool,
 }
 
 impl<'a> Streams<'a> {
 	/// Drive a bare `StreamsState` without a connection, for the `streams` fuzz target
-	#[cfg(any(test, feature = "fuzz"))]
-	pub(crate) fn new(state: &'a mut StreamsState, closed: bool) -> Self {
-		Self { state, closed }
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn new(state: &'a mut StreamsState, pending: &'a mut Retransmits, closed: bool) -> Self {
+		Self { state, pending, closed }
 	}
 
 	/// Open a stream if the peer's limit allows, as [`Self::poll_open`] does without waiting
@@ -63,6 +64,11 @@ impl<'a> Streams<'a> {
 			let stream = self.state.send.get_mut(&id).unwrap().insert(Send::new(max_send_data));
 			stream.priority = options.priority;
 			self.state.pending.join(id, &mut stream.slot, group, stream.priority);
+		}
+		// Opening still succeeds, so the application learns the stream ended as a peer's stop
+		// would tell it.
+		if let Some(&code) = self.state.quiesce.as_deref() {
+			self.state.open_quiesced(id, code, self.pending);
 		}
 		Some(id)
 	}
@@ -129,7 +135,7 @@ impl<'a> Streams<'a> {
 	}
 
 	/// The number of streams that may have unacknowledged data.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn send_streams(&self) -> usize {
 		self.state.send_streams
 	}
@@ -138,7 +144,7 @@ impl<'a> Streams<'a> {
 	///
 	/// Includes remotely initiated streams, which have not been accepted via [`poll_accept`](Self::poll_accept).
 	/// These streams count against the configured concurrency limit.
-	#[cfg(any(test, feature = "fuzz"))]
+	#[cfg(any(test, feature = "_fuzz"))]
 	pub(crate) fn remote_open_streams(&self, dir: Dir) -> u64 {
 		// total opened - total closed = total opened - ( total permitted - total permitted unclosed )
 		self.state.next_remote[dir as usize]
@@ -192,3 +198,6 @@ enum StreamHalf {
 	Send,
 	Recv,
 }
+
+#[cfg(test)]
+mod model;

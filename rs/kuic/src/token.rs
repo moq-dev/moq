@@ -241,7 +241,7 @@ impl Token {
 	}
 
 	/// Decode and decrypt
-	fn decode(key: &dyn HandshakeTokenKey, raw_token_bytes: &[u8]) -> Option<Self> {
+	pub(crate) fn decode(key: &dyn HandshakeTokenKey, raw_token_bytes: &[u8]) -> Option<Self> {
 		// Decrypt
 
 		let nonce_slice_start = raw_token_bytes.len().checked_sub(size_of::<u128>())?;
@@ -376,7 +376,7 @@ impl ResetToken {
 
 impl PartialEq for ResetToken {
 	fn eq(&self, other: &Self) -> bool {
-		crate::constant_time::eq(&self.0, &other.0)
+		rind::constant_time::verify(&self.0, &other.0).is_ok()
 	}
 }
 
@@ -510,3 +510,6 @@ mod test {
 		assert!(Token::decode(&key, &invalid_token).is_none());
 	}
 }
+
+#[cfg(kani)]
+mod proofs;

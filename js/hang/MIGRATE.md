@@ -51,7 +51,7 @@ An old catalog's `compression` key on a data track stays an unknown member, and 
 
 ### `Catalog.watch` yields timed catalogs ([#8907](https://github.com/moq-dev/moq/pull/8907))
 
-`Catalog.watch(broadcast)` yields `{ value, at }` instead of the root, and takes an optional `{ delay }`: `at` is when that catalog takes effect, and a nonzero `delay` holds each update until then.
+`Catalog.watch(broadcast)` yields `{ value, at }` instead of the root, and takes an optional `{ delay }`: `at` is when that catalog takes effect. A nonzero `delay` keeps every update readable in order until it falls `delay` behind the live edge; hold one read before playback reaches `at`, and apply the first, a late one, or one on a scale-less track at once.
 Change `for await (const root of Catalog.watch(b))` to `for await (const { value: root } of Catalog.watch(b))`.
 
 ### `Catalog.wallClockTime` returns a `Wall` ([#10716](https://github.com/moq-dev/moq/pull/10716))

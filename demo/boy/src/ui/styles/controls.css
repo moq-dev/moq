@@ -131,24 +131,37 @@
 	transform: scale(0.95);
 }
 
-/* Active button highlights (from server status) */
-.boy__dpad-btn.boy__btn--active {
-	background: color-mix(in srgb, var(--boy-accent) 15%, transparent);
+/* Local input fills the button, leaving the outer ring free for simultaneous holds. */
+.boy__controls .boy__btn--active {
+	background: var(--boy-accent);
 	border-color: var(--boy-accent);
-	color: var(--boy-accent);
-	box-shadow: 0 0 8px color-mix(in srgb, var(--boy-accent) 40%, transparent);
+	color: var(--color-black);
 }
 
-.boy__ab-btn.boy__btn--active {
-	background: color-mix(in srgb, var(--color-purple-400) 20%, transparent);
-	border-color: var(--color-purple-500);
-	box-shadow: 0 0 8px color-mix(in srgb, var(--color-purple-400) 40%, transparent);
+.boy__btn--combined {
+	outline: 2px dashed var(--color-white);
+	box-shadow: 0 0 0 4px var(--color-gray-950);
 }
 
-.boy__meta-btn.boy__btn--active {
-	background: color-mix(in srgb, var(--color-yellow-400) 15%, transparent);
-	border-color: var(--color-yellow-400);
-	color: var(--color-yellow-400);
+.boy__btn--remote {
+	position: relative;
+	outline: 3px solid var(--player);
+	box-shadow:
+		0 0 0 5px var(--color-gray-950),
+		0 0 14px var(--player);
+}
+
+.boy__press-count {
+	position: absolute;
+	right: -6px;
+	top: -11px;
+	background: var(--player);
+	color: var(--color-black);
+	border: 1px solid var(--color-gray-950);
+	border-radius: 10px;
+	padding: 1px 4px;
+	font: bold 0.65rem / 1.4 monospace;
+	pointer-events: none;
 }
 
 /* Utility buttons */

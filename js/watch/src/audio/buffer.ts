@@ -24,7 +24,15 @@ const FALL = 100;
 
 // An offset that moves further than this moved for real, as a delay or a reference change moves it,
 // rather than by where a reading landed within a render callback.
-const JUMP = 10_000;
+// Hardware callbacks commonly span 10--23 ms. Treat their whole callback span as
+// observation noise so the offset filter does not re-anchor on every report.
+const JUMP = WINDOW;
+
+// Browser latency fields are optional in practice and some devices briefly report NaN or
+// a negative value during a route change. Treat those samples as unavailable.
+function latency(value: number | undefined): Duration {
+	return value !== undefined && Number.isFinite(value) && value > 0 ? Duration.secs(value) : Duration.ZERO;
+}
 
 /**
  * Decides when the decode loop may decode a frame, which is how the target delay is split between
@@ -97,6 +105,11 @@ export class Backpressure {
 		this.#rate = rate;
 		this.#buffered = buffered;
 		this.setLatency(delay, bound);
+	}
+
+	/** Where the worklet has already rendered to, ahead of what the speaker is playing. */
+	get playhead(): number | undefined {
+		return this.#playhead;
 	}
 
 	/** The ring's floor in samples: the part of the target held as decoded PCM. */
@@ -339,8 +352,6 @@ export class AudioBuffer {
 
 	// Backpressure runs off the playhead the worklet reports in its state messages.
 	#backpressure: Backpressure;
-	// Whether an end was declared since the last reset, which the next audio follows.
-	#declared = false;
 	// Where the latest declared end stands, until a reset that is not the next utterance. Audio before
 	// it is a finite tail, which the ring plays out however far it trails the clock.
 	#tail?: number;
@@ -352,7 +363,6 @@ export class AudioBuffer {
 	#bound: Duration;
 	// The peak output latency, between the render and the speaker, which the ring does not hold.
 	#latency = new Peak();
-	#heard = Duration.ZERO;
 	// What the worklet reported rendering, oldest first, back to what is sounding now.
 	#rendered: { time: number; timestamp: number }[] = [];
 	// The shared clock the ring plays onto, and the reference it plays from.
@@ -412,6 +422,12 @@ export class AudioBuffer {
 		if (playing) {
 			this.#signals.run((effect) => {
 				const msg: Playing = { type: "playing", playing: effect.get(playing), epoch: this.#epoch };
+				// The first audio can be well after the opening picture. Give the
+				// worklet its clock before it can play even one quantum early.
+				if (buffered && msg.playing && clock) {
+					const heard = this.#sounding() ?? this.#context.currentTime - this.#lead.peek().asSecs();
+					this.#sendClock(heard);
+				}
 				worklet.port.postMessage(msg);
 			});
 		}
@@ -430,13 +446,7 @@ export class AudioBuffer {
 				this.#accelerated.set(Duration.millis(data.accelerated));
 				this.#silent.set(data.silent);
 				if (data.epoch === this.#epoch) {
-					if (clock) {
-						const msg: Clock = {
-							type: "clock",
-							...this.#read(clock.position(), clock.out.reference.peek(), heard),
-						};
-						this.#worklet.port.postMessage(msg);
-					}
+					this.#sendClock(heard);
 					// The clock as the ring played the reported playhead, on the ring's timeline.
 					const at = this.#offset === undefined ? undefined : this.#offset + data.time * 1_000_000;
 					this.#backpressure.observe(data.anchored ? data.timestamp : undefined, data.stalled, at);
@@ -454,8 +464,8 @@ export class AudioBuffer {
 	 * @internal
 	 */
 	held(delay: Duration): Duration {
-		const base = Duration.secs(this.#context.baseLatency || 0);
-		return delay.saturatingSub(this.#heard).max(base.min(delay));
+		const base = latency(this.#context.baseLatency);
+		return delay.saturatingSub(this.#output.peek()).max(base.min(delay));
 	}
 
 	// The floor and bound as the worklet takes them.
@@ -469,17 +479,24 @@ export class AudioBuffer {
 	// The context time sounding now, in seconds, or undefined before the output has played anything.
 	// The browser reports its output position with the instant it was heard, on the page's clock.
 	#sounding(): number | undefined {
-		const position = this.#context.getOutputTimestamp();
-		if (!position.performanceTime || position.contextTime === undefined) return undefined;
-		return position.contextTime + (now().since(Instant.ZERO).asMillis() - position.performanceTime) / 1000;
+		const position = this.#context.getOutputTimestamp?.();
+		if (position?.performanceTime && position.contextTime !== undefined)
+			return position.contextTime + (now().since(Instant.ZERO).asMillis() - position.performanceTime) / 1000;
+		// Chromium reports zero until the first audible callback. currentTime still advances,
+		// so account for the complete device latency rather than dropping the clock update.
+		if (!Number.isFinite(this.#context.currentTime) || this.#context.currentTime <= 0) return undefined;
+		return (
+			this.#context.currentTime -
+			latency(this.#context.baseLatency).add(latency(this.#context.outputLatency)).asSecs()
+		);
 	}
 
 	// Fold in the output latency the context reports now. `baseLatency` is the callback the context
 	// renders at once; `outputLatency`, where reported, the rest of the way to the speaker.
 	#observeOutput(): void {
 		const context = this.#context;
-		this.#heard = this.#latency.observe(Duration.secs(context.outputLatency || 0), now());
-		this.#output.set(Duration.secs(context.baseLatency || 0).add(this.#heard));
+		const heard = this.#latency.observe(latency(context.outputLatency), now());
+		this.#output.set(latency(context.baseLatency).add(heard));
 	}
 
 	// Fold in how far the context renders ahead of the output position sounding at `heard`. The
@@ -502,9 +519,20 @@ export class AudioBuffer {
 		const rendered = this.#rendered;
 		rendered.push({ time: state.time, timestamp: state.timestamp });
 		while (rendered.length > 1 && rendered[1].time <= heard) rendered.shift();
+		// A device can stop advancing its output timestamp while a page is hidden. Keep
+		// interpolation bounded even when state reports continue arriving, while retaining
+		// the bracket around `heard` so a stalled output never extrapolates backward.
+		if (rendered.length > 64) rendered.splice(2, rendered.length - 64);
 		const [at, next] = rendered;
 		const projected = at.timestamp + (heard - at.time) * 1_000_000;
 		return Math.max(0, next ? Math.min(projected, next.timestamp) : Math.min(projected, at.timestamp));
+	}
+
+	#sendClock(heard: number | undefined): void {
+		const clock = this.#sync;
+		if (!clock) return;
+		const msg: Clock = { type: "clock", ...this.#read(clock.position(), clock.out.reference.peek(), heard) };
+		this.#worklet.port.postMessage(msg);
 	}
 
 	// Where the shared clock stands, in the ring's coordinates, against the context time sounding at
@@ -611,7 +639,6 @@ export class AudioBuffer {
 		if (this.#tail !== undefined) this.#tail = Math.min(this.#tail, timestamp);
 		const msg: Truncate = { type: "truncate", timestamp };
 		this.#worklet.port.postMessage(msg);
-		if (this.#declared) this.next();
 	}
 
 	/**
@@ -620,7 +647,6 @@ export class AudioBuffer {
 	 * an underrun, until the next audio plays.
 	 */
 	end(timestamp: number): void {
-		this.#declared = true;
 		this.#tail = timestamp;
 		const msg: End = { type: "end", timestamp };
 		this.#worklet.port.postMessage(msg);
@@ -641,7 +667,6 @@ export class AudioBuffer {
 	}
 
 	#reset(next: boolean): void {
-		this.#declared = false;
 		if (!next) this.#tail = undefined;
 		this.#epoch++;
 		const msg: Reset = {
@@ -670,6 +695,12 @@ export class AudioBuffer {
 		}
 		// The worklet-reported playhead lags by a state-message interval, which only holds frames longer.
 		return this.#backpressure.wait(timestamp, signal);
+	}
+
+	/** Whether the output device already holds this entire packet, even if it hasn't sounded yet. */
+	rendered(end: number): boolean {
+		const head = this.#backpressure.playhead;
+		return head !== undefined && end <= head;
 	}
 
 	/**

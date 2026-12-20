@@ -1,112 +1,230 @@
-//! Where the media task's output goes: the window and the speaker in `moq play`,
+//! Where the media task's output goes: a window or terminal and speaker in `moq play`,
 //! a recorder in tests.
 //!
 //! This seam is what lets the task logic in `media.rs` run without a device.
 
-use std::time::Duration;
-
+use super::video::Picture;
 use kio::clock::Instant;
+use moq_mux::sync::Consumer;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
 
-use moq_audio::playback::Input;
+/// How early a frame may be shown rather than waiting another wakeup for it.
+/// Under a display's frame interval, so it can't be seen, but enough that timer
+/// slop doesn't push every frame a whole refresh late.
+const VIDEO_EARLY_TOLERANCE: Duration = Duration::from_millis(2);
 
-use super::window::Event;
+/// What the media, transport, and signal tasks tell the event loop.
+#[derive(Clone)]
+pub(super) enum Event {
+	/// The rendition whose pictures are reaching the screen.
+	VideoReport(Option<Arc<moq_mux::report::Received>>),
+	/// New media is queued; redraw.
+	Wake,
+	/// Stop now: Ctrl-C, or the transport is gone and there is nothing more coming.
+	Finished,
+	/// The origin closed, so the broadcast can never come back. Present what is
+	/// still queued, then stop.
+	Ended,
+	Failed(String),
+	/// Audio resumed after a declared silence.
+	Utterance(moq_audio::playout::Utterance),
+	/// Received audio the player discarded rather than played to bound its
+	/// delay: skipped at the fast threshold, or refused by a full sink. `skips`
+	/// counts the spells it started, each one jump however many frames it spans.
+	Trimmed {
+		audio: Duration,
+		skips: u64,
+	},
+}
 
-/// The window the media task wakes, and the speaker it opens.
+/// The presenter the media task wakes, and the speaker it opens.
 pub(super) trait Output: Clone + Send + Sync + 'static {
-	type Speaker: Speaker;
+	/// An open speaker, closed once it and every sink from it are dropped. Every
+	/// sink opened from one mixes on the same device stream.
+	type Speaker: moq_audio::playout::Output + Clone;
 
-	/// Open the speaker. Every sink opened from one mixes on the same device stream.
+	/// Open the speaker.
 	fn speaker(&self) -> impl Future<Output = anyhow::Result<Self::Speaker>> + Send;
 
-	/// Tell the window something changed. Dropped if the window is gone.
+	/// Wake the presenter if it is still running.
 	fn send(&self, event: Event);
 
-	/// What to decode video as for the window's renderer, once its device is open.
+	/// What to decode video as for the renderer, once its device is open.
 	fn render(&self) -> impl Future<Output = moq_video::Output> + Send;
 }
 
-/// An open speaker, closed once it and every sink from it are dropped.
-pub(super) trait Speaker: Clone + Send + Sync + 'static {
-	type Sink: Sink;
+/// One stream of PCM on its way to the speaker.
+pub(super) type Sink<O> = <<O as Output>::Speaker as moq_audio::playout::Output>::Sink;
 
-	/// Start a stream of PCM that holds `input.latency` ahead of the speaker.
-	fn sink(&self, input: Input) -> anyhow::Result<Self::Sink>;
+/// What a successful present will show, preserved across surface retries.
+#[derive(Default)]
+enum Paint {
+	#[default]
+	Repeat,
+	Poster,
+	Scheduled,
 }
 
-/// One stream of PCM on its way to the speaker, cut off when dropped.
-pub(super) trait Sink: Send + Sync + 'static {
-	/// Queue samples behind what is already buffered.
-	fn write(&mut self, samples: &[u8]) -> anyhow::Result<moq_audio::playback::Write>;
-
-	/// Update the callback's playout target without replacing the sink.
-	fn set_latency(&mut self, latency: Duration) -> anyhow::Result<()>;
-
-	/// The audio written so far is due to finish sounding at `at`; trailing that
-	/// by more than `stretch` is skipped. A zero `stretch` turns the time stretch
-	/// off.
-	fn due(&mut self, at: Instant, stretch: Duration);
-
-	/// How much audio is queued ahead of the speaker.
-	fn buffered(&self) -> Duration;
-
-	/// How long the device takes to sound what it reads, once it has reported it.
-	fn output_latency(&self) -> Option<Duration>;
-
-	/// What the sink has played so far.
-	fn stats(&self) -> moq_audio::playback::Stats;
-
-	/// Play every queued sample before releasing the sink.
-	fn finish(self) -> impl Future<Output = ()> + Send;
-
-	/// The audio written so far is followed by a declared silence.
-	fn silence(&mut self);
-
-	/// The next write starts the next utterance after a declared silence.
-	fn resume(&mut self);
+/// The window and terminal use the same schedule, queue backpressure and feedback.
+pub(super) struct Pictures {
+	video: Arc<Mutex<VecDeque<Picture>>>,
+	presentation: Consumer,
+	drained: Arc<Notify>,
+	report: Option<Screen>,
+	paint: Paint,
+	next: Option<Instant>,
+	pub(super) ending: bool,
 }
 
-impl Speaker for moq_audio::playback::Engine {
-	type Sink = moq_audio::playback::Sink;
+impl Pictures {
+	pub fn new(video: Arc<Mutex<VecDeque<Picture>>>, presentation: Consumer, drained: Arc<Notify>) -> Self {
+		Self {
+			video,
+			presentation,
+			drained,
+			report: None,
+			paint: Paint::Repeat,
+			next: None,
+			ending: false,
+		}
+	}
 
-	fn sink(&self, input: Input) -> anyhow::Result<Self::Sink> {
-		Ok(moq_audio::playback::Engine::sink(self, input)?)
+	/// Whether to continue presenting, including draining the tail on EOF.
+	pub fn event(&mut self, event: Event) -> anyhow::Result<bool> {
+		match event {
+			Event::VideoReport(report) => {
+				self.report = report.map(|report| Screen {
+					report,
+					state: ScreenState::Starting,
+				})
+			}
+			Event::Finished => return Ok(false),
+			Event::Ended => self.ending = true,
+			Event::Failed(err) => anyhow::bail!(err),
+			Event::Wake | Event::Utterance(_) | Event::Trimmed { .. } => {}
+		}
+		Ok(true)
+	}
+
+	pub fn ended(&self, visible: bool) -> bool {
+		self.ending && (!visible || self.video.lock().unwrap().is_empty())
+	}
+
+	pub fn deadline(&mut self, now: Instant) -> Option<Instant> {
+		if let Some(screen) = &mut self.report {
+			screen.sample(now);
+		}
+		self.next
+			.into_iter()
+			.chain(self.report.as_ref().and_then(Screen::deadline))
+			.min()
+	}
+
+	/// Select a new frame, keeping a poster's scheduled turn in the queue.
+	pub fn select(&mut self) -> Option<moq_video::Frame> {
+		let mut video = self.video.lock().unwrap();
+		self.next = None;
+		let front = video.front()?;
+		let now = Instant::now();
+		let cutoff = match front {
+			Picture::First(_) | Picture::Poster(_) => now,
+			Picture::Next(_) => now.saturating_add(VIDEO_EARLY_TOLERANCE),
+		};
+		let frame = if let Some(index) = self.presentation.present(video.iter().map(Picture::timestamp), cutoff) {
+			if let Some(screen) = &self.report
+				&& index > 0
+			{
+				// The poster was already shown, even if we missed its scheduled turn.
+				let skipped = index - usize::from(matches!(front, Picture::Poster(_)));
+				screen.report.late(skipped as u64);
+			}
+			self.paint = Paint::Scheduled;
+			let due = video.drain(..=index).next_back();
+			self.drained.notify_one();
+			due.and_then(Picture::into_frame)
+		} else if let Some(first @ Picture::First(_)) = video.front_mut() {
+			let at = first.timestamp();
+			self.paint = Paint::Poster;
+			std::mem::replace(first, Picture::Poster(at)).into_frame()
+		} else {
+			None
+		};
+		self.next = video.front().and_then(|frame| self.presentation.due(frame.timestamp()));
+		frame
+	}
+
+	pub fn shown(&mut self) {
+		let paint = std::mem::take(&mut self.paint);
+		if let Some(screen) = &mut self.report {
+			match paint {
+				Paint::Repeat => {}
+				Paint::Poster => {
+					// A fresh encoder can start in the same rendition.
+					screen.report.resume();
+					screen.state = ScreenState::Starting;
+				}
+				Paint::Scheduled => screen.shown(Instant::now()),
+			}
+		}
+	}
+
+	pub fn discard(&mut self) {
+		self.paint = Paint::Repeat;
 	}
 }
 
-impl Sink for moq_audio::playback::Sink {
-	fn set_latency(&mut self, latency: Duration) -> anyhow::Result<()> {
-		Ok(moq_audio::playback::Sink::set_latency(self, latency)?)
+/// Video feedback starts at the first scheduled picture and ends with the rendition.
+struct Screen {
+	report: Arc<moq_mux::report::Received>,
+	state: ScreenState,
+}
+
+enum ScreenState {
+	Starting,
+	Playing { deadline: Instant },
+	Stalled,
+}
+
+impl Screen {
+	fn deadline(&self) -> Option<Instant> {
+		match self.state {
+			ScreenState::Playing { deadline } => Some(deadline),
+			_ => None,
+		}
 	}
 
-	fn due(&mut self, at: Instant, stretch: Duration) {
-		moq_audio::playback::Sink::due(self, at, stretch);
+	fn sample(&mut self, now: Instant) {
+		if let Some(deadline) = self.deadline()
+			&& now >= deadline
+		{
+			self.report.stall(deadline);
+			self.state = ScreenState::Stalled;
+		}
 	}
 
-	fn write(&mut self, samples: &[u8]) -> anyhow::Result<moq_audio::playback::Write> {
-		Ok(moq_audio::playback::Sink::write(self, samples)?)
-	}
-
-	fn finish(self) -> impl Future<Output = ()> + Send {
-		moq_audio::playback::Sink::finish(self)
-	}
-
-	fn buffered(&self) -> Duration {
-		moq_audio::playback::Sink::buffered(self)
-	}
-
-	fn output_latency(&self) -> Option<Duration> {
-		moq_audio::playback::Sink::output_latency(self)
-	}
-
-	fn stats(&self) -> moq_audio::playback::Stats {
-		moq_audio::playback::Sink::stats(self)
-	}
-
-	fn silence(&mut self) {
-		moq_audio::playback::Sink::silence(self);
-	}
-
-	fn resume(&mut self) {
-		moq_audio::playback::Sink::resume(self);
+	fn shown(&mut self, now: Instant) {
+		self.sample(now);
+		if matches!(self.state, ScreenState::Stalled) {
+			self.report.resume();
+		}
+		// As in @moq/watch: half a second without another picture after playback starts.
+		self.state = ScreenState::Playing {
+			deadline: now.saturating_add(Duration::from_millis(500)),
+		};
 	}
 }
+
+impl Drop for Screen {
+	fn drop(&mut self) {
+		self.sample(Instant::now());
+		if matches!(self.state, ScreenState::Stalled) {
+			self.report.resume();
+		}
+	}
+}
+
+#[cfg(test)]
+mod test;

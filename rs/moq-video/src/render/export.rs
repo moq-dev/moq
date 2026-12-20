@@ -12,13 +12,14 @@
 //! is that surface:
 //!
 //! - Linux, on a Vulkan device: an exportable image and timeline semaphore,
-//!   handed over as `Surface::Vulkan`. NVENC imports it on the same GPU.
+//!   handed over as `Surface::Vulkan`. NVENC and Vulkan Video import it on the
+//!   same GPU.
 //! - macOS and iOS, on a Metal device: an IOSurface-backed NV12 `CVPixelBuffer`
 //!   drawn into through Metal, handed over as `Surface::PixelBuffer`.
 //!   VideoToolbox reads it directly.
 //! - Windows, on a Direct3D12 device: a texture shared with a Direct3D11 device,
 //!   converted to NV12 there and handed over as `Surface::Texture`. The Media
-//!   Foundation hardware encoder reads it directly.
+//!   Foundation hardware encoder on that adapter reads it directly.
 //!
 //! Every other encoder reads frames on the CPU, so it takes
 //! [`Route::Readback`]: each copy goes through a [`Readback`] and the frame is
@@ -42,6 +43,8 @@ mod metal;
 mod nv12;
 #[cfg(target_os = "linux")]
 mod vulkan;
+#[cfg(all(test, target_os = "linux", feature = "vaapi"))]
+pub(super) use vulkan::render_node;
 
 fn err(message: impl std::fmt::Display) -> Error {
 	Error::render(anyhow::anyhow!("{message}"))
@@ -103,9 +106,8 @@ impl Exporter {
 	/// frames back, rather than failing.
 	///
 	/// Textures are `config`'s size. The returned config is `config` with its
-	/// `kind` naming the encoder this settled on, and on Linux
-	/// [`encode::Config::input`](crate::encode::Config::input) naming the device
-	/// that encoder reads, so open the encoder with it.
+	/// `backend` naming the encoder this settled on. Open the encoder with it
+	/// so it uses the same device as the probe on Linux and Windows.
 	///
 	/// # Errors
 	///
@@ -208,6 +210,10 @@ impl Exporter {
 		{
 			config.input = exporter.input();
 		}
+		#[cfg(target_os = "windows")]
+		{
+			config.adapter_luid = exporter.adapter_luid();
+		}
 		// Mid-gray, as the encoder's own probe draws.
 		let gray = texture(device, queue, size, [0x80, 0x80, 0x80, 0xff]);
 		let frame = exporter
@@ -260,6 +266,15 @@ impl Exporter {
 	fn input(&self) -> Option<crate::frame::vulkan::Device> {
 		match &self.slots {
 			Slots::Vulkan(export) => Some(export.device()),
+			Slots::Readback(_) => None,
+		}
+	}
+
+	/// The DXGI adapter on which Media Foundation must enumerate the encoder.
+	#[cfg(target_os = "windows")]
+	fn adapter_luid(&self) -> Option<u64> {
+		match &self.slots {
+			Slots::Dx12(export) => Some(export.adapter_luid),
 			Slots::Readback(_) => None,
 		}
 	}
@@ -491,8 +506,11 @@ pub(crate) mod tests {
 	};
 
 	/// A device opened the way a caller is told to, or `None` without a GPU.
+	/// On Windows the tests open Direct3D12 alone (see
+	/// [`instance`](crate::render::tests::instance)), so they never cover a
+	/// Vulkan device there.
 	pub(crate) async fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
-		let instance = wgpu::Instance::default();
+		let instance = crate::render::tests::instance();
 		let adapter = instance
 			.request_adapter(&wgpu::RequestAdapterOptions::default())
 			.await

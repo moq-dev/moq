@@ -11,4 +11,17 @@ disallowed-methods = [
     { path = "tokio::time::sleep_until", reason = "sleep on the ambient clock: kio::clock::sleep_until()" },
     { path = "tokio::time::timeout", reason = "use the ambient clock: kio::clock::timeout()" },
     { path = "tokio::time::interval", reason = "use the ambient clock: kio::clock::interval()" },
+    { path = "core::sync::atomic::Atomic::fetch_update", reason = "deprecated in Rust 1.99, use try_update instead" },
+    { path = "serde_json::Map::remove", reason = "serde_json/preserve_order makes remove swap-remove and reorder sibling keys; use Map::retain instead (shift_remove is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::Map::remove_entry", reason = "serde_json/preserve_order makes remove_entry swap-remove and reorder sibling keys; use Map::retain instead (shift_remove_entry is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::map::OccupiedEntry::remove", reason = "serde_json/preserve_order makes remove swap-remove and reorder sibling keys; use Map::retain instead (shift_remove is preserve_order-only)", allow-invalid = true },
+    { path = "serde_json::map::OccupiedEntry::remove_entry", reason = "serde_json/preserve_order makes remove_entry swap-remove and reorder sibling keys; use Map::retain instead (shift_remove_entry is preserve_order-only)", allow-invalid = true },
+]
+
+# kio's lock guards, which `await_holding_lock` doesn't know: a `Lock`'s, `Mutex`'s, and a channel's.
+await-holding-invalid-types = [
+    { path = "kio::LockGuard", reason = "release kio's lock before awaiting" },
+    { path = "kio::MutexGuard", reason = "release kio's mutex before awaiting" },
+    { path = "kio::Ref", reason = "release the channel's lock before awaiting" },
+    { path = "kio::Mut", reason = "release the channel's lock before awaiting" },
 ]

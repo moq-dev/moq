@@ -20,7 +20,3 @@ Guidance:
 - Measure tail latency of live media streams on a `moq-uring` shard while bombarding it with new TLS handshakes before and after.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [QUIC I/O boundary](/quest/m5/quic-io-boundary.md) - `moq-uring` receive/transmit seam

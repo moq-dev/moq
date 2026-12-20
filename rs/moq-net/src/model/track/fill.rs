@@ -11,28 +11,41 @@
 //! reader wanting other frames of a group asks a fill of its own.
 
 use std::{
-	collections::{BTreeMap, HashMap, VecDeque, btree_map},
+	collections::{BTreeMap, BTreeSet, HashMap, VecDeque, btree_map},
 	ops,
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 	task::Poll,
 	time::Duration,
 };
 
 use rangemap::{RangeMap, RangeSet};
 
-use super::{Info, Order, Position, TrackState};
-use crate::{Error, Result, StreamError, group, util::SendCell};
+use super::{Info, Order, Position, TrackState, demand};
+use crate::{Error, Result, StreamError, group, model::broadcast, util::SendCell};
+
+/// How many frames past a pending flight's start a reader may still share it, skipping what
+/// it already read rather than asking upstream again: joiners a few frames apart, such as
+/// viewers arriving together mid-group, share one flight.
+pub(super) const NEAR: u64 = 32;
 
 /// The fills a track's readers asked for, queued or taken by a handler, under one lock.
 #[derive(Default)]
 pub(in crate::model) struct FillState {
 	// Live `Requests` handles of the current generation: a fill queues only while one can take it.
 	handlers: usize,
+	// How many of `handlers` serve a fill from any frame; see `Requests::partial_groups`.
+	partial: usize,
+	// Whether a handler serves part of a live group, so the cache may shed what its readers
+	// took and refly it on demand; shared with the track's cache account.
+	refly: Arc<AtomicBool>,
 	// Bumped as a renewal retires the outgoing producer's handles, so one of them never takes a
 	// fill meant for the replacement's.
 	generation: u64,
-	// Set once the track's last producer left: a handler still held serves nothing more.
-	released: bool,
+	// Whether the handlers still serve, as the track's producers come and go.
+	serving: Serving,
 	next: u64,
 	// Every fill not yet ended, queued or taken, by id.
 	pending: HashMap<u64, Pending>,
@@ -41,6 +54,24 @@ pub(in crate::model) struct FillState {
 	// The fill each unresolved key waits on, so a second reader joins it rather than
 	// asking again.
 	covers: RangeMap<u64, u64>,
+	// Fills that still owe a key without a route in `covers`, as group boundaries and fill ids.
+	// The values remain ranges, so a wide fill does not expand into one entry per group.
+	unrouted: BTreeMap<u64, BTreeSet<u64>>,
+}
+
+/// Whether a track's [`Requests`](super::Requests) handlers serve its fills; each step replaces
+/// the last.
+#[derive(Default)]
+enum Serving {
+	/// A producer remains.
+	#[default]
+	Live,
+	/// The last producer left while a handler served the track, in a broadcast still open: the
+	/// handlers go on serving what lies below its edge, on the closed track, until the last of
+	/// them leaves or the broadcast closes. An unfinished track stays listed meanwhile.
+	History(Option<broadcast::Unlist>),
+	/// Nothing serves fills any more.
+	Released,
 }
 
 /// One fill until it ends.
@@ -78,14 +109,6 @@ struct Pending {
 }
 
 impl Pending {
-	/// The frame it asks its source for group `key` from.
-	fn frame_start(&self, key: u64) -> u64 {
-		match key == self.start.group {
-			true => self.start.frame,
-			false => 0,
-		}
-	}
-
 	/// Count out a join that asked for `key` alone and no longer reads it.
 	fn unalone(&mut self, key: u64) {
 		if let btree_map::Entry::Occupied(mut entry) = self.alone.entry(key) {
@@ -158,23 +181,14 @@ struct Asks {
 
 impl Asks {
 	fn add(&mut self, asking: &Asking) {
-		*self.priorities.entry(asking.priority).or_default() += 1;
+		demand::add(&mut self.priorities, asking.priority);
 		if asking.order == Order::Descending {
 			self.descending += 1;
 		}
 	}
 
 	fn remove(&mut self, asking: &Asking) {
-		fn take<K: Ord>(counts: &mut BTreeMap<K, usize>, key: K) {
-			let btree_map::Entry::Occupied(mut entry) = counts.entry(key) else {
-				unreachable!("only a counted ask is removed");
-			};
-			*entry.get_mut() -= 1;
-			if *entry.get() == 0 {
-				entry.remove();
-			}
-		}
-		take(&mut self.priorities, asking.priority);
+		demand::remove(&mut self.priorities, asking.priority);
 		if asking.order == Order::Descending {
 			self.descending -= 1;
 		}
@@ -253,6 +267,11 @@ impl Outcome {
 			None if self.resolved.contains(&time) => Some(TimeStart::Unanswered),
 			None => None,
 		}
+	}
+
+	/// The accepted suffix even if it was reset before its reader woke.
+	pub(super) fn accepted_copy(&self, key: u64) -> Option<group::Handle> {
+		self.partial.get(&key).cloned()
 	}
 
 	/// The partial copy accepted for `key`, if it still holds `frames`.
@@ -505,17 +524,51 @@ impl Join {
 }
 
 impl FillState {
+	/// Whether a fill not yet ended still waits on `key`: asked, and not yet arrived.
+	pub(super) fn awaits(&self, key: u64) -> bool {
+		self.covers.contains_key(&key)
+	}
+
 	/// Count a handler in, returning the generation it serves.
 	pub(super) fn add_handler(&mut self) -> u64 {
 		self.handlers += 1;
+		self.sync_refly();
 		self.generation
 	}
 
-	/// Count in a clone of a handler of `generation`, unless a renewal retired it.
-	pub(super) fn join_handler(&mut self, generation: u64) {
+	/// Count in a clone of a handler of `generation`, serving a fill from any frame when
+	/// `partial`, unless a renewal retired it.
+	pub(super) fn join_handler(&mut self, generation: u64, partial: bool) {
 		if generation == self.generation {
 			self.handlers += 1;
+			self.partial += usize::from(partial);
+			self.sync_refly();
 		}
+	}
+
+	/// Count a handler of `generation` as serving a fill from any frame, unless a renewal
+	/// retired it.
+	pub(super) fn partial_handler(&mut self, generation: u64) {
+		if generation == self.generation {
+			self.partial += 1;
+			self.sync_refly();
+		}
+	}
+
+	/// Whether a handler serves part of a live group (see `Requests::partial_groups`): what
+	/// the cache sheds of one is then a performance choice, never a loss.
+	pub(super) fn reflyable(&self) -> bool {
+		self.has_handlers() && self.partial > 0
+	}
+
+	/// Keep [`Self::reflyable`] in `flag`, which the track's cache account reads.
+	pub(super) fn share_refly(&mut self, flag: Arc<AtomicBool>) {
+		self.refly = flag;
+		self.sync_refly();
+	}
+
+	fn sync_refly(&self) {
+		self.refly.store(self.reflyable(), Ordering::Relaxed);
 	}
 
 	/// The generation of the handlers serving this track now.
@@ -531,37 +584,85 @@ impl FillState {
 	pub(super) fn retire(&mut self) -> u64 {
 		self.generation += 1;
 		self.handlers = 1;
+		self.partial = 0;
+		self.sync_refly();
 		self.generation
 	}
 
 	/// Count a handler of `generation` out. The last one leaving drops what it never took, so
 	/// every reader waiting on those fills finds them gone; a fill already taken stays with its
-	/// handler. One a renewal retired was already counted out.
-	pub(super) fn remove_handler(&mut self, generation: u64) {
+	/// handler. One a renewal retired was already counted out. The last one leaving a track
+	/// whose producer already left ends its history, handing back the listing it kept for the
+	/// caller to drop once no lock is held.
+	#[must_use = "drop the listing once no lock is held"]
+	pub(super) fn remove_handler(&mut self, generation: u64, partial: bool) -> Option<broadcast::Unlist> {
 		if generation != self.generation {
-			return;
+			return None;
 		}
 		self.handlers -= 1;
+		self.partial -= usize::from(partial);
+		self.sync_refly();
 		if self.handlers > 0 {
-			return;
+			return None;
 		}
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
+		self.end_history()
 	}
 
 	pub(super) fn has_handlers(&self) -> bool {
-		self.handlers > 0 && !self.released
+		self.handlers > 0 && !matches!(self.serving, Serving::Released)
+	}
+
+	/// Whether the handlers go on serving a track whose producer left; see [`Serving::History`].
+	pub(super) fn serves_history(&self) -> bool {
+		matches!(self.serving, Serving::History(_))
 	}
 
 	/// Stop serving fills once the track's last producer left, as if its last handler did: a
 	/// handler still held keeps nothing open, and every reader waiting on a queued fill finds it
 	/// gone.
 	pub(super) fn release(&mut self) {
-		self.released = true;
+		if !matches!(self.serving, Serving::Live) {
+			return;
+		}
+		self.serving = Serving::Released;
+		self.sync_refly();
 		for id in std::mem::take(&mut self.queue) {
 			self.end(id);
 		}
+	}
+
+	/// Keep serving fills once the track's last producer left, if a handler does, keeping
+	/// `listing` until they stop; see [`Serving::History`]. Returns the listing back otherwise.
+	pub(super) fn keep_serving(
+		&mut self,
+		listing: Option<broadcast::Unlist>,
+	) -> std::result::Result<(), Option<broadcast::Unlist>> {
+		if !matches!(self.serving, Serving::Live) || self.handlers == 0 {
+			return Err(listing);
+		}
+		self.serving = Serving::History(listing);
+		Ok(())
+	}
+
+	/// Stop serving the history of a track whose producer left, as its broadcast closing does:
+	/// every queued fill ends, and a handler waiting for the next is told there is none. Returns
+	/// the listing it kept, to drop once no lock is held.
+	#[must_use = "drop the listing once no lock is held"]
+	pub(super) fn end_history(&mut self) -> Option<broadcast::Unlist> {
+		if !self.serves_history() {
+			return None;
+		}
+		let Serving::History(listing) = std::mem::replace(&mut self.serving, Serving::Released) else {
+			unreachable!("serving history");
+		};
+		self.sync_refly();
+		for id in std::mem::take(&mut self.queue) {
+			self.end(id);
+		}
+		listing
 	}
 
 	/// The keys a fill a handler already took still answers, but `except`'s: a time lookup
@@ -616,6 +717,18 @@ impl FillState {
 		owed
 	}
 
+	/// Prefer keeping all the fragments of one answer until the reader can take them.
+	pub(super) fn answer_span(&self, groups: &ops::Range<u64>) -> ops::Range<u64> {
+		let mut span = groups.clone();
+		for (_, id) in self.covers.overlapping(groups) {
+			if let Some(pending) = self.pending.get(id) {
+				span.start = span.start.min(pending.start.group);
+				span.end = span.end.max(pending.end);
+			}
+		}
+		span
+	}
+
 	pub(super) fn has_queued(&self) -> bool {
 		!self.queue.is_empty()
 	}
@@ -623,7 +736,10 @@ impl FillState {
 	/// Whether no fill is pending, queued or taken.
 	#[cfg(all(test, feature = "async"))]
 	pub(super) fn is_empty(&self) -> bool {
-		self.pending.is_empty() && self.queue.is_empty() && self.covers.is_empty()
+		self.pending.is_empty()
+			&& self.queue.is_empty()
+			&& self.covers.is_empty()
+			&& self.unrouted.values().all(BTreeSet::is_empty)
 	}
 
 	/// Join every fill covering `ask`, queueing a new one for each run none covers. Returns
@@ -667,7 +783,7 @@ impl FillState {
 				true => ask.start.frame,
 				false => 0,
 			};
-			if frame != self.pending[&id].frame_start(groups.start) {
+			if frame != self.pending[&id].start.frame_in(groups.start) {
 				let split = groups.start..groups.start + 1;
 				let end = if split.end == ask.end { ask.frame_end } else { None };
 				match self.asking_from(split.start, frame, end) {
@@ -676,6 +792,7 @@ impl FillState {
 				}
 				groups.start += 1;
 			}
+			let mut displaced = None;
 			let pending = self.pending.get_mut(&id).expect("a covered key names a pending fill");
 			if !groups.is_empty() && groups.end == pending.end {
 				let end = if groups.end == ask.end { ask.frame_end } else { None };
@@ -684,12 +801,17 @@ impl FillState {
 						pending.frame_end = end;
 					} else {
 						// The source already saw the cap: the missing suffix asks for its own copy.
-						gaps.push((groups.end - 1..groups.end, true));
+						let split = groups.end - 1..groups.end;
+						displaced = Some(split.clone());
+						gaps.push((split, true));
 						groups.end -= 1;
 					}
 				}
 			}
 			if groups.is_empty() {
+				if let Some(groups) = displaced {
+					self.mark_unrouted(id, groups);
+				}
 				continue;
 			}
 			pending.want(groups.clone());
@@ -709,6 +831,9 @@ impl FillState {
 				front: false,
 				alone,
 			});
+			if let Some(groups) = displaced {
+				self.mark_unrouted(id, groups);
+			}
 		}
 		// Queued in the reader's order, so a descending reader's newest fragment goes first.
 		gaps.sort_unstable_by_key(|(gap, _)| gap.start);
@@ -746,6 +871,9 @@ impl FillState {
 			if routes {
 				self.covers.insert(groups.clone(), id);
 			}
+			if !routes {
+				self.mark_unrouted(id, groups.clone());
+			}
 			self.pending.insert(
 				id,
 				Pending {
@@ -774,42 +902,124 @@ impl FillState {
 	/// routed for it. A taken fill must also reach `frame_end`, since its source already saw
 	/// its cap.
 	fn asking_from(&self, key: u64, frame: u64, frame_end: Option<u64>) -> Option<u64> {
-		self.pending.iter().find_map(|(id, pending)| {
-			let fits = !pending.flight
-				&& pending.floor.is_none()
-				&& (pending.start.group..pending.end).contains(&key)
-				&& pending.frame_start(key) == frame
-				&& pending.wants.contains_key(&key)
-				&& (pending.queued
-					|| key + 1 != pending.end
-					|| pending
-						.frame_end
-						.is_none_or(|cap| frame_end.is_some_and(|end| end <= cap)))
-				&& !pending.result.read().resolved.contains(&key);
-			fits.then_some(*id)
-		})
+		let ids = self.unrouted.range(..=key).next_back()?.1;
+		ids.iter()
+			.filter_map(|id| self.pending.get(id).map(|pending| (id, pending)))
+			.find_map(|(id, pending)| {
+				let fits = !pending.flight
+					&& pending.floor.is_none()
+					&& (pending.start.group..pending.end).contains(&key)
+					&& pending.start.frame_in(key) == frame
+					&& pending.wants.contains_key(&key)
+					&& (pending.queued
+						|| key + 1 != pending.end
+						|| pending
+							.frame_end
+							.is_none_or(|cap| frame_end.is_some_and(|end| end <= cap)))
+					&& !pending.result.read().resolved.contains(&key);
+				fits.then_some(*id)
+			})
+	}
+
+	fn mark_unrouted(&mut self, id: u64, groups: ops::Range<u64>) {
+		if groups.is_empty() {
+			return;
+		}
+		self.unrouted_boundary(groups.start);
+		self.unrouted_boundary(groups.end);
+		for ids in self.unrouted.range_mut(groups.start..groups.end).map(|(_, ids)| ids) {
+			ids.insert(id);
+		}
+		self.normalize_unrouted(groups);
+	}
+
+	fn clear_unrouted(&mut self, id: u64, groups: ops::Range<u64>) {
+		if groups.is_empty() {
+			return;
+		}
+		self.unrouted_boundary(groups.start);
+		self.unrouted_boundary(groups.end);
+		for ids in self.unrouted.range_mut(groups.start..groups.end).map(|(_, ids)| ids) {
+			ids.remove(&id);
+		}
+		self.normalize_unrouted(groups);
+	}
+
+	fn unrouted_boundary(&mut self, group: u64) {
+		if self.unrouted.contains_key(&group) {
+			return;
+		}
+		let ids = self
+			.unrouted
+			.range(..group)
+			.next_back()
+			.map_or_else(BTreeSet::new, |(_, ids)| ids.clone());
+		self.unrouted.insert(group, ids);
+	}
+
+	fn normalize_unrouted(&mut self, range: ops::Range<u64>) {
+		let mut keys: Vec<u64> = self
+			.unrouted
+			.range(range.start..)
+			.take_while(|(group, _)| **group <= range.end)
+			.map(|(group, _)| *group)
+			.collect();
+		if let Some(after) = range.end.checked_add(1)
+			&& let Some((&group, _)) = self.unrouted.range(after..).next()
+		{
+			keys.push(group);
+		}
+		let mut previous = self
+			.unrouted
+			.range(..range.start)
+			.next_back()
+			.map(|(_, ids)| ids.clone());
+		for group in keys {
+			let Some(ids) = self.unrouted.get(&group).cloned() else {
+				continue;
+			};
+			if previous.as_ref().is_some_and(|previous| *previous == ids) {
+				self.unrouted.remove(&group);
+			} else {
+				previous = Some(ids);
+			}
+		}
+		if self.unrouted.values().all(BTreeSet::is_empty) {
+			self.unrouted.clear();
+		}
 	}
 
 	/// Join or queue a flight of group `key` from `frame`: a fill answered with a copy
 	/// of its own, which no reader joins by key, since a copy shed past its readers
-	/// holds nothing for one asking earlier. Readers asking from the same frame before it is
-	/// answered share it. `None` while no handler can take it.
+	/// holds nothing for one asking earlier. A reader asking before it is answered shares
+	/// one starting at most `near` frames before its own (at most [`NEAR`] for a group
+	/// reader), the latest such, skipping what it has already read. Returns the join and the
+	/// frame the flight starts at, or `None` while no handler can take it.
 	pub(super) fn fly(
 		&mut self,
 		shared: &kio::Shared<FillState>,
 		key: u64,
 		frame: u64,
 		asking: Asking,
-	) -> Option<Join> {
+		near: u64,
+	) -> Option<(Join, u64)> {
 		let groups = key..key.checked_add(1)?;
 		if !self.has_handlers() {
 			return None;
 		}
-		let boarding = self.pending.iter_mut().find(|(_, pending)| {
-			pending.flight
-				&& pending.start == Position { group: key, frame }
-				&& !pending.result.read().resolved.contains(&key)
-		});
+		let boarding = self
+			.pending
+			.iter_mut()
+			.filter(|(_, pending)| {
+				pending.flight
+					&& pending.start.group == key
+					&& frame
+						.checked_sub(pending.start.frame)
+						.is_some_and(|behind| behind <= near)
+					&& !pending.result.read().resolved.contains(&key)
+			})
+			.max_by_key(|(_, pending)| pending.start.frame);
+		let joined = boarding.is_some();
 		let id = match boarding {
 			Some((id, pending)) => {
 				pending.want(groups.clone());
@@ -844,7 +1054,15 @@ impl FillState {
 			}
 		};
 		let pending = &self.pending[&id];
-		Some(Join {
+		tracing::debug!(
+			target: "moq_net::cache::flight",
+			group = key,
+			frame,
+			start = pending.start.frame,
+			joined,
+			"flight asked",
+		);
+		let join = Join {
 			fills: shared.clone(),
 			id,
 			held: RangeSet::from_iter([groups.clone()]),
@@ -855,7 +1073,8 @@ impl FillState {
 			asks: pending.asks.clone(),
 			front: false,
 			alone: false,
-		})
+		};
+		Some((join, pending.start.frame))
 	}
 
 	/// Queue a fill of the group containing `time`, a reader's time start no held group
@@ -941,6 +1160,7 @@ impl FillState {
 			for range in self.routed(id, &run) {
 				self.covers.remove(range);
 			}
+			self.clear_unrouted(id, run);
 		}
 	}
 
@@ -1016,11 +1236,15 @@ impl FillState {
 		let Some(pending) = self.pending.remove(&id) else {
 			return;
 		};
+		self.clear_unrouted(id, pending.start.group..pending.end);
 		for range in self.routed(id, &(pending.start.group..pending.end)) {
 			self.covers.remove(range);
 		}
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 /// The pieces of `gap` once `skip` is taken out of it.
 fn without(gap: ops::Range<u64>, skip: Option<u64>) -> impl Iterator<Item = ops::Range<u64>> {
@@ -1039,6 +1263,25 @@ fn uncover(fills: &kio::Shared<FillState>, id: u64, groups: ops::Range<u64>) {
 	for range in routed {
 		fills.covers.remove(range);
 	}
+	fills.clear_unrouted(id, groups.clone());
+	let wanted = fills.pending.get(&id).map(|pending| {
+		let outcome = pending.result.read();
+		pending
+			.wants
+			.overlapping(&groups)
+			.flat_map(|(run, _)| {
+				outcome
+					.resolved
+					.gaps(&(run.start.max(groups.start)..run.end.min(groups.end)))
+					.collect::<Vec<_>>()
+			})
+			.collect::<Vec<_>>()
+	});
+	if let Some(wanted) = wanted {
+		for run in wanted {
+			fills.mark_unrouted(id, run);
+		}
+	}
 }
 
 /// Pop the next queued fill, or surface the track's end once none is queued: `None` once its
@@ -1053,13 +1296,22 @@ pub(super) fn poll_requested(
 	// Prefer serving a queued fill, even if the track has since aborted. A handler a renewal
 	// retired takes none: its producer is gone, and the next one's handles serve the track.
 	if let Poll::Ready(mut guard) = fills.poll(waiter, |fills| {
-		match fills.generation != generation || fills.has_queued() {
+		match fills.generation != generation || fills.has_queued() || matches!(fills.serving, Serving::Released) {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
 		}
 	}) {
 		if guard.generation != generation {
 			return Poll::Ready(Ok(None));
+		}
+		// Nothing more to serve: the track's producer left, and its history with it. An abort
+		// ends the loop with its error.
+		if !guard.has_queued() {
+			drop(guard);
+			return Poll::Ready(match state.read().outcome.aborted() {
+				Some(err) => Err(err.clone()),
+				None => Ok(None),
+			});
 		}
 		let id = guard.pop().expect("predicate guaranteed a fill");
 		let pending = guard.pending.get(&id).expect("popped fill is pending");
@@ -1092,16 +1344,18 @@ pub(super) fn poll_requested(
 	}
 
 	// No fill queued: an abort ends the handler loop with its error, and the channel closing,
-	// as the last producer leaving does, ends it cleanly.
+	// as the last producer leaving does, ends it cleanly, unless the handlers go on serving the
+	// track's history, settled before it closed: the fills wake the handler for the next.
 	match state.poll_ref(waiter, |state| match state.outcome.aborted() {
 		Some(err) => Poll::Ready(err.clone()),
 		None => Poll::Pending,
 	}) {
 		Poll::Ready(Ok(err)) => Poll::Ready(Err(err)),
-		Poll::Ready(Err(closed)) => Poll::Ready(match closed.outcome.aborted() {
-			Some(err) => Err(err.clone()),
-			None => Ok(None),
-		}),
+		Poll::Ready(Err(closed)) => match closed.outcome.aborted() {
+			Some(err) => Poll::Ready(Err(err.clone())),
+			None if closed.serves_history() => Poll::Pending,
+			None => Poll::Ready(Ok(None)),
+		},
 		Poll::Pending => Poll::Pending,
 	}
 }
@@ -1180,6 +1434,11 @@ impl FillGroups {
 	/// (at its End once the time is past that group's span), or past the time when the floor is
 	/// 0. A [refusal](Self::refuse_groups) fails the reader
 	/// with its error until its ranges change.
+	///
+	/// A time end asks no such lookup: group keys are their start times, so it bounds the keys
+	/// read, and the history answers the groups below it as ordinary misses. A bounded read
+	/// costs per group delivered what an open one from the same start does (moq-archive's
+	/// `archive_consumer` bench, `span` bounded against open).
 	pub fn floor(&self) -> u64 {
 		self.inner.floor.unwrap_or(self.inner.start.group)
 	}
@@ -1201,7 +1460,7 @@ impl FillGroups {
 	/// The frame group `key` starts from: [`start`](Self::start)'s frame for the first
 	/// group, 0 for the rest.
 	pub fn frame_start(&self, key: u64) -> u64 {
-		self.inner.frame_start(key)
+		self.inner.start.frame_in(key)
 	}
 
 	/// The exclusive end group.
@@ -1237,7 +1496,16 @@ impl FillGroups {
 	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
 	/// other time is [`StreamError::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
-		Ok(self.inner.accept(key, info.into())?.map(group::Producer::keyed))
+		// A handler writes the group whole from its start: a reader's frame cap only bounds
+		// what that reader serves, never what the source may write.
+		let frames = group::Bounds {
+			start: self.inner.bounds(key).start,
+			end: None,
+		};
+		Ok(self
+			.inner
+			.accept_from(key, info.into().map(Info::authored), frames)?
+			.map(group::Producer::keyed))
 	}
 
 	/// Name `groups` as never to be delivered: the source no longer has them. Readers stop
@@ -1263,7 +1531,8 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn skip_groups(&self, groups: ops::Range<u64>) {
 		let owed = self.inner.owed(groups);
-		self.inner.drop_groups(&owed, Error::Skipped, super::Hole::Skip);
+		self.inner
+			.drop_groups(&owed, Error::Stream(StreamError::Skip), super::Hole::Skip);
 	}
 
 	/// Poll until no reader waits on this fill: it is withdrawn, so stop serving it.
@@ -1359,7 +1628,7 @@ impl FillGroups {
 			// Checked again under the lock that holds it, since an eviction may have taken it
 			// since.
 			if front.is_none() && self.inner.fills.read().fronted(self.inner.id) {
-				let Ok(mut state) = TrackState::modify(&self.inner.state) else {
+				let Ok(mut state) = TrackState::modify_fill(&self.inner.state) else {
 					return Some(key);
 				};
 				if state.covering_range(key, self.inner.bounds(key)).is_none() {
@@ -1517,6 +1786,7 @@ impl FillGroups {
 		match self.order() {
 			Order::Ascending => {
 				let end = state
+					.data
 					.lookup
 					.range(key + 1..owed.end)
 					.find(held)
@@ -1525,6 +1795,7 @@ impl FillGroups {
 			}
 			Order::Descending => {
 				let start = state
+					.data
 					.lookup
 					.range(owed.start..key)
 					.rev()
@@ -1540,7 +1811,7 @@ impl FillGroups {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn live_group(&self) -> Option<u64> {
 		let state = self.inner.state.read();
-		match state.feed.is_live() && !state.is_complete() {
+		match state.data.upstream.feed.is_live() && !state.is_complete() {
 			true => state.latest_live(),
 			false => None,
 		}
@@ -1604,7 +1875,11 @@ impl FillGroups {
 	/// reported it. A no-op once the track declared an end, or holds a later group.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn finish_track_at(&self, final_key: u64) {
-		self.inner.finish_track_at(final_key);
+		if let Ok(mut state) = TrackState::modify(&self.inner.state)
+			&& state.declared().is_none()
+		{
+			let _ = state.set_end(Position::group(final_key));
+		}
 	}
 
 	/// A handle on group `key` alone, for a session serving the fill one group at a time.
@@ -1614,7 +1889,7 @@ impl FillGroups {
 		GroupFill {
 			inner: self.inner.clone(),
 			key,
-			frame_start: self.inner.frame_start(key),
+			frame_start: self.inner.start.frame_in(key),
 			frame_end: self.inner.bounds(key).end,
 			priority: self.priority(),
 		}
@@ -1663,10 +1938,10 @@ impl Inner {
 			true => (front, awaiting),
 			false => (None, None),
 		};
-		if self.state.read().fill_holds_as(self.id, front, &awaiting) {
+		if self.state.read().data.fill_holds.is(self.id, front, &awaiting) {
 			return;
 		}
-		if let Ok(mut state) = TrackState::modify(&self.state) {
+		if let Ok(mut state) = TrackState::modify_fill(&self.state) {
 			state.hold_fill(self.id, front, awaiting);
 		}
 	}
@@ -1714,7 +1989,14 @@ impl Inner {
 
 	/// The runs of the fill a reader still reads, read before any other lock.
 	fn wanted(&self) -> RangeSet<u64> {
-		let span = self.start.group..self.end;
+		// No group may exist at or past the edge a drop froze or the declared end, whatever
+		// the fill asked for while the track was live.
+		let end = self
+			.state
+			.read()
+			.limit_key()
+			.map_or(self.end, |limit| self.end.min(limit));
+		let span = self.start.group..end;
 		let fills = self.fills.lock();
 		fills
 			.pending
@@ -1722,26 +2004,15 @@ impl Inner {
 			.map_or_else(RangeSet::new, |pending| pending.wanted(&span))
 	}
 
-	fn frame_start(&self, key: u64) -> u64 {
-		match key == self.start.group {
-			true => self.start.frame,
-			false => 0,
-		}
-	}
-
 	fn bounds(&self, key: u64) -> group::Bounds {
 		group::Bounds {
-			start: self.frame_start(key),
+			start: self.start.frame_in(key),
 			end: if key.checked_add(1) == Some(self.end) {
 				self.frame_end
 			} else {
 				None
 			},
 		}
-	}
-
-	fn accept(&self, key: u64, info: Option<Info>) -> Result<Option<group::Producer>> {
-		self.accept_from(key, info, self.bounds(key))
 	}
 
 	fn accept_from(&self, key: u64, info: Option<Info>, frames: group::Bounds) -> Result<Option<group::Producer>> {
@@ -1783,7 +2054,7 @@ impl Inner {
 		// holds the group it names, created or cached, under the same lock, so its End stays
 		// known once the cache lets it go.
 		let mut answer = None;
-		let res = TrackState::modify(&self.state).and_then(|mut state| {
+		let res = TrackState::modify_fill(&self.state).and_then(|mut state| {
 			let res = match self.flight {
 				true => state.insert_flight(key, frames, info).map(Some),
 				false => state.insert_group_request(key, frames, info),
@@ -1838,10 +2109,10 @@ impl Inner {
 			return;
 		}
 		if self.floor.is_none()
-			&& let Ok(mut state) = TrackState::modify(&self.state)
+			&& let Ok(mut state) = TrackState::modify_fill(&self.state)
 		{
 			for groups in groups.iter() {
-				state.drop_unfed(groups.clone(), hole.clone());
+				state.drop_unfed(groups.clone(), hole.clone(), &(self.start.group..self.end));
 			}
 		}
 		self.answer(groups, err, Some(hole));
@@ -1939,6 +2210,7 @@ impl Inner {
 			for range in fills.routed(self.id, groups) {
 				fills.covers.remove(range);
 			}
+			fills.clear_unrouted(self.id, groups.clone());
 		}
 		!alone.is_empty()
 	}
@@ -1954,15 +2226,6 @@ impl Inner {
 			.find(|gap| gap.contains(&key))
 			.unwrap_or(key..key + 1)
 	}
-
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	fn finish_track_at(&self, final_key: u64) {
-		if let Ok(mut state) = TrackState::modify(&self.state)
-			&& state.declared().is_none()
-		{
-			let _ = state.set_end(Position::group(final_key));
-		}
-	}
 }
 
 impl Drop for Inner {
@@ -1972,7 +2235,7 @@ impl Drop for Inner {
 		// since (the live feed delivered it) is no drop at all.
 		// With no handle left, what this fill leaves unanswered was never produced: skipped
 		// before its readers wake to the refusal below, which then names nothing they read.
-		if let Ok(mut state) = TrackState::modify(&self.state) {
+		if let Ok(mut state) = TrackState::modify_fill(&self.state) {
 			let fills = self.fills.lock();
 			let skipped = TrackState::skip_unclaimed(&mut state, &fills, Some(self.id));
 			drop(fills);
@@ -1990,11 +2253,11 @@ impl Drop for Inner {
 		};
 		if !left.is_empty() && self.result.wanted() {
 			if self.floor.is_none()
-				&& let Ok(mut state) = TrackState::modify(&self.state)
+				&& let Ok(mut state) = TrackState::modify_fill(&self.state)
 			{
 				// Unanswered is a miss downstream, as an explicit `drop_groups` would say.
 				for groups in left.iter() {
-					state.drop_unfed(groups.clone(), super::Hole::Drop);
+					state.drop_unfed(groups.clone(), super::Hole::Drop, &(self.start.group..self.end));
 				}
 			}
 			if let Ok(mut outcome) = self.result.write() {
@@ -2006,15 +2269,15 @@ impl Drop for Inner {
 		// What it held is the cache's again: a reader that has yet to take it asks again if
 		// it is evicted.
 		if !self.flight
-			&& !self.state.read().fill_holds_as(self.id, None, &None)
-			&& let Ok(mut state) = TrackState::modify(&self.state)
+			&& !self.state.read().data.fill_holds.is(self.id, None, &None)
+			&& let Ok(mut state) = TrackState::modify_fill(&self.state)
 		{
 			state.release_fill(self.id);
 		}
 		// The last handle may have left while this fill was out: what it left unproduced below
 		// the newest group is now skipped, as the handle's drop would have. Judged under the
 		// track lock, so a handle dropping meanwhile can't leave this fill's keys to neither.
-		if let Ok(mut state) = TrackState::modify(&self.state) {
+		if let Ok(mut state) = TrackState::modify_fill(&self.state) {
 			let mut fills = self.fills.lock();
 			fills.end(self.id);
 			let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
@@ -2033,10 +2296,11 @@ impl Drop for Inner {
 
 impl TrackState {
 	/// Record `groups` as dropped, as a fill's source answered, except what the cache holds
-	/// or the live feed may still deliver: a fill refused is no verdict on the feed.
-	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole) {
+	/// or the live feed may still deliver: a fill refused is no verdict on the feed. `answer`
+	/// is the fill's span, whose other verdicts trimming spares until its readers take them.
+	fn drop_unfed(&mut self, groups: ops::Range<u64>, hole: super::Hole, answer: &ops::Range<u64>) {
 		// Until the serving session resolves where the feed starts, it may deliver anything.
-		if matches!(self.start, super::FeedStart::Pending(_)) {
+		if matches!(self.data.upstream.start, super::FeedStart::Pending(_)) {
 			return;
 		}
 		let now = self.cache.pool().now_wall();
@@ -2055,7 +2319,7 @@ impl TrackState {
 			if hole.stale_budget().is_none() {
 				self.record_lost(groups.clone());
 			}
-			self.drop_groups(groups.clone(), hole.clone());
+			self.drop_from(groups.clone(), hole.clone(), super::state::Source::Answer(answer));
 		}
 		// The runs are billed, so a source refusing fills in fragments pays for them.
 		if !dropped.is_empty() {
@@ -2148,7 +2412,8 @@ impl GroupFill {
 	/// Insert the group into the cache, as [`FillGroups::accept`].
 	#[cfg(test)]
 	pub(crate) fn accept(self, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
-		self.inner.accept(self.key, info.into())
+		self.inner
+			.accept_from(self.key, info.into(), self.inner.bounds(self.key))
 	}
 
 	/// Refuse the group with the source's answer, for the readers waiting now. Only
@@ -2194,6 +2459,7 @@ impl GroupFill {
 	/// over it without recording a loss.
 	pub(crate) fn skip(self) {
 		let owed = self.inner.owed(self.key..self.key + 1);
-		self.inner.drop_groups(&owed, Error::Skipped, super::Hole::Skip);
+		self.inner
+			.drop_groups(&owed, Error::Stream(StreamError::Skip), super::Hole::Skip);
 	}
 }

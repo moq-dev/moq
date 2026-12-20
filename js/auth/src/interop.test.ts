@@ -40,7 +40,7 @@ describe("Rust-serialized contract", () => {
 
 	test("parse gateway transports and stable end reasons from Rust", () => {
 		for (const transport of ["rtmp", "srt", "webrtc"] as const) {
-			for (const reason of ["narrowed", "shutdown"]) {
+			for (const reason of ["forbidden", "narrowed", "shutdown", "reconnect"]) {
 				const request = RequestSchema.parse({ ...JSON.parse(RUST_REQUEST), transport, reason });
 				expect(request.transport).toBe(transport);
 				if (request.event !== "end") throw new Error("expected an end");

@@ -16,8 +16,8 @@ set -euo pipefail
 shopt -s nullglob
 cd "$(git rev-parse --show-toplevel)"
 
-[ $# -ne 0 ] || set -- rs js
-mapfile -t configs < <(git ls-files --cached --others --exclude-standard -- "$@" | grep -E '^(rs|js)/.*/verify/.*\.cfg$' || true)
+[ $# -ne 0 ] || set -- rs
+mapfile -t configs < <(git ls-files --cached --others --exclude-standard -- "$@" | grep -E '^rs/.*/verify/.*\.cfg$' || true)
 if [ ${#configs[@]} -eq 0 ]; then
     echo "error: no TLA+ config under: $*" >&2
     exit 1
@@ -57,7 +57,6 @@ for cfg in "${configs[@]}"; do
         failed+=("$cfg: no single spec in $dir")
         continue
     fi
-    lang=${cfg%%/*}
     finding=false
     ! grep -q '^\\\* Open finding:' "$cfg" || finding=true
     read -ra simulate < <(sed -n 's/^\\\* Simulate: //p' "$cfg") || true
@@ -78,7 +77,7 @@ for cfg in "${configs[@]}"; do
     echo "::group::$cfg"
     start=$SECONDS
     status=0
-    just "$lang" tla "${specs[0]#"$lang"/}" -config "$cfg" "${simulate[@]}" || status=$?
+    just rs tla "${specs[0]#rs/}" -config "$cfg" "${simulate[@]}" || status=$?
     echo "::endgroup::"
     echo "$cfg: exit $status in $((SECONDS - start))s"
 

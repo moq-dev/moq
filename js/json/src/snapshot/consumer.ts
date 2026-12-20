@@ -52,6 +52,23 @@ export class Consumer<T> {
 		this.#decoder = new Decoder(config);
 	}
 
+	/**
+	 * Resolve the track's immutable publisher properties on the consumer's own subscription, such as
+	 * its timescale, or `undefined` once {@link close} ends it first. Mirrors the Rust `poll_info`.
+	 */
+	// fallow-ignore-next-line unused-class-member
+	async info(): Promise<Moq.Track.Info | undefined> {
+		if (this.#closed) return undefined;
+		try {
+			const info = await this.#track.info();
+			return this.#closed ? undefined : info;
+		} catch (err) {
+			// Closing settles a pending read cleanly; any other failure is the subscription's own.
+			if (this.#closed) return undefined;
+			throw err;
+		}
+	}
+
 	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
 	close(): void {
 		if (this.#closed) return;

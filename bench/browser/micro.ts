@@ -148,7 +148,7 @@ try {
 		});
 		await page.goto(`http://127.0.0.1:${server.port}/${name}`);
 		if (!(await page.evaluate("crossOriginIsolated"))) throw new Error(`${name} page is not cross-origin isolated`);
-		await page.waitForFunction(() => typeof (globalThis as unknown as { measure: unknown }).measure === "function");
+		await page.waitForFunction(() => typeof Reflect.get(globalThis, "measure") === "function");
 		await page.evaluate("globalThis.measure()");
 		console.log(`warmed ${name}`);
 	}

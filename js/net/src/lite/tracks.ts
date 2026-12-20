@@ -15,6 +15,7 @@ const TRACKS_REMOVE = 0x1;
 const TRACKS_FINISH = 0x2;
 // The same event the announce stream marks its initial set with.
 const SYNCED = 0x4;
+const TRACKS_INCOMPLETE = 0x5;
 
 const KIND_TRACK = 0x0;
 const KIND_DATAGRAMS = 0x1;
@@ -72,6 +73,7 @@ export type TracksEvent =
 	| ({ kind: "added"; name: string } & Listed)
 	| { kind: "removed"; name: string; type: Kind }
 	| { kind: "finished"; name: string; type: Kind }
+	| { kind: "incomplete" }
 	| { kind: "synced" };
 
 async function encodeKind(w: Writer, type: Kind): Promise<void> {
@@ -117,6 +119,8 @@ export async function encodeTracksEvent(w: Writer, event: TracksEvent, version: 
 				},
 				{ id: event.kind === "removed" ? TRACKS_REMOVE : TRACKS_FINISH },
 			);
+		case "incomplete":
+			return Message.encode(w, async () => {}, { id: TRACKS_INCOMPLETE });
 		case "synced":
 			return Message.encode(w, async () => {}, { id: SYNCED });
 	}
@@ -140,10 +144,11 @@ export async function decodeTracksEventMaybe(r: Reader, version: Version): Promi
 			return Message.decode(r, async (r) => ({ kind: "removed", ...(await decodeRemoval(r)) }));
 		case TRACKS_FINISH:
 			return Message.decode(r, async (r) => ({ kind: "finished", ...(await decodeRemoval(r)) }));
+		case TRACKS_INCOMPLETE:
+			return Message.decode(r, async () => ({ kind: "incomplete" }));
 		case SYNCED:
 			return Message.decode(r, async () => ({ kind: "synced" }));
 		default:
-			// A new stream with no earlier builds to tolerate.
 			throw decodeError(new ProtocolViolation(`unknown tracks event: ${typ}`));
 	}
 }

@@ -40,7 +40,8 @@ pub(crate) enum Settle {
 /// Without a `jitter`, the SPS's depth bounds it, and so does how far a frame was presented
 /// below the highest PTS read before it. A frame that still comes in below a settled slot
 /// (reordering deeper than all of those) is nudged one tick past the last DTS, so the clock
-/// stays strictly increasing.
+/// stays strictly increasing until the end of the tick range, where only a publisher's bogus
+/// timestamps reach and it holds.
 ///
 /// A source whose PTS stops advancing would hold every frame after it here, so a frame that
 /// has waited longer than its lookahead plus the export's delay is overdue, and settled at
@@ -73,7 +74,7 @@ pub(crate) struct DecodeClock<T> {
 	/// The reorder delay in effect. It never shrinks: that would step the clock back.
 	delay: u64,
 	/// The last DTS handed out.
-	last: Option<u64>,
+	last: Option<i128>,
 }
 
 impl<T> Default for DecodeClock<T> {
@@ -98,7 +99,7 @@ impl<T> DecodeClock<T> {
 		if let Some(high) = self.high
 			&& pts < high
 		{
-			self.reach = self.reach.max(high - pts + 1).min(MAX_REORDER);
+			self.reach = self.reach.max((high - pts).saturating_add(1)).min(MAX_REORDER);
 		}
 		self.high = Some(self.high.map_or(pts, |high| high.max(pts)));
 		let at = self.slots.partition_point(|&slot| slot <= pts);
@@ -111,7 +112,7 @@ impl<T> DecodeClock<T> {
 
 	/// The next frame and its DTS, once its slot is settled `lookahead` past (the catalog
 	/// `jitter`), or at once as `settle` says. `floor` is the least reorder delay, in ticks.
-	pub(crate) fn pop(&mut self, lookahead: u64, floor: u64, settle: Settle) -> Option<(T, u64)> {
+	pub(crate) fn pop(&mut self, lookahead: u64, floor: u64, settle: Settle) -> Option<(T, i128)> {
 		let high = self.high?;
 		let lookahead = self.lookahead(lookahead);
 		let front = *self.slots.front()?;
@@ -139,9 +140,9 @@ impl<T> DecodeClock<T> {
 		let slot = self.slots.pop_front()?;
 		let (item, .., cost) = self.held.pop_front()?;
 		self.bytes -= cost;
-		let dts = slot.saturating_sub(self.delay);
+		let dts = i128::from(slot) - i128::from(self.delay);
 		let dts = match self.last {
-			Some(last) if dts <= last => last + 1,
+			Some(last) if dts <= last => last.saturating_add(1).min(i128::from(u64::MAX)),
 			_ => dts,
 		};
 		self.last = Some(dts);

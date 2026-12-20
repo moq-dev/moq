@@ -103,3 +103,98 @@ fn freed_credit_follows_priority_under_competing_writers() {
 		"nothing below control was admitted while it waited"
 	);
 }
+
+#[test]
+fn reserved_headroom_only_suppresses_app_limited_for_a_blocked_writer() {
+	let _guard = subscribe();
+	for blocked in [false, true] {
+		let (mut pair, ch, log) = recorded_pair(Default::default());
+		pair.client_conn_mut(ch).set_send_window(WINDOW);
+		let group = pair.client_conn_mut(ch).send_groups().open(0);
+		let id = pair
+			.client_streams(ch)
+			.open(
+				Dir::Uni,
+				send::Options {
+					group: Some(&group),
+					priority: 0,
+				},
+			)
+			.unwrap();
+		let waiter = Counter::new();
+		let mut send = pair.client_send(ch, id);
+		let mut data = &[42; WRITE][..];
+		assert_eq!(send.poll_write(&waiter, &mut data), Poll::Ready(Ok(15_000)));
+		if blocked {
+			assert!(send.poll_write(&waiter, &mut data).is_pending());
+		}
+		log.lock().unwrap().clear();
+		pair.drive_client();
+		if blocked {
+			// Let the driver process the first ACK and poll transmit before the writer runs.
+			while waiter.wakes() == 0 && pair.step() {}
+			assert!(waiter.wakes() > 0);
+		}
+		let events = log.lock().unwrap();
+		assert!(events.iter().any(|e| matches!(e, PacketEvent::Sent { .. })));
+		assert_eq!(
+			events.iter().any(|e| matches!(e, PacketEvent::AppLimited { .. })),
+			!blocked
+		);
+	}
+}
+
+/// An application-side limit change has no timestamp and may run while the socket is blocked.
+#[test]
+fn window_change_rearms_a_backpressured_driver() {
+	let mut pair = Pair::new(Default::default(), server_config());
+	let (ch, _) = pair.connect();
+	let now = pair.time.saturating_add(Duration::from_millis(100));
+	let c = pair.client_conn_mut(ch);
+	c.set_send_window(1);
+	let a = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let b = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let dead = Counter::new();
+	let live = Counter::new();
+	c.send_stream(a).write(&mut &b"x"[..]).unwrap();
+	assert!(c.send_stream(a).poll_write(&dead, &mut &b"xy"[..]).is_pending());
+	assert!(c.send_stream(b).poll_write(&live, &mut &b"z"[..]).is_pending());
+	let driver = Counter::new();
+	assert!(c.poll_closed(&driver).is_pending());
+	c.set_send_window(2);
+	assert_eq!(driver.wakes(), 1);
+	assert_eq!(dead.wakes(), 1);
+	assert!(c.poll_timeout().unwrap() <= now);
+	c.handle_timeout(now);
+	assert_eq!(live.wakes(), 0);
+	let deadline = c.poll_timeout().unwrap();
+	assert!(deadline > now);
+	c.handle_timeout(deadline);
+	assert_eq!(live.wakes(), 1);
+	assert_eq!(c.send_stream(b).write(&mut &b"z"[..]).unwrap(), 1);
+}
+
+/// The endpoint timestamps ACKs before the connection task runs. Its queue can outlast a grant.
+#[test]
+fn queued_ack_does_not_backdate_a_grant() {
+	let mut pair = Pair::new(Default::default(), server_config());
+	let (ch, _) = pair.connect();
+	let c = pair.client_conn_mut(ch);
+	c.set_send_window(WINDOW);
+	let a = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let b = c.streams().open(Dir::Uni, Default::default()).unwrap();
+	let first = Counter::new();
+	let second = Counter::new();
+	let data = [0; WRITE];
+	assert_eq!(c.send_stream(a).write(&mut &data[..]).unwrap(), WINDOW as usize);
+	assert!(c.send_stream(a).poll_write(&first, &mut &data[..]).is_pending());
+	assert!(c.send_stream(b).poll_write(&second, &mut &data[..]).is_pending());
+	pair.drive_client();
+	pair.drive_server();
+	pair.client.receive_only(pair.time, pair.server.addr);
+	assert_eq!(first.wakes(), 1);
+	let now = pair.time.saturating_add(Duration::from_millis(100));
+	pair.client.drive_outgoing(now);
+	assert_eq!(second.wakes(), 0);
+	assert!(pair.client_send(ch, a).write(&mut &data[..]).unwrap() > 0);
+}

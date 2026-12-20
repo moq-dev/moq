@@ -388,6 +388,7 @@ impl RouteMesh {
 				path,
 				identity,
 				served,
+				..
 			} => {
 				let lane = crate::origin::Lane {
 					primary: served.primary,
@@ -423,6 +424,7 @@ impl RouteMesh {
 				path,
 				identity,
 				gone,
+				..
 			} => {
 				if let Some(held) = up.served.remove(&(node, path, identity)) {
 					release(held.claim, gone);

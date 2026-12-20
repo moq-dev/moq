@@ -10,8 +10,9 @@ set -euo pipefail
 # first and then compiles + tests the result. Requires cargo.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-KT_DIR="$(cd "$SCRIPT_DIR/../../kt" && pwd)"
-WORKSPACE_DIR="$(cd "$KT_DIR/.." && pwd)"
+WORKSPACE_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# Interop generates into its own staged Gradle project.
+KT_DIR="${1:-$WORKSPACE_DIR/kt}"
 
 if ! command -v cargo >/dev/null 2>&1; then
     echo "kt generate: cargo not on PATH; install the Rust toolchain (or use 'nix develop')" >&2
@@ -79,9 +80,12 @@ cp "$CDYLIB" "$RES_DIR/"
 
 BINDGEN_OUT=$(mktemp -d)
 trap 'rm -rf "$BINDGEN_OUT"' EXIT
-cargo run --locked ${CARGO_PROFILE[@]+"${CARGO_PROFILE[@]}"} --package uniffi-bindgen --features cli \
-    --manifest-path "$WORKSPACE_DIR/Cargo.toml" -- \
-    generate --library "$CDYLIB" --language kotlin --no-format --out-dir "$BINDGEN_OUT"
+# The generator as maturin builds it for py: the default members' selection,
+# which unifies its dependencies' features through workspace-hack as
+# `--package uniffi-bindgen` would not, so it shares their cache keys. It stays
+# out of py's target/ffi-testing, whose lane it would wait on.
+cargo run --locked --bin uniffi-bindgen --features cli -- \
+    generate --library "$CDYLIB" --language kotlin --no-format --config "$SCRIPT_DIR/../../rs/moq-ffi/uniffi-kotlin.toml" --out-dir "$BINDGEN_OUT"
 
 mkdir -p "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi/moq"
 cp "$BINDGEN_OUT/uniffi/moq/moq.kt" "$KT_DIR/moq-ffi/src/jvmAndAndroidMain/kotlin/uniffi/moq/moq.kt"

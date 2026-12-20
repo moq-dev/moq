@@ -525,6 +525,7 @@ async fn objects_after_the_last_pcr_extrapolate_its_rate() {
 /// A catalog without the `mpegts` section has nowhere to list the track.
 #[test]
 fn a_catalog_without_the_section_is_refused() {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 	assert!(
@@ -577,9 +578,9 @@ async fn the_pcr_wrap_continues_the_timeline() {
 	assert!(imported.section().random_access, "a wrap is not a discontinuity");
 }
 
-/// A flagged jump forward starts a group at the break, and the count carries on by the
-/// jump, so the timeline never steps back. The break is marked whether or not the splice is also a
-/// random access point, and only a group started by the break alone gives up random access.
+/// A flagged jump forward starts a group at the break and is spliced, not carried: twenty seconds
+/// of PCR inside one broadcast would put every group before it that far behind the live edge. The
+/// break permanently withdraws random access even when the packet also signals it.
 #[tokio::test(start_paused = true)]
 async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 	for random_access in [false, true] {
@@ -607,16 +608,19 @@ async fn a_flagged_jump_forward_starts_a_group_at_the_break() {
 		let before = groups[jump - 1].last().unwrap().micros;
 		let after = groups[jump][0].micros;
 		assert!((11_959_000..11_960_000).contains(&before), "{before}");
-		assert!((29_999_000..30_000_000).contains(&after), "{after}");
+		assert!(
+			(before..before + 50_000).contains(&after),
+			"the jump is spliced: {after}"
+		);
 		assert!(groups[jump - 1][0].group < groups[jump][0].group);
 		assert_eq!(imported.holes, [], "random access {random_access}");
-		assert_eq!(imported.section().random_access, random_access);
+		assert!(!imported.section().random_access);
 	}
 }
 
 /// A capture that took the catalog's clock first keeps it: the import shifts every object by one
-/// offset that lands the first at now, so the timeline still never steps back and a flagged jump
-/// still adds its step.
+/// offset that lands the first at now, so the timeline still never steps back, across a flagged
+/// jump too.
 #[tokio::test(start_paused = true)]
 async fn an_import_shifts_onto_a_clock_already_in_use() {
 	let mut mux = Mux::default();
@@ -662,12 +666,14 @@ async fn an_import_shifts_onto_a_clock_already_in_use() {
 	}
 }
 
-/// The clock steps that are not elapsed time: back with or without the flag, and forward more
-/// than ten seconds without it.
-const SPLICES: [(&str, u64, bool); 3] = [
+/// The clock steps that are not elapsed time: any the flag declares, and back or forward more than
+/// ten seconds without it.
+const SPLICES: [(&str, u64, bool); 5] = [
 	("unflagged back", 2_000 * MS, false),
 	("flagged back", 2_000 * MS, true),
 	("unflagged leap", 60_000 * MS, false),
+	("flagged leap", 60_000 * MS, true),
+	("flagged step", 13_000 * MS, true),
 ];
 
 /// A step that is not elapsed time, as a switch between two unlocked encoders makes, is spliced:
@@ -715,7 +721,7 @@ async fn a_step_that_is_not_elapsed_time_is_spliced() {
 			);
 			assert!(groups[jump - 1][0].group < groups[jump][0].group, "{case}");
 			assert_eq!(imported.holes, [], "{case}");
-			assert_eq!(imported.section().random_access, !mid_gop, "{case}");
+			assert!(!imported.section().random_access, "{case}");
 		}
 	}
 }
@@ -785,6 +791,20 @@ async fn a_splice_after_a_repeated_pcr_starts_a_new_group() {
 	let after = groups[jump][0].micros;
 	assert!(groups[jump - 1][0].group < groups[jump][0].group);
 	assert!(before < after && after < before + 50_000, "{before} {after}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_access_point_at_a_clock_break_withdraws_random_access() {
+	let mut mux = Mux::default();
+	program(&mut mux, 0x100);
+	paced(&mut mux, 0x100, 0, 5, 0, 2);
+	mux.packet(0x100, Flags::pcr(5_000 * MS).discontinuity().random_access());
+	mux.fill(0x101, 2);
+	paced(&mut mux, 0x100, 5_040 * MS, 30, 10, 2);
+	let data = mux.bytes();
+	let imported = import(&data, data.len(), None).await.unwrap();
+	assert!(header(&imported.objects[0].payload).discontinuity);
+	assert!(!imported.section().random_access);
 }
 
 /// A break before any group has started is no group start, so the first group still waits for a

@@ -242,7 +242,7 @@ where
 	T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
 	let (setup, driver) = accept(io, options).await?;
-	tokio::spawn(driver);
+	tokio::spawn(crate::runtime::boxed(driver));
 	setup.read().await
 }
 
@@ -404,7 +404,7 @@ pub(crate) async fn race_handle(
 	addr: crate::connect::Addr,
 	alpns: &[&str],
 	session: &qmux::Config,
-) -> Option<Result<qmux::Session>> {
+) -> Option<Result<crate::client::Reached<qmux::Session>>> {
 	if !config.resolve().enabled {
 		return None;
 	}
@@ -447,7 +447,7 @@ pub(crate) async fn connect(
 	addr: crate::connect::Addr,
 	alpns: &[&str],
 	session: &qmux::Config,
-) -> Result<qmux::Session> {
+) -> Result<crate::client::Reached<qmux::Session>> {
 	let mut url = addr.url().clone();
 	let resolved = config.resolve();
 	if !resolved.enabled {
@@ -519,6 +519,7 @@ pub(crate) async fn connect(
 				.await
 				.map(crate::spawn_qmux)
 				.map_err(Error::connect)?
+				.into()
 		}
 	};
 
@@ -534,7 +535,7 @@ async fn connect_tls_override(
 	stats: Option<qmux::SharedSocketStats>,
 	alpns: &[&str],
 	session: &qmux::Config,
-) -> Result<qmux::Session> {
+) -> Result<crate::client::Reached<qmux::Session>> {
 	let mut request = url
 		.as_str()
 		.into_client_request()
@@ -554,12 +555,22 @@ async fn connect_tls_override(
 		.await
 		.map_err(|err| Error::WebSocketConnect(crate::error::message(err)))?;
 	let negotiated = upgrade(&mut stream, &request).await?;
+	let chain = stream.get_ref().1.peer_certificates().map(<[_]>::to_vec);
 
 	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.clone());
 	if let Some(stats) = stats {
 		upgraded = upgraded.with_socket_stats(stats);
 	}
-	upgraded.connect().await.map(crate::spawn_qmux).map_err(Error::connect)
+	let session = upgraded
+		.connect()
+		.await
+		.map(crate::spawn_qmux)
+		.map_err(Error::connect)?;
+	Ok(crate::client::Reached {
+		session,
+		chain,
+		watch: None,
+	})
 }
 
 /// The most response header bytes [`upgrade`] reads before giving up on the server.
@@ -668,6 +679,15 @@ fn qmux_versions_for(alpn: &str) -> &'static [qmux::Version] {
 }
 
 impl Error {
+	/// [`Never`](moq_net::Retry::Never) for a URL this backend can never dial, else
+	/// [`Same`](moq_net::Retry::Same). See [`crate::Error::retry`].
+	pub(crate) fn retry(&self) -> moq_net::Retry {
+		match self {
+			Self::Disabled | Self::MissingHostname | Self::UnsupportedScheme(_) => moq_net::Retry::Never,
+			_ => moq_net::Retry::Same,
+		}
+	}
+
 	pub(crate) fn connect_error(&self) -> Option<crate::ConnectError> {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
@@ -976,7 +996,7 @@ mod tests {
 	async fn listener_refuses_a_client_without_subprotocol() {
 		let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
 		let addr = listener.local_addr().unwrap();
-		let accepted = tokio::spawn(async move { listener.accept_with_url().await });
+		let accepted = tokio::spawn(crate::runtime::boxed(async move { listener.accept_with_url().await }));
 
 		let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
 		let err = tokio_tungstenite::client_async(format!("ws://{addr}/room"), stream)
@@ -1031,7 +1051,7 @@ mod tests {
 	}
 
 	/// Dial `wss://{url_host}` on loopback, optionally pinned to fixed addresses, and
-	/// check the TLS name and HTTP `Host` the server sees.
+	/// check the TLS name and HTTP `Host` the server sees, and the server chain the dial verified.
 	///
 	/// Stays on the wall clock. A paused clock auto-advances while the real dial
 	/// waits, so a timer on this path can fire before loopback delivers.
@@ -1060,7 +1080,7 @@ mod tests {
 			.unwrap();
 
 		let mut roots = rustls::RootCertStore::empty();
-		roots.add(cert).unwrap();
+		roots.add(cert.clone()).unwrap();
 		let client_tls = rustls::ClientConfig::builder_with_provider(provider)
 			.with_safe_default_protocol_versions()
 			.unwrap()
@@ -1070,7 +1090,7 @@ mod tests {
 		let loopback = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" };
 		let listener = tokio::net::TcpListener::bind(loopback).await.unwrap();
 		let addr = listener.local_addr().unwrap();
-		let accepted = tokio::spawn(async move {
+		let accepted = tokio::spawn(crate::runtime::boxed(async move {
 			let (stream, _) = listener.accept().await.unwrap();
 			let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls))
 				.accept(stream)
@@ -1110,10 +1130,10 @@ mod tests {
 			let protocol = protocol.lock().unwrap().take().unwrap();
 			// The client returns once QMux is established, so answer with its parameters.
 			let (session, driver) = qmux::ws::Upgraded::new(tls, &protocol).accept().await.unwrap();
-			tokio::spawn(driver);
+			tokio::spawn(crate::runtime::boxed(driver));
 			let host = host.lock().unwrap().take();
 			(server_name, host, session)
-		});
+		}));
 
 		let config = Config::default();
 		let url = Url::parse(&format!("wss://{url_host}:{}/anon", addr.port())).unwrap();
@@ -1125,7 +1145,7 @@ mod tests {
 			url.into()
 		};
 		let expected_host = format!("{url_host}:{}", addr.port());
-		let session = connect(
+		let reached = connect(
 			&config,
 			&client_tls,
 			tls_name,
@@ -1135,7 +1155,8 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		drop(session);
+		assert_eq!(reached.chain, Some(vec![cert]), "the verified server chain");
+		drop(reached);
 		let (server_name, host, _session) = accepted.await.unwrap();
 		assert_eq!(server_name.as_deref(), expected_sni);
 		assert_eq!(host.as_deref(), Some(expected_host.as_str()));
@@ -1163,17 +1184,17 @@ mod tests {
 		);
 		options.link.alpn = Some(alpn.clone());
 		options.quic = quic.resolve();
-		let server = tokio::spawn(accept_request(server_ws, options));
+		let server = tokio::spawn(crate::runtime::boxed(accept_request(server_ws, options)));
 
 		let (session, driver) = qmux::ws::Upgraded::new(client_ws, &alpn).connect().await.unwrap();
-		tokio::spawn(driver);
+		tokio::spawn(crate::runtime::boxed(driver));
 		// Runs until aborted: its driver sends SETUP, and ending it would cancel the request.
-		let client = tokio::spawn(async move {
+		let client = tokio::spawn(crate::runtime::boxed(async move {
 			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
 			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await?;
 			moq_net::clock::run(driver).await;
 			moq_net::Result::Ok(())
-		});
+		}));
 
 		let request = kio::clock::timeout(TIMEOUT, server)
 			.await
@@ -1243,19 +1264,19 @@ mod tests {
 		options.link.alpn = Some(alpn.clone());
 
 		// Runs until aborted: its driver sends SETUP, and ending it would cancel the request.
-		let client = tokio::spawn(async move {
+		let client = tokio::spawn(crate::runtime::boxed(async move {
 			let (session, driver) = qmux::ws::Upgraded::new(client_ws, &alpn).connect().await.unwrap();
-			tokio::spawn(driver);
+			tokio::spawn(crate::runtime::boxed(driver));
 			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
 			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await.unwrap();
 			moq_net::clock::run(driver).await;
-		});
+		}));
 
 		let worker = tokio::task::LocalSet::new();
 		let io = Pinned(server_ws, std::marker::PhantomData);
 		let (setup, driver) = worker.run_until(accept(io, options)).await.expect("QMux established");
 		worker.spawn_local(driver);
-		let read = tokio::spawn(setup.read());
+		let read = tokio::spawn(crate::runtime::boxed(setup.read()));
 		let request = kio::clock::timeout(TIMEOUT, worker.run_until(read))
 			.await
 			.expect("accept timeout")
@@ -1495,7 +1516,7 @@ mod timeout_tests {
 			let (peer, accepted) = tokio::join!(qmux::ws::Upgraded::new(peer, ALPN).connect(), accept(server, options));
 			let peer = crate::spawn_qmux(peer.unwrap());
 			let (setup, driver) = accepted.expect("QMux established");
-			tokio::spawn(driver);
+			tokio::spawn(crate::runtime::boxed(driver));
 			let _stream = kio::wait(|waiter| peer.poll_open_bi(waiter, Default::default()))
 				.await
 				.unwrap();
@@ -1544,7 +1565,7 @@ mod idle_timeout_tests {
 	async fn advertised(quic: crate::quic::Config) -> u64 {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let port = listener.local_addr().unwrap().port();
-		let server = tokio::spawn(async move {
+		let server = tokio::spawn(crate::runtime::boxed(async move {
 			let (stream, _) = listener.accept().await.unwrap();
 			let callback = |request: &tungstenite::handshake::server::Request,
 			                mut response: tungstenite::handshake::server::Response| {
@@ -1587,7 +1608,7 @@ mod idle_timeout_tests {
 				}
 			}
 			0
-		});
+		}));
 
 		let url = Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
 		let tls = crate::tls::Connect::default().build().unwrap();
@@ -1596,9 +1617,9 @@ mod idle_timeout_tests {
 			..Default::default()
 		};
 		let session = crate::qmux_config(&quic.resolve());
-		let client = tokio::spawn(async move {
+		let client = tokio::spawn(crate::runtime::boxed(async move {
 			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &session).await;
-		});
+		}));
 		let advertised = server.await.unwrap();
 		client.abort();
 		advertised
@@ -1616,9 +1637,9 @@ mod idle_timeout_tests {
 		};
 		let url = Url::parse(&format!("ws://127.0.0.1:{port}/")).unwrap();
 		let tls = crate::tls::Connect::default().build().unwrap();
-		let client = tokio::spawn(async move {
+		let client = tokio::spawn(crate::runtime::boxed(async move {
 			let _ = connect(&config, &tls, None, url.into(), moq_net::ALPNS, &crate::qmux_default()).await;
-		});
+		}));
 		kio::clock::timeout(time::Duration::from_secs(5), listener.accept())
 			.await
 			.expect("the dial waited out the head start")
@@ -1696,8 +1717,8 @@ mod idle_timeout_tests {
 		let (client, server) = tokio::join!(client.connect(), server.accept());
 		let (_client, client_driver) = client.unwrap();
 		let (_server, server_driver) = server.unwrap();
-		tokio::spawn(client_driver);
-		tokio::spawn(server_driver);
+		tokio::spawn(crate::runtime::boxed(client_driver));
+		tokio::spawn(crate::runtime::boxed(server_driver));
 		// Let the handshake's last frames settle before counting.
 		tokio::time::advance(time::Duration::from_millis(1)).await;
 		tokio::task::yield_now().await;

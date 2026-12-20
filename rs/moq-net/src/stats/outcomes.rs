@@ -1,10 +1,17 @@
 //! Fixed session-outcome counters shared by embedders and relay metrics.
 
+use super::{Path, Registry};
+use kio::{Lock, Waiter, WaiterList};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+	collections::{HashMap, VecDeque},
+	task::Poll,
+};
 
 /// The reason a session was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RefusalKind {
 	/// The admission decider refused the session.
@@ -129,7 +136,8 @@ impl RefusalCounters {
 }
 
 /// The reason a session ended abnormally.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Failure {
 	/// The transport reached its idle deadline.
@@ -237,6 +245,167 @@ impl FailureCounters {
 			transport: self.transport.load(Ordering::Acquire),
 			application: self.application.load(Ordering::Acquire),
 			expired: self.expired.load(Ordering::Acquire),
+		}
+	}
+}
+
+/// The dialed path without credentials or query, and the transport's stable name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Endpoint {
+	/// Request path, including the leading slash.
+	pub path: String,
+	/// Lowercase transport name.
+	pub transport: String,
+}
+
+impl Endpoint {
+	/// Describe a request after stripping any credentials.
+	pub fn new(path: impl Into<String>, transport: impl Into<String>) -> Self {
+		Self {
+			path: path.into(),
+			transport: transport.into(),
+		}
+	}
+}
+
+/// A live session outcome. Times are Unix milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Outcome {
+	/// A connection refused before admission.
+	#[non_exhaustive]
+	Refused {
+		/// Time of refusal.
+		at: u64,
+		/// Cause of refusal.
+		reason: RefusalKind,
+		/// Endpoint supplied by the embedder.
+		endpoint: Option<Endpoint>,
+	},
+	/// An admitted session ended abnormally.
+	#[non_exhaustive]
+	Failed {
+		/// Time of the last guard's release.
+		at: u64,
+		/// Abnormal end classification.
+		reason: Failure,
+		/// Endpoint supplied by the embedder.
+		endpoint: Option<Endpoint>,
+		/// Time since admission in milliseconds.
+		duration_ms: u64,
+	},
+	/// Overflow since the last interval boundary, excluding individual records.
+	#[non_exhaustive]
+	Summary {
+		/// End of the interval.
+		at: u64,
+		/// Refusals by cause.
+		refused: Refusals,
+		/// Failures by cause.
+		failed: Failures,
+	},
+}
+
+fn millis() -> u64 {
+	kio::clock::wall()
+		.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH)
+		.as_millis() as u64
+}
+
+pub(super) type Listeners = Lock<HashMap<Path, Vec<Lock<Pending>>>>;
+
+#[derive(Default)]
+pub(super) struct Pending {
+	events: VecDeque<Outcome>,
+	sent: usize,
+	overflow: Option<(RefusalCounters, FailureCounters)>,
+	waiters: WaiterList,
+}
+
+/// One label's live records. Dropping the receiver releases its buffer.
+pub struct Outcomes {
+	listeners: Listeners,
+	label: Path,
+	pending: Lock<Pending>,
+}
+
+impl Registry {
+	/// Hold a label's outcomes until the receiver drops. Only full registries retain outcomes.
+	pub fn outcomes(&self, label: impl Into<Path>) -> Option<Outcomes> {
+		let listeners = self.full()?.outcomes.clone();
+		let label = label.into();
+		let pending = Lock::default();
+		listeners.lock().entry(label.clone()).or_default().push(pending.clone());
+		Some(Outcomes {
+			listeners,
+			label,
+			pending,
+		})
+	}
+
+	pub(super) fn emit(&self, label: &Path, event: impl FnOnce(u64) -> Outcome) {
+		let Some(shared) = self.full() else { return };
+		let _hold = kio::hold();
+		let listeners = shared.outcomes.lock();
+		let Some(readers) = listeners.get(label) else { return };
+		let event = event(millis());
+		for reader in readers {
+			let mut pending = reader.lock();
+			if pending.sent < 32 {
+				pending.sent += 1;
+				pending.events.push_back(event.clone());
+				pending.waiters.wake();
+			} else {
+				let (refused, failed) = pending.overflow.get_or_insert_with(Default::default);
+				let count = match event {
+					Outcome::Refused { reason, .. } => refused.counter(reason),
+					Outcome::Failed { reason, .. } => failed.counter(reason),
+					Outcome::Summary { .. } => unreachable!("summaries are only made on drain"),
+				};
+				count.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+	}
+}
+
+impl Outcomes {
+	/// Take the next individual event, up to 32 per interval.
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_next(&mut self, waiter: &Waiter) -> Poll<Outcome> {
+		let mut pending = self.pending.lock();
+		if let Some(event) = pending.events.pop_front() {
+			return Poll::Ready(event);
+		}
+		waiter.register(&mut pending.waiters);
+		Poll::Pending
+	}
+
+	/// Start a new interval after draining individual events, returning any overflow.
+	/// While events remain queued the interval stays open, bounding even a stalled reader.
+	pub fn flush(&mut self) -> Option<Outcome> {
+		let mut pending = self.pending.lock();
+		if !pending.events.is_empty() {
+			return None;
+		}
+		pending.sent = 0;
+		pending.overflow.take().map(|(refused, failed)| Outcome::Summary {
+			at: millis(),
+			refused: refused.snapshot(),
+			failed: failed.snapshot(),
+		})
+	}
+}
+
+impl Drop for Outcomes {
+	fn drop(&mut self) {
+		let mut listeners = self.listeners.lock();
+		if let Some(readers) = listeners.get_mut(&self.label) {
+			readers.retain(|reader| !reader.is_clone(&self.pending));
+			if readers.is_empty() {
+				listeners.remove(&self.label);
+			}
 		}
 	}
 }

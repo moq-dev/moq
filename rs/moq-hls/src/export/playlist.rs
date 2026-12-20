@@ -65,7 +65,10 @@ pub(crate) struct Segment {
 /// appended to every child URL (the init map and each segment), so a stock player that
 /// does not replay request headers still carries a credential on its follow-up requests.
 pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>) -> String {
-	let suffix = query.map(|q| format!("?{q}")).unwrap_or_default();
+	// The same URL appears in a quoted map attribute and on its own segment line.
+	let suffix = query
+		.map(|q| format!("?{}", super::master::quoted_string(q)))
+		.unwrap_or_default();
 	let generation = snapshot
 		.generation
 		.as_deref()
@@ -117,7 +120,9 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 					humantime::format_rfc3339_millis(pdt.into())
 				);
 			}
-			derived = Some(pdt + segment.duration);
+			// A publisher's clock may sit at the end of `Wall`'s range; the next segment then
+			// restates its own.
+			derived = pdt.checked_add(segment.duration);
 		}
 		if segment.gap {
 			let _ = writeln!(out, "#EXT-X-GAP");
@@ -132,6 +137,9 @@ pub(crate) fn render_media(snapshot: &Snapshot, init: &str, query: Option<&str>)
 
 	out
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

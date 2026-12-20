@@ -11,7 +11,7 @@ from pathlib import Path
 # Each pattern must yield a shipping file, so a renamed or skipped release job fails loudly.
 # Keep the Go static-library history keys when the coordinator supplies them.
 # Android and iOS staticlibs are already measured inside Kotlin/Swift packages.
-GO_TARGETS = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"}
+GO_TARGETS = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-gnu"}
 ARTIFACTS = [
     "go-lib-*",
     "libmoq-*",
@@ -22,8 +22,8 @@ ARTIFACTS = [
     "kotlin-package",
     "swift-ffi-package",
 ]
-# What a consumer downloads: archives, packages and the Go mirror's staticlibs.
-# Bare binaries, .deb and .rpm repeat the archives; Go's .so and .dll ship inside the packages.
+# What a consumer downloads: archives, packages and the Go module's staticlibs.
+# .deb and .rpm repeat the archives; Go's .so and .dll ship inside the packages.
 SHIPPING = (".tar.gz", ".zip", ".whl", ".aar", ".jar", ".a", ".lib")
 # moq-ffi's shared library for every target, deflated as the jar, AAR and wheel store it, so
 # one target's growth shows apart from the package that bundles several.

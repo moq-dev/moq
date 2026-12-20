@@ -3,9 +3,8 @@
 # Please see the documentation for all configuration options:
 # https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 #
-# cooldown.default-days holds back any newly published version until it is at
-# least N days old, except the moq-dev/kodecs crates the cargo entry names. This buys time for a compromised release (supply-chain
-# attack) to be noticed and yanked before we pull it in. Security updates
+# Wait one day before taking new versions so compromised releases can be
+# noticed and yanked. The Cargo entry exempts kodecs crates. Security updates
 # bypass the cooldown. It only gates Dependabot-driven updates, not a manual
 # `cargo update` / `bun update` / `uv lock`.
 
@@ -16,11 +15,19 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       nix:
         patterns:
           - "*"
+    ignore:
+      # Follows quest's nixpkgs pin and moves only through quest bumps, which
+      # keeps the mbx build cache shared with quest.
+      - dependency-name: "nixpkgs"
+      # The swole runner here and the harness crate in Cargo.lock must stay on
+      # one commit (nightly.test.py checks), and each entry bumps only its own
+      # lock, so both move together by hand.
+      - dependency-name: "swole"
 
   # The smoke suite's own toolchain flake, kept apart so its PR can carry the
   # matching npm playwright pin (test/smoke/freshness.sh fails until it does)
@@ -30,7 +37,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       smoke-nix:
         patterns:
@@ -43,7 +50,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       github-actions:
         patterns:
@@ -58,18 +65,19 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
 
   # Dependabot edits rs/workspace-hack/Cargo.toml's pins by hand and leaves
-  # nix/Cargo.nix stale, so its PRs (security fixes included) can fail
-  # `cargo hakari generate --diff` and `just rs cargo-nix --check` in the merge
-  # queue. The land fixer then regenerates both and re-enqueues them.
+  # rs/Cargo.nix stale, so its PRs (security fixes included) fail the merge
+  # queue, which says to run `cargo hakari generate`, then `just rs cargo-nix`.
+  # The land fixer runs both, pushes the regeneration, and re-enqueues the PR
+  # (rs/Cargo.nix sits outside nix/, which quest never lets a fixer edit).
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
       # moq-dev/kodecs publishes these on each landing, so the cooldown's
       # supply-chain wait buys nothing for them.
       exclude:
@@ -96,6 +104,24 @@ updates:
       # the moq-boy demo. Lift this once a release allows idna_adapter 1.2.
       - dependency-name: "boytacean"
         versions: [">=0.14"]
+      # moq-video's render API exposes wgpu types, so a wgpu major is a public
+      # API break that waits for the breaking phase (quest/0.23/wgpu-31.md).
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
+      # moq-video's `render` export passes `windows` COM types across wgpu-hal's
+      # boundary, and wgpu-hal still supplies windows 0.62 types (30 today, 31
+      # per quest/0.23/wgpu-31.md); see the windows comment in
+      # rs/moq-video/Cargo.toml. Lift this once wgpu-hal moves off 0.62.
+      # Dependabot matches by name, so this also holds moq-audio's own windows
+      # 0.101; windows-core is held with it so the pair cannot drift apart
+      # (moq-audio's `implement` macro needs them equal). Bump moq-audio's pair by hand.
+      - dependency-name: "windows"
+        versions: [">=0.63"]
+      - dependency-name: "windows-core"
+        versions: [">=0.63"]
+      # Moves with the flake's swole runner by hand; see the nix entry.
+      - dependency-name: "swole"
+      - dependency-name: "swole-macros"
 
   - package-ecosystem: "bun"
     # Every infra/ directory is a standalone Worker with its own lockfile; the
@@ -107,7 +133,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       bun:
         patterns:
@@ -129,7 +155,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       uv:
         patterns:
@@ -140,7 +166,7 @@ updates:
     schedule:
       interval: "weekly"
     cooldown:
-      default-days: 7
+      default-days: 1
     groups:
       gradle:
         patterns:
@@ -148,22 +174,3 @@ updates:
     ignore:
       # The published bindings range is maintained alongside the wrapper API.
       - dependency-name: "dev.moq:moq-ffi"
-
-  - package-ecosystem: "pub"
-    # /dart/moq is deliberately absent. It reaches moq_ffi through a
-    # `dependency_overrides` path, and Dependabot resolves manifests without
-    # overrides, so `moq_ffi: ^x.y.z` sends it to pub.dev where moq_ffi is not
-    # published yet. Solving fails and it emits nothing for the directory, even
-    # for unrelated dev dependencies. Listing it here only looks like coverage.
-    # Add it back once moq_ffi is on pub.dev; until then `just dart fix`
-    # refreshes that lock.
-    directories:
-      - "/dart/moq_ffi"
-    schedule:
-      interval: "weekly"
-    cooldown:
-      default-days: 7
-    groups:
-      pub:
-        patterns:
-          - "*"

@@ -1,13 +1,30 @@
 import * as z from "zod/mini";
 
 // A missing counter reads as zero, so a newer relay can add counters and an older one can omit them.
-const counter = z._default(z.number().check(z.nonnegative(), z.refine(Number.isInteger)), 0);
+const count = z.number().check(z.nonnegative(), z.refine(Number.isInteger));
+const counter = z._default(count, 0);
 // A missing nested object reads as all zeros. Every field defaults, so `{}` is a valid input,
 // which the generic shape cannot show the type checker.
 const zeros = <S extends z.core.$ZodLooseShape>(shape: S) => z.prefault(z.object(shape), {} as never);
 
+const content = { bytes: counter, frames: counter, groups: counter };
+
 /** Payload a subscriber skipped for falling behind its delay budget. */
-export const ContentSchema = zeros({ bytes: counter, frames: counter, groups: counter });
+export const ContentSchema = zeros(content);
+
+const histogram = {
+	"50ms": counter,
+	"100ms": counter,
+	"250ms": counter,
+	"500ms": counter,
+	"1s": counter,
+	"2s": counter,
+	"5s": counter,
+	inf: counter,
+};
+
+/** Bytes by a sampled media-time value, one bucket per upper edge, the last open above `5s`. */
+export const HistogramSchema = zeros(histogram);
 
 /** Cumulative traffic counters for one slice of a node's traffic; a live count is `*_started - *_ended`. */
 export const TrafficSchema = zeros({
@@ -25,6 +42,15 @@ export const TrafficSchema = zeros({
 	datagrams: counter,
 	inflated: counter,
 	stale: ContentSchema,
+	// Only senders that see peer ACKs can report viewer lag and undelivered payload.
+	lag: z.optional(z.object(histogram)),
+	dropped: z.optional(z.object({ ...content, datagrams: counter })),
+	// Ingress only: live timed frames' bytes by how late they arrived against their track's
+	// pace, frames below the newest timestamp of the group before theirs, and the
+	// publisher's pauses over a second.
+	drift: HistogramSchema,
+	timestamp_regressions: counter,
+	stalls: counter,
 });
 
 /** Sessions refused before admission, by reason. */
@@ -78,8 +104,14 @@ export const PresenceSchema = zeros({
 	requests: counter,
 	sessions_started: counter,
 	sessions_ended: counter,
+	// Connected sessions with at least one accepted subscription. Older nodes omit this gauge.
+	subscribers: z.optional(count),
 	sent_bytes: counter,
 	received_bytes: counter,
+	// Payload sent counted once it first went out, acknowledged or not. Absent, not zero, when a node
+	// behind the readout predates it. Overhead is the `wire_tx` delta minus this delta between two
+	// readouts that both carry it, never the difference of the absolute values.
+	transmitted_bytes: z.optional(count),
 	announces_peak: counter,
 	subscriptions_peak: counter,
 	wire_tx: counter,
@@ -177,3 +209,26 @@ export type PresenceFrame = z.infer<typeof PresenceFrameSchema>;
 export type PrefixFrame = z.infer<typeof PrefixFrameSchema>;
 /** A frame off a bucket track. */
 export type BucketFrame = z.infer<typeof BucketFrameSchema>;
+
+const endpoint = z.nullable(z.object({ path: z.string(), transport: z.string() }));
+
+/** A refusal, abnormal end, or the interval's overflow by kind. Times are Unix milliseconds. */
+export const OutcomeSchema = z.discriminatedUnion("type", [
+	z.object({
+		type: z.literal("refused"),
+		at: count,
+		endpoint,
+		reason: z.enum(["refused", "unavailable", "request", "forbidden", "membership", "expired"]),
+	}),
+	z.object({
+		type: z.literal("failed"),
+		at: count,
+		endpoint,
+		duration_ms: count,
+		reason: z.enum(["idle_timeout", "transport", "application", "expired"]),
+	}),
+	z.object({ type: z.literal("summary"), at: count, refused: RefusalsSchema, failed: FailuresSchema }),
+]);
+
+/** A record on a label's outcomes track. */
+export type Outcome = z.infer<typeof OutcomeSchema>;

@@ -17,12 +17,27 @@ use crate::{
 /// drains, all under one lock so the dedup is a plain lookup rather than a race. It has
 /// no liveness of its own: encode "the other side is gone" as plain state (a counter or
 /// flag inside `T`, maintained by the owning handles' `Clone`/`Drop` under the same lock).
+///
+/// The handle is `Send + Sync` exactly when `T: Send`.
+///
+/// ```compile_fail,E0277
+/// fn require_send<T: Send>() {}
+/// require_send::<kio::Shared<std::rc::Rc<()>>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<kio::Shared<std::rc::Rc<()>>>();
+/// ```
 #[derive(Debug)]
 pub struct Shared<T> {
 	state: Arc<Channel<T>>,
 }
 
+crate::channel::handle_traits!(Shared { state });
+
 impl<T: Default> Default for Shared<T> {
+	#[cfg_attr(debug_assertions, track_caller)]
 	fn default() -> Self {
 		Self::new(T::default())
 	}
@@ -30,6 +45,7 @@ impl<T: Default> Default for Shared<T> {
 
 impl<T> Shared<T> {
 	/// Create a new shared value.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn new(value: T) -> Self {
 		Self {
 			state: Arc::new(Channel::new(value)),
@@ -41,11 +57,13 @@ impl<T> Shared<T> {
 	/// Never blocks on anything but the mutex itself. Mutating through the returned
 	/// [`Mut`] wakes every parked [`poll`](Self::poll) on drop; a guard that was only
 	/// read from wakes nobody.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn lock(&self) -> Mut<'_, T> {
 		Mut::new(self.state.read())
 	}
 
 	/// Lock the value for reading only, never waking anyone.
+	#[cfg_attr(debug_assertions, track_caller)]
 	pub fn read(&self) -> Ref<'_, T> {
 		self.state.read()
 	}
@@ -57,7 +75,7 @@ impl<T> Shared<T> {
 	/// [`Ref`], so it can't flag the state modified and spuriously wake this poll's own
 	/// waiter. Registers `waiter` while pending; any mutation through a [`lock`](Self::lock)
 	/// guard re-polls it.
-	#[cfg_attr(feature = "sim", track_caller)]
+	#[cfg_attr(any(debug_assertions, feature = "sim"), track_caller)]
 	pub fn poll<F>(&self, waiter: &Waiter, f: F) -> Poll<Mut<'_, T>>
 	where
 		F: FnOnce(&Ref<'_, T>) -> Poll<()>,

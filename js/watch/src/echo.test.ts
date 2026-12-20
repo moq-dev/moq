@@ -217,6 +217,33 @@ test("a second reporter at a feedback path in use publishes nothing until the ho
 	}
 });
 
+test("an empty echo path keeps one viewer's feedback for two broadcasts apart", async () => {
+	const installed = new Manual().install();
+	const origin = new Origin.Producer();
+	const paths = announced(origin);
+	const catalog = new Signal<Catalog.Root | undefined>({ echo: { path: "" } } as Catalog.Root);
+	const camera = watched(origin, "alice/camera.hang", catalog);
+	const screen = watched(origin, "alice/screen.hang", catalog);
+	const reporters = [
+		new Echo({ broadcast: camera, origin, name: "bob", sources: [] }),
+		new Echo({ broadcast: screen, origin, name: "bob", sources: [] }),
+	];
+	try {
+		const expected = "alice/camera.hang/bob.echo,alice/screen.hang/bob.echo";
+		await waitFor(
+			() => [...paths].sort(),
+			(value) => value.join(",") === expected,
+		);
+		expect([...paths].sort().join(",")).toBe(expected);
+	} finally {
+		for (const reporter of reporters) reporter.close();
+		camera.close();
+		screen.close();
+		origin.close();
+		installed.close();
+	}
+});
+
 test("a reporter for another catalog at a path in use publishes nothing", async () => {
 	const clock = new Manual();
 	const installed = clock.install();

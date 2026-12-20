@@ -17,9 +17,14 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// Groups each viewer reads between two steps.
 const GROUPS: usize = 10;
 
+/// The publisher's default zero max age would clamp the viewer to the live edge.
+const BUDGET: Duration = Duration::from_secs(5);
+
 /// A millisecond track: the frames written here carry timestamps.
 fn timed() -> moq_net::track::Info {
-	moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+	moq_net::track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(BUDGET)
 }
 
 /// A relay: one origin every accepted session publishes from and subscribes into,
@@ -90,6 +95,18 @@ async fn connect(
 		.expect("connect failed")
 }
 
+/// Append one complete group carrying its own sequence number.
+fn append(track: &moq_net::track::Producer) {
+	let start = track.largest().map_or(0, |largest| largest.group + 1);
+	let group = track
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(start).unwrap(),
+			start.to_string().into_bytes(),
+		))
+		.expect("append group");
+	group.finish().expect("finish group");
+}
+
 /// Announce `name` on `origin`, and publish a group carrying its own sequence number every
 /// 20ms for the rest of the test.
 fn publish(origin: &moq_net::origin::Producer, name: &str) {
@@ -103,14 +120,7 @@ fn publish(origin: &moq_net::origin::Producer, name: &str) {
 	tokio::spawn(async move {
 		let _broadcast = broadcast;
 		loop {
-			let start = track.largest().map_or(0, |largest| largest.group + 1);
-			let group = track
-				.append_group(Frame::new(
-					moq_net::Timestamp::from_millis(start).unwrap(),
-					start.to_string().into_bytes(),
-				))
-				.expect("append group");
-			group.finish().expect("finish group");
+			append(&track);
 			kio::clock::sleep(Duration::from_millis(20)).await;
 		}
 	});
@@ -133,8 +143,8 @@ fn view(origin: &moq_net::origin::Producer, name: &str) -> tokio::sync::mpsc::Un
 		// A budget, so a group the move delays is late rather than skipped.
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
-				min: Some(Duration::from_secs(5)),
-				max: Some(Duration::from_secs(5)),
+				min: Some(BUDGET),
+				max: Some(BUDGET),
 			},
 		)]);
 		let mut track = broadcast
@@ -142,8 +152,9 @@ fn view(origin: &moq_net::origin::Producer, name: &str) -> tokio::sync::mpsc::Un
 			.expect("track")
 			.subscribe(subscription)
 			.await
-			.expect("subscribe");
-		while let Some(mut group) = track.recv_group().await.expect("the subscription failed") {
+			.expect("subscribe")
+			.ordered();
+		while let Some(mut group) = track.next_group().await.expect("the subscription failed") {
 			let frame = group.read_frame().await.expect("read frame").expect("an empty group");
 			assert_eq!(frame.payload[..], group.start.to_string().into_bytes()[..]);
 			if seen.send(group.start).is_err() {
@@ -182,6 +193,23 @@ async fn assert_closes(old: &moq_net::Session) {
 		matches!(closed, moq_net::Error::Session(moq_net::SessionError::Cancel)),
 		"the old session ended with {closed} rather than closing cleanly"
 	);
+}
+
+/// A stalled viewer can have two complete groups waiting even before GOAWAY.
+#[tokio::test(start_paused = true)]
+async fn a_viewer_drains_a_backlog_in_order() {
+	let origin = moq_tokio::origin::spawn();
+	let broadcast = origin.route("down", Default::default()).unwrap();
+	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
+	let mut viewer = view(&origin, "down");
+	append(&track);
+	assert_eq!(viewer.recv().await, Some(0));
+
+	// On the current-thread runtime the viewer cannot run between these appends.
+	append(&track);
+	append(&track);
+	assert_eq!(viewer.recv().await, Some(1));
+	assert_eq!(viewer.recv().await, Some(2));
 }
 
 /// A client publishing one track and reading another through a relay migrates on the

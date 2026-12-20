@@ -11,27 +11,28 @@ if [[ $# != 0 && ! ($# == 1 && $1 == --all) ]]; then
     exit 2
 fi
 
-# Build moq-net alone: a workspace build unifies its default features back in.
-# Normal dependencies exclude the simulation executor and bench-only Tokio.
-minimal=$(cargo tree --locked -p moq-net --no-default-features -e normal --prefix none)
-if grep -qE '^tokio ' <<<"$minimal"; then
-    echo "moq-net without async must not depend on a native runtime" >&2
-    exit 1
-fi
-
-# Tests build dev-dependencies too. Reject any path that enables async before
-# compiling them, so a green test run cannot hide a broken minimal build.
-features=$(cargo tree --locked -p moq-net --no-default-features -e features -i moq-net)
-if grep -qE 'moq-net feature "(async|default|fuzz)"' <<<"$features"; then
-    echo "moq-net test dependencies must not enable async" >&2
-    echo "$features" >&2
-    exit 1
-fi
-
 # shellcheck source=sh/checks.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../checks.sh"
 
-run cargo clippy --locked -p moq-net --no-default-features --lib -- -D warnings
-run env RUSTDOCFLAGS="-D warnings" cargo doc --locked -p moq-net --no-default-features --no-deps
-run bash sh/rs/nextest.sh cargo nextest run --locked -p moq-net --no-default-features --tests
+traces=$(mktemp -d)
+trap 'rm -rf "$traces"' EXIT
+packages=(-p kio -p kixel-net -p moq-net)
+for storage in default safe; do
+    flags=()
+    if [[ $storage == safe ]]; then flags+=(--no-default-features); fi
+    run cargo clippy --locked "${packages[@]}" "${flags[@]}" --lib -- -D warnings
+    run env RUSTDOCFLAGS="-D warnings" cargo doc --locked "${packages[@]}" "${flags[@]}" --no-deps
+    mkdir "$traces/$storage"
+    run env STORAGE_TRACE_DIR="$traces/$storage" bash sh/rs/nextest.sh cargo nextest run --locked "${packages[@]}" "${flags[@]}" --tests
+done
+# Keep sessions, downstream Send checks and the allocation counter in the safe suite.
+run bash sh/rs/nextest.sh cargo nextest run --locked -p moq-net --no-default-features --features async --tests
+# The canonical storage allocation counter, on the safe chain storage it weighs.
+run bash sh/rs/nextest.sh cargo nextest run --locked -p moq-net --no-default-features --features _fuzz --test canonical_charge
+# A native sibling can turn on just kio's lock-free log through Cargo unification.
+run bash sh/rs/nextest.sh cargo nextest run --locked -p moq-net --no-default-features --features kio/unsafe --lib \
+    -E 'test(frame_slots_are_charged_and_released) | test(an_admitted_reader_survives_a_full_window) | test(unread_window_) | test(frames_shed_only_what_a_growing_log_needs)'
+for trace in log model; do
+    run diff -u "$traces/default/$trace" "$traces/safe/$trace"
+done
 finish

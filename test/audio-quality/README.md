@@ -17,12 +17,14 @@ just test audio-quality --out ~/runs/after                     # keep the run di
 just test audio-quality --enforce                              # fail on the budgets
 just test audio-quality --profiles bursty --capture --out ~/runs/burst # keep arrival evidence
 just test audio-quality --replays                              # the replays only, in seconds
+just test audio-quality --av --duration 85                     # audio beside a video ladder, bloated
+just test audio-quality --listen --out ~/runs/listen           # real speech and music, recorded for ears
 ```
 
 The matrix is runtime x codec x profile: 14 browser rows and 14 [native rows](#native-rows), about 35
 minutes, plus 6 [replay rows](#traces) of recorded arrivals. `--profiles`, `--runtimes`, and `--codecs` take comma-separated
 lists; `--seed` replays a given impairment. The table prints either way, and only `--enforce` (which
-the nightly job passes) turns a breach into a failed run.
+the weekly job passes) turns a breach into a failed run.
 
 ## Rows
 
@@ -54,9 +56,22 @@ measured window starts before the step, and `--duration` must exceed 30 s so pla
 congested link's does, rather than random loss. The tone needs about 140 kbit/s, so for a second and
 a half the queue holds its full second of wait and drops the rest, longer than any row's target.
 When the rate returns, the transport delivers the backlog, the queue's and every retransmit. The
-row grades the audio the player trimmed and reports how long audio took to return to the clock
+row grades the audio the player trimmed and how long audio took to return to the clock
 (`recover_ms`). Like the step, the change is timed from shaper startup, and `--duration` must
 exceed 30 s.
+
+Keep the outage in `recover_ms`: the listener hears the whole gap. To separate delivery from
+catch-up, run Chromium with `--capture`. At each sample subtract the largest `timestamp + duration`
+received by its `at` from its `clock`. Even a player skipping straight to the newest audio cannot
+get closer from behind. Compare that gap with the pre-stall median lag plus one frame.
+
+In [run 49172158894](https://github.com/moq-dev/moq/actions/runs/49172158894), 2 s after the first
+stalled sample the newest audio still trailed by 493 ms (Opus) and 447 ms (AAC). The first unstalled
+sample came 2255 and 2251 ms after onset respectively. Opus took another 751 ms to return within
+a frame, AAC was already there. Both native rows returned in 2749–2750 ms with no increase in
+the acceleration counter across the outage. Aim for recovery within about 2 s once current
+audio is available again. The 200 ms default stretch limits how much lag the player tries to
+make up at 10% before skipping.
 
 The AAC arm keeps ffmpeg's default PES packing, whose multi-frame bursts are the flush-span shape
 the reporter measured on the public relay (#3477). The source is a sine tone rather than a film, so a
@@ -105,10 +120,67 @@ in what the native player does:
 These rows grade end-to-end budgets with real device noise in them. They do not compare the two
 players' target series, so a difference in totals alone says nothing about the estimator.
 
+## A/V rows
+
+`--av` plays audio beside video through an impaired downlink instead of the tone alone: whether audio
+outlives video's congestion, how the picture freezes, recovers, and climbs down and back up its
+ladder, and how smooth video cadence stays under Wi-Fi jitter while NetEQ moves the shared target.
+Three profiles, each in both codecs, in the browser only (the native player plays no video):
+
+| Profile | Downlink, timed from shaper startup | Delay |
+| --- | --- | --- |
+| `av-bloat` | 4 Mbit/s behind a 1 s queue, 450 kbit/s from 30 s to 45 s | auto |
+| `av-staircase` | 4 Mbit/s behind a 1 s queue, then 1 Mbit/s at 30 s, 450 kbit/s at 42 s, 1 Mbit/s at 54 s, 4 Mbit/s at 66 s | auto |
+| `av-wifi` | unthrottled 8 ms + 12 ms gaussian jitter with 8-datagram / 40 ms clumping, spiking to 40 ms jitter from 30 s to 45 s | auto |
+
+The profiles are files under [`profiles/`](profiles), with 10 ms each way. Each low stair has room
+for audio and the next rung down but not the rung above, behind a queue that fills to a second of
+wait and drops the rest, as a bloated link does, rather than random loss. `--duration` must exceed a
+profile's last change, and 85 s (the default with an A/V profile) leaves the staircase about twenty
+seconds to climb back. Each first change comes at 30 s, past the driver's 20 s startup allowance
+plus the warmup, so a slow start never voids the row.
+
+The publisher sends media QA's pattern, as its native publisher does (`run_native_media` in
+[`../interop/interop.sh`](../interop/interop.sh)): ffmpeg's frame counter and sweeping bar as three
+constant-rate H.264 rungs (640x480 at 1.2 Mbit/s, 480x360 at 500 kbit/s, 320x240 at 200 kbit/s, one
+keyframe a second), beside its stepped tone at 128 kbit/s, in one fMP4 into `moq import`. Constant
+rate is what makes each rung's advertised bitrate what it costs on the wire. The page shows the
+player at the top rung's size, since the player never picks a rendition larger than it is shown.
+
+The audio metrics are the tone rows'. The probe also records every picture the canvas paints, with
+the audio playhead at that instant, and the analysis places the profile's rate changes on the page's
+clock from the shaper's start, which `run.sh` stamps in `shaper-<tag>.start`. A picture's rung is
+the advertised height nearest its own. From those (`src/video.ts`):
+
+- `video_freezes`: gaps between pictures longer than two frame intervals, and a last picture held
+  that long at the window's end. `video_freeze_ms` sums them, with the longest as `max`.
+- `video_cadence_ms`: inter-frame paint cadence deviation (`|dt - frame interval|`) at `p95` and
+  `max`, catching micro-stutters shorter than a freeze as well as burst dumps.
+- `video_bursts`: consecutive pictures painted less than half a frame interval apart, such as parked
+  frames dumped after an unpaced delay drop.
+- `video_late`: the player's own count of video frames received past their playout deadline across
+  the window.
+- `video_skew_ms`: each picture's gap to audio as it went up, the audio playhead minus its timestamp.
+  Positive is video behind.
+- `video_recover_ms`: after each rise in the rate, until video first played two seconds without a
+  freeze; one that never did before the next change lasts to it.
+- `video_downgrade_ms`: after each fall that leaves no room for the rung playing plus audio, until the
+  first picture of a rung that fits. A lower rung that still overflows the link does not end it, and
+  one that never came lasts to the next change.
+- `video_upgrade_ms`: after each rise with room for the top rung plus audio, until its first picture.
+- `video_switches`: changes of rung between pictures.
+- `video_reversals`: oscillation, the most times within one rate step the rung turned back the way
+  it came, counted from the rung playing as the rate changed. A clean step has none, however many
+  rungs it walks.
+
+A rate change before the graded window voids the row, since nothing measured what it did. The
+weekly job runs these rows reporting only. `budgets.json` has no A/V row until seven scheduled runs have
+measured one by its note's rule, and an A/V row with no budget would fail an enforced run.
+
 ## Diagnosing live rows
 
-Every browser sample includes the current PROBE RTT, Sync's network buffer, and the selected
-rendition's advertised jitter and delay. These distinguish a target increase caused by the
+Every browser sample includes the current PROBE RTT and receive estimate, Sync's network buffer,
+the selected video rendition, and the selected audio rendition's advertised jitter and delay. These distinguish a target increase caused by the
 transport from one declared by the publisher. The final page environment keeps the full audio
 configuration.
 
@@ -119,7 +191,7 @@ decoder asks, not the target), so it adds no upstream subscription demand and st
 the target.
 Groups drain concurrently, so an earlier stalled group cannot hide a later arrival. Capture
 errors void the row. Capture adds local decoding and recording work; it is off by default and
-on in nightly so a run preserves the inputs for diagnosis. It also records native main-thread
+on in Weekly so a run preserves the inputs for diagnosis. It also records native main-thread
 long tasks in `<tag>.longtasks.json`, on the same viewer clock. `--trace` implies capture and adds a
 Chromium GC timeline in `<tag>.trace.json` and sampled CPU profile in `<tag>.profile.json`.
 Tracing can perturb playback; compare it with a separate
@@ -136,6 +208,78 @@ target from the arrivals and holds the configuration constant; compare the raw s
 changed during the live run. The observer only
 records frames delivered under the player's maximum age, so a replay cannot recover groups the
 transport already discarded.
+
+## Listening
+
+```bash
+just test audio-quality --listen --out ~/runs/listen                   # 24 rows, 50 s each, about 25 min
+just test audio-quality --listen --clips speech --profiles congestion   # one clip, one profile
+```
+
+The tone rows grade glitches; `--listen` records what each player rendered of real audio so a person
+can hear what the glitches sound like. Two [clips](clips/README.md), conversational speech and
+music with drums and sustained chords, loop through an Opus publisher into the same relay and
+shaper, and both players play them:
+
+| Profile | Path | Publisher |
+| --- | --- | --- |
+| `near-zero` | untreated | as is |
+| `congestion` | bufferbloat: 1 Mbit/s behind a 1 s queue, 16 kbit/s from 25 s to 26.5 s | as is |
+| `evict` | the same congestion | a 500 ms max age, so the relay drops what the queue holds longer |
+| `drift-slow`, `drift-fast` | untreated | its media clock 0.1% slow or fast against the wall clock (`ffmpeg -readrate`) |
+| `bluetooth` | untreated, browser only | as is; the viewer mutes for 2 s every 6 s, and each unmute wakes a simulated Bluetooth sink |
+| `ptt` | untreated, speech only | the browser publisher's microphone, pressed for 3 s and released for 1.5 s |
+
+The browser row records from its output tap (`driver.ts --record`), before the player's output
+gain, so the `bluetooth` row hears the resume but not the gain's ramp; the emitter's own transitions
+are covered after the gain by `src/emitter.test.ts`. The native row records the private null sink's
+monitor (`native.ts --record`), what the device played. Every row is recorded, never graded, and
+a row whose player failed, whose recording is missing, or whose shaper profile never acted fails
+the run rather than joining a comparison.
+
+Headless Chromium has no Bluetooth sink, so the `bluetooth` row simulates one (`src/page.ts`):
+while unmuted, the context reports 250 ms more `outputLatency`, and `getOutputTimestamp` places
+what sounds now 250 ms earlier to match, as an A2DP sink waking on unmute does. The driver fails
+the row unless its samples saw the latency rise and fall. The native player opens a null sink
+whose latency is its own, so it has no such row; real devices are `safari-bt-native-av`'s.
+
+The `ptt` row (`ptt.ts --clip`) is the push-to-talk lane's page with the speech clip as Chromium's
+fake microphone: the publisher's voice gate and each release declare silence, so both players play
+it as the shipped path does, comfort noise included. Its reference is not the clip but what the
+publisher's encoder took in, placed on the media clock, so a listener hears the presses and the
+voice gate's own pauses in the reference too.
+
+`listen.ts` then aligns each recording to its reference by cross-correlation: a clip row 5 s past
+first audio, cut from where the clip starts over, so every file in a trial starts on the same
+sample of the clip; the `ptt` row where the publisher's first two presses play. Every file in a
+trial is cut to the same length, up to 30 s, and their gated loudness matched (a file too quiet to
+measure keeps its level). It writes `listen/<clip>/<profile>/` WAVs under opaque names,
+`listen/metrics.json` mapping each name to its source, and `listen/index.html`, a page to open from
+disk that plays each trial's files blind, in a seeded shuffle, until revealed. Each file reports
+the click detector's clicks and buzz, its time under -60 dBFS, the gain applied, how well it
+matched the reference, and the player's own underruns, skips, and trimmed audio. The clean clip is
+the detector's control: a click found in it fails the run. A listening run keeps its directory
+even when it passes, and prints the page's path.
+
+## Clicks
+
+[`src/clicks.ts`](clients/js/src/clicks.ts) finds audible discontinuities in rendered PCM, two
+ways. A click is a lone spike in the signal's second difference standing 16 times above the
+residual on both sides of it: a hard cut, a skipped part of a period, or a zero-filled hole, while
+a drum attack or consonant keeps the residual raised after it and a 64-sample fade stands about 8
+times above. A buzz is the residual's energy folded onto a render quantum (128 samples), each
+period weighted alike, dipping more than 70% at the same phase every period across 64 of them:
+comfort noise faded every quantum, which sounds as a 375 Hz buzz at 48 kHz. Seeded noise, tones,
+chords under drums, de-click fades, and the two real clips read clean; deliberately broken
+fixtures (hard cuts at any phase, partial-period skips, per-quantum fades) read as broken.
+
+The tap runs it live on every row, and the replays on their rendered quanta, as `clicks` and
+`buzz_ms`, reported but not budgeted. `src/playout.test.ts` runs it on what the browser player
+renders, and `src/emitter.test.ts` after its output gain. Each known discontinuity is a
+`test.failing` naming the fix that must flip it to a plain assertion: playback starting unfaded, a
+frame missing inside a group played as unramped zeros, a declared silence held between buffered
+utterances re-fading its comfort noise every quantum, and mute or pause disconnecting the output
+before its fade.
 
 ## Push-to-talk
 
@@ -234,7 +378,10 @@ the groups through an ordered reader and observes every arrival through a second
 the browser player does, at the "auto" delay a
 real `Sync` resolves from the playout target that consumer measures, and reads each quantum through
 the tap's classifier. The consumer makes the player's group ordering, max delay skips, and
-discontinuity resets again at that delay, and the ring follows the delay as it moves; a group's stream is taken to finish with its last recorded frame. Every
+discontinuity resets again at that delay, and the ring follows the delay as it moves; a group's stream is taken to finish with its last recorded frame. Each
+quantum renders through the worklet's own step (`js/watch/src/audio/renderer.ts`), fades and comfort
+noise included: the worklet's own count says what the ring left missing, and the rendered quantum
+what was heard and how it clicked. Every
 frame plays for its recorded encoded duration, so missing packets stay missing audio even when
 most frames never arrive. The target's codec term follows delivered packet durations, as the
 decoder's does. Rendering runs to the end of the observation, so an outage after the last arrival is heard. It
@@ -245,7 +392,8 @@ its budgets are exactly what it measured.
 The ring time-stretches live and buffered playback as the page's does, on a seeded speech-like signal
 rather than the decoded audio: syllables of 120 to 300 ms glide a 90 to 220 Hz fundamental under a
 varying level, with pauses between some held above the silence classifier and no sample exactly
-zero. A seam therefore removes one speech-length pitch period, so a replay's catch-up after a stall
+zero. A frame starting within 1 ms of where the previous one ended continues it, as a decoder's
+output does, even where the container's clock rounded its timestamp (MPEG-TS's 90 kHz). A seam therefore removes one speech-length pitch period, so a replay's catch-up after a stall
 moves at the pace speech would, not a constant tone's 2.5 ms a window.
 
 ```bash
@@ -313,9 +461,10 @@ samples), `max`, `share` (of the window), or `last`. So "underruns: 3" and "unde
 different keys and are never graded against each other.
 
 **Counters.** The page fans a listening AudioWorklet out from the player's output node. The
-player's render worklet copies what the ring holds into the front of each 128-sample quantum and
-leaves the rest zero, so the tap reads every quantum's fill level from the output itself. The
-player's own count, which its stats panel shows, is read alongside:
+player's render worklet reports, each 128-sample quantum, how many samples its ring owed and did not
+supply (none while held or in declared silence), to a measuring worklet in the same AudioWorklet
+global scope, so the tap counts what went missing even where fades and comfort noise rewrote the
+output. The player's own count, which its stats panel shows, is read alongside:
 
 - `player_underruns`: `audio.out.stats.underruns`, each time the ring ran dry mid-playback and
   re-stalled to wait for a cushion, plus each quantum it filled only part-way. The tap files the quanta after a
@@ -334,6 +483,9 @@ player's own count, which its stats panel shows, is read alongside:
   a trim, in either player.
 - `accelerated_ms`: `audio.out.stats.accelerated`, the media the time stretch removed by
   playing faster. Inaudible by design, so it is reported rather than budgeted.
+- `clicks`, `buzz_ms`: what the [click detector](#clicks) found at the output, from the tap.
+  Reported rather than budgeted until the playout fixes remove the known discontinuities. Unset
+  natively.
 - `stalled`: the share of the window the ring spent stalled, refilling rather than playing. A gap
   that starts within 60 ms of a stall is that stall, and is not an underrun.
 - `silence`: the share of rendered quanta under -60 dBFS at the output, whatever the cause.
@@ -345,10 +497,10 @@ player's own count, which its stats panel shows, is read alongside:
   early. Its `p50` is where audio rests, so latency spent to buy fewer underruns shows there; its
   `p95` includes audio trailing through a stall. Natively, the presentation clock `moq play` paces
   video from (`sync::Consumer::position`).
-- `recover_ms`: the longest audio took to return after a disturbance: from the ring stalling, or
-  audio more than one codec frame off where it rested (its median lag over the 5 s before), either
-  way, to audio back within a frame of that rest. Reported, not budgeted: it is how long a stall
-  costs, which a player may trade against the audio it keeps.
+- `recover_ms`: the longest stall or excursion until audio plays within one codec frame of its
+  recent rest (median lag over the preceding 5 s, excluding disturbances) or within 5 ms of the
+  shared clock (added in summary version 2). The stretch leaves that half hop alone, so audio can
+  settle there indefinitely. Budgeted on every browser and native row with a 1100 ms hiccup.
 - `converge_ms`: from first audio to the last time the target moved more than one 20 ms bucket from
   its final value.
 - `render_load`: Chromium's render capacity, the share of each quantum's budget the graph used.
@@ -374,7 +526,8 @@ replay row crosses no shaper, so the `shaper` void does not apply to it.
 | `shaper` | It exited nonzero (a configured impairment never acted), left no report, or forwarded nothing to the player. |
 | `transport` | The session negotiated something other than WebTransport. |
 | `clock` | The render clock (the AudioContext's, or the native device's) was unreadable or ran more than 1% off the viewer's from first audio on. |
-| `window` | No audio after the warmup. |
+| `window` | No audio after the warmup, or an A/V row's rate changed before the graded window began. |
+| `video` | An A/V row put up no picture in its graded window. |
 | `driver` | The player never reached a session and first audio within 20 s, failed mid-row, did not exit cleanly on Ctrl-C (which includes `--metrics` falling behind its device), or the driver threw. |
 
 ## Budgets
@@ -383,12 +536,12 @@ replay row crosses no shaper, so the `shaper` void does not apply to it.
 and profile. Under `--enforce` a run fails on a breach, a budgeted key the run left
 unmeasured, a void row, or a row with no budget. Tightening a ceiling is a visible diff; loosening
 one needs a reason in review. The file's `note` says how the current ceilings were measured: the
-browser rows come from several nightly runs, not a developer machine; the native rows are provisional,
-from a developer machine, until the nightly runner has measured them.
+browser and native rows come from seven clean scheduled nightly runs, not a developer machine.
 
-The nightly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
-only, until an intermittent two-second device stall that voids about one AAC native row in seven is
-fixed. It keeps every run directory for a week as the `audio-quality-run` artifact: each process's log, the shaper's counters, every row's raw
+The weekly `Audio quality` job runs the browser rows under `--enforce` and the native rows reporting
+only, until native congestion's A/V lag p95 and native Opus step's return to the clock hold their
+ceilings on every run, as the budget note records. It keeps every run directory for 45 days as the
+`audio-quality-run` artifact, including each process's log, the shaper's counters, every row's raw
 samples and summary. The
 replays run under `--enforce` in `just ci` on every diff that touches the player's packages
 (`js/watch`, `js/hang`, `js/net`, `js/signals`, `js/clock`) or the harness (`test/audio-quality`,
@@ -399,7 +552,8 @@ now measures in the same PR, so run `just test audio-quality --replays --enforce
 The grade follows the player's model: audio rests on the shared clock, trails it through a stall,
 and catches up after. So every row budgets the steady-state lag (`av_lag_ms` p50) and the audio the
 player dropped (`trimmed_ms`, `player_skips`), while lag through a stall (`av_lag_ms` p95) and
-underruns are ceilings with measured headroom, never zero. When a change moves a replay row, a
+underruns are ceilings with measured headroom, never zero. Every browser and native row also budgets
+how long audio takes to return to the clock after a disturbance (`recover_ms` max). When a change moves a replay row, a
 steady-state lag that rises or audio the player trimmed is a regression to fix rather than budget;
 a p95 lag that rises through a stall, or an underrun count that moves, is re-measured in.
 
@@ -409,7 +563,9 @@ a p95 lag that rises through a stall, or an underrun count that moves, is re-mea
 run.sh                 builds, starts the relay and publishers, runs each row behind the shaper
 ../lib/pulse.py        the native rows' private PulseAudio null sink
 record.sh              records traces/, by hand
+clips/                 the listening lane's speech and music, with their licenses
 relay.toml             anonymous relay, self-signed cert
+profiles/              the A/V rows' shaper profiles
 budgets.json           a ceiling per metric per row
 traces/                recorded arrivals, one replay profile each
 clients/js/
@@ -418,11 +574,14 @@ clients/js/
   src/tap.ts               the listening worklet (tap-worklet.ts, quantum.ts)
   src/schema.ts            the metric contract
   src/analyze.ts           samples to a summary, unit tested
+  src/clicks.ts            the click and buzz detector, unit tested on seeded and real fixtures
+  src/video.ts             the A/V rows' pictures to their video metrics, unit tested
   driver.ts                one row in headless Chromium, and its void checks
   native.ts                one row of `moq play --metrics`, and its void checks
   recorder.html mic.html   the recorder and the microphone publisher (src/recorder.ts, src/mic.ts)
   record.ts                one trace in headless Chromium
   replay.ts                the replay rows, written as a page's samples
+  listen.ts                a --listen run's recordings to aligned WAVs and a blinded A/B page
   analyze.ts grade.ts      the summary per row, then the table and the verdict
 ```
 
@@ -437,6 +596,8 @@ the profiles now include the fork's batch, step, and order-preserving jitter tre
 
 ## Not covered
 
-Safari and Firefox, native playback on macOS and Windows, video, and perceptual scoring: the grade
-is glitches and latency, not an opinion about how it sounds. A real microphone is covered
-only by the hand-recorded `relay-mic` trace, not by any live row.
+Safari and Firefox, native playback on macOS and Windows, native video, and perceptual scoring: the
+grade is glitches and latency, not an opinion about how it sounds or looks; `--listen` leaves the
+opinion to a person. A real microphone is covered
+only by the hand-recorded `relay-mic` trace, not by any live row; `--listen`'s `ptt` row uses a
+recorded clip as Chromium's fake microphone, and its `bluetooth` row simulates the sink.

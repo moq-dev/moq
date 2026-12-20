@@ -2,10 +2,12 @@
 //!
 //! A caller outside tokio, such as a C binding polling futures from its own event
 //! loop, gets a process-wide multi-threaded runtime instead of a panic. Its workers
-//! drive the sockets, timers, and tasks the entry points create, and wake whatever
-//! executor polls the futures. A caller inside tokio never starts it.
+//! drive connections and timers. Real QUIC sockets on a worker pool share a
+//! dedicated I/O thread. A caller inside tokio never starts the fallback.
 
-use std::sync::OnceLock;
+use std::{pin::Pin, sync::OnceLock};
+
+mod quic;
 
 /// Enter the fallback runtime until the guard drops, unless the caller is already in one
 /// or in the `kio::clock` simulator, which runs what the guard would hand the fallback.
@@ -40,27 +42,52 @@ impl Spawner {
 		Self::Tokio(tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback().handle().clone()))
 	}
 
+	/// Only a worker pool benefits from taking the socket out of its run queue. A
+	/// current-thread worker already owns its shard, and a simulation owns its clock.
+	pub(crate) fn multi_thread(&self) -> bool {
+		#[cfg(feature = "_manual")]
+		if kio::clock::Installed::current().is_some() {
+			return false;
+		}
+		matches!(self, Self::Tokio(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+	}
+
+	/// Keep the UDP reactor and real endpoint drivers together, away from the thousands
+	/// of connection tasks competing for worker time during a join storm.
+	pub(crate) fn quic_io(&self) -> std::io::Result<Self> {
+		match self {
+			Self::Tokio(pool) if self.multi_thread() => quic::get(pool).map(Self::Tokio),
+			_ => Ok(self.clone()),
+		}
+	}
+
 	/// Run `future` in the background, with nobody to join it.
 	pub(crate) fn spawn<F>(&self, future: F)
 	where
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
+		// Mapped, not awaited in an async block, which would hold the future twice: once as
+		// its capture and once as the awaited value.
+		let task = boxed(futures::FutureExt::map(future, drop));
 		match self {
-			Self::Tokio(handle) => drop(handle.spawn(future)),
+			Self::Tokio(handle) => drop(handle.spawn(task)),
 			#[cfg(feature = "test-support")]
-			Self::Sim => drop(kio::clock::sim::spawn(future)),
+			Self::Sim => drop(kio::clock::sim::spawn(task)),
 		}
 	}
 }
 
-/// Run `future` in the background with nobody to join it, where [`Spawner::current`] picks.
-pub(crate) fn detach<F>(future: F)
-where
-	F: Future + Send + 'static,
-	F::Output: Send + 'static,
-{
-	Spawner::current().spawn(future);
+/// Register a real QUIC socket on the reactor that drives its endpoint.
+pub(crate) fn udp_socket(socket: std::net::UdpSocket) -> std::io::Result<tokio::net::UdpSocket> {
+	kio::clock::host_time();
+	let runtime = Spawner::current().quic_io()?;
+	let _guard = match &runtime {
+		Spawner::Tokio(handle) => handle.enter(),
+		#[cfg(feature = "test-support")]
+		Spawner::Sim => return Err(std::io::Error::other("a simulated endpoint needs a simulated socket")),
+	};
+	tokio::net::UdpSocket::from_std(socket)
 }
 
 fn fallback() -> &'static tokio::runtime::Runtime {
@@ -97,5 +124,14 @@ where
 	F::Output: Send + 'static,
 {
 	let _runtime = enter();
-	tokio::spawn(future)
+	tokio::spawn(boxed(future))
+}
+
+/// Box `future` before spawning it, so tokio's task machinery (vtable, harness, panic
+/// catching) compiles once per output type instead of once per future type.
+pub(crate) fn boxed<F>(future: F) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'static>>
+where
+	F: Future + Send + 'static,
+{
+	Box::pin(future)
 }

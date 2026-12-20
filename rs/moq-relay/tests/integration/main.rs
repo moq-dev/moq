@@ -7,15 +7,20 @@
 //! Relay fixtures opt out of process signals with `with_signals(false)`: only
 //! `shutdown_signal` owns those signals, which reach every listener in this process.
 
+mod activity;
 mod auth_lifetime;
 // Its listeners are the simulator (`test-support`) and the io_uring workers.
 #[cfg(any(feature = "test-support", uring))]
 mod bitrate_caps;
+#[cfg(feature = "test-support")]
+mod cache_pins;
 mod cluster_close;
 #[cfg(feature = "test-support")]
 mod cluster_drain;
-mod cluster_fresh_port;
 mod cluster_idle;
+mod cluster_one_socket;
+#[cfg(feature = "test-support")]
+mod cluster_peers;
 #[cfg(feature = "test-support")]
 mod cluster_two_sessions;
 #[cfg(feature = "test-support")]
@@ -25,7 +30,10 @@ mod connection;
 #[cfg(feature = "test-support")]
 mod drain;
 mod drain_dialed;
+mod egress;
 mod embed;
+#[cfg(feature = "test-support")]
+mod federation;
 #[cfg(feature = "test-support")]
 mod goaway_cluster;
 mod handoff;
@@ -35,6 +43,8 @@ mod lan_mesh;
 mod logs;
 mod memory;
 mod peer_limits;
+#[cfg(feature = "test-support")]
+mod peer_link;
 mod public_rules;
 #[cfg(feature = "test-support")]
 mod quic_sim;
@@ -45,7 +55,6 @@ mod runtime_workers;
 mod session_revalidate;
 mod shutdown_signal;
 mod smoke;
-#[cfg(feature = "test-support")]
 mod stack;
 #[cfg(feature = "test-support")]
 mod stalled_reader;
@@ -75,7 +84,9 @@ fn manual() -> kio::clock::Installed {
 
 /// Build a cluster and spawn its driver, the way an embedding edge runs one. A
 /// failed driver panics its task.
-fn spawn_cluster(options: moq_relay::cluster::Options) -> moq_relay::cluster::Cluster {
+fn spawn_cluster(mut options: moq_relay::cluster::Options) -> moq_relay::cluster::Cluster {
+	// Unbounded unless the test brings a cache, so evictions never depend on host memory.
+	options.cache.get_or_insert_with(moq_relay::cache::Cache::unbounded);
 	let (cluster, driver) = moq_relay::cluster::Cluster::new(options).expect("cluster init");
 	tokio::spawn(async move {
 		if let Err(err) = driver.run().await {
@@ -122,7 +133,7 @@ fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathB
 
 	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
 	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()]).expect("client params");
-	params.serial_number = Some(1u64.into());
+	params.serial_number = Some(0xabcdu64.into());
 	params.use_authority_key_identifier_extension = true;
 	params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
 	let cert = params.signed_by(&key, &ca).expect("signed client cert");

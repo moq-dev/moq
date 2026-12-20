@@ -1,4 +1,4 @@
-//! The color space an H.264 or H.265 sequence signals in its VUI.
+//! Color space and field coding signalled in the sequence parameter sets.
 //!
 //! Most hardware decoders hand back pictures without saying what space they
 //! are in, though the stream says so in every keyframe's SPS. Reading it here
@@ -12,15 +12,21 @@ use super::Codec;
 use crate::color::{CodePoints, Range};
 use crate::{Color, Size};
 
-/// The space the SPS in a keyframe's access unit signals for the pictures that
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Sequence {
+	pub color: Option<Color>,
+	pub interlaced: bool,
+}
+
+/// The space and field coding the SPS in a keyframe's access unit signals for the pictures that
 /// follow it.
 ///
 /// `None` when the access unit carries no SPS, so the previous answer stands.
-/// `Some(None)` when the SPS signals a space [`Color`] cannot hold (an RGB or
+/// `color` is absent when the SPS signals a space [`Color`] cannot hold (an RGB or
 /// YCgCo matrix, a gamma curve), which leaves the pictures unlabelled rather
 /// than claiming one they are not in. Several SPSs that disagree are
-/// `Some(None)` too: which one the slices use takes the PPS to know.
-pub(super) fn signalled(codec: Codec, access_unit: &Bytes) -> Option<Option<Color>> {
+/// unlabelled too: which one the slices use takes the PPS to know.
+pub(super) fn signalled(codec: Codec, access_unit: &Bytes) -> Option<Sequence> {
 	if !matches!(codec, Codec::H264 | Codec::H265) {
 		return None;
 	}
@@ -40,12 +46,14 @@ pub(super) fn signalled(codec: Codec, access_unit: &Bytes) -> Option<Option<Colo
 }
 
 /// Fold one NAL unit's answer into the access unit's.
-fn merge(signalled: &mut Option<Option<Color>>, nal: Option<Option<Color>>) {
+fn merge(signalled: &mut Option<Sequence>, nal: Option<Sequence>) {
 	*signalled = match (*signalled, nal) {
 		(previous, None) => previous,
-		(None, Some(color)) => Some(color),
-		(Some(previous), Some(color)) if previous == color => Some(color),
-		(Some(_), Some(_)) => Some(None),
+		(None, current) => current,
+		(Some(previous), Some(current)) => Some(Sequence {
+			color: previous.color.filter(|color| Some(*color) == current.color),
+			interlaced: previous.interlaced || current.interlaced,
+		}),
 	};
 }
 
@@ -53,28 +61,39 @@ fn merge(signalled: &mut Option<Option<Color>>, nal: Option<Option<Color>>) {
 ///
 /// An SPS this cannot read leaves the pictures unlabelled rather than keeping
 /// the previous space, which would claim one the stream may no longer be in.
-fn sps(codec: Codec, nal: &[u8]) -> Option<Option<Color>> {
+fn sps(codec: Codec, nal: &[u8]) -> Option<Sequence> {
 	match codec {
 		Codec::H264 => h264(nal),
-		Codec::H265 => h265(nal),
+		Codec::H265 => h265(nal).map(|color| Sequence {
+			color,
+			interlaced: false,
+		}),
 		_ => None,
 	}
 }
 
-fn h264(nal: &[u8]) -> Option<Option<Color>> {
+fn h264(nal: &[u8]) -> Option<Sequence> {
 	// The forbidden zero bit clear, and nal_unit_type 7 (H.264 7.3.1).
 	if nal.first()? & 0x9f != 7 {
 		return None;
 	}
 	// The decoder already holds the whole unit, so it needs no budget here.
 	let Ok(kodecs_h264::SpsMetadata {
-		vui: Ok(vui),
+		frame_mbs_only,
+		vui,
 		width,
 		height,
 		..
 	}) = kodecs_h264::SpsMetadata::parse(nal, usize::MAX)
 	else {
-		return Some(None);
+		return Some(Sequence::default());
+	};
+	let interlaced = !frame_mbs_only;
+	let Ok(vui) = vui else {
+		return Some(Sequence {
+			color: None,
+			interlaced,
+		});
 	};
 	// Absent, the range flag is 0 (limited) and the description unspecified (E.2.1).
 	let signal = vui.and_then(|vui| vui.video_signal);
@@ -84,7 +103,10 @@ fn h264(nal: &[u8]) -> Option<Option<Color>> {
 		transfer: colour.transfer,
 		matrix: colour.matrix,
 	});
-	Some(Color::from_code_points(codes, range, Size::new(width, height)))
+	Some(Sequence {
+		color: Color::from_code_points(codes, range, Size::new(width, height)),
+		interlaced,
+	})
 }
 
 fn h265(nal: &[u8]) -> Option<Option<Color>> {
@@ -92,7 +114,7 @@ fn h265(nal: &[u8]) -> Option<Option<Color>> {
 	if (nal.first()? >> 1) & 0x3f != 33 {
 		return None;
 	}
-	let Ok(sps) = kodecs_h265::Sps::parse(nal) else {
+	let Ok(sps) = kodecs_h265::Sps::parse(nal, usize::MAX) else {
 		return Some(None);
 	};
 	let visible = sps.visible_rectangle();
@@ -139,6 +161,10 @@ pub(super) const SPS_NVENC: &[u8] = &[
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn signalled(codec: Codec, unit: &Bytes) -> Option<Option<Color>> {
+		super::signalled(codec, unit).map(|s| s.color)
+	}
 
 	#[test]
 	fn other_codecs_and_nals_signal_nothing() {

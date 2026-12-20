@@ -141,6 +141,27 @@ impl Args {
 				println!("{}", serde_json::to_string_pretty(&payload)?);
 			}
 
+			Command::Public { key, out } => {
+				let private = read_key(&key)?;
+				let public = private
+					.public()
+					.context("failed to derive public key (symmetric keys have no public key)")?;
+				let out = out.unwrap_or_else(|| PathBuf::from("-"));
+				let output = Output::create(&out, false)?;
+				let input = if is_dash(&key) {
+					same_file::Handle::stdin()?
+				} else {
+					same_file::Handle::from_path(&key)?
+				};
+				let aliases = output.handle.as_ref().is_some_and(|output| {
+					output.as_file().metadata().is_ok_and(|meta| meta.is_file()) && output == &input
+				});
+				if aliases {
+					anyhow::bail!("--out must not name the private key from --key");
+				}
+				output.write(&public)?;
+			}
+
 			Command::Sessions(filter) => filter.get("/sessions").await?,
 			Command::Revalidate(filter) => filter.post("/sessions/revalidate").await?,
 		}
@@ -251,6 +272,17 @@ enum Command {
 		#[usage(long = "in", default = "-", value_hint = usage_rs::ValueHint::FilePath)]
 		token: PathBuf,
 	},
+
+	/// Derive and write the public half of a private key.
+	Public {
+		/// Path to the private key file. Use `-` for stdin.
+		#[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("jwk", "json"))]
+		key: PathBuf,
+
+		/// Write the public key to a file path. Use `-` for stdout.
+		#[usage(long, default = "-", value_hint = usage_rs::ValueHint::FilePath, extensions("jwk", "json"))]
+		out: Option<PathBuf>,
+	},
 }
 
 /// Filter flags shared by `moq auth sessions` and `moq auth revalidate`.
@@ -308,6 +340,10 @@ pub struct SessionFilter {
 	/// Certificate issuer DN.
 	#[usage(long)]
 	tls_issuer: Option<String>,
+
+	/// The peer identity an embedder's transport verified, exact.
+	#[usage(long)]
+	identity: Option<String>,
 }
 
 impl SessionFilter {
@@ -349,6 +385,9 @@ impl SessionFilter {
 		if let Some(value) = &self.tls_issuer {
 			query.push(("tls.issuer", value.as_str()));
 		}
+		if let Some(value) = &self.identity {
+			query.push(("identity", value.as_str()));
+		}
 		query
 	}
 
@@ -356,13 +395,11 @@ impl SessionFilter {
 		let mut url = self.internal_url.clone();
 		let base = url.path().trim_end_matches('/');
 		url.set_path(&format!("{base}{path}"));
+		// Appended to any filter already in `--internal-url`, never replacing it: the relay
+		// refuses a field given twice, so a flag repeating one fails rather than widening.
 		let query = self.query();
 		if !query.is_empty() {
-			url.set_query(Some(
-				&url::form_urlencoded::Serializer::new(String::new())
-					.extend_pairs(query)
-					.finish(),
-			));
+			url.query_pairs_mut().extend_pairs(query);
 		}
 		url
 	}
@@ -1426,7 +1463,7 @@ link = "none"
 		assert!(!stale.exists());
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn generate_writes_a_usable_keypair() {
 		let dir = tempfile::tempdir().unwrap();
 		let private = dir.path().join("private.jwk");
@@ -1510,6 +1547,81 @@ link = "none"
 		let key = moq_auth::Key::from_file(&written[0]).unwrap();
 		let kid = key.kid.as_ref().expect("generate assigns a kid");
 		assert_eq!(written[0].file_name().unwrap().to_str().unwrap(), format!("{kid}.jwk"));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn public_derives_a_verification_key_and_refuses_aliasing() {
+		let dir = tempfile::tempdir().unwrap();
+		let private = dir.path().join("private.jwk");
+		let public = dir.path().join("public.jwk");
+
+		run(&[
+			"moq",
+			"auth",
+			"generate",
+			"--algorithm",
+			"ES256",
+			"--out",
+			private.to_str().unwrap(),
+		])
+		.await
+		.unwrap();
+		run(&[
+			"moq",
+			"auth",
+			"public",
+			"--key",
+			private.to_str().unwrap(),
+			"--out",
+			public.to_str().unwrap(),
+		])
+		.await
+		.unwrap();
+
+		let token = moq_auth::Key::from_file(&private)
+			.unwrap()
+			.sign(
+				&moq_auth::Claims::default()
+					.with_root("demo")
+					.with_publish(["alice".parse().unwrap()]),
+			)
+			.unwrap();
+		moq_auth::Key::from_file(&public).unwrap().verify(&token).unwrap();
+
+		let err = run(&[
+			"moq",
+			"auth",
+			"public",
+			"--key",
+			private.to_str().unwrap(),
+			"--out",
+			private.to_str().unwrap(),
+		])
+		.await
+		.unwrap_err();
+		assert!(err.to_string().contains("must not name the private key"), "{err:#}");
+		assert!(moq_auth::Key::from_file(&private).is_ok());
+	}
+
+	#[tokio::test]
+	async fn public_rejects_symmetric_keys() {
+		let dir = tempfile::tempdir().unwrap();
+		let private = dir.path().join("private.jwk");
+		run(&[
+			"moq",
+			"auth",
+			"generate",
+			"--algorithm",
+			"HS256",
+			"--out",
+			private.to_str().unwrap(),
+		])
+		.await
+		.unwrap();
+		let err = run(&["moq", "auth", "public", "--key", private.to_str().unwrap()])
+			.await
+			.unwrap_err();
+		assert!(err.to_string().contains("symmetric keys have no public key"), "{err:#}");
 	}
 
 	// Both halves in one place would interleave on stdout, or leave the private key in the
@@ -1641,6 +1753,8 @@ link = "none"
 			"203.0.113.0/24",
 			"--tls-name",
 			"edge0",
+			"--identity",
+			"ed25519:9c41",
 		])
 		.unwrap();
 		match args.command {
@@ -1649,6 +1763,7 @@ link = "none"
 				assert_eq!(filter.prefix.as_deref(), Some("demo"));
 				assert_eq!(filter.remote.as_deref(), Some("203.0.113.0/24"));
 				assert_eq!(filter.tls_name.as_deref(), Some("edge0"));
+				assert_eq!(filter.identity.as_deref(), Some("ed25519:9c41"));
 			}
 			other => panic!("expected revalidate, got {other:?}"),
 		}
@@ -1661,8 +1776,35 @@ link = "none"
 		));
 	}
 
+	/// A filter already in `--internal-url` survives the flags, so a revalidation meant
+	/// for one peer never widens to everything under `--prefix`.
+	#[test]
+	fn session_flags_add_to_the_internal_urls_filter() {
+		let filter = |args: &[&str]| match parse(args).unwrap().command {
+			Command::Sessions(filter) => filter,
+			other => panic!("expected sessions, got {other:?}"),
+		};
+		let url = filter(&[
+			"moq",
+			"auth",
+			"sessions",
+			"--internal-url",
+			"http://127.0.0.1:9101/relay/?identity=ed25519%3A9c41",
+			"--prefix",
+			"demo",
+		])
+		.url("/sessions");
+		assert_eq!(url.path(), "/relay/sessions");
+		assert_eq!(url.query(), Some("identity=ed25519%3A9c41&prefix=demo"));
+
+		let url = filter(&["moq", "auth", "sessions", "--internal-url", "http://127.0.0.1:9101"]).url("/sessions");
+		assert_eq!(url.query(), None);
+	}
+
 	#[tokio::test]
 	async fn revalidate_posts_against_the_internal_listener() {
+		// A real HTTP listener, so this runs on the wall clock.
+		kio::clock::host_time();
 		let sessions = moq_relay::session::Registry::new();
 		let mut request = moq_auth::Request::new("relay-1", moq_auth::Transport::Quic, "/demo/room");
 		request.id = "abc".into();
@@ -1690,6 +1832,20 @@ link = "none"
 		run(&["moq", "auth", "sessions", "--internal-url", &url, "--prefix", "demo"])
 			.await
 			.expect("sessions");
+
+		// A flag repeating a field the URL already filters on is refused, not merged away.
+		let repeated = format!("{url}/?prefix=demo");
+		run(&[
+			"moq",
+			"auth",
+			"sessions",
+			"--internal-url",
+			&repeated,
+			"--prefix",
+			"other",
+		])
+		.await
+		.expect_err("a field given twice");
 	}
 
 	#[test]

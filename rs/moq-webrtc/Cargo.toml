@@ -18,6 +18,8 @@ default = ["server"]
 # stack and calls `whip::accept` / `whep::accept` drops them with
 # `default-features = false`.
 server = ["dep:axum"]
+# Exposes the `fuzz/` harness's target bodies and seeds through the `fuzz` module.
+_fuzz = ["moq-mux/_fuzz"]
 
 # Pure library: the WHIP/WHEP <-> MoQ gateway (axum routers + WHEP/WHIP client). The CLI
 # lives in `moq-cli` (the `webrtc` endpoint); embedders mount the routers / dial with
@@ -28,6 +30,8 @@ bytes = { workspace = true }
 hang = { workspace = true }
 # Drives each WebRTC connection over its UDP socket.
 kio = { workspace = true, features = ["runtime"] }
+kongest = { workspace = true }
+kuic-sock = { workspace = true }
 # Gives the WHIP/WHEP client rind's rustls provider.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-mux = { workspace = true, features = ["async"] }
@@ -37,20 +41,35 @@ moq-tokio = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 # str0m's crypto: DTLS (dimpl on rind), SRTP, and STUN MESSAGE-INTEGRITY.
 rind-str0m = { workspace = true }
+socket2 = { workspace = true }
 # The WebRTC stack: SDP, ICE, DTLS, RTP/RTCP, and SRTP.
 str0m = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 url = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+# Turns off SIO_UDP_CONNRESET on a client's media socket.
+windows-sys = { version = "0.101", features = ["Win32_System_IO", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+kla = { workspace = true }
+# The fuzz tests replay each target under its heap bound.
+moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+# Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
+# build skips it.
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

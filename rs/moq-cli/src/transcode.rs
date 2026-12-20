@@ -2,10 +2,9 @@
 //! transcoded ladder next to it.
 //!
 //! The derivative appears at `<broadcast>/transcode.hang` (or `--output`): its
-//! catalog references the source renditions directly and adds the lower rungs,
+//! catalog references the source renditions directly and adds derived rungs,
 //! which are only decoded and encoded while someone watches (or fetches) them.
-//! On an NVIDIA GPU the whole pipeline is GPU-resident (NVDEC -> CUDA resize ->
-//! NVENC); otherwise it falls back to software codecs.
+//! With NVIDIA hardware, NVDEC can pass CUDA frames directly to NVENC.
 
 use anyhow::Context;
 
@@ -20,13 +19,33 @@ pub struct Args {
 	#[usage(long)]
 	pub output: Option<String>,
 
-	/// A ladder rung as `size:bitrate` (short-side pixels : bits per second), repeatable,
-	/// e.g. `--rung 720:2500000 --rung 360:600000`. Short sides and bitrates must
-	/// increase together; input order does not matter. Rungs above the source
-	/// are dropped; a same-size rung needs a lower known bitrate.
-	/// Defaults to a 240p..1080p ladder capped by the default video cap formula.
+	/// A ladder rung as `size:bitrate` or comma-separated `key=value` pairs, repeatable. For
+	/// example, `--rung 720:2500000` or `--rung size=720,bitrate=2500000,fps=30,codec=h264`.
+	/// Within each codec, short
+	/// sides and bitrates must increase together; input order does not matter.
+	/// Rungs above the source are dropped. A same-size rung needs a lower known
+	/// bitrate or deinterlacing, unless `--codec-fallback` makes a codec other than
+	/// the source's a fallback ranked below the source. The fps cap is
+	/// whole frames per second. A faster source is divided down to the fps
+	/// cap (60 to 30, 50 to 25). The codec defaults to H.264 and the fps to the
+	/// source's. Defaults to a 240p..1080p ladder capped by the default video cap formula.
 	#[usage(long = "rung")]
 	rungs: Vec<RungArg>,
+
+	/// Treat rungs whose codec differs from the source as fallbacks for players that cannot decode it.
+	#[usage(long)]
+	codec_fallback: bool,
+
+	/// Audio target as comma-separated `key=value` pairs, repeatable. For example,
+	/// `--audio-rung codec=opus,bitrate=96000,layout=stereo` or `--audio-rung codec=aac`.
+	/// AAC requires a platform encoder. Linux supports Opus and uncompressed PCM.
+	/// Each language and label keeps its originals and gets missing targets on demand.
+	#[usage(long = "audio-rung")]
+	audio: Vec<AudioArg>,
+
+	/// Reference source video directly without opening a video decoder or encoder.
+	#[usage(long, requires = "--audio-rung", conflicts("--rung"))]
+	no_video_rungs: bool,
 
 	/// The video encoder: `auto` (hardware first), `hardware`, `software`, or a
 	/// backend name like `nvenc`.
@@ -38,12 +57,17 @@ pub struct Args {
 	#[usage(long, default = "auto")]
 	pub decoder: String,
 
-	/// Where decoded frames live: `native` (GPU-backed frames stay resident from
-	/// decode through encode) or `cpu` (decode to CPU pixels, resize on the CPU).
+	/// Deinterlace once before scaling: `auto` for interlaced video, `off` to
+	/// leave fields untouched, or `always` for mislabelled combed video.
+	#[usage(long, default = "auto")]
+	deinterlace: DeinterlaceArg,
+
+	/// Where decoded frames live: `native` (keep frames on the GPU when supported)
+	/// or `cpu` (decode to CPU pixels, resize on the CPU).
 	#[usage(long, default = "native")]
 	frames: OutputArg,
 
-	/// Encoder sessions that may serve viewers at once, across live rungs and fetched
+	/// Video encoder sessions that may serve viewers at once, across live rungs and fetched
 	/// groups; one more opens briefly to probe a new rung. Hardware encoders cap sessions
 	/// per device, so leave room for this plus one. Unlimited by default.
 	#[usage(long)]
@@ -72,7 +96,7 @@ pub struct Args {
 	pub v4l2_decoder: Option<std::path::PathBuf>,
 }
 
-/// A `size:bitrate` rung, e.g. `720:2500000`.
+/// A `size:bitrate` or `key=value` rung.
 ///
 /// A newtype because Usage builds a value through `FromStr`, and `Rung` is not ours.
 #[derive(Clone)]
@@ -82,17 +106,112 @@ impl std::str::FromStr for RungArg {
 	type Err = String;
 
 	fn from_str(arg: &str) -> Result<Self, Self::Err> {
-		let (size, bitrate) = arg
-			.split_once(':')
-			.ok_or_else(|| format!("expected size:bitrate, got `{arg}`"))?;
+		let (size, bitrate, codec, fps) = if let Some((size, bitrate)) = arg.split_once(':') {
+			if bitrate.contains(':') {
+				return Err(format!("expected size:bitrate or key=value pairs, got `{arg}`"));
+			}
+			(size, bitrate, None, None)
+		} else {
+			let mut size = None;
+			let mut bitrate = None;
+			let mut codec = None;
+			let mut fps = None;
+			for pair in arg.split(',') {
+				let (key, value) = pair
+					.split_once('=')
+					.ok_or_else(|| format!("expected key=value, got `{pair}`"))?;
+				match key {
+					"size" if size.is_none() => size = Some(value),
+					"bitrate" if bitrate.is_none() => bitrate = Some(value),
+					"codec" if codec.is_none() => codec = Some(value),
+					"fps" if fps.is_none() => fps = Some(value),
+					"size" | "bitrate" | "codec" | "fps" => return Err(format!("duplicate key `{key}`")),
+					_ => return Err(format!("unknown key `{key}`")),
+				}
+			}
+			(
+				size.ok_or_else(|| "missing key `size`".to_string())?,
+				bitrate.ok_or_else(|| "missing key `bitrate`".to_string())?,
+				codec,
+				fps,
+			)
+		};
 		let size: u32 = size.parse().map_err(|e| format!("invalid short side `{size}`: {e}"))?;
 		let bitrate: u64 = bitrate
 			.parse()
 			.map_err(|e| format!("invalid bitrate `{bitrate}`: {e}"))?;
-		Ok(Self(moq_transcode::Rung::new(
-			size,
-			moq_net::bandwidth::Rate::from_bps(bitrate),
-		)))
+		let mut rung = moq_transcode::Rung::new(size, moq_net::bandwidth::Rate::from_bps(bitrate));
+		rung.codec = match codec {
+			None | Some("") => None,
+			Some(codec) => Some(codec.parse::<moq_video::encode::Codec>().map_err(|e| e.to_string())?),
+		};
+		rung.max_framerate = match fps {
+			None | Some("") => None,
+			Some(fps) => {
+				let fps: u32 = fps.parse().map_err(|e| format!("invalid fps `{fps}`: {e}"))?;
+				Some(moq_video::FrameRate::new(fps, 1).map_err(|e| format!("invalid fps `{fps}`: {e}"))?)
+			}
+		};
+		Ok(Self(rung))
+	}
+}
+
+#[derive(Clone)]
+struct AudioArg(moq_transcode::AudioRung);
+
+impl std::str::FromStr for AudioArg {
+	type Err = String;
+
+	fn from_str(arg: &str) -> Result<Self, Self::Err> {
+		let mut codec = None;
+		let mut bitrate = None;
+		let mut layout = None;
+		for pair in arg.split(',') {
+			let (key, value) = pair
+				.split_once('=')
+				.ok_or_else(|| format!("expected key=value, got `{pair}`"))?;
+			match key {
+				"codec" if codec.is_none() => codec = Some(value),
+				"bitrate" if bitrate.is_none() => bitrate = Some(value),
+				"layout" if layout.is_none() => layout = Some(value),
+				"codec" | "bitrate" | "layout" => return Err(format!("duplicate key `{key}`")),
+				_ => return Err(format!("unknown key `{key}`")),
+			}
+		}
+		let codec = codec
+			.ok_or_else(|| "missing key `codec`".to_string())?
+			.parse::<moq_audio::encode::Codec>()
+			.map_err(|e| e.to_string())?;
+		let mut rung = moq_transcode::AudioRung::new(codec);
+		if let Some(rate) = bitrate {
+			rung.bitrate = Some(moq_net::bandwidth::Rate::from_bps(
+				rate.parse().map_err(|e| format!("invalid bitrate `{rate}`: {e}"))?,
+			));
+		}
+		rung.layout = match layout {
+			Some("mono" | "1") => Some(moq_audio::Layout::Mono),
+			Some("stereo" | "2") => Some(moq_audio::Layout::Stereo),
+			Some(other) => return Err(format!("expected mono (1) or stereo (2), got `{other}`")),
+			None => None,
+		};
+		Ok(Self(rung))
+	}
+}
+
+#[derive(Clone, Copy)]
+struct DeinterlaceArg(moq_transcode::Deinterlace);
+
+impl std::str::FromStr for DeinterlaceArg {
+	type Err = String;
+
+	fn from_str(arg: &str) -> Result<Self, Self::Err> {
+		use moq_transcode::Deinterlace;
+		match arg {
+			"auto" => Ok(Self(Deinterlace::Auto)),
+			"off" => Ok(Self(Deinterlace::Off)),
+			"always" => Ok(Self(Deinterlace::Always)),
+			_ => Err(format!("expected auto, off or always, got `{arg}`")),
+		}
 	}
 }
 
@@ -115,10 +234,12 @@ impl std::str::FromStr for OutputArg {
 /// derivative back through the same session, and serve rungs until either ends.
 pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 	let mut config = moq_transcode::Config::default();
-	if !args.rungs.is_empty() {
+	config.audio = args.audio.iter().map(|rung| rung.0).collect();
+	if args.no_video_rungs || !args.rungs.is_empty() {
 		config.ladder =
 			moq_transcode::Ladder::new(args.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
 	}
+	config.codec_fallback = args.codec_fallback;
 	config.encoder.backend = match args.encoder.as_str() {
 		"auto" => moq_video::encode::Backend::Auto,
 		"hardware" => moq_video::encode::Backend::Hardware,
@@ -131,6 +252,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		"software" => moq_video::decode::Backend::Software,
 		name => moq_video::decode::Backend::Named(name.to_string()),
 	};
+	config.deinterlace = args.deinterlace.0;
 	config.output = args.frames.0;
 	if let Some(serving) = args.encoder_sessions {
 		config.sessions = moq_transcode::Sessions::new(serving);
@@ -184,10 +306,13 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		output_path,
 		config,
 	};
-	tokio::select! {
-		res = following.run() => res,
-		res = session.closed() => Ok(res?),
-	}
+	// The follower stops once the session closes, whose error is the verdict.
+	following
+		.run(async {
+			let _ = session.closed().await;
+		})
+		.await?;
+	Ok(session.closed().await?)
 }
 
 /// Each source identity owns a fresh derivative, so its timestamps and track names never
@@ -201,13 +326,15 @@ struct Following {
 }
 
 impl Following {
-	async fn run(self) -> anyhow::Result<()> {
-		let mut identities = self.origin.follow(&self.source_path, None)?;
+	/// Transcode each source identity as it takes over, until `stop` resolves.
+	async fn run(self, stop: impl Future<Output = ()>) -> anyhow::Result<()> {
+		let mut identities = crate::follow::Follower::new(&self.origin, self.source_path.clone(), stop)?;
 		let mut running = None;
 		loop {
 			tokio::select! {
-				event = identities.available() => match event? {
+				event = identities.next() => match event {
 					Some(source) => {
+						let catalog = source.track(hang::Catalog::DEFAULT_NAME)?;
 						let output = self.publish.route(&self.output_path, moq_net::origin::RouteOptions::hidden())?;
 						let transcoder = moq_transcode::Transcoder::new(source, output.broadcast().clone(), self.config.clone())?;
 						output.announce()?;
@@ -219,20 +346,28 @@ impl Following {
 						// The ladder holds its route, so the output stays announced while it runs.
 						running = Some(Box::pin(async move {
 							let _output = output;
-							transcoder.run().await
+							// Over a session, a relay's route covering a source without a publisher
+							// is handed out as a broadcast whose catalog it refuses: an `Err` here
+							// waits for the identity that takes the path over.
+							let _catalog = catalog.subscribe(None).await?;
+							Ok(transcoder.run().await)
 						}));
 					}
-					None => tracing::info!(source = %self.source_path, "offline, waiting for it to return"),
+					None => return Ok(()),
 				},
 				result = async { running.as_mut().expect("guarded").await }, if running.is_some() => {
 					running = None;
+					let result: Result<_, moq_net::Error> = result;
 					match result {
-						Ok(()) => {}
-						// The identity ended cleanly before advertising anything to transcode.
-						Err(moq_transcode::Error::NoSource) => {
-							tracing::info!(source = %self.source_path, "ended before its video was ready, waiting for it to return");
+						Err(err) => {
+							tracing::warn!(%err, source = %self.source_path, "catalog not served, waiting for the next identity");
 						}
-						Err(err) => return Err(err).context("transcoding failed"),
+						Ok(Ok(())) => {}
+						// The identity ended cleanly before advertising anything to transcode.
+						Ok(Err(moq_transcode::Error::NoSource)) => {
+							tracing::info!(source = %self.source_path, "ended before its media was ready, waiting for it to return");
+						}
+						Ok(Err(err)) => return Err(err).context("transcoding failed"),
 					}
 				}
 			}
@@ -243,6 +378,72 @@ impl Following {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn rungs_with_and_without_a_codec_and_fps_cap() {
+		let parse = |arg: &str| arg.parse::<RungArg>().map(|rung| rung.0);
+		let fps = |fps| Some(moq_video::FrameRate::new(fps, 1).unwrap());
+		for (arg, size, bitrate, codec, max) in [
+			("720:2500000", 720, 2_500_000, None, None),
+			(
+				"size=1080,bitrate=8000000,codec=h264",
+				1080,
+				8_000_000,
+				Some(moq_video::encode::Codec::H264),
+				None,
+			),
+			("size=720,bitrate=2500000,fps=30", 720, 2_500_000, None, fps(30)),
+			("size=720,bitrate=2500000", 720, 2_500_000, None, None),
+			(
+				"size=720,bitrate=2000000,codec=h265,fps=25",
+				720,
+				2_000_000,
+				Some(moq_video::encode::Codec::H265),
+				fps(25),
+			),
+		] {
+			let mut expected = moq_transcode::Rung::new(size, moq_net::bandwidth::Rate::from_bps(bitrate));
+			expected.codec = codec;
+			expected.max_framerate = max;
+			assert_eq!(parse(arg).unwrap(), expected, "{arg}");
+		}
+		for arg in [
+			"720",
+			"720:2500000:h264",
+			"size=720,bitrate=2500000,codec=vp9",
+			"size=720,bitrate=2500000,fps=0",
+			"size=720,bitrate=2500000,size=360",
+			"size=720,bitrate=2500000,wat=1",
+		] {
+			assert!(parse(arg).is_err(), "{arg}");
+		}
+	}
+
+	#[test]
+	fn audio_layouts_with_and_without_a_bitrate() {
+		for (name, count, layout) in [
+			("mono", 1, moq_audio::Layout::Mono),
+			("stereo", 2, moq_audio::Layout::Stereo),
+		] {
+			for arg in [
+				format!("codec=opus,layout={name}"),
+				format!("codec=opus,layout={count}"),
+			] {
+				let rung = arg.parse::<AudioArg>().unwrap().0;
+				assert_eq!(rung.layout, Some(layout));
+				assert_eq!(rung.bitrate, None);
+			}
+			for arg in [
+				format!("codec=opus,bitrate=32000,layout={name}"),
+				format!("codec=opus,bitrate=32000,layout={count}"),
+			] {
+				let rung = arg.parse::<AudioArg>().unwrap().0;
+				assert_eq!(rung.layout, Some(layout));
+				assert_eq!(rung.bitrate.unwrap().as_bps(), 32_000);
+			}
+		}
+		assert!("codec=opus,bitrate=32000,layout=6".parse::<AudioArg>().is_err());
+	}
 
 	/// A pending source catalog is a real run even before an encoder is needed. Replacing
 	/// that source must retire the old derivative and announce a fresh identity immediately.
@@ -280,7 +481,7 @@ mod tests {
 			output_path: moq_net::Path::from_static("derived"),
 			config: Default::default(),
 		};
-		let task = tokio::spawn(following.run());
+		let task = tokio::spawn(following.run(std::future::pending()));
 		let first = next(&mut derivatives).await;
 		assert_eq!(next_route(&mut routes).await, moq_net::origin::RouteKind::Start);
 		let mut old_catalog = first
@@ -318,6 +519,43 @@ mod tests {
 		assert!(task.await.unwrap_err().is_cancelled());
 	}
 
+	/// Over a relay, a route covering the source before its publisher starts refuses its catalog:
+	/// the command waits, and transcodes the publisher that takes the path over.
+	#[tokio::test(start_paused = true)]
+	async fn a_relayed_refusal_waits_for_the_publisher() {
+		let relay = moq_tokio::origin::spawn();
+		let claim = relay.claim("source", moq_net::origin::RouteOptions::default()).unwrap();
+		let (origin, _sessions) = crate::follow::test::relayed(&relay).await;
+		let publish = moq_tokio::origin::spawn();
+		let mut derivatives = publish.consume().follow("derived", None).unwrap();
+		let following = Following {
+			origin: origin.consume(),
+			publish: publish.clone(),
+			source_path: moq_net::Path::from_static("source"),
+			output_path: moq_net::Path::from_static("derived"),
+			config: Default::default(),
+		};
+		let task = tokio::spawn(following.run(std::future::pending()));
+		let provisional = next(&mut derivatives).await;
+
+		let request = kio::clock::timeout(std::time::Duration::from_secs(10), claim.requested())
+			.await
+			.expect("the catalog reaches the claim")
+			.unwrap();
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
+		// Idle until the refusal reached the command and it waits for the next identity.
+		kio::clock::sleep(std::time::Duration::from_secs(1)).await;
+		assert!(!task.is_finished(), "a relayed refusal ended the command");
+
+		let source = relay.route("source", moq_net::origin::RouteOptions::default()).unwrap();
+		let _catalog = moq_mux::catalog::Producer::new(&mut source.broadcast().clone(), Default::default()).unwrap();
+		source.announce().unwrap();
+		let derivative = next(&mut derivatives).await;
+		assert!(!provisional.is_clone(&derivative));
+		assert!(!task.is_finished());
+		task.abort();
+	}
+
 	/// A source that finishes its catalog before advertising any video is a clean end, so the
 	/// command keeps following and the next identity still gets a ladder.
 	#[tokio::test(start_paused = true)]
@@ -336,7 +574,7 @@ mod tests {
 			output_path: moq_net::Path::from_static("derived"),
 			config: Default::default(),
 		};
-		let task = tokio::spawn(following.run());
+		let task = tokio::spawn(following.run(std::future::pending()));
 		let first = next(&mut derivatives).await;
 
 		catalog.finish().unwrap();

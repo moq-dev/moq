@@ -75,8 +75,12 @@ class Trends(unittest.TestCase):
 
     def test_admits_retired_artifacts(self):
         older = row("2026-10-09")
-        (name,) = sorted(report.RETIRED)[:1]
-        older["bytes"][name] = 100
+        older["bytes"].update(
+            {
+                "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.lib": 100,
+                "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.dll.lib": 100,
+            }
+        )
         self.assertEqual(report.compare(row("2026-10-10"), [older]), [])
 
     def test_retains_last_same_date_anchor(self):

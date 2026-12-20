@@ -34,6 +34,13 @@
 //! source). It reuses the same FLV <-> moq-mux plumbing; only the RTMP client
 //! transport is new.
 //!
+//! The two roles combine into a tee: [`Client::forward`] opens a publish at a remote
+//! server, and [`Publish::forward`] accepts a client's publish into an origin while
+//! relaying its audio, video, and AMF0 script data messages (enhanced-RTMP multitrack
+//! included) to that remote as received. Nothing is transcoded, so the remote must take the client's
+//! codecs and framing. A data message [`kodecs_rtmp`] cannot decode as AMF0 (an AMF3 body, or
+//! AMF0 values such as dates and long strings) ends the publish, as it does for [`Publish::accept`].
+//!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
 //!
@@ -50,7 +57,8 @@
 //!   Useful when an existing TLS terminator, proxy, or non-TCP transport already
 //!   owns the socket. When that transport is a `TcpStream`, call
 //!   [`configure_socket`] on it first: [`Server`] does, and its keepalive is what
-//!   reaps a play session whose viewer vanished without closing.
+//!   reaps a play session whose viewer vanished without closing. To pace ingest,
+//!   wrap the configured socket in [`Receive`] before accepting TLS.
 //!
 //! Pure Rust: the RTMP handshake, chunk codec, and session state machines come from
 //! [`kodecs_rtmp`], with no librtmp or ffmpeg dependency.
@@ -62,8 +70,9 @@ use std::time::Duration;
 mod dial;
 mod error;
 mod flv;
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 mod metadata;
-#[cfg_attr(not(test), expect(dead_code, reason = "no ingest path paces its reads with it yet"))]
 mod receive;
 mod server;
 mod session;
@@ -71,6 +80,9 @@ mod session;
 /// Default FLV release delay and stalled-group budget.
 const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
-pub use dial::{Client, Connect, Pull, Push};
+pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};
 pub use error::{Error, Result};
-pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};
+pub use receive::Receive;
+pub use server::{
+	Conn, Export, Import, Importer, Play, Publish, Published, Request, Server, Stream, Tls, configure_socket,
+};

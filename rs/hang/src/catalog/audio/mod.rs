@@ -126,6 +126,11 @@ pub struct AudioConfig {
 	#[serde_as(as = "crate::catalog::NotNull")]
 	pub label: Option<String>,
 
+	/// The BCP-47 language tag (e.g. "en", "es-419"), if known.
+	#[serde(default)]
+	#[serde_as(as = "crate::catalog::NotNull")]
+	pub lang: Option<String>,
+
 	/// The codec, see the registry for details:
 	/// <https://w3c.github.io/webcodecs/codec_registry.html>
 	#[serde_as(as = "DisplayFromStr")]
@@ -225,6 +230,7 @@ impl AudioConfig {
 			broadcast: None,
 			track: None,
 			label: None,
+			lang: None,
 			codec: codec.into(),
 			sample_rate,
 			channel_count,
@@ -262,6 +268,16 @@ impl crate::catalog::Entry for AudioConfig {
 		}
 		if self.channel_count == 0 {
 			return Err(crate::Error::Zero("numberOfChannels"));
+		}
+		if self.codec == AudioCodec::Pcm {
+			if self.description.is_some() {
+				return Err(crate::Error::InvalidCodec);
+			}
+			if let Some(bitrate) = self.bitrate
+				&& u128::from(bitrate) != u128::from(self.sample_rate) * u128::from(self.channel_count) * 32
+			{
+				return Err(crate::Error::InvalidCodec);
+			}
 		}
 		if let Some(layout) = &self.layout {
 			layout.check(self.channel_count)?;

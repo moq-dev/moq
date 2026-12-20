@@ -329,6 +329,23 @@ impl Mergeable for Traffic {
 			|| self.stale.bytes < prev.stale.bytes
 			|| self.stale.frames < prev.stale.frames
 			|| self.stale.groups < prev.stale.groups
+			|| self.dropped.bytes < prev.dropped.bytes
+			|| self.dropped.frames < prev.dropped.frames
+			|| self.dropped.groups < prev.dropped.groups
+			|| self
+				.lag
+				.buckets()
+				.iter()
+				.zip(prev.lag.buckets())
+				.any(|(now, prev)| now < prev)
+			|| self.timestamp_regressions < prev.timestamp_regressions
+			|| self.stalls < prev.stalls
+			|| self
+				.drift
+				.buckets()
+				.iter()
+				.zip(prev.drift.buckets())
+				.any(|(now, prev)| now < prev)
 	}
 }
 
@@ -342,6 +359,7 @@ impl Mergeable for Presence {
 	/// A departed relay's sessions are gone.
 	fn retire(mut self) -> Self {
 		close(self.sessions_started, &mut self.sessions_ended);
+		self.subscribers = Some(0);
 		self
 	}
 
@@ -373,6 +391,8 @@ impl Mergeable for Presence {
 			|| self.sessions_ended < prev.sessions_ended
 			|| self.sent_bytes < prev.sent_bytes
 			|| self.received_bytes < prev.received_bytes
+			// Lost to a node without it is no reset: the merged readout only stops knowing it.
+			|| matches!((self.transmitted_bytes, prev.transmitted_bytes), (Some(now), Some(before)) if now < before)
 			|| self.announces_peak < prev.announces_peak
 			|| self.subscriptions_peak < prev.subscriptions_peak
 			|| self.routes.regressed(&prev.routes)
@@ -796,7 +816,7 @@ struct SnapshotReader<F> {
 
 /// A bucket track a reader subscribed to from its node's listing.
 struct ListedTrack {
-	/// Kept even after the listing withdraws it, to order its snapshots.
+	/// Kept even after the listing withdraws it, to name what a retry subscribes again.
 	name: Arc<str>,
 	retry: Retry,
 }
@@ -831,8 +851,9 @@ struct Node<S: Shape> {
 	reader: Reader<S::Frame>,
 	/// The resolved broadcast's track listing, for a [`Shape::LISTED`] track.
 	listing: Option<Listing>,
-	/// The newest snapshot accepted from the last listed track read.
-	last_snapshot: Option<(Arc<str>, Timestamp)>,
+	/// The newest snapshot timestamp accepted from any of the node's reads,
+	/// kept across re-resolves, adoption, and folds so an older one never applies.
+	newest: Option<Timestamp>,
 	/// The announced path, relative to the announce cursor: what a re-resolve
 	/// after the reader ends requests again.
 	path: Path,
@@ -889,34 +910,27 @@ impl<S: Shape> Node<S> {
 		self.shape.observe(frame);
 	}
 
-	/// Accept a snapshot unless the same listed track already delivered a newer one.
+	/// Accept a snapshot unless the node already delivered a newer one.
 	///
-	/// The timestamp totally orders a stats track's snapshots: the producer
-	/// writes one frame per drain, drains are at least a millisecond apart, and
-	/// the timescale is milliseconds (see `produce.rs`).
+	/// The timestamp totally orders one producer process's snapshots: it writes
+	/// one frame per drain, drains are at least a millisecond apart, the
+	/// timescale is milliseconds, and its clock never moves back (see
+	/// `produce.rs`). A restart on a clock behind the watermark is ignored
+	/// until it catches up, which the adoption design accepts. A
+	/// re-resolve or retry can join a lagging relay behind the newest snapshot,
+	/// and an adopted identity can re-reach an older one; applying either would
+	/// fold its counters as a reset or a restart.
 	fn observe_snapshot(&mut self, frame: moq_json::Timed<S::Frame>, retired: &mut S::Merged) -> bool {
-		let listed = match &mut self.reader {
-			Reader::Active(reader) => reader.listed.as_mut(),
-			_ => None,
-		};
-		if let Some(listed) = listed {
-			match &mut self.last_snapshot {
-				Some((last_track, last)) if *last_track == listed.name => {
-					// A retry can join behind our last snapshot. Applying older
-					// counters would fold them as a reset.
-					if frame.at < *last {
-						return false;
-					}
-					// A replay of the last snapshot can restore live gauges, without re-arming a retry.
-					if frame.at > *last {
-						*last = frame.at;
-						listed.rearm();
-					}
-				}
-				last_snapshot => {
-					*last_snapshot = Some((listed.name.clone(), frame.at));
-					listed.rearm();
-				}
+		if self.newest.is_some_and(|newest| frame.at < newest) {
+			return false;
+		}
+		// A replay of the newest snapshot can restore live gauges, without re-arming a retry.
+		if self.newest.is_none_or(|newest| frame.at > newest) {
+			self.newest = Some(frame.at);
+			if let Reader::Active(reader) = &mut self.reader
+				&& let Some(listed) = &mut reader.listed
+			{
+				listed.rearm();
 			}
 		}
 		self.settle_adopted(&frame.value, retired);
@@ -944,7 +958,6 @@ impl<S: Shape> Node<S> {
 		}
 		self.shape.contribute(retired);
 		self.shape.clear();
-		self.last_snapshot = None;
 		true
 	}
 }
@@ -1157,7 +1170,7 @@ impl<S: Shape> Merged<S> {
 				entry.insert(Node {
 					reader: resolve(&self.origin, path, identity.clone()),
 					listing: None,
-					last_snapshot: None,
+					newest: None,
 					identity,
 					path: path.clone(),
 					shape: S::default(),
@@ -1935,7 +1948,7 @@ mod tests {
 		let mut node = Node {
 			reader: Reader::Waiting,
 			listing: Some(Listing { tracks, offered: None }),
-			last_snapshot: None,
+			newest: None,
 			path: Path::from_static(".stats/node/a"),
 			identity: "a".parse().unwrap(),
 			shape: Bucketed::default(),
@@ -2039,7 +2052,7 @@ mod tests {
 				}),
 			})),
 			listing: None,
-			last_snapshot: None,
+			newest: None,
 			path: Path::from_static(".stats/node/a"),
 			identity: "a".parse().unwrap(),
 			shape: Bucketed::default(),
@@ -2207,6 +2220,51 @@ mod tests {
 			}
 		}
 		assert_eq!(traffic.inner.nodes.len(), 3, "one entry per identity");
+	}
+
+	#[test]
+	fn viewer_lag_merges_and_detects_resets_per_counter() {
+		let old: Traffic =
+			serde_json::from_str(r#"{"lag":{"50ms":7,"inf":1},"dropped":{"bytes":12,"groups":1,"frames":2}}"#).unwrap();
+		let mut merged = old;
+		Traffic::merge(
+			&mut merged,
+			serde_json::from_str(r#"{"lag":{"50ms":3,"1s":4},"dropped":{"bytes":9,"frames":1,"groups":1}}"#).unwrap(),
+		);
+		assert_eq!(merged.lag.buckets(), &[10, 0, 0, 0, 4, 0, 0, 1]);
+		assert_eq!(
+			(merged.dropped.bytes, merged.dropped.frames, merged.dropped.groups),
+			(21, 3, 2)
+		);
+		assert!(!merged.regressed(&old));
+		for field in ["bytes", "groups", "frames"] {
+			let mut lower = serde_json::to_value(merged).unwrap();
+			lower["dropped"][field] = 0.into();
+			assert!(serde_json::from_value::<Traffic>(lower).unwrap().regressed(&old));
+		}
+		merged.lag = serde_json::from_str(r#"{"50ms":500}"#).unwrap();
+		assert!(merged.regressed(&old));
+	}
+
+	/// Nodes' timeliness counters merge bucket by bucket, and each is a counter a reset
+	/// shows in.
+	#[test]
+	fn timeliness_merges_and_regresses_like_every_counter() {
+		let traffic = |json: &str| serde_json::from_str::<Traffic>(json).expect("traffic");
+		let node = traffic(r#"{"drift":{"50ms":5,"inf":2},"timestamp_regressions":3,"stalls":1}"#);
+		let mut merged = node;
+		Traffic::merge(&mut merged, traffic(r#"{"drift":{"1s":4},"stalls":2}"#));
+		assert_eq!(merged.drift.buckets(), &[5, 0, 0, 0, 4, 0, 0, 2]);
+		assert_eq!((merged.timestamp_regressions, merged.stalls), (3, 3));
+
+		assert!(!node.regressed(&node));
+		for lower in [
+			r#"{"drift":{"50ms":4,"inf":2},"timestamp_regressions":3,"stalls":1}"#,
+			r#"{"drift":{"50ms":5,"inf":2},"timestamp_regressions":2,"stalls":1}"#,
+			r#"{"drift":{"50ms":5,"inf":2},"timestamp_regressions":3}"#,
+		] {
+			assert!(traffic(lower).regressed(&node), "{lower}");
+		}
 	}
 
 	#[test]
@@ -2997,6 +3055,7 @@ mod tests {
 			let mut presence = Presence::default();
 			presence.sessions_started = started;
 			presence.sessions_ended = ended;
+			presence.subscribers = Some(started - ended);
 			presence
 		};
 		let node = merged.nodes.get_mut(&key).expect("node");
@@ -3334,5 +3393,73 @@ mod tests {
 			expected.own.publisher.bytes = 13;
 			expected
 		});
+	}
+
+	/// An active read of an unlisted track, for observing snapshots by hand.
+	fn unlisted_reader<F: serde::de::DeserializeOwned>() -> Reader<F> {
+		let broadcast = broadcast::Producer::new(broadcast::Info::default());
+		let _track = broadcast.create_track(TOTALS_TRACK, timed()).unwrap();
+		let consumer = broadcast.consume().track(TOTALS_TRACK).unwrap();
+		Reader::Active(Box::new(SnapshotReader {
+			consumer: moq_json::snapshot::Consumer::new(consumer, Default::default()),
+			listed: None,
+		}))
+	}
+
+	fn totals_at(stamp: u64, bytes: u64) -> moq_json::Timed<TotalsFrame> {
+		let mut totals = Totals::default();
+		totals.publisher.bytes = bytes;
+		moq_json::Timed::new(
+			TotalsFrame::from([(String::new(), totals)]),
+			Timestamp::from_millis(stamp).unwrap(),
+		)
+	}
+
+	#[test]
+	fn a_lagging_snapshot_on_an_unlisted_track_is_dropped() {
+		// A re-resolve can land on a relay still behind the node's newest
+		// snapshot; its older counters must not fold as a reset.
+		let (mut merged, key) = hand_merged::<Totals>();
+		let node = merged.nodes.get_mut(&key).unwrap();
+		node.reader = unlisted_reader();
+		let mut retired = TotalsFrame::new();
+		assert!(node.observe_snapshot(totals_at(2, 120), &mut retired));
+		node.reader = unlisted_reader();
+		assert!(!node.observe_snapshot(totals_at(1, 100), &mut retired));
+		assert!(
+			node.observe_snapshot(totals_at(2, 120), &mut retired),
+			"a replay is observed"
+		);
+		assert_eq!(merged.merged()[""].publisher.bytes, 120);
+		assert!(retired.is_empty());
+	}
+
+	#[test]
+	fn an_adopted_identity_drops_snapshots_older_than_the_node_watermark() {
+		// A minted reconnect re-reaching an older snapshot of the same node must
+		// not look like a restart and fold its newer readout into `retired`.
+		let origin = produce_origin();
+		let path = Path::from_static(".stats/node/a");
+		let mut merged = Merged::<Keyed<Totals>>::new(origin.consume(), &Config::new(), "p".into());
+		let first = moq_net::fuzz::minted_identity();
+		merged.apply_announce(&moq_net::fuzz::announce(path.as_str(), 0), first.clone(), true);
+		let mut retired = TotalsFrame::new();
+		let node = merged.nodes.get_mut(&(path.clone(), first)).unwrap();
+		node.reader = unlisted_reader();
+		assert!(node.observe_snapshot(totals_at(5, 100), &mut retired));
+
+		let second = moq_net::fuzz::minted_identity();
+		merged.apply_announce(&moq_net::fuzz::announce(path.as_str(), 0), second.clone(), true);
+		let node = merged
+			.nodes
+			.get_mut(&(path, second))
+			.expect("the reconnect adopts the entry");
+		assert!(node.adopted);
+		node.reader = unlisted_reader();
+		assert!(!node.observe_snapshot(totals_at(3, 60), &mut retired));
+		assert!(node.adopted, "only an accepted snapshot settles the adoption");
+		assert!(node.observe_snapshot(totals_at(6, 110), &mut retired));
+		assert!(retired.is_empty(), "the same node did not restart");
+		assert_eq!(merged.merged()[""].publisher.bytes, 110);
 	}
 }

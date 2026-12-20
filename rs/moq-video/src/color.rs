@@ -134,7 +134,7 @@ impl Color {
 	/// BT.709 (1): SMPTE 170M and BT.2020 define the same curve under other
 	/// numbers, and 1 is the one every backend can emit. Backends name these
 	/// through their own APIs; tests check what they wrote against this.
-	#[cfg(test)]
+	#[cfg(any(test, all(target_os = "linux", feature = "vulkan-video")))]
 	pub(crate) fn code_points(self) -> CodePoints {
 		CodePoints {
 			primaries: match self.primaries {
@@ -205,7 +205,11 @@ impl Color {
 	/// applied on the way through. The offsets put chroma at 128 and, for limited
 	/// range, luma at 16; the scales fit the range (219/224 of 255 for limited,
 	/// all of it for full).
-	#[cfg(any(test, all(target_os = "linux", feature = "nvidia"), all(apple, feature = "render")))]
+	#[cfg(any(
+		test,
+		all(target_os = "linux", any(feature = "nvidia", feature = "vulkan-video")),
+		all(apple, feature = "render")
+	))]
 	pub(crate) fn coefficients(self) -> Coefficients {
 		let (kr, kb) = self.matrix.weights();
 		let kg = 1.0 - kr - kb;
@@ -242,7 +246,11 @@ impl Color {
 
 impl Matrix {
 	/// The luma weights (`kr`, `kb`) the matrix is derived from.
-	#[cfg(any(test, feature = "render", all(target_os = "linux", feature = "nvidia")))]
+	#[cfg(any(
+		test,
+		feature = "render",
+		all(target_os = "linux", any(feature = "nvidia", feature = "vulkan-video"))
+	))]
 	pub(crate) fn weights(self) -> (f32, f32) {
 		match self {
 			Matrix::Bt601 => (0.299, 0.114),
@@ -254,7 +262,11 @@ impl Matrix {
 
 /// The weights of one RGB to Y'CbCr conversion: each output sample is
 /// `[r, g, b, offset]` dotted with `(R, G, B, 1)`, all on the 0..255 scale.
-#[cfg(any(test, all(target_os = "linux", feature = "nvidia"), all(apple, feature = "render")))]
+#[cfg(any(
+	test,
+	all(target_os = "linux", any(feature = "nvidia", feature = "vulkan-video")),
+	all(apple, feature = "render")
+))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Coefficients {
 	pub y: [f32; 4],
@@ -262,7 +274,11 @@ pub(crate) struct Coefficients {
 	pub v: [f32; 4],
 }
 
-#[cfg(any(test, all(target_os = "linux", feature = "nvidia"), all(apple, feature = "render")))]
+#[cfg(any(
+	test,
+	all(target_os = "linux", any(feature = "nvidia", feature = "vulkan-video")),
+	all(apple, feature = "render")
+))]
 impl Coefficients {
 	/// One pixel through the matrix, rounded and clamped the way the kernels do
 	/// it. The CPU reference for a GPU conversion, and what the tests compare

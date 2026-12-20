@@ -34,8 +34,3 @@ Capture sets the catalog `rotation` from the sensor and display orientation,
 like browser capture, so a phone held in portrait plays upright.
 
 Mobile capture does not gate the next breaking cut.
-
-## Related
-
-- [iOS capture](/quest/m3/mobile-capture-ios.md) - the other half of mobile, which
-  reuses an existing backend rather than adding one

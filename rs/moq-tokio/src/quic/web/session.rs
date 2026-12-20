@@ -17,9 +17,15 @@ use web_transport_proto::{Frame, StreamUni, VarInt};
 use crate::quic::driver::send;
 use crate::quic::web::fan::Fan;
 use crate::quic::web::{
-	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Settings, recv::Stream as RecvStream,
+	CloseReason, ConnectRequest, ConnectResponse, Connected, Error, Recorded, Settings, recv::Stream as RecvStream,
 	send::Stream as SendStream,
 };
+
+/// `H3_REQUEST_CANCELLED`: the peer abandoned its request, here the CONNECT stream.
+const H3_REQUEST_CANCELLED: u64 = 0x010c;
+
+/// `H3_MESSAGE_ERROR`: a malformed HTTP/3 message, here a truncated or undecodable capsule.
+const H3_MESSAGE_ERROR: u64 = 0x010e;
 
 /// An established WebTransport session, acting like a full QUIC connection. See
 /// [`crate::quic::driver::connection::Connection`].
@@ -34,8 +40,7 @@ pub struct Session {
 	conn: crate::quic::driver::connection::Connection,
 	mode: Mode,
 
-	// Why the session closed: set once by a local close() or the background task
-	// when a remote CloseWebTransportSession capsule is received.
+	// Why the session closed: set once by a local close() or the CONNECT reader.
 	close: Arc<CloseReason>,
 }
 
@@ -135,7 +140,7 @@ impl Session {
 
 		// Run a background task to read capsules from the CONNECT recv stream.
 		let conn2 = this.conn.clone();
-		crate::runtime::detach(crate::panic::isolate(Self::run_recv(conn2, connect.recv, close)));
+		crate::runtime::Spawner::current().spawn(crate::panic::isolate(Self::run_recv(conn2, connect.recv, close)));
 
 		this
 	}
@@ -144,64 +149,69 @@ impl Session {
 	// then record the close error and tear down the connection.
 	async fn run_recv(
 		conn: crate::quic::driver::connection::Connection,
-		recv: crate::quic::driver::recv::Stream,
+		mut recv: crate::quic::driver::recv::Stream,
 		close: Arc<CloseReason>,
 	) {
-		let close_info = Self::read_capsules(&conn, recv).await;
-		let code = close_info.as_ref().map_or(0, |(c, _)| *c);
-
-		let http3_code: crate::quic::driver::VarInt = web_transport_proto::error_to_http3(code).try_into().unwrap();
-
-		// Try to record the remote close error. If close() already set
-		// the error, it owns the connection teardown, so we bail out.
-		match close_info {
-			Some((code, reason)) => {
-				let err = Error::Closed(code, reason.clone());
-				if !close.set(err) {
-					return;
-				}
-				conn.close(http3_code, &reason);
+		let read = Self::read_capsules(&mut recv).await;
+		// The capsule reader can lose the QUIC error when it reports a failed read.
+		// Record the connection's reason to wake streams waiting after WT_SESSION_GONE.
+		if !matches!(read, Ok(Some(_)))
+			&& let Some(reason) = conn.close_reason()
+		{
+			if let Err(err) = read {
+				tracing::debug!(?err, %reason, "CONNECT stream ended with the connection");
 			}
-			None => {
-				let err = crate::quic::driver::connection::Error::LocallyClosed {
-					code: http3_code,
-					reason: String::new(),
-				};
-				if !close.set(err.into()) {
-					return;
+			close.set(Recorded::Connection(close.map(reason.into())));
+			return;
+		}
+		let (http3_code, reason) = match read {
+			Ok(Some((code, reason))) => (web_transport_proto::error_to_http3(code), reason),
+			// A FIN without a capsule is a clean close with code 0.
+			Ok(None) => (web_transport_proto::error_to_http3(0), String::new()),
+			// The capsule reader hides a reset behind its own error, so ask the stream.
+			Err(err) => match recv.reset_code().map(|code| code.into_inner()) {
+				// A cancelled request is a clean close, which deployed peers expect as code 0.
+				Some(H3_REQUEST_CANCELLED) => (web_transport_proto::error_to_http3(0), String::new()),
+				Some(code) => {
+					tracing::debug!(code, "CONNECT stream reset");
+					(code, String::new())
 				}
-				conn.close(http3_code, "");
-			}
+				None => {
+					tracing::warn!(?err, "failed to read capsule");
+					(H3_MESSAGE_ERROR, "malformed capsule".to_string())
+				}
+			},
 		};
+		let err = match web_transport_proto::error_from_http3(http3_code) {
+			Some(code) => Error::Closed(code, reason.clone()),
+			None => Error::Http3 {
+				code: http3_code,
+				reason: reason.clone(),
+			},
+		};
+		// A local session close that already recorded its reason owns the teardown.
+		if close.set(Recorded::Peer(err)) {
+			conn.close(http3_code.try_into().unwrap(), &reason);
+		}
 	}
 
 	// Keep reading capsules from the CONNECT recv stream until it's closed.
 	// Returns Some((code, reason)) if a CloseWebTransportSession capsule was received,
 	// or None if the stream closed without a capsule.
 	async fn read_capsules(
-		conn: &crate::quic::driver::connection::Connection,
-		recv: crate::quic::driver::recv::Stream,
-	) -> Option<(u32, String)> {
+		recv: &mut crate::quic::driver::recv::Stream,
+	) -> Result<Option<(u32, String)>, web_transport_proto::CapsuleError> {
 		let mut reader = web_transport_proto::Http3CapsuleReader::new(recv);
 		loop {
-			match reader.read().await {
-				Ok(Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason })) => {
-					return Some((code, reason));
+			match reader.read().await? {
+				Some(web_transport_proto::Capsule::CloseWebTransportSession { code, reason }) => {
+					return Ok(Some((code, reason)));
 				}
-				Ok(Some(web_transport_proto::Capsule::Grease { .. })) => {}
-				Ok(Some(web_transport_proto::Capsule::Unknown { typ, payload })) => {
+				Some(web_transport_proto::Capsule::Grease { .. }) => {}
+				Some(web_transport_proto::Capsule::Unknown { typ, payload }) => {
 					tracing::debug!(%typ, size = payload.len(), "unknown capsule");
 				}
-				Ok(None) => return None,
-				// The capsule reader reports a lost stream as `UnexpectedEnd`, so ask the
-				// connection: a read cut short by its close is the ordinary teardown.
-				Err(e) => {
-					match conn.close_reason() {
-						Some(reason) => tracing::debug!(?e, %reason, "CONNECT stream ended with the connection"),
-						None => tracing::warn!(?e, "failed to read capsule"),
-					}
-					return None;
-				}
+				None => return Ok(None),
 			}
 		}
 	}
@@ -353,7 +363,9 @@ impl Session {
 	/// under live streams (<https://issues.chromium.org/issues/589817008>). Then a
 	/// `CloseWebTransportSession` capsule is written on the CONNECT stream before the QUIC
 	/// connection is closed, so browser clients receive the close code and reason via
-	/// `WebTransport.closed`.
+	/// `WebTransport.closed`. Writing the capsule, its acknowledgement, and the peer's own close
+	/// share one more `max(3 RTT, 100 ms)` deadline, so a peer withholding flow-control credit or
+	/// acknowledgements cannot hold the connection open; it then sees a plain connection close.
 	///
 	/// The capsule write and connection close happen asynchronously in a spawned task
 	/// that keeps the session alive until then, so the caller may drop it right away.
@@ -363,7 +375,7 @@ impl Session {
 		// First close wins: a no-op if the connection already closed, the background
 		// task recorded a remote close, or close() was already called.
 		if let Some(err) = self.conn.close_reason() {
-			self.close.set(self.map_error(err));
+			self.close.set(Recorded::Connection(self.map_error(err)));
 			return;
 		}
 		if self.web().is_none() {
@@ -371,7 +383,7 @@ impl Session {
 			// including an endpoint close it has yet to take, so record the one it took.
 			self.conn.close(code.into(), reason);
 			if let Some(err) = self.conn.close_reason() {
-				self.close.set(self.map_error(err));
+				self.close.set(Recorded::Connection(self.map_error(err)));
 			}
 			return;
 		}
@@ -379,7 +391,7 @@ impl Session {
 			code: code.into(),
 			reason: reason.to_string(),
 		});
-		if !self.close.set(err) {
+		if !self.close.set(Recorded::Connection(err)) {
 			return;
 		}
 
@@ -400,7 +412,7 @@ impl Session {
 				// control and QPACK streams before the capsule is delivered, which a
 				// browser treats as a connection error, losing the code and reason.
 				let session = self.clone();
-				crate::runtime::detach(crate::panic::isolate(async move {
+				crate::runtime::Spawner::current().spawn(crate::panic::isolate(async move {
 					session.close_with_capsule(send, capsule, code, timeout, critical).await;
 				}));
 			}
@@ -411,7 +423,7 @@ impl Session {
 	/// the peer its teardown grace.
 	async fn close_with_capsule(
 		&self,
-		mut send: crate::quic::driver::send::Stream,
+		send: crate::quic::driver::send::Stream,
 		capsule: web_transport_proto::Capsule,
 		code: u32,
 		timeout: std::time::Duration,
@@ -454,43 +466,50 @@ impl Session {
 		len.encode(&mut frame);
 		frame.extend_from_slice(&capsule_bytes);
 
-		// Write the DATA frame to the CONNECT send stream.
-		if let Err(e) = send.write_all(&frame[..]).await {
-			tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
-			self.conn.close(http3_code, "");
-			return;
-		}
+		// One deadline bounds the write, the FIN's ACK, and the peer's close together: the write
+		// needs the peer's flow-control credit and the ACK its cooperation, so a peer withholding
+		// either would otherwise hold the connection open until the endpoint closes.
+		let deliver = async {
+			// Write the DATA frame to the CONNECT send stream.
+			let send = match send.finish_with(&frame[..]).await {
+				Ok(send) => send,
+				Err(e) => {
+					tracing::warn!(?e, "failed to write CloseWebTransportSession capsule");
+					return;
+				}
+			};
 
-		// FIN the send stream so the peer knows no more capsules are coming.
-		let send = send.finish();
-
-		// A queued write is not delivery: tearing down QUIC before the DATA and FIN
-		// are acknowledged can discard the capsule during loss recovery. Transport
-		// failure (including endpoint shutdown) also completes this wait.
-		match send.await {
-			Ok(None) => {}
-			Ok(Some(code)) => {
-				tracing::debug!(?code, "peer stopped the CONNECT stream during close");
-				self.conn.close(http3_code, "");
-				return;
+			// A queued write is not delivery: tearing down QUIC before the DATA and FIN
+			// are acknowledged can discard the capsule during loss recovery. Transport
+			// failure (including endpoint shutdown) also completes this wait.
+			match send.await {
+				Ok(None) => {}
+				Ok(Some(code)) => {
+					tracing::debug!(?code, "peer stopped the CONNECT stream during close");
+					return;
+				}
+				Err(e) => {
+					tracing::debug!(?e, "connection ended before the close capsule was acknowledged");
+					return;
+				}
 			}
-			Err(e) => {
-				tracing::debug!(?e, "connection ended before the close capsule was acknowledged");
-				return;
-			}
-		}
 
-		// Wait for the peer to close the CONNECT stream after receiving the capsule.
-		if kio::clock::timeout(timeout, self.conn.closed()).await.is_err() {
-			tracing::debug!("timeout waiting for peer to close; force-closing connection");
-			self.conn.close(http3_code, "");
+			// Wait for the peer to close the connection after receiving the capsule.
+			self.conn.closed().await;
+		};
+		if kio::clock::timeout(timeout, deliver).await.is_err() {
+			tracing::debug!("close deadline passed; force-closing connection");
 		}
+		// The first close stands, so this is a no-op once the connection already ended.
+		self.conn.close(http3_code, "");
 	}
 
 	/// Return why the session was closed, or None if it's not closed. See
 	/// [`crate::quic::driver::connection::Connection::close_reason`].
 	pub fn close_reason(&self) -> Option<Error> {
-		self.conn.close_reason().map(|e| self.map_error(e))
+		self.close
+			.peer()
+			.or_else(|| self.conn.close_reason().map(|e| self.map_error(e)))
 	}
 
 	/// Report an error caused by the connection closing as the session's close reason.
@@ -562,10 +581,17 @@ impl Session {
 	/// [`Error::Closed`] with the code and reason from the capsule.
 	///
 	/// After [`close()`](Self::close), this waits for the `CloseWebTransportSession` capsule
-	/// to be delivered and then for the QUIC connection to send its own close. Use
+	/// to be delivered, for at most `max(3 RTT, 100 ms)` beyond the stream quiesce, and then for
+	/// the QUIC connection to send its own close, so resolving does not prove the peer saw the
+	/// capsule. Use
 	/// [`close_reason()`](Self::close_reason) for a non-blocking check.
 	#[kio::wrapper]
 	pub fn poll_closed(&self, waiter: &Waiter) -> Poll<Error> {
+		// run_recv wakes streams waiting on WT_SESSION_GONE before closing QUIC.
+		// The ensuing QUIC close wakes anyone already parked here.
+		if let Some(err) = self.close.peer() {
+			return Poll::Ready(err);
+		}
 		self.conn.poll_closed(waiter).map(|e| self.map_error(e))
 	}
 
@@ -707,9 +733,10 @@ struct SessionAccept {
 	close: Arc<CloseReason>,
 
 	// We also need to keep a reference to the qpack streams if the endpoint (incorrectly) creates
-	// them. Again, this is just so they don't get closed until we drop the session.
-	qpack_encoder: Option<crate::quic::driver::recv::Stream>,
-	qpack_decoder: Option<crate::quic::driver::recv::Stream>,
+	// them. Again, this is just so they don't get closed until we drop the session. Boxed, so
+	// a session whose peer opens neither keeps no room for them.
+	qpack_encoder: Option<Box<crate::quic::driver::recv::Stream>>,
+	qpack_decoder: Option<Box<crate::quic::driver::recv::Stream>>,
 
 	conn: crate::quic::driver::connection::Connection,
 	uni_park: kio::Park,
@@ -800,7 +827,7 @@ impl SessionAccept {
 		loop {
 			// Accept any new streams.
 			if self.uni_end.is_none()
-				&& let Poll::Ready(res) = self.conn.poll_accept_uni(self.uni_park.hold(cx))
+				&& let Poll::Ready(res) = self.uni_park.poll(cx, |waiter| self.conn.poll_accept_uni(waiter))
 			{
 				// Start decoding the header and add the future to the list of pending streams.
 				match res {
@@ -835,10 +862,10 @@ impl SessionAccept {
 					log_header_error(Error::UnknownSession, "unidirectional");
 				}
 				StreamUni::QPACK_DECODER => {
-					self.qpack_decoder = Some(recv);
+					self.qpack_decoder = Some(Box::new(recv));
 				}
 				StreamUni::QPACK_ENCODER => {
-					self.qpack_encoder = Some(recv);
+					self.qpack_encoder = Some(Box::new(recv));
 				}
 				_ => {
 					// ignore unknown streams
@@ -863,7 +890,7 @@ impl SessionAccept {
 		loop {
 			// Accept any new streams.
 			if self.bi_end.is_none()
-				&& let Poll::Ready(res) = self.conn.poll_accept_bi(self.bi_park.hold(cx))
+				&& let Poll::Ready(res) = self.bi_park.poll(cx, |waiter| self.conn.poll_accept_bi(waiter))
 			{
 				// Start decoding the header and add the future to the list of pending streams.
 				match res {
@@ -1120,6 +1147,9 @@ impl moq_net::transport::poll::Session for Session {
 	fn receive_window(&self) -> Option<moq_net::transport::ReceiveWindow> {
 		Some(self.conn.receive_window())
 	}
+	fn peer_acks(&self) -> bool {
+		true
+	}
 	/// Only raw QUIC: a browser's WebTransport API may discard a reset stream's prefix unread
 	/// even when its QUIC stack negotiated RESET_STREAM_AT, and nothing here tells a browser apart.
 	fn reliable_reset(&self) -> bool {
@@ -1147,1073 +1177,4 @@ impl moq_net::transport::poll::Session for Session {
 }
 
 #[cfg(test)]
-mod tests {
-	use std::{
-		io::{self, IoSliceMut},
-		net::{Ipv4Addr, SocketAddr},
-		sync::{
-			Arc,
-			atomic::{AtomicBool, Ordering},
-		},
-	};
-
-	use rcgen::CertifiedKey;
-	use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-
-	use super::*;
-
-	const SESSION: VarInt = VarInt::from_u32(0);
-
-	#[derive(Debug, Default)]
-	struct Gate {
-		blocked: AtomicBool,
-		attempted: tokio::sync::Notify,
-		wakers: Mutex<Vec<Waker>>,
-	}
-
-	#[derive(Debug)]
-	struct Socket {
-		inner: Box<dyn crate::quic::driver::endpoint::AsyncUdpSocket>,
-		gate: Arc<Gate>,
-	}
-
-	impl crate::quic::driver::endpoint::AsyncUdpSocket for Socket {
-		fn poll_recv(
-			&self,
-			cx: &mut Context<'_>,
-			bufs: &mut [IoSliceMut<'_>],
-			meta: &mut [kuic_sock::udp::RecvMeta],
-		) -> Poll<io::Result<usize>> {
-			self.inner.poll_recv(cx, bufs, meta)
-		}
-
-		fn try_send(&self, transmit: &kuic_sock::udp::Transmit<'_>) -> io::Result<()> {
-			if self.gate.blocked.load(Ordering::SeqCst) {
-				self.gate.attempted.notify_one();
-				return Err(io::ErrorKind::WouldBlock.into());
-			}
-			self.inner.try_send(transmit)
-		}
-
-		fn poll_writable(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-			let mut wakers = self.gate.wakers.lock().unwrap();
-			if self.gate.blocked.load(Ordering::SeqCst) {
-				if !wakers.iter().any(|waker| waker.will_wake(cx.waker())) {
-					wakers.push(cx.waker().clone());
-				}
-				return Poll::Pending;
-			}
-			drop(wakers);
-			self.inner.poll_writable(cx)
-		}
-
-		fn local_addr(&self) -> io::Result<SocketAddr> {
-			self.inner.local_addr()
-		}
-	}
-
-	/// A connected client and server QUIC connection, plus the endpoints that drive them.
-	async fn pair() -> (
-		crate::quic::driver::connection::Connection,
-		crate::quic::driver::connection::Connection,
-		[crate::quic::driver::endpoint::Endpoint; 2],
-	) {
-		let (client, server, endpoints, _) = gated_pair().await;
-		(client, server, endpoints)
-	}
-
-	#[tokio::test]
-	#[tracing_test::traced_test]
-	async fn connect_credentials_stay_out_of_traces() {
-		let (client, server, _endpoints) = pair().await;
-		let url: url::Url = "https://localhost/room?jwt=url-credential".parse().unwrap();
-		let mut request = ConnectRequest::new(url);
-		request
-			.headers
-			.append(http::header::AUTHORIZATION, "Bearer header-credential".parse().unwrap());
-		request
-			.headers
-			.append(http::header::COOKIE, "session=cookie-credential".parse().unwrap());
-		let accept = async {
-			let request = crate::quic::web::Connecting::accept(&server).await.unwrap();
-			assert_eq!(request.headers[http::header::COOKIE], "session=cookie-credential");
-			request.respond(http::StatusCode::OK).await.unwrap()
-		};
-		let (client, server) = tokio::join!(Connected::open(&client, request), accept);
-		assert_eq!(client.unwrap().request.url, server.request.url);
-		assert!(logs_contain("sending CONNECT request"));
-		assert!(logs_contain("received CONNECT request"));
-		for secret in ["url-credential", "header-credential", "cookie-credential"] {
-			assert!(!logs_contain(secret));
-		}
-	}
-
-	async fn gated_pair() -> (
-		crate::quic::driver::connection::Connection,
-		crate::quic::driver::connection::Connection,
-		[crate::quic::driver::endpoint::Endpoint; 2],
-		Arc<Gate>,
-	) {
-		gated_pair_with_transport(Default::default(), Default::default()).await
-	}
-
-	async fn gated_pair_with_transport(
-		server_transport: crate::quic::driver::transport::Config,
-		client_transport: crate::quic::driver::transport::Config,
-	) -> (
-		crate::quic::driver::connection::Connection,
-		crate::quic::driver::connection::Connection,
-		[crate::quic::driver::endpoint::Endpoint; 2],
-		Arc<Gate>,
-	) {
-		crate::crypto::install_default();
-
-		let CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
-			let mut params = rcgen::CertificateParams::new(vec!["localhost".into()])?;
-			params.serial_number = Some(1u64.into());
-			let cert = params.self_signed(&signing_key)?;
-			Ok(rcgen::CertifiedKey { cert, signing_key })
-		})()
-		.unwrap();
-		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
-
-		let mut server_config =
-			crate::quic::driver::server::Config::with_single_cert(vec![cert.der().clone()], key).unwrap();
-		server_config.transport = server_transport;
-		let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-		let gate = Arc::new(Gate::default());
-		let socket = Socket {
-			inner: crate::quic::driver::wrap_udp_socket(udp).unwrap(),
-			gate: gate.clone(),
-		};
-		let socket: Box<dyn crate::quic::driver::endpoint::AsyncUdpSocket> = Box::new(socket);
-		let server = crate::quic::driver::endpoint::Endpoint::new(
-			crate::quic::driver::endpoint::Config::default().with_server(server_config),
-			socket,
-		)
-		.unwrap();
-
-		let mut roots = rustls::RootCertStore::empty();
-		roots.add(cert.der().clone()).unwrap();
-		let mut client_config = crate::quic::driver::client::Config::with_root_certificates(Arc::new(roots)).unwrap();
-		client_config.transport = client_transport;
-		let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-		let client = crate::quic::driver::endpoint::Endpoint::new(Default::default(), udp).unwrap();
-
-		let connecting = client
-			.connect(&client_config, server.local_addr(), "localhost")
-			.unwrap();
-		let accept = async { server.accept().await.unwrap().accept().unwrap().await.unwrap() };
-		let (client_conn, server_conn) = tokio::join!(async { connecting.await.unwrap() }, accept);
-
-		(client_conn, server_conn, [client, server], gate)
-	}
-
-	/// Rejecting a CONNECT cannot accidentally advertise success or an interim response.
-	#[tokio::test]
-	async fn a_rejection_refuses_non_error_statuses() {
-		use futures::FutureExt;
-		// 600 is a valid HTTP status, but no error.
-		for status in [100, 200, 204, 302, 600] {
-			let (client, server, _endpoints) = pair().await;
-			let (client, ()) = tokio::join!(
-				Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
-				async {
-					let request = crate::quic::web::Request::accept(server).await.unwrap();
-					let code = http::StatusCode::from_u16(status).unwrap();
-					assert!(matches!(request.reject(code).now_or_never(),
-						Some(Err(crate::quic::web::Error::Handshake(crate::quic::web::HandshakeError::Status(actual)))) if actual == status));
-				},
-			);
-			assert!(client.is_err());
-		}
-	}
-
-	/// A rejection carries its headers, so a server can tell the client when to retry.
-	#[tokio::test]
-	async fn a_rejection_carries_its_headers() {
-		let (client, server, _endpoints) = pair().await;
-		let reject = async {
-			let request = crate::quic::web::Request::accept(server).await.unwrap();
-			let mut response = ConnectResponse::new(http::StatusCode::SERVICE_UNAVAILABLE);
-			response.headers.insert(http::header::RETRY_AFTER, "5".parse().unwrap());
-			request.reject(response).await.unwrap();
-		};
-		// The client's own handshake stops at the status, so read the raw response.
-		let connect = async {
-			let _settings = Settings::connect(&client).await.unwrap();
-			let (mut send, mut recv) = client.open_bi(Default::default()).await.unwrap();
-			let url = url::Url::parse("https://localhost/").unwrap();
-			ConnectRequest::new(url).to_proto().write(&mut send).await.unwrap();
-			web_transport_proto::ConnectResponse::read(&mut recv).await.unwrap()
-		};
-		let ((), response) = tokio::join!(reject, connect);
-		assert_eq!(response.status, http::StatusCode::SERVICE_UNAVAILABLE);
-		assert_eq!(response.headers[http::header::RETRY_AFTER], "5");
-	}
-
-	/// A rejection cancelled while it waits for the client's acknowledgement still closes.
-	#[tokio::test]
-	async fn a_cancelled_rejection_still_closes() {
-		let (client, server, _endpoints, gate) = gated_pair().await;
-		// The caller may hold the connection past the rejection, so no last-handle close can help.
-		let conn = server.clone();
-		let reject = async {
-			let request = crate::quic::web::Request::accept(server).await.unwrap();
-			// The response cannot leave, so the rejection waits out its grace period.
-			gate.blocked.store(true, Ordering::SeqCst);
-			let mut reject = Box::pin(request.reject(http::StatusCode::SERVICE_UNAVAILABLE));
-			assert!(futures::poll!(&mut reject).is_pending());
-			drop(reject);
-			let reason = conn.close_reason();
-			assert!(
-				matches!(
-					reason,
-					Some(crate::quic::driver::connection::Error::LocallyClosed { .. })
-				),
-				"cancelling the rejection left it open: {reason:?}"
-			);
-			gate.blocked.store(false, Ordering::SeqCst);
-			for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
-				waker.wake();
-			}
-		};
-		// The close discards the unsent response, so the client's handshake just ends.
-		let (client, ()) = tokio::join!(
-			Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
-			reject,
-		);
-		assert!(client.is_err());
-	}
-
-	/// An empty FIN needs no read; payload remains readable before the close watch ends.
-	#[tokio::test]
-	async fn clean_fin_ends_close_watch() {
-		for framed in [false, true] {
-			for payload in [Bytes::new(), Bytes::from(vec![0xa5; 64 * 1024 + 1])] {
-				let (client, server, _endpoints) = pair().await;
-				let (client, server) = if framed {
-					let (client, server) = tokio::join!(
-						Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
-						async { crate::quic::web::Request::accept(server).await.unwrap().ok().await },
-					);
-					(client.unwrap(), server.unwrap())
-				} else {
-					(Session::raw(client), Session::raw(server))
-				};
-				let mut send = client.open_uni(Default::default()).await.unwrap();
-				send.write_all(payload.clone()).await.unwrap();
-				let finished = send.finish();
-				let mut recv = server.accept_uni().await.unwrap();
-				if !payload.is_empty() {
-					assert_eq!(recv.read_to_end(payload.len()).await.unwrap(), payload);
-				}
-				// The FIN is acknowledged, so checking close needs no timing assumption.
-				assert!(finished.await.unwrap().is_none());
-				assert!(matches!(recv.poll_closed(&Waiter::noop()), Poll::Ready(Ok(()))));
-				assert!(recv.read_chunk(1).await.unwrap().is_none());
-			}
-		}
-	}
-
-	/// Both a WebTransport session over `client`/`server`, or both raw QUIC.
-	async fn sessions(
-		framed: bool,
-		client: crate::quic::driver::connection::Connection,
-		server: crate::quic::driver::connection::Connection,
-	) -> (Session, Session) {
-		if !framed {
-			return (Session::raw(client), Session::raw(server));
-		}
-		let (client, server) = tokio::join!(
-			Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server).await.unwrap().ok().await },
-		);
-		(client.unwrap(), server.unwrap())
-	}
-
-	/// Both ends advertise RESET_STREAM_AT, so a raw QUIC reset keeps its prefix for the peer's
-	/// reader, which lets a lite-07 publisher account for a reset group by its header alone.
-	/// WebTransport never claims it, since a browser's API may drop that prefix anyway.
-	#[tokio::test]
-	async fn only_raw_quic_resets_are_reliable() {
-		use moq_net::transport::poll::Session as _;
-
-		for framed in [false, true] {
-			let (client, server, _endpoints) = pair().await;
-			let (client, server) = sessions(framed, client, server).await;
-			assert_eq!(client.reliable_reset(), !framed, "framed: {framed}");
-			assert_eq!(server.reliable_reset(), !framed, "framed: {framed}");
-		}
-	}
-
-	/// Out of connection flow control, an open still returns its stream at once and the
-	/// stream's header waits for room with its data, so an open waits only for stream credit.
-	#[tokio::test]
-	async fn an_open_waits_only_for_stream_credit() {
-		use moq_net::transport::poll::SendStream as _;
-
-		for framed in [false, true] {
-			let mut server_transport = crate::quic::driver::transport::Config::default();
-			server_transport.limits.receive_window = std::num::NonZeroU64::new(16 * 1024);
-			let (client, server, _endpoints, _gate) =
-				gated_pair_with_transport(server_transport, Default::default()).await;
-			let (client, server) = sessions(framed, client, server).await;
-
-			// The server reads nothing yet, so the connection's window stays spent.
-			let payload = Bytes::from(vec![0xa5; 64 * 1024]);
-			let mut rest = payload.clone();
-			let mut first = client.open_uni(Default::default()).await.unwrap();
-			while matches!(first.poll_write_buf(&Waiter::noop(), &mut rest), Poll::Ready(Ok(_))) {}
-			assert!(rest.has_remaining(), "framed: {framed}");
-			let Poll::Ready(Ok(mut second)) = client.poll_open_uni(&Waiter::noop(), Default::default()) else {
-				panic!("framed: {framed}: the open waited on more than stream credit");
-			};
-			// A stream finished before its header fits could never deliver its FIN.
-			let Poll::Ready(Ok(mut empty)) = client.poll_open_uni(&Waiter::noop(), Default::default()) else {
-				panic!("framed: {framed}: the open waited on more than stream credit");
-			};
-			if framed {
-				assert!(matches!(
-					moq_net::transport::poll::SendStream::finish(&mut empty),
-					Err(crate::quic::web::send::Error::Unsent)
-				));
-				assert!(matches!(
-					empty.poll_closed(&Waiter::noop()),
-					Poll::Ready(Err(crate::quic::web::send::Error::Unsent))
-				));
-			}
-			drop(empty);
-
-			let send = async {
-				first.write_all(rest).await.unwrap();
-				second.write_all(&b"second"[..]).await.unwrap();
-				(first.finish(), second.finish())
-			};
-			let recv = async {
-				let mut read = Vec::new();
-				for _ in 0..2 {
-					let mut recv = server.accept_uni().await.unwrap();
-					read.push(recv.read_to_end(payload.len()).await.unwrap());
-				}
-				read.sort_by_key(Vec::len);
-				read
-			};
-			let (finished, read) = tokio::join!(send, recv);
-			assert_eq!(read, [b"second".to_vec(), payload.to_vec()], "framed: {framed}");
-			drop(finished);
-		}
-	}
-
-	/// An offset past the payload resolves once the peer acknowledges it, header and all, and the
-	/// acknowledgment alone wakes a waiter on a stream still open, with no FIN or further write.
-	/// A reset drops the handle to the stream but keeps that answer, whether it cut an open
-	/// stream or followed an acknowledged FIN, while bytes it cut before their acknowledgment
-	/// fail.
-	#[tokio::test]
-	async fn an_offset_stays_acknowledged_through_a_reset() {
-		use moq_net::transport::poll::SendStream;
-
-		for (framed, finish) in [false, true]
-			.into_iter()
-			.flat_map(|framed| [(framed, false), (framed, true)])
-		{
-			let (client, server, _endpoints) = pair().await;
-			let (client, server) = sessions(framed, client, server).await;
-			let mut send = client.open_uni(Default::default()).await.unwrap();
-			send.write_all(&b"payload"[..]).await.unwrap();
-			let payload = SendStream::offset(&send);
-			let recv = async {
-				let mut recv = server.accept_uni().await.unwrap();
-				let mut read = Vec::new();
-				while read.len() < 7 {
-					read.extend_from_slice(&recv.read_chunk(usize::MAX).await.unwrap().unwrap());
-				}
-				(recv, read)
-			};
-			let (acked, (recv, read)) = tokio::join!(kio::wait(|waiter| send.poll_acked(waiter, &payload)), recv);
-			assert_eq!(read, b"payload", "framed: {framed}");
-			assert!(matches!(acked, Ok(())), "framed: {framed}: {acked:?}");
-
-			// The driver runs on this thread, so nothing acknowledges this before the reset.
-			let cut = match finish {
-				true => {
-					SendStream::finish(&mut send).unwrap();
-					let (closed, ()) =
-						tokio::join!(kio::wait(|waiter| SendStream::poll_closed(&send, waiter)), async {
-							let mut recv = recv;
-							assert!(recv.read_chunk(usize::MAX).await.unwrap().is_none(), "framed: {framed}");
-						});
-					closed.unwrap();
-					None
-				}
-				false => {
-					let written = SendStream::poll_write(&mut send, &Waiter::noop(), b"more");
-					assert!(matches!(written, Poll::Ready(Ok(4))), "framed: {framed}");
-					Some(SendStream::offset(&send))
-				}
-			};
-			let end = SendStream::offset(&send);
-
-			SendStream::reset(&mut send, 1);
-			let acked = |offset| SendStream::poll_acked(&send, &Waiter::noop(), offset);
-			assert!(
-				matches!(acked(&payload), Poll::Ready(Ok(()))),
-				"framed: {framed}, finished: {finish}: the reset forgot it"
-			);
-			assert_eq!(SendStream::offset(&send), end, "framed: {framed}, finished: {finish}");
-			if let Some(cut) = cut {
-				assert!(
-					matches!(acked(&cut), Poll::Ready(Err(_))),
-					"framed: {framed}: the reset cut it"
-				);
-			}
-		}
-	}
-
-	/// A peer that stops the stream after acknowledging its payload leaves that payload
-	/// acknowledged: the stop fails only the bytes it had not.
-	#[tokio::test]
-	async fn an_offset_stays_acknowledged_through_a_stop() {
-		use moq_net::transport::poll::SendStream;
-
-		for framed in [false, true] {
-			let (client, server, _endpoints) = pair().await;
-			let (client, server) = sessions(framed, client, server).await;
-			let mut send = client.open_uni(Default::default()).await.unwrap();
-			send.write_all(&b"payload"[..]).await.unwrap();
-			let payload = SendStream::offset(&send);
-			let recv = async {
-				let mut recv = server.accept_uni().await.unwrap();
-				let mut read = Vec::new();
-				while read.len() < 7 {
-					read.extend_from_slice(&recv.read_chunk(usize::MAX).await.unwrap().unwrap());
-				}
-				recv
-			};
-			let (acked, recv) = tokio::join!(kio::wait(|waiter| send.poll_acked(waiter, &payload)), recv);
-			assert!(matches!(acked, Ok(())), "framed: {framed}: {acked:?}");
-
-			recv.stop(3);
-			let stopped = kio::wait(|waiter| SendStream::poll_closed(&send, waiter)).await;
-			assert!(
-				matches!(stopped, Err(crate::quic::web::send::Error::Stopped(3))),
-				"framed: {framed}: {stopped:?}"
-			);
-			let acked = SendStream::poll_acked(&send, &Waiter::noop(), &payload);
-			assert!(
-				matches!(acked, Poll::Ready(Ok(()))),
-				"framed: {framed}: the stop forgot it: {acked:?}"
-			);
-		}
-	}
-
-	/// Once a read met the peer's reset, the close watch keeps reporting it rather than a clean end.
-	#[tokio::test]
-	async fn a_read_reset_stays_reset_for_the_close_watch() {
-		for framed in [false, true] {
-			let (client, server, _endpoints) = pair().await;
-			let (client, server) = sessions(framed, client, server).await;
-			let mut send = client.open_uni(Default::default()).await.unwrap();
-			send.write_all(&b"partial"[..]).await.unwrap();
-			let mut recv = server.accept_uni().await.unwrap();
-			send.reset(7);
-			loop {
-				match recv.read_chunk(usize::MAX).await {
-					Ok(Some(_)) => continue,
-					Err(crate::quic::web::recv::Error::Reset(7)) => break,
-					other => panic!("expected the reset, got {other:?}"),
-				}
-			}
-			for _ in 0..2 {
-				assert!(matches!(
-					recv.closed().await,
-					Err(crate::quic::web::recv::Error::Reset(7))
-				));
-			}
-		}
-	}
-
-	/// Leased bytes handed back unread hold the close watch off, rather than being discarded
-	/// behind a clean end; once read through a lease, the stream ends.
-	#[tokio::test]
-	async fn an_unread_lease_holds_the_close_watch_off() {
-		for framed in [false, true] {
-			let (client, server, _endpoints) = pair().await;
-			let (client, server) = sessions(framed, client, server).await;
-			let mut send = client.open_uni(Default::default()).await.unwrap();
-			send.write_all(&b"leased"[..]).await.unwrap();
-			let finished = send.finish();
-			let mut recv = server.accept_uni().await.unwrap();
-			// The FIN is acknowledged, so it has arrived and only the lease holds the end off.
-			assert!(finished.await.unwrap().is_none());
-
-			let waiter = Waiter::noop();
-			let Poll::Ready(lease) = recv.poll_lease(&waiter, 6) else {
-				panic!("acknowledged bytes are leasable");
-			};
-			let lease = lease.unwrap();
-			assert!(lease.is_fin());
-			drop(lease);
-			assert!(recv.poll_closed(&Waiter::noop()).is_pending());
-
-			let Poll::Ready(lease) = recv.poll_lease(&waiter, 6) else {
-				panic!("restored bytes are leasable");
-			};
-			let mut lease = lease.unwrap();
-			assert_eq!(lease.copy_to_bytes(6), &b"leased"[..]);
-			lease.release();
-			assert!(matches!(recv.poll_closed(&Waiter::noop()), Poll::Ready(Ok(()))));
-		}
-	}
-
-	/// A datagram that names no session, or another one, is dropped rather than ending the session.
-	#[tokio::test]
-	async fn a_stray_datagram_is_dropped() {
-		let (client, server, _endpoints) = pair().await;
-		let (client, server) = sessions(true, client, server).await;
-		// Session IDs are client bidi stream IDs, so 1 is never one; an empty datagram names none.
-		for stray in [&[0x01, b'x'][..], &[][..]] {
-			client.connection().send_datagram(stray, Default::default()).unwrap();
-		}
-		client.send_datagram(&b"ok"[..], Default::default()).unwrap();
-		let datagram = kio::clock::timeout(Duration::from_secs(10), server.recv_datagram())
-			.await
-			.expect("no datagram arrived")
-			.unwrap();
-		assert_eq!(datagram, &b"ok"[..]);
-	}
-
-	/// Accepted headers buffered before the connection closed precede its terminal error.
-	#[tokio::test]
-	async fn buffered_stream_headers_precede_the_close() {
-		let (client, server, _endpoints) = pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server).await.unwrap().ok().await },
-		);
-		let (client, server) = (client.unwrap(), server.unwrap());
-		let mut uni = client.open_uni(Default::default()).await.unwrap();
-		uni.write_all(&b"uni"[..]).await.unwrap();
-		assert!(uni.finish().await.unwrap().is_none());
-		let (mut bi, _recv) = client.open_bi(Default::default()).await.unwrap();
-		bi.write_all(&b"bi"[..]).await.unwrap();
-		assert!(bi.finish().await.unwrap().is_none());
-		client.close(0, "done");
-		server.closed().await;
-		let mut uni = server.accept_uni().await.unwrap();
-		assert_eq!(uni.read_to_end(3).await.unwrap(), b"uni");
-		let (_send, mut bi) = server.accept_bi().await.unwrap();
-		assert_eq!(bi.read_to_end(2).await.unwrap(), b"bi");
-		assert!(server.accept_uni().await.is_err());
-		assert!(server.accept_bi().await.is_err());
-	}
-
-	/// A close resets every stream the server sends on, stops every stream the peer sends on,
-	/// and sends its capsule only once the peer reset them, since Chrome crashes on a capsule
-	/// arriving under a write in flight (https://issues.chromium.org/issues/589817008). It classifies the streams nobody accepted
-	/// yet itself, stopping the session's and sparing a QPACK stream and one still mid-header.
-	#[tokio::test]
-	async fn close_waits_for_the_peer_to_reset_its_streams() {
-		let (client_conn, server_conn, _endpoints) = pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let (client, server) = (client.unwrap(), server.unwrap());
-		// The connection's own streams, whose stop and reset the test sees directly: a session
-		// stream ended with WT_SESSION_GONE waits for the capsule's reason instead. The server
-		// accepts and holds one, as moq-net does, and none of the rest before the close.
-		let web = client.web().unwrap();
-		let (mut held, mut held_recv) = client.conn.open_bi(Default::default()).await.unwrap();
-		held.write_all(web.header_bi.clone()).await.unwrap();
-		let (mut held_writer, _held_reader) = server.accept_bi().await.unwrap();
-		let mut uni = client.conn.open_uni(Default::default()).await.unwrap();
-		uni.write_all(web.header_uni.clone()).await.unwrap();
-		let (mut bi, mut bi_recv) = client.conn.open_bi(Default::default()).await.unwrap();
-		bi.write_all(web.header_bi.clone()).await.unwrap();
-		let mut qpack = client.conn.open_uni(Default::default()).await.unwrap();
-		let mut header = Vec::new();
-		StreamUni::QPACK_ENCODER.encode(&mut header);
-		qpack.write_all(&header[..]).await.unwrap();
-		// And one stalled mid-header, which may yet turn out to be QPACK: it is spared, and
-		// holds neither the other streams' stops nor the capsule.
-		let mut stalled = client.conn.open_uni(Default::default()).await.unwrap();
-		stalled.write_all(&[0x40][..]).await.unwrap();
-		for stream in [&uni, &bi, &qpack, &stalled] {
-			kio::wait(|waiter| stream.poll_acked(waiter, stream.offset()))
-				.await
-				.unwrap();
-		}
-
-		// An accept parked as a session's reader keeps one, as moq-net does.
-		let parked = server.clone();
-		let _accepting = tokio::spawn(async move {
-			let mut held = Vec::new();
-			while let Ok(recv) = parked.accept_uni().await {
-				held.push(recv);
-			}
-		});
-		tokio::task::yield_now().await;
-		server.close(2, "unauthorized");
-		let gone = crate::quic::driver::VarInt::from_u64(super::super::error::WT_SESSION_GONE).unwrap();
-		assert_eq!(uni.closed().await.unwrap(), Some(gone));
-		assert_eq!(bi.closed().await.unwrap(), Some(gone));
-		assert_eq!(held.closed().await.unwrap(), Some(gone));
-		// The server's halves of the bidirectional streams are reset as well, ending the reads.
-		assert_eq!(bi_recv.received_reset().await.unwrap(), Some(gone));
-		assert_eq!(held_recv.received_reset().await.unwrap(), Some(gone));
-		// Its writer learns the session closed instead of writing on.
-		assert!(held_writer.write(&mut &b"late"[..]).await.is_err());
-		assert!(client.close.get().is_none(), "the capsule arrived before the resets");
-		// Any stop of these would have arrived with the three above. Checked on the peer rather
-		// than by counting the server's STOP_SENDING frames, which includes loss probes' resends
-		// whenever an ACK runs late.
-		{
-			use futures::FutureExt;
-			let connect = web.connect_send.lock().unwrap();
-			let connect = connect.as_ref().expect("CONNECT stream");
-			for (what, stream) in [
-				("control", web.settings.control()),
-				("CONNECT", connect),
-				("QPACK", &qpack),
-				("mid-header", &stalled),
-			] {
-				assert!(
-					stream.closed().now_or_never().is_none(),
-					"the {what} stream was stopped"
-				);
-			}
-		}
-
-		uni.reset(gone);
-		bi.reset(gone);
-		held.reset(gone);
-		let err = client.closed().await;
-		assert!(
-			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
-			"{err:?}"
-		);
-	}
-
-	/// A queued capsule must survive a stalled socket beyond the teardown grace.
-	#[tokio::test]
-	async fn close_waits_for_capsule_ack() {
-		close_with_stalled_socket(false).await;
-	}
-
-	/// Endpoint/drain cancellation must release a task waiting for a capsule ACK.
-	#[tokio::test]
-	async fn close_ack_wait_ends_with_connection() {
-		close_with_stalled_socket(true).await;
-	}
-
-	async fn close_with_stalled_socket(cancel: bool) {
-		let (client_conn, server_conn, _endpoints, gate) = gated_pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let client = client.unwrap();
-		let server = server.unwrap();
-		let conn = server.conn.clone();
-		let Mode::Web(web) = &server.mode else {
-			panic!("an HTTP/3 session");
-		};
-		let settings = Arc::downgrade(web);
-		tokio::time::pause();
-		gate.blocked.store(true, Ordering::SeqCst);
-		server.close(2, "unauthorized");
-		drop(server);
-		gate.attempted.notified().await;
-		tokio::time::advance(Duration::from_secs(1)).await;
-		tokio::task::yield_now().await;
-		assert!(
-			conn.close_reason().is_none(),
-			"closed before the capsule was acknowledged"
-		);
-
-		if cancel {
-			conn.close(0u32.into(), "drain deadline");
-			conn.closed().await;
-			tokio::task::yield_now().await;
-			assert_eq!(
-				settings.strong_count(),
-				0,
-				"close task retained the HTTP/3 streams after cancellation"
-			);
-			return;
-		}
-
-		gate.blocked.store(false, Ordering::SeqCst);
-		for waker in std::mem::take(&mut *gate.wakers.lock().unwrap()) {
-			waker.wake();
-		}
-		tokio::time::resume();
-		let err = client.closed().await;
-		assert!(
-			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
-			"{err:?}"
-		);
-		conn.closed().await;
-	}
-
-	fn assert_reset(err: Error) {
-		assert!(
-			matches!(
-				&err,
-				Error::Read(crate::quic::driver::recv::Error::Reset(code)) if code.into_inner() == 7
-			),
-			"{err:?}"
-		);
-	}
-
-	/// A CONNECT stream cut off by the connection's close is ordinary teardown, not a warning.
-	#[tokio::test]
-	#[tracing_test::traced_test]
-	async fn capsule_read_ends_quietly_with_connection() {
-		let (client, server, _endpoints) = pair().await;
-
-		// A zero-length reserved frame, so the server sees the stream without a capsule.
-		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
-		send.write_all(&[0x21, 0x00][..]).await.unwrap();
-		let (_send, recv) = server.accept_bi().await.unwrap();
-
-		client.close(0u32.into(), "done");
-		assert!(Session::read_capsules(&server, recv).await.is_none());
-		assert!(!logs_contain("failed to read capsule"), "an ordinary close warned");
-	}
-
-	/// A CONNECT stream that ends mid-frame on a live connection still warns.
-	#[tokio::test]
-	#[tracing_test::traced_test]
-	async fn capsule_read_truncated_warns() {
-		let (client, server, _endpoints) = pair().await;
-
-		// A DATA frame that promises 5 bytes and carries 1.
-		let (mut send, _recv) = client.open_bi(Default::default()).await.unwrap();
-		send.write_all(&[0x00, 0x05, 0x01][..]).await.unwrap();
-		send.finish();
-		let (_send, recv) = server.accept_bi().await.unwrap();
-
-		assert!(Session::read_capsules(&server, recv).await.is_none());
-		assert!(
-			logs_contain("failed to read capsule"),
-			"a truncated capsule stream was not reported"
-		);
-	}
-
-	#[tokio::test]
-	async fn webtransport_accepts_a_buffered_uni_after_the_peer_close() {
-		let (client, server, _endpoints) = pair().await;
-		let mut send = client.open_uni(Default::default()).await.unwrap();
-		// WebTransport stream type, session ID 0, then the application payload.
-		send.write_all(&[0x40, 0x54, 0x00, b'l', b'a', b's', b't'][..])
-			.await
-			.unwrap();
-		let send = send.finish();
-		assert!(send.closed().await.unwrap().is_none());
-		client.close(0u32.into(), "done");
-		server.closed().await;
-		let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), Vec::new());
-		let mut recv = kio::wait(|waiter| accept.poll_accept_uni(waiter))
-			.await
-			.expect("buffered uni precedes the close");
-		assert_eq!(recv.read_to_end(64).await.unwrap(), b"last");
-		assert!(kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.is_err());
-	}
-
-	/// A uni stream reset before its header arrived reports the reset, not a foreign session.
-	#[tokio::test]
-	async fn uni_reset_before_header() {
-		let (client, server, _endpoints) = pair().await;
-
-		// The stream type alone, so the reset also cuts off the session ID.
-		let mut send = client.open_uni(Default::default()).await.unwrap();
-		send.write_all(&[0x40, 0x54][..]).await.unwrap();
-		send.reset(7u32.into());
-
-		let recv = server.accept_uni().await.unwrap();
-		let err = read_uni_header(recv).await.err().unwrap();
-		assert_reset(err);
-	}
-
-	/// A bi stream reset before its header arrived reports the reset, not a foreign session.
-	#[tokio::test]
-	async fn bi_reset_before_header() {
-		let (client, server, _endpoints) = pair().await;
-
-		let (send, _recv) = client.open_bi(Default::default()).await.unwrap();
-		send.reset(7u32.into());
-
-		let (send, recv) = server.accept_bi().await.unwrap();
-		let err = SessionAccept::decode_bi(send, recv, SESSION).await.err().unwrap();
-		assert_reset(err);
-	}
-
-	/// A stream reset before any payload still delivers its header, so the peer attributes the
-	/// reset to the session instead of dropping a stream it cannot place.
-	#[tokio::test]
-	async fn reset_delivers_header() {
-		let (client_conn, server_conn, _endpoints) = pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let (client, server) = (client.unwrap(), server.unwrap());
-
-		client.open_uni(Default::default()).await.unwrap().reset(7);
-		let (send, _recv) = client.open_bi(Default::default()).await.unwrap();
-		send.reset(8);
-
-		let read = async {
-			let mut uni = server.accept_uni().await.unwrap();
-			let (_send, mut bi) = server.accept_bi().await.unwrap();
-			(
-				uni.read_chunk(usize::MAX).await.unwrap_err(),
-				bi.read_chunk(usize::MAX).await.unwrap_err(),
-			)
-		};
-		// Without the header the server never surfaces the streams, so bound the wait.
-		let (uni, bi) = kio::clock::timeout(Duration::from_secs(10), read).await.unwrap();
-		assert!(matches!(uni, crate::quic::web::recv::Error::Reset(7)), "{uni:?}");
-		assert!(matches!(bi, crate::quic::web::recv::Error::Reset(8)), "{bi:?}");
-	}
-
-	/// A stream dropped before `finish` is reset with WebTransport code 0, still after its
-	/// header, so the peer neither reads the truncated data as complete nor loses the reset.
-	#[tokio::test]
-	async fn drop_resets_after_header() {
-		let (client_conn, server_conn, _endpoints) = pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let (client, server) = (client.unwrap(), server.unwrap());
-
-		let mut uni = client.open_uni(Default::default()).await.unwrap();
-		uni.write_all(&b"truncated"[..]).await.unwrap();
-		drop(uni);
-		let (mut send, mut client_bi) = client.open_bi(Default::default()).await.unwrap();
-		send.write_all(&b"request"[..]).await.unwrap();
-		drop(send.finish());
-
-		let read = async {
-			let mut uni = server.accept_uni().await.unwrap();
-			// The accepted half carries no header of its own, but still needs the code mapped.
-			let (send, mut bi) = server.accept_bi().await.unwrap();
-			assert_eq!(bi.read_to_end(usize::MAX).await.unwrap(), b"request");
-			drop(send);
-			let uni = loop {
-				match uni.read_chunk(usize::MAX).await {
-					Ok(Some(_)) => {}
-					res => break res,
-				}
-			};
-			(uni, client_bi.read_chunk(usize::MAX).await)
-		};
-		// Without the header the server never surfaces the stream, so bound the wait.
-		let (uni, bi) = kio::clock::timeout(Duration::from_secs(10), read).await.unwrap();
-		assert!(matches!(uni, Err(crate::quic::web::recv::Error::Reset(0))), "{uni:?}");
-		assert!(matches!(bi, Err(crate::quic::web::recv::Error::Reset(0))), "{bi:?}");
-	}
-
-	/// A stream dropped before its end is stopped with WebTransport code 0, not the driver's raw
-	/// 0, which falls outside the HTTP/3 range and reaches the writer as an invalid stop.
-	#[tokio::test]
-	async fn drop_stops_with_mapped_code() {
-		let (client_conn, server_conn, _endpoints) = pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let (client, server) = (client.unwrap(), server.unwrap());
-
-		let mut uni = client.open_uni(Default::default()).await.unwrap();
-		uni.write_all(&b"unread"[..]).await.unwrap();
-		let (mut bi, _client_recv) = client.open_bi(Default::default()).await.unwrap();
-		bi.write_all(&b"unread"[..]).await.unwrap();
-
-		let mut recv = server.accept_uni().await.unwrap();
-		recv.read_chunk(usize::MAX).await.unwrap();
-		drop(recv);
-		let (_server_send, mut recv) = server.accept_bi().await.unwrap();
-		recv.read_chunk(usize::MAX).await.unwrap();
-		drop(recv);
-
-		let stopped = |mut send: SendStream| async move {
-			loop {
-				if let Err(err) = send.write(&mut &b"more"[..]).await {
-					return err;
-				}
-			}
-		};
-		let (uni, bi) = kio::clock::timeout(Duration::from_secs(10), async {
-			tokio::join!(stopped(uni), stopped(bi))
-		})
-		.await
-		.unwrap();
-		assert!(matches!(uni, crate::quic::web::send::Error::Stopped(0)), "{uni:?}");
-		assert!(matches!(bi, crate::quic::web::send::Error::Stopped(0)), "{bi:?}");
-	}
-
-	/// Streams released after a close are reset and stopped with WT_SESSION_GONE, so the peer
-	/// reads the close's code and reason from them, whether the reset or the capsule lands first.
-	#[tokio::test]
-	async fn streams_after_close_carry_the_close_reason() {
-		let (client_conn, server_conn, _endpoints) = pair().await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		let (client, server) = (client.unwrap(), server.unwrap());
-
-		let mut send = server.open_uni(Default::default()).await.unwrap();
-		send.write_all(&b"setup"[..]).await.unwrap();
-		let mut client_send = client.open_uni(Default::default()).await.unwrap();
-		client_send.write_all(&b"setup"[..]).await.unwrap();
-		let mut recv = client.accept_uni().await.unwrap();
-		let mut server_recv = server.accept_uni().await.unwrap();
-		server_recv.read_chunk(usize::MAX).await.unwrap();
-
-		server.close(21, "version");
-		drop((send, server_recv));
-
-		let read = async {
-			let read = loop {
-				match recv.read_chunk(usize::MAX).await {
-					Ok(Some(_)) => {}
-					res => break res,
-				}
-			};
-			let write = loop {
-				if let Err(err) = client_send.write(&mut &b"more"[..]).await {
-					break err;
-				}
-			};
-			(read, write)
-		};
-		let (read, write) = kio::clock::timeout(Duration::from_secs(10), read).await.unwrap();
-		assert!(
-			matches!(&read, Err(crate::quic::web::recv::Error::Session(Error::Closed(21, reason))) if reason == "version"),
-			"{read:?}"
-		);
-		assert!(
-			matches!(&write, crate::quic::web::send::Error::Session(Error::Closed(21, reason)) if reason == "version"),
-			"{write:?}"
-		);
-	}
-
-	/// A stream that names another session is dropped, and the session's own stream after it
-	/// still arrives.
-	#[tokio::test]
-	async fn uni_other_session() {
-		let (client, server, _endpoints) = pair().await;
-
-		for header in [[0x40, 0x54, 0x04], [0x40, 0x54, 0x00]] {
-			let mut send = client.open_uni(Default::default()).await.unwrap();
-			send.write_all(&header[..]).await.unwrap();
-			send.write_all(&header[2..]).await.unwrap();
-			send.finish();
-		}
-
-		let mut accept = SessionAccept::new(server, SESSION, Arc::new(CloseReason::new(false)), Vec::new());
-		let mut recv = kio::wait(|waiter| accept.poll_accept_uni(waiter)).await.unwrap();
-		assert_eq!(recv.read_to_end(64).await.unwrap(), [0x00]);
-	}
-
-	/// Run the HTTP/3 handshake on both ends once `before` has opened the client's streams that
-	/// precede its control stream.
-	async fn handshake_after(
-		before: impl AsyncFnOnce(&crate::quic::driver::connection::Connection) -> Vec<crate::quic::driver::send::Stream>,
-	) -> (
-		Session,
-		Session,
-		Vec<crate::quic::driver::send::Stream>,
-		[crate::quic::driver::endpoint::Endpoint; 2],
-	) {
-		let (client_conn, server_conn, endpoints) = pair().await;
-		let early = before(&client_conn).await;
-		let (client, server) = tokio::join!(
-			Session::connect(client_conn, url::Url::parse("https://localhost/").unwrap()),
-			async { crate::quic::web::Request::accept(server_conn).await.unwrap().ok().await },
-		);
-		(client.unwrap(), server.unwrap(), early, endpoints)
-	}
-
-	/// A QPACK stream, or one of an unknown type, ahead of the control stream neither fails nor
-	/// stalls the handshake, and the QPACK stream stays open.
-	#[tokio::test]
-	async fn handshake_takes_qpack_and_unknown_streams_first() {
-		let (client, server, _early, _endpoints) = handshake_after(async |conn| {
-			let mut streams = Vec::new();
-			// A QPACK encoder stream, then a reserved (grease) type.
-			for header in [&[0x02][..], &[0x21]] {
-				let mut send = conn.open_uni(Default::default()).await.unwrap();
-				send.write_all(header).await.unwrap();
-				streams.push(send);
-			}
-			streams
-		})
-		.await;
-
-		let mut send = client.open_uni(Default::default()).await.unwrap();
-		send.write_all(&b"after"[..]).await.unwrap();
-		drop(send.finish());
-		let mut recv = server.accept_uni().await.unwrap();
-		assert_eq!(recv.read_to_end(64).await.unwrap(), b"after");
-
-		// Closing the QPACK stream would end the peer's HTTP/3 connection, so the session holds it.
-		let accept = server.web().expect("an HTTP/3 session").accept.lock().unwrap();
-		assert!(accept.qpack_encoder.is_some(), "the QPACK stream was dropped");
-	}
-
-	/// A stream that stalls partway through its header does not hold off the control stream
-	/// behind it, and still reaches the session once the rest arrives.
-	#[tokio::test]
-	async fn handshake_passes_a_stalled_header() {
-		let (_client, server, mut early, _endpoints) = handshake_after(async |conn| {
-			let mut send = conn.open_uni(Default::default()).await.unwrap();
-			// The first byte of the two-byte WebTransport stream type.
-			send.write_all(&[0x40][..]).await.unwrap();
-			vec![send]
-		})
-		.await;
-
-		let mut send = early.remove(0);
-		send.write_all(&[0x54, 0x00, b'l', b'a', b't', b'e'][..]).await.unwrap();
-		send.finish();
-		let mut recv = server.accept_uni().await.unwrap();
-		assert_eq!(recv.read_to_end(64).await.unwrap(), b"late");
-	}
-
-	/// A WebTransport stream an eager client opens before its control stream reaches the session.
-	#[tokio::test]
-	async fn handshake_keeps_an_early_webtransport_stream() {
-		let (_client, server, _early, _endpoints) = handshake_after(async |conn| {
-			let mut send = conn.open_uni(Default::default()).await.unwrap();
-			send.write_all(&[0x40, 0x54, 0x00, b'e', b'a', b'r', b'l', b'y'][..])
-				.await
-				.unwrap();
-			// A finished stream delivers its data and FIN without its handle.
-			send.finish();
-			Vec::new()
-		})
-		.await;
-
-		let mut recv = server.accept_uni().await.unwrap();
-		assert_eq!(recv.read_to_end(64).await.unwrap(), b"early");
-	}
-
-	/// A peer that closes before sending its control stream fails the handshake rather than
-	/// leaving it waiting.
-	#[tokio::test]
-	async fn handshake_ends_with_the_connection() {
-		let (client, server, _endpoints) = pair().await;
-		let mut send = client.open_uni(Default::default()).await.unwrap();
-		send.write_all(&[0x02][..]).await.unwrap();
-		client.close(0u32.into(), "done");
-		assert!(crate::quic::web::Request::accept(server).await.is_err());
-	}
-}
+mod test;

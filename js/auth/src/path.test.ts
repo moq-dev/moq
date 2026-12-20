@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Path as NetPath } from "@moq/net";
-import * as Path from "./path.ts";
+import { Path as PublicPath } from "./index.ts";
+import * as InternalPath from "./path.ts";
 
 // The signer and `@moq/net`'s `Path.from` agree on every root spelled with `a`, `/`, and `\`
 // up to seven characters, so a token is never minted for a root a session cannot dial, nor
@@ -22,6 +23,16 @@ test("signable matches Path.from", () => {
 		}
 	};
 	for (const root of all) {
-		expect([root, accepts(() => Path.signable(root))]).toEqual([root, accepts(() => NetPath.from(root))]);
+		expect([root, accepts(() => InternalPath.signable(root))]).toEqual([root, accepts(() => NetPath.from(root))]);
+	}
+});
+
+test("the public path namespace exposes only normalize", async () => {
+	expect(Object.keys(PublicPath)).toEqual(["normalize"]);
+	const cases: [string, string][] = await Bun.file(
+		new URL("../../../rs/moq-auth/tests/normalize.json", import.meta.url),
+	).json();
+	for (const [input, expected] of cases) {
+		expect(PublicPath.normalize(input)).toBe(expected);
 	}
 });

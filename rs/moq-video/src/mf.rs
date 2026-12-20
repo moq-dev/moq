@@ -3,10 +3,11 @@
 
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
-	IMFDXGIDeviceManager, IMFMediaBuffer, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMemoryBuffer, MFSTARTUP_FULL,
-	MFShutdown, MFStartup,
+	IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
+	MFCreateMemoryBuffer, MFSTARTUP_FULL, MFShutdown, MFStartup,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::core::{GUID, PWSTR};
 
 use crate::Error;
 use crate::frame::d3d11;
@@ -14,6 +15,36 @@ use crate::frame::d3d11;
 /// Wrap a `windows` error with context as a codec error.
 pub(crate) fn mf_err(ctx: &str, e: windows::core::Error) -> Error {
 	Error::codec(anyhow::anyhow!("{ctx}: {e}"))
+}
+
+/// A Media Foundation attribute store with room for the initial settings.
+pub(crate) fn create_attributes(capacity: u32) -> Result<IMFAttributes, Error> {
+	let mut attrs: Option<IMFAttributes> = None;
+	// SAFETY: the out parameter lives through the call and takes ownership of the store.
+	unsafe {
+		MFCreateAttributes(&mut attrs, capacity).map_err(|e| mf_err("create attributes", e))?;
+	}
+	attrs.ok_or_else(|| Error::codec(anyhow::anyhow!("MFCreateAttributes returned null")))
+}
+
+/// Read an allocated string attribute, freeing the COM allocation afterward.
+///
+/// # Safety
+///
+/// COM must be initialized on the calling thread.
+pub(crate) unsafe fn allocated_string(attributes: &IMFAttributes, key: &GUID) -> Result<String, Error> {
+	let mut value = PWSTR::null();
+	let mut len: u32 = 0;
+	unsafe {
+		attributes
+			.GetAllocatedString(key, &mut value, &mut len)
+			.map_err(|e| mf_err("read a string attribute", e))?;
+	}
+	let name = unsafe { value.to_string() }.unwrap_or_default();
+	unsafe {
+		CoTaskMemFree(Some(value.0 as *const std::ffi::c_void));
+	}
+	Ok(name)
 }
 
 /// A system-memory buffer of `len` bytes, refusing a length Media Foundation

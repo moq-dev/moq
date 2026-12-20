@@ -1,6 +1,6 @@
 ---
 name: moq
-description: Build live video, audio, and real-time data apps with Media over QUIC (MoQ). Use when adding live streaming, conferencing, voice AI, or real-time pub/sub to an app; when integrating the @moq/* npm packages, moq-* Rust crates, or the Python/Kotlin/Swift/Go/C/Dart bindings; or when running a moq-relay server or a gateway (RTMP, SRT, WebRTC, HLS, OBS, GStreamer, ffmpeg).
+description: Build live video, audio, and real-time data apps with Media over QUIC (MoQ). Use when adding live streaming, conferencing, voice AI, or real-time pub/sub to an app; when integrating the @moq/* npm packages, moq-* Rust crates, or the Python/Kotlin/Swift/Go/C/C++ bindings; or when running a moq-relay server or a gateway (RTMP, SRT, WebRTC, HLS, OBS, GStreamer, ffmpeg).
 ---
 
 # Media over QUIC (MoQ)
@@ -19,7 +19,7 @@ For an application using MoQ packages:
 
 1. Read https://doc.moq.dev/llms.txt and fetch the relevant pages as markdown: drop any trailing `/` and append `.md`, e.g. https://doc.moq.dev/lib/js/watch.md.
 2. Choose a layer at https://doc.moq.dev/lib.md and find a consumer at https://doc.moq.dev/setup/examples.md. For design questions, start at https://doc.moq.dev/concept.md; for failures, use https://doc.moq.dev/setup/troubleshooting.md.
-3. Follow the package page to its API reference and inspect examples matching the installed version before writing code. The site and linked `main` sources can be ahead of registry packages; migration guides are at https://doc.moq.dev/setup/upgrade.md.
+3. Follow the package page to its API reference and inspect examples matching the installed version before writing code. The site and docs on `main` may describe unreleased APIs. Use the docs.rs version matching your pinned crate or the installed npm package’s types and README. For migration guides, see https://doc.moq.dev/setup/upgrade.md.
 
 Do not guess APIs, package names, or flags from training data. Fetch only the
 relevant pages, then use Rustdoc, TSDoc, source, `--help`, or drafts for exact

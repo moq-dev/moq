@@ -46,6 +46,8 @@ export class Terminal {
 	#preSkip = 0;
 	#preSkipRemaining?: number;
 	#warmup = 0;
+	// Where output may start, in microseconds: a seek's target, which earlier frames only prime.
+	#cutoff?: number;
 	#prime = true;
 	// Whether anything was read since `clear`: only the first read can be the track's start.
 	#read = false;
@@ -68,9 +70,13 @@ export class Terminal {
 		return this.#end;
 	}
 
-	/** Reset with Opus pre-skip in 48 kHz frames and warmup in microseconds. */
-	clear(preSkip = 0, warmup = 0): void {
+	/**
+	 * Reset with Opus pre-skip in 48 kHz frames and warmup in microseconds. Output before `cutoff`, in
+	 * microseconds, only primes the decoder, as when a seek reads from before its target.
+	 */
+	clear(preSkip = 0, warmup = 0, cutoff?: number): void {
 		this.#started = false;
+		this.#cutoff = cutoff;
 		this.#end = undefined;
 		this.#endGroup = undefined;
 		this.#preSkip = preSkip;
@@ -85,7 +91,7 @@ export class Terminal {
 	/** Whether applying a read would end a codec epoch, as `update` reports. */
 	ends(read: Update): boolean {
 		if (read.kind === "gap") return this.#started;
-		return read.kind === "frame" && this.#endGroup !== undefined && read.group > this.#endGroup;
+		return this.#endGroup !== undefined && read.group > this.#endGroup;
 	}
 
 	/**
@@ -104,9 +110,12 @@ export class Terminal {
 			return this.#started;
 		}
 		if (read.kind === "end") {
+			// A later group opening with its own end comes from a fresh encoder too.
+			const reset = this.ends(read);
+			if (reset) this.#restart();
 			this.#end = read.end.asMicros();
 			this.#endGroup = read.group;
-			return false;
+			return reset;
 		}
 		// A later group after a declared end comes from a fresh encoder; the end's own group carries
 		// the stopped encoder's final packets.
@@ -207,6 +216,15 @@ export class Terminal {
 		this.#resetEpoch();
 	}
 
+	/** Whether a submitted packet can leave audio after the trims applied by span(). */
+	playable(timestamp: Duration, duration: Duration | undefined): boolean {
+		const start = timestamp.asMicros() - this.delay;
+		const first = Math.max(start, this.#epoch ?? start, this.#first ?? start);
+		if (this.#end !== undefined && first >= this.#end) return false;
+		// Only a known packet end can prove the whole packet is priming.
+		return duration === undefined || start + duration.asMicros() > first;
+	}
+
 	/** Remove codec pre-skip and terminal padding from one decoded sample. */
 	span(sample: SampleSpan): DecodedSpan {
 		const epoch = this.#epoch ?? sample.timestamp;
@@ -220,8 +238,9 @@ export class Terminal {
 		const delay = Math.round((delayFrames * 1_000_000) / sample.sampleRate);
 		let timestamp = Math.max(epoch, sample.timestamp - delay);
 		let frames = sample.numberOfFrames - frameOffset;
-		if (this.#before !== undefined && timestamp < this.#before) {
-			const trim = Math.min(frames, Math.ceil(((this.#before - timestamp) * sample.sampleRate) / 1_000_000));
+		const first = this.#first;
+		if (first !== undefined && timestamp < first) {
+			const trim = Math.min(frames, Math.ceil(((first - timestamp) * sample.sampleRate) / 1_000_000));
 			frameOffset += trim;
 			frames -= trim;
 			timestamp = timestamp + Math.round((trim * 1_000_000) / sample.sampleRate);
@@ -237,6 +256,12 @@ export class Terminal {
 		}
 
 		return { timestamp, frameOffset, frames };
+	}
+
+	// Where output starts: past both the warmup and the cutoff.
+	get #first(): number | undefined {
+		if (this.#cutoff === undefined) return this.#before;
+		return Math.max(this.#before ?? this.#cutoff, this.#cutoff);
 	}
 
 	#resetEpoch(): void {

@@ -15,7 +15,7 @@ const catalog = {
 	},
 	binary: {
 		tracks: {
-			thumbnail: { mode: "snapshot", mime: "image/jpeg" },
+			state: { mode: "snapshot", mime: "application/cbor" },
 		},
 	},
 };
@@ -30,8 +30,8 @@ test("data tracks parse with their mode", () => {
 	// Normalized like Rust path::Relative, the same as a media rendition's reference.
 	expect(parsed.json?.tracks.status?.broadcast).toBe("source" as RelativeBroadcast);
 
-	expect(parsed.binary?.tracks.thumbnail?.mode).toBe("snapshot");
-	expect(parsed.binary?.tracks.thumbnail?.mime).toBe("image/jpeg");
+	expect(parsed.binary?.tracks.state?.mode).toBe("snapshot");
+	expect(parsed.binary?.tracks.state?.mime).toBe("application/cbor");
 });
 
 test("a media-only catalog leaves the data sections undefined", () => {

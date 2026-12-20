@@ -35,6 +35,9 @@ def play(tone):
 
 
 def parallel(root):
+    # A run directory deeper than a Unix socket path may be, as under a T3 worktree.
+    runs_root = root / ("deep-" * 20)
+    assert len(os.fsencode(runs_root / "one")) >= 108
     with ExitStack() as children:
         runs = [
             children.enter_context(
@@ -43,7 +46,7 @@ def parallel(root):
                         sys.executable,
                         str(HERE / "pulse.py"),
                         "--dir",
-                        str(root / name),
+                        str(runs_root / name),
                         "--",
                         sys.executable,
                         str(Path(__file__).resolve()),
@@ -53,6 +56,8 @@ def parallel(root):
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
+                    # Short and private, so the test can check each server removes its socket directory.
+                    env=os.environ | {"TMPDIR": str(root / "t")},
                 )
             )
             for name in ("one", "two")
@@ -69,14 +74,17 @@ def parallel(root):
         for child in runs:
             output, _ = child.communicate()
             assert child.returncode == 0, output.decode()
+    leftover = list((root / "t").iterdir())
+    assert not leftover, f"private servers left runtime directories behind: {leftover}"
 
 
 @unittest.skipUnless(sys.platform == "linux", "private PulseAudio is Linux-only")
 class Pulse(unittest.TestCase):
     def test_parallel_playback(self):
-        # The system temp dir keeps both Unix sockets well inside sockaddr_un's 108 bytes, however deep the checkout.
+        # The system temp dir keeps the bus socket inside sockaddr_un's 108 bytes, however deep the checkout.
         with tempfile.TemporaryDirectory(prefix="pulse-") as directory:
             root = Path(directory)
+            (root / "t").mkdir()
             bus_config = root / "bus.conf"
             bus_config.write_text(
                 f"<busconfig><type>session</type><listen>{dbus_unix_path(root / 'b')}</listen><auth>EXTERNAL</auth>"
@@ -117,7 +125,7 @@ class Pulse(unittest.TestCase):
                     except ProcessLookupError:
                         pass
                     output, _ = session.communicate()
-            logs = "\n".join(f"{log}:\n{log.read_text()}" for log in root.glob("*/pulse.log"))
+            logs = "\n".join(f"{log}:\n{log.read_text()}" for log in root.glob("*/*/pulse.log"))
             diagnostics = output.decode() + logs
             self.assertFalse(timed_out, "private audio test timed out\n" + diagnostics)
             self.assertEqual(session.returncode, 0, diagnostics)

@@ -1,8 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkReports } from "./api.ts";
+import { cached, checkReports } from "./api.ts";
+import { bundleDeclarations } from "./bundled.ts";
 
 const directories: string[] = [];
 const previousMode = process.env.MOQ_API_REPORT;
@@ -212,6 +222,55 @@ export interface Member {
 `);
 });
 
+test("re-exporting a dependency leaves references to its declarations unchanged", async () => {
+	// `dep` publishes `Probe` only through a nested `@reexport` alias of an unexported interface.
+	const files = {
+		...dep,
+		"node_modules/dep/index.d.ts":
+			'/** A value. */\nexport interface Value {\n\tvalue: string;\n}\nexport * as Conn from "./conn";\n',
+		"node_modules/dep/conn.d.ts": `import type { Probe as ProbeType } from "./probe";
+/** A connection. */
+export declare namespace Connection {
+	/** Its probe. @reexport */
+	type Probe = ProbeType;
+}
+`,
+		"node_modules/dep/probe.d.ts": "/** A probe. */\nexport interface Probe {\n\trate: number;\n}\n",
+	};
+	const signature = `import type { Conn, Value } from "dep";
+/** Reads it. */
+export declare function read(value: Value, probe: Conn.Connection.Probe): void;
+`;
+	const render = async (reexports: string) => {
+		const directory = fixture(
+			{ ...files, "dist/index.d.ts": `${reexports}${signature}` },
+			{ dependencies: { dep: "^0.0.0" } },
+		);
+		await checkReports(directory);
+		return report(directory);
+	};
+	const before = await render("");
+	expect(before).toBe(`import { Conn } from "dep";
+import { Value } from "dep";
+
+export function read(value: Value, probe: Conn.Connection.Probe): void;
+`);
+	expect(await render(`export * as Dep from "dep";\n`)).toBe(`import { Conn } from "dep";
+import { Value } from "dep";
+
+export * as Dep from "dep";
+
+export function read(value: Value, probe: Conn.Connection.Probe): void;
+`);
+	expect(await render(`export type { Value } from "dep";\n`)).toBe(`import { Conn } from "dep";
+import { Value } from "dep";
+
+export { Value } from "dep";
+
+export function read(value: Value, probe: Conn.Connection.Probe): void;
+`);
+});
+
 test("a type is reported as written, not as the checker restates it", async () => {
 	const directory = fixture({
 		"dist/index.d.ts": `/** Reads every value. */
@@ -236,6 +295,35 @@ export const strings: Pair<string>[];
 `);
 });
 
+test("an optional member keeps an `undefined` it writes, which exactOptionalPropertyTypes tells apart", async () => {
+	const directory = fixture({
+		"dist/index.d.ts": `/** Options. */
+export declare const options: {
+	one?: number | undefined;
+	two?: (string | number | undefined);
+	three?: (undefined) | number;
+	inner?: undefined | {
+		bare?: number;
+		deeper?: { last?: boolean | undefined };
+	};
+};
+`,
+	});
+	await checkReports(directory);
+	expect(report(directory)).toBe(`export const options: {
+	inner?: undefined | {
+		bare?: number;
+		deeper?: {
+			last?: boolean | undefined;
+		};
+	};
+	one?: number | undefined;
+	three?: number | undefined;
+	two?: number | string | undefined;
+};
+`);
+});
+
 test("an interface reports its own index signatures, not inherited ones", async () => {
 	const directory = fixture({
 		"dist/index.d.ts": `/** A nested list. */
@@ -256,8 +344,52 @@ export interface List extends Array<List | string> {}
 `);
 });
 
+test("a union sorts its members, an object variant by its shared discriminator, then by text", async () => {
+	const directory = fixture({
+		"dist/index.d.ts": `/** A state. */
+export type State = { discontinuity?: boolean; kind: "group" } | { kind: "gap" };
+/** Variants sharing a discriminator, one with another literal. */
+export type Tie = { a: "x"; kind: "c"; y: string } | { kind: "c"; x: number } | { kind: "b" };
+/** A name. */
+export type Name = "show" | "details";
+/** A function beside tagged variants. */
+export type Mixed = (() => void) | { kind: "b"; a?: number } | { kind: "a" };
+`,
+	});
+	await checkReports(directory);
+	expect(report(directory)).toBe(`export type Mixed = (() => void) | {
+	kind: "a";
+} | {
+	a?: number;
+	kind: "b";
+};
+
+export type Name = "details" | "show";
+
+export type State = {
+	kind: "gap";
+} | {
+	discontinuity?: boolean;
+	kind: "group";
+};
+
+export type Tie = {
+	kind: "b";
+} | {
+	a: "x";
+	kind: "c";
+	y: string;
+} | {
+	kind: "c";
+	x: number;
+};
+`);
+});
+
 test("a deeply nested type is reported in full", async () => {
-	const depth = 12;
+	// Past TypeDoc's default limit of 10 levels, and deep enough that converting a level's type more
+	// than once, doubling the work per level, would outlast the test's deadline.
+	const depth = 15;
 	const type = `${"{ a: ".repeat(depth)}number${" }".repeat(depth)}`;
 	const directory = fixture({ "dist/index.d.ts": `/** A nested value. */\nexport declare const nested: ${type};\n` });
 	await checkReports(directory);
@@ -365,4 +497,148 @@ test("a declaration resolves types from declared dependencies only", async () =>
 	};
 	await checkReports(fixture(files, { dependencies: { dep: "^0.0.0" } }));
 	await expect(checkReports(fixture(files))).rejects.toThrow("Cannot find module 'dep'");
+});
+
+test("bundling a private package that emits no declarations fails", () => {
+	const root = mkdtempSync(join(tmpdir(), "moq-bundle-test-"));
+	directories.push(root);
+	const files: Record<string, string> = {
+		"pkg/dist/index.d.ts": 'export type { Thing } from "@moq/private";\n',
+		"private/package.json": JSON.stringify({
+			name: "@moq/private",
+			private: true,
+			exports: { ".": "./src/index.ts" },
+		}),
+		"private/tsconfig.build.json": JSON.stringify({ files: [] }),
+	};
+	for (const [path, body] of Object.entries(files)) {
+		mkdirSync(dirname(join(root, path)), { recursive: true });
+		writeFileSync(join(root, path), body);
+	}
+	// A baseline tolerates a tsc failure, so nothing but the check stands between it and a dangling import.
+	expect(() =>
+		bundleDeclarations(join(root, "pkg"), join(root, "pkg/dist"), { "@moq/private": "workspace:*" }, false),
+	).toThrow("emitted no declarations");
+});
+
+test("a cached report is reused until a file its render loaded changes", async () => {
+	const directory = fixture(
+		{
+			"dep/package.json": JSON.stringify({ name: "dep", exports: { ".": { types: "./index.d.ts" } } }),
+			"dep/index.d.ts": "export interface Value {\n\tvalue: string;\n}\n",
+			"dist/index.d.ts": `import type { Value } from "dep";\n/** Read a value. */\nexport declare function read(): Value;\n`,
+		},
+		{ dependencies: { dep: "workspace:*" } },
+	);
+	// A workspace dependency, linked from outside node_modules.
+	mkdirSync(join(directory, "node_modules"));
+	symlinkSync(join(directory, "dep"), join(directory, "node_modules/dep"), "dir");
+	const cache = join(directory, ".cache");
+	const rendered = await cached(directory, cache);
+	expect([...rendered.keys()]).toEqual(["index.api.md"]);
+
+	// Only a hit returns what the entry stores.
+	const [name] = readdirSync(cache);
+	const path = join(cache, name as string);
+	const stored = () => {
+		const entry = JSON.parse(readFileSync(path, "utf8"));
+		writeFileSync(path, JSON.stringify({ ...entry, reports: { "index.api.md": "stored" } }));
+	};
+	stored();
+	expect(await cached(directory, cache)).toEqual(new Map([["index.api.md", "stored"]]));
+
+	for (const [file, body] of [
+		["dep/index.d.ts", "export interface Value {\n\tvalue: number;\n}\n"],
+		["dep/package.json", JSON.stringify({ name: "dep", exports: { ".": { types: "./index.d.ts" }, "./x": {} } })],
+		[
+			"dist/index.d.ts",
+			`import type { Value } from "dep";\n/** Read the value. */\nexport declare function read(): Value;\n`,
+		],
+	] as const) {
+		stored();
+		writeFileSync(join(directory, file), body);
+		expect(await cached(directory, cache)).toEqual(rendered);
+	}
+});
+
+// A workspace dependency `dep` with an `@internal` re-export its build stripped, and the package that
+// reads it; `sub` is a dependency of `dep` the package does not declare.
+function staged(own = `import type { Ns } from "dep";\nexport declare function read(): Ns.Value;\n`) {
+	const ns = "export interface Value {\n\tvalue: string;\n}\n";
+	const manifest = (name: string, types: string, dependencies = {}, prefix?: string) =>
+		JSON.stringify({
+			name,
+			exports: { ".": { types }, ...(prefix && { "./prefix": { types: prefix } }) },
+			dependencies,
+		});
+	const directory = fixture(
+		{
+			"dep/package.json": manifest("dep", "./src/index.ts", { sub: "workspace:*" }, "./src/prefix.ts"),
+			"dep/src/prefix.ts": "export type Prefix = string;\n",
+			"dep/dist/prefix.d.ts": "export type Prefix = string;\n",
+			"dep/src/ns.ts": ns,
+			"dep/src/index.ts": `export * as Ns from "./ns.ts";\n/** @internal */\nexport type { Value } from "./ns.ts";\nexport type { Sub } from "sub";\n`,
+			"dep/dist/package.json": manifest("dep", "./index.d.ts", { sub: "^0.0.0" }, "./prefix.d.ts"),
+			"dep/dist/ns.d.ts": ns,
+			"dep/dist/index.d.ts": `export * as Ns from "./ns.ts";\nexport type { Sub } from "sub";\n`,
+			"sub/package.json": manifest("sub", "./src/index.ts"),
+			"sub/src/index.ts": "export type Sub = number;\n",
+			"sub/dist/package.json": manifest("sub", "./index.d.ts"),
+			"sub/dist/index.d.ts": "export type Sub = number;\n",
+			"dist/index.d.ts": own,
+		},
+		{ dependencies: { dep: "workspace:*" } },
+	);
+	// Workspace packages, linked from outside node_modules.
+	for (const name of ["dep", "sub"]) {
+		mkdirSync(join(directory, "node_modules"), { recursive: true });
+		mkdirSync(join(directory, name, "node_modules"), { recursive: true });
+		symlinkSync(join(directory, name), join(directory, "node_modules", name), "dir");
+	}
+	symlinkSync(join(directory, "sub"), join(directory, "dep/node_modules/sub"), "dir");
+	const real = realpathSync(directory);
+	const built = new Map(["dep", "sub"].map((name) => [join(real, name), join(real, name, "dist")]));
+	return { directory, built, cache: join(directory, ".cache") };
+}
+
+test("a dependency built this run is read as its build emitted it", async () => {
+	const { directory, built, cache } = staged();
+	const rendered = await cached(directory, cache, built);
+	// Its build stripped the `@internal` re-export, so the report names the type as a consumer does.
+	expect(rendered.get("index.api.md")).toContain("Ns.Value");
+	// From source, the shorter internal export names it.
+	expect((await cached(directory, cache)).get("index.api.md")).toContain("import { Value }");
+
+	const [path] = readdirSync(cache)
+		.map((name) => join(cache, name))
+		.filter((path) => JSON.stringify(JSON.parse(readFileSync(path, "utf8")).inputs).includes("/dist/ns.d.ts"));
+	const mark = () => {
+		const entry = JSON.parse(readFileSync(path as string, "utf8"));
+		writeFileSync(path as string, JSON.stringify({ ...entry, reports: { "index.api.md": "stored" } }));
+	};
+	mark();
+	// A source edit its build emitted nothing new for keeps the report.
+	writeFileSync(join(directory, "dep/src/ns.ts"), "export interface Value {\n\tvalue: string;\n}\nconst x = 1;\n");
+	expect(await cached(directory, cache, built)).toEqual(new Map([["index.api.md", "stored"]]));
+	// A change to the declarations it emitted, even a transitive dependency's, renders again.
+	for (const [file, body] of [
+		["dep/dist/ns.d.ts", "export interface Value {\n\tvalue: number;\n}\n"],
+		["sub/dist/index.d.ts", "export type Sub = string;\n"],
+	] as const) {
+		mark();
+		writeFileSync(join(directory, file), body);
+		expect(await cached(directory, cache, built)).toEqual(rendered);
+	}
+});
+
+test("a built dependency's own dependencies stay undeclared for the package", async () => {
+	const { directory, built, cache } = staged(
+		`import type { Sub } from "sub";\nexport declare function read(): Sub;\n`,
+	);
+	await expect(cached(directory, cache, built)).rejects.toThrow("not consumable");
+});
+
+test("a built dependency's entrypoints name its modules as its emitted manifest lists them", async () => {
+	const { directory, built, cache } = staged(`export * as Pre from "dep/prefix";\n`);
+	expect((await cached(directory, cache, built)).get("index.api.md")).toContain('export * as Pre from "dep/prefix";');
 });

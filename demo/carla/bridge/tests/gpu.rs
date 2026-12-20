@@ -14,8 +14,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use carla_bridge::Bridge;
 use carla_bridge::protocol::{self, Event, Frame, Rendition, Request};
+use carla_bridge::{Bridge, Previous};
 use moq_video::decode::{Backend, Config, Decoder};
 use moq_video::{Output, Size};
 use standin::{Camera, Gpu};
@@ -212,6 +212,17 @@ fn until(_what: &str, mut done: impl FnMut() -> bool) {
 	}
 }
 
+/// Render frame `number` at `timestamp_us` once a slot is idle, returning how
+/// that slot's previous use ended.
+fn render(camera: &mut Camera, number: u64, timestamp_us: u64) -> Previous {
+	loop {
+		if let Some(previous) = camera.render(color(number), number, timestamp_us) {
+			return previous;
+		}
+		std::thread::yield_now();
+	}
+}
+
 /// Latency from submitting a picture to receiving its packets, for the report.
 #[derive(Default)]
 struct Latency(Vec<Duration>);
@@ -243,7 +254,7 @@ impl Latency {
 )]
 fn step(camera: &mut Camera, worker: &mut Worker, latency: &mut Latency, number: u64, renditions: &[u8]) -> Vec<bool> {
 	let rgb = color(number);
-	until("an idle slot", || camera.render(rgb, number, number * STEP_US));
+	render(camera, number, number * STEP_US);
 	let submitted = std::time::Instant::now();
 	let keyframes = renditions
 		.iter()
@@ -358,9 +369,7 @@ fn gpu_video_reaches_the_worker() {
 	});
 	until("the hd camera", || hd.wanted());
 	let in_flight = next();
-	until("an idle slot", || {
-		hd.render(color(in_flight), in_flight, in_flight * STEP_US)
-	});
+	render(&mut hd, in_flight, in_flight * STEP_US);
 	drop(hd);
 	// Nothing left covers hd, so nothing renders.
 	until("the sd camera to park", || !sd.wanted());
@@ -370,8 +379,7 @@ fn gpu_video_reaches_the_worker() {
 	});
 	until("the sd camera", || sd.wanted());
 	let resumed = next();
-	let rgb = color(resumed);
-	until("an idle slot", || sd.render(rgb, resumed, resumed * STEP_US));
+	render(&mut sd, resumed, resumed * STEP_US);
 	// The closed camera's last picture may or may not have been encoded.
 	let frame = loop {
 		let Event::Frame(frame) = worker.next() else {
@@ -408,7 +416,8 @@ fn gpu_video_reaches_the_worker() {
 	// the cameras.
 	drop(worker);
 	drop(sd);
-	let sd = Camera::new(&gpu, &bridge, STREAM, SD, 3);
+	// One slot, so every picture reuses it.
+	let mut sd = Camera::new(&gpu, &bridge, STREAM, SD, 1);
 	let mut worker = Worker::connect(bridge.path());
 	worker.open(10);
 	worker.send(Request::Demand {
@@ -416,6 +425,30 @@ fn gpu_video_reaches_the_worker() {
 		renditions: 0b01,
 	});
 	until("the replacement sd camera", || sd.wanted());
+
+	eprintln!("-- a skipped picture's slot comes back after the camera's own copy");
+	let first = next();
+	assert_eq!(render(&mut sd, first, first * STEP_US), Previous::Fresh);
+	assert!(worker.frame(0, first, color(first)).keyframe);
+	// The same instant again: the stream skips it without publishing.
+	assert!(matches!(
+		render(&mut sd, first, first * STEP_US),
+		Previous::Encoded { .. }
+	));
+	// The skipped slot is reacquired after its own ready signal, and the
+	// picture copied into it then decodes in its own color.
+	let second = next();
+	assert!(matches!(
+		render(&mut sd, second, second * STEP_US),
+		Previous::Skipped { .. }
+	));
+	assert!(!worker.frame(0, second, color(second)).keyframe);
+	let third = next();
+	assert!(matches!(
+		render(&mut sd, third, third * STEP_US),
+		Previous::Encoded { .. }
+	));
+	assert!(!worker.frame(0, third, color(third)).keyframe);
 
 	eprintln!("-- a departed worker parks the cameras");
 	let checked = checked + worker.checked;

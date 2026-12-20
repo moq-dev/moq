@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::frame::vulkan::tests::Producer;
-use crate::frame::vulkan::{Format, Slot as VulkanSlot, Timeline};
+use crate::frame::vulkan::{Format, Timeline};
 use crate::{Frame as VideoFrame, Surface};
 
 /// A gradient with structure on both axes, so a pitch, plane, or channel-order
@@ -101,7 +101,7 @@ fn nvenc(size: Size, color: Color) -> crate::encode::Encoder {
 	crate::encode::Encoder::new(&config).expect("open NVENC")
 }
 
-/// Real hardware only, and loud about it: the opt-in `just rs gpu`
+/// Real hardware only, and loud about it: the opt-in `just rs nvidia`
 /// recipe runs this, and a machine without the GPU path fails rather than
 /// reporting a pass it did not earn.
 ///
@@ -111,7 +111,7 @@ fn nvenc(size: Size, color: Color) -> crate::encode::Encoder {
 /// stage against a CPU reference; they are instrumentation, the production API
 /// exposes no CPU pixel path.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_convert_resize_encode() {
 	// Both renditions clear NVENC's minimum encode width, which an RTX 3070 Ti
 	// reports as 145: 160x96 opens a session, 144x128 is refused with "Frame
@@ -120,16 +120,16 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let size = Size::new(320, 192);
 	let sd = Size::new(160, 96);
 	let color = Color::BT709;
-	let mut producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
+	let producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
 	let converter = Converter::new(0, color, NonZeroUsize::new(3).unwrap()).expect("CUDA converter");
 	assert_eq!(converter.color(), color);
 
 	// Round one, RGBA: conversion, resize, and the pool bound.
-	let image = producer.contract(Format::Rgba8);
-	let slot = VulkanSlot::new(producer.export(), image, ()).expect("import RGBA image");
+	let mut slot = producer.slot();
 	let rgba = gradient(size, Format::Rgba8, 0);
 	let expected = reference(&rgba, size, color);
-	producer.upload(&rgba, None, 1);
+	slot.owner_mut().upload(&rgba, None, 1);
+	// Slot contract: the upload submitted the release and signals this timeline.
 	let (frame, completion) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
 
 	let converted = converter
@@ -215,8 +215,9 @@ async fn vulkan_cuda_convert_resize_encode() {
 
 	// Round two, BGRA: the same picture in the other channel order converts to
 	// the same samples, and both renditions encode through NVENC in place.
-	let image = producer.contract(Format::Bgra8);
-	let mut slot = VulkanSlot::new(producer.export(), image, ()).expect("import BGRA image");
+	let mut slot = Producer::on(size, 0x10de, Format::Bgra8)
+		.expect("NVIDIA BGRA producer")
+		.slot();
 	let mut hd = nvenc(size, color);
 	let mut sd_encoder = nvenc(sd, color);
 	assert_eq!(hd.name(), "nvenc");
@@ -231,9 +232,10 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let mut expected = None;
 
 	for i in 0..8u64 {
-		let ready = 2 * i + 3;
+		let ready = 2 * i + 1;
 		let bgra = gradient(size, Format::Bgra8, i as usize * 4);
-		producer.upload(&bgra, Some(ready - 1), ready);
+		slot.owner_mut().upload(&bgra, (i > 0).then_some(ready - 1), ready);
+		// Slot contract: the upload submitted the release and signals this timeline.
 		let (frame, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
 
 		let converted = converter
@@ -379,7 +381,7 @@ impl Stage {
 /// only host traffic is each rendition's compressed bitstream; run the binary
 /// under `nsys profile --trace=cuda` to see that no `cuMemcpy` happens at all.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_three_view_workload() {
 	const VIEWS: usize = 3;
 	const WARMUP: u64 = 10;
@@ -399,11 +401,10 @@ async fn vulkan_cuda_three_view_workload() {
 
 	let mut views = Vec::new();
 	for _ in 0..VIEWS {
-		let mut producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
-		let image = producer.contract(Format::Rgba8);
-		let slot = VulkanSlot::new(producer.export(), image, ()).expect("import view");
-		producer.upload(&pictures[0], None, 1);
-		views.push((producer, Some(slot), nvenc(size, color), nvenc(sd, color), 1u64));
+		let producer = Producer::new(size).expect("no Vulkan NVIDIA device: this opt-in test needs one");
+		let mut slot = producer.slot();
+		slot.owner_mut().upload(&pictures[0], None, 1);
+		views.push((Some(slot), nvenc(size, color), nvenc(sd, color), 1u64));
 	}
 
 	let mut upload = Stage::default();
@@ -430,14 +431,14 @@ async fn vulkan_cuda_three_view_workload() {
 		let deadline = kio::clock::now().saturating_add(tick);
 		let timestamp = moq_net::Timestamp::from_micros(tick_index * 33_333).unwrap();
 
-		for (producer, slot, hd, small, signal) in &mut views {
-			let (frame, completion) = publish
-				.measure(|| {
-					slot.take()
-						.unwrap()
-						.publish(Timeline::new(*signal, *signal + 1).unwrap())
-				})
-				.unwrap();
+		for (slot, hd, small, signal) in &mut views {
+			let (frame, completion) = publish.measure(|| {
+				// Slot contract: this iteration's upload already submitted the release.
+				slot.take()
+					.unwrap()
+					.publish(Timeline::new(*signal, *signal + 1).unwrap())
+					.unwrap()
+			});
 
 			let converted = convert
 				.measure(|| converter.reserve().expect("a free buffer").convert(&frame))
@@ -454,7 +455,7 @@ async fn vulkan_cuda_three_view_workload() {
 			bytes.1 += packets.iter().map(|p| p.payload.len()).sum::<usize>();
 
 			let (wall, cpu) = (kio::clock::now(), cpu_now());
-			let returned = completion.wait().await.expect("completion worker stopped");
+			let mut returned = completion.wait().await.expect("completion worker stopped");
 			complete.wall.push(wall.elapsed());
 			complete.cpu.push(cpu_now() - cpu);
 
@@ -462,7 +463,7 @@ async fn vulkan_cuda_three_view_workload() {
 			// signals the value the next publish declares ready.
 			*signal += 2;
 			let picture = &pictures[(tick_index as usize + 1) % pictures.len()];
-			upload.measure(|| producer.upload(picture, Some(*signal - 1), *signal));
+			upload.measure(|| returned.owner_mut().upload(picture, Some(*signal - 1), *signal));
 			*slot = Some(returned);
 		}
 
@@ -551,12 +552,12 @@ fn auto_external_captures_are_distinguishable() {
 /// the CPU conversion and resize of what the producer uploaded, so stale,
 /// black, or channel-swapped output fails.
 #[tokio::test]
-#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC"]
+#[ignore = "requires a Linux NVIDIA GPU with Vulkan/CUDA external memory and NVENC; run just rs nvidia"]
 async fn vulkan_cuda_auto_external_encode() {
 	let size = Size::new(320, 192);
 	let color = Color::BT709;
-	let mut producer = Producer::new(size).expect("NVIDIA Vulkan device required by opted-in test");
-	let device = producer.contract(Format::Rgba8).device;
+	let producer = Producer::new(size).expect("NVIDIA Vulkan device required by opted-in test");
+	let device = producer.contract().device;
 	let decode = crate::decode::Config {
 		backend: crate::decode::Backend::Software,
 		..crate::decode::Config::new()
@@ -578,15 +579,18 @@ async fn vulkan_cuda_auto_external_encode() {
 
 	let mut capture = 0u64;
 	for format in [Format::Rgba8, Format::Bgra8] {
-		let mut slot = VulkanSlot::new(producer.export(), producer.contract(format), ()).unwrap();
-		for _ in 0..3 {
-			let ready = capture * 2 + 1;
+		let mut slot = Producer::on(size, 0x10de, format)
+			.expect("NVIDIA Vulkan producer")
+			.slot();
+		for slot_frame in 0..3 {
+			let ready = slot_frame * 2 + 1;
 			let shift = capture_shift(size, capture);
-			producer.upload(
+			slot.owner_mut().upload(
 				&gradient(size, format, shift),
-				(capture > 0).then_some(ready - 1),
+				(slot_frame > 0).then_some(ready - 1),
 				ready,
 			);
+			// Slot contract: the upload submitted the release and signals this timeline.
 			let (image, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
 			let timestamp = moq_net::Timestamp::from_micros(capture * 33_333).unwrap();
 			let frame = VideoFrame::new(timestamp, Surface::Vulkan(image));
@@ -630,4 +634,86 @@ async fn vulkan_cuda_auto_external_encode() {
 			capture += 1;
 		}
 	}
+}
+
+/// GPU (box filter) and CPU (bilinear convolution) resizes agree on a smooth
+/// gradient.
+#[test]
+#[ignore = "requires a Linux NVIDIA GPU with CUDA; run just rs nvidia"]
+fn cuda_resize_matches_cpu() {
+	let ctx = CudaContext::new(0).expect("CUDA device 0");
+
+	let (w, h) = (322u32, 242u32); // odd-ish sizes: exercise pitch != width
+	let src_i420 = crate::frame::tests::gradient_i420(w, h);
+
+	// Upload as pitched NV12: Y rows, then interleaved UV rows.
+	let pitch = 512u32;
+	let frame = Frames::new(&ctx).alloc(Size::new(w, h), pitch).unwrap();
+	let mut host = vec![0u8; pitch as usize * h as usize * 3 / 2];
+	for row in 0..h as usize {
+		let dst = row * pitch as usize;
+		host[dst..dst + w as usize].copy_from_slice(&src_i420.y()[row * w as usize..(row + 1) * w as usize]);
+	}
+	let (cw, ch) = (w as usize / 2, h as usize / 2);
+	for row in 0..ch {
+		let dst = (h as usize + row) * pitch as usize;
+		for col in 0..cw {
+			host[dst + 2 * col] = src_i420.u()[row * cw + col];
+			host[dst + 2 * col + 1] = src_i420.v()[row * cw + col];
+		}
+	}
+	// SAFETY: the frame's buffer is exactly host.len() bytes.
+	unsafe { result::memcpy_htod_sync(frame.device_ptr(), &host) }.unwrap();
+
+	let scaled = frame.resize(Size::new(160, 120)).unwrap();
+	let gpu = scaled.download_i420().unwrap();
+	let cpu = src_i420.resize(Size::new(160, 120)).unwrap();
+
+	assert_eq!((gpu.width, gpu.height), (160, 120));
+	assert!(mae(gpu.y(), cpu.y()) < 4, "GPU and CPU luma disagree");
+	assert!(mae(gpu.u(), cpu.u()) < 4, "GPU and CPU u disagree");
+	assert!(mae(gpu.v(), cpu.v()) < 4, "GPU and CPU v disagree");
+}
+
+fn gray_frame(pool: &Frames) -> Frame {
+	let frame = pool.alloc(Size::new(32, 32), 32).unwrap();
+	// SAFETY: allocation made its context current and the frame owns the full buffer.
+	unsafe { result::memset_d8_sync(frame.device_ptr(), 128, frame.buf.len) }.unwrap();
+	frame
+}
+
+#[test]
+#[ignore = "requires CUDA, run just rs nvidia"]
+fn resize_releases_idle_context() {
+	let ctx = CudaContext::new(0).unwrap();
+	let context = Arc::downgrade(&ctx);
+	let pool = Frames::new(&ctx);
+	let frame = gray_frame(&pool);
+	let mut target = Target::new(&ctx, Size::new(16, 16)).unwrap();
+	target.fill(&frame).unwrap();
+	let loaded = Arc::downgrade(&kernels(&ctx).unwrap());
+	drop(ctx);
+	drop(frame);
+	drop(pool);
+	assert!(loaded.upgrade().is_some());
+	drop(target);
+	assert!(loaded.upgrade().is_none());
+	assert!(context.upgrade().is_none());
+}
+
+#[test]
+#[ignore = "requires CUDA, run just rs nvidia"]
+fn resize_reuses_kernels_between_frames() {
+	let ctx = CudaContext::new(0).unwrap();
+	let pool = Frames::new(&ctx);
+	let resize = || {
+		let frame = gray_frame(&pool);
+		frame.resize(Size::new(16, 16)).unwrap();
+	};
+	resize();
+	let first = Arc::downgrade(&kernels(&ctx).unwrap());
+	resize();
+	assert!(Arc::ptr_eq(&first.upgrade().unwrap(), &kernels(&ctx).unwrap()));
+	drop(pool);
+	assert!(first.upgrade().is_none());
 }

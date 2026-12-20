@@ -73,6 +73,10 @@ Timer callbacks may arm timers, but must leave driving that clock to their calle
 wall time without the jitter of subtracting two live reads. On the host it is
 the realm's performance time origin; on a `Manual` it follows `stepWall()`.
 
+`Clock.current()` captures the installed clock, and its `now()` keeps reading
+that clock after another is installed or it is closed, like `kio::clock::Clock`.
+Use it for stamps that something long-lived compares later, such as an age.
+
 Installation is scoped to the current JS realm. Close the handle `install()`
 returns in `finally`, and keep tests sharing that realm serial. Timers remain bound to the clock on
 which they were created, even after restoration. Host timers used by a test

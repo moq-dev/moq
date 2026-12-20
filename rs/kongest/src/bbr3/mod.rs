@@ -91,6 +91,33 @@ const BETA: f64 = 0.7;
 /// the queue at 15% of that rate.
 const DELAY_BETA: f64 = 0.85;
 
+/// Minimum ratio of a completed round's floor RTT to `min_rtt` for the RTT-based lossless
+/// capacity-drop detector to treat the path as holding a standing queue.
+const STEP_DOWN_RTT_RATIO: f64 = 2.0;
+
+/// Minimum absolute standing queueing delay (`round_min_rtt - min_rtt`) required before the
+/// RTT-based capacity-drop detector acts, preventing low-RTT LAN jitter from tripping it.
+const STEP_DOWN_MIN_QUEUE: Duration = Duration::from_millis(20);
+
+/// A completed round's ceiling delivery rate must sit below this fraction of `BBR.bw` alongside
+/// a standing queue to count as a lossless capacity drop (as opposed to reverse-path ACK delay,
+/// where forward delivery stays near `BBR.bw`).
+const STEP_DOWN_BW_RATIO: f64 = 0.75;
+
+/// Consecutive completed rounds meeting the standing-queue and low-delivery criteria before
+/// issuing a tentative `bw_delay` cut.
+const STEP_DOWN_ROUNDS: u8 = 2;
+
+/// A tentative RTT step-down cut is confirmed if the next completed round's floor RTT drops below
+/// this share of the pre-cut round's floor RTT (or back within [`STEP_DOWN_CLEAR_RTT_RATIO`]);
+/// otherwise the standing queue belongs to a competing loss-based flow or a propagation-RTT jump,
+/// and the detector stands down.
+const STEP_DOWN_DRAIN_RATIO: f64 = 0.90;
+
+/// Ratio of `round_min_rtt` to `min_rtt` at or below which a standing queue is considered drained
+/// (re-arming the detector after standing down, or confirming a tentative cut).
+const STEP_DOWN_CLEAR_RTT_RATIO: f64 = 1.5;
+
 /// equivalent to BBR.Headroom: A constant specifying the multiplicative factor to apply to
 /// BBR.inflight_longterm when calculating a volume of free headroom to try to leave unused in the
 /// path (e.g. free space in the bottleneck buffer or free time slots in the bottleneck link) that
@@ -422,7 +449,8 @@ pub(crate) struct Bbr3 {
     /// entering ProbeRTT, where competing BBR flows converge.
     probe_rtt_skip_app_limited: bool,
     /// Set once loss or CE signalled congestion since BBR.min_rtt_stamp last moved, holding the
-    /// lowest RTT sample since the latest signal. Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
+    /// lowest RTT sample since the latest signal. While set, it rules out duplicate probe fill.
+    /// Above [`SIMILAR_MIN_RTT`] of BBR.min_rtt, it
     /// denies a skip: the flow shares a full queue whose delay only ProbeRTT re-measures, and
     /// beside a loss-based flow, skipping would hold BBR.min_rtt below the queue that flow keeps
     /// and yield to it. Persistent loss with a queue thus never postpones ProbeRTT.
@@ -531,10 +559,70 @@ pub(crate) struct Bbr3 {
     /// [`Config::delay_bound`] is set.
     delay: Option<delay::Detector>,
     /// The delay bound's ceiling on BBR.bw: the most the path delivered without its queue
-    /// growing. Infinite until the queue first grows, and always without the delay bound.
+    /// growing. Infinite until the queue first grows or the RTT-based lossless capacity-drop
+    /// detector acts.
     bw_delay: f64,
     /// C.delivered when the delay bound last acted, which it does once per round trip.
     delay_round_delivered: u64,
+    /// The RTT-based lossless capacity-drop detector, enabled by [`Config::kbr`], until the peer's
+    /// receive timestamps hand `bw_delay` to the delay bound.
+    rtt_step_down: Option<RttStepDown>,
+    #[cfg(feature = "_ablation")]
+    ablation: Ablation,
+}
+
+/// The RTT-based lossless capacity-drop detector: its lifecycle and the round it is measuring.
+#[derive(Debug, Clone, Copy, Default)]
+struct RttStepDown {
+    phase: StepDownPhase,
+    round: StepDownRound,
+}
+
+/// Lifecycle of the RTT-based lossless capacity-drop detector.
+#[derive(Debug, Clone, Copy)]
+enum StepDownPhase {
+    /// Counting consecutive completed rounds with a standing queue and depressed delivery rate.
+    Watching { rounds: u8 },
+    /// Applied a tentative `bw_delay` cut; waiting out the round whose packets were sent before
+    /// it, which say nothing of whether it drained the queue.
+    Cut { prev_rtt: Duration },
+    /// Measuring a round of packets sent after the cut, to verify the standing queue shrank below
+    /// `prev_rtt`.
+    Verifying { prev_rtt: Duration },
+    /// Competing loss-based traffic or a propagation-RTT increase prevented draining; `bw_delay`
+    /// stays lifted until a lossless round sees the standing queue clear.
+    StandingDown,
+}
+
+impl Default for StepDownPhase {
+    fn default() -> Self {
+        Self::Watching { rounds: 0 }
+    }
+}
+
+/// What the RTT-based detector saw over one round.
+#[derive(Debug, Clone, Copy)]
+struct StepDownRound {
+    /// The least RTT sampled: the standing queue's floor.
+    min_rtt: Option<Duration>,
+    /// The most delivery rate sampled: the bottleneck's ceiling.
+    max_bw: f64,
+    /// Whether a packet was declared lost.
+    loss: bool,
+    /// Whether every ACK arrived in ProbeBW_DOWN, CRUISE, or REFILL with a sample that wasn't
+    /// application-limited, so neither a probe nor the application shaped the round.
+    steady: bool,
+}
+
+impl Default for StepDownRound {
+    fn default() -> Self {
+        Self {
+            min_rtt: None,
+            max_bw: 0.0,
+            loss: false,
+            steady: true,
+        }
+    }
 }
 
 impl Bbr3 {
@@ -549,26 +637,9 @@ impl Bbr3 {
         // The 1200-based default may not hold one datagram of a larger MTU, which would block
         // the first packet with nothing in flight to ever open the window.
         let initial_cwnd = config.initial_window.max(min_pipe_cwnd);
-        let startup_pacing_gain = config.startup_pacing_gain.unwrap_or(STARTUP_PACING_GAIN);
-        let default_pacing_gain = config.default_pacing_gain.unwrap_or(DEFAULT_PACING_GAIN);
-        let probe_bw_down_pacing_gain = config
-            .probe_bw_down_pacing_gain
-            .unwrap_or(PROBE_BW_DOWN_PACING_GAIN);
-        let probe_bw_up_pacing_gain = config
-            .probe_bw_up_pacing_gain
-            .unwrap_or(PROBE_BW_UP_PACING_GAIN);
-        let drain_pacing_gain = config.drain_pacing_gain.unwrap_or(DRAIN_PACING_GAIN);
-        let pacing_margin_percent = config
-            .pacing_margin_percent
-            .unwrap_or(PACING_MARGIN_PERCENT);
-        let default_cwnd_gain = config.default_cwnd_gain.unwrap_or(DEFAULT_CWND_GAIN);
-        let probe_bw_up_cwnd_gain = config
-            .probe_bw_up_cwnd_gain
-            .unwrap_or(PROBE_BW_UP_CWND_GAIN);
-        let probe_rtt_cwnd_gain = config.probe_rtt_cwnd_gain.unwrap_or(PROBE_RTT_CWND_GAIN);
         // the calculation for initial pacing rate described here <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.2>
         let nominal_bandwidth = initial_cwnd as f64 / 0.001;
-        let pacing_rate = startup_pacing_gain * nominal_bandwidth;
+        let pacing_rate = STARTUP_PACING_GAIN * nominal_bandwidth;
         Self {
             smss,
             initial_cwnd,
@@ -581,17 +652,17 @@ impl Bbr3 {
             pacer: Pacer::new(init.rtt, initial_cwnd, init.mtu, init.now),
             // Keep the first flight conservative until an ACK measures the path's RTT.
             send_quantum: smss,
-            pacing_gain: startup_pacing_gain,
-            startup_pacing_gain,
-            default_pacing_gain,
-            probe_bw_down_pacing_gain,
-            probe_bw_up_pacing_gain,
-            drain_pacing_gain,
-            pacing_margin_percent,
-            cwnd_gain: default_cwnd_gain,
-            default_cwnd_gain,
+            pacing_gain: STARTUP_PACING_GAIN,
+            startup_pacing_gain: STARTUP_PACING_GAIN,
+            default_pacing_gain: DEFAULT_PACING_GAIN,
+            probe_bw_down_pacing_gain: PROBE_BW_DOWN_PACING_GAIN,
+            probe_bw_up_pacing_gain: PROBE_BW_UP_PACING_GAIN,
+            drain_pacing_gain: DRAIN_PACING_GAIN,
+            pacing_margin_percent: PACING_MARGIN_PERCENT,
+            cwnd_gain: DEFAULT_CWND_GAIN,
+            default_cwnd_gain: DEFAULT_CWND_GAIN,
             probe_rng,
-            probe_bw_up_cwnd_gain,
+            probe_bw_up_cwnd_gain: PROBE_BW_UP_CWND_GAIN,
             state: BbrState::Startup,
             undo_state: None,
             round_count: 0,
@@ -631,7 +702,7 @@ impl Bbr3 {
             min_rtt_filter_len: MIN_RTT_FILTER_LEN,
             // Infinity, as for `min_rtt`: a min filter zero-initialized is never lowered.
             later_min_rtt: Duration::from_secs(u64::MAX),
-            probe_rtt_cwnd_gain,
+            probe_rtt_cwnd_gain: PROBE_RTT_CWND_GAIN,
             probe_rtt_duration: Duration::from_millis(PROBE_RTT_DURATION_MS),
             probe_rtt_cwnd: u64::MAX,
             probe_rtt_skip_app_limited: false,
@@ -676,7 +747,30 @@ impl Bbr3 {
             delay: config.delay_bound.then(delay::Detector::default),
             bw_delay: f64::INFINITY,
             delay_round_delivered: 0,
+            rtt_step_down: config.rtt_step_down.then(RttStepDown::default),
+            #[cfg(feature = "_ablation")]
+            ablation: config.ablation.clone(),
         }
+    }
+
+    /// The application-limited aged estimate, or infinite with the `_ablation` feature's
+    /// [`Config::aged_estimate`] off, so every minimum it joins falls back to BBR.max_bw.
+    fn aged_bw(&self) -> f64 {
+        #[cfg(feature = "_ablation")]
+        if self.ablation.no_aged_estimate {
+            return f64::INFINITY;
+        }
+        self.aged_bw_filter.max()
+    }
+
+    /// Whether an application-limited flow may skip a due ProbeRTT, which only the
+    /// `_ablation` feature's [`Config::probe_rtt_skip`] turns off.
+    fn skips_probe_rtt(&self) -> bool {
+        #[cfg(feature = "_ablation")]
+        if self.ablation.no_probe_rtt_skip {
+            return false;
+        }
+        self.probe_rtt_skip_app_limited
     }
 
     /// equivalent to BBRUpdateModelAndState <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.2.3>
@@ -794,18 +888,19 @@ impl Bbr3 {
         }
     }
 
+    /// equivalent to IsProbingBW <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
+    fn is_probing_bw(&self) -> bool {
+        matches!(
+            self.state,
+            BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Refill | ProbeBwSubstate::Up)
+        )
+    }
+
     /// equivalent to BBRAdaptLowerBoundsFromCongestion <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.3>
     fn adapt_lower_bounds_from_congestion(&mut self) {
-        match self.state {
-            BbrState::ProbeBw(ProbeBwSubstate::Refill)
-            | BbrState::ProbeBw(ProbeBwSubstate::Up)
-            | BbrState::Startup => {}
-            _ => {
-                if self.loss_in_round || self.ce_in_round {
-                    self.init_lower_bounds();
-                    self.loss_lower_bounds();
-                }
-            }
+        if (self.loss_in_round || self.ce_in_round) && !self.is_probing_bw() {
+            self.init_lower_bounds();
+            self.loss_lower_bounds();
         }
     }
 
@@ -854,7 +949,7 @@ impl Bbr3 {
             self.extra_acked_interval_start = Some(now);
             expected_delivered = 0;
         }
-        self.extra_acked_delivered += newly_acked;
+        self.extra_acked_delivered = self.extra_acked_delivered.saturating_add(newly_acked);
 
         let mut extra = self
             .extra_acked_delivered
@@ -1160,12 +1255,14 @@ impl Bbr3 {
 
     /// equivalent to BBRIsTimeToCruise <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     ///
-    /// The one `Inflight` the draft computes from BBR.max_bw rather than BBR.bw.
+    /// The one `Inflight` the draft computes from BBR.max_bw rather than BBR.bw, here capped by
+    /// `bw_delay`: once the delay bound or KBR's step-down has measured the path slower than a
+    /// stale max_bw, Down drains the queue to that rate's BDP instead of the old rate's.
     fn maybe_update_budget_and_time_to_cruise(&mut self) -> bool {
         if self.inflight > self.inflight_with_headroom() {
             return false;
         }
-        if self.inflight > self.get_inflight(self.max_bw, 1.0) {
+        if self.inflight > self.get_inflight(self.max_bw.min(self.bw_delay), 1.0) {
             return false;
         }
         true
@@ -1260,8 +1357,7 @@ impl Bbr3 {
         let queued = self.probe_rtt_congested.is_some_and(|congested| {
             congested.as_secs_f64() > self.min_rtt.as_secs_f64() * SIMILAR_MIN_RTT
         });
-        if self.min_rtt_expired && !self.idle_restart && self.probe_rtt_skip_app_limited && !queued
-        {
+        if self.min_rtt_expired && !self.idle_restart && self.skips_probe_rtt() && !queued {
             self.min_rtt_expired = false;
             self.min_rtt = Ord::min(self.later_min_rtt, rate_sample.rtt);
             self.set_min_rtt_stamp(now);
@@ -1334,6 +1430,10 @@ impl Bbr3 {
 
     /// equivalent to BBREnterProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
     fn enter_probe_rtt(&mut self) {
+        #[cfg(feature = "_ablation")]
+        if let Some(entries) = &self.ablation.probe_rtt_entries {
+            entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.state = BbrState::ProbeRtt;
         self.prev_probe_precautionary = false;
         self.pacing_gain = self.default_pacing_gain;
@@ -1472,13 +1572,17 @@ impl Bbr3 {
         self.set_cwnd(newly_acked);
     }
 
+    fn growing_window(&self) -> bool {
+        self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd
+    }
+
     /// equivalent to BBRSetCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.6>
     fn set_cwnd(&mut self, newly_acked: u64) {
         self.update_max_inflight();
         if self.full_bw_reached {
-            self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
-        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
-            self.cwnd += newly_acked;
+            self.cwnd = Ord::min(self.cwnd.saturating_add(newly_acked), self.max_inflight);
+        } else if self.growing_window() {
+            self.cwnd = self.cwnd.saturating_add(newly_acked);
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
         self.bound_cwnd_for_probe_rtt();
@@ -1492,7 +1596,7 @@ impl Bbr3 {
     /// BBR.bw * BBR.min_rtt for `target_inflight`.
     fn update_max_inflight(&mut self) {
         let mut inflight_cap = self.bdp_multiple(self.bw, self.cwnd_gain);
-        inflight_cap += self.extra_acked;
+        inflight_cap = inflight_cap.saturating_add(self.extra_acked);
         self.max_inflight = self.quantization_budget(inflight_cap);
     }
 
@@ -1502,7 +1606,7 @@ impl Bbr3 {
         let mut inflight_cap = Ord::max(inflight_cap, self.offload_budget);
         inflight_cap = Ord::max(inflight_cap, self.min_pipe_cwnd);
         if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-            inflight_cap += 2 * self.smss;
+            inflight_cap = inflight_cap.saturating_add(2 * self.smss);
         }
         inflight_cap
     }
@@ -1594,7 +1698,9 @@ impl Bbr3 {
             self.init_pacing_rate_from_rtt();
         }
         let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
-        if self.full_bw_reached || rate > self.pacing_rate {
+        // CE on an ACK-only packet can end Startup before the first delivery sample.
+        // Keep the initial rate until bandwidth can set the pace.
+        if (self.full_bw_reached && self.bw > 0.0) || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
     }
@@ -1653,6 +1759,9 @@ impl Bbr3 {
         self.start_congestion_round();
         self.loss_in_round = true;
         self.loss_events_in_round = self.loss_events_in_round.saturating_add(1);
+        if let Some(detector) = &mut self.rtt_step_down {
+            detector.round.loss = true;
+        }
     }
 
     /// Opens the loss round on its first congestion signal, loss or CE, as draft-07's NoteLoss
@@ -1798,6 +1907,11 @@ impl Bbr3 {
         self.pacing_gain = self.probe_bw_down_pacing_gain;
         self.cwnd_gain = self.default_cwnd_gain;
         self.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
+        // ProbeBW_UP intentionally paced at 1.25x to build a small probe queue; don't let its
+        // trailing packets trip `DELAY_BETA` on the ACK that transitions into ProbeBW_DOWN.
+        if self.delay.is_some() {
+            self.delay_round_delivered = self.delivered;
+        }
     }
 
     /// equivalent to BBRResetCongestionSignals <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.3>
@@ -1856,10 +1970,16 @@ impl Bbr3 {
             BbrState::ProbeBw(ProbeBwSubstate::Up) => self.bw_probe_fill,
             _ => false,
         };
-        if !probing || self.min_rtt == Duration::from_secs(u64::MAX) {
+        // A competing flow can inflate even the minimum RTT, making a full queue
+        // look like spare inflight capacity. After loss or CE, leave probing to
+        // real traffic until the min RTT filter restarts or the loss is undone.
+        if !probing
+            || self.min_rtt == Duration::from_secs(u64::MAX)
+            || self.probe_rtt_congested.is_some()
+        {
             return None;
         }
-        let bw = self.bw.min(self.aged_bw_filter.max());
+        let bw = self.bw.min(self.aged_bw());
         let bdp = bw * self.min_rtt.as_secs_f64();
         let inflight = (self.probe_bw_up_pacing_gain * bdp) as u64;
         // BBRQuantizationBudget, without the side effects `get_inflight` has on BBR.bdp, nor the
@@ -1867,7 +1987,7 @@ impl Bbr3 {
         // more packets only queue ahead of the next frame, over a round trip at 10ms.
         // The offload budget is taken at the aged rates: at BBR.max_bw's pacing rate, a fast
         // path that slowed would keep a floor of up to 64 KiB queued.
-        let aged_max_bw = self.max_bw.min(self.aged_bw_filter.max());
+        let aged_max_bw = self.max_bw.min(self.aged_bw());
         let scale = if self.bw > 0.0 { bw / self.bw } else { 1.0 };
         let quantum = self.send_quantum_at(self.pacing_rate * scale);
         let floor = self.offload_budget_at(quantum, aged_max_bw);
@@ -1888,9 +2008,8 @@ impl Bbr3 {
     /// Startup, Drain, and ProbeRTT are BBR3's own: Startup ends on its plateau or on loss, and
     /// Drain and ProbeRTT already send below the estimate.
     ///
-    /// A round that has measured no rate, as a zero-interval sample leaves it, bounds nothing,
-    /// as `update_max_bw` skips that sample: a zero bound would stop pacing until a probe the
-    /// path carries raised it.
+    /// A round that has measured no rate bounds nothing, as `update_max_bw` skips such a sample:
+    /// a zero bound would stop pacing until a probe the path carries raised it.
     fn bound_queue_growth(&mut self, now: Instant) {
         let Some(rs) = self.rs else {
             return;
@@ -1926,8 +2045,132 @@ impl Bbr3 {
             self.state,
             BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Up)
         );
-        if probing && !rs.is_app_limited && rs.delivery_rate > self.bw_delay {
+        // Like max_bw, a higher delivery sample proves the path carried the rate even
+        // when sparse frames leave every new probe flight marked application-limited.
+        if probing && rs.delivery_rate > self.bw_delay {
             self.bw_delay = rs.delivery_rate;
+            self.bound_bw_for_model();
+        }
+    }
+
+    /// Detects a lossless bottleneck capacity drop from round-level RTT and delivery rate when
+    /// peer receive timestamps are unavailable.
+    ///
+    /// Tracks the minimum RTT (standing-queue floor) and maximum delivery rate (bottleneck
+    /// ceiling) across each round so single-ACK reverse-path compression or jitter cannot spoof a
+    /// capacity drop. After [`STEP_DOWN_ROUNDS`] consecutive steady ProbeBW rounds with a standing
+    /// queue and depressed delivery rate, applies a tentative `DELAY_BETA` bound on `bw_delay`,
+    /// waits out the round of packets sent before it, and checks the next whether the standing
+    /// queue shrank:
+    /// - if it shrank, the queue was self-inflicted and `bw_delay` stays until `ProbeBW_UP` lifts
+    ///   it;
+    /// - if it did not shrink (or loss occurred under a queue before then), a competing
+    ///   loss-based flow or a propagation-RTT route change holds the RTT up, so `bw_delay` is
+    ///   lifted and the detector stands down until a lossless round sees the queue clear;
+    /// - if a probe or the application shaped the round, the trial ends with the cut in place.
+    ///
+    /// `prior_state` is the BBR state before this ACK's model steps, which the round it closes
+    /// ran in.
+    fn update_rtt_step_down(&mut self, prior_state: BbrState) {
+        let Some(mut detector) = self.rtt_step_down else {
+            return;
+        };
+        let Some(rs) = self.rs else {
+            return;
+        };
+        if self.min_rtt == Duration::from_secs(u64::MAX) {
+            return;
+        }
+        if !rs.rtt.is_zero() {
+            detector.round.min_rtt = Some(detector.round.min_rtt.map_or(rs.rtt, |m| m.min(rs.rtt)));
+        }
+        detector.round.max_bw = detector.round.max_bw.max(rs.delivery_rate);
+        detector.round.steady &= !rs.is_app_limited
+            && matches!(
+                prior_state,
+                BbrState::ProbeBw(
+                    ProbeBwSubstate::Down | ProbeBwSubstate::Cruise | ProbeBwSubstate::Refill
+                )
+            );
+
+        let min_rtt = self.min_rtt.as_secs_f64();
+        let clear = min_rtt * STEP_DOWN_CLEAR_RTT_RATIO;
+        if matches!(self.state, BbrState::ProbeBw(_))
+            && detector.round.loss
+            && rs.rtt.as_secs_f64() > clear
+        {
+            // A verified cut stays: only a tentative one may be the competing flow's queue.
+            if matches!(
+                detector.phase,
+                StepDownPhase::Cut { .. } | StepDownPhase::Verifying { .. }
+            ) {
+                self.lift_bw_delay();
+            }
+            detector.phase = StepDownPhase::StandingDown;
+        }
+
+        if self.round_start {
+            let round = std::mem::take(&mut detector.round);
+            detector.phase = self.step_down_round(detector.phase, round);
+        }
+        self.rtt_step_down = Some(detector);
+    }
+
+    /// Advances the RTT-based detector's `phase` over the round that just closed.
+    fn step_down_round(&mut self, phase: StepDownPhase, round: StepDownRound) -> StepDownPhase {
+        let min_rtt = self.min_rtt.as_secs_f64();
+        let clear = min_rtt * STEP_DOWN_CLEAR_RTT_RATIO;
+        // A round without an RTT sample says nothing of the queue.
+        let Some(round_min_rtt) = round.min_rtt else {
+            return phase;
+        };
+        let round_rtt = round_min_rtt.as_secs_f64();
+        match phase {
+            StepDownPhase::Cut { prev_rtt } => StepDownPhase::Verifying { prev_rtt },
+            StepDownPhase::StandingDown => {
+                if !round.loss && round_rtt <= clear {
+                    StepDownPhase::default()
+                } else {
+                    StepDownPhase::StandingDown
+                }
+            }
+            // A probe or an application-limited spell moves the queue on its own, so the trial
+            // ends without a verdict and the cut stays until a probe raises it.
+            StepDownPhase::Verifying { .. } if !round.steady => StepDownPhase::default(),
+            StepDownPhase::Verifying { prev_rtt } => {
+                if round_rtt < prev_rtt.as_secs_f64() * STEP_DOWN_DRAIN_RATIO || round_rtt <= clear
+                {
+                    StepDownPhase::default()
+                } else {
+                    self.lift_bw_delay();
+                    StepDownPhase::StandingDown
+                }
+            }
+            StepDownPhase::Watching { rounds } => {
+                let queue_grown = round_rtt > min_rtt * STEP_DOWN_RTT_RATIO
+                    && round_min_rtt.saturating_sub(self.min_rtt) > STEP_DOWN_MIN_QUEUE;
+                let bw_depressed =
+                    round.max_bw > 0.0 && round.max_bw < STEP_DOWN_BW_RATIO * self.bw;
+                if !(round.steady && queue_grown && bw_depressed) {
+                    return StepDownPhase::default();
+                }
+                let rounds = rounds.saturating_add(1);
+                if rounds < STEP_DOWN_ROUNDS {
+                    return StepDownPhase::Watching { rounds };
+                }
+                self.bw_delay = self.bw_delay.min(DELAY_BETA * round.max_bw);
+                self.bound_bw_for_model();
+                StepDownPhase::Cut {
+                    prev_rtt: round_min_rtt,
+                }
+            }
+        }
+    }
+
+    /// Lifts the RTT-based detector's `bw_delay` cut.
+    fn lift_bw_delay(&mut self) {
+        if self.bw_delay.is_finite() {
+            self.bw_delay = f64::INFINITY;
             self.bound_bw_for_model();
         }
     }
@@ -2011,6 +2254,9 @@ impl Controller for Bbr3 {
                 self.loss_round_delivered = delivered;
             }
         }
+        // The model steps may end a ProbeBW phase on this ACK, which still belongs to the round
+        // that phase ran.
+        let prior_state = self.state;
         if let Some(rs) = self.ack_rs {
             self.rs = Some(rs);
             self.update_model_and_state(
@@ -2021,22 +2267,36 @@ impl Controller for Bbr3 {
                 delivery,
             );
         }
-        // The ACK that ends a loss round acknowledges the first packet sent after that round's
-        // first loss, which is also what ends the recovery that loss began. The model steps
-        // judge the round they close, so they see the recovery as it was: otherwise Startup's
-        // high-loss exit, which asks for a full round in recovery, misses every round one
-        // recovery episode spans, and an application-limited sender never leaves Startup.
+        // A packet sent at recovery entry can end the loss round. Only a later send can
+        // also end recovery. When one ACK ends both, Startup's high-loss check must still
+        // see that the sender spent the whole round in recovery.
         if let Some(sent) = latest_sent {
             self.check_recovery_done(sent);
         }
         if self.ack_rs.is_none() {
             return;
         }
-        if let Some(grew) = self.delay.as_mut().map(delay::Detector::take_signal) {
-            self.raise_bw_delay();
-            if grew {
+        self.raise_bw_delay();
+        if self.delay.as_ref().is_some_and(delay::Detector::active) {
+            // Receive timestamps own `bw_delay` from here, and an unverified RTT cut goes with
+            // the detector that would have verified it.
+            if let Some(detector) = self.rtt_step_down.take()
+                && matches!(
+                    detector.phase,
+                    StepDownPhase::Cut { .. } | StepDownPhase::Verifying { .. }
+                )
+            {
+                self.lift_bw_delay();
+            }
+            if self
+                .delay
+                .as_mut()
+                .is_some_and(delay::Detector::take_signal)
+            {
                 self.bound_queue_growth(ack.now);
             }
+        } else {
+            self.update_rtt_step_down(prior_state);
         }
         self.update_control_parameters(newly_acked);
     }
@@ -2063,6 +2323,13 @@ impl Controller for Bbr3 {
         // No ACK may follow a loss timer, and a loss that ends ProbeBW_UP drops its gains.
         self.update_control_parameters(0);
         if loss.persistent {
+            // The loss round can end before recovery restores cwnd. Seed its first cut from
+            // the window before the collapse, as Linux BBRv3 does on entry to TCP_CA_Loss.
+            // https://github.com/google/bbr/blob/90210de4b779d40496dee0b89081780eeddf2a60/net/ipv4/tcp_bbr.c#L2329-L2335
+            // Ending ProbeBW_UP clears the round unless another loss follows in this batch.
+            if !self.is_probing_bw() && self.loss_in_round && self.inflight_shortterm == u64::MAX {
+                self.inflight_shortterm = self.cwnd.max(self.prior_cwnd);
+            }
             self.cwnd = self.min_pipe_cwnd;
         }
     }
@@ -2087,6 +2354,9 @@ impl Controller for Bbr3 {
         self.bound_cwnd_for_probe_rtt();
         self.loss_in_round = false;
         self.loss_events_in_round = 0;
+        if let Some(detector) = &mut self.rtt_step_down {
+            detector.round.loss = false;
+        }
         // An earlier signal still stands, and the samples since this episode began followed it.
         self.probe_rtt_congested = self
             .undo_probe_rtt_congested
@@ -2147,6 +2417,16 @@ impl Controller for Bbr3 {
         self.max_ack_delay = requested_max_ack_delay;
     }
 
+    fn needs_dense_acks(&self) -> bool {
+        // A round can start on an application-limited sample even while a keyframe
+        // fills the window. Wait for a whole round without blocking on it.
+        self.state == BbrState::Startup
+            && (self.app_limited_rounds < MAX_FULL_BW_COUNT
+                || self.is_cwnd_limited
+                || self.cwnd_limited_this_round
+                || self.growing_window())
+    }
+
     fn window(&self) -> u64 {
         self.cwnd
     }
@@ -2175,7 +2455,7 @@ impl Controller for Bbr3 {
         // infinite while unset.
         let estimate = [
             self.max_bw,
-            self.aged_bw_filter.max(),
+            self.aged_bw(),
             self.bw_shortterm,
             self.bw_delay,
         ]
@@ -2245,30 +2525,64 @@ struct LossMarks {
     loss_round: bool,
 }
 
-/// Configuration for the BBRv3 congestion controller
-/// Different pacing_gains can be set to modify the multiplier used to
-/// increase the sending rates.
-/// Different cwnd_gains can be set to modify the multiplier used to increase
-/// the congestion windows.
-/// All of these parameters are specific to different states of the algorithm: see `BbrState`
-/// `pacing_margin_percent` is used to set a margin when calculating the `pacing_rate` in order
-/// to not send at 100% capacity when calculating pacing.
+/// Configuration for the BBRv3 congestion controller: plain BBRv3 by default, or KBR via
+/// [`Config::kbr`]
 #[derive(Debug, Clone)]
 pub struct Config {
     initial_window: u64,
-    startup_pacing_gain: Option<f64>,
-    default_pacing_gain: Option<f64>,
-    probe_bw_down_pacing_gain: Option<f64>,
-    probe_bw_up_pacing_gain: Option<f64>,
-    probe_bw_up_cwnd_gain: Option<f64>,
-    probe_rtt_cwnd_gain: Option<f64>,
-    drain_pacing_gain: Option<f64>,
-    pacing_margin_percent: Option<f64>,
-    default_cwnd_gain: Option<f64>,
     delay_bound: bool,
+    rtt_step_down: bool,
+    #[cfg(feature = "_ablation")]
+    ablation: Ablation,
+}
+
+/// What the `_ablation` feature turns off or observes in BBR3, for bench/cc-sim
+#[cfg(feature = "_ablation")]
+#[derive(Debug, Clone, Default)]
+struct Ablation {
+    /// Never skip a due ProbeRTT for an application-limited flow, as the draft does
+    no_probe_rtt_skip: bool,
+    /// Report and probe from BBR.max_bw alone, without the application-limited aged filter
+    no_aged_estimate: bool,
+    /// Counts each ProbeRTT entry
+    probe_rtt_entries: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+#[cfg(feature = "_ablation")]
+impl Config {
+    /// Whether an application-limited flow may skip a due ProbeRTT; on by default.
+    pub fn probe_rtt_skip(&mut self, value: bool) -> &mut Self {
+        self.ablation.no_probe_rtt_skip = !value;
+        self
+    }
+
+    /// Whether the reported estimate ages with application-limited samples; on by default.
+    pub fn aged_estimate(&mut self, value: bool) -> &mut Self {
+        self.ablation.no_aged_estimate = !value;
+        self
+    }
+
+    /// Adds one to `counter` on each ProbeRTT entry.
+    pub fn probe_rtt_entries(&mut self, counter: Arc<std::sync::atomic::AtomicU64>) -> &mut Self {
+        self.ablation.probe_rtt_entries = Some(counter);
+        self
+    }
 }
 
 impl Config {
+    /// KBR: MoQ's BBR3 ([`Config::default`]) plus an RTT-based step-down for live media.
+    ///
+    /// Without receive timestamps, BBR3 holds its bandwidth estimate for up to two probe cycles
+    /// after a lossless capacity drop, so the bottleneck queue grows for seconds. KBR detects the
+    /// drop from round-level RTT and delivery rate and drains the queue within about 2 s, standing
+    /// down under competing loss-based traffic or a propagation-RTT route change.
+    pub fn kbr() -> Self {
+        Self {
+            rtt_step_down: true,
+            ..Self::default()
+        }
+    }
+
     /// Brake when the peer's receive timestamps show the bottleneck queue growing.
     ///
     /// A trend line over the forward delay, as GoogCC fits one, detects the queue growing. BBR3
@@ -2306,16 +2620,10 @@ impl Default for Config {
             // Bounded by the datagram size a path starts at, not [`MAX_DATAGRAM_SIZE`] (the
             // RFC 9000 ceiling), which would clamp 14720 up to 9x the intended window.
             initial_window: 14720.clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
-            startup_pacing_gain: None,
-            default_pacing_gain: None,
-            probe_bw_down_pacing_gain: None,
-            probe_bw_up_pacing_gain: None,
-            probe_bw_up_cwnd_gain: None,
-            probe_rtt_cwnd_gain: None,
-            drain_pacing_gain: None,
-            pacing_margin_percent: None,
-            default_cwnd_gain: None,
             delay_bound: false,
+            rtt_step_down: false,
+            #[cfg(feature = "_ablation")]
+            ablation: Ablation::default(),
         }
     }
 }
@@ -2328,6 +2636,9 @@ impl Factory for Config {
 
 #[cfg(test)]
 mod test {
+    mod clock;
+    mod recovery;
+
     use super::*;
     use crate::Acked;
     use std::cell::Cell;
@@ -2658,6 +2969,21 @@ mod test {
             self.bbr.lose(self.mss as u16, pn, self.at(now_ns));
         }
 
+        /// Advance to the ACK that enters the requested phase.
+        fn run_to(&mut self, state: BbrState) {
+            self.run(
+                1_000_000,
+                |_| ControlFlow::Continue(()),
+                |bbr, _, _, _| {
+                    if bbr.state == state {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            );
+        }
+
         /// Drive the send/ack loop for up to `max_iters` steps. On each step the
         /// sender sends if the window allows and a send is due no later than the
         /// next ack, otherwise it processes the next ack. `on_send` runs after each
@@ -2791,65 +3117,56 @@ mod test {
         assert_eq!(bbr3.reno_rounds_bound, 63);
     }
 
-    /// A.1: Exiting STARTUP on a bandwidth plateau.
-    /// equivalent to: <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#name-exiting-startup-on-bandwidt>
-    /// Drives a flow through the real `on_sent`/`on_ack`
-    /// path against a single-bottleneck simulator: constant bandwidth `BW`,
-    /// constant propagation `RTT`, infinite buffer (no loss). Packets queue and
-    /// are served at `BW`, so once the pipe fills the delivery-rate samples
-    /// plateau at `BW`. The sender always has data, so it is never app-limited.
-    ///
-    /// Asserts that once the delivery rate stops growing by >=25% for 3
-    /// consecutive rounds (`full_bw_count` == `MAX_FULL_BW_COUNT`),
-    /// `full_bw_now`/`full_bw_reached` are set, `max_bw` sits within 2% of the
-    /// simulated bandwidth, and the flow transitions STARTUP -> DRAIN.
+    /// BBR draft A.1, A.3, A.5 and A.8 exercise the same backlogged flow.
     #[test]
-    fn startup_exits_to_drain_on_bandwidth_plateau() {
-        /// packet size in bytes
-        const MSS: u64 = 1200;
-        /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
+    fn backlogged_flow_enters_and_cycles_probe_bw() {
         const BW: f64 = 12_500_000.0;
-        /// Simulated propagation RTT (100ms).
-        const RTT_NS: u64 = 100_000_000;
+        use BbrState::{Drain, ProbeBw, Startup};
+        use ProbeBwSubstate::{Cruise, Down, Up};
 
-        // Drive the production default configuration.
-        let mut sim = Sim::new(Config::default(), MSS, BW, RTT_NS);
-        assert_eq!(sim.bbr.state, BbrState::Startup);
+        let mut sim = Sim::new(Config::default(), 1200, BW, 100 * MS);
+        assert_eq!(sim.bbr.state, Startup);
+        sim.run_to(Drain);
+        assert_eq!(sim.bbr.full_bw_count, MAX_FULL_BW_COUNT);
+        assert!(sim.bbr.full_bw_now && sim.bbr.full_bw_reached);
+        assert!(
+            (sim.bbr.max_bw / BW - 1.0).abs() < 0.02,
+            "max_bw: {}",
+            sim.bbr.max_bw
+        );
+        assert_eq!(sim.bbr.pacing_gain, DRAIN_PACING_GAIN);
+        let drain_start = sim.bbr.drain_start_round;
 
-        // captured on the STARTUP -> DRAIN edge (DRAIN is only ever entered from
-        // STARTUP, via check_startup_done).
-        let mut transition: Option<(u64, bool, bool, f64)> = None;
         sim.run(
             1_000_000,
             |_| ControlFlow::Continue(()),
-            |bbr, _now_ns, _inflight, _pn| {
-                if bbr.state == BbrState::Drain {
-                    transition = Some((
-                        bbr.full_bw_count,
-                        bbr.full_bw_now,
-                        bbr.full_bw_reached,
-                        bbr.max_bw,
-                    ));
-                    return ControlFlow::Break(());
+            |bbr, _, _, _| {
+                if matches!(bbr.state, ProbeBw(_)) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
-                ControlFlow::Continue(())
             },
         );
-
-        // The break condition guarantees we landed on the STARTUP -> DRAIN edge.
-        let (full_bw_count, full_bw_now, full_bw_reached, max_bw) =
-            transition.expect("BBR never left STARTUP");
-
-        // Plateau detected: 3 consecutive rounds with <25% delivery-rate growth.
-        assert_eq!(full_bw_count, MAX_FULL_BW_COUNT);
-        assert!(full_bw_now, "full_bw_now should be set on plateau");
-        assert!(full_bw_reached, "full_bw_reached should be set on plateau");
-        // Bandwidth estimate within 2% of the simulated link bandwidth.
-        let err = (max_bw - BW).abs() / BW;
+        // The ACK that ends DRAIN can also take DOWN straight to CRUISE.
+        assert!(matches!(sim.bbr.state, ProbeBw(Down | Cruise)));
+        assert!(sim.inflight <= sim.bbr.bbr.get_inflight(sim.bbr.bbr.bw, 1.0));
         assert!(
-            err < 0.02,
-            "max_bw {max_bw} not within 2% of simulated {BW} (rel err {err})"
+            sim.bbr.round_count <= drain_start + 3,
+            "DRAIN exited on time"
         );
+
+        sim.run_to(ProbeBw(Up));
+        sim.run_to(ProbeBw(Down));
+        assert_eq!(sim.bbr.full_bw_count, MAX_FULL_BW_COUNT);
+        assert!(sim.bbr.full_bw_now, "the bandwidth plateau ends PROBE_UP");
+        assert_eq!(sim.bbr.pacing_gain, sim.bbr.probe_bw_down_pacing_gain);
+        assert_eq!(sim.bbr.pacing_gain, PROBE_BW_DOWN_PACING_GAIN);
+        assert!(sim.bbr.inflight > sim.bbr.bbr.get_inflight(sim.bbr.bbr.max_bw, 1.0));
+
+        sim.run_to(ProbeBw(Cruise));
+        assert_eq!(sim.bbr.pacing_gain, sim.bbr.default_pacing_gain);
+        assert!(sim.bbr.inflight <= sim.bbr.bbr.get_inflight(sim.bbr.bbr.max_bw, 1.0));
     }
 
     /// A.2: Exiting STARTUP on loss when application-limited.
@@ -3032,346 +3349,61 @@ mod test {
         assert!(full_bw_now, "full_bw_now should be set on high loss");
     }
 
-    /// A.3: Exiting DRAIN based on inflight.
-    /// equivalent to: <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#name-exiting-drain-based-on-infl>
-    ///
-    /// Drives a flow STARTUP -> DRAIN on the same infinite-buffer simulator as
-    /// A.1, then keeps running through DRAIN. Entering DRAIN sets `pacing_gain`
-    /// to `DrainPacingGain` (0.5) while `cwnd_gain` stays at the default, so the
-    /// window stays wide but pacing sends slower than the link delivers. The
-    /// queue built during STARTUP drains and `C.inflight` falls.
-    ///
-    /// Asserts that on the STARTUP -> DRAIN edge `pacing_gain == DRAIN_PACING_GAIN`
-    /// (0.5), and that DRAIN ends via the inflight branch of `check_drain_done`
-    /// (`C.inflight <= BBRInflight(1.0)`, i.e. `get_inflight(bw, 1.0)`, the estimated
-    /// BDP at unit gain) rather than the `drain_start_round + 3` round fallback,
-    /// transitioning to PROBE_BW (substate DOWN).
-    #[test]
-    fn drain_exits_to_probe_bw_on_inflight() {
-        /// packet size in bytes
-        const MSS: u64 = 1200;
-        /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
-        const BW: f64 = 12_500_000.0;
-        /// simulated propagation round-trip time (100ms), matching A.1
-        const RTT_NS: u64 = 100_000_000;
-
-        // Drive the production default configuration.
-        let mut sim = Sim::new(Config::default(), MSS, BW, RTT_NS);
-        assert_eq!(sim.bbr.state, BbrState::Startup);
-
-        // pacing_gain observed on the STARTUP -> DRAIN edge (0.5), and the round
-        // in which DRAIN started, captured once when DRAIN is first entered.
-        let mut drain_pacing_gain: Option<f64> = None;
-        let mut drain_start_round: u64 = 0;
-        // captured on the DRAIN -> PROBE_BW edge: (state, inflight at exit,
-        // BBRInflight(1.0) == get_inflight(bw, 1.0), round_count).
-        let mut probe_bw_transition: Option<(BbrState, u64, u64, u64)> = None;
-
-        sim.run(
-            1_000_000,
-            |_| ControlFlow::Continue(()),
-            |bbr, _now_ns, inflight, _pn| {
-                // Capture the STARTUP -> DRAIN edge: entering DRAIN sets
-                // pacing_gain to DrainPacingGain (0.5) and records the round.
-                if bbr.state == BbrState::Drain && drain_pacing_gain.is_none() {
-                    drain_pacing_gain = Some(bbr.pacing_gain);
-                    drain_start_round = bbr.drain_start_round;
-                }
-
-                // Capture the DRAIN -> PROBE_BW edge. get_inflight(bw, 1.0) is
-                // BBRInflight(1.0), the estimated BDP at unit gain that
-                // check_drain_done compares C.inflight against.
-                if matches!(bbr.state, BbrState::ProbeBw(_)) {
-                    let bdp = bbr.bbr.get_inflight(bbr.bbr.bw, 1.0);
-                    probe_bw_transition = Some((bbr.state, inflight, bdp, bbr.round_count));
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            },
-        );
-
-        // Entered DRAIN with the drain pacing gain (0.5).
-        let drain_pacing_gain = drain_pacing_gain.expect("BBR never entered DRAIN");
-        assert_eq!(
-            drain_pacing_gain, DRAIN_PACING_GAIN,
-            "DRAIN pacing_gain should be DrainPacingGain (0.5)"
-        );
-
-        // Landed on the DRAIN -> PROBE_BW edge.
-        let (state, inflight_at_exit, bdp, round_count) =
-            probe_bw_transition.expect("BBR never left DRAIN");
-
-        // DRAIN enters PROBE_BW at DOWN, but the same ack may advance DOWN ->
-        // CRUISE (the inflight condition that ends DRAIN also opens the
-        // time-to-cruise gate). Refill can't fire on entry, so DOWN and CRUISE are
-        // the only legitimate entry substates.
-        assert!(
-            matches!(
-                state,
-                BbrState::ProbeBw(ProbeBwSubstate::Down | ProbeBwSubstate::Cruise)
-            ),
-            "DRAIN should transition to PROBE_BW (DOWN or same-ack CRUISE), got {state:?}"
-        );
-
-        // The inflight branch of check_drain_done drove the exit: C.inflight fell
-        // to/below BBRInflight(1.0), and it happened within the 3-round window so
-        // the `drain_start_round + 3` fallback did not fire.
-        assert!(
-            inflight_at_exit <= bdp,
-            "expected inflight-driven DRAIN exit: inflight {inflight_at_exit} > BBRInflight(1.0) {bdp}"
-        );
-        assert!(
-            round_count <= drain_start_round + 3,
-            "expected inflight-driven exit, but the round fallback fired \
-             (round_count {round_count} > drain_start_round {drain_start_round} + 3)"
-        );
-    }
-
-    /// A.4: Exiting DRAIN based on time.
-    /// equivalent to: <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#name-exiting-drain-based-on-time>
-    ///
-    /// Same simulator as A.1/A.3, driven STARTUP -> DRAIN. On the DRAIN edge the
-    /// link is cut, simulating a STARTUP bandwidth over-estimate: DRAIN keeps
-    /// pacing off the stale (too-high) `max_bw`, so the queue never drains and
-    /// `C.inflight` stays above `BBRInflight(1.0)` (`get_inflight(bw, 1.0)`) for
-    /// several rounds. The inflight branch of `check_drain_done` never fires, so
-    /// the time fallback exits DRAIN once `round_count > drain_start_round + 3`,
-    /// even though `C.inflight` has not reached the target BDP.
+    /// BBR draft A.4: if STARTUP overestimates the link and its queue cannot drain,
+    /// DRAIN still exits after three full rounds.
     #[test]
     fn drain_exits_to_probe_bw_on_time() {
-        /// packet size in bytes
-        const MSS: u64 = 1200;
-        /// STARTUP bottleneck bandwidth: 100 Mbit/s in bytes/sec
         const BW: f64 = 12_500_000.0;
-        /// propagation round-trip time (100ms), matching A.1/A.3
-        const RTT_NS: u64 = 100_000_000;
-        const FWD_NS: u64 = RTT_NS / 2;
-        const RET_NS: u64 = RTT_NS / 2;
-        /// Fraction of STARTUP bandwidth surviving into DRAIN. `max_bw` holds its STARTUP
-        /// peak, so DRAIN paces at `DRAIN_PACING_GAIN * BW`; the surviving link must stay
-        /// below that for the queue to persist (the draft's 10% cut leaves the link
-        /// outrunning drain pacing). Derived from the constant (0.8x → 0.4 today) so it
-        /// tracks it.
-        const DRAIN_BW_FACTOR: f64 = 0.8 * DRAIN_PACING_GAIN;
+        let mut sim = Sim::new(Config::default(), 1200, BW, 100 * MS);
+        sim.run_to(BbrState::Drain);
+        let drain_start = sim.bbr.drain_start_round;
 
-        // Drive the production default configuration.
-        let mut bbr = Driver::new(Arc::new(Config::default()), MSS as u16);
-        assert_eq!(bbr.state, BbrState::Startup);
-
-        let base = Instant::now();
-        let at = |off_ns: u64| base.saturating_add(Duration::from_nanos(off_ns));
-
-        struct InFlight {
-            pn: u64,
-            send_ns: u64,
-            ack_ns: u64,
+        // The cut leaves the link below the drain pacing rate. Re-time the queued
+        // STARTUP backlog too, or it drains at the old rate and ends DRAIN early.
+        // The link keeps sending when the congestion window allows it and reports
+        // window limitation while the backlog is above BDP.
+        sim.set_bw(BW * 0.8 * DRAIN_PACING_GAIN);
+        let mut served = sim.now_ns;
+        for packet in &mut sim.flight {
+            served = (packet.send_ns + sim.fwd_ns).max(served) + sim.btl_service_ns;
+            packet.recv_ns = served;
+            packet.ack_ns = served + sim.ret_ns;
         }
-        let mut flight: VecDeque<InFlight> = VecDeque::new();
+        sim.btl_free_ns = served;
 
-        let mut now_ns: u64 = 0;
-        let mut next_send_ns: u64 = 0;
-        // time at which the bottleneck finishes serving everything queued so far
-        let mut btl_free_ns: u64 = 0;
-        let mut inflight: u64 = 0;
-        let mut pn: u64 = 0;
-
-        // bottleneck serialization time per MSS; cut on the DRAIN edge
-        let mut btl_service_ns: u64 = (MSS as f64 / BW * 1e9).round() as u64;
-
-        let mut drain_start_round: Option<u64> = None;
-        // per-round (round_count, inflight, bdp) while in DRAIN
-        let mut drain_round_samples: Vec<(u64, u64, u64)> = Vec::new();
-        let mut last_sampled_round: Option<u64> = None;
-        // DRAIN -> PROBE_BW edge: (state, inflight, bdp, round)
-        let mut probe_bw_transition: Option<(BbrState, u64, u64, u64)> = None;
-
-        for _ in 0..1_000_000 {
-            let cwnd = bbr.window();
-            let can_send = inflight + MSS <= cwnd;
-            let next_ack = flight.front().map(|p| p.ack_ns);
-
-            // The sender always has data; send whenever the window allows and a
-            // send is due no later than the next ack, otherwise process an ack.
-            let do_send = can_send && next_ack.is_none_or(|ack| next_send_ns <= ack);
-
-            if do_send {
-                now_ns = now_ns.max(next_send_ns);
-                let send_ns = now_ns;
-                // enqueue at the FIFO bottleneck, served at the current rate
-                let arrival = send_ns + FWD_NS;
-                let service_start = arrival.max(btl_free_ns);
-                let finish = service_start + btl_service_ns;
-                btl_free_ns = finish;
-                let ack_ns = finish + RET_NS;
-
-                bbr.send(at(send_ns), MSS as u16, pn);
-                inflight += MSS;
-                flight.push_back(InFlight {
-                    pn,
-                    send_ns,
-                    ack_ns,
-                });
-
-                let pacing = bbr.pacing_rate.max(1.0);
-                next_send_ns = send_ns + (MSS as f64 / pacing * 1e9).round() as u64;
-                pn += 1;
-            } else if let Some(p) = flight.pop_front() {
-                now_ns = now_ns.max(p.ack_ns);
-                inflight -= MSS;
-                bbr.ack(at(now_ns), at(p.send_ns), MSS, p.pn);
-                bbr.end_acks(at(now_ns), inflight, false);
-
-                // STARTUP -> DRAIN edge: cut the link (over-estimate), record round
-                if bbr.state == BbrState::Drain && drain_start_round.is_none() {
-                    drain_start_round = Some(bbr.drain_start_round);
-                    btl_service_ns = (MSS as f64 / (BW * DRAIN_BW_FACTOR) * 1e9).round() as u64;
-                    // Re-drain the queued STARTUP backlog at the new (slower) link
-                    // rate. A FIFO bottleneck serves already-queued packets at the
-                    // rate in force when they are served, not the rate at enqueue,
-                    // so the pre-cut fast ack times must be recomputed. Without this
-                    // the backlog drains at the old STARTUP rate and inflight
-                    // collapses to BBRInflight(1.0) within a single round, firing the
-                    // inflight-branch exit and masking the time fallback under test.
-                    let mut serve = now_ns;
-                    for q in flight.iter_mut() {
-                        let service_start = (q.send_ns + FWD_NS).max(serve);
-                        let finish = service_start + btl_service_ns;
-                        serve = finish;
-                        q.ack_ns = finish + RET_NS;
-                    }
-                    btl_free_ns = serve;
-                }
-
-                // sample inflight vs BBRInflight(1.0) once per DRAIN round
-                if bbr.state == BbrState::Drain && last_sampled_round != Some(bbr.round_count) {
-                    let bdp = bbr.bbr.get_inflight(bbr.bbr.bw, 1.0);
-                    drain_round_samples.push((bbr.round_count, inflight, bdp));
-                    last_sampled_round = Some(bbr.round_count);
-                }
-
-                if matches!(bbr.state, BbrState::ProbeBw(_)) {
-                    let bdp = bbr.bbr.get_inflight(bbr.bbr.bw, 1.0);
-                    probe_bw_transition = Some((bbr.state, inflight, bdp, bbr.round_count));
-                    break;
-                }
-            } else {
-                panic!("simulation stalled: window full but nothing in flight");
-            }
-        }
-
-        let drain_start_round = drain_start_round.expect("BBR never entered DRAIN");
-        let (state, inflight_at_exit, bdp_at_exit, round_count) =
-            probe_bw_transition.expect("BBR never left DRAIN");
-
-        // DRAIN exits to PROBE_BW.
-        assert!(
-            matches!(
-                state,
-                BbrState::ProbeBw(ProbeBwSubstate::Down | ProbeBwSubstate::Cruise)
-            ),
-            "DRAIN should transition to PROBE_BW, got {state:?}"
-        );
-
-        // Time fallback drove the exit: after 3 full DRAIN rounds...
-        assert!(
-            round_count > drain_start_round + 3,
-            "expected time-driven DRAIN exit at round_count > drain_start_round + 3, \
-             got round_count {round_count}, drain_start_round {drain_start_round}"
-        );
-
-        // ...with C.inflight still above target (inflight branch never fired).
-        assert!(
-            inflight_at_exit > bdp_at_exit,
-            "expected time-driven exit with inflight still above target: \
-             inflight {inflight_at_exit} <= BBRInflight(1.0) {bdp_at_exit}"
-        );
-
-        // inflight stayed above target every round in DRAIN
-        assert!(
-            drain_round_samples.iter().all(|&(_, ifl, bdp)| ifl > bdp),
-            "C.inflight dropped to/below BBRInflight(1.0) during DRAIN: {drain_round_samples:?}"
-        );
-        assert!(
-            drain_round_samples.len() >= 3,
-            "expected several round trips observed in DRAIN, got {}",
-            drain_round_samples.len()
-        );
-    }
-
-    /// A.5: Exiting PROBE_UP on a bandwidth plateau.
-    /// equivalent to BBRIsTimeToGoDown:
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
-    ///
-    /// Same infinite-buffer simulator as A.1/A.3 (constant `BW`, constant `RTT`,
-    /// no loss), driven STARTUP -> DRAIN -> PROBE_BW until PROBE_BW cycles into
-    /// its PROBE_UP phase. In PROBE_UP `pacing_gain` is `ProbeBwUpPacingGain`
-    /// (1.25), so the sender pushes above the link rate and a standing queue
-    /// forms. `inflight_longterm`/`cwnd` grow to fully utilize that queue with no
-    /// loss, but the measured delivery rate is pinned at `BW` and plateaus.
-    ///
-    /// Asserts that once the delivery rate grows by <25% for 3 consecutive rounds
-    /// (`check_full_bw_reached` drives `full_bw_count` to `MAX_FULL_BW_COUNT` and
-    /// sets `full_bw_now`), `BBRIsTimeToGoDown()` (`maybe_go_down`) fires and the
-    /// flow transitions PROBE_UP -> PROBE_DOWN. On the deciding round-start ack
-    /// `is_cwnd_limited` has just been cleared by `start_round`, so the "keep
-    /// probing" branch of `maybe_go_down` is skipped and the plateau drives the
-    /// exit.
-    #[test]
-    fn probe_bw_exits_probe_up_to_probe_down_on_bandwidth_plateau() {
-        /// packet size in bytes
-        const MSS: u64 = 1200;
-        /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
-        const BW: f64 = 12_500_000.0;
-        /// simulated propagation round-trip time (100ms), matching A.1/A.3
-        const RTT_NS: u64 = 100_000_000;
-
-        // Drive the production default configuration.
-        let mut sim = Sim::new(Config::default(), MSS, BW, RTT_NS);
-        assert_eq!(sim.bbr.state, BbrState::Startup);
-
-        // Whether the flow has reached the PROBE_UP phase of PROBE_BW; the go-down
-        // edge we care about is PROBE_UP -> PROBE_DOWN, distinct from the initial
-        // DRAIN -> PROBE_BW(DOWN) entry.
-        let mut reached_probe_up = false;
-        // Captured on the PROBE_UP -> PROBE_DOWN edge: (state, full_bw_count,
-        // full_bw_now). start_probe_bw_down leaves full_bw_count/full_bw_now
-        // untouched, so they still read the plateau values right after the edge.
-        let mut go_down_transition: Option<(BbrState, u64, bool)> = None;
-
+        let mut last_round = drain_start;
+        assert!(sim.inflight > sim.bbr.bbr.get_inflight(sim.bbr.bbr.bw, 1.0));
         sim.run(
             1_000_000,
             |_| ControlFlow::Continue(()),
-            |bbr, _now_ns, _inflight, _pn| {
-                if bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-                    reached_probe_up = true;
+            |bbr, _, inflight, _| {
+                let bdp = bbr.bbr.get_inflight(bbr.bbr.bw, 1.0);
+                if bbr.state == BbrState::Drain {
+                    if bbr.round_count != last_round {
+                        assert!(
+                            inflight > bdp,
+                            "round {} drained to the BDP",
+                            bbr.round_count
+                        );
+                        last_round = bbr.round_count;
+                    }
+                    return ControlFlow::Continue(());
                 }
-
-                // Capture the PROBE_UP -> PROBE_DOWN edge (only meaningful once
-                // PROBE_UP has actually been entered).
-                if reached_probe_up && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Down) {
-                    go_down_transition = Some((bbr.state, bbr.full_bw_count, bbr.full_bw_now));
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
+                assert!(matches!(
+                    bbr.state,
+                    BbrState::ProbeBw(ProbeBwSubstate::Down | ProbeBwSubstate::Cruise)
+                ));
+                assert!(
+                    last_round >= drain_start + 2,
+                    "fewer than three DRAIN rounds observed"
+                );
+                assert!(
+                    bbr.round_count > drain_start + 3,
+                    "DRAIN exited before its deadline"
+                );
+                assert!(inflight > bdp, "DRAIN exited on inflight");
+                ControlFlow::Break(())
             },
-        );
-
-        // Landed on the PROBE_UP -> PROBE_DOWN edge.
-        assert!(reached_probe_up, "BBR never reached the PROBE_UP phase");
-        let (state, full_bw_count, full_bw_now) =
-            go_down_transition.expect("BBR never left PROBE_UP");
-
-        // Plateau drove the exit: 3 consecutive rounds with <25% delivery-rate
-        // growth set full_bw_now, and BBRIsTimeToGoDown() moved to PROBE_DOWN.
-        assert_eq!(
-            full_bw_count, MAX_FULL_BW_COUNT,
-            "full_bw_count should reach MAX_FULL_BW_COUNT on the plateau"
-        );
-        assert!(full_bw_now, "full_bw_now should be set on the plateau");
-        assert_eq!(
-            state,
-            BbrState::ProbeBw(ProbeBwSubstate::Down),
-            "PROBE_UP should transition to PROBE_DOWN on the plateau"
         );
     }
 
@@ -3866,151 +3898,6 @@ mod test {
         );
     }
 
-    /// A.8: Exiting PROBE_DOWN on inflight.
-    /// equivalent to BBRIsTimeToCruise:
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
-    ///
-    /// Same infinite-buffer simulator as A.5 (constant `BW`, constant `RTT`, no
-    /// loss, sender always has data), driven STARTUP -> DRAIN -> PROBE_BW until
-    /// PROBE_BW has cycled through PROBE_UP and back into a PROBE_DOWN phase.
-    /// PROBE_UP paces at `ProbeBwUpPacingGain` (1.25) and builds a standing queue,
-    /// so on the PROBE_UP -> PROBE_DOWN edge `C.inflight` sits well above both
-    /// cruise thresholds: a genuine queue to drain (distinct from the first
-    /// DRAIN -> PROBE_DOWN entry, where DRAIN has already emptied the pipe).
-    ///
-    /// In PROBE_DOWN `pacing_gain` is `ProbeDownPacingGain` (0.90), so the sender
-    /// paces below the link rate and the standing queue drains at ~0.1*`BW`. Each
-    /// ack runs `update_probe_bw_cycle_phase`, whose PROBE_DOWN arm first checks
-    /// `maybe_enter_probe_bw_refill` (still false: `bw_probe_wait` is 2-3s and
-    /// `rounds_since_bw_probe` was reset at down entry, so neither the elapsed-time
-    /// nor the Reno-coexistence trigger fires within the short drain) and then
-    /// `maybe_update_budget_and_time_to_cruise` (`BBRIsTimeToCruise`). The latter
-    /// returns true only once `C.inflight` has fallen to <= both
-    /// `BBRInflightWithHeadroom()` and `BBRInflight(1.0)`, at which point
-    /// `start_probe_bw_cruise` moves PROBE_DOWN -> PROBE_CRUISE.
-    ///
-    /// `update_probe_bw_cycle_phase` reads `self.inflight`, which the previous
-    /// `on_ack` set from the simulator's `inflight` one tick earlier, so the
-    /// deciding value lags the loop's `inflight` by a single MSS: the same lag
-    /// A.3's `check_drain_done` relies on. Because the queue only shrinks, the
-    /// post-transition `C.inflight` (slightly smaller still) is likewise <= both
-    /// thresholds, so the thresholds recomputed right after the edge witness the
-    /// same condition that fired it (`start_probe_bw_cruise` touches neither
-    /// `max_bw`, `min_rtt`, `inflight_longterm`, nor `C.inflight`).
-    ///
-    /// Asserts that: the flow entered PROBE_DOWN via PROBE_UP with
-    /// `pacing_gain == ProbeDownPacingGain` (0.90) and `C.inflight` above at least
-    /// one cruise threshold (a real queue to drain); the flow then transitioned to
-    /// PROBE_CRUISE with `pacing_gain` back at `DefaultPacingGain`; and at that
-    /// edge `C.inflight` was <= both `BBRInflightWithHeadroom()` and
-    /// `BBRInflight(1.0)`.
-    #[test]
-    fn probe_bw_exits_probe_down_to_probe_cruise_on_inflight() {
-        /// packet size in bytes
-        const MSS: u64 = 1200;
-        /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
-        const BW: f64 = 12_500_000.0;
-        /// simulated propagation round-trip time (100ms), matching A.1/A.3/A.5
-        const RTT_NS: u64 = 100_000_000;
-
-        // Drive the production default configuration.
-        let mut sim = Sim::new(Config::default(), MSS, BW, RTT_NS);
-        assert_eq!(sim.bbr.state, BbrState::Startup);
-
-        // Whether the flow has reached the PROBE_UP phase; the PROBE_DOWN we care
-        // about is the one PROBE_UP cycles back into (it carries the standing queue
-        // PROBE_UP built), not the initial DRAIN -> PROBE_DOWN entry.
-        let mut reached_probe_up = false;
-        // Captured on the PROBE_UP -> PROBE_DOWN edge: (pacing_gain, C.inflight,
-        // BBRInflightWithHeadroom(), BBRInflight(1.0)) at entry, before any drain.
-        let mut down_entry: Option<(f64, u64, u64, u64)> = None;
-        // Captured on the PROBE_DOWN -> PROBE_CRUISE edge: (pacing_gain,
-        // C.inflight, BBRInflightWithHeadroom(), BBRInflight(1.0)).
-        let mut cruise_edge: Option<(f64, u64, u64, u64)> = None;
-
-        sim.run(
-            1_000_000,
-            |_| ControlFlow::Continue(()),
-            |bbr, _now_ns, _inflight, _pn| {
-                if bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-                    reached_probe_up = true;
-                }
-
-                // Capture the PROBE_UP -> PROBE_DOWN entry (only meaningful once
-                // PROBE_UP has actually been entered, and only the first time).
-                if reached_probe_up
-                    && down_entry.is_none()
-                    && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Down)
-                {
-                    down_entry = Some((
-                        bbr.pacing_gain,
-                        bbr.inflight,
-                        bbr.inflight_with_headroom(),
-                        bbr.bbr.get_inflight(bbr.bbr.max_bw, 1.0),
-                    ));
-                }
-
-                // Capture the PROBE_DOWN -> PROBE_CRUISE edge and stop. Reachable
-                // only after the down entry has been recorded.
-                if down_entry.is_some() && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Cruise) {
-                    cruise_edge = Some((
-                        bbr.pacing_gain,
-                        bbr.inflight,
-                        bbr.inflight_with_headroom(),
-                        bbr.bbr.get_inflight(bbr.bbr.max_bw, 1.0),
-                    ));
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            },
-        );
-        let bbr = &mut sim.bbr;
-
-        // Entered PROBE_DOWN via PROBE_UP, pacing at ProbeDownPacingGain (0.90),
-        // with a genuine queue still to drain.
-        assert!(reached_probe_up, "BBR never reached the PROBE_UP phase");
-        let (down_gain, down_inflight, down_headroom, down_inflight_1) =
-            down_entry.expect("BBR never entered PROBE_DOWN after PROBE_UP");
-        assert_eq!(
-            down_gain, bbr.probe_bw_down_pacing_gain,
-            "PROBE_DOWN pacing_gain should be ProbeDownPacingGain"
-        );
-        assert_eq!(
-            down_gain, PROBE_BW_DOWN_PACING_GAIN,
-            "ProbeDownPacingGain should be 0.90"
-        );
-        // Standing queue at entry: C.inflight exceeded the binding cruise threshold
-        // BBRInflight(1.0), so cruise couldn't fire immediately. (Loss-free here, so
-        // inflight_longterm stays u64::MAX and BBRInflightWithHeadroom() never binds; cf. A.9.)
-        assert!(
-            down_inflight > down_inflight_1,
-            "expected a standing queue at PROBE_DOWN entry (inflight {down_inflight} vs \
-             inflight(1.0) {down_inflight_1}; headroom {down_headroom} unbounded)"
-        );
-
-        // Drained into PROBE_CRUISE.
-        let (cruise_gain, cruise_inflight, cruise_headroom, cruise_inflight_1) =
-            cruise_edge.expect("PROBE_DOWN never transitioned to PROBE_CRUISE");
-        assert_eq!(
-            bbr.state,
-            BbrState::ProbeBw(ProbeBwSubstate::Cruise),
-            "flow should have transitioned to PROBE_CRUISE"
-        );
-        // Cruise resets pacing_gain to DefaultPacingGain.
-        assert_eq!(
-            cruise_gain, bbr.default_pacing_gain,
-            "PROBE_CRUISE pacing_gain should be DefaultPacingGain"
-        );
-        // BBRIsTimeToCruise held: C.inflight fell to <= BBRInflight(1.0), the binding
-        // threshold. The queue only shrinks, so the post-edge recompute still holds.
-        // (Headroom is unbounded here, inflight_longterm == u64::MAX, so it never binds; cf. A.9.)
-        assert!(
-            cruise_inflight <= cruise_inflight_1,
-            "at PROBE_CRUISE, inflight ({cruise_inflight}) should be <= BBRInflight(1.0) \
-             ({cruise_inflight_1}); headroom {cruise_headroom} unbounded"
-        );
-    }
-
     /// A.9: Exiting PROBE_DOWN after max time, direct to PROBE_REFILL, bypassing
     /// PROBE_CRUISE.
     /// equivalent to BBRIsTimeToProbeBW:
@@ -4054,53 +3941,13 @@ mod test {
         let mut sim = Sim::new(Config::default(), MSS, BW, RTT_NS);
         assert_eq!(sim.bbr.state, BbrState::Startup);
 
-        // Whether the flow has reached the PROBE_UP phase; the PROBE_DOWN we care
-        // about is the one PROBE_UP cycles back into (it carries the standing queue),
-        // not the initial DRAIN -> PROBE_DOWN entry.
-        let mut reached_probe_up = false;
-        // pacing_gain captured on the PROBE_UP -> PROBE_DOWN edge; also the break
-        // signal (Some once we have landed in the PROBE_DOWN we care about).
-        let mut down_gain: Option<f64> = None;
-        // Deadline after which BBRIsTimeToProbeBW's elapsed-time trigger fires:
-        // cycle_stamp + bw_probe_wait, in simulator nanoseconds.
-        let mut probe_deadline_ns: u64 = 0;
+        sim.run_to(BbrState::ProbeBw(ProbeBwSubstate::Up));
+        sim.run_to(BbrState::ProbeBw(ProbeBwSubstate::Down));
 
-        sim.run(
-            1_000_000,
-            |_| ControlFlow::Continue(()),
-            |bbr, now_ns, _inflight, _pn| {
-                if bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-                    reached_probe_up = true;
-                }
-
-                // Break on the PROBE_UP -> PROBE_DOWN edge (only once PROBE_UP has been
-                // entered, so not the initial DRAIN -> PROBE_DOWN entry). At this point
-                // the queue PROBE_UP built is still standing, so C.inflight is above the
-                // cruise threshold. Capture the pacing gain and the bw_probe_wait
-                // deadline stamped by start_probe_bw_down (cycle_stamp == at(now_ns)).
-                if reached_probe_up && bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Down) {
-                    down_gain = Some(bbr.pacing_gain);
-                    probe_deadline_ns = now_ns + bbr.bw_probe_wait.as_nanos() as u64;
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
-            },
-        );
-
-        // Entered PROBE_DOWN via PROBE_UP, pacing at ProbeDownPacingGain (0.90).
-        assert!(reached_probe_up, "BBR never reached the PROBE_UP phase");
-        let down_gain = down_gain.expect("BBR never entered PROBE_DOWN after PROBE_UP");
-        // Instant for the elapsed-time fire, computed before borrowing bbr below.
-        let fire_at = sim.at(probe_deadline_ns + 1);
+        let fire_at = sim.at(sim.now_ns + sim.bbr.bw_probe_wait.as_nanos() as u64 + 1);
         let bbr = &mut sim.bbr;
-        assert_eq!(
-            down_gain, bbr.probe_bw_down_pacing_gain,
-            "PROBE_DOWN pacing_gain should be ProbeDownPacingGain"
-        );
-        assert_eq!(
-            down_gain, PROBE_BW_DOWN_PACING_GAIN,
-            "ProbeDownPacingGain should be 0.90"
-        );
+        assert_eq!(bbr.pacing_gain, bbr.probe_bw_down_pacing_gain);
+        assert_eq!(bbr.pacing_gain, PROBE_BW_DOWN_PACING_GAIN);
 
         // The standing PROBE_UP queue keeps C.inflight above the cruise threshold
         // BBRInflight(1.0), so BBRIsTimeToCruise is false and PROBE_CRUISE is not an
@@ -4831,7 +4678,7 @@ mod test {
     ///
     /// Two phases over the same constant-rate FIFO simulator as A.1:
     ///  1. Reach steady state with plain (unaggregated) delivery, one ACK per packet, as in
-    ///     `probe_bw_exits_probe_down_to_probe_cruise_on_inflight`, driving STARTUP -> DRAIN ->
+    ///     `backlogged_flow_enters_and_cycles_probe_bw`, driving STARTUP -> DRAIN ->
     ///     PROBE_BW and on into PROBE_CRUISE.
     ///  2. On entering PROBE_CRUISE, switch the path to aggregate ACKs: completed packets are held
     ///     and released in bursts on a fixed `AGG_NS` epoch grid (the L2 batching / radio-DRX
@@ -4901,7 +4748,7 @@ mod test {
 
         // Aggregation is off until the flow reaches PROBE_CRUISE; before that the path acks
         // one packet at a time (distinct ack_ns), exactly like the cruise-reaching harness in
-        // probe_bw_exits_probe_down_to_probe_cruise_on_inflight.
+        // backlogged_flow_enters_and_cycles_probe_bw.
         let mut agg_on = false;
         let mut cruise_start_round: Option<u64> = None;
 
@@ -5199,7 +5046,7 @@ mod test {
         let mut pn: u64 = 0;
 
         // Delayed-ACK receiver is off until PROBE_CRUISE; before that one ACK per packet, as in
-        // probe_bw_exits_probe_down_to_probe_cruise_on_inflight.
+        // backlogged_flow_enters_and_cycles_probe_bw.
         let mut delayed_on = false;
         // Packet number of the first packet of a pair still waiting for its partner (the
         // "every other packet" hold). When the partner is sent, both are stamped with the
@@ -7383,15 +7230,6 @@ mod test {
         Sim::new(Config::default(), 1200, 1e6, 10 * MS)
     }
 
-    /// The first ACK's sample reaches the model: 1200 bytes in 10ms is 120 KB/s.
-    #[test]
-    fn first_ack_sample_reaches_max_bw() {
-        let mut sim = scripted();
-        sim.send(0, 1);
-        sim.ack(10 * MS, [0], false);
-        assert_eq!(sim.bbr.max_bw, 120_000.0);
-    }
-
     /// An application-limited sample keeps its label when the next ACK carries a non-limited
     /// burst, so it cannot replace an aged maximum; the burst's own rate does.
     #[test]
@@ -7448,13 +7286,15 @@ mod test {
     }
 
     /// An interval shorter than the previous min RTT counts when this ACK lowers the RTT, and a
-    /// zero interval carries no bandwidth rather than the previous sample's.
+    /// zero interval, which only a zero RTT admits, counts as one microsecond rather than
+    /// carrying no bandwidth or the previous sample's.
     #[test]
     fn short_intervals() {
         let mut sim = scripted();
         sim.send(0, 1);
         sim.ack(10 * MS, [0], false);
         assert_eq!(sim.bbr.min_rtt, Duration::from_millis(10));
+        assert_eq!(sim.bbr.max_bw, 120_000.0);
 
         sim.send(10 * MS, 1);
         sim.ack(15 * MS, [1], false);
@@ -7465,8 +7305,8 @@ mod test {
         let rs = sim.bbr.rs.unwrap();
         // Packet 2 was sent after two packets were delivered.
         assert_eq!(rs.prior_delivered, 2 * 1200);
-        assert_eq!(rs.delivery_rate, 0.0);
-        assert_eq!(sim.bbr.max_bw, 240_000.0);
+        assert_eq!(rs.delivery_rate, 1_200_000_000.0);
+        assert_eq!(sim.bbr.max_bw, 1_200_000_000.0);
     }
 
     /// Neither a loss nor an ACK that delivers no tracked packet folds the last sample again.
@@ -8546,6 +8386,7 @@ mod test {
     fn spurious_startup_exit_resumes_startup_after_probe_rtt() {
         let mut sim = scripted();
         sim.round(0, 100, 10 * MS);
+        assert_eq!(sim.bbr.state, BbrState::Startup);
         // Lose six discontiguous packets of the next round.
         let first = sim.pn;
         sim.send(10 * MS, 100);
@@ -8954,6 +8795,288 @@ mod test {
         }
     }
 
+    /// Without receive timestamps, KBR's lossless 4x capacity-drop detector drains the bottleneck
+    /// queue well before `max_bw_filter` expires, then `ProbeBW_UP` recovers when capacity
+    /// returns. Vanilla `Config::default()` stays on draft-07 behavior.
+    #[test]
+    fn rtt_step_down_drains_queue_after_capacity_drop() {
+        const SEC: u64 = 1_000_000_000;
+        let mut kbr = Sim::new(Config::kbr(), 1200, LINK_BW, LINK_RTT);
+        let before = run_until(&mut kbr, 5 * SEC);
+        kbr.btl_service_ns *= 4;
+        let during = run_until(&mut kbr, 10 * SEC);
+        kbr.btl_service_ns /= 4;
+        let after = run_until(&mut kbr, 15 * SEC);
+
+        // Second half of the drop (7.5s..10s) is drained back near propagation delay.
+        let late_drop_p50 = queue_percentile(&kbr, 7500 * MS, 10 * SEC, 0.5);
+        assert!(
+            late_drop_p50 < 25 * MS,
+            "late-drop median queue {}ms",
+            late_drop_p50 / MS
+        );
+        // Recovery reaches at least 85% of pre-drop goodput over the 5s return window.
+        assert!(
+            after as f64 > 0.85 * before as f64,
+            "before={before}, during={during}, after={after}"
+        );
+    }
+
+    /// Only [`Config::kbr`] runs the RTT step-down; `Config::default()` is MoQ's BBR3 as before.
+    #[test]
+    fn default_bbr3_runs_no_rtt_step_down() {
+        assert!(scripted().bbr.rtt_step_down.is_none());
+        assert!(cruising_kbr(Config::kbr(), 40).bbr.rtt_step_down.is_some());
+    }
+
+    /// A KBR `Sim` cruising in ProbeBW at 500 KB/s over a `min_rtt_ms` path, which the step-down
+    /// tests drive one packet a round, so each ACK's RTT is the round's floor.
+    fn cruising_kbr(config: Config, min_rtt_ms: u64) -> Sim {
+        let mut sim = Sim::new(config, 1200, 1e6, 10 * MS);
+        let t0 = sim.at(0);
+        sim.bbr.min_rtt = Duration::from_millis(min_rtt_ms);
+        sim.bbr.min_rtt_stamp = Some(t0);
+        sim.bbr.cycle_stamp = Some(t0);
+        sim.bbr.bw_probe_wait = Duration::from_secs(3);
+        sim.bbr.bw_probe_up_rounds = 100;
+        sim.bbr.max_bw_filter.update(500_000.0);
+        sim.bbr.max_bw = 500_000.0;
+        sim.bbr.bw = 500_000.0;
+        sim.bbr.full_bw_reached = true;
+        sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Cruise);
+        sim
+    }
+
+    /// Sends one packet at `*t` and acknowledges it `rtt_ms` later: one round of 1200 bytes,
+    /// well under 0.75x the 500 KB/s estimate.
+    fn step_round(sim: &mut Sim, t: &mut u64, rtt_ms: u64) {
+        sim.send(*t, 1);
+        *t += rtt_ms * MS;
+        sim.ack(*t, [sim.pn - 1], false);
+    }
+
+    fn step_down_phase(sim: &Sim) -> StepDownPhase {
+        sim.bbr
+            .rtt_step_down
+            .expect("KBR runs the RTT step-down")
+            .phase
+    }
+
+    /// Drives a 40ms path through two 120ms rounds (queue 80ms > 20ms, > 2x min_rtt) at a
+    /// depressed rate, which cut `bw_delay`.
+    fn cut_kbr(config: Config) -> (Sim, u64) {
+        let mut sim = cruising_kbr(config, 40);
+        let mut t = 0;
+        for _ in 0..STEP_DOWN_ROUNDS {
+            step_round(&mut sim, &mut t, 120);
+        }
+        assert!(sim.bbr.bw_delay.is_finite(), "{:?}", sim.bbr.rtt_step_down);
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::Cut { .. }));
+        (sim, t)
+    }
+
+    /// If a tentative cut fails to shrink the standing RTT (as under a competing loss-based flow
+    /// or a propagation-RTT route increase), `bw_delay` is lifted and the detector stands down
+    /// until a lossless round sees the queue clear. The round of packets sent before the cut is
+    /// waited out, not measured.
+    #[test]
+    fn rtt_step_down_stands_down_when_queue_does_not_drain() {
+        let (mut sim, mut t) = cut_kbr(Config::kbr());
+
+        step_round(&mut sim, &mut t, 120);
+        assert!(sim.bbr.bw_delay.is_finite());
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Verifying { .. }
+        ));
+
+        step_round(&mut sim, &mut t, 120);
+        assert!(sim.bbr.bw_delay.is_infinite(), "bw_delay must be lifted");
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+
+        // Once RTT returns within 1.5 * min_rtt without loss, the detector re-arms.
+        step_round(&mut sim, &mut t, 45);
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
+    }
+
+    /// A cut whose next full round drains below 0.9x the pre-cut floor stays in place.
+    #[test]
+    fn rtt_step_down_keeps_a_cut_that_drains() {
+        let (mut sim, mut t) = cut_kbr(Config::kbr());
+        step_round(&mut sim, &mut t, 120);
+        step_round(&mut sim, &mut t, 100);
+        assert!(sim.bbr.bw_delay.is_finite());
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
+    }
+
+    /// An ACK for a packet sent before the cut, here one whose RTT dipped, never verifies it: the
+    /// detector waits out that round and judges the next, all sent after the cut.
+    #[test]
+    fn rtt_step_down_ignores_pre_cut_samples() {
+        let mut sim = cruising_kbr(Config::kbr(), 40);
+        let mut t = 0;
+        step_round(&mut sim, &mut t, 120);
+        sim.send(t, 1);
+        sim.send(t + 40 * MS, 1);
+        t += 120 * MS;
+        sim.ack(t, [sim.pn - 2], false);
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::Cut { .. }));
+        // Sent before the cut, it saw only 80ms.
+        sim.ack(t, [sim.pn - 1], false);
+        step_round(&mut sim, &mut t, 120);
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Verifying { .. }
+        ));
+        step_round(&mut sim, &mut t, 120);
+        assert!(sim.bbr.bw_delay.is_infinite(), "bw_delay must be lifted");
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+    }
+
+    /// After a cut, ProbeBW_DOWN drains to the BDP at the cut rate, not the stale max_bw's: a
+    /// queue of half the old BDP is still far more than the path now carries in a round trip.
+    #[test]
+    fn rtt_step_down_drains_down_to_the_cut_rate() {
+        let (mut sim, _) = cut_kbr(Config::kbr());
+        assert_eq!(
+            sim.bbr.max_bw, 500_000.0,
+            "max_bw stays stale until its filter ages"
+        );
+        sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
+        let (max_bw, bw_delay) = (sim.bbr.max_bw, sim.bbr.bw_delay);
+        let stale_bdp = sim.bbr.get_inflight(max_bw, 1.0);
+        let cut_bdp = sim.bbr.get_inflight(bw_delay, 1.0);
+        assert!(cut_bdp < stale_bdp / 2, "cut {cut_bdp}, stale {stale_bdp}");
+
+        sim.bbr.inflight = stale_bdp / 2;
+        assert!(!sim.bbr.maybe_update_budget_and_time_to_cruise());
+        sim.bbr.inflight = cut_bdp;
+        assert!(sim.bbr.maybe_update_budget_and_time_to_cruise());
+    }
+
+    /// A loss under a standing queue stands the detector down and lifts the cut, even when the
+    /// ACK that reveals it also ends BBR's loss round and with it `loss_in_round`.
+    #[test]
+    fn rtt_step_down_stands_down_on_a_loss_that_ends_its_round() {
+        let (mut sim, mut t) = cut_kbr(Config::kbr());
+        sim.send(t, 2);
+        // Declared lost before the ACK, so the ACK's sample ends the loss round it opened.
+        sim.lose(t + 50 * MS, sim.pn - 2);
+        t += 100 * MS;
+        sim.ack(t, [sim.pn - 1], false);
+        assert!(sim.bbr.bw_delay.is_infinite(), "bw_delay must be lifted");
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+    }
+
+    /// A loss under the queue after a cut was verified stands the detector down but keeps the
+    /// cut, which only a probe raises.
+    #[test]
+    fn rtt_step_down_keeps_a_verified_cut_on_loss() {
+        let (mut sim, mut t) = cut_kbr(Config::kbr());
+        step_round(&mut sim, &mut t, 120);
+        step_round(&mut sim, &mut t, 100);
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
+        sim.send(t, 2);
+        sim.lose(t + 50 * MS, sim.pn - 2);
+        t += 100 * MS;
+        sim.ack(t, [sim.pn - 1], false);
+        assert!(matches!(step_down_phase(&sim), StepDownPhase::StandingDown));
+        assert!(sim.bbr.bw_delay.is_finite(), "a verified cut must stay");
+    }
+
+    /// A probe during the verification round ends the trial without a verdict, keeping the cut.
+    #[test]
+    fn rtt_step_down_keeps_a_cut_a_probe_interrupts() {
+        let (mut sim, mut t) = cut_kbr(Config::kbr());
+        step_round(&mut sim, &mut t, 120);
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Verifying { .. }
+        ));
+        sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Up);
+        step_round(&mut sim, &mut t, 120);
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
+        assert!(
+            sim.bbr.bw_delay.is_finite(),
+            "an interrupted trial keeps its cut"
+        );
+    }
+
+    /// A round that ran in ProbeBW_UP never counts toward a cut, even when its last ACK ends the
+    /// probe.
+    #[test]
+    fn rtt_step_down_skips_a_probing_round() {
+        let mut sim = cruising_kbr(Config::kbr(), 40);
+        let mut t = 0;
+        step_round(&mut sim, &mut t, 120);
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 1 }
+        ));
+        sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Up);
+        // The probe ran too high, so the round's last ACK ends it.
+        sim.bbr.prev_probe_too_high = true;
+        sim.bbr.inflight_longterm = 0;
+        step_round(&mut sim, &mut t, 120);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        assert!(sim.bbr.bw_delay.is_infinite());
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
+    }
+
+    /// Receive timestamps arriving while a cut awaits verification hand `bw_delay` to the delay
+    /// bound: the RTT detector retires and lifts the cut it can no longer verify.
+    #[test]
+    fn rtt_step_down_hands_off_to_receive_timestamps() {
+        let mut config = Config::kbr();
+        config.delay_bound(true);
+        let (mut sim, t) = cut_kbr(config);
+        sim.send(t, 1);
+        let now = sim.at(t + 120 * MS);
+        let pn = sim.pn - 1;
+        sim.flight.pop_front();
+        sim.inflight -= sim.mss;
+        let received = Some(Duration::from_nanos(t + 60 * MS));
+        sim.bbr.ack_received(now, sim.at(t), sim.mss, pn, received);
+        sim.bbr.end_acks(now, sim.inflight, false);
+        assert!(sim.bbr.rtt_step_down.is_none());
+        assert!(
+            sim.bbr.bw_delay.is_infinite(),
+            "an unverified cut must be lifted"
+        );
+    }
+
+    /// Low-RTT paths where the round floor exceeds 2x `min_rtt` but stays below
+    /// `STEP_DOWN_MIN_QUEUE` (e.g. 5ms LAN with 10ms jitter) never trip the detector.
+    #[test]
+    fn rtt_step_down_ignores_low_rtt_jitter() {
+        let mut sim = cruising_kbr(Config::kbr(), 5);
+        let mut t = 0;
+        for _ in 0..4 {
+            // 15ms = 3x min_rtt, but the queue is only 10ms, under the 20ms floor.
+            step_round(&mut sim, &mut t, 15);
+        }
+        assert!(sim.bbr.bw_delay.is_infinite());
+        assert!(matches!(
+            step_down_phase(&sim),
+            StepDownPhase::Watching { rounds: 0 }
+        ));
+    }
+
     /// Queue growth read on a round that measured no rate leaves the delay bound alone, rather
     /// than bounding BBR.bw, and with it pacing, at zero.
     #[test]
@@ -8961,10 +9084,8 @@ mod test {
         let mut sim = scripted();
         sim.send(0, 1);
         sim.ack(10 * MS, [0], false);
-        sim.send(10 * MS, 1);
-        // A zero interval, which carries no bandwidth
-        sim.ack(10 * MS, [1], false);
-        assert_eq!(sim.bbr.rs.unwrap().delivery_rate, 0.0);
+        // A sample that measured no rate
+        sim.bbr.rs.as_mut().unwrap().delivery_rate = 0.0;
 
         sim.bbr.state = BbrState::ProbeBw(ProbeBwSubstate::Down);
         sim.bbr.bw_latest = 0.0;
@@ -9152,3 +9273,6 @@ mod test {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs;

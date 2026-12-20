@@ -354,8 +354,8 @@ pub struct VideoConfig {
 	#[serde(default, skip_serializing_if = "is_zero")]
 	pub preference: i32,
 
-	/// The maximum frame rate of the video track, if known.
-	#[serde(default)]
+	/// The maximum frame rate in frames per second. Zero means unknown.
+	#[serde(default, skip_serializing_if = "no_framerate")]
 	#[serde_as(as = "crate::catalog::NotNull")]
 	pub framerate: Option<f64>,
 
@@ -483,6 +483,14 @@ impl crate::catalog::Entry for VideoConfig {
 				return Err(crate::Error::Zero(field));
 			}
 		}
+		if let Some(framerate) = self.framerate {
+			if !framerate.is_finite() {
+				return Err(crate::Error::NotFinite("framerate"));
+			}
+			if framerate < 0.0 {
+				return Err(crate::Error::Negative("framerate"));
+			}
+		}
 		if let Some(projection) = &self.projection {
 			projection.check()?;
 		}
@@ -492,6 +500,10 @@ impl crate::catalog::Entry for VideoConfig {
 	fn version(&self, id: &str) -> Option<u64> {
 		crate::catalog::renamed_version(self, id)
 	}
+}
+
+fn no_framerate(value: &Option<f64>) -> bool {
+	value.is_none_or(|fps| fps == 0.0)
 }
 
 fn is_zero(value: &i32) -> bool {

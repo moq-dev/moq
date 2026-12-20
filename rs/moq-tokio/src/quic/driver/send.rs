@@ -104,12 +104,12 @@ impl Stream {
 	///
 	/// This method is cancellation safe. If this does not resolve, no bytes were written.
 	pub async fn write(&mut self, buf: &mut impl Buf) -> Result<usize, Error> {
-		kio::wait(|waiter| self.half.poll_write(waiter, buf)).await
+		kio::wait(|waiter| self.half.poll_write(waiter, buf, false)).await
 	}
 
 	/// Poll a write without retaining or copying the caller's buffer.
 	pub(crate) fn poll_write_buf(&mut self, waiter: &kio::Waiter, buf: &mut impl Buf) -> Poll<Result<usize, Error>> {
-		self.half.poll_write(waiter, buf)
+		self.half.poll_write(waiter, buf, false)
 	}
 
 	/// Write all of `buf` into this stream
@@ -125,12 +125,28 @@ impl Stream {
 		Ok(())
 	}
 
+	/// Queue FIN under the same connection guard as the last byte.
+	pub(crate) fn poll_write_fin(&mut self, waiter: &kio::Waiter, buf: &mut impl Buf) -> Poll<Result<usize, Error>> {
+		self.half.poll_write(waiter, buf, true)
+	}
+
+	pub(crate) async fn finish_with(mut self, mut buf: impl Buf) -> Result<Finished, Error> {
+		loop {
+			kio::wait(|waiter| self.poll_write_fin(waiter, &mut buf)).await?;
+			if !buf.has_remaining() {
+				return Ok(self.finish());
+			}
+		}
+	}
+
 	/// Notify the peer that no more data will ever be written to this stream
 	///
 	/// [`Finished::closed()`] waits for the peer to receive all of it, or learns that it
 	/// stopped the stream first.
 	pub fn finish(mut self) -> Finished {
-		self.half.finish();
+		if matches!(self.half.state, HalfState::Open(..)) {
+			self.half.finish();
+		}
 		Finished {
 			half: self.half,
 			park: kio::Park::default(),
@@ -145,12 +161,9 @@ impl Stream {
 		self.half.reset(None, error_code);
 	}
 
-	/// Close the send stream immediately, but still deliver the data before `offset`
+	/// Reset immediately, keeping the bytes before `offset` only with RESET_STREAM_AT.
 	///
-	/// Like [`Self::reset()`], except the data before `offset` still reaches the peer. A peer
-	/// that accepts RESET_STREAM_AT reads it before the error. Otherwise the reset waits a round
-	/// trip until the peer acknowledges the data, and the peer's application may never read it:
-	/// see [`kuic::send::Stream::reset_at`].
+	/// See [`kuic::send::Stream::reset_at`].
 	///
 	/// # Panics
 	/// - when `offset` came from another stream
@@ -190,6 +203,15 @@ impl Stream {
 	/// How many leading bytes the peer acknowledged
 	pub(crate) fn acked_len(&self) -> u64 {
 		self.half.acked_len()
+	}
+
+	pub(crate) fn observe_acks(&self, offset: Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.half.observe_acks(offset, report)
+	}
+
+	/// How many leading bytes went out at least once. See [`kuic::send::Stream::sent_len`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.half.sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`
@@ -265,6 +287,15 @@ impl Finished {
 		self.half.acked_len()
 	}
 
+	pub(crate) fn observe_acks(&self, offset: Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.half.observe_acks(offset, report)
+	}
+
+	/// How many leading bytes went out at least once. See [`Stream::sent_len()`].
+	pub(crate) fn sent_len(&self) -> u64 {
+		self.half.sent_len()
+	}
+
 	/// Wait for the peer to acknowledge every byte before `offset`. See [`Stream::poll_acked()`].
 	///
 	/// # Panics
@@ -312,7 +343,7 @@ impl Future for Finished {
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = self.get_mut();
-		this.half.stream.poll_closed(this.park.hold(cx))
+		this.park.poll(cx, |waiter| this.half.stream.poll_closed(waiter))
 	}
 }
 
@@ -326,7 +357,7 @@ impl Half {
 		);
 	}
 
-	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &mut impl Buf) -> Poll<Result<usize, Error>> {
+	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &mut impl Buf, fin: bool) -> Poll<Result<usize, Error>> {
 		assert!(
 			matches!(self.state, HalfState::Open(..)),
 			"wrote to a stream after shutting it down"
@@ -337,7 +368,14 @@ impl Half {
 		}
 		let mut stream = conn.inner.send_stream(self.stream.id);
 		let err = match ready!(stream.poll_write(waiter, buf)) {
-			Ok(written) => return Poll::Ready(Ok(written)),
+			Ok(written) => {
+				if fin && !buf.has_remaining() {
+					// No STOP_SENDING can intervene between the write and FIN.
+					let _ = stream.finish();
+					self.state = HalfState::Finished;
+				}
+				return Poll::Ready(Ok(written));
+			}
 			// An open stream fails only once the peer stopped it or the connection was lost.
 			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
 			Err(err) => err,
@@ -395,10 +433,24 @@ impl Half {
 		}
 	}
 
+	fn observe_acks(&self, offset: Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.own(&offset);
+		let mut conn = self.stream.conn.state.lock();
+		conn.inner
+			.send_stream(self.stream.id)
+			.observe_acks(offset.inner, report);
+	}
+
 	/// How many leading bytes the peer acknowledged, each counted once.
 	fn acked_len(&self) -> u64 {
 		let mut conn = self.stream.conn.state.lock();
 		conn.inner.send_stream(self.stream.id).acked_len()
+	}
+
+	/// How many leading bytes went out at least once.
+	fn sent_len(&self) -> u64 {
+		let mut conn = self.stream.conn.state.lock();
+		conn.inner.send_stream(self.stream.id).sent_len()
 	}
 
 	/// Wait for the peer to acknowledge every byte before `offset`.
@@ -406,21 +458,22 @@ impl Half {
 		self.own(&offset);
 		let mut conn = self.stream.conn.state.lock();
 		let mut stream = conn.inner.send_stream(self.stream.id);
-		// A stop fails the wait even for bytes the peer already acknowledged, which still count.
-		if ready!(stream.poll_acked(waiter, offset.inner)).is_ok() || stream.acked_len() >= u64::from(offset) {
-			return Poll::Ready(Ok(()));
-		}
+		let err = match ready!(stream.poll_acked(waiter, offset.inner)) {
+			Ok(()) => return Poll::Ready(Ok(())),
+			// A stop fails the wait even for bytes the peer already acknowledged, which still count.
+			Err(_) if stream.acked_len() >= u64::from(offset) => return Poll::Ready(Ok(())),
+			Err(kuic::send::Error::Stopped(code)) => return Poll::Ready(Err(Error::Stopped(code))),
+			Err(err) => err,
+		};
 		// A held stream is never released, and a reset consumes its handle, so only the peer's
 		// stop or the connection's loss leaves its bytes unacknowledged.
-		let stopped = stream.stopped().ok().flatten();
 		let lost = conn.error();
 		// Panicking under the lock would poison it for every handle.
 		drop(conn);
-		Poll::Ready(Err(match (stopped, lost) {
-			(Some(code), _) => Error::Stopped(code),
-			(None, Some(err)) => Error::Connection(err),
-			(None, None) => unreachable!("a held stream's acknowledgment failed while the connection lives"),
-		}))
+		match lost {
+			Some(lost) => Poll::Ready(Err(Error::Connection(lost))),
+			None => unreachable!("a held stream's acknowledgment failed while the connection lives: {err:?}"),
+		}
 	}
 
 	fn set_group(&mut self, group: Option<&Group>) {
@@ -497,11 +550,12 @@ impl Drop for Half {
 impl tokio::io::AsyncWrite for Stream {
 	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, mut buf: &[u8]) -> Poll<io::Result<usize>> {
 		let this = self.get_mut();
-		if !matches!(this.half.state, HalfState::Open(..)) {
-			return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-		}
-		let waiter = this.park.hold(cx);
-		this.half.poll_write(waiter, &mut buf).map_err(Into::into)
+		this.park.poll(cx, |waiter| {
+			if !matches!(this.half.state, HalfState::Open(..)) {
+				return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+			}
+			this.half.poll_write(waiter, &mut buf, false).map_err(Into::into)
+		})
 	}
 
 	fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

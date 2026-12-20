@@ -3,7 +3,8 @@
 //!
 //! The input's first byte picks the version, from those of the target's protocol a relay
 //! accepts. The rest is a script of [`Action`]s the peer plays over the in-memory transport,
-//! on the simulated clock with a fixed seed, so a failing input replays exactly.
+//! on the simulated clock with a fixed seed, so a failing input replays the same
+//! simulated choices (std hash order may still differ between processes).
 //!
 //! The relay is one origin serving three sessions: the peer, a bystander publishing a
 //! broadcast, and a bystander subscribing to it. Beyond "does not panic", each run asserts:
@@ -80,12 +81,42 @@ const PEER: &str = "peer";
 
 /// Drive a moq-lite session.
 pub fn session_lite(data: &[u8]) -> bool {
-	session(true, data)
+	session(true, data, ADVANCE)
+}
+
+/// Drive a moq-lite session as [`session_lite`] does, letting its script pass up to
+/// `advance` rather than the fuzzer's cap, so a bench can sweep how long the peer plays.
+pub fn session_lite_advancing(data: &[u8], advance: Duration) -> bool {
+	session(true, data, advance)
+}
+
+/// Keep the setup in `data` before the first `Advance` action and replace the rest with
+/// `advance` of idle time while the bystander publishes. Return `None` if there is no `Advance`.
+pub fn session_then_idle(data: &[u8], advance: Duration) -> Option<Vec<u8>> {
+	let (&version, mut rest) = data.split_first()?;
+	let mut out = vec![version];
+	loop {
+		let mut script = Script(rest);
+		match script.next()? {
+			Action::Advance { .. } => break,
+			_ => {
+				out.extend_from_slice(&rest[..rest.len() - script.0.len()]);
+				rest = script.0;
+			}
+		}
+	}
+	let mut ticks = advance.as_millis() / TICK.as_millis();
+	while ticks > 0 {
+		let step = ticks.min(u8::MAX.into());
+		Action::Advance { ticks: step as u8 }.encode(&mut out);
+		ticks -= step;
+	}
+	Some(out)
 }
 
 /// Drive a moq-transport session.
 pub fn session_ietf(data: &[u8]) -> bool {
-	session(false, data)
+	session(false, data, ADVANCE)
 }
 
 /// The versions of one protocol a relay accepts.
@@ -97,8 +128,9 @@ fn versions(lite: bool) -> Vec<Version> {
 		.collect()
 }
 
-/// Play `data` against a relay, returning whether the relay accepted the session.
-fn session(lite: bool, data: &[u8]) -> bool {
+/// Play `data` against a relay, letting its script pass up to `advance`, returning whether
+/// the relay accepted the session.
+fn session(lite: bool, data: &[u8], advance: Duration) -> bool {
 	let versions = versions(lite);
 	let Some((&index, script)) = data.split_first() else {
 		return false;
@@ -115,7 +147,7 @@ fn session(lite: bool, data: &[u8]) -> bool {
 			streams: Vec::new(),
 			lite,
 			form: version.into(),
-			advance: ADVANCE,
+			advance,
 		};
 		let mut script = Script(script);
 		// The bystander publishes on its own clock, so its groups interleave with whatever
@@ -142,12 +174,11 @@ fn session(lite: bool, data: &[u8]) -> bool {
 
 /// The transport between a relay and one of its peers at `version`.
 fn transport(version: Version) -> memory::Config {
-	memory::Config {
-		protocol: Some(version.alpn().to_string()),
-		max_concurrent_uni_streams: Some(STREAMS),
-		max_concurrent_bi_streams: Some(STREAMS),
-		..Default::default()
-	}
+	let mut config = memory::Config::default();
+	config.protocol = Some(version.alpn().to_string());
+	config.max_concurrent_uni_streams = Some(STREAMS);
+	config.max_concurrent_bi_streams = Some(STREAMS);
+	config
 }
 
 /// One thing the peer does.
@@ -959,6 +990,10 @@ impl poll::Session for Recorder {
 		self.inner.receive_window()
 	}
 
+	fn peer_acks(&self) -> bool {
+		self.inner.peer_acks()
+	}
+
 	fn reliable_reset(&self) -> bool {
 		self.inner.reliable_reset()
 	}
@@ -1072,14 +1107,4 @@ impl poll::RecvStream for Recorded<memory::RecvStream> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A run is decided by its input alone, so a transcript recorded twice is the same bytes,
-	/// and a failing input replays exactly.
-	#[test]
-	fn recording_replays() {
-		let record = || seeds().into_iter().map(|seed| seed.data).collect::<Vec<_>>();
-		assert_eq!(record(), record());
-	}
-}
+mod tests;

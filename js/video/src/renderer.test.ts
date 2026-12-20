@@ -120,7 +120,13 @@ class FakeDevice {
 	queue = { writeBuffer: () => {}, submit: () => {} };
 }
 
-type AdapterOptions = { fallback?: boolean; legacyFallback?: boolean; deviceThrows?: boolean; device?: DeviceOptions };
+type AdapterOptions = {
+	rejects?: boolean;
+	fallback?: boolean;
+	legacyFallback?: boolean;
+	deviceThrows?: boolean;
+	device?: DeviceOptions;
+};
 
 class Gpu {
 	adapters: (AdapterOptions | null)[] = [];
@@ -131,6 +137,7 @@ class Gpu {
 		this.requests++;
 		const options = this.adapters.length > 1 ? this.adapters.shift() : this.adapters[0];
 		if (!options) return null;
+		if (options.rejects) throw new Error("adapter request failed");
 		return {
 			info: options.legacyFallback ? undefined : { isFallbackAdapter: options.fallback ?? false },
 			isFallbackAdapter: options.legacyFallback,
@@ -217,48 +224,52 @@ describe("Renderer", () => {
 		});
 	}
 
-	it("owns a frame across animation, redraw and cancellation", async () => {
-		const released: number[] = [];
-		let next = 0;
-		function owned(): VideoFrame {
-			const id = ++next;
-			return {
-				...frame(),
-				clone() {
-					if (released.includes(id)) throw new Error("clone after close");
-					return owned();
-				},
-				close() {
-					released.push(id);
-				},
-			} as VideoFrame;
-		}
-		const original = owned();
-		const source = new Signal(original);
-		const display = new Signal({ width: 20, height: 20 });
-		const renderer = new Renderer({
-			canvas: new FakeCanvas() as unknown as HTMLCanvasElement,
-			backend: "2d",
-			frame: source,
-			display,
-		});
-		try {
-			await settle();
-			original.close();
-			paint();
-			display.set({ width: 30, height: 30 });
-			await settle();
-			paint();
-			const latest = owned();
-			source.set(latest);
-			await settle();
-			latest.close();
-		} finally {
-			renderer.close();
-		}
-		expect(paint()).toBe(0);
-		expect(released.sort()).toEqual(Array.from({ length: next }, (_, i) => i + 1).sort());
-	});
+	it.each(["2d", "webgpu"] as const)(
+		"owns a frame across animation, redraw and cancellation with %s",
+		async (backend) => {
+			gpu.adapters = [{}];
+			const released: number[] = [];
+			let next = 0;
+			function owned(): VideoFrame {
+				const id = ++next;
+				return {
+					...frame(),
+					clone() {
+						if (released.includes(id)) throw new Error("clone after close");
+						return owned();
+					},
+					close() {
+						released.push(id);
+					},
+				} as VideoFrame;
+			}
+			const original = owned();
+			const source = new Signal(original);
+			const display = new Signal({ width: 20, height: 20 });
+			const renderer = new Renderer({
+				canvas: new FakeCanvas() as unknown as HTMLCanvasElement,
+				backend,
+				frame: source,
+				display,
+			});
+			try {
+				await settle();
+				original.close();
+				paint();
+				display.set({ width: 30, height: 30 });
+				await settle();
+				paint();
+				const latest = owned();
+				source.set(latest);
+				await settle();
+				latest.close();
+			} finally {
+				renderer.close();
+			}
+			expect(paint()).toBe(0);
+			expect(released.sort()).toEqual(Array.from({ length: next }, (_, i) => i + 1).sort());
+		},
+	);
 
 	it("picks WebGPU where it can import a VideoFrame", async () => {
 		gpu.adapters = [{}];
@@ -274,13 +285,93 @@ describe("Renderer", () => {
 		} finally {
 			renderer.close();
 		}
-		expect(gpu.devices[0].destroyed).toBe(true);
+		expect(gpu.devices[0].destroyed).toBe(false);
 		expect(canvas.unconfigured).toBe(1);
+	});
+
+	it("shares one device across renderers and keeps it when one closes", async () => {
+		gpu.adapters = [{}];
+		const first = new FakeCanvas();
+		const second = new FakeCanvas();
+		const a = create(first);
+		const b = create(second);
+		try {
+			await settle();
+			expect(gpu.requests).toBe(1);
+			expect(gpu.devices).toHaveLength(1);
+			expect(paint()).toBe(2);
+			expect(gpu.devices[0].draws).toBe(2);
+
+			a.close();
+			expect(first.unconfigured).toBe(1);
+			expect(second.unconfigured).toBe(0);
+			expect(gpu.devices[0].destroyed).toBe(false);
+
+			// A later renderer reuses the live device instead of probing again.
+			const c = create(new FakeCanvas());
+			try {
+				await settle();
+				expect(gpu.requests).toBe(1);
+				expect(paint()).toBe(1);
+				expect(gpu.devices[0].draws).toBe(3);
+			} finally {
+				c.close();
+			}
+		} finally {
+			a.close();
+			b.close();
+		}
+		expect(gpu.devices[0].destroyed).toBe(false);
+	});
+
+	it("moves every surviving renderer to one replacement when the shared device is lost", async () => {
+		gpu.adapters = [{}];
+		const first = new FakeCanvas();
+		const second = new FakeCanvas();
+		const a = create(first);
+		const b = create(second);
+		try {
+			await settle();
+			expect(paint()).toBe(2);
+
+			gpu.devices[0].lose();
+			await settle();
+
+			expect(gpu.requests).toBe(2);
+			expect(gpu.devices).toHaveLength(2);
+			expect(paint()).toBe(2);
+			expect(gpu.devices[1].draws).toBe(2);
+			expect(first.configured.at(-1)?.device).toBe(gpu.devices[1] as unknown as GPUDevice);
+			expect(second.configured.at(-1)?.device).toBe(gpu.devices[1] as unknown as GPUDevice);
+		} finally {
+			a.close();
+			b.close();
+		}
+		expect(gpu.devices[1].destroyed).toBe(false);
+	});
+
+	it("probes again after a failed probe", async () => {
+		gpu.adapters = [null];
+		const a = create(new FakeCanvas());
+		await settle();
+		a.close();
+
+		gpu.adapters = [{}];
+		const canvas = new FakeCanvas();
+		const b = create(canvas);
+		try {
+			await settle();
+			expect(gpu.requests).toBe(2);
+			expect(canvas.kind).toBe("webgpu");
+		} finally {
+			b.close();
+		}
 	});
 
 	const fallbacks: [string, () => void][] = [
 		["navigator.gpu is missing", () => stub(navigator, "gpu", undefined)],
 		["there is no adapter", () => (gpu.adapters = [null])],
+		["the adapter request rejects", () => (gpu.adapters = [{ rejects: true }])],
 		["the adapter is a software fallback", () => (gpu.adapters = [{ fallback: true }])],
 		["the legacy adapter is a software fallback", () => (gpu.adapters = [{ legacyFallback: true }])],
 		["requestDevice fails", () => (gpu.adapters = [{ deviceThrows: true }])],
@@ -351,7 +442,7 @@ describe("Renderer", () => {
 		} finally {
 			renderer.close();
 		}
-		expect(gpu.devices[1].destroyed).toBe(true);
+		expect(gpu.devices[1].destroyed).toBe(false);
 	});
 
 	it("reports InvalidStateError when no device replaces a lost one, and recovers on a fresh canvas", async () => {

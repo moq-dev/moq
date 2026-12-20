@@ -24,7 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_with::base64::Base64;
 use serde_with::{DurationMilliSeconds, serde_as};
 
+use super::error::{Result, ensure};
 use crate::catalog::hang::CatalogExt;
+use hang::catalog::Reference;
 
 /// The standalone SI PIDs we capture. Everything on a captured PID is carried,
 /// whatever its `table_id`: the SDT PID also carries the BAT, the EIT PID carries
@@ -137,7 +139,7 @@ pub struct Mpegts {
 	/// every PID plus PSI plus null stuffing, measured between PCRs on import. Not a
 	/// sum of elementary streams; each rendition's `bitrate` keeps its codec meaning.
 	/// Present only while the source is constant-rate, so a VBR or file-paced input
-	/// leaves it absent. Export pads its output with null packets to this rate.
+	/// leaves it absent. An export of the full multiplex uses it to size its padding.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub mux_rate: Option<u64>,
 
@@ -156,19 +158,83 @@ impl Serialize for Mpegts {
 impl<'de> Deserialize<'de> for Mpegts {
 	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
 		let mpegts = Mpegts::deserialize(deserializer)?;
-		if let Some(passthrough) = &mpegts.passthrough
-			&& mpegts.names(&passthrough.track)
-		{
-			return Err(serde::de::Error::custom(format!(
-				"the passthrough track `{}` is also described as a demultiplexed one",
-				passthrough.track
-			)));
-		}
+		mpegts.validate().map_err(serde::de::Error::custom)?;
 		Ok(mpegts)
 	}
 }
 
 impl Mpegts {
+	fn validate(&self) -> Result<()> {
+		let pid = |pid: u16| -> Result<()> {
+			ensure!((1..=8190).contains(&pid), "invalid MPEG-TS PID {pid}");
+			Ok(())
+		};
+		if let Some(passthrough) = &self.passthrough {
+			ensure!(
+				!self.names(&passthrough.track),
+				"the passthrough track '{}' is also described as a demultiplexed one",
+				passthrough.track
+			);
+			if let Some(pcr) = passthrough.pcr_pid {
+				pid(pcr)?;
+			}
+		}
+		if let Some(program) = &self.program {
+			pid(program.pmt_pid)?;
+		}
+		for &key in self.si.keys() {
+			pid(key)?;
+		}
+		for (name, track) in &self.tracks {
+			pid(track.pid)?;
+			ensure!(
+				track.verbatim.is_none() || track.pes_packet.is_none(),
+				"mpegts track '{name}' names both verbatim and pesPacket carriage"
+			);
+		}
+		Ok(())
+	}
+
+	/// Check the full snapshot before selecting a track or assigning PIDs, including
+	/// snapshots supplied directly by a catalog stream without a JSON round trip.
+	pub(super) fn validate_catalog<E>(&self, catalog: &hang::Catalog<E>, base: &moq_net::Path) -> Result<()> {
+		self.validate()?;
+		let undecoded = |name: &str| {
+			self.tracks
+				.get(name)
+				.is_some_and(|track| track.verbatim.is_some() || track.pes_packet.is_some())
+		};
+		let check = |id: &str, config: &dyn Reference| -> Result<()> {
+			// Export indexes both media and undecoded streams by ID.
+			ensure!(
+				!undecoded(id),
+				"mpegts track '{id}' is also described as a media rendition"
+			);
+			if config
+				.broadcast()
+				.is_some_and(|path| base.try_resolve(path).as_ref() != Some(base))
+			{
+				return Ok(());
+			}
+			let name = config.track(id);
+			ensure!(
+				self.passthrough.as_ref().is_none_or(|pass| pass.track != name) && !undecoded(name),
+				"mpegts track '{name}' is also described as a media rendition"
+			);
+			Ok(())
+		};
+		for (id, config) in &catalog.video.renditions {
+			check(id, config)?;
+		}
+		for (id, config) in &catalog.audio.renditions {
+			check(id, config)?;
+		}
+		for (id, config) in &catalog.text.renditions {
+			check(id, config)?;
+		}
+		Ok(())
+	}
+
 	/// True when the section carries nothing, so it's omitted from the catalog.
 	pub fn is_empty(&self) -> bool {
 		self.tracks.is_empty()
@@ -224,8 +290,10 @@ pub struct PassthroughTrack {
 	/// Whether every group starts at a random access point of the multiplex's video stream, or of
 	/// its clock PID when it has none, so a subscriber can decode from the first object of any.
 	///
-	/// Only ever true for a single program with at most one video stream: programs or video
-	/// streams sharing a clock can stagger their GOPs, leaving no packet that starts all of them.
+	/// Only ever true for a single program with at most one video stream, not counting temporal
+	/// video subsets (stream types 0x25 and 0x34), which share their base layer's random access
+	/// points: programs or video streams sharing a clock can stagger their GOPs, leaving no
+	/// packet that starts all of them.
 	/// Always written; a reader treats it as false when absent.
 	#[serde(default)]
 	pub random_access: bool,
@@ -346,10 +414,17 @@ where
 		interval: Option<Duration>,
 	}
 
+	fn decimal<T: std::str::FromStr, E: Error>(key: &str) -> Result<T, E> {
+		if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+			return Err(E::custom("non-canonical SI key"));
+		}
+		key.parse().map_err(|_| E::custom("invalid SI key"))
+	}
+
 	let raw: BTreeMap<String, serde_json::Value> = Deserialize::deserialize(deserializer)?;
 	let mut si = BTreeMap::new();
 	for (pid, value) in raw {
-		let pid: u16 = pid.parse().map_err(D::Error::custom)?;
+		let pid: u16 = decimal::<u16, D::Error>(&pid)?;
 		let tables = if value.get("sections").is_some() {
 			let inline: Inline = serde_json::from_value(value).map_err(D::Error::custom)?;
 			let mut tables: BTreeMap<u8, SiEntry> = BTreeMap::new();
@@ -373,7 +448,7 @@ where
 			let tables: BTreeMap<String, SiEntry> = serde_json::from_value(value).map_err(D::Error::custom)?;
 			tables
 				.into_iter()
-				.map(|(table_id, entry)| Ok((table_id.parse().map_err(D::Error::custom)?, entry)))
+				.map(|(table_id, entry)| Ok((decimal(&table_id)?, entry)))
 				.collect::<Result<_, D::Error>>()?
 		};
 		si.insert(pid, tables);
@@ -810,7 +885,7 @@ mod test {
 
 	/// The `mpegts` section is not hang-only: the same JSON rides the MSF catalog track, so a
 	/// broadcast demuxed from MPEG-TS can be re-muxed from either catalog.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn section_rides_the_msf_catalog() {
 		use crate::catalog::Stream as _;
 

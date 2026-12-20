@@ -1,7 +1,7 @@
-import { expect, onTestFinished, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, Instant, sleep, yieldNow } from "@moq/clock";
 import { hostTime, type Manual } from "@moq/clock/test";
-import { Session as Qmux, selectSubprotocol, type WebSocketLike } from "@moq/qmux";
+import { selectSubprotocol } from "@moq/qmux";
 import { ConnectTimeout, SessionCode, SessionError } from "../error.ts";
 import * as Ietf from "../ietf/index.ts";
 import { ClientSetup, ServerSetup } from "../lite/compat.ts";
@@ -9,11 +9,15 @@ import { ALPN, ALPN_05, ALPN_06, ALPN_07, Version as Lite } from "../lite/versio
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Stream } from "../stream.ts";
 import { accept } from "./accept.ts";
-import { type ConnectProps, connect as connectSession } from "./connect.ts";
+import { type ConnectProps, carried, connect as connectSession } from "./connect.ts";
 
 const url = new URL("https://example.com/test");
 
-function connect(url: URL, props: Omit<ConnectProps, "url"> = {}) {
+type Options = Omit<ConnectProps, "url">;
+// The options of a dial, which takes no supplied transport.
+type DialOptions = Omit<Options, "transport">;
+
+function connect(url: URL, props: Options = {}) {
 	return connectSession({ url, ...props });
 }
 
@@ -65,7 +69,7 @@ function stubWebTransport(transport: WebTransport) {
 
 // Connect through a stubbed `new WebTransport(...)`, returning the offered protocols and
 // the negotiated version.
-async function offered(alpn: string, props: Omit<ConnectProps, "url"> = {}) {
+async function offered(alpn: string, props: DialOptions = {}) {
 	const pair = createMockTransportPair(alpn);
 	let protocols: string[] | undefined;
 
@@ -118,29 +122,21 @@ test("a raw QUIC URL dials WebTransport over https", async () => {
 	expect(dialed).toBe("https://example.com:4443/anon?jwt=x");
 });
 
-// Serve `/certificate.sha256` from `respond`, recording when a request's client goes away.
+// Serve `/certificate.sha256` from `respond`.
 function fingerprintServer(respond: (request: Request) => Response | Promise<Response>) {
 	let requests = 0;
-	let aborted = 0;
 	const server = Bun.serve({
 		port: 0,
 		fetch(request) {
 			requests++;
-			request.signal.addEventListener("abort", () => aborted++, { once: true });
 			return respond(request);
 		},
 	});
 	return {
 		url: new URL(`http://127.0.0.1:${server.port}/anon`),
 		requests: () => requests,
-		aborted: () => aborted,
 		stop: () => server.stop(true),
 	};
-}
-
-// Wait, bounded, for `ready` to hold; a real socket needs more than a microtask turn.
-async function until(ready: () => boolean) {
-	for (let i = 0; i < 200 && !ready(); i++) await sleep(Duration.millis(5));
 }
 
 test("an http:// URL pins the fetched fingerprint and dials https", async () => {
@@ -261,23 +257,39 @@ test("an http:// fingerprint of the wrong length or status is refused", async ()
 
 test("aborting connect aborts a pending http:// fingerprint fetch", async () => {
 	hostTime(); // a real HTTP server
-	// Answer nothing, so only the abort ends the request.
-	const server = fingerprintServer(() => new Promise<Response>(() => {}));
+	const requested = Promise.withResolvers<void>();
+	const aborted = Promise.withResolvers<void>();
+	let aborts = 0;
+	const server = fingerprintServer(async (request) => {
+		request.signal.addEventListener(
+			"abort",
+			() => {
+				aborts++;
+				aborted.resolve();
+			},
+			{ once: true },
+		);
+		requested.resolve();
+		// Keep the fetch pending until the client goes away.
+		await aborted.promise;
+		return new Response();
+	});
 	stubTransport(function Unused(this: unknown): never {
 		throw new Error("unexpected dial");
 	});
 
 	const controller = new AbortController();
+	const pending = connect(server.url, { websocket: { enabled: false }, signal: controller.signal });
 	try {
-		const pending = connect(server.url, { websocket: { enabled: false }, signal: controller.signal });
-		await until(() => server.requests() > 0);
+		await Promise.race([requested.promise, pending]);
 		expect(server.requests()).toBe(1);
 
 		controller.abort(new Error("stop"));
 		await expect(pending).rejects.toThrow("stop");
-		await until(() => server.aborted() > 0);
-		expect(server.aborted()).toBe(1);
+		await aborted.promise;
+		expect(aborts).toBe(1);
 	} finally {
+		controller.abort();
 		server.stop();
 	}
 });
@@ -496,15 +508,29 @@ test("versions reject empty, duplicate, unsupported and ALPN spellings", async (
 
 test("the removed per-transport protocols fail loudly", async () => {
 	for (const props of [{ webtransport: { protocols: [ALPN_06] } }, { websocket: { protocols: [ALPN_06] } }]) {
-		await expect(connect(url, props as Omit<ConnectProps, "url">)).rejects.toThrow("protocols was removed");
+		await expect(connect(url, props as Options)).rejects.toThrow("protocols was removed");
 	}
 });
 
-test("urlAuth cannot reach a supplied transport, which never dials the URL", async () => {
-	const pair = createMockTransportPair(ALPN_05);
-	await expect(connect(url, { transport: pair.client, urlAuth: true, tokens: ["a"] })).rejects.toThrow(
-		"urlAuth cannot reach a supplied transport",
-	);
+test("a supplied transport warns that it ignores the dial's transport options", async () => {
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	onTestFinished(() => warn.mockRestore());
+	const pair = createMockTransportPair(ALPN_06);
+	const [server, client] = await Promise.all([
+		accept({ url, transport: pair.server }),
+		connect(url, { transport: pair.client, websocket: { enabled: false } }),
+	]);
+	expect(warn).toHaveBeenCalledWith("webtransport and websocket options are ignored with a supplied transport");
+	client.abort();
+	server.abort();
+});
+
+test("a supplied transport refuses a spread credential or version list at runtime", async () => {
+	const transport = {} as WebTransport;
+	for (const extra of [{ urlAuth: true }, { versions: ["moq-lite-06"] }]) {
+		const spread: { transport: WebTransport } = { transport, ...extra };
+		await expect(connect(url, spread)).rejects.toThrow(TypeError);
+	}
 });
 
 test("a supplied WebTransport, which can't probe its peer, has no liveness", async () => {
@@ -618,11 +644,13 @@ test("a server pinned to a version the client did not offer refuses the SETUP", 
 });
 
 test("a peer without an ALPN is refused when no named version negotiates in SETUP", async () => {
+	using clock = manual();
 	const pair = createMockTransportPair("");
 	stubWebTransport(pair.client);
-	await expect(connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } })).rejects.toThrow(
-		"server negotiated no protocol",
-	);
+	const connecting = connect(url, { versions: ["moq-transport-22"], websocket: { enabled: false } });
+	// The refusal waits out the grace a peer's close code gets.
+	await clock.drive(connecting.catch(() => {}));
+	await expect(connecting).rejects.toThrow("no version negotiates in SETUP");
 });
 
 // moq-transport negotiates only through its own ALPN, so the `moql` SETUP refuses every supported draft.
@@ -654,31 +682,52 @@ test.each(IETF_VERSIONS)("a server refuses a client offering only %s in the moql
 	await expect(accepting).rejects.toThrow(`no common version found; client offered: ${version.toString(16)}`);
 });
 
-// The WebSocket subprotocols one connect() attempt asks a server for.
-async function websocketOffer(props: Omit<ConnectProps, "url">): Promise<string[]> {
-	// No WebTransport, so the WebSocket attempt goes at once.
+// Run the fallback until the loopback peer has observed what the test needs.
+async function observeWebSocket<T>(server: Bun.Server<unknown>, props: DialOptions, observed: Promise<T>): Promise<T> {
 	stubTransport(undefined);
-	let offer: string[] = [];
+	const controller = new AbortController();
+	const attempt = connect(new URL(`http://127.0.0.1:${server.port}/`), {
+		...props,
+		signal: controller.signal,
+	});
+	let settled = false;
+	const mark = () => {
+		settled = true;
+	};
+	observed.then(mark, mark);
+	try {
+		const unexpected = attempt.then(
+			() => {
+				throw new Error("unexpected WebSocket connection");
+			},
+			async (err: unknown) => {
+				// Let a settling observation win over a handshake rejection (e.g. HTTP 400),
+				// while still failing fast when the dial errors before any request arrives.
+				if (!settled) await yieldNow();
+				if (settled) return await observed;
+				throw err;
+			},
+		);
+		return await Promise.race([observed, unexpected]);
+	} finally {
+		controller.abort();
+		(await attempt.catch(() => undefined))?.abort();
+		await server.stop(true);
+	}
+}
+
+// The WebSocket subprotocols one connect() attempt asks a server for.
+function websocketOffer(props: DialOptions): Promise<string[]> {
+	const offer = Promise.withResolvers<string[]>();
 	const server = Bun.serve({
 		port: 0,
 		fetch(request) {
-			offer = (request.headers.get("sec-websocket-protocol") ?? "").split(",").map((protocol) => protocol.trim());
+			const protocols = request.headers.get("sec-websocket-protocol") ?? "";
+			offer.resolve(protocols.split(",").map((protocol) => protocol.trim()));
 			return new Response("no", { status: 400 });
 		},
 	});
-	const controller = new AbortController();
-	try {
-		const attempt = connect(new URL(`http://127.0.0.1:${server.port}/`), {
-			signal: controller.signal,
-			...props,
-		}).catch(() => undefined);
-		for (let i = 0; i < 100 && offer.length === 0; i++) await settle();
-		controller.abort();
-		await attempt;
-		return offer;
-	} finally {
-		server.stop(true);
-	}
+	return observeWebSocket(server, props, offer.promise);
 }
 
 test("the WebSocket fallback offers the same versions", async () => {
@@ -699,7 +748,9 @@ test("the WebSocket fallback offers the same versions", async () => {
 // Read wire parameters without making qmux's private codec part of net's TS project.
 const { decodeRecord } = require("../../../qmux/src/frame.ts");
 
-interface ReceiveWindows {
+interface ReceiveLimits {
+	initialMaxStreamsBidi: bigint;
+	initialMaxStreamsUni: bigint;
 	initialMaxData: bigint;
 	initialMaxStreamDataBidiLocal: bigint;
 	initialMaxStreamDataBidiRemote: bigint;
@@ -707,16 +758,10 @@ interface ReceiveWindows {
 	maxIdleTimeout: bigint;
 }
 
-// How many streams the WebSocket fallback lets a server open in each direction: a qmux
-// server accepts the dial and opens streams until the client's limit refuses one.
-async function websocketStreamLimits(props: Omit<ConnectProps, "url">) {
-	// No WebTransport, so the WebSocket attempt goes at once.
-	stubTransport(undefined);
-	const accepted = Promise.withResolvers<Qmux>();
-	const parameters = Promise.withResolvers<ReceiveWindows>();
-	// Bun's server socket, shaped as the `WebSocketLike` that `Qmux.accept` adopts.
-	let adopted: WebSocketLike | undefined;
-	const server = Bun.serve<{ protocol: string }>({
+// Read the WebSocket fallback's advertised receive limits from its first QMux record.
+function websocketStreamLimits(props: DialOptions) {
+	const parameters = Promise.withResolvers<ReceiveLimits>();
+	const server = Bun.serve({
 		port: 0,
 		fetch(request, server) {
 			const protocol = selectSubprotocol(request.headers.get("sec-websocket-protocol"), {
@@ -725,86 +770,35 @@ async function websocketStreamLimits(props: Omit<ConnectProps, "url">) {
 			});
 			if (!protocol) return new Response("no protocol", { status: 400 });
 			const headers = { "sec-websocket-protocol": protocol };
-			if (server.upgrade(request, { headers, data: { protocol } })) return;
+			if (server.upgrade(request, { headers })) return;
 			return new Response("no upgrade", { status: 400 });
 		},
 		websocket: {
 			open(socket) {
 				socket.binaryType = "arraybuffer";
-				adopted = {
-					binaryType: "arraybuffer",
-					get bufferedAmount() {
-						return socket.getBufferedAmount();
-					},
-					get readyState() {
-						return socket.readyState;
-					},
-					protocol: "",
-					extensions: "",
-					send: (data) => void socket.send(data as Uint8Array),
-					close: (code, reason) => socket.close(code, reason),
-					onopen: null,
-					onmessage: null,
-					onerror: null,
-					onclose: null,
-				};
-				accepted.resolve(Qmux.accept(adopted, { protocol: socket.data.protocol }));
 			},
 			message(_socket, data) {
 				if (typeof data === "string") throw new Error("expected binary QMux record");
 				for (const frame of decodeRecord(new Uint8Array(data))) {
 					if (frame.type === "transport_parameters") parameters.resolve(frame.params);
 				}
-				adopted?.onmessage?.({ data });
-			},
-			close(_socket, code, reason) {
-				adopted?.onclose?.({ code, reason });
 			},
 		},
 	});
-	const controller = new AbortController();
-	try {
-		// SETUP goes unanswered, so the attempt stays open until aborted.
-		const attempt = connect(new URL(`http://127.0.0.1:${server.port}/`), {
-			signal: controller.signal,
-			versions: ["moq-lite-06"],
-			...props,
-		}).catch(() => undefined);
-		const session = await accepted.promise;
-		const count = async (open: () => Promise<unknown>) => {
-			let opened = 0;
-			try {
-				for (; ; opened++) await open();
-			} catch {
-				return opened;
-			}
-		};
-		const now = { waitUntilAvailable: false };
-		const limits = {
-			bidi: await count(() => session.createBidirectionalStream(now)),
-			uni: await count(() => session.createUnidirectionalStream(now)),
-		};
-		controller.abort();
-		await attempt;
-		session.close();
-		return { ...limits, params: await parameters.promise };
-	} finally {
-		server.stop(true);
-	}
+	// The peer sends no QMux parameters back, so the client stays in the handshake.
+	return observeWebSocket(server, { versions: ["moq-lite-06"], ...props }, parameters.promise);
 }
 
 test("the WebSocket fallback grants stream limits and receive windows", async () => {
 	const defaults = await websocketStreamLimits({});
 	expect(defaults).toMatchObject({
-		bidi: 10_000,
-		uni: 10_000,
-		params: {
-			initialMaxData: 4_194_304n,
-			initialMaxStreamDataBidiLocal: 4_194_304n,
-			initialMaxStreamDataBidiRemote: 4_194_304n,
-			initialMaxStreamDataUni: 4_194_304n,
-			maxIdleTimeout: 30_000n,
-		},
+		initialMaxStreamsBidi: 10_000n,
+		initialMaxStreamsUni: 10_000n,
+		initialMaxData: 4_194_304n,
+		initialMaxStreamDataBidiLocal: 4_194_304n,
+		initialMaxStreamDataBidiRemote: 4_194_304n,
+		initialMaxStreamDataUni: 4_194_304n,
+		maxIdleTimeout: 30_000n,
 	});
 	expect(
 		await websocketStreamLimits({
@@ -816,15 +810,13 @@ test("the WebSocket fallback grants stream limits and receive windows", async ()
 			},
 		}),
 	).toMatchObject({
-		bidi: 3,
-		uni: 3,
-		params: {
-			initialMaxData: 65_537n,
-			initialMaxStreamDataBidiLocal: 16_385n,
-			initialMaxStreamDataBidiRemote: 16_385n,
-			initialMaxStreamDataUni: 16_385n,
-			maxIdleTimeout: 0n,
-		},
+		initialMaxStreamsBidi: 3n,
+		initialMaxStreamsUni: 3n,
+		initialMaxData: 65_537n,
+		initialMaxStreamDataBidiLocal: 16_385n,
+		initialMaxStreamDataBidiRemote: 16_385n,
+		initialMaxStreamDataUni: 16_385n,
+		maxIdleTimeout: 0n,
 	});
 });
 
@@ -1084,15 +1076,171 @@ test("a hedge that opens after the first dial failed still wins", async () => {
 	}
 });
 
+function stubBrowserGlobals() {
+	const previousWindow = globalThis.window;
+	const previousDocument = globalThis.document;
+	const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+	const win = new EventTarget();
+	const doc = Object.assign(new EventTarget(), { hidden: false });
+	const nav = { onLine: true };
+	Object.assign(globalThis, { window: win, document: doc });
+	Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true, writable: true });
+	onTestFinished(() => {
+		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
+		if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+		else delete (globalThis as { navigator?: unknown }).navigator;
+	});
+	return { win, doc, nav };
+}
+
+test("a hidden WebTransport dial defers its hedge until the page becomes visible", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	browser.doc.hidden = true;
+	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(2_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		const connection = await attempt;
+		await settle();
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+});
+
+test("a dial that hides before the hedge timer defers its hedge until visible again", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(400));
+		expect(plan.dials.length).toBe(1);
+
+		browser.doc.hidden = true;
+		await clock.advance(Duration.millis(1_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		const connection = await attempt;
+		await settle();
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 1_400]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+});
+
+test("an offline WebTransport dial defers its hedge until online and visible", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	browser.doc.hidden = true;
+	browser.nav.onLine = false;
+	const plan = webTransportPlan(clock, (dial) => (dial === 0 ? "hang" : "ok"));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(2_000));
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0]);
+
+		// Becoming visible while still offline keeps the hedge deferred.
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(plan.dials.length).toBe(1);
+
+		// Coming online while visible starts the hedge immediately.
+		browser.nav.onLine = true;
+		browser.win.dispatchEvent(new Event("online"));
+		const connection = await attempt;
+		await settle();
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+});
+
+test("a deferred hedge removes its listeners when the first dial settles or is cancelled", async () => {
+	using clock = manual();
+	const browser = stubBrowserGlobals();
+	const signals: AbortSignal[] = [];
+	for (const target of [browser.doc, browser.win]) {
+		const add = target.addEventListener.bind(target);
+		target.addEventListener = ((
+			type: string,
+			listener: EventListenerOrEventListenerObject,
+			options?: boolean | AddEventListenerOptions,
+		) => {
+			if (typeof options === "object" && options?.signal) signals.push(options.signal);
+			add(type, listener, options);
+		}) as typeof target.addEventListener;
+	}
+
+	// Subcase 1: first dial opens while hidden; listeners are cleaned up and no second dial starts.
+	browser.doc.hidden = true;
+	const opened = Promise.withResolvers<void>();
+	let plan = webTransportPlan(clock, () => ({ openWhen: opened.promise }));
+	try {
+		const attempt = connect(url, { websocket: { enabled: false } });
+		await clock.advance(Duration.millis(1_000));
+		expect(plan.dials.length).toBe(1);
+		expect(signals.length).toBe(2);
+		expect(signals.every((s) => !s.aborted)).toBe(true);
+
+		opened.resolve();
+		const connection = await attempt;
+		expect(signals.every((s) => s.aborted)).toBe(true);
+		expect(plan.dials.length).toBe(1);
+		connection.abort();
+	} finally {
+		plan.restore();
+	}
+
+	// Subcase 2: caller aborts while hidden; listeners are cleaned up and later visibility does not dial.
+	signals.length = 0;
+	plan = webTransportPlan(clock, () => "hang");
+	const controller = new AbortController();
+	try {
+		const attempt = track(connect(url, { websocket: { enabled: false }, signal: controller.signal }));
+		await clock.advance(Duration.millis(1_000));
+		expect(plan.dials.length).toBe(1);
+		expect(signals.length).toBe(2);
+		expect(signals.every((s) => !s.aborted)).toBe(true);
+
+		controller.abort();
+		await settle();
+		expect(attempt.outcome()).toBeDefined();
+		expect(signals.every((s) => s.aborted)).toBe(true);
+
+		browser.doc.hidden = false;
+		browser.doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(plan.dials.length).toBe(1);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1]);
+	} finally {
+		plan.restore();
+	}
+});
+
 test("when the WebSocket wins, every WebTransport dial is closed", async () => {
 	using clock = manual();
 	const plan = webTransportPlan(clock, () => "hang");
-	// The WebSocket dials after its 500 ms head start, with the hedge, and opens 100 ms later.
+	// The WebSocket dials after 200 ms and opens after the hedge starts.
 	const native = globalThis as { WebSocketStream?: unknown };
 	const originalStream = native.WebSocketStream;
 	native.WebSocketStream = class {
 		url: string;
-		opened = sleep(Duration.millis(100)).then(qmuxStreams);
+		opened = sleep(Duration.millis(400)).then(qmuxStreams);
 		closed = new Promise(() => {});
 		constructor(url: string) {
 			this.url = url;
@@ -1282,17 +1430,17 @@ function webSocketPlan(clock: Manual, plan: (dial: number) => WebSocketDial) {
 	};
 }
 
-test("a WebSocket dial still unopened after 10 s is closed and dialed again", async () => {
+test("a WebSocket dial still unopened after 2 s is closed and dialed again", async () => {
 	using clock = manual();
 	const plan = webSocketPlan(clock, (dial) => (dial === 0 ? "hang" : "open"));
 	const controller = new AbortController();
 	try {
 		const pending = connect(websocketUrl, { signal: controller.signal });
-		await clock.advance(Duration.millis(9_999));
+		await clock.advance(Duration.millis(1_999));
 		expect(plan.dials.length).toBe(1);
 
 		await clock.advance(Duration.millis(1));
-		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000]);
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000]);
 		// The session flushes its close for 100 ms before closing the socket.
 		await clock.advance(Duration.millis(100));
 		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 0]);
@@ -1312,8 +1460,8 @@ test("each WebSocket redial within an attempt waits twice as long", async () => 
 	try {
 		const pending = connect(websocketUrl, { timeout: null, signal: controller.signal });
 		await clock.advance(Duration.millis(75_000));
-		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000, 30_000, 70_000]);
-		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 0]);
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000, 6_000, 14_000, 30_000, 60_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 1, 1, 0]);
 
 		controller.abort();
 		await pending.catch(() => undefined);
@@ -1336,9 +1484,9 @@ test("a WebSocket dial that fails outright is not redialed", async () => {
 	}
 });
 
-test("a WebSocket dial that opens within 10 s is not redialed", async () => {
+test("a WebSocket dial that opens within 2 s is not redialed", async () => {
 	using clock = manual();
-	const plan = webSocketPlan(clock, () => ({ openAfter: Duration.millis(5_000) }));
+	const plan = webSocketPlan(clock, () => ({ openAfter: Duration.millis(1_000) }));
 	const controller = new AbortController();
 	try {
 		const pending = connect(websocketUrl, { signal: controller.signal });
@@ -1352,7 +1500,7 @@ test("a WebSocket dial that opens within 10 s is not redialed", async () => {
 	}
 });
 
-test("with the default timeout, a silent WebSocket is redialed once and the attempt then times out", async () => {
+test("with the default timeout, a silent WebSocket is redialed and the attempt then times out", async () => {
 	using clock = manual();
 	const plan = webSocketPlan(clock, () => "hang");
 	try {
@@ -1360,8 +1508,8 @@ test("with the default timeout, a silent WebSocket is redialed once and the atte
 		await clock.advance(Duration.millis(30_100));
 		await settle();
 		expect(attempt.outcome()).toBeInstanceOf(ConnectTimeout);
-		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 10_000]);
-		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1]);
+		expect(plan.dials.map((dial) => dial.at)).toEqual([0, 2_000, 6_000, 14_000]);
+		expect(plan.dials.map((dial) => dial.closes)).toEqual([1, 1, 1, 1]);
 	} finally {
 		plan.restore();
 	}
@@ -1374,7 +1522,7 @@ async function raceOnce(
 	target: URL,
 	webtransport: Dial,
 	websocket: WebSocketDial,
-	props: Omit<ConnectProps, "url"> = {},
+	props: Options = {},
 ): Promise<number[]> {
 	// `webSocketPlan` removes WebTransport; `webTransportPlan` puts a stub back over it.
 	const sockets = webSocketPlan(clock, () => websocket);
@@ -1399,31 +1547,53 @@ async function raceOnce(
 test("a WebSocket win skips the head start for any path or query on that host and port", async () => {
 	using clock = manual();
 	const at = (path: string) => new URL(path, "https://preferred.example.com");
-	expect(await raceOnce(clock, at("/a?jwt=one"), "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, at("/a?jwt=one"), "hang", "open")).toEqual([200]);
 	// Another path and a rotated token reach the same server.
 	expect(await raceOnce(clock, at("/b?jwt=two"), "hang", "open")).toEqual([0]);
 	expect(await raceOnce(clock, at("https://preferred.example.com:443/c"), "hang", "open")).toEqual([0]);
 	// Another port is another server.
-	expect(await raceOnce(clock, at("https://preferred.example.com:4443/a"), "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, at("https://preferred.example.com:4443/a"), "hang", "open")).toEqual([200]);
 });
 
 test("the WebSocket preference is keyed by the server the fallback dials", async () => {
 	using clock = manual();
 	const websocket = { url: new URL("https://fallback.example.com/ws") };
 	const primary = new URL("https://primary.example.com/");
-	expect(await raceOnce(clock, primary, "hang", "open", { websocket })).toEqual([500]);
+	expect(await raceOnce(clock, primary, "hang", "open", { websocket })).toEqual([200]);
 	// Another WebTransport server with the same fallback skips the head start.
 	const secondary = new URL("https://secondary.example.com/");
 	expect(await raceOnce(clock, secondary, "hang", "open", { websocket })).toEqual([0]);
 	// Without the fallback URL, the WebSocket dials the primary, which never lost a race.
-	expect(await raceOnce(clock, primary, "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, primary, "hang", "open")).toEqual([200]);
+});
+
+test("a WebSocket win expires five minutes after the race", async () => {
+	using clock = manual();
+	const target = new URL("https://expired.example.com/");
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
+	await clock.advance(Duration.secs(300));
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
 });
 
 test("a WebTransport win restores the head start", async () => {
 	using clock = manual();
 	const target = new URL("https://recovered.example.com/");
-	expect(await raceOnce(clock, target, "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
 	// WebSocket won last, so it dials at once, but WebTransport opens first and wins.
 	expect(await raceOnce(clock, target, { openWhen: sleep(Duration.millis(100)) }, "hang")).toEqual([0]);
-	expect(await raceOnce(clock, target, "hang", "open")).toEqual([500]);
+	expect(await raceOnce(clock, target, "hang", "open")).toEqual([200]);
+});
+
+test("a moq-transport dial's requests carry SETUP's token, unless a Dials signer made it", () => {
+	const text = (token?: Uint8Array) => token && new TextDecoder().decode(token);
+	const setup = { url, setup: "jwt", connection: "jwt" };
+	expect(text(carried(setup, false).token)).toBe("jwt");
+	expect(carried(setup, false).pinned).toBe(false);
+	// A signed proof is presented once, in SETUP, and a token change brings nothing either.
+	expect(carried(setup, true)).toEqual({ pinned: true });
+	// A URL's own credential rides the requests, and a token change leaves it.
+	expect(carried({ url: authUrl, connection: SECRET }, false)).toEqual({
+		token: new TextEncoder().encode(SECRET),
+		pinned: true,
+	});
 });

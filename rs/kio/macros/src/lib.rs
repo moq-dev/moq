@@ -159,6 +159,32 @@ pub fn test(args: proc_macro::TokenStream, item: proc_macro::TokenStream) -> pro
 	sim_test::expand(args, item)
 }
 
+/// Define the test binary's `getrandom` as `kio::clock::sim::getrandom`, for
+/// `kio::clock::sim::Replay`. Invoke it once at the root of a test binary.
+#[proc_macro]
+pub fn replayable(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+	if !input.is_empty() {
+		return syn::Error::new(Span::call_site(), "kio::clock::sim::replayable! takes no arguments")
+			.into_compile_error()
+			.into();
+	}
+	quote! {
+		/// Overrides glibc's, which std's and the `getrandom` crate's reads link to.
+		#[cfg(all(target_os = "linux", target_env = "gnu"))]
+		#[unsafe(no_mangle)]
+		unsafe extern "C" fn getrandom(
+			buf: *mut ::core::ffi::c_void,
+			len: usize,
+			flags: ::core::ffi::c_uint,
+		) -> isize {
+			// SAFETY: forwarded unchanged, so the caller's guarantee that `buf` holds `len`
+			// writable bytes carries over.
+			unsafe { ::kio::clock::sim::getrandom(buf.cast(), len, flags) }
+		}
+	}
+	.into()
+}
+
 /// `self.<field>: <State>`.
 struct Args {
 	field: Ident,

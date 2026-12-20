@@ -238,14 +238,13 @@ func publish(ctx context.Context, url, broadcast string, opts dialOptions, timeo
 	if err := media.Finish(); err != nil {
 		return err
 	}
-	if finishAck == "" {
-		return nil
-	}
-	// Finishing the catalog ends the content; the broadcast stays up for the late readers
-	// until Close takes it offline. ACK never controls the linger.
 	if err := catalog.Finish(); err != nil {
 		return err
 	}
+	if finishAck == "" {
+		return nil
+	}
+	// Keep the broadcast online for late readers. ACK never controls the linger.
 	fmt.Printf("finish ready linger_us=%d\n", finishLinger.Microseconds())
 	select {
 	case <-time.After(finishLinger):

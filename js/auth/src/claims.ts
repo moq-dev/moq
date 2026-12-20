@@ -31,6 +31,25 @@ export function prefixes(texts: readonly string[] | undefined): Prefixes {
 }
 
 /**
+ * The fields of a key's scope as the wire spells them, before {@link ScopeSchema} reads them.
+ * `corpus.test.ts` checks its keys against the corpus `fields` list Rust checks too.
+ *
+ * @internal
+ */
+export const ScopeWireSchema = z.strictObject({
+	/** The root that `publish` and `subscribe` are relative to. Defaults to the empty string. */
+	root: z._default(z.string(), ""),
+	/** Prefixes this key may grant to publishers, relative to `root`. */
+	publish: z.optional(WirePrefixListSchema),
+	/** Prefixes this key may grant to subscribers, relative to `root`. */
+	subscribe: z.optional(WirePrefixListSchema),
+	/** Legacy spelling of `publish`, read as the same prefixes. */
+	put: z.optional(z.array(z.string())),
+	/** Legacy spelling of `subscribe`, read as the same prefixes. */
+	get: z.optional(z.array(z.string())),
+});
+
+/**
  * The immutable ceiling on what a key may grant, embedded in its JWK.
  *
  * `root` is optional on the wire to match the Rust `moq-auth` crate, which omits it
@@ -46,32 +65,18 @@ export function prefixes(texts: readonly string[] | undefined): Prefixes {
  * subtrees as the tokens the key signs. {@link Scope.allows} reads either spelling.
  */
 export const ScopeSchema = z.pipe(
-	z
-		.pipe(
-			z.strictObject({
-				/** The root that `publish` and `subscribe` are relative to. Defaults to the empty string. */
-				root: z._default(z.string(), ""),
-				/** Prefixes this key may grant to publishers, relative to `root`. */
-				publish: z.optional(WirePrefixListSchema),
-				/** Prefixes this key may grant to subscribers, relative to `root`. */
-				subscribe: z.optional(WirePrefixListSchema),
-				put: z.optional(z.array(z.string())),
-				get: z.optional(z.array(z.string())),
-			}),
-			z.transform(decodeGrants),
-		)
-		.check(
-			z.refine((data) => (data.publish?.length ?? 0) > 0 || (data.subscribe?.length ?? 0) > 0, {
-				message: "Either publish or subscribe must contain at least one prefix",
-			}),
-			z.superRefine((data, ctx) => {
-				try {
-					Path.validate(data.root);
-				} catch (error) {
-					ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
-				}
-			}),
-		),
+	z.pipe(ScopeWireSchema, z.transform(decodeGrants)).check(
+		z.refine((data) => (data.publish?.length ?? 0) > 0 || (data.subscribe?.length ?? 0) > 0, {
+			message: "Either publish or subscribe must contain at least one prefix",
+		}),
+		z.superRefine((data, ctx) => {
+			try {
+				Path.validate(data.root);
+			} catch (error) {
+				ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : String(error) });
+			}
+		}),
+	),
 	z.transform(writtenScope),
 );
 
@@ -122,18 +127,51 @@ export const ClaimsFieldsSchema = z
 export type Claims = z.output<typeof ClaimsSchema>;
 
 /** {@link Claims} as {@link Key.sign} takes them: `root` may be omitted, meaning the empty root. */
-export type ClaimsInput = Omit<Claims, "root"> & { root?: string };
+export type ClaimsInput = Omit<Claims, "root"> & {
+	/** The root the roles are relative to; omitted means the empty root. */
+	root?: string;
+};
 
 // Registered claims that narrow nothing: an issuer's bookkeeping, read and dropped.
 // Every other claim is refused, since an unknown one may narrow the grant, and a
 // misspelled `root` would otherwise widen it to everything.
 const IgnoredFields = {
+	/** The issuer, read and ignored. */
 	iss: z.optional(z.unknown()),
+	/** The subject, read and ignored. */
 	sub: z.optional(z.unknown()),
 };
 
 // Legacy `put`/`get` took one prefix or a list.
 const LegacyPrefixListSchema = z.union([z.string(), z.array(z.string())]);
+
+/**
+ * The fields of a token's payload as the wire spells them, before {@link ClaimsSchema} reads them.
+ * `corpus.test.ts` checks its keys against the corpus `fields` list Rust checks too.
+ *
+ * @internal
+ */
+export const ClaimsWireSchema = z.strictObject({
+	/** The root `publish` and `subscribe` are relative to; absent means the empty root. */
+	root: z.optional(z.string()),
+	/** What the token may publish, relative to `root`. */
+	publish: z.optional(WireAccessSchema),
+	/** What the token may subscribe to, relative to `root`. */
+	subscribe: z.optional(WireAccessSchema),
+	/** When the token expires, in Unix seconds. */
+	exp: z.optional(UnixSecondsSchema),
+	/** When the token was issued, in Unix seconds. */
+	iat: z.optional(UnixSecondsSchema),
+	/** When the token becomes valid, in Unix seconds. */
+	nbf: z.optional(UnixSecondsSchema),
+	/** The token ID. */
+	jti: z.optional(TokenIdSchema),
+	...IgnoredFields,
+	/** Legacy spelling of `publish`: one prefix or a list. */
+	put: z.optional(LegacyPrefixListSchema),
+	/** Legacy spelling of `subscribe`: one prefix or a list. */
+	get: z.optional(LegacyPrefixListSchema),
+});
 
 /**
  * A token's JSON payload, parsed into {@link Claims}.
@@ -149,18 +187,7 @@ const LegacyPrefixListSchema = z.union([z.string(), z.array(z.string())]);
  */
 export const ClaimsSchema = z.pipe(
 	z.pipe(
-		z.strictObject({
-			root: z.optional(z.string()),
-			publish: z.optional(WireAccessSchema),
-			subscribe: z.optional(WireAccessSchema),
-			exp: z.optional(UnixSecondsSchema),
-			iat: z.optional(UnixSecondsSchema),
-			nbf: z.optional(UnixSecondsSchema),
-			jti: z.optional(TokenIdSchema),
-			...IgnoredFields,
-			put: z.optional(LegacyPrefixListSchema),
-			get: z.optional(LegacyPrefixListSchema),
-		}),
+		ClaimsWireSchema,
 		// Fed to the strict fields, so a claim misnamed here is refused rather than dropped.
 		z.transform(
 			({ iss: _iss, sub: _sub, exp, iat, nbf, jti, ...grants }, ctx): z.input<typeof ClaimsFieldsSchema> => ({

@@ -2,6 +2,8 @@ package moq
 
 import (
 	"context"
+	"errors"
+	"iter"
 
 	ffi "moq.dev/moq-ffi/moq"
 	"moq.dev/moq/internal/bridge"
@@ -166,6 +168,41 @@ func (g *GrantConsumer) Changed(ctx context.Context) (*Grant, error) {
 	return grantFromFFI(grant), err
 }
 
+// All ranges over the current grant and each change until the session ends, a call errors, or
+// the loop breaks.
+func (g *GrantConsumer) All(ctx context.Context) iter.Seq2[*Grant, error] {
+	return watchAll(ctx, g.inner.Cancel, func() *Grant { return grantFromFFI(g.inner.Read()) }, g.Changed)
+}
+
+func watchAll[T any](ctx context.Context, cancel func(), read func() T, changed func(context.Context) (T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		if err := ctx.Err(); err != nil {
+			cancel()
+			yield(*new(T), err)
+			return
+		}
+		if !yield(read(), nil) {
+			return
+		}
+		for {
+			value, err := changed(ctx)
+			if err != nil {
+				if ctx.Err() == nil && errors.Is(err, ErrClosed) {
+					return
+				}
+				if ctx.Err() != nil {
+					cancel()
+				}
+				yield(*new(T), err)
+				return
+			}
+			if !yield(value, nil) {
+				return
+			}
+		}
+	}
+}
+
 // Cancel ends every current and future Changed call.
 func (g *GrantConsumer) Cancel() { g.inner.Cancel() }
 
@@ -238,7 +275,9 @@ func (t *Tokens) Set(tokens ...string) error {
 
 // Answered blocks until the peer's first verdict on the tokens the last Set
 // newly presented: nil once each is granted, in band or as a later dial's
-// connection credential. A token the set kept counts only once refused, and
+// connection credential. On moq-transport a request can use the old grant,
+// so a replacement primary may wait until the next dial.
+// A token the set kept counts only once refused, and
 // nothing is re-checked after the answer. It returns the peer's refusal as a
 // ProtocolError carrying its code, an error for which
 // errors.Is(err, ErrUnsupported) holds when the session cannot carry an
@@ -246,6 +285,89 @@ func (t *Tokens) Set(tokens ...string) error {
 func (t *Tokens) Answered(ctx context.Context) error {
 	return bridge.CallErr(ctx, nil, t.inner.Answered)
 }
+
+// Watch follows one token without presenting it. An empty token returns ErrConfig.
+func (t *Tokens) Watch(token string) (*TokenWatch, error) {
+	inner, err := t.inner.Watch(token)
+	if err != nil {
+		return nil, err
+	}
+	return &TokenWatch{inner: inner}, nil
+}
+
+// TokenVerdict is the peer's latest answer for one token.
+type TokenVerdict interface {
+	isTokenVerdict()
+}
+
+// TokenVerdictPending means the token has no answer yet.
+type TokenVerdictPending struct{}
+
+// TokenVerdictGranted means the peer accepted the token.
+type TokenVerdictGranted struct{}
+
+// TokenVerdictRefused carries the refusal, revocation or other terminal failure.
+type TokenVerdictRefused struct {
+	Error error
+}
+
+// TokenVerdictUnknown is a verdict this version cannot name.
+type TokenVerdictUnknown struct{}
+
+func (TokenVerdictPending) isTokenVerdict() {}
+func (TokenVerdictGranted) isTokenVerdict() {}
+func (TokenVerdictRefused) isTokenVerdict() {}
+func (TokenVerdictUnknown) isTokenVerdict() {}
+
+// TokenStatus pairs the latest verdict with this token's own grant, nil while offline or absent.
+type TokenStatus struct {
+	Verdict TokenVerdict
+	Grant   *Grant
+}
+
+func tokenStatusFromFFI(status ffi.MoqTokenStatus) TokenStatus {
+	var verdict TokenVerdict
+	switch v := status.Verdict.(type) {
+	case ffi.MoqTokenVerdictPending:
+		verdict = TokenVerdictPending{}
+	case ffi.MoqTokenVerdictGranted:
+		verdict = TokenVerdictGranted{}
+	case ffi.MoqTokenVerdictRefused:
+		verdict = TokenVerdictRefused{Error: v.Error}
+	default:
+		verdict = TokenVerdictUnknown{}
+	}
+	return TokenStatus{Verdict: verdict, Grant: grantFromFFI(status.Grant)}
+}
+
+// TokenWatch follows one token across revocations and reconnects.
+type TokenWatch struct {
+	inner *ffi.MoqTokenWatch
+}
+
+// Status reads the current status without consuming a change, even after Cancel.
+func (w *TokenWatch) Status() TokenStatus {
+	return tokenStatusFromFFI(w.inner.Status())
+}
+
+// Changed waits for the status to differ from the one this last returned, or held when it was made.
+// A refusal arrives in the status. Cancelling ctx ends only this call.
+func (w *TokenWatch) Changed(ctx context.Context) (TokenStatus, error) {
+	status, err := bridge.Call(ctx, nil, w.inner.Changed)
+	if err != nil {
+		return TokenStatus{}, err
+	}
+	return tokenStatusFromFFI(status), nil
+}
+
+// All ranges over the current status and each change until shutdown, a call errors, or the loop
+// breaks.
+func (w *TokenWatch) All(ctx context.Context) iter.Seq2[TokenStatus, error] {
+	return watchAll(ctx, w.inner.Cancel, func() TokenStatus { return tokenStatusFromFFI(w.inner.Read()) }, w.Changed)
+}
+
+// Cancel ends current and future waits without withdrawing the token.
+func (w *TokenWatch) Cancel() { w.inner.Cancel() }
 
 // Allocator divides one connection's send estimate among the tracks sharing it.
 type Allocator struct {
@@ -264,7 +386,8 @@ func (a *Allocator) Reserve(demand *TrackDemand, maxBps uint64) *Reservation {
 // Reservation is one track's standing claim on an Allocator.
 //
 // Rate is a snapshot: nil means no estimate, so hold the current rate, and 0 is
-// a real zero rate. While nothing subscribes it is the share the track would get.
+// a real zero rate. While nothing subscribes (on a session's allocator, nothing
+// through its own connection) it is the share the track would get.
 // Update(0) relinquishes the allocation while the track stays subscribed; the
 // handle remains usable and a later Update can claim bandwidth again.
 type Reservation struct {
@@ -409,6 +532,16 @@ func (s *Session) Publish() *OriginProducer {
 // Consume returns the origin used to receive broadcasts from the remote.
 func (s *Session) Consume() *OriginConsumer {
 	return &OriginConsumer{inner: s.inner.Consume()}
+}
+
+// ConsumeBroadcast consumes a named broadcast directly over this session without
+// waiting for prior announcements or discovery.
+func (s *Session) ConsumeBroadcast(path string) (*BroadcastConsumer, error) {
+	inner, err := s.inner.ConsumeBroadcast(path)
+	if err != nil {
+		return nil, err
+	}
+	return &BroadcastConsumer{inner: inner}, nil
 }
 
 // Shutdown requests a draining close now; wait for its result with Closed.

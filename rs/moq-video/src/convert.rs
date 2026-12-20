@@ -37,6 +37,16 @@ pub struct Rgba {
 	data: Vec<u8>,
 }
 
+/// Prints the size and stride, never the pixels.
+impl std::fmt::Debug for Rgba {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Rgba")
+			.field("size", &self.size)
+			.field("stride", &self.stride)
+			.finish_non_exhaustive()
+	}
+}
+
 impl Rgba {
 	/// Wrap tightly packed `size` RGBA8 pixels.
 	#[cfg(feature = "render")]
@@ -146,7 +156,7 @@ mod tests {
 	fn conversion_uses_the_surface_color() {
 		let source_size = Size::new(64, 64);
 		let red = [255u8, 0, 0, 255].repeat(source_size.pixels() as usize);
-		let source = I420::from_rgba(&red, source_size.width * 4, source_size).unwrap();
+		let source = I420::from_rgba_inferred(&red, source_size).unwrap();
 		let source = source.resize(Size::new(1280, 720)).unwrap();
 		assert_eq!(source.color(), Some(Color::BT601));
 		assert_eq!(Color::infer(Size::new(1280, 720)), Color::BT709);

@@ -8,28 +8,31 @@ by its stream id `m=` mode:
 - `m=publish` (the default): ingest. Demux the connection's transport stream
   with [`moq-mux`](../moq-mux) and publish it into a MoQ origin as an ordinary
   broadcast. The contribution-ingest analogue of `moq-cli` HLS import and
-  `moq-webrtc`'s WHIP. Once a second it logs the importer's per-stream counters
-  the way `moq import ts` does, so a PID that goes silent behind a running mux
-  is named.
+  `moq-webrtc`'s WHIP. Only the default demux mode logs per-stream counters
+  once a second, naming any PID that goes silent behind a running mux.
 - `m=request`: egress. Re-mux a broadcast from the origin back to MPEG-TS and
   stream it to the caller, so `vlc srt://...` and `ffmpeg -i srt://...` can play
   any broadcast the origin carries (H.264/H.265 video, AAC/AC-3/MP2 audio).
 
-Pure Rust: SRT is provided by `srt-tokio`, with no libsrt or ffmpeg dependency.
+Pure Rust: SRT is provided by the sans-io [`kodecs-srt`](https://crates.io/crates/kodecs-srt), driven on tokio here, with no libsrt or ffmpeg runtime dependency. The interop tests use FFmpeg with libsrt from the repository’s Nix dev shell.
 
 ## Library
 
 Drive `Server` / `Request` against your own origin, mirroring `moq-tokio`'s
 `Server` / `Request`: the routing and auth policy live in your accept loop.
 
-Each request's direction and resource come from its SRT stream id:
+For one broadcast, `Server::accept_publish` or `Server::accept_play` supplies
+the direction and accepts callers with no stream ID. With `Server::accept`,
+the direction and resource come from the SRT stream ID:
 
 - Standard form `#!::r=<resource>,m=<mode>` -> `<resource>`, with `m=request`
   selecting egress and anything else (including absent) selecting ingest.
 - Otherwise the raw stream id (e.g. OBS-style `app/key`), always ingest.
 
 A request waits for its broadcast to be announced, so a player may connect
-before the publisher does. A multi-program feed is refused unless
+before the publisher does. Set `Import::mode` and `Export::passthrough`
+to carry a complete multiplex verbatim, paced by PCR at the negotiated delay.
+In the default mode, a multi-program feed is refused unless
 `Import::program` picks one program (`Program::One(n)`) or every program
 (`Program::All`), which publishes each on its own broadcast under the path:
 `live/cam0/1`, `live/cam0/2`, and so on.
@@ -52,24 +55,51 @@ while let Some(request) = server.accept().await {
             let path = moq_net::Path::from_static("live/cam0");
             tokio::spawn(async move { play.accept(moq_srt::Export::new(&consumer, path)).await });
         }
+        _ => continue, // Drop unsupported request types.
     }
     // ...or call `.reject(moq_srt::Reject::Forbidden)` on the `Publish` /
     // `Play` instead of `.accept()` to deny it.
 }
 ```
 
+### Rate caps
+
+Set `Import::rate` to a `moq_net::bandwidth::Limit` to cap the MPEG-TS a
+publisher sends. SRT has no receiver backpressure, so a publisher past the cap
+plus its burst is closed with `Error::RateLimited`. The limit is live: changing
+it applies to every session that shares it.
+
 ### Encryption
 
-Set `Import::passphrase` or `Export::passphrase` to encrypt a connection with
+Set `Import::encryption` or `Export::encryption` to encrypt a connection with
 AES, keyed from a 10 to 79 byte passphrase. It is chosen per connection, so an
 accept loop can pick it from the stream id before the handshake completes. A
 caller with the wrong passphrase, or with none, is refused during the handshake,
-and so is an encrypted caller accepted without one when it advertises its key
-size (`pbkeylen`). One that advertises none (libsrt's default) and is accepted
-without a passphrase still panics the listener, a known gap. `Client` encrypts its call with the same fields.
+and so is an encrypted caller accepted without one, each with libsrt's reason
+and a typed `Error::Refused`; the listener keeps serving everyone else. `Client`
+encrypts its call with the same fields.
+
+For `moq import srt` and `moq export srt`, set `MOQ_SRT_PASSPHRASE` or pass
+`--passphrase`. A listener uses one passphrase for all callers. A dial can
+instead take `?passphrase=…` in its SRT `--connect` URL. Prefer the environment
+variable to keep the passphrase out of command arguments.
+
+`accept` runs the handshake and the session in one future. To admit, meter, or
+log only sessions whose handshake succeeded, split it:
+
+```rust
+let encryption = passphrase.map(moq_srt::Encryption::new);
+match publish.handshake_encryption(encryption.as_ref()).await {
+    // Connected: no media has been read yet.
+    Ok(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
+    // Wrong or missing passphrase: no session started.
+    Err(moq_srt::Error::Refused(refused)) => tracing::info!(%refused, "SRT caller refused"),
+    Err(err) => return Err(err),
+}
+```
 
 ## CLI
 
 A command-line interface is provided by the [`moq-cli`](../moq-cli) binary, on
-top of this library. Its listener bridges the single `--broadcast` and ignores
-the stream id; see [`doc/bin/srt.md`](../../doc/bin/srt.md).
+top of this library. Its listener bridges the single `--broadcast` and accepts
+callers without a stream ID. See [`doc/bin/srt.md`](../../doc/bin/srt.md).

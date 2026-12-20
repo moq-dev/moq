@@ -21,8 +21,8 @@ pub enum Error {
 	#[error("unsupported catalog version {0}: upgrade to read it")]
 	UnsupportedVersion(u64),
 
-	/// A catalog broadcast reference escapes its root.
-	#[error("catalog broadcast reference escapes the root: {0}")]
+	/// A catalog or composition broadcast reference escapes its root.
+	#[error("broadcast reference escapes the root: {0}")]
 	EscapingBroadcast(String),
 
 	/// The specified codec is invalid or malformed.
@@ -64,6 +64,14 @@ pub enum Error {
 	/// An application catalog section's name collides with a member either catalog reserves.
 	#[error("reserved catalog section: {0}")]
 	ReservedSection(String),
+
+	/// A catalog number is NaN or infinite, which JSON writes as `null` and readers refuse.
+	#[error("catalog {0} must be finite")]
+	NotFinite(&'static str),
+
+	/// A catalog field that cannot be negative is below zero.
+	#[error("catalog {0} must not be negative")]
+	Negative(&'static str),
 }
 
 /// A Result type alias for hang operations.

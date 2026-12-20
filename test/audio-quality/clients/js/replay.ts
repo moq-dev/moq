@@ -3,8 +3,9 @@
  * `driver.ts` writes a browser row, so `analyze.ts` reduces both alike.
  *
  * The player half is `js/watch/src/audio/replay.test-util.ts`: the real container consumer and ring on a
- * simulated clock, at the delay a real `Sync` resolves from the playout target it measures. This half
- * reads its quanta through the same classifier the page's output tap runs, and samples the ring
+ * simulated clock, at the delay a real `Sync` resolves from the playout target it measures, rendered
+ * through the worklet's own fades and comfort noise. This half reads its quanta through the same
+ * classifier and click detector the page's output tap runs, and samples the ring
  * every 250 ms of simulated time, as the probe samples a page. Every profile is the trace's name at
  * the "auto" delay a viewer gets by default.
  *
@@ -19,6 +20,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import type * as Catalog from "@moq/hang/catalog";
+import { Detector } from "./src/clicks.ts";
 import { classify, Ledger } from "./src/quantum.ts";
 import {
 	type Environment,
@@ -87,7 +89,8 @@ const { replay } = await import("../../../../js/watch/src/audio/replay.test-util
 /** What a sample reads from the latest quantum. */
 interface Reading {
 	at: number;
-	timestamp: number;
+	/** Unset in a declared silence, where the playhead holds at the end of what was said. */
+	timestamp: number | undefined;
 	clock?: number;
 	stalled: boolean;
 	delay: number;
@@ -102,6 +105,7 @@ for (const { row, trace } of rows) {
 	const rate = row.rate;
 
 	const ledger = new Ledger(rate, SILENCE_RMS);
+	const detector = new Detector({ rate });
 	const samples: Sample[] = [];
 	let stalls: Stall[] = [];
 	let stalled = true;
@@ -115,7 +119,13 @@ for (const { row, trace } of rows) {
 		if (notes.length < 200) notes.push(args.map(String).join(" ").slice(0, 200));
 	};
 
-	const arrivals = trace.arrivals.map(([at, timestamp, group, duration]) => ({ at, timestamp, group, duration }));
+	const arrivals = trace.arrivals.map(([at, timestamp, group, duration, end]) => ({
+		at,
+		timestamp,
+		group,
+		duration,
+		end,
+	}));
 	const sample = (quantum: Reading) => {
 		const gaps = ledger.take();
 		samples.push({
@@ -131,6 +141,8 @@ for (const { row, trace } of rows) {
 			accelerated: quantum.accelerated,
 			quanta: ledger.counts.quanta,
 			quiet: ledger.counts.quiet,
+			clicks: detector.clicks,
+			buzz: (detector.buzz / rate) * 1000,
 			gaps: gaps.length > 0 ? gaps : undefined,
 			stalls: stalls.length > 0 ? stalls : undefined,
 		});
@@ -145,8 +157,10 @@ for (const { row, trace } of rows) {
 	});
 	let last: Reading | undefined;
 	for await (const quantum of quanta) {
-		// The render clock is the simulated one: the trace's `at`, which starts at zero.
-		ledger.add(frame, quantum.output.length, classify([quantum.output]));
+		// The render clock is the simulated one: the trace's `at`, which starts at zero. What went missing
+		// is the ring's own count; what the listener heard, the rendered quantum.
+		ledger.add(frame, quantum.output.length, classify([quantum.rendered], quantum.output.length, quantum.missing));
+		detector.push([quantum.rendered]);
 		frame += quantum.output.length;
 		if (quantum.stalled !== stalled) {
 			stalled = quantum.stalled;
@@ -154,7 +168,7 @@ for (const { row, trace } of rows) {
 		}
 		last = {
 			at: quantum.at,
-			timestamp: quantum.timestamp,
+			timestamp: quantum.silent ? undefined : quantum.timestamp,
 			clock: quantum.clock,
 			stalled: quantum.stalled,
 			delay: quantum.delay,

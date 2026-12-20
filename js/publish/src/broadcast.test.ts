@@ -257,6 +257,43 @@ test("rendition.close() unregisters the name and drops it from the catalog", asy
 	broadcast.close();
 });
 
+test("out.renditions lists each registered rendition with its config and stats", async () => {
+	const broadcast = new Broadcast({ enabled: true });
+	const renditions = broadcast.out.renditions;
+	if (!renditions) throw new Error("expected out.renditions");
+	const seen: string[][] = [];
+	const effect = new Effect();
+	effect.run((inner) => {
+		seen.push([...inner.get(renditions).keys()]);
+	});
+
+	const hd = broadcast.video("video/hd");
+	const audio = broadcast.audio("audio");
+	await settle();
+	expect(seen.at(-1)).toEqual(["video/hd", "audio"]);
+
+	const info = renditions.peek().get("video/hd");
+	expect(info?.kind).toBe("video");
+	if (info?.kind !== "video") throw new Error("expected video");
+	expect(info.config.peek()).toBeUndefined();
+	hd.config.set(videoConfig);
+	hd.stats.set({ frames: 3, bytes: 300 });
+	// The view reads what the producer writes.
+	expect(info.config.peek()?.codec).toBe(videoConfig.codec);
+	expect(info.stats.peek()).toEqual({ frames: 3, bytes: 300 });
+
+	hd.close();
+	await settle();
+	expect(seen.at(-1)).toEqual(["audio"]);
+
+	audio.close();
+	await settle();
+	expect(seen.at(-1)).toEqual([]);
+
+	effect.close();
+	broadcast.close();
+});
+
 test("hands the producer to the rendition without a subscriber and clears it when the track closes", async () => {
 	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name: Path.from("test.hang") });
 	await settle();
@@ -476,6 +513,33 @@ test("a rendition keeps its track across rendition changes", async () => {
 	audio.close();
 	subscriber.close();
 	broadcast.close();
+});
+
+// A publisher that stops ends its content: closing the broadcast finishes the catalog and every
+// rendition track before taking the broadcast offline, so a reader such as a recorder drains to
+// their end rather than reading an abort.
+test("closing the broadcast finishes its catalog and renditions", async () => {
+	const broadcast = new Broadcast({ enabled: true, origin: new Origin.Producer(), name: Path.from("test.hang") });
+	const video = broadcast.video("video");
+	video.config.set(videoConfig);
+	await settle();
+
+	const net = broadcast.out.active.peek();
+	if (!net) throw new Error("expected a network producer once connected");
+	const catalog = net.track(Broadcast.CATALOG_TRACK).subscribe();
+	const media = net.track("video").subscribe();
+	await settle();
+	const track = video.track.peek();
+	if (!track) throw new Error("expected the demanded track");
+	track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).finish();
+	await settle();
+
+	broadcast.close();
+	expect((await catalog.finished()).group).toBeGreaterThan(0n);
+	expect(await media.finished()).toEqual({ group: 1n, frame: 0 });
+
+	catalog.close();
+	media.close();
 });
 
 test("a rendition name may change kind on a new network broadcast", async () => {
@@ -740,6 +804,11 @@ test("a minted track name skips names already in the catalog", async () => {
 	broadcast.audio("video/1").config.set(audioConfig);
 	broadcast.catalog.mutate((catalog) => {
 		catalog.json = { tracks: { meta: { mode: "stream", track: "video/2" } } };
+		catalog.thumbnail = {
+			renditions: {
+				preview: { mime: "image/png", width: Catalog.u53(320), height: Catalog.u53(180), track: "video/3" },
+			},
+		};
 	});
 	const video = broadcast.video("video");
 	video.config.set(videoConfig);
@@ -747,7 +816,7 @@ test("a minted track name skips names already in the catalog", async () => {
 
 	video.config.set({ ...videoConfig, codec: "vp8" });
 	await settle();
-	expect((await readCatalog(broadcast))?.video?.renditions.video?.track).toBe("video/3");
+	expect((await readCatalog(broadcast))?.video?.renditions.video?.track).toBe("video/4");
 
 	broadcast.close();
 });

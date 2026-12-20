@@ -2,7 +2,7 @@
 
 //! In-band AUTH over the in-memory mock transport: both sides learn their grant,
 //! tokens union, and a publication outside the grant fails loud, on moq-lite-07.
-//! moq-transport carries tokens only on the requests that name them.
+//! moq-transport carries the session credential on its requests instead.
 
 use crate::WithMax as _;
 use crate::support;
@@ -48,8 +48,9 @@ macro_rules! cases {
 
 cases!(
 	both_sides_learn_their_grant_from_scoped_origins,
-	a_publish_only_session_grants_no_subscribe,
+	a_publish_only_session_allows_direct_reads,
 	an_out_of_scope_announce_aborts_with_the_path,
+	a_cluster_link_withholds_what_its_grant_leaves_out,
 	a_broadcast_published_before_the_grant_is_checked,
 	an_unanswered_token_holds_the_check,
 	a_broadcast_withdrawn_while_its_token_waits_is_not_refused,
@@ -158,9 +159,9 @@ async fn moqt_22_renewing_a_cancelled_announce_keeps_the_session() {
 			.unwrap();
 		let (_, first) = tokens.next().await.expect("the announce's token");
 
-		// Ending the grant cancels the announcement. The idle request reads that and the
-		// retry offers it again under the token the route still holds, so the swap renews
-		// the new request.
+		// Ending the grant cancels the announcement, or refuses it if the server had yet to
+		// accept it. Either way the retry offers it again under the token the route still
+		// holds, so the swap renews the new request.
 		drop(first);
 		let (token, _again) = tokens.next().await.expect("offered again after the cancel");
 		assert_eq!(token, b"first");
@@ -419,6 +420,8 @@ struct Options {
 	client_token: Option<&'static [u8]>,
 	/// The handle the client builds its session on, when not its own.
 	client_auth: Option<auth::Handle>,
+	/// The URL the client dials, which may bring its own `?jwt=` credential.
+	client_url: Option<&'static str>,
 	/// The server's session limits, when not the defaults.
 	server_limits: Option<moq_net::session::Limits>,
 }
@@ -433,6 +436,8 @@ struct Pair {
 	setup_token: Option<moq_net::setup::Token>,
 	/// Aborting it drops the server's driver without letting it finish.
 	server_driver: kio::clock::sim::JoinHandle<Error>,
+	/// How the client's driver ended.
+	client_driver: kio::clock::sim::JoinHandle<Error>,
 }
 
 async fn connect(opts: Options) -> Pair {
@@ -457,6 +462,9 @@ async fn connect(opts: Options) -> Pair {
 	if let Some(handle) = opts.client_auth {
 		client = client.with_auth(handle);
 	}
+	if let Some(url) = opts.client_url {
+		client = client.with_url(url.parse().unwrap());
+	}
 
 	let mut server = Server::new()
 		.with_versions(version.into())
@@ -474,9 +482,11 @@ async fn connect(opts: Options) -> Pair {
 	let observe = client_transport.clone();
 	let observe_server = server_transport.clone();
 	let client_fut = async {
-		let (session, driver) = client.connect(now(), client_transport).await.expect("client handshake");
-		spawn(driver);
-		session
+		let (session, mut driver) = client.connect(now(), client_transport).await.expect("client handshake");
+		let driver = kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
+		}));
+		(session, driver)
 	};
 	let server_fut = async {
 		let mut handshake = server
@@ -492,7 +502,8 @@ async fn connect(opts: Options) -> Pair {
 		}));
 		(session, requests, setup_token, driver)
 	};
-	let (client, (server, requests, setup_token, server_driver)) = futures::join!(client_fut, server_fut);
+	let ((client, client_driver), (server, requests, setup_token, server_driver)) =
+		futures::join!(client_fut, server_fut);
 
 	Pair {
 		client,
@@ -502,6 +513,7 @@ async fn connect(opts: Options) -> Pair {
 		requests,
 		setup_token,
 		server_driver,
+		client_driver,
 	}
 }
 
@@ -555,20 +567,18 @@ async fn both_sides_learn_their_grant_from_scoped_origins(version: &'static str)
 	.expect("timed out");
 }
 
-/// A missing half grants nothing: the empty list, distinct from the empty prefix.
-async fn a_publish_only_session_grants_no_subscribe(version: &'static str) {
+/// The publish origin limits peer subscriptions independently of direct reads.
+async fn a_publish_only_session_allows_direct_reads(version: &'static str) {
 	within(async {
 		let pair = connect(Options {
 			version: Some(version),
-			client_publish: Some(produce_origin(2)),
+			client_publish: Some(produce_origin(2).scope("", &prefixes(&["room"])).unwrap()),
 			server_subscribe: Some(produce_origin(1)),
 			..Default::default()
 		})
 		.await;
 
-		// The server may subscribe to what the client publishes, but publish nothing to
-		// a client that never reads.
-		assert_eq!(granted(&pair.server).await, grant(&[], &[""]));
+		assert_eq!(granted(&pair.server).await, grant(&[""], &["room"]));
 		assert_eq!(granted(&pair.client).await, grant(&[""], &[]));
 	})
 	.await
@@ -609,6 +619,52 @@ async fn an_out_of_scope_announce_aborts_with_the_path(version: &'static str) {
 		let (code, reason) = pair.client_transport.close_reason().expect("closed");
 		assert_eq!(code, SessionError::Unauthorized.to_code());
 		assert_eq!(reason, "unauthorized: foo/bar");
+	})
+	.await
+	.expect("timed out");
+}
+
+/// A cluster link serves every broadcast its origin holds, so a grant narrower than that
+/// only bounds what crosses: a broadcast outside it stays here, and the session stays up.
+async fn a_cluster_link_withholds_what_its_grant_leaves_out(version: &'static str) {
+	within(async {
+		let publisher = produce_origin(2);
+		let relay = produce_origin(1);
+		let outside = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		outside.announce().unwrap();
+		// The relay accepts anything; only the grant it tells the client is narrow, so
+		// whatever stays out is the client's doing.
+		let mut pair = connect(Options {
+			version: Some(version),
+			client_publish: Some(publisher.clone().with_link(origin::Link::Peer)),
+			server_subscribe: Some(relay.clone()),
+			server_requests: true,
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let _issued = requests.next().await.expect("setup token").accept(grant(&["baz"], &[]));
+
+		let inside = publisher
+			.route("baz/ok", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		inside.announce().unwrap();
+		wait_announced(&relay.consume(), "baz/ok", true).await;
+		let late = publisher
+			.route("foo/late", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		late.announce().unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert_eq!(pair.client_transport.close_reason(), None);
+		use futures::FutureExt;
+		assert!(pair.server.closed().now_or_never().is_none(), "the link closed");
+		let mut routes = relay.consume().routes();
+		let crossed: Vec<_> = std::iter::from_fn(|| routes.try_next())
+			.map(|event| event.announce.prefix.as_str().to_string())
+			.collect();
+		assert_eq!(crossed, ["baz/ok"]);
 	})
 	.await
 	.expect("timed out");
@@ -1087,6 +1143,41 @@ async fn the_setup_token_is_the_connection_credential(version: &'static str) {
 	.expect("timed out");
 }
 
+/// A lite-07 client whose SETUP carries a token sends its first ANNOUNCE_REQUEST only
+/// once that token's grant arrives, so it never asks for more than the token earns.
+#[kio::test]
+async fn lite_07_a_setup_token_holds_the_first_ask_for_its_grant() {
+	use support::lite07::{ANNOUNCE_REQUEST, sent};
+	within(async {
+		let client = produce_origin(2);
+		// A reader of the whole tree, so the client has something to ask for.
+		let _routes = client.consume().routes();
+		let mut pair = connect(Options {
+			client_subscribe: Some(client),
+			server_publish: Some(produce_origin(1)),
+			server_requests: true,
+			client_token: Some(b"jwt"),
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let request = requests.next().await.expect("the setup token's request");
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert_eq!(
+			sent(&pair.client_transport, ANNOUNCE_REQUEST),
+			0,
+			"asked before the grant"
+		);
+
+		let _issued = request.accept(grant(&[], &["room"]));
+		assert_eq!(granted(&pair.client).await, grant(&[], &["room"]));
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert_eq!(sent(&pair.client_transport, ANNOUNCE_REQUEST), 1);
+	})
+	.await
+	.expect("timed out");
+}
+
 /// A lite version without the Token parameter carries none, so the caller's URL query
 /// has to.
 #[kio::test]
@@ -1268,6 +1359,254 @@ async fn a_prefix_grant_admits_its_broadcast(version: &'static str) {
 
 			assert_eq!(granted(&pair.client).await.subscribe, scope);
 			assert_eq!(pair.client_transport.close_reason(), None);
+		})
+		.await
+		.expect("timed out");
+	}
+}
+
+/// The moq-transport drafts we speak, each reading a token only from the requests carrying it.
+const MOQT_DRAFTS: [&str; 4] = [
+	"moq-transport-18",
+	"moq-transport-20",
+	"moq-transport-22",
+	"moq-transport-23",
+];
+
+/// A served track the client reads through a moq-transport server that grants only what a
+/// token on a request does, with the tokens those requests carried so far.
+struct Carried {
+	pair: Pair,
+	published: moq_net::track::Producer,
+	subscription: moq_net::track::Subscriber,
+	issued: futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
+	_broadcast: moq_net::origin::Route,
+}
+
+async fn connect_carried(version: &'static str, tokens: &auth::Tokens, opts: Options) -> Carried {
+	let publisher = produce_origin(1);
+	let broadcast = publisher
+		.route("room/x", moq_net::origin::RouteOptions::hidden())
+		.unwrap();
+	let published = broadcast.broadcast().create_track("video", timed()).unwrap();
+	broadcast.announce().unwrap();
+	let received = produce_origin(2);
+	let mut pair = connect(Options {
+		version: Some(version),
+		client_subscribe: Some(received.clone()),
+		client_auth: Some(tokens.handle()),
+		server_publish: Some(publisher),
+		server_requests: true,
+		..opts
+	})
+	.await;
+	// Nothing reaches the client but what a token grants.
+	pair.server.auth().authorize(&Grant::default());
+	let issued = serve(pair.requests.take().unwrap(), |_| Some(grant(&[], &["room"])));
+	let remote = received
+		.consume()
+		.follow("room/x", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	let _group = published
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(0).unwrap(),
+			b"first".as_ref(),
+		))
+		.unwrap();
+	let mut subscription = remote
+		.track("video")
+		.unwrap()
+		.subscribe(moq_net::track::Subscription::default())
+		.await
+		.unwrap();
+	subscription.recv_group().await.unwrap().unwrap();
+	Carried {
+		pair,
+		published,
+		subscription,
+		issued,
+		_broadcast: broadcast,
+	}
+}
+
+/// Take the server's verdicts until one for `token`, returning every one taken.
+async fn issued_until(
+	issued: &mut futures::channel::mpsc::UnboundedReceiver<(Vec<u8>, auth::Issued)>,
+	token: &[u8],
+) -> Vec<(Vec<u8>, auth::Issued)> {
+	let mut taken = Vec::new();
+	loop {
+		let next = issued.next().await.expect("the server stopped verifying");
+		let done = next.0 == token;
+		taken.push(next);
+		if done {
+			return taken;
+		}
+	}
+}
+
+/// A moq-transport dialer copies its session credential onto its requests, so a peer reading
+/// tokens only there admits it. Once the credential changes, REQUEST_UPDATE carries the new
+/// one on every live request: the subscription outlives the old one's revocation.
+#[kio::test]
+async fn a_moqt_dialer_carries_and_renews_its_session_credential() {
+	for version in MOQT_DRAFTS {
+		within(async {
+			let tokens = auth::Tokens::new(vec!["first".parse().unwrap()]);
+			let mut carried = connect_carried(
+				version,
+				&tokens,
+				Options {
+					client_token: Some(b"first"),
+					..Default::default()
+				},
+			)
+			.await;
+			let first = issued_until(&mut carried.issued, b"first").await;
+
+			tokens.set(vec!["second".parse().unwrap()]);
+			let mut renewed = issued_until(&mut carried.issued, b"second").await;
+			let _second = renewed.pop().expect("the renewal");
+			assert!(
+				renewed.iter().all(|(token, _)| token == b"first"),
+				"{version}: only the renewal reached the server"
+			);
+			// The old credential lapses: the renewal alone keeps the subscription.
+			for (_, issued) in first.into_iter().chain(renewed) {
+				issued.revoke(SessionError::Expired, "lapsed");
+			}
+
+			let _group = carried
+				.published
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(1).unwrap(),
+					b"renewed".as_ref(),
+				))
+				.unwrap();
+			carried
+				.subscription
+				.recv_group()
+				.await
+				.unwrap_or_else(|err| panic!("{version}: the renewal ended the subscription: {err:?}"))
+				.expect("a group");
+			assert_eq!(carried.pair.client_transport.close_reason(), None, "{version}");
+		})
+		.await
+		.expect("timed out");
+	}
+}
+
+/// A server that verifies no request tokens still serves a dialer carrying its credential on
+/// every request: one that never takes `requests()`, and one that refuses every token, as a
+/// public relay does. A token only adds to the scope, so a request the scope covers is served
+/// whatever its verdict.
+#[kio::test]
+async fn a_moqt_server_verifying_no_tokens_serves_a_carrying_client() {
+	for version in MOQT_DRAFTS {
+		for refuses in [false, true] {
+			within(async {
+				let publisher = produce_origin(1);
+				let broadcast = publisher
+					.route("room/x", moq_net::origin::RouteOptions::hidden())
+					.unwrap();
+				let published = broadcast.broadcast().create_track("video", timed()).unwrap();
+				broadcast.announce().unwrap();
+				let received = produce_origin(2);
+				let mut pair = connect(Options {
+					version: Some(version),
+					client_token: Some(b"jwt"),
+					client_subscribe: Some(received.clone()),
+					server_publish: Some(publisher),
+					server_requests: refuses,
+					..Default::default()
+				})
+				.await;
+				pair.server.auth().authorize(&Grant::all());
+				let consulted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+				if let Some(mut requests) = pair.requests.take() {
+					let consulted = consulted.clone();
+					drop(kio::clock::sim::spawn(async move {
+						while let Some(request) = requests.next().await {
+							consulted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+							request.reject(SessionError::Unsupported, "tokens are not verified in band");
+						}
+					}));
+				}
+				let remote = received
+					.consume()
+					.follow("room/x", None)
+					.unwrap()
+					.available()
+					.await
+					.unwrap()
+					.unwrap();
+				let _group = published
+					.append_group(Frame::new(
+						moq_net::Timestamp::from_millis(0).unwrap(),
+						b"first".as_ref(),
+					))
+					.unwrap();
+				let mut subscription = remote
+					.track("video")
+					.unwrap()
+					.subscribe(moq_net::track::Subscription::default())
+					.await
+					.unwrap_or_else(|err| panic!("{version} refuses={refuses}: refused: {err:?}"));
+				subscription
+					.recv_group()
+					.await
+					.unwrap_or_else(|err| panic!("{version} refuses={refuses}: {err:?}"))
+					.expect("a group");
+				if refuses {
+					assert!(
+						consulted.load(std::sync::atomic::Ordering::Relaxed) > 0,
+						"{version}: the request carried no token"
+					);
+				}
+				assert_eq!(pair.client_transport.close_reason(), None, "{version}");
+			})
+			.await
+			.expect("timed out");
+		}
+	}
+}
+
+/// A dial whose URL brings its own credential, as a cluster peer's does, carries that on its
+/// requests and keeps it when the tokens change.
+#[kio::test]
+async fn a_moqt_dial_keeps_the_credential_its_url_brought() {
+	for version in MOQT_DRAFTS {
+		within(async {
+			let tokens = auth::Tokens::new(vec!["configured".parse().unwrap()]);
+			let mut carried = connect_carried(
+				version,
+				&tokens,
+				Options {
+					client_url: Some("moqt://relay.example.com/?jwt=peer"),
+					..Default::default()
+				},
+			)
+			.await;
+			let _peer = issued_until(&mut carried.issued, b"peer").await;
+
+			tokens.set(vec!["rotated".parse().unwrap()]);
+			let _group = carried
+				.published
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(1).unwrap(),
+					b"kept".as_ref(),
+				))
+				.unwrap();
+			carried.subscription.recv_group().await.unwrap().expect("a group");
+			let sent: Vec<Vec<u8>> =
+				std::iter::from_fn(|| futures::FutureExt::now_or_never(carried.issued.next()).flatten())
+					.map(|(token, _)| token)
+					.collect();
+			assert!(sent.iter().all(|token| token == b"peer"), "{version}: {sent:?}");
 		})
 		.await
 		.expect("timed out");
@@ -2518,6 +2857,90 @@ async fn lite_07_a_grant_too_wide_to_ask_is_answered_region_by_region() {
 			seen,
 			std::collections::BTreeSet::from([format!("{last}/live")]),
 			"synced again with the new region's broadcast"
+		);
+	})
+	.await
+	.expect("timed out");
+}
+
+/// A peer closing the session after AUTH_OK ends the AUTH stream with the transport, which
+/// is no revocation: a broadcast announced on that same wakeup is not judged against an
+/// emptied grant, and the session ends with the peer's close, never `Unauthorized`.
+#[kio::test]
+async fn lite_07_a_peer_close_is_not_unauthorized() {
+	within(async {
+		let publisher = produce_origin(2);
+		let pair = connect(Options {
+			version: Some(LITE_07),
+			client_publish: Some(publisher.clone()),
+			server_subscribe: Some(produce_origin(1)),
+			..Default::default()
+		})
+		.await;
+		assert_ne!(granted(&pair.client).await, Grant::default());
+
+		// No yield between the two: the client's driver sees both on one wakeup.
+		let racing = publisher
+			.route("room/late", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		racing.announce().unwrap();
+		// The peer timing out, as a relay closing an idle control stream does.
+		let code = SessionError::Timeout.to_code();
+		moq_net::transport::poll::Session::close(&pair.server_transport, code, "timeout");
+
+		// The driver's own result is what it logs and reports, past the peer's close.
+		let err = pair.client_driver.await.expect("client driver");
+		assert!(
+			matches!(err, Error::Session(SessionError::Timeout)),
+			"client driver ended with {err:?}"
+		);
+		let closed = pair.client.closed().await;
+		assert!(
+			matches!(closed, Error::Session(SessionError::Timeout)),
+			"client saw {closed:?}"
+		);
+		assert_eq!(
+			pair.client_transport.close_reason(),
+			Some((code, "timeout".to_string()))
+		);
+	})
+	.await
+	.expect("timed out");
+}
+
+/// A publication waiting on an unanswered token is released by the session's close, which
+/// is no verdict: the session still ends with the peer's close, never `Unauthorized`.
+#[kio::test]
+async fn lite_07_a_peer_close_releases_a_waiting_publication_unjudged() {
+	within(async {
+		let publisher = produce_origin(2);
+		let mut pair = connect(Options {
+			version: Some(LITE_07),
+			client_publish: Some(publisher.clone()),
+			server_subscribe: Some(produce_origin(1)),
+			server_requests: true,
+			..Default::default()
+		})
+		.await;
+		let mut requests = pair.requests.take().unwrap();
+		let _setup = requests.next().await.unwrap().accept(grant(&["baz"], &[]));
+		assert_eq!(granted(&pair.client).await, grant(&["baz"], &[]));
+		let auth = pair.client.auth();
+		let _pending = kio::clock::sim::spawn(async move { added(&auth, "new").await });
+		let _unanswered = requests.next().await.unwrap();
+		let broadcast = publisher
+			.route("foo/bar", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		broadcast.announce().unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		let code = SessionError::Timeout.to_code();
+		moq_net::transport::poll::Session::close(&pair.server_transport, code, "timeout");
+
+		let err = pair.client_driver.await.expect("client driver");
+		assert!(
+			matches!(err, Error::Session(SessionError::Timeout)),
+			"client driver ended with {err:?}"
 		);
 	})
 	.await

@@ -1,42 +1,57 @@
 import { Duration, Elapsed, sleep, timeout } from "@moq/clock";
 import type { Session as Qmux, SessionOptions as QmuxOptions, Version as QmuxVersion } from "@moq/qmux";
-import { type Getter, race } from "@moq/signals";
+import { race } from "@moq/signals";
 import type * as Auth from "../auth.ts";
 import { vacant } from "../auth_session.ts";
-import type { Viewers } from "../bandwidth.ts";
-import { ConnectTimeout, error, fromClose, ProtocolViolation, sessionCause } from "../error.ts";
+import { type Allocator, audience, type Viewers } from "../bandwidth.ts";
+import {
+	ConnectTimeout,
+	error,
+	fromClose,
+	ProtocolViolation,
+	SessionCode,
+	SessionError,
+	StreamCode,
+	StreamError,
+	sessionCause,
+} from "../error.ts";
 import type { Cost } from "../hop.ts";
-import * as Ietf from "../ietf/index.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import * as Lite from "../lite/index.ts";
+import { lines } from "../open.ts";
 import type { Consumer as OriginConsumer, Producer as OriginProducer } from "../origin.ts";
 import { Stream } from "../stream.ts";
 import * as Hex from "../util/hex.ts";
 import { after } from "../util/timer.ts";
-import { webTransportDialed } from "./browser.ts";
+import { hiddenOrOffline, webTransportDialed } from "./browser.ts";
 import { parse, show } from "./endpoint.ts";
 import { DISCOVERY_REMOVED, forwardAnnounced } from "./forward.ts";
-import { checkCost, connectTimeout, exchangeSetup, handsOff, type Link, link } from "./handshake.ts";
+import {
+	type Carried,
+	checkCost,
+	connectTimeout,
+	DEFAULT_TIMEOUT,
+	handsOff,
+	link,
+	pinned,
+	type SessionProps,
+	VERSIONS,
+} from "./handshake.ts";
 import * as Liveness from "./liveness.ts";
-import type { Session } from "./session.ts";
+import type { Opened, Session } from "./session.ts";
 import { inspect } from "./stats.ts";
 import { credential, fallback, hold, type Presentation } from "./tokens.ts";
-import { transportOf } from "./transport.ts";
+import { protocolOf, transportOf } from "./transport.ts";
 
 // Default head start for WebTransport before attempting the WebSocket fallback.
-const DEFAULT_WEBSOCKET_DELAY = Duration.millis(500);
+const DEFAULT_WEBSOCKET_DELAY = Duration.millis(200);
 
-// How long the first WebTransport dial may stay unopened before a second one dials alongside
-// it. The same moment as the WebSocket's default head start, so a fresh WebTransport flow
-// races the fallback rather than losing to it, which would leave the session on WebSocket for
-// good. A healthy open is about two round trips, so this spares round trips up to about
-// 250 ms, and it is inside the 2 s ceiling RFC 8305 recommends for staggered attempts.
-const WEBTRANSPORT_HEDGE = DEFAULT_WEBSOCKET_DELAY;
+// Allow two 250 ms round trips before spending another WebTransport handshake.
+const WEBTRANSPORT_HEDGE = Duration.millis(500);
 
-// How long a WebSocket dial may stay unopened before it is closed and dialed again. Generous,
-// since script cannot tell a silent connect from a slow one; Firefox and socket.io give a
-// WebSocket 20 s to open.
-const WEBSOCKET_REDIAL = Duration.millis(10_000);
+// Retry a silent socket early, doubling the allowance for slow working paths.
+const WEBSOCKET_REDIAL = Duration.secs(2);
+const WEBSOCKET_PREFERENCE = Duration.secs(300);
 
 // MoQ holds a stream open per subscription and per live group, far past qmux's default of
 // 100 each way, where the peer's opens are refused or wait on credit forever. Matches
@@ -60,9 +75,9 @@ export interface WebSocketProps {
 	url?: URL;
 
 	/**
-	 * The delay in milliseconds before attempting the WebSocket fallback (default: 500).
+	 * The delay in milliseconds before attempting the WebSocket fallback (default: 200).
 	 * It is 0 while WebSocket holds the last win against the host and port the fallback dials,
-	 * until WebTransport wins a race there again.
+	 * for five minutes or until WebTransport wins there again.
 	 */
 	delay?: Duration;
 
@@ -99,15 +114,15 @@ export interface WebSocketProps {
  * format moq servers report via their certificate fingerprints), decoded automatically.
  */
 export interface CertificateHash {
-	/** The hash algorithm. Defaults to `sha-256` (the only supported value). */
+	/** @deprecated SHA-256 is the only algorithm, so this is ignored; omit it. */
 	algorithm?: "sha-256";
-	/** The certificate hash: raw bytes or a hex string. */
+	/** The SHA-256 certificate hash: raw bytes or a hex string. */
 	value: BufferSource | string;
 }
 
 /**
  * WebTransport options extended with friendlier certificate pinning (hex hashes or a raw certificate).
- * The subprotocols come from {@link ConnectProps.versions}, shared with the WebSocket fallback.
+ * The subprotocols come from `versions`, shared with the WebSocket fallback.
  */
 export interface WebTransportProps extends Omit<WebTransportOptions, "serverCertificateHashes" | "protocols"> {
 	/**
@@ -117,8 +132,8 @@ export interface WebTransportProps extends Omit<WebTransportOptions, "serverCert
 	enabled?: boolean;
 
 	/**
-	 * Pin the server to one or more certificate hashes. Each `value` may be raw
-	 * bytes or a hex string; the algorithm defaults to `sha-256`.
+	 * Pin the server to one or more SHA-256 certificate hashes. Each `value` may be raw
+	 * bytes or a hex string.
 	 */
 	serverCertificateHashes?: CertificateHash[];
 
@@ -130,63 +145,41 @@ export interface WebTransportProps extends Omit<WebTransportOptions, "serverCert
 	serverCertificate?: string | BufferSource;
 }
 
-// Each version name, most preferred first, with the ALPN that negotiates it. `setup` is the
-// version code offered in SETUP, used when the transport negotiated `moql` or no ALPN at all;
-// moq-transport has no version list in SETUP.
-const VERSIONS: Record<string, { alpn: string; setup?: Lite.Version }> = {
-	"moq-lite-07": { alpn: Lite.ALPN_07, setup: Lite.Version.DRAFT_07 },
-	"moq-lite-06": { alpn: Lite.ALPN_06, setup: Lite.Version.DRAFT_06 },
-	"moq-lite-05": { alpn: Lite.ALPN_05, setup: Lite.Version.DRAFT_05 },
-	"moq-lite-04": { alpn: Lite.ALPN_04, setup: Lite.Version.DRAFT_04 },
-	"moq-lite-03": { alpn: Lite.ALPN_03, setup: Lite.Version.DRAFT_03 },
-	"moq-lite-02": { alpn: Lite.ALPN, setup: Lite.Version.DRAFT_02 },
-	"moq-lite-01": { alpn: Lite.ALPN, setup: Lite.Version.DRAFT_01 },
-	"moq-transport-23": { alpn: Ietf.ALPN.DRAFT_23 },
-	"moq-transport-22": { alpn: Ietf.ALPN.DRAFT_22 },
-	"moq-transport-20": { alpn: Ietf.ALPN.DRAFT_20 },
-	"moq-transport-18": { alpn: Ietf.ALPN.DRAFT_18 },
-};
-
 // The partial draft-23 port is offered only when named.
 const OPT_IN = new Set(["moq-transport-23"]);
 const DEFAULT_VERSIONS = Object.keys(VERSIONS).filter((name) => !OPT_IN.has(name));
-
-// moq-transport is pinned to qmux-01. Every other ALPN is currently
-// negotiated as `qmux-00.{alpn}`, but `null` lets the polyfill advertise every QMux draft
-// it knows and the server pick one.
-const QMUX: Record<string, QmuxVersion | QmuxVersion[] | null> = {
-	[Ietf.ALPN.DRAFT_23]: "qmux-01",
-	[Ietf.ALPN.DRAFT_22]: "qmux-01",
-	[Ietf.ALPN.DRAFT_20]: "qmux-01",
-	[Ietf.ALPN.DRAFT_18]: "qmux-01",
-};
 
 /** What one version list offers: the ALPNs in preference order, and the versions offered in SETUP. */
 interface Offer {
 	alpns: string[];
 	setup: Lite.Version[];
-	/** Whether the caller named the versions, so the peer must pick one of them. */
-	explicit: boolean;
+	/**
+	 * The QMux version for each ALPN over WebSocket: moq-transport is pinned to qmux-01, and
+	 * `null` lets the polyfill advertise every QMux draft it knows and the server pick one.
+	 */
+	qmux: Record<string, QmuxVersion | null>;
 	/** Whether every offered version carries the connection credential in SETUP. */
 	setupToken: boolean;
 }
 
 // moq-lite gained the SETUP token in lite-07; every moq-transport draft has one.
 function hasSetupToken(name: string): boolean {
-	return !name.startsWith("moq-lite-") || name === "moq-lite-07";
+	const version = VERSIONS[name];
+	return "ietf" in version || Lite.hasAuth(version.lite);
 }
 
 function offer(versions?: readonly string[]): Offer {
 	const names = versions ?? DEFAULT_VERSIONS;
 	const alpns = new Set<string>();
 	const setup: Lite.Version[] = [];
+	const qmux: Record<string, QmuxVersion | null> = {};
 	for (const name of names) {
 		const version = VERSIONS[name];
-		if (!version) throw new TypeError(`unsupported version: ${name}`);
 		alpns.add(version.alpn);
-		if (version.setup !== undefined) setup.push(version.setup);
+		if ("lite" in version) setup.push(version.lite);
+		qmux[version.alpn] = "ietf" in version ? "qmux-01" : null;
 	}
-	return { alpns: [...alpns], setup, explicit: versions !== undefined, setupToken: names.every(hasSetupToken) };
+	return { alpns: [...alpns], setup, qmux, setupToken: names.every(hasSetupToken) };
 }
 
 /** Copy a version list that can be offered, throwing a `TypeError` if it is empty or has an unsupported or duplicate name. */
@@ -202,7 +195,7 @@ export function checkVersions(versions: readonly string[]): string[] {
 }
 
 /**
- * What a server accepts of `versions` (spelled as {@link ConnectProps.versions}): the ALPNs, and the
+ * What a server accepts of `versions` (spelled as `versions`): the ALPNs, and the
  * moq-lite versions a `moql` SETUP may select. `undefined` accepts every supported version. @internal
  */
 export function acceptable(versions?: readonly string[]): { alpns: string[]; setup: Lite.Version[] } | undefined {
@@ -234,35 +227,13 @@ export function normalizeVersions(props?: {
 	return props?.versions === undefined ? undefined : checkVersions(props.versions);
 }
 
-/** Options for {@link Connection.connect}. */
+/**
+ * Options for {@link Connection.connect}: dial `url`, or run the MoQ handshake over a supplied
+ * `transport`, which takes none of the dial's options.
+ */
 export interface ConnectProps {
 	/** The relay URL. */
 	url: URL;
-
-	/**
-	 * Protocol versions to offer on every transport, most preferred first, spelled like
-	 * `moq-lite-07`. Defaults to every supported version except the partial
-	 * `moq-transport-23`; list every fallback you still want. With a peer that negotiates no
-	 * subprotocol (such as WebTransport in Firefox before 155), the version is negotiated in
-	 * SETUP instead, which moq-transport cannot do.
-	 */
-	versions?: readonly string[];
-
-	/** WebTransport options. */
-	webtransport?: WebTransportProps;
-
-	/** WebSocket (fallback) options. */
-	websocket?: WebSocketProps;
-
-	/**
-	 * Use a pre-existing WebTransport session instead of connecting; skips the
-	 * WebTransport/WebSocket race. The publisher acquires the session's datagram
-	 * writer lock (`datagrams.writable.getWriter()`) for the session's lifetime,
-	 * so the caller must not hold it. Aborting via {@link ConnectProps.signal}, or
-	 * {@link ConnectProps.timeout} passing, closes this session, so don't share one
-	 * you intend to reuse afterwards.
-	 */
-	transport?: WebTransport;
 
 	/**
 	 * The origin whose broadcasts the session announces and serves to the peer. Omit to
@@ -279,10 +250,10 @@ export interface ConnectProps {
 	 * nothing.
 	 *
 	 * What the peer announces under the prefixes the origin's readers watch
-	 * (`announced(scope)`, `request(path)`, or `follow(path)`) appears in its table for
+	 * (`announced(scope)`, `routes(scope)`, `request(path)`, or `follow(path)`) appears in its table for
 	 * the session's lifetime, consumable by path; nothing is asked until something watches,
 	 * and the entries retract when the session dies. Pass the producer behind
-	 * {@link ConnectProps.publish} to route both directions through one origin: a locally
+	 * `publish` to route both directions through one origin: a locally
 	 * published path is then served back to local consumers directly, and the session still
 	 * never announces the peer's own broadcasts back to it.
 	 */
@@ -294,7 +265,7 @@ export interface ConnectProps {
 	 * sends, and declared in SETUP so the peer adds it to every announcement we send. Wins over a
 	 * price the peer declares; an unpriced link costs 1, which routes by hop count. Zero is
 	 * refused on moq-lite-07. Rank the link with {@link OriginProducer.withPriority} on
-	 * {@link ConnectProps.consume}.
+	 * `consume`.
 	 */
 	cost?: Cost;
 
@@ -307,19 +278,6 @@ export interface ConnectProps {
 	 * keeps it as the connection credential, and then every token rides AUTH.
 	 */
 	tokens?: readonly string[];
-
-	/**
-	 * Carry the connection credential, the first of {@link ConnectProps.tokens}, in the URL's
-	 * `auth` query parameter instead of SETUP and `jwt`. For a relay that reads a credential of
-	 * its own from the URL and takes a SETUP token or `jwt` to be its own kind. The peer's
-	 * verdict on it is judged like any connection credential, and a credential in a `Signal` of
-	 * tokens is replaced for each dial without changing the URL. Replacing it on a live session
-	 * takes a redial: the new credential rides no AUTH stream, so `answered()` waits for it.
-	 *
-	 * An `auth` parameter the URL already has is replaced. A URL's own `jwt` still wins: then
-	 * every token rides AUTH. A supplied `transport` never dials the URL, so it refuses `urlAuth`.
-	 */
-	urlAuth?: boolean;
 
 	/**
 	 * Build the session on `auth`, so it presents every token the handle holds and a route
@@ -345,6 +303,13 @@ export interface ConnectProps {
 	viewers?: Viewers;
 
 	/**
+	 * The send allocator whose reservations claim only for the tracks this session's peer reads.
+	 *
+	 * @internal Set by `Connection.Reload`, which owns it across reconnects.
+	 */
+	allocator?: Allocator;
+
+	/**
 	 * Maximum time for one connect, covering the dial and the MoQ handshake, which has no
 	 * deadline of its own (default: 30 s). `null` waits forever. Past it, the connect rejects
 	 * with {@link ConnectTimeout} and closes whatever it had opened.
@@ -354,37 +319,63 @@ export interface ConnectProps {
 	/**
 	 * Aborts the connection attempt with the signal's reason. An already-aborted
 	 * signal rejects before anything opens, and aborting after the connection is
-	 * established has no effect. Set {@link ConnectProps.timeout} for a deadline.
+	 * established has no effect. Set `timeout` for a deadline.
 	 */
 	signal?: AbortSignal;
+
+	/**
+	 * Protocol versions to offer on every transport, most preferred first, spelled like
+	 * `moq-lite-07`. Defaults to every supported version except the partial `moq-transport-23`;
+	 * list every fallback you still want. With a peer that negotiates no subprotocol (such as WebTransport in Firefox before
+	 * 155), the version is negotiated in SETUP instead, which moq-transport cannot do.
+	 */
+	versions?: readonly string[];
+
+	/** WebTransport options. */
+	webtransport?: WebTransportProps;
+
+	/** WebSocket (fallback) options. */
+	websocket?: WebSocketProps;
+
+	/**
+	 * Carry the connection credential, the first of `tokens`, in the URL's
+	 * `auth` query parameter instead of SETUP and `jwt`. For a relay that reads a credential of
+	 * its own from the URL and takes a SETUP token or `jwt` to be its own kind. The peer's
+	 * verdict on it is judged like any connection credential, and a credential in a `Signal` of
+	 * tokens is replaced for each dial without changing the URL. Replacing it on a live session
+	 * takes a redial: the new credential rides no AUTH stream, so `answered()` waits for it.
+	 *
+	 * An `auth` parameter the URL already has is replaced. A URL's own `jwt` still wins: then
+	 * every token rides AUTH.
+	 */
+	urlAuth?: boolean;
+
+	/**
+	 * Use a pre-existing WebTransport session instead of connecting; skips the
+	 * WebTransport/WebSocket race. The publisher acquires the session's datagram
+	 * writer lock (`datagrams.writable.getWriter()`) for the session's lifetime,
+	 * so the caller must not hold it. Aborting via `signal`, or
+	 * `timeout` passing, closes this session, so don't share one
+	 * you intend to reuse afterwards.
+	 *
+	 * The dial's options don't apply to it: `versions` and `urlAuth` reject, and
+	 * `webtransport` and `websocket` are ignored with a warning (deprecated; a future
+	 * release rejects them too).
+	 */
+	transport?: WebTransport;
 }
 
-/** The per-session wiring shared by every negotiated protocol path. */
-type SessionProps = {
-	publish?: OriginConsumer;
-	/** The auth handle the session is built on, or undefined for one of its own. */
-	handle?: Auth.Handle;
-	/** Whether this side dialed; only the dialing side aborts on a publication its grant does not cover. */
-	client: boolean;
-	/** The connection credential SETUP presents, on versions that carry one. */
-	token?: Uint8Array;
-	/** The implementation this side advertises in SETUP; empty sends nothing. */
-	implementation: string;
-	/** The PROBE target to send a peer that advertised `Increase`. */
-	probeTarget?: Getter<number>;
-	/** The peer's liveness, on a transport that probes it. */
-	liveness?: Getter<Liveness.Liveness>;
-} & Link;
+/** The options of a {@link connect} that dials. */
+type DialProps = Omit<ConnectProps, "transport">;
 
-/**
- * Servers (host and port) the WebSocket fallback dials where WebSocket won the last race, so the
- * next dial there skips QUIC's head start. Both transports still race. The entry is provisional:
- * a WebTransport win or {@link reachable} probe deletes it, since UDP gets through again, and so
- * does the end of the MoQ session the winning WebSocket carried, so a redial after an outage gives WebTransport
- * its head start. Keyed like moq-tokio's: whether UDP reaches a server does not depend on the
- * path or query, which may hold a rotating credential.
- */
-const websocketWon = new Set<string>();
+// A recent WebSocket win skips the head start across reconnects, even with a rotated
+// credential. Both transports still race. A successful QUIC dial or probe clears it.
+const websocketWon = new Map<string, () => void>();
+
+function forgetWebSocket(server: string) {
+	websocketWon.get(server)?.();
+	websocketWon.delete(server);
+}
 
 /** The {@link websocketWon} key for the URL the WebSocket fallback dials. */
 function websocketKey(url: URL): string {
@@ -406,16 +397,22 @@ export function connect(props: ConnectProps): Promise<Session> {
 
 /**
  * {@link connect}, finishing the MoQ handshake over `reached`, a WebTransport session a
- * {@link reachable} probe opened, instead of racing the transports.
+ * {@link reachable} probe opened, instead of racing the transports. `signed` says a `Dials`
+ * signer made the tokens for this dial alone, so its moq-transport requests carry none.
  *
  * @internal
  */
-export async function establish({ url, ...props }: ConnectProps, reached?: Reached): Promise<Session> {
+export async function establish({ url, ...props }: ConnectProps, reached?: Reached, signed = false): Promise<Opened> {
 	if ("discovery" in props) throw new TypeError(DISCOVERY_REMOVED);
-	props.versions = normalizeVersions(props);
+	const offered = offer(normalizeVersions(props));
+	// A supplied transport is never dialed, so `urlAuth` would drop the credential, and the
+	// session already negotiated past any `versions`.
 	if (props.transport && props.versions) throw new TypeError("versions cannot reconfigure a supplied transport");
-	// The URL is never dialed for a supplied transport, so the credential it carries would be dropped.
 	if (props.transport && props.urlAuth) throw new TypeError("urlAuth cannot reach a supplied transport");
+	// Deprecated: a supplied transport never dials, so these were always ignored. Reject them at
+	// the next breaking release, as `versions` and `urlAuth` already are.
+	if (props.transport && (props.webtransport || props.websocket))
+		console.warn("webtransport and websocket options are ignored with a supplied transport");
 	const signal = props.signal ?? NEVER_ABORTED;
 	if (signal.aborted) reached?.transport.close();
 	signal.throwIfAborted();
@@ -439,7 +436,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			: () => {};
 
 	const tokens = reached?.tokens ?? props.tokens ?? [];
-	const pending = connectInner(url, tokens, props, abort, reached?.transport);
+	const pending = connectInner(url, tokens, props, offered, abort, reached?.transport, signed);
 	try {
 		// A `pending` rejection propagates unless the abort or timeout beat it to the finish line.
 		const connected = await Promise.race([pending, abort.then(() => undefined)]);
@@ -447,7 +444,7 @@ export async function establish({ url, ...props }: ConnectProps, reached?: Reach
 			const [connection, dial] = connected;
 			if (props.consume) forwardAnnounced(connection, props.consume);
 			// Before the caller sees the session, so its first requests wait on these answers.
-			hold(connection, dial, tokens);
+			hold(connection, dial, tokens, signed);
 			return connection;
 		}
 
@@ -486,7 +483,7 @@ export class Reached {
  */
 export async function reachable(
 	url: URL,
-	props: Pick<ConnectProps, "tokens" | "urlAuth" | "versions" | "webtransport" | "websocket" | "timeout">,
+	props: Pick<DialProps, "tokens" | "urlAuth" | "versions" | "webtransport" | "websocket" | "timeout">,
 	signal: AbortSignal,
 ): Promise<Reached | undefined> {
 	if (!webTransportDialed(props.webtransport) || signal.aborted) return undefined;
@@ -507,7 +504,7 @@ export async function reachable(
 			quic.close();
 			return undefined;
 		}
-		websocketWon.delete(websocketKey(props.websocket?.url ? new URL(props.websocket.url) : dialUrl));
+		forgetWebSocket(websocketKey(props.websocket?.url ?? dialUrl));
 		return new Reached(quic, tokens);
 	} catch {
 		return undefined;
@@ -522,35 +519,31 @@ async function connectInner(
 	raw: URL,
 	tokens: readonly string[],
 	props: Omit<ConnectProps, "url">,
+	offered: Offer,
 	abort: Promise<void>,
 	reached?: WebTransport,
-): Promise<[Session, Presentation]> {
-	const offered = offer(props.versions);
+	signed = false,
+): Promise<[Opened, Presentation]> {
 	const carrier = { setupToken: offered.setupToken, urlAuth: props.urlAuth };
 	const dial = credential(raw, tokens, carrier);
 	const url = parse(dial.url).url;
 	const fallbackDial = props.websocket?.url && fallback(raw, props.websocket.url, tokens, carrier);
-	const wiring = (presented: Presentation): SessionProps => ({
+	const wiring = (presented: Presentation): Omit<SessionProps, "liveness"> => ({
 		publish: props.publish,
 		handle: props.auth,
 		client: true,
 		token: presented.setup === undefined ? undefined : new TextEncoder().encode(presented.setup),
+		carry: carried(presented, signed),
 		implementation: props.implementation ?? IMPLEMENTATION,
 		probeTarget: props.viewers?.target,
+		audience: props.allocator && audience(props.allocator),
 		...link(props),
 	});
 
 	if (props.transport) {
 		const transport = props.transport;
 		void abort.then(() => transport.close());
-		let liveness: Getter<Liveness.Liveness> | undefined;
-		try {
-			liveness = await Liveness.watch(transport);
-		} catch (err) {
-			transport.close();
-			throw err;
-		}
-		return [await connectTransport(url, transport, { ...wiring(dial), liveness }, offered.setup), dial];
+		return [await connectTransport(url, transport, wiring(dial), offered.setup).catch(refusing(dial)), dial];
 	}
 
 	const websocketUrl = fallbackDial?.url ?? url;
@@ -568,41 +561,44 @@ async function connectInner(
 	const raced = webTransportDialed(props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
-		if (raced) websocketWon.add(server);
+		if (raced) {
+			forgetWebSocket(server);
+			websocketWon.set(
+				server,
+				after(WEBSOCKET_PREFERENCE, () => websocketWon.delete(server), { ref: false }),
+			);
+		}
 	} else {
 		console.debug(show(parse(url)), "connected via WebTransport");
-		websocketWon.delete(server);
+		forgetWebSocket(server);
 	}
 
-	// The remaining setup is identical whether the transport was raced or supplied.
-	const protocol = (session as { protocol?: string }).protocol || undefined;
-	if (offered.explicit && protocol && !offered.alpns.includes(protocol)) {
+	const protocol = protocolOf(session as WebTransport);
+	if (protocol && !offered.alpns.includes(protocol)) {
 		session.close();
 		throw new Error(`server selected an unoffered protocol: ${protocol}`);
 	}
-	if (offered.explicit && !protocol && offered.setup.length === 0) {
-		session.close();
-		throw new Error("server negotiated no protocol, and no offered version negotiates in SETUP");
-	}
+	// The remaining setup is identical whether the transport was raced or supplied.
 	const won = websocket && fallbackDial ? fallbackDial : dial;
-	let liveness: Getter<Liveness.Liveness> | undefined;
-	try {
-		liveness = await Liveness.watch(session as WebTransport);
-	} catch (err) {
-		session.close();
-		throw err;
-	}
-	const connection = await connectTransport(
-		url,
-		session as WebTransport,
-		{ ...wiring(won), liveness },
-		offered.setup,
+	const connection = await connectTransport(url, session as WebTransport, wiring(won), offered.setup).catch(
+		refusing(won),
 	);
-	if (websocket && raced) {
-		const forget = () => websocketWon.delete(server);
-		void connection.closed.then(forget, forget);
-	}
 	return [connection, won];
+}
+
+/**
+ * What the requests of a session `presented` dialed carry, from the winning dial's own decision.
+ * A `signed` proof a `Dials` signer made for this dial alone is presented once, in SETUP, so
+ * its requests carry nothing.
+ *
+ * @internal
+ */
+export function carried(presented: Presentation, signed: boolean): Carried {
+	const encode = (token: string) => new TextEncoder().encode(token);
+	if (presented.carried || signed) return { pinned: true };
+	if (presented.setup !== undefined) return { token: encode(presented.setup), pinned: false };
+	if (presented.connection !== undefined) return { token: encode(presented.connection), pinned: true };
+	return { pinned: false };
 }
 
 /** Race WebTransport against the WebSocket fallback to `url`, resolving with the winner. */
@@ -619,7 +615,7 @@ async function dialRace(
 	const cancel = Promise.race([raced, abort]);
 
 	const webtransport = webTransportDialed(props.webtransport)
-		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport)
+		? hedgeWebTransport(url, cancel, offered.alpns, props.webtransport, props.signal)
 		: undefined;
 
 	// Give QUIC a head start to connect before trying WebSocket, unless WebSocket won the last race
@@ -633,7 +629,7 @@ async function dialRace(
 					// `qmux-01`, and `qmux-00`, so we still interop with relays that only know a
 					// wire-format version.
 					protocols: offered.alpns,
-					versions: Object.fromEntries(offered.alpns.map((alpn) => [alpn, QMUX[alpn] ?? null])),
+					versions: offered.qmux,
 					config: {
 						maxStreams: props.websocket?.maxStreams ?? DEFAULT_MAX_STREAMS,
 						receiveWindow: props.websocket?.receiveWindow ?? DEFAULT_RECEIVE_WINDOW,
@@ -643,16 +639,11 @@ async function dialRace(
 				})
 			: undefined;
 
-	if (!websocket && !webtransport) {
+	// Race the available transports, using `.any` to ignore if one participant has an error.
+	const contenders = [websocket, webtransport].filter((contender) => contender !== undefined);
+	if (contenders.length === 0) {
 		throw new Error("no transport available; WebTransport is unsupported or disabled, and WebSocket is disabled");
 	}
-
-	// Race the available transports, using `.any` to ignore if one participant has an error.
-	// `webtransport`/`websocket` are `Promise | undefined`, so test existence explicitly: a
-	// promise is always truthy, so bare truthiness here would be a misused-promise.
-	const contenders: Promise<WebTransport | Qmux | undefined>[] = [];
-	if (websocket !== undefined) contenders.push(websocket);
-	if (webtransport !== undefined) contenders.push(webtransport);
 	const session = await Promise.any(contenders).catch((err: unknown) => {
 		// Promise.any rejects with an empty message; name each transport's failure instead.
 		if (!(err instanceof AggregateError)) throw err;
@@ -667,19 +658,55 @@ async function dialRace(
 	return session;
 }
 
+// The connection credential a dial carried, by the error its peer refused it with.
+const refusals = new WeakMap<Error, string>();
+
+/**
+ * The connection credential the peer refused with `err` before any session, such as with a
+ * typed `Unauthorized` close of SETUP. Undefined for any other failure.
+ *
+ * @internal
+ */
+export function refusedCredential(err: unknown): string | undefined {
+	return err instanceof Error ? refusals.get(err) : undefined;
+}
+
+/**
+ * Rethrow a dial's failure, first noting the connection credential `presented` carried when the
+ * failure is the peer refusing it as `Unauthorized`. Mirrors the Rust `moq_tokio::Error::connect_error`.
+ */
+function refusing(presented: Presentation): (err: unknown) => never {
+	return (err) => {
+		const refused =
+			(err instanceof SessionError && err.code === SessionCode.Unauthorized) ||
+			(err instanceof StreamError && err.code === StreamCode.Unauthorized);
+		if (refused && presented.connection !== undefined) refusals.set(err, presented.connection);
+		throw err;
+	};
+}
+
 async function connectTransport(
 	url: URL,
 	session: WebTransport,
-	wiring: SessionProps,
+	wiring: Omit<SessionProps, "liveness">,
 	setup: Lite.Version[],
-): Promise<Session> {
+): Promise<Opened> {
 	const closed = session.closed.then(fromClose, error);
 	const terminal = closed.then((cause) => {
 		throw cause ?? new Error("session closed during SETUP");
 	});
 
+	const opening = lines(session);
+	const initial = inspect(session);
+	opening.initial = initial;
 	try {
-		return await Promise.race([terminal, inspect(session).then(() => negotiate(url, session, wiring, setup))]);
+		// QMux parameters settle the protocol. Open SETUP while the browser samples stats,
+		// but finish stub detection before exposing the connection to bandwidth estimation.
+		const negotiated = Liveness.watch(session).then((liveness) =>
+			negotiate(url, session, { ...wiring, liveness }, setup),
+		);
+		const [connection] = await Promise.race([terminal, Promise.all([negotiated, initial])]);
+		return connection;
 	} catch (failure) {
 		// We refused the peer's SETUP and already closed with the code that says why.
 		if (failure instanceof ProtocolViolation) throw failure;
@@ -698,6 +725,8 @@ async function connectTransport(
 
 		session.close();
 		throw cause;
+	} finally {
+		opening.initial = undefined;
 	}
 }
 
@@ -710,37 +739,11 @@ async function negotiate(
 	session: WebTransport,
 	wiring: SessionProps,
 	setup: Lite.Version[],
-): Promise<Session> {
-	// The DOM lib has no `protocol` property yet. It is "" when none was negotiated, and
-	// undefined in a browser that predates subprotocols (Firefox before 155).
-	const protocol: string | undefined = (session as { protocol?: string }).protocol || undefined;
+): Promise<Opened> {
+	const protocol = protocolOf(session);
 	console.debug(show(parse(url)), "negotiated ALPN:", protocol ?? "(none)");
-
-	const ietf =
-		protocol === Ietf.ALPN.DRAFT_23
-			? Ietf.Version.DRAFT_23
-			: protocol === Ietf.ALPN.DRAFT_22
-				? Ietf.Version.DRAFT_22
-				: protocol === Ietf.ALPN.DRAFT_20
-					? Ietf.Version.DRAFT_20
-					: protocol === Ietf.ALPN.DRAFT_18
-						? Ietf.Version.DRAFT_18
-						: undefined;
-	if (ietf !== undefined) {
-		return await handshakeAlpn(url, session, ietf, wiring);
-	} else if (protocol === Lite.ALPN_07) {
-		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_07, ...wiring });
-	} else if (protocol === Lite.ALPN_06) {
-		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_06, ...wiring });
-	} else if (protocol === Lite.ALPN_05) {
-		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_05, ...wiring });
-	} else if (protocol === Lite.ALPN_04) {
-		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_04, ...wiring });
-	} else if (protocol === Lite.ALPN_03) {
-		return new Lite.Connection({ url, quic: session, version: Lite.Version.DRAFT_03, ...wiring });
-	} else if (protocol !== Lite.ALPN && protocol !== undefined) {
-		throw new Error(`unsupported WebTransport protocol: ${protocol}`);
-	}
+	const alpn = await pinned(url, session, protocol, wiring);
+	if (alpn) return alpn;
 
 	// `moql`, or no subprotocol: negotiate moq-lite in SETUP, which keeps lite-02's framing
 	// whichever version it offers.
@@ -757,34 +760,6 @@ async function negotiate(
 		return new Lite.Connection({ url, quic: session, version, ...wiring });
 	}
 	return new Lite.Connection({ url, quic: session, version, session: stream, ...wiring });
-}
-
-/**
- * Moq-transport client handshake. ALPN already pinned the version; SETUP is
- * exchanged over a pair of uni streams using stream type 0x2F00.
- */
-async function handshakeAlpn(
-	url: URL,
-	session: WebTransport,
-	version: Ietf.IetfVersion,
-	wiring: SessionProps,
-): Promise<Session> {
-	// Spread whole, so every negotiated flag reaches the connection.
-	// The IETF session code loads on demand, since most sessions negotiate lite; the ALPN already
-	// committed to IETF, so fetch it alongside SETUP.
-	const [setup, { Connection }] = await Promise.all([
-		exchangeSetup(session, version, wiring.implementation, wiring),
-		import("../ietf/connection.ts"),
-	]);
-
-	return new Connection({
-		...wiring,
-		client: true,
-		url,
-		quic: session,
-		...setup,
-		version,
-	});
 }
 
 // One entry of the DOM `serverCertificateHashes`, derived without naming the lib type.
@@ -820,22 +795,6 @@ export async function certificateHash(cert: string | BufferSource): Promise<Uint
 	return new Uint8Array(digest);
 }
 
-// Normalize our friendlier pinning options into the DOM `serverCertificateHashes`.
-async function resolveCertificateHashes(options?: WebTransportProps): Promise<WebTransportHash[] | undefined> {
-	const hashes: WebTransportHash[] = [];
-
-	for (const hash of options?.serverCertificateHashes ?? []) {
-		const value = typeof hash.value === "string" ? Hex.toBytes(hash.value) : hash.value;
-		hashes.push({ algorithm: hash.algorithm ?? "sha-256", value });
-	}
-
-	if (options?.serverCertificate !== undefined) {
-		hashes.push({ algorithm: "sha-256", value: await certificateHash(options.serverCertificate) });
-	}
-
-	return hashes.length > 0 ? hashes : undefined;
-}
-
 // Close every transport the race opened other than `winner`.
 function closeLosers(contenders: Promise<WebTransport | Qmux | undefined>[], winner: unknown): void {
 	for (const contender of contenders) {
@@ -855,16 +814,20 @@ function closeLosers(contenders: Promise<WebTransport | Qmux | undefined>[], win
  * A load balancer that still places some new flows on a target that just died sends every
  * packet of such a flow there, and the browser waits seconds before failing the dial. A
  * second dial is a new flow that the balancer places afresh. Neither dial is cut on a timer of
- * its own, only by the attempt's {@link ConnectProps.timeout}: the browser's handshake timer
+ * its own, only by the attempt's `timeout`: the browser's handshake timer
  * tells a silent dial from a slow one, which script cannot, and every dial the browser fails
  * or abandons counts against its WebTransport throttle. A first dial that fails outright is
- * not hedged; that is left to the caller's retry.
+ * not hedged; that is left to the caller's retry. While the page is hidden or
+ * `navigator.onLine` is `false`, the hedge waits until the page is visible and online (unless
+ * the first dial settles or is cancelled first) so background/offline outages do not double
+ * failed handshakes against that throttle.
  */
 async function hedgeWebTransport(
 	url: URL,
 	cancel: Promise<void>,
 	alpns: string[],
 	options?: WebTransportProps,
+	signal?: AbortSignal,
 ): Promise<WebTransport | undefined> {
 	// Resolve pins (and fetch an http:// fingerprint) once, before the hedge delay starts, so a slow
 	// fingerprint fetch can't start a second dial and both dials share the one fetch.
@@ -878,7 +841,7 @@ async function hedgeWebTransport(
 		() => false,
 		(err: unknown) => err instanceof Elapsed,
 	);
-	if (!hedge) return first;
+	if (!hedge || !(await waitForHedgeWindow(first, cancel)) || signal?.aborted) return first;
 	console.debug(show(parse(url)), `WebTransport not open after ${WEBTRANSPORT_HEDGE}; dialing a second`);
 
 	const dials = [first, dialWebTransport(target, cancel)];
@@ -890,6 +853,43 @@ async function hedgeWebTransport(
 		// Both failed. Report the first dial's reason, as when there is no hedge, so `no transport
 		// connected` keeps one reason per transport; a browser words every handshake failure alike.
 		throw (err as AggregateError).errors[0];
+	}
+}
+
+/**
+ * Wait until hedging is allowed (visible and not offline), or until `first` settles or `cancel`
+ * fires first. Cleans up browser event listeners before returning.
+ */
+async function waitForHedgeWindow(first: Promise<WebTransport | undefined>, cancel: Promise<void>): Promise<boolean> {
+	if (!hiddenOrOffline()) return true;
+	const doc = globalThis.document;
+	const win = globalThis.window;
+	const listenDoc = typeof doc?.addEventListener === "function";
+	const listenWin = typeof win?.addEventListener === "function";
+	if (!listenDoc && !listenWin) return false;
+
+	const listening = new AbortController();
+	try {
+		return await new Promise<boolean>((resolve) => {
+			let settled = false;
+			const finish = (value: boolean) => {
+				if (settled) return;
+				settled = true;
+				resolve(value);
+			};
+			const onEvent = () => {
+				if (!hiddenOrOffline()) finish(true);
+			};
+			if (listenDoc) doc.addEventListener("visibilitychange", onEvent, { signal: listening.signal });
+			if (listenWin) win.addEventListener("online", onEvent, { signal: listening.signal });
+			void first.then(
+				() => finish(false),
+				() => finish(false),
+			);
+			void cancel.then(() => finish(false));
+		});
+	} finally {
+		listening.abort();
 	}
 }
 
@@ -924,7 +924,13 @@ async function resolveWebTransport(
 
 	// Accumulate caller-provided pins first, then append anything we fetch below,
 	// so a fetched fingerprint never clobbers hashes passed in via options.
-	const hashes = (await resolveCertificateHashes(options)) ?? [];
+	const hashes: WebTransportHash[] = (options?.serverCertificateHashes ?? []).map((hash) => ({
+		algorithm: "sha-256",
+		value: typeof hash.value === "string" ? Hex.toBytes(hash.value) : hash.value,
+	}));
+	if (options?.serverCertificate !== undefined) {
+		hashes.push({ algorithm: "sha-256", value: await certificateHash(options.serverCertificate) });
+	}
 
 	// Only perform certificate fetch and URL rewrite when polyfill is not needed
 	// This is needed because WebTransport is a butt to work with in local development.
@@ -1020,7 +1026,6 @@ async function fetchFingerprint(url: URL, cancel: Promise<void>): Promise<Uint8A
 	}
 }
 
-// TODO accept arguments to control the port/path used.
 /**
  * Dial the WebSocket fallback after `delay`, and if a dial has not opened within
  * {@link WEBSOCKET_REDIAL}, close it and dial again, doubling the wait each time.
@@ -1029,7 +1034,7 @@ async function fetchFingerprint(url: URL, cancel: Promise<void>): Promise<Uint8A
  * so a second dial alongside a silent one only queues behind it, and a TCP connect whose SYNs
  * go unanswered waits for the OS's connect timeout. Closing the silent dial lets the next one
  * start, on a new connection that a load balancer places afresh. The doubling lets a
- * slow but working path through, and {@link ConnectProps.timeout} bounds the whole attempt. A
+ * slow but working path through, and `timeout` bounds the whole attempt. A
  * dial that fails outright is not redialed.
  */
 async function connectWebSocket(
@@ -1038,16 +1043,12 @@ async function connectWebSocket(
 	cancel: Promise<void>,
 	options: QmuxOptions,
 ): Promise<Qmux | undefined> {
-	const active = await race([cancel, sleep(delay).then(() => true)]);
-	if (!active) return undefined;
+	// Fetch and evaluate the fallback chunk during QUIC's head start.
+	const ready = await race([cancel, Promise.all([import("@moq/qmux"), sleep(delay)])]);
+	if (!ready) return undefined;
+	const [{ Session }] = ready;
 
-	// qmux loads only once the fallback dials, so a session WebTransport wins within its head
-	// start never downloads it.
-	const qmux = await race([cancel, import("@moq/qmux")]);
-	if (!qmux) return undefined;
-	const { Session } = qmux;
-
-	for (let wait = WEBSOCKET_REDIAL; ; wait = wait.mul(2)) {
+	for (let wait = WEBSOCKET_REDIAL; ; wait = wait.mul(2).min(DEFAULT_TIMEOUT)) {
 		const quic = new Session(url, options);
 
 		// Wait for the WebSocket to connect, for the cancel promise to resolve, or for the

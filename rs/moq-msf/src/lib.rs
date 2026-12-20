@@ -27,6 +27,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_with::DurationMilliSecondsWithFrac;
 
+/// Test support for the `fuzz/` harness: the target body and its seeds.
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
+
 /// The default track name for the MSF catalog.
 pub const DEFAULT_NAME: &str = "catalog";
 
@@ -93,7 +97,8 @@ pub struct Catalog<E: CatalogExt = ()> {
 /// `serde_json::Map<String, serde_json::Value>`, which keeps them verbatim.
 ///
 /// An extension MUST NOT name a member after one MSF defines (`version`, `generatedAt`,
-/// `isComplete`, `tracks`, `initDataList`); the wire JSON would carry a duplicate key.
+/// `isComplete`, `tracks`, `initDataList`): serializing such a catalog fails rather than
+/// write a duplicate key.
 pub trait CatalogExt: Serialize + serde::de::DeserializeOwned + Default + Clone + Send + Unpin + 'static {}
 
 // Blanket, so a caller writes no impl: naming the trait is only about readable bounds.
@@ -227,6 +232,15 @@ pub struct Track {
 	/// rendition's `delay` from another's.
 	#[serde_as(as = "Option<DurationMilliSecondsWithFrac>")]
 	pub delay: Option<Duration>,
+
+	/// The longest any group of this track lasts (draft-ietf-moq-msf-02 §5.2.26).
+	///
+	/// A JSON number of milliseconds from 0 to 2^53 - 1, fractions allowed; `null` reads as absent,
+	/// as for [`jitter`](Self::jitter). Written as whole milliseconds rounded up, so the advertised
+	/// maximum never understates a group.
+	#[serde(rename = "maxGroupDuration")]
+	#[serde_as(as = "Option<MillisCeil>")]
+	pub max_group_duration: Option<Duration>,
 }
 
 impl Catalog<()> {
@@ -266,24 +280,124 @@ impl<E: CatalogExt> FromStr for Catalog<E> {
 				"MSF catalog exceeds {MAX_CATALOG_BYTES} serialized bytes"
 			)));
 		}
+		// A repeated member would otherwise silently resolve to its last copy.
+		serde_json::from_str::<Unique>(s)?;
 		serde_json::from_str(s)
+	}
+}
+
+/// Walks a JSON document refusing any object that repeats a member name.
+struct Unique;
+
+impl<'de> Deserialize<'de> for Unique {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Visitor;
+
+		impl<'de> serde::de::Visitor<'de> for Visitor {
+			type Value = Unique;
+
+			fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+				f.write_str("any JSON value")
+			}
+
+			fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_f64<E>(self, _: f64) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_unit<E>(self) -> Result<Unique, E> {
+				Ok(Unique)
+			}
+
+			fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+				while seq.next_element::<Unique>()?.is_some() {}
+				Ok(Unique)
+			}
+
+			fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+				let mut names = std::collections::HashSet::new();
+				while let Some(name) = map.next_key::<String>()? {
+					if names.contains(&name) {
+						return Err(serde::de::Error::custom(format!("duplicate member `{name}`")));
+					}
+					map.next_value::<Unique>()?;
+					names.insert(name);
+				}
+				Ok(Unique)
+			}
+		}
+
+		deserializer.deserialize_any(Visitor)
+	}
+}
+
+/// The largest integer a JSON number carries exactly, and so the largest `maxGroupDuration`.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// A [`serde_with`] adapter for `maxGroupDuration`: milliseconds, read as any number from 0 to
+/// [`MAX_SAFE_INTEGER`] and written as whole milliseconds rounded up.
+struct MillisCeil;
+
+impl serde_with::SerializeAs<Duration> for MillisCeil {
+	fn serialize_as<S: serde::Serializer>(source: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+		let millis = u64::try_from(source.as_nanos().div_ceil(1_000_000))
+			.ok()
+			.filter(|millis| *millis <= MAX_SAFE_INTEGER)
+			.ok_or_else(|| serde::ser::Error::custom("maxGroupDuration exceeds 2^53 - 1 milliseconds"))?;
+		serializer.serialize_u64(millis)
+	}
+}
+
+impl<'de> serde_with::DeserializeAs<'de, Duration> for MillisCeil {
+	fn deserialize_as<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+		let millis = f64::deserialize(deserializer)?;
+		// `MAX_SAFE_INTEGER` converts to f64 exactly.
+		if !(0.0..=MAX_SAFE_INTEGER as f64).contains(&millis) {
+			return Err(serde::de::Error::custom(format!(
+				"maxGroupDuration {millis} is outside 0 to 2^53 - 1 milliseconds"
+			)));
+		}
+		// Round a fraction up to the nanosecond, so the maximum is never understated.
+		let whole = millis.trunc();
+		let nanos = ((millis - whole) * 1_000_000.0).ceil() as u64;
+		Ok(Duration::from_millis(whole as u64) + Duration::from_nanos(nanos))
 	}
 }
 
 /// The newest MSF draft string this crate emits.
 const CURRENT_VERSION: &str = "draft-01";
 
-/// The extension's first member that collides with one MSF defines, if any.
+/// Write the extension's members flat, refusing one named after a member MSF defines.
 ///
-/// Serializes the extension to inspect its member names, so it is only called under
-/// `debug_assertions`.
-#[cfg(debug_assertions)]
-fn colliding_member<E: CatalogExt>(ext: &E) -> Option<String> {
-	match serde_json::to_value(ext) {
-		Ok(serde_json::Value::Object(members)) => members.into_iter().map(|(name, _)| name).find(|n| reserved_root(n)),
-		// Not an object (the `()` no-extension case) or unserializable: nothing to collide.
-		_ => None,
+/// serde writes the duplicate key without complaint and a reader keeps whichever came last, so
+/// this is the only place a colliding extension is caught. Inspected as a `Value` but written
+/// from `ext` itself, which keeps its member order.
+fn serialize_ext<E: Serialize, S: serde::Serializer>(ext: &E, serializer: S) -> Result<S::Ok, S::Error> {
+	use serde::ser::Error;
+
+	if let serde_json::Value::Object(members) = serde_json::to_value(ext).map_err(S::Error::custom)?
+		&& let Some(name) = members.keys().find(|name| reserved_root(name))
+	{
+		return Err(S::Error::custom(format!(
+			"MSF catalog extension member {name:?} collides with a reserved root member"
+		)));
 	}
+	ext.serialize(serializer)
 }
 
 /// Whether `name` is a root member MSF itself defines, which an extension MUST NOT reuse.
@@ -302,16 +416,6 @@ pub fn reserved_root(name: &str) -> bool {
 impl<E: CatalogExt> Serialize for Catalog<E> {
 	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
 		use std::collections::HashMap;
-
-		// An extension member named after one MSF defines emits a duplicate JSON key, which serde
-		// writes without complaint and a reader resolves by keeping the last. A typed extension
-		// fixes its member names at compile time, so this is a bug in the extension rather than
-		// something a peer can trigger: check it where it costs nothing to ship. A `cfg` block
-		// rather than `debug_assert!`, whose arguments a release build still compiles.
-		#[cfg(debug_assertions)]
-		if let Some(name) = colliding_member(&self.ext) {
-			panic!("MSF catalog extension member {name:?} collides with a reserved root member");
-		}
 
 		// Hoist inline init payloads into a shared, deduplicated initDataList and
 		// point each track at its entry via initRef. That's the draft-01 wire
@@ -466,7 +570,7 @@ struct Wire<E> {
 	init_data_list: Option<Vec<InitData>>,
 
 	/// The extension's own root members, written flat alongside the ones above.
-	#[serde(flatten)]
+	#[serde(flatten, serialize_with = "serialize_ext")]
 	ext: E,
 }
 
@@ -578,6 +682,7 @@ impl Track {
 			max_obj_sap_starting_type: None,
 			jitter: None,
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 }
@@ -729,6 +834,21 @@ mod test {
 		let error = serde_json::from_value::<Catalog<()>>(value).expect_err("Value parser must reject catalog");
 		assert_eq!(error.classify(), serde_json::error::Category::Data);
 		assert!(error.to_string().contains(expected), "unexpected Value error: {error}");
+	}
+
+	#[test]
+	fn a_repeated_member_is_refused() {
+		for json in [
+			r#"{"version":"draft-01","version":"draft-01","tracks":[]}"#,
+			r#"{"version":"draft-01","tracks":[{"name":"v","packaging":"loc","name":"w"}]}"#,
+			r#"{"version":"draft-01","tracks":[],"x":{"a":[{"b":1,"b":2}]}}"#,
+		] {
+			let error = Catalog::<()>::from_str(json).expect_err(json);
+			assert_eq!(error.classify(), serde_json::error::Category::Data, "{json}");
+			assert!(error.to_string().contains("duplicate member"), "{json}: {error}");
+		}
+		Catalog::<()>::from_str(r#"{"version":"draft-01","tracks":[{"name":"v","packaging":"loc"}],"x":{"a":1}}"#)
+			.unwrap();
 	}
 
 	#[test]
@@ -889,6 +1009,7 @@ mod test {
 			max_obj_sap_starting_type: None,
 			jitter: None,
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 
@@ -922,6 +1043,7 @@ mod test {
 			max_obj_sap_starting_type: None,
 			jitter: None,
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 
@@ -955,6 +1077,7 @@ mod test {
 			max_obj_sap_starting_type: Some(2),
 			jitter: Some(Duration::from_millis(15)),
 			delay: None,
+			max_group_duration: None,
 		}
 	}
 
@@ -1150,6 +1273,72 @@ mod test {
 
 		let value: serde_json::Value = serde_json::from_str(&json).unwrap();
 		assert_eq!(value["tracks"][0]["delay"].as_f64(), Some(200.0));
+	}
+
+	/// Parse a one-track catalog whose track carries `maxGroupDuration` as `value`.
+	fn parse_max_group_duration(value: &str) -> Result<Catalog, serde_json::Error> {
+		Catalog::from_str(&format!(
+			r#"{{"version":"draft-01","tracks":[{{"name":"v","packaging":"loc","codec":"avc1.640028","maxGroupDuration":{value}}}]}}"#
+		))
+	}
+
+	#[test]
+	fn max_group_duration_roundtrips() {
+		let mut track = track_with_sap_and_jitter();
+		track.max_group_duration = Some(Duration::from_millis(2000));
+		let json = Catalog::new(vec![track]).to_json().unwrap();
+		let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+		assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2000));
+		let parsed = Catalog::<()>::from_str(&json).unwrap();
+		assert_eq!(parsed.tracks[0].max_group_duration, Some(Duration::from_millis(2000)));
+
+		// Absent stays absent.
+		let json = Catalog::new(vec![track_with_sap_and_jitter()]).to_json().unwrap();
+		assert!(!json.contains("maxGroupDuration"));
+	}
+
+	#[test]
+	fn max_group_duration_rounds_up() {
+		let mut track = track_with_sap_and_jitter();
+		track.max_group_duration = Some(Duration::from_micros(2_000_001));
+		let value: serde_json::Value = serde_json::to_value(Catalog::new(vec![track])).unwrap();
+		assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2001));
+
+		// A fraction reads to the nanosecond above it, and writes back as the millisecond above it.
+		let catalog = parse_max_group_duration("2000.0000001").unwrap();
+		assert_eq!(
+			catalog.tracks[0].max_group_duration,
+			Some(Duration::from_millis(2000) + Duration::from_nanos(1))
+		);
+		let value: serde_json::Value = serde_json::to_value(&catalog).unwrap();
+		assert_eq!(value["tracks"][0]["maxGroupDuration"].as_u64(), Some(2001));
+	}
+
+	#[test]
+	fn max_group_duration_bounds() {
+		for (value, expected) in [
+			("0", Duration::ZERO),
+			("0.0", Duration::ZERO),
+			("1500", Duration::from_millis(1500)),
+			("9007199254740991", Duration::from_millis(MAX_SAFE_INTEGER)),
+		] {
+			let catalog = parse_max_group_duration(value).expect(value);
+			assert_eq!(catalog.tracks[0].max_group_duration, Some(expected), "{value}");
+		}
+
+		for value in ["-1", "-0.5", "9007199254740992", "1e300", r#""2000""#, "[2000]"] {
+			parse_max_group_duration(value).expect_err(value);
+		}
+
+		// `null` is absent, as for `jitter`, and is written back as an omission.
+		let catalog = parse_max_group_duration("null").unwrap();
+		assert_eq!(catalog.tracks[0].max_group_duration, None);
+		assert!(!catalog.to_json().unwrap().contains("maxGroupDuration"));
+
+		// Writing refuses what a reader would refuse.
+		let mut track = track_with_sap_and_jitter();
+		track.max_group_duration = Some(Duration::from_millis(MAX_SAFE_INTEGER + 1));
+		Catalog::new(vec![track]).to_json().expect_err("past 2^53 - 1 ms");
 	}
 
 	#[test]
@@ -1519,17 +1708,25 @@ mod test {
 		assert_eq!(parsed.tracks.len(), 1);
 	}
 
-	/// A typed extension whose member name collides with one MSF defines trips the debug
-	/// assertion: nothing else catches it, since serde writes the duplicate key happily.
+	/// A typed or runtime extension whose member name collides with one MSF defines fails to
+	/// serialize in every build: serde would otherwise write the duplicate key happily.
 	#[test]
-	#[should_panic(expected = "collides with a reserved root member")]
-	fn colliding_typed_extension_trips_the_debug_assertion() {
+	fn colliding_extension_fails_to_serialize() {
 		#[derive(Serialize, Deserialize, Clone, Default)]
 		struct BadExt {
 			tracks: Vec<String>,
 		}
 
-		let _ = Catalog::with_ext(Vec::new(), BadExt::default()).to_json();
+		let err = Catalog::with_ext(Vec::new(), BadExt::default()).to_json().unwrap_err();
+		assert!(
+			err.to_string().contains("collides with a reserved root member"),
+			"{err}"
+		);
+
+		let mut map = serde_json::Map::new();
+		map.insert("generatedAt".into(), serde_json::json!(1));
+		let err = Catalog::with_ext(Vec::new(), map).to_json().unwrap_err();
+		assert!(err.to_string().contains("\"generatedAt\""), "{err}");
 	}
 
 	/// Root members the extension does not model are dropped, exactly as the hang catalog
@@ -1567,8 +1764,7 @@ mod test {
 		type Extra = serde_json::Map<String, serde_json::Value>;
 		let raw = include_str!("../fixtures/catalog-names.json");
 		let mut expected: Extra = serde_json::from_str(raw).unwrap();
-		expected.remove("version");
-		expected.remove("tracks");
+		expected.retain(|k, _| k != "version" && k != "tracks");
 		let catalog = Catalog::<Extra>::from_str(raw).unwrap();
 		assert_eq!(catalog.ext, expected);
 		let wire: serde_json::Value = serde_json::from_str(&catalog.to_json().unwrap()).unwrap();

@@ -8,7 +8,7 @@ After=carla-sim.service
 Type=simple
 Environment=CARLA_REPO=@CARLA_REPO@
 # MOQ_URL lives here, so a JWT in it stays off the command line.
-EnvironmentFile=%E/moq/carla.env
+EnvironmentFile=@ENV_FILE@
 # After= only orders the container's *start*; the simulator answers RPC seconds
 # to a minute later. Without this gate the worker spends a 30s client timeout
 # and a restart backoff on every cold boot. It also covers the one-time 8.6 GB

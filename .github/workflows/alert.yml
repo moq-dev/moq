@@ -1,9 +1,8 @@
 name: Alert
 
-# Posts cron, release, and deployment failures to the Discord #alerts channel,
-# and files each failed publishing run as a GitHub issue.
-# PRs and branch validation stay on GitHub; the landing gate runs on the
-# maintainer's host.
+# Posts cron, release, deployment, and post-land main check failures (Action
+# smoke, NVIDIA) to the Discord #alerts channel, and files each failed
+# publishing run as a GitHub issue. Ordinary PR and queue CI stays on GitHub.
 #
 # Needs a DISCORD_WEBHOOK secret in the `alert` Environment (Discord: Channel >
 # Integrations > Webhooks). Nothing else reads it.
@@ -15,9 +14,10 @@ on:
     # workflows only, avoiding a skipped Alert run on every CI completion.
     # `just gh check` enforces coverage and the exclusions in alert.sh.
     workflows:
+      - Action smoke
       - apt-repo
       - Cache
-      - Central check
+      - Cache warm
       - Docker
       - GStreamer CI image
       - Instructions
@@ -28,11 +28,13 @@ on:
       - moq-relay
       - moq.sh
       - Nightly
+      - Nightly signal
+      - NVIDIA
+      - Shipping sizes
+      - Weekly
       - release-brew
       - Release C
       - Release Cpp
-      - Release Dart
-      - Release Dart FFI
       - Release FFI
       - Release Go
       - Release Go FFI
@@ -61,12 +63,8 @@ permissions:
 jobs:
   alert:
     name: Alert
-    # `cancelled` is excluded: concurrency groups cancel in-flight runs as a
-    # matter of course, and paging on that would be pure noise. The exception is
-    # the package-repo and maven.moq.dev publishers, whose `queue: max` never
-    # cancels a run: one cancelled there is a dropped publish (a full queue or a
-    # person), which must not pass silently. A tag's Kotlin publish runs inside
-    # Release FFI, which still cancels its branch runs (quest/m3/ffi-tag-queue.md).
+    # A cancelled Release FFI tag or queued publisher means a dropped release.
+    # Superseded dry runs report under Nightly, where cancellation is normal.
     #
     # Note the chained cases (a release tag -> release-brew -> here) sit at the
     # third and final level workflow_run supports; a fourth would never fire.
@@ -76,11 +74,13 @@ jobs:
       (github.event.workflow_run.conclusion == 'failure' ||
       github.event.workflow_run.conclusion == 'timed_out' ||
       (github.event.workflow_run.conclusion == 'cancelled' &&
-      contains(fromJSON('["apt-repo", "Release Kotlin FFI", "Release Kotlin lib", "release-brew", "rpm-repo"]'), github.event.workflow_run.name))) &&
+      (github.event.workflow_run.name != 'Release Swift Lib' || github.event.workflow_run.event != 'workflow_dispatch') &&
+      contains(fromJSON('["apt-repo", "Release FFI", "Release Go", "Release Swift Lib", "Release Kotlin FFI", "Release Kotlin lib", "release-brew", "rpm-repo"]'), github.event.workflow_run.name))) &&
       github.event.workflow_run.event != 'pull_request' &&
       github.event.workflow_run.event != 'pull_request_target' &&
+      !(github.event.workflow_run.name == 'Shipping sizes' && github.event.workflow_run.event == 'workflow_dispatch') &&
       (github.event.workflow_run.event == 'schedule' ||
-      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
+      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Nightly signal", "Weekly", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
     runs-on: ubuntu-latest
     # The webhook lives in the `alert` Environment, which admits only `main`,
     # where workflow_run runs. It is not a release credential, so it stays out
@@ -120,7 +120,7 @@ jobs:
       # Runs even when Discord rejects the post, so a dead webhook can't also
       # drop the issue.
       - name: File an issue
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' && github.event.workflow_run.name != 'NVIDIA' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NAME: ${{ github.event.workflow_run.name }}

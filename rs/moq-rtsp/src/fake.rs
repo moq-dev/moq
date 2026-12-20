@@ -106,8 +106,8 @@ impl Media {
 
 /// A listener serving one scripted presentation on an ephemeral loopback port.
 pub struct Server {
-	listener: TcpListener,
-	media: Vec<Media>,
+	pub(crate) listener: TcpListener,
+	pub(crate) media: Vec<Media>,
 	url: url::Url,
 	/// The `Authorization` header every request must carry, if any.
 	auth: Option<String>,
@@ -151,6 +151,10 @@ impl Server {
 	/// Accept the next session and answer it through PLAY, starting each track's RTP clock at
 	/// `rtptime`.
 	pub async fn accept(&self, rtptime: u32) -> Session {
+		self.negotiate(rtptime).await.expect("a request before PLAY")
+	}
+
+	pub(crate) async fn negotiate(&self, rtptime: u32) -> Option<Session> {
 		let (socket, _) = self.listener.accept().await.expect("accept");
 		// Each write reaches the client before it returns, rather than waiting on an ACK, so a
 		// test can order its writes against the clock.
@@ -161,7 +165,7 @@ impl Server {
 		let mut channels = vec![None; self.media.len()];
 
 		loop {
-			let request = read_request(&mut read).await.expect("a request before PLAY");
+			let request = read_request(&mut read).await?;
 			let mut headers = vec![format!("CSeq: {}", request.header("cseq").unwrap_or("0"))];
 			if self.forbidden {
 				respond(&write, "403 Forbidden", &headers, "").await;
@@ -225,24 +229,37 @@ impl Server {
 
 		// Answer keepalives and the TEARDOWN until the client hangs up.
 		let responder = write.clone();
+		#[cfg(test)]
+		let (torn_down, teardown) = tokio::sync::oneshot::channel();
 		tokio::spawn(async move {
 			while let Some(request) = read_request(&mut read).await {
 				let cseq = format!("CSeq: {}", request.header("cseq").unwrap_or("0"));
 				respond(&responder, "200 OK", &[cseq, "Session: 12345678".into()], "").await;
+				#[cfg(test)]
+				if request.method == "TEARDOWN" {
+					// Observe the client closing the TCP connection after the reply.
+					assert!(read_request(&mut read).await.is_none());
+					let _ = torn_down.send(());
+					break;
+				}
 			}
 		});
 
-		Session {
+		Some(Session {
+			#[cfg(test)]
+			teardown,
 			write,
 			media: self.media.clone(),
 			channels,
 			seq: vec![0; self.media.len()],
-		}
+		})
 	}
 }
 
 /// A playing session: the test writes its RTP.
 pub struct Session {
+	#[cfg(test)]
+	pub(crate) teardown: tokio::sync::oneshot::Receiver<()>,
 	write: Arc<Mutex<OwnedWriteHalf>>,
 	media: Vec<Media>,
 	channels: Vec<Option<u8>>,
@@ -266,7 +283,14 @@ impl Session {
 		self.rtp(track, rtptime, true, &payload).await;
 	}
 
-	async fn rtp(&mut self, track: usize, rtptime: u32, marker: bool, payload: &[u8]) {
+	/// Whether the client set `track` up, which a session sends on only then.
+	#[cfg(any(test, feature = "_fuzz"))]
+	pub(crate) fn set_up(&self, track: usize) -> bool {
+		self.channels[track].is_some()
+	}
+
+	/// Send one RTP packet on `track`, the last of its access unit if `marker`.
+	pub(crate) async fn rtp(&mut self, track: usize, rtptime: u32, marker: bool, payload: &[u8]) {
 		let channel = self.channels[track].expect("track was set up");
 		let pt = self.media[track].payload_type(track);
 		let mut packet = vec![0x80, pt | if marker { 0x80 } else { 0 }];

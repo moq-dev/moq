@@ -9,8 +9,8 @@ import { Manual } from "@moq/clock/test";
 const at = (ms: number) => Instant.ZERO.saturatingAdd(Duration.millis(ms));
 
 import { Signal } from "@moq/signals";
-import { target } from "./audio/latency.ts";
-import { type Delay, type Span, Sync } from "./sync.ts";
+import { playoutDelay, target } from "./audio/latency.ts";
+import { type Delay, type Span, Sync, type TrackDelay } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
 describe("delay and lookahead", () => {
@@ -64,12 +64,18 @@ describe("delay and lookahead", () => {
 	});
 
 	it("holds nothing when instant, whatever the lookahead says", async () => {
-		const sync = new Sync({ delay: "instant", lookahead: Duration.millis(30_000) });
+		const delay = new Signal<Delay>("instant");
+		const sync = new Sync({ delay, lookahead: Duration.millis(30_000) });
+		const video = sync.track({ target: new Signal(Duration.millis(100)) });
 		await waitFor(sync.out.instant, (value) => value === true);
 		expect(sync.out.instant.peek()).toBe(true);
 		expect(sync.out.buffered.peek()).toBe(false);
 		expect(sync.out.delay.peek()).toEqual(Duration.millis(0));
 		expect(sync.out.maxDelay.peek()).toEqual(Duration.millis(0));
+		delay.set(Duration.millis(250));
+		await yieldNow();
+		expect(sync.out.delay.peek()).toEqual(Duration.millis(250));
+		video.close();
 		sync.close();
 	});
 });
@@ -161,6 +167,166 @@ describe("wait", () => {
 	});
 	afterEach(() => installed.close());
 	const nowMs = () => now().since(Instant.ZERO).asMillis();
+
+	it("DVR starts at the earlier opening and ignores bursts far ahead of playback", async () => {
+		const sync = new Sync({ mode: "dvr" });
+		const target = new Signal(Duration.millis(50));
+		const video = sync.track({ target, startup: new Signal({ start: Duration.secs(4), end: Duration.secs(6) }) });
+		const audio = sync.track({ target, startup: new Signal({ start: Duration.secs(3), end: Duration.secs(5) }) });
+		try {
+			video.received(Duration.secs(4));
+			audio.received(Duration.secs(3));
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(3));
+			video.received(Duration.secs(90));
+			target.set(Duration.secs(2));
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.secs(4));
+			expect(audio.presentable(Duration.secs(4))).toBe(true);
+		} finally {
+			audio.close();
+			video.close();
+			sync.close();
+		}
+	});
+
+	it("a DVR seek restarts the timeline at its target, past the preroll its tracks hold", async () => {
+		const mode = new Signal<"live" | "dvr">("dvr");
+		const sync = new Sync({ mode });
+		const target = new Signal(Duration.millis(50));
+		const span = new Signal({ start: Duration.secs(4), end: Duration.secs(6) });
+		const video = sync.track({ target, startup: span });
+		try {
+			video.received(Duration.secs(4));
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(4));
+
+			// The group holding the target opens a second before it.
+			const before = sync.origin.peek();
+			sync.seek(Duration.secs(11));
+			expect(sync.now()).toBeUndefined();
+			expect(sync.out.timestamp.peek()).toBeUndefined();
+			span.set({ start: Duration.secs(10), end: Duration.secs(12) });
+			video.received(Duration.secs(10));
+			await clock.advance(Duration.ZERO);
+			expect(sync.now()).toEqual(Duration.secs(11));
+			await clock.advance(Duration.secs(1));
+			expect(sync.now()).toEqual(Duration.secs(12));
+
+			// Seeking to the same time again still starts over.
+			sync.seek(Duration.secs(11));
+			expect(sync.origin.peek()).toEqual({ start: Duration.secs(11), id: before.id + 2 });
+
+			// Live has no origin: switching back to DVR opens at the oldest retained media again.
+			mode.set("live");
+			await clock.advance(Duration.ZERO);
+			expect(() => sync.seek(Duration.secs(1))).toThrow();
+			mode.set("dvr");
+			await clock.advance(Duration.ZERO);
+			expect(sync.origin.peek().start).toEqual(Duration.ZERO);
+		} finally {
+			video.close();
+			sync.close();
+		}
+	});
+
+	it("continues a rise from the current presentation position and snaps at timeline and mode boundaries", async () => {
+		const delay = new Signal<Delay>("auto");
+		const sync = new Sync({ delay });
+		const target = new Signal(Duration.millis(33));
+		const video = sync.track({ target });
+		const depth = () => nowMs() - (sync.now()?.asMillis() ?? 0);
+		try {
+			video.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(33);
+			// A cold Bluetooth join, followed by a smaller packet duration than first estimated.
+			target.set(Duration.millis(260));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(43);
+			target.set(Duration.millis(259.999));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(53);
+			delay.set(Duration.millis(150));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(150);
+			target.set(Duration.millis(180));
+			delay.set("auto");
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(180);
+			target.set(Duration.millis(210));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(190);
+			sync.reset();
+			video.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(210);
+			target.set(Duration.millis(900));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(900);
+			target.set(Duration.millis(33));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(33);
+		} finally {
+			sync.close();
+		}
+	});
+
+	it("keeps cold output refinements smooth, then follows established audio even under a deeper video estimate", async () => {
+		const sync = new Sync({ delay: "auto", stretch: Duration.ZERO });
+		const target = new Signal<TrackDelay | undefined>(undefined);
+		let sounding = false;
+		const audio = sync.track({ target, sounding: () => sounding });
+		const video = sync.track({ target: new Signal(Duration.millis(100)) });
+		const depth = () => nowMs() - (sync.now()?.asMillis() ?? 0);
+		try {
+			video.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			const extra = Duration.millis(250);
+			target.set({ network: Duration.millis(40), extra });
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(110);
+			sounding = true;
+			target.set({ network: Duration.millis(50), extra });
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(120);
+			await clock.advance(Duration.secs(2));
+			target.set({ network: Duration.millis(90), extra });
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(340);
+			expect(sync.now()?.asMillis()).toBe(sync.position());
+			// Catalog changes are uncompensated, even when the network target is unchanged.
+			target.set({ network: Duration.millis(90), extra: Duration.millis(450) });
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(540);
+		} finally {
+			video.close();
+			audio.close();
+			sync.close();
+		}
+	});
+
+	it("takes the speaker step immediately and eases only the rise the buffered ring can stretch", async () => {
+		const sync = new Sync({ lookahead: Duration.millis(400) });
+		const target = new Signal(playoutDelay({ measured: Duration.millis(50) }));
+		const audio = sync.track({ target, sounding: () => true });
+		try {
+			audio.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			const output = Duration.millis(250);
+			target.set(playoutDelay({ measured: Duration.millis(350), output }));
+			await clock.advance(Duration.millis(100));
+			// The speaker shifted 250 ms and 90% playback absorbed 10 ms of the 300 ms rise.
+			expect(nowMs() - (sync.now()?.asMillis() ?? 0)).toBe(310);
+			target.set(playoutDelay({ measured: Duration.millis(480), output }));
+			await clock.advance(Duration.ZERO);
+			// A further 130 ms puts the outstanding 420 ms beyond the ring's 400 ms.
+			expect(sync.now()?.asMillis()).toBe(sync.position());
+		} finally {
+			audio.close();
+			sync.close();
+		}
+	});
 
 	it("presents at once when constructed instant, before effects flush", async () => {
 		const sync = new Sync({ delay: "instant" });
@@ -310,22 +476,27 @@ describe("skip floor", () => {
 	});
 	afterEach(() => installed.close());
 
-	it("a skip passes over only frames behind the playhead it jumped to", async () => {
+	it("a skip passes over only frames behind the playhead it jumped to, ignoring small jitter nudges", async () => {
 		const sync = new Sync({ delay: Duration.millis(100) });
+		const audio = sync.track({ target: new Signal<Duration | undefined>(undefined) });
 		const video = sync.track({ target: new Signal<Duration | undefined>(undefined) });
 		await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(100)));
 		video.received(Duration.millis(1000), at(5000));
 		expect(video.presentable(Duration.millis(0))).toBe(true);
 
-		// A startup burst with no lookahead: audio 50ms newer skips the playhead to 950ms.
-		video.received(Duration.millis(1050), at(5000));
+		// A small nudge within the delay buffer (e.g. audio arriving 50ms earlier than video)
+		// tightens the reference without raising the skip floor, so slightly late video still paints.
+		audio.received(Duration.millis(1050), at(5000));
 		expect(video.presentable(Duration.millis(1000))).toBe(true);
-		expect(video.presentable(Duration.millis(949))).toBe(false);
+		expect(video.presentable(Duration.millis(949))).toBe(true);
+		expect(await video.wait(Duration.millis(949))).toBe(true);
 
-		// A large skip passes over the earlier frame.
+		// A real skip (> delay) passes over earlier frames.
 		video.received(Duration.millis(10_000), at(5000));
 		expect(video.presentable(Duration.millis(1000))).toBe(false);
 		expect(video.presentable(Duration.millis(9900))).toBe(true);
+		audio.close();
+		video.close();
 		sync.close();
 	});
 
@@ -645,6 +816,25 @@ describe("tracks", () => {
 		sync.close();
 	});
 
+	it("keeps audio in charge until it resets when video follows a delay step within the lookahead", async () => {
+		const sync = new Sync({ delay: Duration.millis(100), lookahead: Duration.millis(1000) });
+		const audio = sync.track({ target: target() });
+		const video = sync.track({ target: target() });
+		await waitFor(sync.out.maxDelay, (value) => value.eq(Duration.millis(1100)));
+
+		// Video leads audio by 500 ms, within the lookahead, so audio still owns the clock.
+		audio.received(Duration.ZERO, at(1000));
+		video.received(Duration.millis(500), at(1000));
+		// A full window of later arrivals shrinks video's lead to 300 ms.
+		video.received(Duration.millis(2300), at(3000));
+		video.received(Duration.millis(4300), at(5000));
+		expect(sync.now()).toEqual(Duration.millis(3900));
+
+		audio.reset();
+		expect(sync.now()).toEqual(Duration.millis(4200));
+		sync.close();
+	});
+
 	it("keeps the playhead where buffered startup put it when the owner leaves", async () => {
 		const sync = new Sync({ delay: Duration.millis(100), lookahead: Duration.millis(1000) });
 		const audioSpan = new Signal<{ start: Duration; end: Duration } | null>(null);
@@ -707,7 +897,8 @@ describe("clock corpus", () => {
 		offsets: number[];
 		reference: number;
 	};
-	type Case = { name: string; delay: number; runs: Run[] };
+	type Target = { network: number; extra: number };
+	type Case = { name: string; delay: number; audio?: Target; video?: Target; runs: Run[] };
 
 	// Shared with moq-mux, so neither implementation is graded against the other.
 	const corpus = join(dirname(fileURLToPath(import.meta.url)), "../../../doc/concept/audio-jitter/clock/corpus.json");
@@ -717,11 +908,16 @@ describe("clock corpus", () => {
 	const ARRIVAL = 5000;
 	const MEDIA = 100_000;
 
-	for (const { name, delay, runs } of cases) {
+	for (const { name, delay, audio, video, runs } of cases) {
 		it(`follows the corpus reference: ${name}`, async () => {
-			const sync = new Sync({ delay: Duration.millis(delay) });
-			const held = () => ({ target: new Signal<Duration | undefined>(undefined) });
-			const tracks = { audio: sync.track(held()), video: sync.track(held()) };
+			const sync = new Sync({ delay: audio || video ? "auto" : Duration.millis(delay) });
+			const held = (target?: Target) =>
+				sync.track({
+					target: new Signal(
+						target && { network: Duration.millis(target.network), extra: Duration.millis(target.extra) },
+					),
+				});
+			const tracks = { audio: held(audio), video: held(video) };
 			await waitFor(sync.out.delay, (value) => value.eq(Duration.millis(delay)));
 			for (const [index, run] of runs.entries()) {
 				for (let i = 0; i < run.frames; i++) {

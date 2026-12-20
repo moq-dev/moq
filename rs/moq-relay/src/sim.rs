@@ -171,7 +171,7 @@ impl Net {
 		let cache = crate::cache::Config {
 			// Past what the pool counts in milliseconds, so it never expires idle groups.
 			duration: Some(Duration::MAX.into()),
-			// No governor either: its timer would keep the mesh from settling.
+			// No governor either: its fallback interval would keep the mesh from settling.
 			headroom: Some(crate::Size::NONE),
 			..Default::default()
 		};

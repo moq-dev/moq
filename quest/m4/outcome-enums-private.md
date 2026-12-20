@@ -33,7 +33,7 @@ Found (re-check each on the head; paths under `rs/` unless noted):
 - moq-mux: `jitter.rs` `Push` (callers only check `Late`; the other cases
   repeat counters); `ts/step.rs` `scan`/`verdict`'s
   `Option<Result<Step, u64>>`, whose `Err` is not an error, and `Reading`
-  (`Option<(Way, Duration)>`).
+  (`Option<(Way, Duration)>`) (if [kodecs-mpegts](/quest/0.22.x/kodecs-mpegts.md) has already moved `ts/step.rs` to `moq-dev/kodecs`, skip it here or file a cleanup there).
 - moq-audio `ring.rs` `read*` -> `Read` (frames read; the other variants
   repeat counters); moq-video capture `pump::Read` (`Frame` and `FrameAt`
   differ only by an optional timestamp).

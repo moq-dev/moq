@@ -270,8 +270,12 @@ class SmokeTest {
         assertNotNull(defaults.timeout)
         assertNull(defaults.quic.congestionControl)
         assertTrue(versions().isNotEmpty())
-        val congestion: CongestionControl = CongestionControl.bbr()
+        val congestion: CongestionControl = CongestionControl.kbr()
         assertEquals(congestion, QuicConfig(congestionControl = congestion).congestionControl)
+        assertEquals(
+            CongestionControl.bbr(),
+            QuicConfig(congestionControl = CongestionControl.bbr()).congestionControl,
+        )
         // Dialing with the reported defaults is the same as dialing with none.
         Client(defaults).close()
     }
@@ -347,6 +351,16 @@ class SmokeTest {
                 assertFailsWith<MoqException> { consumer.subscribeTrack("events", null) }
                 assertFailsWith<MoqException> { broadcast.publishTrack("events", null) }
             }
+        }
+    }
+
+    @Test
+    fun `ending a broadcast completes its fill flow`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            val track = broadcast.publishTrack("events", null)
+            val requests = track.requests()
+            broadcast.end()
+            assertEquals(emptyList(), requests.requestedFills().toList())
         }
     }
 
@@ -1430,6 +1444,7 @@ class SmokeTest {
                             versions = version,
                             tls = ClientTls(insecure = true),
                             once = true,
+                            tokens = listOf("setup"),
                         ),
                     )
                 moq.use {
@@ -1441,9 +1456,29 @@ class SmokeTest {
                     assertNull(everything.expires)
                     assertNull(session.tokens(), "an accepted session presents no tokens")
 
-                    moq.tokens().set(listOf("extra"))
+                    val tokens = moq.tokens()
+                    assertFailsWith<MoqException.Config> { tokens.watch("") }
+                    val setup = tokens.watch("setup")
+                    val extra = tokens.watch("extra")
+                    val late = tokens.watch("extra")
+                    assertIs<TokenVerdictPending>(extra.status().verdict)
+                    assertNull(extra.status().grant)
+                    tokens.set(listOf("setup", "extra"))
                     assertFailsWith<MoqException.Unsupported> { moq.tokens().answered() }
                     assertEquals(everything, moq.grants().grant())
+                    assertIs<TokenVerdictGranted>(setup.status().verdict)
+                    setup.cancel()
+                    assertFailsWith<MoqException.Cancelled> { setup.changed() }
+                    assertEquals(everything, setup.status().grant)
+                    val status = extra.updates().first()
+                    val idle = tokens.watch("idle")
+                    assertIs<TokenVerdictPending>(idle.status().verdict)
+                    moq.session.cancel(0u)
+                    assertFailsWith<MoqException.Closed> { idle.changed() }
+                    assertIs<TokenVerdictRefused>(late.updates().first().verdict)
+                    val denied = assertIs<TokenVerdictRefused>(status.verdict)
+                    assertIs<MoqException.Unsupported>(denied.error)
+                    assertNull(status.grant)
                     session.cancel(0u)
                 }
             }
@@ -1631,6 +1666,8 @@ class SmokeTest {
                                     ),
                             ),
                         )
+                    assertEquals(48_000u, fixed.sampleRate())
+                    assertEquals(1u, fixed.channels())
                     assertEquals(java.time.Duration.ofMillis(80), fixed.delay())
                     val initial = estimated.delay()
 
@@ -1688,7 +1725,7 @@ class SmokeTest {
                         )
                     route.announce()
 
-                    // Seed the track so a subscriber joining below lands on encoded media.
+                    // Exercise an encoder that rested before the decoder subscribed.
                     val rgba = ByteArray(320 * 240 * 4) { 0x80.toByte() }
                     video.cut()
                     for (i in 0 until 10) {

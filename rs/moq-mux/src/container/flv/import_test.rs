@@ -926,7 +926,7 @@ async fn import(chunks: &[Vec<u8>]) -> Imported {
 
 /// A feed an hour into its own timeline publishes its tag timestamps verbatim, and the catalog
 /// clock maps its first frame to the arrival time.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn import_publishes_tag_timestamps_on_an_arrival_clock() {
 	let start_ms = 3_600_000;
 	let import = import(&[session(true, start_ms, 50)]).await;
@@ -949,7 +949,7 @@ async fn import_publishes_tag_timestamps_on_an_arrival_clock() {
 
 /// An encoder restarting its timestamps is a new epoch: the import refuses the rewind rather than
 /// re-anchoring it forward, keeping everything published before it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn import_refuses_a_restart() {
 	let import = import(&[session(true, 5_000, 50), session(false, 0, 50)]).await;
 	let err = import.refused.expect("the restart is refused");
@@ -963,7 +963,7 @@ async fn import_refuses_a_restart() {
 
 /// The catalog is first published at the first frame, carrying the clock that frame anchors,
 /// rather than at the sequence headers on a provisional clock a copy-once reader would keep.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn first_catalog_carries_the_anchored_clock() {
 	let start_ms = 3_600_000;
 	let data = session(true, start_ms, 10);
@@ -993,6 +993,7 @@ async fn first_catalog_carries_the_anchored_clock() {
 #[test]
 #[tracing_test::traced_test]
 fn script_metadata_drops_warn_once() {
+	let _clock = crate::clock::mock();
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 	let mut import = Import::new(broadcast, catalog.reserve());
@@ -1024,6 +1025,7 @@ fn script_metadata_drops_warn_once() {
 
 #[test]
 fn unsupported_codecs_fail_at_the_public_importer_boundary() {
+	let _clock = crate::clock::mock();
 	let mut cases = vec![(super::TAG_VIDEO, vec![0x12, 0]), (super::TAG_AUDIO, vec![0xb0, 0])];
 	for (tag, packets) in [
 		(super::TAG_VIDEO, &[0, 1, 2, 3, 4][..]),
@@ -1070,7 +1072,7 @@ fn unsupported_codecs_fail_at_the_public_importer_boundary() {
 
 /// A restart that cannot shift onto a shared catalog clock, because another source anchored it
 /// behind this one, is a publish failure like a rewind: it refuses all later input.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unmappable_restart_refuses_later_input() {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
@@ -1259,7 +1261,7 @@ fn opus_tag(timestamp: u32) -> Vec<u8> {
 
 /// Dropped packets leave a gap the group's end doesn't extrapolate, so the packet after it keeps
 /// its own timestamp rather than moving past an end estimated from the gap.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_audio_gap_keeps_the_next_timestamp() {
 	for timestamps in [[0, 20, 80, 100, 120, 140], [0, 80, 100, 120, 140, 160]] {
 		let published = audio_published(&opus_tags(&timestamps)).await;
@@ -1270,7 +1272,7 @@ async fn an_audio_gap_keeps_the_next_timestamp() {
 
 /// A tag repeating the previous timestamp adds no time, so it is dropped rather than holding a
 /// group open while the clock stalls.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_repeated_audio_timestamp_is_dropped() {
 	let published = audio_published(&aac_tags(&[0, 20, 20, 20, 40])).await;
 	assert_eq!(published, [0, 20_000, 40_000]);
@@ -1311,7 +1313,7 @@ fn mp3_tags(timestamps: &[u32]) -> Vec<u8> {
 /// A gap before the first spacing never sets where a group ends: MP3 frames state their duration
 /// in their header, AAC packets by their config, and a codec whose packets state none closes its
 /// group at the next tag.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_gap_before_the_first_spacing_keeps_the_next_timestamp() {
 	let published = audio_published(&mp3_tags(&[0, 72, 96, 120])).await;
 	assert_eq!(published, [0, 72_000, 96_000, 120_000]);
@@ -1350,7 +1352,7 @@ async fn groups_of(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(
 
 /// A group holding a packet whose duration is unknown declares no end, so a gap after it isn't
 /// declared as audio. One whose packets state theirs ends where they do, at the end of input too.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn groups_end_only_where_their_audio_is_known_to() {
 	let groups = audio_groups(&aac_tags_with(&ASC_BSAC, &[0, 85, 128])).await;
 	assert_eq!(groups, [(0, None), (128_000, None)]);
@@ -1362,7 +1364,7 @@ async fn groups_end_only_where_their_audio_is_known_to() {
 
 /// HE-AAC signaling 960-sample core frames plays 40 ms a packet, so a group closing before the
 /// next tag ends where that tag lands.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn he_aac_honors_its_frame_length() {
 	let published = audio_published(&aac_tags_with(&ASC_HE_960, &[0, 40, 80, 120, 160])).await;
 	assert_eq!(published, [0, 40_000, 80_000, 120_000, 160_000]);
@@ -1370,7 +1372,7 @@ async fn he_aac_honors_its_frame_length() {
 
 /// A group full of Opus packets, whose durations count 48 kHz samples against FLV's ms clock,
 /// closes with the packet that fills it rather than waiting for the next tag.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_full_opus_group_closes_at_once() {
 	use futures::FutureExt;
 
@@ -1398,7 +1400,7 @@ async fn a_full_opus_group_closes_at_once() {
 
 /// AAC frames whose ms timestamps truncate their 21.333 ms spacing keep them, so a group closing
 /// before the next tag never ends past where that tag lands.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn aac_keeps_its_millisecond_timestamps() {
 	let timestamps = [0, 21, 42, 64, 85, 106, 128];
 	let published = audio_published(&aac_tags_with(&ASC_48K, &timestamps)).await;
@@ -1408,7 +1410,7 @@ async fn aac_keeps_its_millisecond_timestamps() {
 
 /// An AAC import into a microsecond CMAF track publishes, though no whole count of microseconds
 /// holds a packet's 1024/48000 s.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn aac_imports_to_a_microsecond_cmaf_track() {
 	let mut config = hang::catalog::AudioConfig::new(AudioCodec::AAC(hang::catalog::AAC { profile: 2 }), 48_000, 2);
 	config.description = Some(bytes::Bytes::copy_from_slice(&ASC_48K));
@@ -1435,5 +1437,88 @@ async fn aac_imports_to_a_microsecond_cmaf_track() {
 	assert_eq!(
 		published.remove(&name).unwrap(),
 		[0, 21_000, 42_000, 64_000, 85_000, 106_000]
+	);
+}
+
+/// An AVC tag of one length-prefixed access unit: an SEI carrying `pairs` as A/53 `cc_data`, then
+/// a slice.
+fn captioned_tag(out: &mut Vec<u8>, ms: u32, keyframe: bool, pairs: &[(u8, [u8; 2])]) {
+	let sei = crate::codec::cea608::sei(pairs);
+	let slice: &[u8] = match keyframe {
+		true => &[0x65, 0x88, 0x84, 0x21],
+		false => &[0x41, 0x9a, 0x02, 0x03],
+	};
+	let frame_type = match keyframe {
+		true => super::FRAME_TYPE_KEY,
+		false => super::FRAME_TYPE_INTER,
+	};
+	let mut body = vec![(frame_type << 4) | super::VIDEO_CODEC_AVC, super::AVC_NALU, 0, 0, 0];
+	for nal in [&sei[..], slice] {
+		body.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+		body.extend_from_slice(nal);
+	}
+	write_tag(out, super::TAG_VIDEO, ms, &body);
+}
+
+/// FLV video's SEI captions publish as a `cea608` track per channel, while the video keeps them.
+#[tokio::test(start_paused = true)]
+async fn avc_sei_captions_become_cea608_tracks() {
+	let (mut input, _) = avc_session(&[]);
+	captioned_tag(&mut input, 0, true, &[(0, [0x94, 0x20]), (1, [0x15, 0x20])]);
+	captioned_tag(&mut input, 33, false, &[(0, [0xc8, 0x49]), (0, [0x80, 0x80])]);
+	captioned_tag(&mut input, 66, false, &[(0, [0x94, 0x2f])]);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	assert_eq!(tracks.keys().collect::<Vec<_>>(), ["CC1", "CC3"]);
+	let start = tracks["CC1"][0].0;
+	let cc1: Vec<_> = tracks["CC1"]
+		.iter()
+		.map(|(at, payload)| (at - start, payload.clone()))
+		.collect();
+	assert_eq!(
+		cc1,
+		[
+			(0, vec![0x94, 0x20]),
+			(33_000, vec![0xc8, 0x49]),
+			(66_000, vec![0x94, 0x2f])
+		]
+	);
+	assert_eq!(tracks["CC3"], [(start, vec![0x15, 0x20])]);
+}
+
+/// A truncated `cc_data` SEI between good ones costs only its own captions: every video frame
+/// still arrives, and the caption track keeps the good pairs.
+#[tokio::test(start_paused = true)]
+async fn truncated_cc_data_keeps_media_flowing() {
+	let (mut input, _) = avc_session(&[]);
+	captioned_tag(&mut input, 0, true, &[(0, [0x94, 0x20])]);
+	let mut bad = Vec::new();
+	captioned_tag(&mut bad, 33, false, &[(0, [0xc1, 0xc2])]);
+	crate::codec::cea608::truncate(&mut bad);
+	input.extend_from_slice(&bad);
+	captioned_tag(&mut input, 66, false, &[(0, [0xc8, 0x49])]);
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let tracks = crate::container::captions::read_cea608(&consumer, &snapshot.text).await;
+	let payloads: Vec<_> = tracks["CC1"].iter().map(|(_, payload)| payload.clone()).collect();
+	assert_eq!(payloads, [vec![0x94, 0x20], vec![0xc8, 0x49]]);
+	assert_eq!(
+		crate::container::captions::count_video_frames(&consumer, &snapshot).await,
+		3
 	);
 }

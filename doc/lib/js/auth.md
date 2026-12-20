@@ -27,7 +27,10 @@ not know. A parsed key spells its scope the same way, and so does `Key.public`,
 so write a key you scope by hand from `Key.parse` of it or from `Key.public`. `Claims` spell a token's
 `exp`, `iat`, `nbf`, and `jti` as `expires`, `issued`, `notBefore`, and `id`, as
 the Rust crate does. Key scopes bound paths only, and `Claims.authorize` checks
-paths only.
+paths only. One request field differs from Rust: its `Transport` union lacks
+`embedded` until the next API-breaking release, so an
+[embedded transport](/bin/relay/auth#embedded-transports)'s session parses as
+`unknown`; an `identity`, when its transport verified one, tells it apart.
 
 ```bash
 bun add @moq/auth

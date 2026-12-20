@@ -1,10 +1,15 @@
-//! Mode choice and listing shared by the Linux camera backends (V4L2 and
-//! PipeWire), so both land on the same mode for the same request.
+//! Mode choice shared by V4L2, PipeWire and Media Foundation cameras.
 
+#[cfg(any(target_os = "linux", test))]
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{FrameRate, Mode};
+use super::FrameRate;
+#[cfg(any(target_os = "linux", test))]
+use super::Mode;
 use crate::Size;
+
+pub(super) const DEFAULT_WIDTH: u32 = 1280;
+pub(super) const DEFAULT_HEIGHT: u32 = 720;
 
 /// What the caller asked the camera for.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +70,7 @@ fn distance(size: Size, want: Size) -> u64 {
 /// Merge the sizes and rates a camera reports into [`Mode`]s, largest first
 /// with each mode's rates highest first. The encoder sees I420 whatever format
 /// carried a mode, so the format is not something a caller can act on.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn modes(reported: impl IntoIterator<Item = (Size, Vec<FrameRate>)>) -> Vec<Mode> {
 	let mut sizes: BTreeMap<(u32, u32), BTreeSet<FrameRate>> = BTreeMap::new();
 	for (size, rates) in reported {

@@ -10,9 +10,13 @@
 //! frame interval after the handshake, any warmup, and the competing upload's start, so that mean
 //! carries no bias from one timing alignment shared by every seed.
 //!
-//! The same media trace without a target also checks keyframe delivery deadlines.
+//! The same media trace without a target also checks keyframe delivery deadlines, and two
+//! nightly guards hold KBR's live-media wins against a control without them: the
+//! application-limited ProbeRTT skip on a borderline stream, and the probe reopening a simulcast
+//! ladder's top rung.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg32;
@@ -57,13 +61,25 @@ const GATE: ops::RangeInclusive<u64> = 1..=1;
 #[derive(Clone, Copy)]
 enum Upload {
 	Cubic,
-	/// Seeded from the run's seed, as the media's own controller is
+	/// Plain BBR3, seeded from the run's seed, as the media's own controller is
 	Bbr,
 }
 
-/// The bytes of frame `index` of a group in `scenario`'s media trace
-fn frame_size(scenario: &Scenario, index: u64) -> u64 {
-	let group = scenario.media * GOP / FPS;
+/// The simulcast ladder in bytes per second, as `bench/cc-sim` climbs it: 250 kbit/s, 1, 2.5, and
+/// 4 Mbit/s
+const LADDER: [u64; 4] = [31_250, 125_000, 312_500, 500_000];
+/// How often a simulcast sender picks a rung
+const PICK: Duration = Duration::from_millis(500);
+/// A simulcast sender leaves its rung only once the estimate falls below this share of it, so an
+/// application-limited estimate at the rung's own rate does not flap
+const HYSTERESIS: f64 = 0.85;
+/// How long a simulcast sender holds the top rung before trusting the estimate, which measured
+/// only the handshake at first
+const HOLD: Duration = Duration::from_secs(5);
+
+/// The bytes of frame `index` of a group of `media` bytes per second in `scenario`'s trace
+fn frame_size(scenario: &Scenario, media: u64, index: u64) -> u64 {
+	let group = media * GOP / FPS;
 	let keyframe = scenario.keyframe.max(group / GOP);
 	match index {
 		0 => keyframe,
@@ -71,10 +87,24 @@ fn frame_size(scenario: &Scenario, index: u64) -> u64 {
 	}
 }
 
+/// The media's bitrate
+#[derive(Clone, Copy)]
+enum Media {
+	/// A constant bitrate, in bytes per second
+	Constant(u64),
+	/// The shaped viewer, switching from HD to SD during congestion.
+	Watch,
+	/// A simulcast sender picking a [`LADDER`] rung from the estimate, each switch starting a group
+	Ladder,
+}
+
 /// The congestion controller the media's connection runs
 #[derive(Clone, Copy)]
 enum Congestion {
-	Bbr3,
+	/// KBR: BBR3 with the RTT step-down
+	Kbr,
+	/// KBR entering every due ProbeRTT, as the draft does: the control for its skip
+	KbrNoProbeRttSkip,
 	/// BBR3 with the delay bound, reading the receive timestamps it asks for
 	DelayBound,
 	/// GCC, reading the receive timestamps it asks for
@@ -94,8 +124,7 @@ struct Scenario {
 	buffer: u32,
 	/// The probe target; zero for the baseline
 	target: u64,
-	/// The media's bitrate
-	media: u64,
+	media: Media,
 	/// Each group's first frame in bytes; at most the average frame for a constant bitrate
 	keyframe: u64,
 	duration: Duration,
@@ -121,7 +150,7 @@ impl Default for Scenario {
 			rates: vec![(Duration::ZERO, 375_000)],
 			buffer: 75_000,
 			target: TARGET,
-			media: MEDIA,
+			media: Media::Constant(MEDIA),
 			keyframe: 50_000,
 			duration: Duration::from_secs(30),
 			idle: None,
@@ -129,7 +158,7 @@ impl Default for Scenario {
 			receive_window: None,
 			ack_threshold: None,
 			warmup: 0,
-			congestion: Congestion::Bbr3,
+			congestion: Congestion::Kbr,
 		}
 	}
 }
@@ -140,7 +169,8 @@ struct Outcome {
 	/// The sender's state every 100ms from the media's start
 	samples: Vec<Sample>,
 	frames: u64,
-	/// Frames that arrived later than [`DEADLINE`], or never
+	/// Frames that arrived later than [`DEADLINE`], or not at all once it passed; one still inside
+	/// it as the run ends counts as neither
 	late: u64,
 	/// Each delivered frame's delay, sorted
 	delays: Vec<Duration>,
@@ -160,6 +190,10 @@ struct Outcome {
 	/// The most media bytes written and not yet read at a sample: the sender's backlog plus
 	/// what is in flight
 	unread: u64,
+	/// ProbeRTT entries, for a BBR3 sender
+	probe_rtt: Option<u64>,
+	/// Each [`LADDER`] rung a simulcast sender picked, from the media's start
+	picks: Vec<(Duration, usize)>,
 }
 
 /// The sender's state at one instant
@@ -198,6 +232,23 @@ impl Outcome {
 			.map(|reached| reached - from)
 	}
 
+	/// The rung a simulcast sender last picked before `at`
+	fn rung_before(&self, at: Duration) -> Option<usize> {
+		self.picks
+			.iter()
+			.rev()
+			.find(|&&(picked, _)| picked < at)
+			.map(|&(_, rung)| rung)
+	}
+
+	/// How soon after `from` a simulcast sender first picked a rung meeting `pred`
+	fn picked(&self, from: Duration, pred: impl Fn(usize) -> bool) -> Option<Duration> {
+		self.picks
+			.iter()
+			.find(|&&(at, rung)| at >= from && pred(rung))
+			.map(|&(at, _)| at - from)
+	}
+
 	fn percentile(&self, p: f64) -> Duration {
 		self.delays
 			.get(((self.delays.len() as f64 * p) as usize).min(self.delays.len().saturating_sub(1)))
@@ -234,6 +285,7 @@ impl Outcome {
 			expired = self.expired,
 			probing = self.probing,
 			unread = self.unread,
+			probe_rtt = ?self.probe_rtt,
 			"Mbit/s {estimates}"
 		);
 	}
@@ -242,6 +294,10 @@ impl Outcome {
 /// A group the sender has opened
 struct Group {
 	id: StreamId,
+	/// Its bitrate
+	media: u64,
+	/// The trace's frame number it opened at
+	first: u64,
 	/// When its last frame was written, once it was
 	ended: Option<Instant>,
 	/// When it was reset as expired
@@ -287,34 +343,50 @@ fn run(scenario: &Scenario) -> Outcome {
 		};
 		transport.ack_frequency = Some(ack);
 	}
+	let probe_rtt = Arc::new(AtomicU64::new(0));
 	match scenario.congestion {
-		Congestion::Bbr3 => {}
+		Congestion::Kbr | Congestion::KbrNoProbeRttSkip => {
+			let mut kbr = bbr3::Config::kbr();
+			kbr.probe_rtt_skip(matches!(scenario.congestion, Congestion::Kbr))
+				.probe_rtt_entries(probe_rtt.clone());
+			transport.congestion = Arc::new(kbr);
+		}
 		Congestion::DelayBound => {
 			let mut bbr = bbr3::Config::default();
-			bbr.delay_bound(true);
+			bbr.delay_bound(true).probe_rtt_entries(probe_rtt.clone());
 			transport.congestion = Arc::new(bbr);
 			transport.receive_timestamps = NonZeroU32::new(32);
+			// Multipath refuses a client's receive timestamps until per-path ones land
+			one_path(&mut transport);
 		}
 		Congestion::Gcc => {
 			transport.congestion = Arc::new(gcc::Config::default());
 			transport.receive_timestamps = NonZeroU32::new(32);
+			one_path(&mut transport);
 		}
 	}
 	let mut config = client_config();
 	config.transport = transport;
 	let (client_ch, server_ch) = pair.connect_with(config);
 	let competitor = scenario.competitor.map(|upload| {
-		let mut transport = transport::Config::default();
-		if let Upload::Cubic = upload {
-			transport.congestion = Arc::new(cubic::Config::default());
-		}
+		let congestion: Arc<dyn crate::congestion::Factory + Send + Sync> = match upload {
+			Upload::Cubic => Arc::new(cubic::Config::default()),
+			Upload::Bbr => Arc::new(bbr3::Config::default()),
+		};
 		let mut config = client_config();
-		config.transport = transport;
+		config.transport = transport::Config {
+			congestion,
+			..transport::Config::default()
+		};
 		pair.connect_with(config)
 	});
 
 	let (_, first) = scenario.rates[0];
-	pair.to_server.bottleneck = Some(Bottleneck::new(first, scenario.buffer, false));
+	pair.to_server.bottleneck = Some(if matches!(scenario.media, Media::Watch) {
+		Bottleneck::timed(first, Duration::from_millis(500))
+	} else {
+		Bottleneck::new(first, scenario.buffer, false)
+	});
 	pair.client_conn_mut(client_ch).set_probe_target(scenario.target);
 
 	if scenario.warmup > 0 {
@@ -332,6 +404,8 @@ fn run(scenario: &Scenario) -> Outcome {
 	let mut next_frame = 0u64;
 	let mut next_sample = start;
 	let mut next_rate = 1;
+	let mut rung = LADDER.len() - 1;
+	let mut next_pick = start.saturating_add(HOLD);
 	let mut competing = competitor.map(|(client, server)| {
 		let id = pair.client_streams(client).open(Dir::Uni, Default::default()).unwrap();
 		(client, server, id, None::<StreamId>)
@@ -345,15 +419,35 @@ fn run(scenario: &Scenario) -> Outcome {
 			next_rate += 1;
 		}
 
+		if matches!(scenario.media, Media::Ladder) && now >= next_pick {
+			let estimate = pair
+				.client_conn_mut(client_ch)
+				.stats()
+				.path
+				.bandwidth_estimate
+				.unwrap_or(0);
+			let fits = LADDER.iter().rposition(|&r| r <= estimate).unwrap_or(0);
+			if fits > rung || (LADDER[rung] as f64) * HYSTERESIS > estimate as f64 {
+				rung = fits;
+			}
+			outcome.picks.push((now - start, rung));
+			next_pick = next_pick.saturating_add(PICK);
+		}
+		let media = match scenario.media {
+			Media::Constant(rate) => rate,
+			Media::Watch if now - start < Duration::from_secs(14) => 125_000,
+			Media::Watch => 31_250,
+			Media::Ladder => LADDER[rung],
+		};
+
 		// Write every frame that is due
 		let frame_at = |n: u64| start.saturating_add(Duration::from_nanos(n * 1_000_000_000 / FPS));
 		while frame_at(next_frame) <= now && frame_at(next_frame) < end {
 			let at = frame_at(next_frame) - start;
 			let paused = scenario.idle.is_some_and(|(from, until)| at >= from && at < until);
 			if !paused {
-				write_frame(&mut pair, client_ch, &mut groups, scenario, next_frame, now);
+				outcome.unique += write_frame(&mut pair, client_ch, &mut groups, scenario, media, next_frame, now);
 				outcome.frames += 1;
-				outcome.unique += frame_size(scenario, next_frame % GOP);
 			}
 			next_frame += 1;
 		}
@@ -421,37 +515,49 @@ fn run(scenario: &Scenario) -> Outcome {
 			pair.server.next_wakeup(),
 			Some(frame_at(next_frame)),
 			Some(next_sample),
+			matches!(scenario.media, Media::Ladder).then_some(next_pick),
 			scenario.rates.get(next_rate).map(|&(at, _)| start.saturating_add(at)),
 		];
 		let next = wakeups.into_iter().flatten().min().unwrap();
 		pair.time = pair.time.max(next);
 	}
 
-	// Frames still missing count as late
+	// Frames still missing count as late once their deadline passed; one still inside it as the
+	// run ends has missed nothing yet
 	for group in &groups {
-		let frames = group.written.len() as u64;
-		let completed = readings.get(&group.id).map_or(0, |r| r.frame);
-		outcome.late += frames - completed.min(frames);
+		let completed = readings.get(&group.id).map_or(0, |r| r.frame) as usize;
+		let missed = group.written.iter().skip(completed);
+		outcome.late += missed.filter(|&&at| at.saturating_add(DEADLINE) <= pair.time).count() as u64;
 	}
 	outcome.delays.sort();
 	let stats = pair.client_conn_mut(client_ch).stats();
 	outcome.redundant = stats.path.sent_bandwidth_probe_bytes;
 	outcome.wire = stats.udp_tx.bytes;
 	outcome.queue = pair.to_server.bottleneck.take().unwrap().stats;
+	outcome.probe_rtt = match scenario.congestion {
+		Congestion::Gcc => None,
+		_ => Some(probe_rtt.load(Ordering::Relaxed)),
+	};
 	outcome
 }
 
-/// Write frame `n` of the trace, opening its group's stream on a keyframe
+/// Write frame `n` of the trace at `media` bytes per second, returning its size. A group's stream
+/// opens on a keyframe at the group boundary or when the bitrate switches rendition.
 fn write_frame(
 	pair: &mut Pair,
 	ch: ConnectionHandle,
 	groups: &mut Vec<Group>,
 	scenario: &Scenario,
+	media: u64,
 	n: u64,
 	now: Instant,
-) {
-	let index = n % GOP;
-	if index == 0 || groups.is_empty() {
+) -> u64 {
+	let gop = if matches!(scenario.media, Media::Watch) {
+		FPS
+	} else {
+		GOP
+	};
+	if groups.last().is_none_or(|g| n - g.first >= gop || g.media != media) {
 		if let Some(group) = groups.last_mut() {
 			group.ended.get_or_insert(now);
 		}
@@ -468,6 +574,8 @@ fn write_frame(
 			.expect("stream limit");
 		groups.push(Group {
 			id,
+			media,
+			first: n,
 			ended: None,
 			reset: None,
 			written: Vec::new(),
@@ -476,11 +584,12 @@ fn write_frame(
 		});
 	}
 	let group = groups.last_mut().unwrap();
+	let size = frame_size(scenario, media, n - group.first);
 	if group.reset.is_none() {
-		let data = [(n % 251) as u8].repeat(frame_size(scenario, index) as usize);
-		group.backlog.extend(data);
+		group.backlog.extend([(n % 251) as u8].repeat(size as usize));
 		group.written.push(now);
 	}
+	size
 }
 
 /// Write what credit allows of each group's backlog, finishing every ended group once written
@@ -560,10 +669,12 @@ fn receive(
 		}
 
 		// The sender opens each group's stream in order, after any it opened before the media
-		let frames = &groups[(id.index() - groups[0].id.index()) as usize].written;
-		let mut end: u64 = (0..reading.frame).map(|i| frame_size(scenario, i)).sum();
+		let group = &groups[(id.index() - groups[0].id.index()) as usize];
+		let frames = &group.written;
+		let size = |i| frame_size(scenario, group.media, i);
+		let mut end: u64 = (0..reading.frame).map(size).sum();
 		while (reading.frame as usize) < frames.len() {
-			end += frame_size(scenario, reading.frame);
+			end += size(reading.frame);
 			if reading.read < end {
 				break;
 			}
@@ -785,6 +896,38 @@ fn opening() -> Scenario {
 	}
 }
 
+/// The shaped watch downlink reopens while the viewer plays SD at 30 fps. Its keyframes
+/// carry the same payload as delta frames. Split the 20 ms downlink delay over both legs.
+/// Switch to SD four seconds into the cut to exercise recovery after HD built a queue.
+#[test]
+fn sparse_reopens_above_target() {
+	let wide = Duration::from_secs(30);
+	for seed in SEEDS {
+		let scenario = Scenario {
+			seed,
+			media: Media::Watch,
+			target: 156_250,
+			keyframe: 0,
+			latency: Duration::from_millis(10),
+			rates: vec![
+				(Duration::ZERO, 500_000),
+				(Duration::from_secs(10), 50_000),
+				(wide, 500_000),
+			],
+			duration: wide + RISE,
+			..Scenario::default()
+		};
+		let outcome = run(&scenario);
+		let before = outcome.at(wide).estimate;
+		assert!(before < scenario.target, "seed {seed} never stepped down: {before}");
+		let rise = outcome.rise(wide, scenario.target);
+		assert!(
+			rise.is_some_and(|d| d <= RISE),
+			"seed {seed} from {before} B/s reached target after {rise:?}"
+		);
+	}
+}
+
 /// The lowest rung of a simulcast ladder, 250 kbit/s, probes for the 1.25 Mbit/s its rungs
 /// reserve over a 2 Mbit/s path with a 40ms round trip, and reaches it. A frame fits in a packet
 /// and the probe's inflight in a few, so packet granularity and the peer's ACK delay are much of
@@ -794,7 +937,7 @@ fn opening() -> Scenario {
 fn sparse_rises_to_target() {
 	let _guard = subscribe();
 	let scenario = Scenario {
-		media: 31_250,
+		media: Media::Constant(31_250),
 		target: 156_250,
 		keyframe: 0,
 		rates: vec![(Duration::ZERO, 250_000)],
@@ -1352,4 +1495,116 @@ fn borderline_frames_meet_deadline() {
 	outcome.report("borderline");
 	let slowest = *outcome.delays.last().expect("delivered");
 	assert!(slowest < DEADLINE, "a frame took {slowest:?}");
+}
+
+/// The borderline stream for a minute, long enough for many due ProbeRTTs, beside KBR entering
+/// each as the draft does: KBR skips them all, so every frame meets the deadline. The control is
+/// logged, not held, since whether ProbeRTT costs a frame its deadline depends on where it lands.
+#[test]
+#[ignore = "nightly: just rs quic-sim"]
+fn borderline_skips_probe_rtt() {
+	let _guard = subscribe();
+	let (mut p99, mut max) = (Vec::new(), Vec::new());
+	for seed in SEEDS {
+		let scenario = Scenario {
+			seed,
+			target: 0,
+			rates: vec![(Duration::ZERO, 300_000)],
+			duration: Duration::from_secs(60),
+			..Scenario::default()
+		};
+		let kbr = run(&scenario);
+		kbr.report(&format!("borderline seed {seed} kbr"));
+		let control = run(&Scenario {
+			congestion: Congestion::KbrNoProbeRttSkip,
+			..scenario
+		});
+		control.report(&format!("borderline seed {seed} draft ProbeRTT"));
+
+		assert_eq!(kbr.probe_rtt, Some(0), "seed {seed}: KBR entered ProbeRTT");
+		let slowest = *kbr.delays.last().expect("delivered");
+		assert_eq!(
+			kbr.late, 0,
+			"seed {seed}: frames missed the deadline, the slowest took {slowest:?}"
+		);
+		let ms = |d: Duration| d.as_secs_f64() * 1e3;
+		p99.push(ms(control.percentile(0.99)) - ms(kbr.percentile(0.99)));
+		max.push(ms(*control.delays.last().expect("delivered")) - ms(slowest));
+	}
+	let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+	info!(
+		p99_ms = mean(&p99),
+		max_ms = mean(&max),
+		"frame delay the draft's ProbeRTT adds over KBR, on the mean"
+	);
+}
+
+/// A simulcast sender on a 4 Mbit/s path with a 4x BDP queue, which drops to 500 kbit/s at 10s
+/// and returns at 30s, as `bench/cc-sim` runs it
+fn simulcast() -> Scenario {
+	Scenario {
+		rates: vec![
+			(Duration::ZERO, 500_000),
+			(Duration::from_secs(10), 62_500),
+			(Duration::from_secs(30), 500_000),
+		],
+		buffer: 80_000,
+		target: *LADDER.last().unwrap(),
+		keyframe: 0,
+		media: Media::Ladder,
+		duration: Duration::from_secs(50),
+		..Scenario::default()
+	}
+}
+
+/// After the path drops, the sender steps down to the rung it carries; once it returns, probing
+/// toward the top rung finds it again within [`RISE`] on the mean, where the estimate of a sender
+/// without a target, logged beside it, stays near the low rung it sends.
+#[test]
+#[ignore = "nightly: just rs quic-sim"]
+fn simulcast_reopens_top_rung() {
+	let _guard = subscribe();
+	let (down, up) = (Duration::from_secs(10), Duration::from_secs(30));
+	let top = LADDER.len() - 1;
+	let mut rises = Vec::new();
+	for seed in SEEDS {
+		let scenario = Scenario { seed, ..simulcast() };
+		let probing = run(&scenario);
+		probing.report(&format!("simulcast seed {seed} probing"));
+		let baseline = run(&Scenario { target: 0, ..scenario });
+		baseline.report(&format!("simulcast seed {seed} baseline"));
+
+		assert_eq!(
+			probing.rung_before(down),
+			Some(top),
+			"seed {seed}: off the top rung before the drop"
+		);
+		let fell = probing.picked(down, |rung| rung == 0);
+		assert!(
+			fell.is_some_and(|fell| fell < up - down),
+			"seed {seed}: never stepped down"
+		);
+		assert_ne!(
+			probing.rung_before(up),
+			Some(top),
+			"seed {seed}: back on the top rung before the path returned"
+		);
+		let rise = probing
+			.picked(up, |rung| rung == top)
+			.unwrap_or_else(|| panic!("seed {seed}: never reopened the top rung"));
+		info!(
+			seed,
+			fell = ?fell,
+			rise = ?rise,
+			baseline_fell = ?baseline.picked(down, |rung| rung == 0),
+			baseline_rise = ?baseline.picked(up, |rung| rung == top),
+			"simulcast rung changes after the path dropped and returned"
+		);
+		rises.push(rise.as_secs_f64());
+	}
+	let rise = rises.iter().sum::<f64>() / rises.len() as f64;
+	assert!(
+		rise <= RISE.as_secs_f64(),
+		"reopened the top rung {rise:.1}s after the path returned on the mean"
+	);
 }

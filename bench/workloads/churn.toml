@@ -1,0 +1,12 @@
+# 32 publishers and 128 viewers. Each class has its own Zipf distribution.
+connections = 160
+publishers = 32
+seed = 42
+media_lifetime_ms = 3200
+media_rejoin_ms = 1300
+chat_lifetime_ms = 2400
+chat_rejoin_ms = 900
+burst = 8
+fps = 30
+frame_size = 1200
+group_size = 14

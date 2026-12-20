@@ -31,8 +31,10 @@ function classes(source: string, jsx: boolean) {
 
 /** Check that emitted classes retain their source constructors' visibility and arity. */
 export function checkConstructors(source: string, declaration: string, jsx = false): void {
+	const emittedClasses = classes(declaration, false);
+	if (!emittedClasses.size) return;
 	const originals = classes(source, jsx);
-	for (const [name, emitted] of classes(declaration, false)) {
+	for (const [name, emitted] of emittedClasses) {
 		const original = originals.get(name);
 		if (!original) throw new Error(`No source class for ${name}`);
 		type Constructor = Extract<(typeof original.body.body)[number], { type: "ClassMethod" | "TSDeclareMethod" }>;

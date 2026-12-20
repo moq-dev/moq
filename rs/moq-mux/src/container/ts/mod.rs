@@ -39,6 +39,7 @@ mod psi;
 mod release;
 mod release_clock;
 pub mod republish;
+pub mod rtp;
 mod schedule;
 mod si;
 mod step;
@@ -54,7 +55,7 @@ pub use catalog::{
 	Catalog, Descriptor, Ext, Framing, Mpegts, PassthroughTrack, PesPacket, Program, SiEntry, Track, Verbatim,
 };
 pub use error::Error;
-pub use export::Export;
+pub use export::{Export, TrackFilter, TrackKind};
 pub use follower::{Followed, Follower};
 pub use import::*;
 pub use passthrough::Passthrough;
@@ -66,6 +67,8 @@ pub use step::Step;
 
 pub mod stats;
 
+#[cfg(test)]
+mod audio_test;
 #[cfg(test)]
 mod export_test;
 #[cfg(test)]
@@ -88,5 +91,7 @@ mod release_test;
 mod revision_test;
 #[cfg(test)]
 mod routes_test;
+#[cfg(test)]
+mod rtp_test;
 #[cfg(test)]
 mod step_test;

@@ -56,12 +56,7 @@ export function sharedStreamCode(code: number): boolean {
  * @internal
  */
 export type RequestKind =
-	| "subscribe"
-	| "fetch"
-	| "publish"
-	| "publish_namespace"
-	| "subscribe_namespace"
-	| "track_status";
+	"subscribe" | "fetch" | "publish" | "publish_namespace" | "subscribe_namespace" | "track_status";
 
 /**
  * What a rejection reports, before the draft picks the number for it.
@@ -115,6 +110,13 @@ const INVALID_JOINING_REQUEST_ID = 0x32;
 
 /** Draft-22 added it. */
 const INVALID_FILTER = 0x36;
+
+/** Only these refusals identify the credential. UNAUTHORIZED can deny just the path. @internal */
+export function tokenRefusal(code: number): "Expired" | "MalformedAuthToken" | undefined {
+	if (code === EXPIRED_AUTH_TOKEN) return "Expired";
+	if (code === MALFORMED_AUTH_TOKEN) return "MalformedAuthToken";
+	return undefined;
+}
 
 function invalidRange(kind: RequestKind): number | undefined {
 	return kind === "fetch" ? INVALID_RANGE : undefined;

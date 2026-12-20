@@ -7,12 +7,14 @@ C++17 bindings for [rs/moq-ffi](../../rs/moq-ffi): the sources `uniffi-bindgen-c
 - `CMakeLists.txt` builds moq-ffi as a staticlib with cargo, or consumes an explicit `MOQ_FFI_DIR` native input, renders the bindings into the build tree, and compiles them as the `moq::cpp` target. Use it with `add_subdirectory`, or install it for `find_package(moq-cpp)` and `moq-cpp.pc`.
 - `src/moq.cpp` compiles the generated `moq/ffi/moq.cpp`. It ships as source so it builds with the consumer's standard and flags.
 - `cmake/` holds the installed CMake package and pkg-config templates.
-- `build.sh` builds the release archive `release-cpp.yml` publishes. `--ffi-dir DIR` selects an extracted default-feature native package; otherwise an `FFI_VERSION` pin fetches the release archive verified against `FFI_SHA256.json`. The pin remains unset until the first four-target release passes its installed-consumer checks.
+- `build.sh` builds the release archive `release-cpp.yml` publishes. `--ffi-dir DIR` selects an extracted default-feature native package; otherwise an `FFI_VERSION` pin fetches the release archive verified against `FFI_SHA256.json`. Both C and C++ packages use this pin (currently `moq-ffi-v0.22.3`). A shared minor cut clears it, so packages build from source until the new downloads pass both consumer suites on all four targets.
 - `test/probe.cpp` exercises the installed package over a real QUIC session.
 
 ## Checking
 
 `just cpp check` builds and installs the package, builds the probe against it with `find_package` at C++17 and C++23 and, outside Windows, with pkg-config at C++17, runs each, and compiles the doc samples (also outside Windows). It also builds the probe at C++23 over bindings at C++17, to prove the two link. The probe builds with exceptions and RTTI disabled. `just cpp check --archive FILE` runs the same consumer checks against an extracted release archive, without rebuilding the package. Release dry runs check every archive this way.
+
+`just cpp sanitize` (Linux) builds the package and probe with ASan, LSan, and UBSan and runs the probe, then runs the probe's negative controls (a leaked handle, a heap overflow, a signed overflow) to prove each sanitizer still fires. Nightly runs it, and the planned release checks list it as a member. `moq-ffi` itself stays uninstrumented, since the sanitizer runtime intercepts its allocations.
 
 The generator is a fork, [kixelated/uniffi-bindgen-cpp](https://github.com/kixelated/uniffi-bindgen-cpp). It carries LiveKit's async support ported to uniffi 0.32, plus the `error_style = "expected"`, `strip_type_prefix`, and `strip_function_prefix` options `uniffi.toml` turns on. The dev shell provides it. Without Nix:
 
@@ -37,6 +39,8 @@ Every generated type lives in `namespace moq`. Objects are `std::shared_ptr`; re
 ## Cancellation
 
 Cancelling a future (`cancel()`, destroying it, destroying the `moq::Continuation` returned by `then`, or destroying a coroutine suspended on it) drops the Rust future. Most async calls run in place, on the thread that polls the future, so cancelling stops the work at once: it never finishes unobserved or takes data the next call is waiting for. The raw video calls are the exception (below). The continuation of a cancelled future never runs.
+
+Closing a broadcast ends its tracks' fill loops normally. `TrackRequests::requested_fill().get()` succeeds with an empty fill pointer. Calling `cancel()` on the requests handle instead fails pending and future calls with `moq::Error::kCancelled`.
 
 Like `std::future`, `valid()` is false once `get()`, `then()`, `cancel()`, or a move took the future's state. Reading an invalid future aborts with "it was consumed or cancelled", so check `valid()` first when a future may have been cancelled, consumed, or moved from.
 

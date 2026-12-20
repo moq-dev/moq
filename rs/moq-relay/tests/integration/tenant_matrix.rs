@@ -505,6 +505,8 @@ async fn matrix(io_uring: bool) {
 
 #[tokio::test]
 async fn tokio_keeps_tenants_apart() {
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	matrix(false).await;
 }
 
@@ -514,6 +516,8 @@ async fn uring_keeps_tenants_apart() {
 	if !crate::runtime_uring::supported() {
 		return;
 	}
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	matrix(true).await;
 }
 
@@ -521,6 +525,8 @@ async fn uring_keeps_tenants_apart() {
 /// whichever runtime serves QUIC, so once is enough.
 #[tokio::test]
 async fn http_routes_keep_tenants_apart() {
+	// QUIC over real UDP, whose pacing and loss timers run on real time.
+	kio::clock::host_time();
 	let relay = start(false).await;
 	let mut a = Publisher::connect(relay.url("/", "a")).await;
 	a.publish("secret/cam");
@@ -531,7 +537,8 @@ async fn http_routes_keep_tenants_apart() {
 		.await
 		.announced("secret/cam")
 		.await;
-	Watcher::connect(relay.url("/", "b")).await.announced("probe").await;
+	let b_view = Watcher::connect(relay.url("/", "b")).await;
+	b_view.announced("probe").await;
 
 	let http = reqwest::Client::new();
 	let get = |path: &str| http.get(format!("http://{}{path}", relay.http)).send();
@@ -547,6 +554,7 @@ async fn http_routes_keep_tenants_apart() {
 	// where a decoy waits, rather than on the dialed path, where A's secret is.
 	let mut decoy = Publisher::connect(relay.url("/", "open")).await;
 	decoy.publish_frame("tenant-b", b"decoy");
+	b_view.announced("").await;
 	let mut fetch = get("/fetch/tenant-a/secret/cam/video?jwt=b")
 		.await
 		.expect("fetch request");
@@ -558,6 +566,7 @@ async fn http_routes_keep_tenants_apart() {
 		.expect("fetch body ended early");
 	assert_eq!(&body[..], b"decoy", "B's fetch escaped its root");
 
+	drop(b_view);
 	drop(decoy);
 	drop(a);
 	drop(b);

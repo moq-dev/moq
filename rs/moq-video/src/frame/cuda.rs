@@ -25,7 +25,7 @@
 //!
 //! What the hardware says (RTX 3070 Ti, driver 595.91.07, `just rs gpu`):
 //! the kernels match a CPU reference exactly, and an `nsys --trace=cuda` capture
-//! of `tests::vulkan_cuda_three_view_workload` records no `cuMemcpy` in either
+//! of `nvidia::vulkan_cuda_three_view_workload` records no `cuMemcpy` in either
 //! direction.
 //!
 //! # Nothing per frame takes the driver's device lock
@@ -41,7 +41,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg, result};
 
@@ -61,40 +61,50 @@ struct Kernels {
 	chroma: CudaFunction,
 }
 
-/// Resize kernels by device ordinal, or why loading them failed there.
-type Loaded = HashMap<usize, Result<Arc<Kernels>, String>>;
+/// Keep the driver verdict and module only as long as this pool or encoder lives.
+/// Cache only the codec message so unrelated errors cannot affect `Frame` unwind safety.
+#[derive(Default)]
+pub(crate) struct Scaler(OnceLock<Result<Arc<Kernels>, String>>);
 
-fn kernels(ctx: &Arc<CudaContext>) -> Result<Arc<Kernels>, Error> {
-	static KERNELS: OnceLock<Mutex<Loaded>> = OnceLock::new();
+impl Scaler {
+	fn get(&self, ctx: &Arc<CudaContext>) -> Result<&Kernels, Error> {
+		self.0
+			.get_or_init(|| kernels(ctx))
+			.as_deref()
+			.map_err(|msg| Error::Codec(msg.clone()))
+	}
+
+	/// A driver that refuses the PTX leaves scaling to the CPU fallback.
+	pub(crate) fn available(&self, ctx: &Arc<CudaContext>) -> bool {
+		self.get(ctx).is_ok()
+	}
+}
+
+fn kernels(ctx: &Arc<CudaContext>) -> Result<Arc<Kernels>, String> {
+	// A module retains the primary context. Share it across active users without
+	// keeping the device allocated when the last one goes idle.
+	static KERNELS: OnceLock<Mutex<HashMap<usize, Weak<Kernels>>>> = OnceLock::new();
 	let mut loaded = KERNELS
 		.get_or_init(Default::default)
 		.lock()
 		.expect("CUDA resize kernels poisoned");
-	loaded
-		.entry(ctx.ordinal())
-		.or_insert_with(|| {
-			let module = ctx
-				.load_module(cudarc::nvrtc::Ptx::from_src(RESIZE_PTX))
-				.map_err(|e| format!("load nv12_resize PTX: {e:?}"))?;
-			Ok(Arc::new(Kernels {
-				luma: module
-					.load_function("resize_luma")
-					.map_err(|e| format!("load resize_luma: {e:?}"))?,
-				chroma: module
-					.load_function("resize_chroma")
-					.map_err(|e| format!("load resize_chroma: {e:?}"))?,
-			}))
-		})
-		.clone()
-		.map_err(|e| Error::codec(anyhow::anyhow!("CUDA resize unavailable: {e}")))
-}
-
-/// Whether the driver loads the resize kernels on `ctx`'s device. A driver can
-/// refuse the vendored PTX, so a consumer that would scale on the GPU checks
-/// once and otherwise leaves scaling to [`Surface::resize`](crate::Surface::resize),
-/// which falls back to the CPU.
-pub(crate) fn scales(ctx: &Arc<CudaContext>) -> bool {
-	kernels(ctx).is_ok()
+	loaded.retain(|_, entry| entry.strong_count() != 0);
+	if let Some(kernels) = loaded.get(&ctx.ordinal()).and_then(Weak::upgrade) {
+		return Ok(kernels);
+	}
+	let module = ctx
+		.load_module(cudarc::nvrtc::Ptx::from_src(RESIZE_PTX))
+		.map_err(|e| format!("load nv12_resize PTX: {e:?}"))?;
+	let kernels = Arc::new(Kernels {
+		luma: module
+			.load_function("resize_luma")
+			.map_err(|e| format!("load resize_luma: {e:?}"))?,
+		chroma: module
+			.load_function("resize_chroma")
+			.map_err(|e| format!("load resize_chroma: {e:?}"))?,
+	});
+	loaded.insert(ctx.ordinal(), Arc::downgrade(&kernels));
+	Ok(kernels)
 }
 
 /// The CUDA ordinal of the device behind `device`'s render node, matched by PCI
@@ -135,24 +145,10 @@ pub(crate) fn ordinal(device: &crate::Device) -> Result<Option<usize>, Error> {
 /// (`cuMemAllocAsync`), which is what cudarc's `CudaSlice` uses on any GPU
 /// with memory-pool support.
 struct Raw {
+	scaler: Arc<Scaler>,
 	ctx: Arc<CudaContext>,
 	ptr: cudarc::driver::sys::CUdeviceptr,
 	len: usize,
-}
-
-impl Raw {
-	fn alloc(ctx: &Arc<CudaContext>, len: usize) -> Result<Self, Error> {
-		ctx.bind_to_thread()
-			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA bind: {e:?}")))?;
-		// SAFETY: a plain device allocation, freed exactly once by Drop.
-		let ptr = unsafe { result::malloc_sync(len) }
-			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA alloc of {len} bytes: {e:?}")))?;
-		Ok(Self {
-			ctx: ctx.clone(),
-			ptr,
-			len,
-		})
-	}
 }
 
 impl Drop for Raw {
@@ -166,13 +162,36 @@ impl Drop for Raw {
 }
 
 /// The pool's allocator: one context, plain device memory.
-struct Device(Arc<CudaContext>);
+struct Device {
+	ctx: Arc<CudaContext>,
+	scaler: Arc<Scaler>,
+}
+
+impl Device {
+	fn new(ctx: &Arc<CudaContext>) -> Self {
+		Self {
+			ctx: ctx.clone(),
+			scaler: Arc::default(),
+		}
+	}
+}
 
 impl pool::Alloc for Device {
 	type Buffer = Raw;
 
 	fn alloc(&self, len: usize) -> Result<Raw, Error> {
-		Raw::alloc(&self.0, len)
+		let ctx = &self.ctx;
+		ctx.bind_to_thread()
+			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA bind: {e:?}")))?;
+		// SAFETY: a plain device allocation, freed exactly once by Drop.
+		let ptr = unsafe { result::malloc_sync(len) }
+			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA alloc of {len} bytes: {e:?}")))?;
+		Ok(Raw {
+			ctx: ctx.clone(),
+			scaler: self.scaler.clone(),
+			ptr,
+			len,
+		})
 	}
 }
 
@@ -186,7 +205,7 @@ pub(crate) struct Frames(Arc<Pool<Device>>);
 impl Frames {
 	/// Buffers on `ctx`'s device.
 	pub(crate) fn new(ctx: &Arc<CudaContext>) -> Self {
-		Self(Arc::new(Pool::new(Device(ctx.clone()), None)))
+		Self(Arc::new(Pool::new(Device::new(ctx), None)))
 	}
 
 	/// An uninitialized frame of `size` (both dimensions even) at row pitch
@@ -390,7 +409,8 @@ impl Frame {
 	/// Scale this frame into `dst` with the box-filter kernels on `stream`, a
 	/// stream of this frame's device, and wait for them.
 	fn scale_into(&self, dst: &Self, stream: &Arc<CudaStream>) -> Result<(), Error> {
-		let kernels = kernels(&self.buf.ctx)?;
+		// The destination pool belongs to the resizing producer or the NVENC target.
+		let kernels = dst.buf.scaler.get(&dst.buf.ctx)?;
 		let (width, height) = (dst.width, dst.height);
 		let pitch = dst.pitch;
 
@@ -509,7 +529,7 @@ impl Converter {
 			.map_err(|e| Error::Unsupported(format!("CUDA color conversion unavailable: {e:?}")))?;
 		Ok(Self {
 			importer: cuda_vulkan::Importer::new(ordinal)?,
-			pool: Arc::new(Pool::new(Device(ctx.clone()), Some(capacity))),
+			pool: Arc::new(Pool::new(Device::new(&ctx), Some(capacity))),
 			ctx,
 			color,
 			kernel,
@@ -658,7 +678,7 @@ impl Target {
 
 	/// Copy or scale `src` into the buffer and wait for it, so the consumer may
 	/// read the buffer next. A copy needs no kernel; scaling fails without
-	/// touching the CPU when the driver refuses the kernels (see [`scales`]).
+	/// touching the CPU when the driver refuses the kernels (see [`Scaler::available`]).
 	/// Either fails when `src` lives on another device.
 	pub(crate) fn fill(&mut self, src: &Frame) -> Result<(), Error> {
 		if src.buf.ctx.ordinal() != self.frame.buf.ctx.ordinal() {
@@ -680,4 +700,4 @@ impl Target {
 
 #[cfg(test)]
 #[path = "cuda_test.rs"]
-mod tests;
+mod nvidia;

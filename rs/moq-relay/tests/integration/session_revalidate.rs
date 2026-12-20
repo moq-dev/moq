@@ -31,6 +31,8 @@ enum Answer {
 struct Script {
 	connect: Arc<Mutex<Answer>>,
 	revalidate: Arc<Mutex<Answer>>,
+	/// The answer to an attached credential's re-check, when it differs from the connection's.
+	attached: Arc<Mutex<Option<Answer>>>,
 	seen: Arc<Mutex<Vec<Request>>>,
 	/// Bumped as each request arrives, so a test awaits one instead of sleeping.
 	arrived: Arc<tokio::sync::watch::Sender<()>>,
@@ -41,6 +43,7 @@ impl Script {
 		Self {
 			connect: Arc::new(Mutex::new(Answer::Grant(Box::new(grant.clone())))),
 			revalidate: Arc::new(Mutex::new(Answer::Grant(Box::new(grant)))),
+			attached: Arc::new(Mutex::new(None)),
 			seen: Arc::new(Mutex::new(Vec::new())),
 			arrived: Arc::new(tokio::sync::watch::Sender::new(())),
 		}
@@ -104,6 +107,7 @@ impl Script {
 		script.arrived.send_replace(());
 		let answer = match request.event {
 			Event::Connect | Event::Attach { .. } => script.connect.lock().unwrap().clone(),
+			Event::Revalidate { auth: Some(_) } if let Some(answer) = script.attached.lock().unwrap().clone() => answer,
 			Event::Revalidate { .. } => script.revalidate.lock().unwrap().clone(),
 			Event::End { .. } => return StatusCode::NO_CONTENT.into_response(),
 			_ => return StatusCode::BAD_REQUEST.into_response(),
@@ -317,7 +321,7 @@ async fn push_by_id_refuses_inside_the_cadence() {
 	);
 	let id = list.sessions[0].id.clone();
 
-	script.on_revalidate(Answer::Status(403));
+	script.on_revalidate(Answer::Status(401));
 	let (status, nudged) = fixture.revalidate(&format!("?id={id}")).await;
 	assert_eq!(status, reqwest::StatusCode::ACCEPTED);
 	assert_eq!(nudged.ids.as_slice(), std::slice::from_ref(&id));
@@ -331,6 +335,7 @@ async fn push_by_id_refuses_inside_the_cadence() {
 /// A path prefix and a CIDR each match the right subset of three sessions.
 #[tokio::test]
 async fn path_and_cidr_select_a_subset() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
 
@@ -393,6 +398,7 @@ async fn path_and_cidr_select_a_subset() {
 /// A WebSocket session is listed and closes on a push like a QUIC one.
 #[tokio::test]
 async fn websocket_is_listed_and_closes_on_a_push() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::ws(build_auth(script.spawn().await)).await;
 	let session = connect(fixture.path("/room"), "127.0.0.1:0").await;
@@ -411,6 +417,7 @@ async fn websocket_is_listed_and_closes_on_a_push() {
 /// An empty filter reaches every session on this node.
 #[tokio::test]
 async fn empty_filter_reaches_all() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
 	let _a = connect(fixture.path("/a"), "127.0.0.1:0").await;
@@ -467,6 +474,7 @@ async fn a_pushed_retier_arrives_on_the_next_reply() {
 /// empty list.
 #[tokio::test]
 async fn unknown_fields_are_refused() {
+	let _clock = crate::manual();
 	let script = Script::new(grant());
 	let fixture = Fixture::tcp(build_auth(script.spawn().await)).await;
 

@@ -1,0 +1,67 @@
+python3 sh/version.test.py
+python3 sh/local.test.py
+python3 test/smoke/runner.test.py
+python3 sh/coverage.test.py
+python3 sh/size/report.test.py
+python3 sh/size/release.test.py
+python3 sh/size/nightly.test.py
+python3 bench/compare.test.py
+python3 bench/summary.test.py
+python3 bench/profile.test.py
+python3 bench/fanout.test.py
+python3 bench/lock.test.py
+python3 bench/targets.test.py
+python3 bench/kuic.test.py
+python3 bench/legacy_fuzz.test.py
+python3 bench/local.test.py
+python3 sh/gh/gst-formula.test.py
+python3 sh/changed.test.py
+python3 sh/large-files.test.py
+python3 sh/migrate.test.py
+python3 sh/shell.test.py
+python3 sh/text.test.py
+python3 sh/coverage-tables.test.py
+python3 sh/tlc.test.py
+python3 sh/tla.test.py
+python3 sh/dispatch-query.test.py
+python3 sh/quest-tasks.test.py
+python3 sh/gh/test-inventory.test.py
+python3 sh/gh/tooling-tests.test.py
+bun test ./sh/gh/remeasure.test.ts
+bun test ./sh/gh/setup.test.ts
+bun test ./sh/gh/cache.test.ts
+bun sh/gh/queue.test.ts
+python3 sh/gh/dependabot.test.py
+python3 sh/gh/install-formula.test.py
+sh/gh/release.test.sh
+bun test ./sh/gh/winget.test.ts
+sh/api-diff/breaks.test.sh
+python3 sh/api-diff/ffi_baseline.test.py
+python3 sh/api-diff/scope.test.py
+python3 sh/api-diff/reexports.test.py
+python3 sh/api-diff/rustdoc-additions.test.py
+python3 sh/gh/ffi.test.py
+bun test ./sh/gh/ffi.test.ts ./sh/gh/publish.test.ts
+python3 sh/rs/package-rename.test.py
+python3 sh/kt/gradle.test.py
+python3 infra/maven/upload.test.py
+python3 sh/rs/select.test.py
+python3 sh/rs/sort.test.py
+python3 sh/rs/lock-seeds.test.py
+python3 sh/rs/standalone-locks.test.py
+python3 sh/flake-inputs.test.py
+python3 sh/rs/config.test.py
+python3 sh/rs/hakari.test.py
+python3 sh/rs/arch.test.py
+python3 sh/rs/c_char.test.py
+python3 sh/rs/spawn.test.py
+python3 sh/rs/test-lints.test.py
+python3 sh/js/install.test.py
+python3 sh/js/playwright.test.py
+python3 sh/js/workspace.test.py
+python3 sh/js/audit.test.py
+python3 sh/gh/nightly.test.py
+python3 sh/gh/bench-report.test.py
+sh/go/publish-wrapper.test.sh
+infra/go/upload.test.sh
+python3 sh/py/package.test.py

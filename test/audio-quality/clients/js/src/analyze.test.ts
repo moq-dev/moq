@@ -29,11 +29,12 @@ const input = (samples: Sample[], extra: Partial<Input> = {}): Input => ({
 	voids: [],
 	notes: [],
 	shaper,
+	schedule: [],
 	warmupMs: 5000,
 	...extra,
 });
 
-test("recovery runs from a disturbance to audio back within a frame of where it rested before it", () => {
+test("recovery ends back near the previous rest or on the shared clock", () => {
 	const at = (lags: (number | "stalled")[]) =>
 		lags.map((lag, i) => ({
 			at: i * 250,
@@ -45,7 +46,10 @@ test("recovery runs from a disturbance to audio back within a frame of where it 
 	expect(recovery(at([...rest, "stalled", 400, 200, 60, 45, 30]), 20)).toBe(1000);
 	// Ahead of where it rested counts too, as after a target rise.
 	expect(recovery(at([...rest, -70, -20, 15, 30]), 20)).toBe(500);
-	// Settling somewhere new never returns: it lasts to the last sample.
+	// Native Opus step: the shared clock moves, then audio settles on it, far from its old lag.
+	expect(recovery(at([...rest, -14, -14, -3, -3, -3, -3]), 20)).toBe(500);
+	expect(recovery(at([...rest, -3, -3, -3]), 20)).toBe(0);
+	// Settling far from both the clock and the old rest lasts to the last sample.
 	expect(recovery(at([...rest, 200, 200, 200]), 20)).toBe(500);
 	expect(recovery(at(rest), 20)).toBe(0);
 	// Nothing before the first sample to rest on.
@@ -175,5 +179,19 @@ describe("analyze", () => {
 		const samples = clean().map((s, i) => ({ ...s, delay: i < 40 ? 100 : i < 60 ? 300 : 100 }));
 		// First audio at sample 0, the target back on its final value from sample 60.
 		expect(analyze(input(samples)).metrics.converge_ms_last).toBe(60 * 250);
+	});
+
+	test("video late count rises across the window and unthrottled A/V rows void with no picture", () => {
+		const samples = clean().map((s, i) => ({ ...s, videoLate: i < 100 ? 2 : 7 }));
+		const summary = analyze(
+			input(samples, {
+				environment: {
+					transport: "webtransport",
+					video: [{ name: "v", height: 480, framerate: 30 }],
+				},
+			}),
+		);
+		expect(summary.metrics.video_late_total).toBe(5);
+		expect(summary.voids.map((v) => v.assertion)).toContain("video");
 	});
 });

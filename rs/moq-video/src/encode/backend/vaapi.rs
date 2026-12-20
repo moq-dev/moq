@@ -46,7 +46,7 @@ use std::collections::{HashSet, VecDeque};
 use bytes::Bytes;
 use kodecs_vaapi::encode::{Config as VaapiConfig, Encoder, HRD_FRAMES, RateControl};
 
-use super::super::encoder::{Applied, Codec, Config, Preset};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::Matrix;
 use crate::frame::{DmaBuf, DrmFormat, I420, vaapi};
@@ -97,17 +97,17 @@ impl Vaapi {
 			// libva reads a zero ceiling as none at all.
 			return Err(Error::UnsupportedConfig("VA-API cannot hold a QP ceiling of 0".into()));
 		}
-		let mut vaapi = VaapiConfig::new(
-			config.width,
-			config.height,
-			config.framerate.rounded(),
+		let vaapi = VaapiConfig {
+			codec,
+			width: config.width,
+			height: config.height,
+			framerate: config.framerate.rounded(),
 			bitrate,
-			std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
-		);
-		vaapi.codec = codec;
-		vaapi.device = vaapi::device(codec, config.device.render());
-		vaapi.color = vaapi::color(color)?;
-		vaapi.qp = min_qp..=max_qp;
+			gop: std::num::NonZeroU32::new(interval).unwrap_or(std::num::NonZeroU32::MIN),
+			qp: min_qp..=max_qp,
+			device: vaapi::device(codec, config.device.render()),
+			color: vaapi::color(color)?,
+		};
 		let encoder = Encoder::new(vaapi).map_err(|e| Error::codec(anyhow::anyhow!("VAAPI encoder init: {e:?}")))?;
 
 		tracing::info!(
@@ -226,7 +226,8 @@ impl Backend for Vaapi {
 
 	fn applied(&self) -> Applied {
 		// kodecs-vaapi codes IDR and P pictures one frame at a time and exposes no
-		// effort control, so every preset gets the same controls.
+		// effort control, so every preset gets the same controls. It sets
+		// `disable_frame_skip` on every picture, so rate control never drops one.
 		let rate = match self.encoder.rate_control() {
 			RateControl::Variable => "VBR",
 			RateControl::Constant => "CBR",
@@ -235,11 +236,12 @@ impl Backend for Vaapi {
 		Applied::new(
 			Preset::LowLatency,
 			format!(
-				"IDR/P only, one frame in flight, {rate} within QP {}-{}, {HRD_FRAMES}-frame HRD",
+				"IDR/P only, one frame in flight, {rate} within QP {}-{}, {HRD_FRAMES}-frame HRD, no frame skipping",
 				qp.start(),
 				qp.end()
 			),
 		)
+		.with_frame_drops(FrameDrops::Never)
 	}
 }
 
@@ -380,11 +382,11 @@ mod tests {
 	fn the_nv12_staging_buffer_is_rewritten_per_frame() {
 		let mut nv12 = Vec::new();
 		let large = Size::new(64, 64);
-		let large = I420::from_rgba(&gradient_rgba(large), large.width * 4, large).unwrap();
+		let large = I420::from_rgba_inferred(&gradient_rgba(large), large).unwrap();
 		i420_to_nv12(&large, &mut nv12);
 
 		let small = Size::new(32, 16);
-		let small = I420::from_rgba(&gradient_rgba(small), small.width * 4, small).unwrap();
+		let small = I420::from_rgba_inferred(&gradient_rgba(small), small).unwrap();
 		i420_to_nv12(&small, &mut nv12);
 
 		let luma = small.y().len();
@@ -402,7 +404,7 @@ mod tests {
 		let Some(mut backend) = backend() else { return };
 		let size = Size::new(WIDTH, HEIGHT);
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 		let frames: Vec<Frame> = (0..5)
 			.map(|i| Frame::new(at(i), Surface::rgba(&rgba, size).unwrap()))
 			.collect();
@@ -419,7 +421,7 @@ mod tests {
 		let Some(mut backend) = backend() else { return };
 		let size = Size::new(WIDTH, HEIGHT);
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 
 		// A software-encoded source stream, decoded by VA-API into DMA-BUFs.
 		let mut source = CrateEncoder::new(&Config {
@@ -477,7 +479,7 @@ mod tests {
 		assert_eq!(buffer.format(), crate::DrmFormat::NV12);
 		assert_eq!((buffer.width(), buffer.height()), (WIDTH, HEIGHT));
 
-		let expected = I420::from_rgba(&rgba, source_size.width * 4, source_size)
+		let expected = I420::from_rgba_inferred(&rgba, source_size)
 			.unwrap()
 			.resize(Size::new(WIDTH, HEIGHT))
 			.unwrap();
@@ -503,7 +505,7 @@ mod tests {
 			eprintln!("skipping: no VA-API device to allocate a BGRX surface on");
 			return;
 		};
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 
 		let decoded = round_trip(&mut backend, &[Frame::new(at(0), Surface::DmaBuf(buffer))]);
 		assert!(
@@ -529,7 +531,7 @@ mod tests {
 			return;
 		};
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, size.width * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 		let mut frames = Vec::new();
 		for i in 0..3 {
 			let Some(buffer) = vaapi::testing::bgrx_dmabuf(&rgba, size) else {
@@ -752,7 +754,7 @@ mod tests {
 		let Some(mut backend) = backend() else { return };
 		let size = Size::new(WIDTH, HEIGHT);
 		let rgba = gradient_rgba(size);
-		let expected = I420::from_rgba(&rgba, WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&rgba, size).unwrap();
 		let frames: Vec<Frame> = (0..3)
 			.map(|i| {
 				let buffer = vaapi::testing::unimportable_dmabuf(expected.clone());
@@ -773,7 +775,7 @@ mod tests {
 	#[test]
 	fn a_refused_dmabuf_is_resized_on_the_cpu() {
 		let size = Size::new(WIDTH, HEIGHT);
-		let expected = I420::from_rgba(&gradient_rgba(size), WIDTH * 4, size).unwrap();
+		let expected = I420::from_rgba_inferred(&gradient_rgba(size), size).unwrap();
 		let buffer = vaapi::testing::unimportable_dmabuf(expected.clone());
 		let half = Size::new(WIDTH / 2, HEIGHT / 2);
 		let scaled = Frame::new(at(0), Surface::DmaBuf(buffer))
@@ -784,6 +786,31 @@ mod tests {
 		};
 		let reference = expected.resize(half).unwrap();
 		assert_eq!(mae(pixels.y(), reference.y()), 0, "the CPU path is the CPU resize");
+	}
+
+	/// Rate control never drops a frame, even under a cap far below what fresh
+	/// noise costs, and the report says so whatever was asked for.
+	#[test]
+	fn every_frame_comes_out_under_a_tight_cap() {
+		use super::super::test_util::noise_units;
+
+		for codec in [Codec::H264, Codec::H265] {
+			for frame_drops in [FrameDrops::Allowed, FrameDrops::Never] {
+				let config = Config {
+					bitrate: Some(moq_net::bandwidth::Rate::from_bps(50_000)),
+					codec,
+					frame_drops,
+					..config_at(Size::new(640, 480))
+				};
+				let Some((fed, units)) = noise_units(&config, 30) else {
+					eprintln!("skipping: no VA-API {codec:?} encoder");
+					continue;
+				};
+				assert_eq!(units, fed, "{codec:?} {frame_drops:?} dropped a frame");
+				let applied = CrateEncoder::new(&config).unwrap().applied();
+				assert_eq!(applied.frame_drops, FrameDrops::Never, "{codec:?} {frame_drops:?}");
+			}
+		}
 	}
 
 	/// The SPS names the color space the stream was configured with, read back
@@ -818,103 +845,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod hardware_tests {
-	use super::*;
-	use crate::{FrameRate, Output, Size, decode, encode};
-	use moq_net::Timestamp;
-
-	/// Decode one 1080p source and scale/encode every picture at each ladder size.
-	/// Explicitly requested hardware must fail, never skip or accept CPU transfers.
-	/// The tests above check pixels with an independent software decoder; this
-	/// proof deliberately compiles without a software codec.
-	#[test]
-	#[ignore = "requires a VA-API decode/VPP/encode device"]
-	fn vaapi_1080p_ladder_stays_on_the_gpu() {
-		const FRAMES: usize = 12;
-		let size = Size::new(1920, 1080);
-		let mut config = Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap());
-		config.backend = encode::Backend::Hardware;
-		let mut source = encode::Encoder::new(&config).expect("hardware source encoder");
-		assert_eq!(source.name(), NAME, "run on a VA-API host without NVIDIA");
-		let video = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			in_band: true,
-			profile: 0x4d,
-			constraints: 0,
-			level: 40,
-		});
-		let mut config = decode::Config::new();
-		config.backend = decode::Backend::Hardware;
-		config.output = Output::Native;
-		let mut decoder = decode::Decoder::new(&video, &config).expect("hardware source decoder");
-		assert_eq!(decoder.name(), crate::decode::backend::vaapi::NAME);
-
-		let pixels = I420::new(size, vec![128; size.pixels() as usize * 3 / 2]).unwrap();
-		let mut frames = Vec::new();
-		for index in 0..FRAMES {
-			let timestamp = Timestamp::from_micros(index as u64 * 33_333).unwrap();
-			let frame = Frame::new(timestamp, Surface::I420(pixels.clone()));
-			for packet in source.encode_all(&frame).expect("encode source") {
-				frames.extend(
-					decoder
-						.decode_all(&packet.payload, packet.timestamp, packet.keyframe)
-						.expect("decode source"),
-				);
-			}
-		}
-		for packet in source.flush_all().expect("finish source") {
-			frames.extend(
-				decoder
-					.decode_all(&packet.payload, packet.timestamp, packet.keyframe)
-					.expect("decode source tail"),
-			);
-		}
-		frames.extend(decoder.flush_all().expect("flush source decoder"));
-		assert_eq!(frames.len(), FRAMES);
-		assert!(
-			frames.iter().all(|frame| matches!(frame.surface, Surface::DmaBuf(_))),
-			"decode downloaded pixels"
-		);
-
-		for size in [Size::new(1280, 720), Size::new(852, 480), Size::new(640, 360)] {
-			let mut config = Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap());
-			config.color = frames[0].surface.color();
-			let mut encoder = Vaapi::new(&config).expect("rung encoder");
-			let mut output = decode::Decoder::new(
-				&video,
-				&decode::Config {
-					backend: decode::Backend::Hardware,
-					output: Output::Native,
-					..decode::Config::new()
-				},
-			)
-			.expect("rung decoder");
-			assert_eq!(output.name(), crate::decode::backend::vaapi::NAME);
-			let mut decoded = Vec::new();
-			for (index, frame) in frames.iter().enumerate() {
-				let scaled = frame
-					.resize(size, &crate::resize::Config::default())
-					.expect("VPP resize");
-				assert!(
-					matches!(scaled.surface, Surface::DmaBuf(_)),
-					"{size}: resize downloaded pixels"
-				);
-				assert_eq!(scaled.size(), size);
-				for packet in encoder.encode_all(&scaled, index == 0).expect("encode rung") {
-					decoded.extend(
-						output
-							.decode_all(&packet.payload, packet.timestamp, packet.keyframe)
-							.expect("decode rung"),
-					);
-				}
-			}
-			decoded.extend(output.flush_all().expect("flush rung decoder"));
-			assert_eq!(encoder.gpu_frames, FRAMES as u64, "{size}: encoder used CPU transfers");
-			assert!(encoder.refused.is_empty());
-			assert_eq!(decoded.len(), FRAMES, "{size}: lost output pictures");
-			assert!(
-				decoded.iter().all(|frame| frame.size() == size),
-				"{size}: wrong output size"
-			);
-		}
-	}
-}
+mod vaapi_gpu;

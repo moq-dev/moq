@@ -25,10 +25,10 @@ pub(crate) enum ConnectionEventInner {
 
 /// The events an endpoint sends a connection besides its datagrams on path 0
 #[derive(Debug)]
-#[expect(clippy::large_enum_variant, reason = "boxed whole in `ConnectionEventInner::Other`")]
 pub(crate) enum OtherEvent {
-	/// New connection identifiers have been issued for the Connection, all for one path
-	NewIdentifiers(PathId, Vec<IssuedCid>, Instant),
+	/// New connection identifiers have been issued for the Connection, all for one path, answering
+	/// a request for this many
+	NewIdentifiers(PathId, Vec<IssuedCid>, Instant, u64),
 	/// A datagram whose first packet named a connection ID issued for a path other than 0
 	PathDatagram(PathDatagram),
 }
@@ -39,6 +39,8 @@ pub(crate) struct DatagramConnectionEvent {
 	pub(crate) now: Instant,
 	pub(crate) arrival: Option<Instant>,
 	pub(crate) remote: SocketAddr,
+	/// The local IP address the datagram arrived at, if the socket reports it
+	pub(crate) local_ip: Option<IpAddr>,
 	pub(crate) ecn: Option<EcnCodepoint>,
 	pub(crate) first_decode: PartialDecode,
 	pub(crate) remaining: Option<BytesMut>,
@@ -46,15 +48,8 @@ pub(crate) struct DatagramConnectionEvent {
 
 /// A datagram for a path other than 0, which only a connection that negotiated multipath has
 #[derive(Debug)]
-#[allow(
-	dead_code,
-	reason = "a one-path connection drops it unread; the many-path route reads it"
-)]
 pub(crate) struct PathDatagram {
 	pub(crate) path: PathId,
-	/// The local IP address the datagram arrived at, if the socket reports it: a path the peer
-	/// opens replies from there
-	pub(crate) local_ip: Option<IpAddr>,
 	pub(crate) datagram: DatagramConnectionEvent,
 }
 
@@ -108,6 +103,9 @@ pub(crate) enum EndpointEventInner {
 	Drained,
 	/// The reset token and/or address eligible for generating resets on a path has been updated
 	ResetToken(PathId, SocketAddr, ResetToken),
+	/// The path was abandoned, so a stateless reset for it closes nothing: forget its reset token,
+	/// while its connection IDs stay routed until `RetirePath`
+	ForgetResetToken(PathId),
 	/// The connection needs connection identifiers for a path
 	NeedIdentifiers(PathId, Instant, u64),
 	/// Stop routing connection ID for this path and sequence number to the connection
@@ -118,10 +116,6 @@ pub(crate) enum EndpointEventInner {
 	/// Path IDs are never reused, so the connection names this path in no later event: the
 	/// endpoint would record a path anew for a later `NeedIdentifiers` or `ResetToken`. Path 0's
 	/// handshake routes, its Initial ID and a zero-length ID's addresses, stay until the drain.
-	#[allow(
-		dead_code,
-		reason = "only the many-path route retires a path; the tests drive it until then"
-	)]
 	RetirePath(PathId),
 }
 
@@ -241,10 +235,6 @@ impl EcnCodepoint {
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct IssuedCid {
 	/// The path it addresses
-	#[allow(
-		dead_code,
-		reason = "only the many-path route reads it; the tests check it until then"
-	)]
 	pub(crate) path: PathId,
 	pub(crate) sequence: u64,
 	pub(crate) id: ConnectionId,

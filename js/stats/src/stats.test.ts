@@ -7,6 +7,8 @@ import {
 	bucketTrack,
 	Consumer,
 	Nodes,
+	OutcomeSchema,
+	outcomesTrack,
 	PresenceSchema,
 	parseBucketTrack,
 	parseNodePath,
@@ -69,17 +71,22 @@ test("a bucket follows the listing to each new run", async () => {
 		frame: { tiers: { "": { paths: { cam: { publisher: { bytes: 9 } } } } } },
 	});
 
-	// A new run replaces the old one, whose counters start over.
+	// The next run starts its counters over.
 	const second = publish(broadcast, "bucket.e2.json");
+	first.finish();
 	broadcast.removeTrack("bucket.e1.json");
 	second.update({ epoch: "e2", tiers: {} }, key());
 	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "e2", tiers: {} } });
 
 	// Another bucket's run is not this one's.
 	publish(broadcast, "acme/bucket.e3.json").update({ epoch: "e3" }, key());
+	second.finish();
 	broadcast.removeTrack("bucket.e2.json");
 	expect(await bucket.next()).toEqual({ kind: "ended" });
 
+	const resumed = publish(broadcast, "bucket.e4.json");
+	resumed.update({ epoch: "e4" }, key());
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "e4" } });
 	bucket.close();
 	expect(await bucket.next()).toBeUndefined();
 	origin.close();
@@ -133,11 +140,33 @@ test("a frame names each counter once and a missing counter reads zero", () => {
 		// A label that never routed sends no `routes`.
 		routes: { changed: 0, closed: { other: 0 } },
 	});
+	// A node that predates a reading leaves it absent, distinct from a measured zero.
+	expect(PresenceSchema.parse({}).subscribers).toBeUndefined();
+	expect(PresenceSchema.parse({ subscribers: 0 }).subscribers).toBe(0);
+	expect(PresenceSchema.parse({ subscribers: 2 }).subscribers).toBe(2);
+	expect(PresenceSchema.parse({}).transmitted_bytes).toBeUndefined();
+	expect(PresenceSchema.parse({ transmitted_bytes: 0 }).transmitted_bytes).toBe(0);
 	// The pre-rename spellings are neither read nor kept.
 	expect(PresenceSchema.parse({ sessions: 4, sessions_closed: 2 })).toMatchObject({
 		sessions_started: 0,
 		sessions_ended: 0,
 	});
+});
+
+test("ingress timeliness decodes, a missing bucket or counter reading zero", () => {
+	const traffic = TrafficSchema.parse({ drift: { "50ms": 900, "2s": 40 }, timestamp_regressions: 2, stalls: 1 });
+	expect(traffic.drift).toEqual({
+		"50ms": 900,
+		"100ms": 0,
+		"250ms": 0,
+		"500ms": 0,
+		"1s": 0,
+		"2s": 40,
+		"5s": 0,
+		inf: 0,
+	});
+	expect(traffic).toMatchObject({ timestamp_regressions: 2, stalls: 1 });
+	expect(TrafficSchema.parse({}).drift.inf).toBe(0);
 });
 
 test("a path reads since when each side holds it announced", () => {
@@ -191,4 +220,74 @@ test("a bucket reader refuses a bucket no track name could carry", () => {
 	for (const bucket of ["/acme", "acme/", "acme//live"]) expect(() => consumer.bucket(bucket)).toThrow();
 	consumer.bucket("acme/live").close();
 	origin.close();
+});
+
+test("outcomes preserve distinct records across groups", async () => {
+	const origin = new Origin.Producer();
+	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
+	expect(outcomesTrack("")).toBe("outcomes.json");
+	const track = defined(broadcast.createTrack("team/outcomes.json"));
+	const reader = new Consumer(broadcast.consume()).outcomes("team");
+	const encoder = new Json.Stream.Encoder();
+	const events: unknown[] = await Bun.file(new URL("../../../rs/moq-stats/outcomes.json", import.meta.url)).json();
+	const future = { type: "refused", at: 0, endpoint: null, reason: "future" };
+	track.appendGroup({ timestamp: key(), payload: encoder.encode(future) }).finish();
+	await expect(reader.next()).rejects.toThrow();
+	for (const event of events) {
+		const group = track.appendGroup({ timestamp: key(), payload: encoder.encode(event) });
+		group.finish();
+		expect(event).toEqual(await reader.next());
+	}
+	expect(OutcomeSchema.safeParse({ type: "failed", at: 0, reason: "transport", endpoint: null }).success).toBe(false);
+	reader.close();
+	origin.close();
+});
+
+test("a slow bucket reader drains the active run before switching or reporting listing failure", async () => {
+	const origin = new Origin.Producer();
+	const broadcast = origin.route(Path.from(".stats/node/a")).broadcast;
+	const consumer = broadcast.consume();
+	const tracks = consumer.tracks();
+	consumer.tracks = () => tracks;
+	const bucket = new Consumer(consumer).bucket("");
+	const first = publish(broadcast, "bucket.one.json");
+	first.update({ epoch: "one" }, key());
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "one" } });
+
+	// Unlisting leaves the subscription open for the final counters.
+	broadcast.removeTrack("bucket.one.json");
+	const pending = bucket.next();
+	const skipped = publish(broadcast, "bucket.two.json");
+	skipped.update({ epoch: "two" }, key());
+	await yieldNow();
+	skipped.finish();
+	broadcast.removeTrack("bucket.two.json");
+	const live = publish(broadcast, "bucket.three.json");
+	live.update({ epoch: "three" }, key());
+	first.update({ epoch: "one", tiers: { "": {} } }, key());
+	first.finish();
+	expect(await pending).toMatchObject({ kind: "frame", frame: { epoch: "one", tiers: { "": {} } } });
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "three" } });
+
+	const failure = new Error("listing failed");
+	tracks.next = async () => {
+		throw failure;
+	};
+	live.update({ epoch: "three", tiers: { "": {} } }, key());
+	live.finish();
+	expect(await bucket.next()).toMatchObject({ kind: "frame", frame: { epoch: "three", tiers: { "": {} } } });
+	await expect(bucket.next()).rejects.toBe(failure);
+	expect(await bucket.next()).toBeUndefined();
+	origin.close();
+});
+
+test("keeps viewer lag and drops only when the sender reports them", () => {
+	const dropped = { bytes: 7, frames: 1, groups: 1, datagrams: 0 };
+	const reported = TrafficSchema.parse({ lag: { "100ms": 9, inf: 3 }, dropped });
+	expect(reported).toMatchObject({ lag: { "50ms": 0, "100ms": 9, inf: 3 }, dropped });
+	const unsupported = TrafficSchema.parse({});
+	expect(unsupported).not.toHaveProperty("lag");
+	expect(unsupported).not.toHaveProperty("dropped");
+	expect(unsupported.stale).toEqual({ bytes: 0, frames: 0, groups: 0 });
+	expect(TrafficSchema.safeParse({ lag: { inf: -1 } }).success).toBe(false);
 });

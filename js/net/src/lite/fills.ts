@@ -65,6 +65,12 @@ export function refuseRun(runs: readonly Refused[], start: bigint, end: bigint, 
 	return [...removeRun(runs, start, end), { start, end, refusal }].sort(byStart);
 }
 
+/** Groups left for a recovery's fallback verdict. */
+export function recoveryGaps(tail: Tail, refused: readonly Refused[], start: bigint, end: bigint): Run[] {
+	// A proven tail can forget a run whose refusal a fill has already taken.
+	return subtractRuns(runGaps(tail.accounted(start, end), start, end), refused);
+}
+
 /**
  * A subscription asking again, as history that never goes stale, for groups another one dropped as stale or
  * already delivered, which a fill still owes: what the subscriber opens for a {@link RangeFills}.

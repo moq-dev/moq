@@ -13,9 +13,9 @@
 //! takes in the rest.
 //!
 //! Across policies a range is dropped only once ranges at policies
-//! [covering](Policy::covers) its own cover its span. With one policy there is nothing to
-//! fold, so a change costs O(log n) as above. With several, the fold is redone only when one
-//! policy's union moves, at the cost of the union's own length.
+//! [covering](Policy::covers) its own cover its span. Check only the larger of
+//! the old and new spans against higher policies. The same check handles a merge
+//! on insertion and its inverse, a split on removal. Only a reader pays to fold.
 
 use std::cell::OnceCell;
 use std::cmp::Reverse;
@@ -28,14 +28,15 @@ use super::super::{Order, Range, Start};
 use super::{add, remove};
 use crate::model::subscription::{Policy, max_of};
 
-/// Every subscriber's ranges, counted so that one change costs O(log n) unless several
-/// policies are asked and it moves the union of its policy's ranges.
+type Rank = (Reverse<i8>, Reverse<Order>);
+
+/// Every subscriber's ranges, with the folded union materialized only on demand.
 #[derive(Default)]
 pub(super) struct Ranges {
-	/// The ranges of each policy, those covering others first.
-	classes: BTreeMap<(Reverse<i8>, Reverse<Order>), (Policy, Class)>,
-	/// The union, until a change moves it. Kept while several policies are asked, to tell
-	/// whether a change moved it.
+	classes: BTreeMap<Rank, (Policy, Class)>,
+	/// Build from the first edit: the retune that adds the third policy
+	/// must not have to replay every range already held.
+	times: Times,
 	union: OnceCell<Vec<Range>>,
 }
 
@@ -46,10 +47,13 @@ impl Ranges {
 			return false;
 		}
 		let policy = range.policy();
-		let several = self.classes.len() > 1 || self.classes.keys().any(|rank| *rank != policy.rank());
-		self.held(several);
-		let (_, class) = (self.classes.entry(policy.rank())).or_insert_with(|| (policy, Class::default()));
-		class.add(range) && self.moved(several)
+		let rank = policy.rank();
+		let top = self.classes.keys().next().is_none_or(|&first| first >= rank);
+		let (_, class) = self.classes.entry(rank).or_insert_with(|| (policy, Class::default()));
+		let moved = class.add(range);
+		let shape = (moved && !top).then(|| class.extent(range));
+		self.times.edit(range, Edit::Add);
+		moved && self.visible(rank, shape)
 	}
 
 	/// Uncount `range`, returning whether the union changed.
@@ -57,43 +61,57 @@ impl Ranges {
 		if range.is_empty() {
 			return false;
 		}
-		let several = self.classes.len() > 1;
-		self.held(several);
 		let rank = range.policy().rank();
+		let top = self.classes.keys().next() == Some(&rank);
 		let (_, class) = self.classes.get_mut(&rank).expect("a counted policy");
+		// The old run can split into many pieces. Save its extent before the edit.
+		let shape = (!top).then(|| class.extent(range));
 		let moved = class.remove(range);
 		if class.held == 0 {
 			self.classes.remove(&rank);
 		}
-		moved && self.moved(several)
+		self.times.edit(range, Edit::Remove);
+		moved && self.visible(rank, shape)
 	}
 
-	/// The union in [`Range`] order, costing its own length rather than the audience's.
+	/// The union in [`Range`] order.
 	pub(super) fn union(&self) -> Vec<Range> {
 		self.union.get_or_init(|| self.fold()).clone()
 	}
 
-	/// Hold the union before a change when `several` policies are asked around it, so
-	/// [`Self::moved`] has it to compare against.
-	fn held(&self, several: bool) {
-		if several {
-			self.union.get_or_init(|| self.fold());
-		}
+	/// The highest-ranked policy across every counted range without materializing the union.
+	pub(super) fn top_policy(&self) -> Option<Policy> {
+		self.classes.first_key_value().map(|(_, (policy, _))| *policy)
 	}
 
-	/// Whether a change that moved one policy's union moved the union: always with one policy
-	/// asked, and otherwise only when the fold comes out different.
-	fn moved(&mut self, several: bool) -> bool {
-		let Some(old) = self.union.take() else {
-			return true;
+	/// A fold drops whole runs. If higher policies hide the larger run, they also
+	/// hide every piece and nothing below can notice. Otherwise this policy's
+	/// own output changes, whatever happens below it.
+	fn visible(&mut self, rank: Rank, shape: Option<Shape>) -> bool {
+		let mut above = self.classes.range(..rank);
+		let covered = match shape {
+			None => false,
+			Some(Shape::Empty) => unreachable!(),
+			Some(Shape::Open) => above.any(|(_, (_, class))| class.open > 0),
+			Some(Shape::Oldest(end)) => {
+				above.any(|(_, (_, class))| class.open > 0 || class.oldest.range(end..).next().is_some())
+			}
+			Some(Shape::Join(join, budget)) => above.any(|(_, (_, class))| {
+				class.open > 0
+					|| class
+						.joins
+						.get(&join)
+						.is_some_and(|budgets| budgets.range(budget..).next().is_some())
+			}),
+			Some(Shape::Time(start, end)) => {
+				above.any(|(_, (_, class))| class.open > 0)
+					|| self.times.covered(rank, start, end.map_or(u64::MAX, |e| e - 1))
+			}
 		};
-		if !several {
-			return true;
+		if !covered {
+			self.union.take();
 		}
-		let union = self.fold();
-		let moved = union != old;
-		self.union = OnceCell::from(union);
-		moved
+		!covered
 	}
 
 	/// Fold every policy's union, dropping a range that ranges at covering policies cover.
@@ -227,6 +245,15 @@ impl Shape {
 }
 
 impl Class {
+	fn extent(&mut self, range: Range) -> Shape {
+		if let Start::Time(start) = range.start {
+			let (start, end) = self.time.run(start);
+			Shape::Time(start, end)
+		} else {
+			Shape::of(&range)
+		}
+	}
+
 	/// Count `range`, returning whether the union changed.
 	fn add(&mut self, range: Range) -> bool {
 		let hidden = self.open > 0;
@@ -338,6 +365,116 @@ impl Class {
 	}
 }
 
+/// A compressed radix tree. Each span is counted at the maximal aligned
+/// intervals it contains. Only those intervals and branch points need nodes:
+/// n isolated timestamps take 2n-1 nodes whatever their spacing.
+#[derive(Default)]
+struct Times(Option<Box<Interval>>);
+
+struct Interval {
+	first: u64,
+	last: u64,
+	here: BTreeMap<Rank, usize>,
+	left: Times,
+	right: Times,
+	/// Worst winning rank across the entire interval, None if it has a gap.
+	worst: Option<Rank>,
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+	Add,
+	Remove,
+}
+
+impl Times {
+	fn edit(&mut self, range: Range, edit: Edit) {
+		if let Start::Time(start) = range.start {
+			self.shift(range.policy().rank(), start, range.end.unwrap_or(u64::MAX), edit);
+		}
+	}
+
+	fn shift(&mut self, rank: Rank, start: u64, end: u64, edit: Edit) {
+		#[cfg(test)]
+		tests::visit();
+		if self.0.as_ref().is_none_or(|node| start < node.first || end > node.last) {
+			// Insert the smallest aligned ancestor containing both spans.
+			// A removed range already has every node at which it was counted.
+			debug_assert!(matches!(edit, Edit::Add));
+			let first = self.0.as_ref().map_or(start, |node| start.min(node.first));
+			let last = self.0.as_ref().map_or(end, |node| end.max(node.last));
+			let mask = u64::MAX.checked_shr((first ^ last).leading_zeros()).unwrap_or(0);
+			let mut parent = Box::new(Interval {
+				first: first & !mask,
+				last: last | mask,
+				here: BTreeMap::new(),
+				left: Times::default(),
+				right: Times::default(),
+				worst: None,
+			});
+			if let Some(child) = self.0.take() {
+				if child.first <= parent.first.midpoint(parent.last) {
+					parent.left.0 = Some(child);
+				} else {
+					parent.right.0 = Some(child);
+				}
+			}
+			self.0 = Some(parent);
+		}
+		let node = self.0.as_mut().expect("interval contains edit");
+		let mid = node.first.midpoint(node.last);
+		if start == node.first && end == node.last {
+			match edit {
+				Edit::Add => add(&mut node.here, rank),
+				Edit::Remove => remove(&mut node.here, rank),
+			};
+		} else {
+			if start <= mid {
+				node.left.shift(rank, start, end.min(mid), edit);
+			}
+			if end > mid {
+				node.right.shift(rank, start.max(mid + 1), end, edit);
+			}
+		}
+		if node.here.is_empty() && (node.left.0.is_none() || node.right.0.is_none()) {
+			self.0 = node.left.0.take().or_else(|| node.right.0.take());
+			return;
+		}
+		// A compressed child may leave a gap before or after its own span.
+		let across = node
+			.left
+			.whole(node.first, mid)
+			.zip(node.right.whole(mid.saturating_add(1), node.last))
+			.map(|(left, right)| left.max(right));
+		node.worst = node.here.keys().next().copied().into_iter().chain(across).min();
+	}
+
+	fn whole(&self, first: u64, last: u64) -> Option<Rank> {
+		let node = self.0.as_ref()?;
+		(node.first == first && node.last == last)
+			.then_some(node.worst)
+			.flatten()
+	}
+
+	fn covered(&self, rank: Rank, start: u64, end: u64) -> bool {
+		#[cfg(test)]
+		tests::visit();
+		let Some(node) = &self.0 else { return false };
+		if start < node.first || end > node.last {
+			return false;
+		}
+		if node.worst.is_some_and(|worst| worst < rank) {
+			return true;
+		}
+		if start == node.first && end == node.last {
+			return false;
+		}
+		let mid = node.first.midpoint(node.last);
+		(start > mid || node.left.covered(rank, start, end.min(mid)))
+			&& (end <= mid || node.right.covered(rank, start.max(mid + 1), end))
+	}
+}
+
 /// Signed boundary counts over group starts: the coverage of the time ranges.
 #[derive(Default)]
 struct Coverage {
@@ -361,6 +498,49 @@ struct Node {
 }
 
 impl Coverage {
+	/// Maximal run containing a covered start. Find the last transition out
+	/// of zero on the left and the first return to zero on the right.
+	fn run(&mut self, start: u64) -> (u64, Option<u64>) {
+		let (through, rest) = split(self.root.take(), &start, true);
+		let mut offset = 0;
+		let mut cursor = &through;
+		let mut first = None;
+		while let Some(node) = cursor {
+			#[cfg(test)]
+			tests::visit();
+			let before = offset + sum(&node.left);
+			let at = before + node.delta;
+			if at == 0 || at.saturating_add(low(&node.right)) == 0 {
+				cursor = &node.right;
+				offset = at;
+			} else if before == 0 {
+				first = Some(node.key);
+				break;
+			} else {
+				cursor = &node.left;
+			}
+		}
+		let mut offset = sum(&through);
+		let mut cursor = &rest;
+		let mut end = None;
+		while let Some(node) = cursor {
+			#[cfg(test)]
+			tests::visit();
+			if offset.saturating_add(low(&node.left)) == 0 {
+				cursor = &node.left;
+			} else {
+				offset += sum(&node.left) + node.delta;
+				if offset == 0 {
+					end = Some(node.key);
+					break;
+				}
+				cursor = &node.right;
+			}
+		}
+		self.root = merge(through, rest);
+		(first.expect("a covered start"), end)
+	}
+
 	/// Count `delta` more ranges over `start..end`, open when `end` is `None`.
 	fn add(&mut self, start: u64, end: Option<u64>, delta: i64) {
 		self.shift(start, delta);
@@ -428,6 +608,8 @@ fn low(link: &Link) -> i64 {
 
 /// Split into the keys below `key` (through it when `inclusive`) and the rest.
 fn split(link: Link, key: &u64, inclusive: bool) -> (Link, Link) {
+	#[cfg(test)]
+	tests::visit();
 	let Some(mut node) = link else {
 		return (None, None);
 	};
@@ -446,6 +628,8 @@ fn split(link: Link, key: &u64, inclusive: bool) -> (Link, Link) {
 
 /// Join two treaps, every key of `left` below every key of `right`.
 fn merge(left: Link, right: Link) -> Link {
+	#[cfg(test)]
+	tests::visit();
 	match (left, right) {
 		(None, link) | (link, None) => link,
 		(Some(mut left), Some(mut right)) => {
@@ -467,6 +651,8 @@ fn merge(left: Link, right: Link) -> Link {
 /// A subtree entered covered whose running sum never reaches zero holds no boundary of the
 /// union, so it is skipped whole: the walk visits O(log n) nodes per span it returns.
 fn walk(link: &Link, offset: i64, runs: &mut Vec<(u64, Option<u64>)>) {
+	#[cfg(test)]
+	tests::visit();
 	let Some(node) = link else {
 		return;
 	};
@@ -485,70 +671,4 @@ fn walk(link: &Link, offset: i64, runs: &mut Vec<(u64, Option<u64>)>) {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::super::super::super::subscription::union;
-	use super::*;
-	use rand::{RngExt, SeedableRng};
-
-	/// A range from the oldest group with an end takes in every one ending before it, so only
-	/// the furthest end moves the union.
-	#[test]
-	fn ranges_from_the_oldest_keep_only_the_furthest_end() {
-		let oldest = |end| Range {
-			start: Start::Oldest,
-			end: Some(end),
-			..Range::ALL
-		};
-		let mut ranges = Ranges::default();
-		assert!(ranges.add(oldest(3)));
-		assert!(ranges.add(oldest(5)), "a further end moves the union");
-		assert!(!ranges.add(oldest(4)), "a nearer one does not");
-		assert!(!ranges.add(oldest(5)));
-		assert_eq!(ranges.union(), [oldest(5)]);
-		assert!(!ranges.remove(oldest(5)), "another holds the furthest end");
-		assert!(!ranges.remove(oldest(3)));
-		assert!(ranges.remove(oldest(5)), "the furthest end left");
-		assert_eq!(ranges.union(), [oldest(4)]);
-	}
-
-	/// Each change reports exactly whether the union moved, and the union matches a full fold
-	/// of what is held, across a few policies that cover one another in each way.
-	#[test]
-	fn incremental_union_matches_a_full_fold() {
-		let mut rng = rand::rngs::StdRng::seed_from_u64(0x72616e676573);
-		let start = |rng: &mut rand::rngs::StdRng| match rng.random_range(0..10) {
-			0 => Start::Oldest,
-			1 => Start::Live {
-				// One in four with no lag limit.
-				min: [None, Some(0), Some(1), Some(2)][rng.random_range(0..4)].map(Duration::from_millis),
-				max: [None, Some(Duration::ZERO), Some(Duration::from_millis(5))][rng.random_range(0..3)],
-			},
-			_ => Start::Time(rng.random_range(0..12)),
-		};
-		let mut ranges = Ranges::default();
-		let mut held: Vec<Range> = Vec::new();
-		for step in 0..50_000 {
-			let grow = if held.len() < 24 { 0.65 } else { 0.35 };
-			let before = union(held.iter().copied());
-			let changed = if held.is_empty() || rng.random_bool(grow) {
-				let range = Range {
-					start: start(&mut rng),
-					end: rng.random_bool(0.6).then(|| rng.random_range(0..12)),
-					priority: rng.random_range(0..3),
-					order: match rng.random_bool(0.5) {
-						true => Order::Ascending,
-						false => Order::Descending,
-					},
-				};
-				held.push(range);
-				ranges.add(range)
-			} else {
-				let range = held.swap_remove(rng.random_range(0..held.len()));
-				ranges.remove(range)
-			};
-			let after = union(held.iter().copied());
-			assert_eq!(ranges.union(), after, "step {step}");
-			assert_eq!(changed, before != after, "step {step}");
-		}
-	}
-}
+mod tests;

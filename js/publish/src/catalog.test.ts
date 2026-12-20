@@ -6,6 +6,7 @@ import * as Json from "@moq/json";
 import { Time, Track } from "@moq/net";
 import { Effect } from "@moq/signals";
 import { CatalogProducer, serveCatalog } from "./catalog.ts";
+import { identity } from "./publication.ts";
 
 test("catalog producer seeds subscribers and fans out edits", async () => {
 	const catalog = new CatalogProducer();
@@ -226,6 +227,12 @@ test("a reconnecting subscriber is seeded with the full current catalog", async 
 	effect.close();
 });
 
+const mediaConfigs = {
+	audio: { codec: "opus", sampleRate: 48000, numberOfChannels: 2 },
+	video: { codec: "avc1.64001f" },
+	text: { format: "vtt" },
+};
+
 for (const field of ["jitter", "delay"] as const) {
 	test(`catalog producer refuses zero ${field} before retaining an edit`, () => {
 		const catalog = new CatalogProducer();
@@ -235,13 +242,7 @@ for (const field of ["jitter", "delay"] as const) {
 					Object.assign(value, {
 						[section]: {
 							renditions: {
-								media: {
-									codec: "opus",
-									container: { kind: "legacy" },
-									sampleRate: 48000,
-									numberOfChannels: 2,
-									[field]: 0,
-								},
+								media: { ...mediaConfigs[section], container: { kind: "legacy" }, [field]: 0 },
 							},
 						},
 					});
@@ -251,6 +252,7 @@ for (const field of ["jitter", "delay"] as const) {
 		catalog.mutate((value) => {
 			expect(value.audio).toBeUndefined();
 			expect(value.video).toBeUndefined();
+			expect(value.text).toBeUndefined();
 		});
 	});
 
@@ -261,13 +263,7 @@ for (const field of ["jitter", "delay"] as const) {
 				Object.assign(value, {
 					[section]: {
 						renditions: {
-							media: {
-								codec: "opus",
-								container: { kind: "legacy" },
-								sampleRate: 48000,
-								numberOfChannels: 2,
-								[field]: 100,
-							},
+							media: { ...mediaConfigs[section], container: { kind: "legacy" }, [field]: 100 },
 						},
 					},
 				});
@@ -294,13 +290,7 @@ for (const field of ["jitter", "delay"] as const) {
 			});
 			catalog.mutate((value) => {
 				Object.assign(retained(value).renditions, {
-					media: {
-						codec: "opus",
-						container: { kind: "legacy" },
-						sampleRate: 48000,
-						numberOfChannels: 2,
-						[field]: 50,
-					},
+					media: { ...mediaConfigs[section], container: { kind: "legacy" }, [field]: 50 },
 				});
 			});
 		});
@@ -566,4 +556,10 @@ test("catalog lets a renamed track start its estimates over", () => {
 			};
 		}),
 	).toThrow("jitter cannot decrease");
+});
+
+test("a caption channel is part of a text track's identity", () => {
+	const cc1 = { format: "cea608", container: { kind: "legacy" }, channel: "CC1", label: "CC1" };
+	expect(identity("text", { ...cc1, label: "English" })).toEqual(identity("text", cc1));
+	expect(identity("text", { ...cc1, channel: "CC3" })).not.toEqual(identity("text", cc1));
 });

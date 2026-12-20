@@ -11,7 +11,7 @@
 use std::{
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicUsize, Ordering},
+		atomic::{AtomicUsize, Ordering},
 	},
 	task::Poll,
 };
@@ -68,6 +68,8 @@ pub struct Log {
 	/// The send group and priority each datagram was sent with, beside [`Self::datagrams`].
 	datagram_ranks: Arc<Mutex<Vec<Rank>>>,
 	pub writes: Arc<Mutex<Vec<u8>>>,
+	/// Buffer lengths offered to a single transport write, before any partial acceptance.
+	pub offers: Arc<Mutex<Vec<(usize, bool)>>>,
 	pub resets: Arc<Mutex<Vec<u32>>>,
 	/// Every write, FIN and reset on every send stream, in call order. See [`Self::trail`].
 	trail: Arc<Mutex<Vec<(usize, Sent)>>>,
@@ -86,8 +88,6 @@ pub struct Log {
 	groups: Arc<Mutex<Vec<(usize, i64)>>>,
 	joins: Arc<Mutex<Vec<(usize, usize)>>>,
 	orders: Arc<Mutex<Vec<(usize, i64)>>>,
-	/// Set by [`Self::fail_writes`].
-	writes_fail: Arc<AtomicBool>,
 	/// Set by [`Self::stop_sends`].
 	stop_sends: Arc<Mutex<Option<u32>>>,
 	/// How many leading bytes of each send stream the peer acknowledged, or `None` when the
@@ -133,12 +133,6 @@ impl Log {
 	/// Acknowledge the first `bytes` of every send stream.
 	pub fn ack(&self, bytes: u64) {
 		*self.acked.lock() = Some(bytes);
-	}
-
-	/// Fail every later write on every send stream, as a peer that stopped reading
-	/// them (STOP_SENDING) would.
-	pub fn fail_writes(&self) {
-		self.writes_fail.store(true, Ordering::Relaxed);
 	}
 
 	/// Stop every send stream from now on (STOP_SENDING) with `code`, as a peer that read
@@ -367,12 +361,6 @@ impl poll::SendStream for SinkSend {
 	}
 
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
-		if self.log.writes_fail.load(Ordering::Relaxed) {
-			return Poll::Ready(Err(SinkError {
-				stream: Some(0),
-				..Default::default()
-			}));
-		}
 		if self.prefix == 0
 			&& let Some(gate) = &self.gate
 		{
@@ -407,6 +395,27 @@ impl poll::SendStream for SinkSend {
 		self.log.writes.lock().unwrap().extend_from_slice(buf);
 		self.log.record(self.id, Sent::Write(buf.to_vec()));
 		Poll::Ready(Ok(buf.len()))
+	}
+
+	fn poll_write_buf<B: bytes::Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
+		self.log.offers.lock().unwrap().push((buf.remaining(), false));
+		let n = std::task::ready!(self.poll_write(waiter, buf.chunk()))?;
+		buf.advance(n);
+		Poll::Ready(Ok(n))
+	}
+
+	fn poll_write_buf_fin<B: bytes::Buf>(
+		&mut self,
+		waiter: &kio::Waiter,
+		buf: &mut B,
+	) -> Poll<Result<usize, Self::Error>> {
+		self.log.offers.lock().unwrap().push((buf.remaining(), true));
+		let n = std::task::ready!(self.poll_write(waiter, buf.chunk()))?;
+		buf.advance(n);
+		if !buf.has_remaining() {
+			self.finish()?;
+		}
+		Poll::Ready(Ok(n))
 	}
 
 	fn set_priority(&mut self, order: i64) {
@@ -1380,7 +1389,7 @@ impl poll::Session for ScriptedSession {
 		};
 		send.unacked_fin = self
 			.unacked_unis
-			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
 			.is_ok();
 		Poll::Ready(Ok(send.opened(options)))
 	}

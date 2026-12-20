@@ -26,7 +26,7 @@ broadcast feeds that only do intra refresh.
 
 Decisions the quests share:
 
-Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit): ✅ video
+Decided 2026-11-16 (maintainer, during the pre-cut audit): ✅ video
 `warmup` is not in moq-hang-04 (rejected: freezing it with Chromium-only
 evidence; gating the cut on a Safari and Firefox run). No producer wrote it,
 and a 0.22 player claiming to read it would mis-decode a later producer's

@@ -19,7 +19,10 @@ pub mod admission;
 pub mod bind;
 pub mod cpu;
 pub mod demux;
+mod dial;
 #[cfg(target_os = "linux")]
 pub mod fd;
 pub mod shard;
 pub mod udp;
+
+pub use dial::DialPolicy;

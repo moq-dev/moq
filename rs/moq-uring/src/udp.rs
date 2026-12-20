@@ -57,7 +57,7 @@ use crate::worker::Owner;
 
 // The control-message walk's fuzz target, on 64-bit, which the reference model's struct layouts
 // assume.
-#[cfg(all(any(test, feature = "fuzz"), target_pointer_width = "64"))]
+#[cfg(all(any(test, feature = "_fuzz"), target_pointer_width = "64"))]
 pub mod fuzz;
 
 /// `CMSG_SPACE` of a `len`-byte payload.
@@ -219,6 +219,8 @@ pub struct Transmit {
 	/// The local address every datagram leaves from, or the kernel's choice.
 	/// Pass a [`Packet::dst_ip`] to answer from the address a peer reached.
 	pub src_ip: Option<IpAddr>,
+	/// What the datagrams carry; only the QUIC driver sends MTU probes.
+	pub(crate) payload: Payload,
 }
 
 impl Transmit {
@@ -229,8 +231,18 @@ impl Transmit {
 			segment,
 			ecn: None,
 			src_ip: None,
+			payload: Payload::Data,
 		}
 	}
+}
+
+/// What a send carries, which decides whether the route refusing it as too large is expected
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Payload {
+	/// Packets no larger than the path's confirmed MTU
+	Data,
+	/// A PLPMTUD probe above the confirmed MTU, which a route that cannot carry it refuses
+	MtuProbe,
 }
 
 /// Free `bid` back to its pool if nothing borrows it any more. Returns whether
@@ -328,7 +340,7 @@ fn grow_tx(tx: &mut Tx, config: &Config, metrics: &Counters) -> bool {
 }
 
 /// The registered provided-buffer ring: kernel-shared memory we own.
-struct BufRing {
+pub(crate) struct BufRing {
 	/// The buffer group id the ring is registered under.
 	bgid: u16,
 	ptr: NonNull<types::BufRingEntry>,
@@ -339,6 +351,7 @@ struct BufRing {
 
 impl BufRing {
 	fn new(entries: u16, bgid: u16) -> Self {
+		debug_assert!(entries.is_power_of_two());
 		let layout = Layout::from_size_align(entries as usize * std::mem::size_of::<types::BufRingEntry>(), 4096)
 			.expect("buffer ring layout");
 		// SAFETY: layout is non-zero.
@@ -353,9 +366,13 @@ impl BufRing {
 		}
 	}
 
+	fn index(&self) -> usize {
+		usize::from(self.tail & self.mask)
+	}
+
 	/// Stage one buffer for the kernel; call [`publish`](Self::publish) after.
 	fn add(&mut self, bid: u16, addr: *mut u8, len: usize) {
-		let index = (self.tail & self.mask) as usize;
+		let index = self.index();
 		// SAFETY: index is masked into the allocation.
 		let entry = unsafe { &mut *self.ptr.as_ptr().add(index) };
 		entry.set_addr(addr as u64);
@@ -520,7 +537,9 @@ impl SockShared {
 		tx.free.push(id);
 		self.metrics.tx_pool_in_use_bytes.sub(self.config.tx_buffer_len as u64);
 		tx.stalled = false;
-		tx.waiters.wake();
+		let mut waiters = tx.waiters.take();
+		drop(tx);
+		waiters.wake();
 	}
 
 	fn stage_tx(&self, id: u16) {
@@ -536,14 +555,18 @@ impl SockShared {
 			tx.free.push(id);
 			self.metrics.tx_pool_in_use_bytes.sub(self.config.tx_buffer_len as u64);
 			tx.stalled = false;
-			tx.waiters.wake();
+			let mut waiters = tx.waiters.take();
+			drop(tx);
+			waiters.wake();
 		}
 	}
 
 	fn fail_rx(&self, code: i32) {
 		let mut rx = self.rx.borrow_mut();
 		rx.error.get_or_insert(code);
-		rx.waiters.wake();
+		let mut waiters = rx.waiters.take();
+		drop(rx);
+		waiters.wake();
 	}
 
 	/// A send to `to` found no route, which says nothing about the socket, so
@@ -560,21 +583,34 @@ impl SockShared {
 		if !reports.iter().any(|(addr, _)| *addr == to) {
 			reports.push((to, code));
 		}
-		rx.waiters.wake();
+		let mut waiters = rx.waiters.take();
+		drop(rx);
+		waiters.wake();
 	}
 
 	fn fail_tx(&self, code: i32) {
 		let mut tx = self.tx.borrow_mut();
 		tx.error.get_or_insert(code);
-		tx.waiters.wake();
+		let mut waiters = tx.waiters.take();
+		drop(tx);
+		waiters.wake();
 	}
 
 	/// `op` is lost, which QUIC recovers like any other loss: log it, at most once an interval,
-	/// except the losses a peer causes as a matter of course.
+	/// except the losses a peer causes as a matter of course. A data send too large for the route
+	/// is not one of those, unlike an MTU probe, so it is counted as well as logged.
 	fn lost(&self, op: &SendOp, err: io::Error) {
-		if matches!(err.raw_os_error(), Some(libc::ECONNREFUSED | libc::EMSGSIZE)) {
-			tracing::debug!(%err, to = %op.to, "send lost");
-			return;
+		match (err.raw_os_error(), op.payload) {
+			(Some(libc::ECONNREFUSED), _) | (Some(libc::EMSGSIZE), Payload::MtuProbe) => {
+				tracing::debug!(%err, to = %op.to, "send lost");
+				return;
+			}
+			(Some(libc::EMSGSIZE), Payload::Data) => {
+				// A GSO train loses every datagram it carries, as many as it would sent alone.
+				let segment = op.train.and_then(|(_, one)| one.segment).map_or(op.expect, usize::from);
+				self.metrics.tx_oversized.add(op.expect.div_ceil(segment) as u64);
+			}
+			_ => {}
 		}
 		let now = kio::clock::now();
 		if self
@@ -608,14 +644,20 @@ impl Drop for SockShared {
 		// Every op referencing our buffers has completed (ops own an `Rc` of
 		// us), so the kernel is done; give the buffer group id back once it
 		// has let go of the ring.
-		if let Some(ring) = &self.rx.get_mut().ring
+		if let Some(ring) = self.rx.get_mut().ring.take()
 			&& let Some(shared) = self.owner.upgrade()
 		{
 			let unregistered = shared.ring.borrow().submitter().unregister_buf_ring(ring.bgid);
 			match unregistered {
 				Ok(()) => shared.bgids.borrow_mut().give(ring.bgid),
-				// Still registered, so the id stays out of circulation.
-				Err(err) => tracing::warn!(%err, bgid = ring.bgid, "failed to unregister a buffer ring"),
+				Err(err) => {
+					// Registration may survive the socket. Keep both the allocation
+					// and its id until the IoUring itself has been destroyed.
+					// Fail the worker as for a failed cancel: continuing to open
+					// sockets could strand another allocation and id each time.
+					shared.bgids.borrow_mut().retired.push(ring);
+					shared.fail(err);
+				}
 			}
 		}
 	}
@@ -725,7 +767,7 @@ impl Socket {
 			let mut ring = BufRing::new(rx_cap, bgid);
 			// SAFETY: the ring allocation lives in `SockShared`, which the
 			// armed receive's `Op` keeps alive until its terminal CQE, and is
-			// unregistered before it drops.
+			// retained until unregistration or destruction of the IoUring.
 			let registered = unsafe {
 				shared
 					.ring
@@ -749,6 +791,7 @@ impl Socket {
 			None
 		};
 
+		// SAFETY: zero integers and null pointers are valid in the C header.
 		let mut hdr: Box<libc::msghdr> = Box::new(unsafe { std::mem::zeroed() });
 		hdr.msg_namelen = NAME_LEN as libc::socklen_t;
 		hdr.msg_controllen = CONTROL_LEN;
@@ -825,9 +868,8 @@ impl Socket {
 		let mut rx = self.shared.rx.borrow_mut();
 		if let Some(queued) = rx.queue.pop_front() {
 			let buf = &rx.bufs[queued.bid as usize];
-			// SAFETY: `start..start + len` is in bounds; the allocation is
-			// stable and the range is exclusively this packet's (see Packet).
-			let ptr = unsafe { NonNull::new_unchecked(buf.data.as_ptr().cast_mut().add(queued.start)) };
+			let payload = &buf.data[queued.start..][..queued.len];
+			let ptr = NonNull::from(payload).cast();
 			return Poll::Ready(Ok(Packet {
 				sock: self.shared.clone(),
 				bid: queued.bid,
@@ -846,6 +888,7 @@ impl Socket {
 		if self.shared.worker_gone() {
 			return Poll::Ready(Err(Shared::gone_error()));
 		}
+		self.shared.owner.on_stop(waiter);
 		waiter.register(&mut rx.waiters);
 		Poll::Pending
 	}
@@ -904,6 +947,7 @@ impl Socket {
 			tx.stalled = true;
 			self.shared.metrics.tx_stalls.add(1);
 		}
+		self.shared.owner.on_stop(waiter);
 		waiter.register(&mut tx.waiters);
 		Poll::Pending
 	}
@@ -1035,9 +1079,15 @@ impl TxBuf {
 			segment,
 			ecn,
 			src_ip,
+			payload,
 		} = transmit;
 		let len = self.data.len();
 		let cap = self.sock.config.tx_buffer_len;
+		// A probe beyond the socket's limit is lost just like one the route
+		// refuses with EMSGSIZE. Discovery will try a smaller datagram.
+		if payload == Payload::MtuProbe && len > cap {
+			return Ok(());
+		}
 		// `UDP_SEGMENT` is a u16, so an oversized segment would silently
 		// truncate into a tiny stride and explode the implied segment count.
 		// A buffer grown past the pool's size is refused rather than sent, so
@@ -1049,7 +1099,7 @@ impl TxBuf {
 			));
 		}
 		let shared = match self.sock.owner.upgrade() {
-			Some(shared) if !shared.stopped.get() => shared,
+			Some(shared) if !shared.stopped() => shared,
 			_ => return Err(Shared::gone_error()),
 		};
 
@@ -1082,12 +1132,10 @@ impl TxBuf {
 			if slot.headers.len() < staged {
 				slot.headers.resize_with(staged, SendHdr::zeroed);
 			}
-			// SAFETY: the slot is checked out, so it cannot be sent from again
+			// The slot is checked out, so it cannot be sent from again
 			// (and its payload and headers cannot change) until every send
 			// below completes and returns it to the free list.
-			(slot.data.as_mut_ptr(), unsafe {
-				NonNull::new_unchecked(slot.headers.as_mut_ptr())
-			})
+			(slot.data.as_mut_ptr(), NonNull::new(slot.headers.as_mut_ptr()).unwrap())
 		};
 		let staging = Staging {
 			sock: sock.clone(),
@@ -1101,6 +1149,7 @@ impl TxBuf {
 			src_ip,
 			segment: sock.gso.get().then_some(segment as u16),
 			resent: false,
+			payload,
 		};
 		if sock.gso.get() {
 			send_one(&shared, &staging, 0, base, len, &one)?;
@@ -1121,7 +1170,7 @@ impl TxBuf {
 	/// Stage this lease as a send to `to` that never reaches the kernel, for a test to complete
 	/// with whatever result it injects.
 	#[cfg(test)]
-	fn fake_send(mut self, to: SocketAddr) -> SendOp {
+	fn fake_send(mut self, to: SocketAddr, payload: Payload) -> SendOp {
 		self.armed = true;
 		self.sock.stage_tx(self.id);
 		let expect = self.data.len();
@@ -1133,6 +1182,7 @@ impl TxBuf {
 			to,
 			train: None,
 			resent: false,
+			payload,
 		}
 	}
 }
@@ -1205,6 +1255,7 @@ pub(crate) struct SendOp {
 	/// One datagram of a rejected train, sent again alone. Its success proves
 	/// the route cannot segment.
 	resent: bool,
+	payload: Payload,
 }
 
 impl Drop for SendOp {
@@ -1223,6 +1274,7 @@ struct SendOne {
 	segment: Option<u16>,
 	/// A datagram of a train the kernel rejected, sent again alone.
 	resent: bool,
+	payload: Payload,
 }
 
 fn send_one(
@@ -1235,10 +1287,10 @@ fn send_one(
 ) -> io::Result<()> {
 	let SendOne {
 		to,
-		ecn,
-		src_ip,
 		segment,
 		resent,
+		payload,
+		..
 	} = *one;
 	// SAFETY: `index` is within the headers `TxBuf::send` reserved, and every
 	// operation gets its own.
@@ -1254,6 +1306,46 @@ fn send_one(
 	hdr.hdr.msg_iov = &raw mut hdr.iov;
 	hdr.hdr.msg_iovlen = 1;
 
+	encode_control(hdr, one);
+	let hdr_ptr = &raw const hdr.hdr;
+
+	// Count the send before the slab owns it, so the `SendOp` below is the only
+	// thing that can release the slot. Completions only run from the worker's
+	// pump, so the count cannot reach zero while this call is still staging.
+	staging.sock.stage_tx(staging.id);
+	let key = shared.insert(Op::Send(SendOp {
+		sock: staging.sock.clone(),
+		id: staging.id,
+		expect: len,
+		to,
+		train: segment.and(NonNull::new(base)).map(|base| (base, *one)),
+		resent,
+		payload,
+	}));
+	let entry = opcode::SendMsg::new(types::Fd(staging.sock.io.as_raw_fd()), hdr_ptr)
+		.build()
+		.user_data(key);
+	if let Err(err) = shared.push(&entry) {
+		// Dropping the send can wake a new submitter inline.
+		let op = shared.ops.borrow_mut().remove(key as usize);
+		drop(op);
+		return Err(err);
+	}
+	staging.sock.metrics.tx_sends.add(1);
+	Ok(())
+}
+
+#[cfg(kani)]
+mod proof;
+
+fn encode_control(hdr: &mut SendHdr, one: &SendOne) {
+	let SendOne {
+		to,
+		ecn,
+		src_ip,
+		segment,
+		..
+	} = *one;
 	// SAFETY: the control buffer is zeroed, aligned, and `CONTROL_LEN` holds
 	// every message at once (a u16 fits where `CONTROL_LEN` budgets an int);
 	// `msg_controllen` is set to the total first so `CMSG_NXTHDR` walks it.
@@ -1330,34 +1422,11 @@ fn send_one(
 			None => {}
 		}
 	}
-	let hdr_ptr = &raw const hdr.hdr;
-
-	// Count the send before the slab owns it, so the `SendOp` below is the only
-	// thing that can release the slot. Completions only run from the worker's
-	// pump, so the count cannot reach zero while this call is still staging.
-	staging.sock.stage_tx(staging.id);
-	let key = shared.insert(Op::Send(SendOp {
-		sock: staging.sock.clone(),
-		id: staging.id,
-		expect: len,
-		to,
-		train: segment.and(NonNull::new(base)).map(|base| (base, *one)),
-		resent,
-	}));
-	let entry = opcode::SendMsg::new(types::Fd(staging.sock.io.as_raw_fd()), hdr_ptr)
-		.build()
-		.user_data(key);
-	if let Err(err) = shared.push(&entry) {
-		shared.ops.borrow_mut().remove(key as usize);
-		return Err(err);
-	}
-	staging.sock.metrics.tx_sends.add(1);
-	Ok(())
 }
 
 /// Arm (or re-arm) the socket's receive. Failure is recorded on the socket.
 pub(crate) fn arm_recv(shared: &Rc<Shared>, sock: &Rc<SockShared>) {
-	if sock.closed.get() || shared.stopped.get() {
+	if sock.closed.get() || shared.stopped() {
 		return;
 	}
 	let mut rx = sock.rx.borrow_mut();
@@ -1505,7 +1574,9 @@ pub(crate) fn on_recv(
 			}
 			buf.outstanding += 1;
 			rx.queue.push_back(queued);
-			rx.waiters.wake();
+			let mut waiters = rx.waiters.take();
+			drop(rx);
+			waiters.wake();
 		}
 		// A dropped (truncated/malformed) receive: UDP loss semantics. The
 		// buffer space it consumed still has to recycle.
@@ -1657,7 +1728,7 @@ enum SendFailure {
 	Unreachable,
 	/// This packet, which UDP always allows. A peer can provoke most of these, through a
 	/// netfilter drop (EPERM), a full conntrack table, memory pressure, or ICMP (ECONNREFUSED,
-	/// EMSGSIZE from an MTU probe), so none of them may cost the other connections sharing the
+	/// EMSGSIZE, from an MTU probe or a route change), so none of them may cost the other connections sharing the
 	/// socket.
 	Lost,
 	/// The socket itself is unusable, so every later send would fail the same way.
@@ -1683,7 +1754,7 @@ const LOST_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60
 /// buffer `op` still holds. Runs before `op` drops, so the slot stays leased.
 fn resend_unsegmented(op: &SendOp, base: NonNull<u8>, one: &SendOne) -> io::Result<()> {
 	let shared = match op.sock.owner.upgrade() {
-		Some(shared) if !shared.stopped.get() => shared,
+		Some(shared) if !shared.stopped() => shared,
 		_ => return Err(Shared::gone_error()),
 	};
 	let segment = usize::from(one.segment.expect("only a GSO send is resent"));
@@ -1694,9 +1765,9 @@ fn resend_unsegmented(op: &SendOp, base: NonNull<u8>, one: &SendOne) -> io::Resu
 		if headers.len() < segments {
 			headers.resize_with(segments, SendHdr::zeroed);
 		}
-		// SAFETY: the kernel completed the train's only `sendmsg`, so nothing
+		// The kernel completed the train's only `sendmsg`, so nothing
 		// points at these headers until the sends below stage them.
-		unsafe { NonNull::new_unchecked(headers.as_mut_ptr()) }
+		NonNull::new(headers.as_mut_ptr()).unwrap()
 	};
 	let staging = Staging {
 		sock: op.sock.clone(),
@@ -1898,723 +1969,4 @@ fn decode_addr(name: &[u8]) -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
-
-	/// One `UDP_GRO` control message carrying `size`.
-	fn gro(size: libc::c_int) -> Vec<u8> {
-		let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as _) } as usize;
-		let mut control = vec![0u8; space];
-		let header = libc::cmsghdr {
-			cmsg_len: unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as _) } as _,
-			cmsg_level: libc::SOL_UDP,
-			cmsg_type: libc::UDP_GRO,
-		};
-		let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
-		// SAFETY: `control` holds a header plus an int.
-		unsafe {
-			control.as_mut_ptr().cast::<libc::cmsghdr>().write_unaligned(header);
-			control
-				.as_mut_ptr()
-				.add(header_len)
-				.cast::<libc::c_int>()
-				.write_unaligned(size);
-		}
-		control
-	}
-
-	/// One control message of `level`/`kind` carrying `value`.
-	fn cmsg<T>(level: libc::c_int, kind: libc::c_int, value: T) -> Vec<u8> {
-		let mut control = vec![0u8; cmsg_space(std::mem::size_of::<T>())];
-		let header = libc::cmsghdr {
-			cmsg_len: unsafe { libc::CMSG_LEN(std::mem::size_of::<T>() as _) } as _,
-			cmsg_level: level,
-			cmsg_type: kind,
-		};
-		let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
-		// SAFETY: `control` holds a header plus a `T`.
-		unsafe {
-			control.as_mut_ptr().cast::<libc::cmsghdr>().write_unaligned(header);
-			control.as_mut_ptr().add(header_len).cast::<T>().write_unaligned(value);
-		}
-		control
-	}
-
-	/// The most a receive carries for each family, including a v4-mapped
-	/// datagram on a v6 socket, fits the buffer and parses whole.
-	#[test]
-	fn the_full_receive_control_set_fits_and_parses() {
-		let v4 = Ipv4Addr::new(127, 0, 0, 2);
-		let v6 = Ipv6Addr::new(0xfd6d, 0x6f71, 0, 0, 0, 0, 0, 2);
-		let in_pktinfo = libc::in_pktinfo {
-			ipi_ifindex: 1,
-			// The route's preferred source, which must not be read as the destination.
-			ipi_spec_dst: libc::in_addr {
-				s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
-			},
-			ipi_addr: libc::in_addr {
-				s_addr: u32::from_ne_bytes(v4.octets()),
-			},
-		};
-		let in6_pktinfo = |ip: Ipv6Addr| libc::in6_pktinfo {
-			ipi6_addr: libc::in6_addr { s6_addr: ip.octets() },
-			ipi6_ifindex: 1,
-		};
-		let ect0 = Ecn::Ect0 as u8;
-		let stamp = libc::timespec {
-			tv_sec: 1_700_000_000,
-			tv_nsec: 123_456_789,
-		};
-		let stamped = || cmsg(libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS, stamp);
-		let cases: [(Vec<Vec<u8>>, IpAddr); 3] = [
-			(
-				vec![
-					gro(1200),
-					stamped(),
-					cmsg(libc::IPPROTO_IP, libc::IP_PKTINFO, in_pktinfo),
-					cmsg(libc::IPPROTO_IP, libc::IP_TOS, ect0),
-				],
-				v4.into(),
-			),
-			(
-				vec![
-					gro(1200),
-					stamped(),
-					cmsg(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, in6_pktinfo(v6)),
-					cmsg(libc::IPPROTO_IPV6, libc::IPV6_TCLASS, libc::c_int::from(ect0)),
-				],
-				v6.into(),
-			),
-			(
-				vec![
-					gro(1200),
-					stamped(),
-					cmsg(libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, in6_pktinfo(v4.to_ipv6_mapped())),
-					cmsg(libc::IPPROTO_IP, libc::IP_TOS, ect0),
-				],
-				v4.to_ipv6_mapped().into(),
-			),
-		];
-		for (messages, dst_ip) in cases {
-			let control = messages.concat();
-			assert!(control.len() <= CONTROL_LEN, "{} > {CONTROL_LEN}", control.len());
-			let meta = RecvMeta::parse(&control);
-			assert_eq!(meta.stride, Some(1200));
-			assert_eq!(meta.ecn, Some(Ecn::Ect0));
-			assert_eq!(meta.dst_ip, Some(dst_ip));
-			assert_eq!(
-				meta.timestamp,
-				Some(Wall::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789))
-			);
-		}
-	}
-
-	#[test]
-	fn a_zero_gro_size_is_no_stride() {
-		assert_eq!(RecvMeta::parse(&gro(1200)).stride, Some(1200));
-		assert_eq!(RecvMeta::parse(&gro(0)).stride, None);
-	}
-
-	/// A malformed length after a valid message ends the walk with that message.
-	#[test]
-	fn malformed_control_lengths_preserve_valid_prefix() {
-		let prefix = gro(1200);
-		let suffix = gro(900);
-		let header_len = unsafe { libc::CMSG_LEN(0) } as usize;
-		for length in [0, header_len - 1, suffix.len() + 1, usize::MAX] {
-			let mut control = [prefix.as_slice(), suffix.as_slice()].concat();
-			// SAFETY: the suffix contains a complete header, written without assuming alignment.
-			unsafe {
-				let pointer = control.as_mut_ptr().add(prefix.len()).cast::<libc::cmsghdr>();
-				let mut header = pointer.read_unaligned();
-				header.cmsg_len = length;
-				pointer.write_unaligned(header);
-			}
-			assert_eq!(RecvMeta::parse(&control).stride, Some(1200));
-		}
-	}
-
-	/// Round-trip an address through the kernel wire encoding.
-	fn roundtrip(addr: SocketAddr) -> Option<SocketAddr> {
-		// SAFETY: all-zero is a valid sockaddr_storage.
-		let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-		let len = encode_addr(addr, &mut storage) as usize;
-		// SAFETY: encode_addr wrote `len` bytes into `storage`.
-		let name = unsafe { std::slice::from_raw_parts((&raw const storage).cast::<u8>(), len) };
-		decode_addr(name)
-	}
-
-	#[test]
-	fn addr_roundtrip_v4() {
-		let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 4443));
-		assert_eq!(roundtrip(addr), Some(addr));
-	}
-
-	#[test]
-	fn addr_roundtrip_v6_keeps_scope_and_flow() {
-		let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-		let addr = SocketAddr::V6(SocketAddrV6::new(ip, 4443, 0x12345, 3));
-		assert_eq!(roundtrip(addr), Some(addr));
-	}
-
-	/// A receive pool with nothing allocated yet and a ring of its own.
-	fn empty_rx() -> Rx {
-		Rx {
-			bufs: Vec::new(),
-			// Never registered, so this one is ours alone to publish into.
-			ring: Some(BufRing::new(64, 0)),
-			// SAFETY: all-zero is valid for `msghdr`, and nothing reads it here.
-			hdr: Box::new(unsafe { std::mem::zeroed() }),
-			queue: VecDeque::new(),
-			waiters: kio::WaiterList::new(),
-			armed: None,
-			starved: false,
-			error: None,
-			unreachable: None,
-		}
-	}
-
-	/// A recorded `ENOBUFS` outlives the buffer that recycled after it: the
-	/// kernel ran the pool dry, so the pool is too shallow however full the
-	/// ring looks by the time the re-arm gets to it. Growing off the ring's
-	/// state alone leaves a bursting socket re-arming at its floor forever.
-	#[test]
-	fn a_recycled_buffer_does_not_mask_a_recorded_starvation() {
-		let config = Config::default();
-		let mut rx = empty_rx();
-		grow_rx(&mut rx, &config, &Counters::default());
-		assert!(!should_grow(&rx, true), "a buffer is in the ring");
-
-		rx.starved = true;
-		assert!(should_grow(&rx, true), "the kernel ran dry, recycle or not");
-		assert!(should_grow(&rx, false), "and the oneshot path reads it too");
-	}
-
-	/// A starved receive pool doubles into its ceiling, offering every new
-	/// buffer to the kernel as it goes.
-	#[test]
-	fn the_receive_pool_doubles_to_its_ceiling() {
-		let config = Config {
-			rx_buffers_max: 40,
-			..Default::default()
-		};
-		let mut rx = empty_rx();
-		let metrics = std::sync::Arc::new(Counters::default());
-
-		for expected in [1u16, 2, 4, 8, 16, 32, 40] {
-			assert!(
-				grow_rx(&mut rx, &config, &metrics),
-				"growth stopped short of {expected}"
-			);
-			assert_eq!(rx.bufs.len(), usize::from(expected));
-			// Every buffer reaches the kernel exactly once.
-			assert_eq!(rx.ring.as_ref().expect("ring").tail, expected);
-		}
-		assert!(!grow_rx(&mut rx, &config, &metrics), "grew past the ceiling");
-		assert_eq!(
-			crate::metrics::Metrics::from_counters(metrics).snapshot().rx_pool_bytes,
-			40 * config.rx_buffer_len as u64,
-			"the gauge holds every buffer once"
-		);
-	}
-
-	/// The pool gauges sum every live socket on the worker: each adds its
-	/// starting pools and its growth, counts the buffers it lends out, and
-	/// takes all of it back when it drops, unread packets included.
-	#[test]
-	fn pool_gauges_sum_live_sockets() {
-		let mut worker = match crate::Worker::new(crate::Config::default()) {
-			Ok(worker) => worker,
-			Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-				eprintln!("skipping io_uring socket test: {reason}");
-				return;
-			}
-			Err(err) => panic!("worker setup failed: {err}"),
-		};
-		let handle = worker.handle();
-		let config = Config::default();
-		let rx_len = config.rx_buffer_len as u64;
-		let tx_len = config.tx_buffer_len as u64;
-		let bind = || UdpSocket::bind("127.0.0.1:0").expect("bind");
-		let a = handle.udp(bind(), config.clone()).expect("socket a");
-		let b = handle.udp(bind(), config.clone()).expect("socket b");
-		let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
-		let snapshot = || handle.metrics().snapshot();
-
-		let start = snapshot();
-		assert_eq!(start.rx_pool_bytes, 2 * u64::from(INITIAL_RX_BUFFERS) * rx_len);
-		assert_eq!(start.tx_pool_bytes, 2 * u64::from(INITIAL_TX_BUFFERS) * tx_len);
-		assert_eq!((start.rx_pool_in_use_bytes, start.tx_pool_in_use_bytes), (0, 0));
-
-		worker
-			.block_on(async {
-				// Wait for a gauge to reach `want`, while the worker reaps completions.
-				let handle = &handle;
-				let settle = |read: fn(&crate::metrics::Snapshot) -> u64, want: u64| async move {
-					for _ in 0..1000 {
-						if read(&handle.metrics().snapshot()) == want {
-							return;
-						}
-						crate::Timer::after(handle, std::time::Duration::from_millis(1))
-							.wait()
-							.await;
-					}
-					panic!(
-						"gauge stuck at {} instead of {want}",
-						read(&handle.metrics().snapshot())
-					);
-				};
-
-				// One more send buffer than `a` starts with doubles its pool.
-				let mut held = Vec::new();
-				for _ in 0..=INITIAL_TX_BUFFERS {
-					held.push(a.acquire().await.expect("send buffer"));
-				}
-				let grown = snapshot();
-				assert_eq!(grown.tx_pool_bytes, 3 * u64::from(INITIAL_TX_BUFFERS) * tx_len);
-				assert_eq!(grown.tx_pool_in_use_bytes, held.len() as u64 * tx_len);
-				// Sent or dropped unsent, a buffer stops counting once it is back.
-				let mut sent = held.pop().expect("held");
-				sent.extend_from_slice(b"sent");
-				sent.send(Transmit::new(peer.local_addr().expect("peer addr"), 4))
-					.expect("staged");
-				drop(held);
-				settle(|snap| snap.tx_pool_in_use_bytes, 0).await;
-
-				// A packet holds its buffer until dropped.
-				peer.send_to(b"held", b.local_addr().expect("addr")).expect("send");
-				let packet = b.recv().await.expect("packet");
-				assert_eq!(snapshot().rx_pool_in_use_bytes, rx_len);
-				drop(packet);
-				assert_eq!(snapshot().rx_pool_in_use_bytes, 0);
-
-				// Dropping `a` takes back its grown pools and nothing of `b`'s.
-				let gone = a.downgrade();
-				drop(a);
-				settle(|snap| snap.tx_pool_bytes, u64::from(INITIAL_TX_BUFFERS) * tx_len).await;
-				assert!(gone.upgrade().is_none());
-				assert_eq!(snapshot().rx_pool_bytes, u64::from(INITIAL_RX_BUFFERS) * rx_len);
-
-				// Including a buffer whose packet was queued but never read.
-				peer.send_to(b"unread", b.local_addr().expect("addr")).expect("send");
-				settle(|snap| snap.rx_pool_in_use_bytes, rx_len).await;
-				drop(b);
-				settle(|snap| snap.rx_pool_bytes, 0).await;
-			})
-			.expect("worker");
-		let end = snapshot();
-		assert_eq!(
-			(
-				end.rx_pool_bytes,
-				end.rx_pool_in_use_bytes,
-				end.tx_pool_bytes,
-				end.tx_pool_in_use_bytes
-			),
-			(0, 0, 0, 0)
-		);
-	}
-
-	/// Every errno is either loss, a destination, the socket, or teardown, and only the errors
-	/// meaning the socket itself is gone fail it.
-	#[test]
-	fn send_errors_fail_the_socket_only_when_it_is_gone() {
-		for code in [libc::EBADF, libc::ENOTSOCK, libc::EFAULT] {
-			assert_eq!(SendFailure::of(code), SendFailure::Socket, "{code}");
-		}
-		for code in [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::ENETDOWN] {
-			assert_eq!(SendFailure::of(code), SendFailure::Unreachable, "{code}");
-		}
-		for code in [
-			libc::EPERM,
-			libc::EACCES,
-			libc::ENOMEM,
-			libc::ENOBUFS,
-			libc::EMSGSIZE,
-			libc::ECONNREFUSED,
-			libc::EAGAIN,
-			libc::EINVAL,
-			libc::EIO,
-		] {
-			assert_eq!(SendFailure::of(code), SendFailure::Lost, "{code}");
-		}
-		assert_eq!(SendFailure::of(libc::ECANCELED), SendFailure::Cancelled);
-	}
-
-	/// A send that completes with a recoverable error, or short, costs that packet: the socket
-	/// it shares with every other connection on the worker keeps sending. An error that means
-	/// the socket is gone still fails it.
-	#[test]
-	fn a_failed_send_costs_only_its_packet() {
-		let mut worker = match crate::Worker::new(crate::Config::default()) {
-			Ok(worker) => worker,
-			Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-				eprintln!("skipping io_uring socket test: {reason}");
-				return;
-			}
-			Err(err) => panic!("worker setup failed: {err}"),
-		};
-		let handle = worker.handle();
-		let peer = std::net::UdpSocket::bind("127.0.0.1:0").expect("peer");
-		peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-			.expect("timeout");
-		let to = peer.local_addr().expect("peer addr");
-		let io = UdpSocket::bind("127.0.0.1:0").expect("bind");
-		let sock = handle.udp(io, Config::default()).expect("socket");
-
-		let lost = [
-			libc::EPERM,
-			libc::EACCES,
-			libc::ENOMEM,
-			libc::ENOBUFS,
-			libc::EMSGSIZE,
-			libc::EINVAL,
-		];
-		let err = worker
-			.block_on(async {
-				for code in lost {
-					let mut tx = sock.acquire().await.expect("a lost send keeps the socket");
-					tx.extend_from_slice(b"lost");
-					on_send(
-						tx.fake_send(to),
-						Cqe {
-							user_data: 0,
-							result: -code,
-							flags: 0,
-						},
-					);
-				}
-				let mut tx = sock.acquire().await.expect("a short send keeps the socket");
-				tx.extend_from_slice(b"short");
-				on_send(
-					tx.fake_send(to),
-					Cqe {
-						user_data: 0,
-						result: 2,
-						flags: 0,
-					},
-				);
-
-				// Still sending: a real datagram reaches the peer.
-				let mut tx = sock.acquire().await.expect("send buffer");
-				tx.extend_from_slice(b"alive");
-				tx.send(Transmit::new(to, 5)).expect("staged");
-				// Let the worker submit it and reap its completion.
-				for _ in 0..1000 {
-					if sock.shared.tx.borrow().bufs.iter().all(|buf| buf.in_flight == 0) {
-						break;
-					}
-					crate::Timer::after(&handle, std::time::Duration::from_millis(1))
-						.wait()
-						.await;
-				}
-
-				let mut tx = sock.acquire().await.expect("send buffer");
-				tx.extend_from_slice(b"gone");
-				on_send(
-					tx.fake_send(to),
-					Cqe {
-						user_data: 0,
-						result: -libc::EBADF,
-						flags: 0,
-					},
-				);
-				sock.acquire().await.expect_err("a socket-gone error fails the socket")
-			})
-			.expect("worker");
-		assert_eq!(err.raw_os_error(), Some(libc::EBADF), "{err}");
-
-		let mut buf = [0u8; 16];
-		let (len, _) = peer.recv_from(&mut buf).expect("the healthy send arrived");
-		assert_eq!(&buf[..len], b"alive");
-	}
-
-	/// A source address that is no longer local fails a GSO train with `EINVAL`, like a route
-	/// that cannot segment, but its unsegmented resend fails too. That costs only its packets:
-	/// segmentation stays on for every other connection sharing the socket.
-	#[test]
-	fn a_stale_source_keeps_segmentation() {
-		let mut worker = match crate::Worker::new(crate::Config::default()) {
-			Ok(worker) => worker,
-			Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-				eprintln!("skipping io_uring socket test: {reason}");
-				return;
-			}
-			Err(err) => panic!("worker setup failed: {err}"),
-		};
-		let handle = worker.handle();
-		let peer = std::net::UdpSocket::bind("[::1]:0").expect("peer");
-		peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-			.expect("timeout");
-		let to = peer.local_addr().expect("peer addr");
-		let io = UdpSocket::bind("[::]:0").expect("bind");
-		let sock = handle.udp(io, Config::default()).expect("socket");
-		assert!(sock.shared.gso.get(), "the test needs GSO to start on");
-
-		worker
-			.block_on(async {
-				// Wait for every staged send to complete.
-				let settle = || async {
-					for _ in 0..1000 {
-						if sock.shared.tx.borrow().bufs.iter().all(|buf| buf.in_flight == 0) {
-							break;
-						}
-						crate::Timer::after(&handle, std::time::Duration::from_millis(1))
-							.wait()
-							.await;
-					}
-				};
-
-				let mut tx = sock.acquire().await.expect("send buffer");
-				tx.resize(2 * 1200, 1);
-				let mut stale = Transmit::new(to, 1200);
-				// A documentation address, never assigned to this host.
-				stale.src_ip = Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into());
-				tx.send(stale).expect("staged");
-				settle().await;
-				assert!(sock.shared.gso.get(), "a stale source halted segmentation");
-
-				let mut tx = sock.acquire().await.expect("a stale source keeps the socket");
-				tx.resize(2 * 1200, 2);
-				tx.send(Transmit::new(to, 1200)).expect("staged");
-				settle().await;
-			})
-			.expect("worker");
-		let mut buf = [0u8; 2048];
-		for _ in 0..2 {
-			let (len, _) = peer.recv_from(&mut buf).expect("the healthy train arrived");
-			assert_eq!(&buf[..len], &[2; 1200][..]);
-		}
-		// The stale train, its two resends, then the healthy train as one train.
-		assert_eq!(handle.metrics().snapshot().tx_sends, 4);
-	}
-
-	/// With nothing routing unreachable reports, a send that finds no route
-	/// fails later sends instead of queueing a report nobody will collect.
-	/// Linux refuses a v4-mapped destination on an IPv6-only socket with
-	/// `ENETUNREACH`.
-	#[test]
-	fn a_raw_socket_sees_an_unreachable_send_fail() {
-		use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrIn6, bind, setsockopt, socket, sockopt};
-
-		let mut worker = match crate::Worker::new(crate::Config::default()) {
-			Ok(worker) => worker,
-			Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-				eprintln!("skipping io_uring socket test: {reason}");
-				return;
-			}
-			Err(err) => panic!("worker setup failed: {err}"),
-		};
-		let handle = worker.handle();
-		let fd = socket(AddressFamily::Inet6, SockType::Datagram, SockFlag::empty(), None).expect("socket");
-		setsockopt(&fd, sockopt::Ipv6V6Only, &true).expect("IPV6_V6ONLY");
-		let local: SocketAddrV6 = "[::1]:0".parse().expect("addr");
-		bind(fd.as_raw_fd(), &SockaddrIn6::from(local)).expect("bind");
-		let sock = handle.udp(UdpSocket::from(fd), Config::default()).expect("socket");
-
-		let err = worker
-			.block_on(async {
-				let mut tx = sock.acquire().await.expect("send buffer");
-				tx.extend_from_slice(b"lost");
-				tx.send(Transmit::new(
-					SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), 1),
-					4,
-				))
-				.expect("staged");
-				// The failure lands with the send's completion, a worker turn later.
-				for _ in 0..1000 {
-					match sock.acquire().await {
-						Ok(tx) => drop(tx),
-						Err(err) => return err,
-					}
-					crate::Timer::after(&handle, std::time::Duration::from_millis(1))
-						.wait()
-						.await;
-				}
-				panic!("the unreachable send never failed the socket");
-			})
-			.expect("worker");
-		assert_eq!(err.kind(), io::ErrorKind::NetworkUnreachable, "{err}");
-		assert!(sock.shared.rx.borrow().unreachable.is_none(), "nothing queued");
-	}
-
-	/// A worker, or `None` (outside strict CI) on a kernel that cannot run one.
-	fn worker() -> Option<crate::Worker> {
-		match crate::Worker::new(crate::Config::default()) {
-			Ok(worker) => Some(worker),
-			Err(Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {
-				eprintln!("skipping io_uring socket test: {reason}");
-				None
-			}
-			Err(err) => panic!("worker setup failed: {err}"),
-		}
-	}
-
-	fn bind() -> UdpSocket {
-		UdpSocket::bind("127.0.0.1:0").expect("bind")
-	}
-
-	fn oneshot() -> Config {
-		Config {
-			multishot: false,
-			..Default::default()
-		}
-	}
-
-	/// The worker's shared core, reached through a socket that takes no
-	/// buffer group id.
-	fn core(handle: &crate::Handle) -> (Socket, Rc<Shared>) {
-		let sock = handle.udp(bind(), oneshot()).expect("oneshot socket");
-		let shared = sock.owner().upgrade().expect("worker");
-		(sock, shared)
-	}
-
-	/// Drive `worker` until every kernel operation has let go of `sock`.
-	fn release(worker: &mut crate::Worker, sock: std::rc::Weak<SockShared>) {
-		worker
-			.block_on(std::future::poll_fn(|cx| {
-				if sock.upgrade().is_none() {
-					return Poll::Ready(());
-				}
-				cx.waker().wake_by_ref();
-				Poll::Pending
-			}))
-			.expect("worker");
-	}
-
-	/// Fill the submission queue, so the next push has to enter the ring.
-	fn fill(shared: &Shared) {
-		while !shared.ring.borrow_mut().submission().is_full() {
-			let key = shared.insert(Op::Cancel);
-			shared
-				.push(&opcode::Nop::new().build().user_data(key))
-				.expect("stage NOP");
-		}
-	}
-
-	/// Only multishot sockets register a buffer ring, so only they take an id.
-	#[test]
-	fn a_oneshot_socket_takes_no_buffer_group_id() {
-		let Some(worker) = worker() else { return };
-		let (_sock, shared) = core(&worker.handle());
-		let _more = worker.handle().udp(bind(), oneshot()).expect("oneshot socket");
-		assert_eq!(shared.bgids.borrow().next, 0);
-	}
-
-	/// Churn past the id space reuses the id the kernel released, and a socket
-	/// beyond every live id fails to open instead of panicking.
-	#[test]
-	fn socket_churn_reuses_buffer_group_ids() {
-		let Some(mut worker) = worker() else { return };
-		let handle = worker.handle();
-		let (_core, shared) = core(&handle);
-		// Every id below the last names a live ring.
-		shared.bgids.borrow_mut().next = u32::from(u16::MAX);
-
-		for _ in 0..3 {
-			let sock = handle.udp(bind(), Config::default()).expect("multishot socket");
-			assert!(
-				shared.bgids.borrow().free.is_empty(),
-				"{:?}",
-				shared.bgids.borrow().free
-			);
-			let err = handle.udp(bind(), Config::default()).expect_err("every id is live");
-			// The cause sits in the source chain; `Error::Io` displays only its kind.
-			let chain = std::iter::successors(Some(&err as &dyn std::error::Error), |err| err.source())
-				.map(ToString::to_string)
-				.collect::<Vec<_>>()
-				.join(": ");
-			assert!(chain.contains("buffer group id"), "{chain}");
-
-			let weak = sock.downgrade();
-			drop(sock);
-			release(&mut worker, weak);
-			assert_eq!(shared.bgids.borrow().free, [u16::MAX]);
-			assert_eq!(shared.bgids.borrow().next, u32::from(u16::MAX) + 1);
-		}
-	}
-
-	/// A registration the kernel refuses hands its id straight back.
-	#[test]
-	fn a_failed_registration_returns_its_buffer_group_id() {
-		let Some(worker) = worker() else { return };
-		let handle = worker.handle();
-		let (_core, shared) = core(&handle);
-
-		// Hold id 0 outside the pool, so the socket's registration collides.
-		let held = BufRing::new(1, 0);
-		// SAFETY: `held` outlives its registration, which ends below.
-		unsafe {
-			shared
-				.ring
-				.borrow()
-				.submitter()
-				.register_buf_ring_with_flags(held.ptr.as_ptr() as u64, 1, 0, 0)
-				.expect("register");
-		}
-		let err = handle.udp(bind(), Config::default()).expect_err("id 0 is taken");
-		assert!(
-			matches!(&err, Error::Io(err) if err.raw_os_error() == Some(libc::EEXIST)),
-			"{err}"
-		);
-		assert_eq!(shared.bgids.borrow().free, [0]);
-
-		shared
-			.ring
-			.borrow()
-			.submitter()
-			.unregister_buf_ring(0)
-			.expect("unregister");
-		drop(held);
-		let _sock = handle.udp(bind(), Config::default()).expect("id 0 is free");
-		assert!(shared.bgids.borrow().free.is_empty());
-		assert_eq!(shared.bgids.borrow().next, 1);
-	}
-
-	/// A dropped socket that cannot stage its cancel fails the worker's next
-	/// turn, rather than leaving the receive armed in silence.
-	#[test]
-	fn a_failed_cancel_fails_the_next_turn() {
-		let Some(mut worker) = worker() else { return };
-		let handle = worker.handle();
-		let (_core, shared) = core(&handle);
-		let sock = handle.udp(bind(), Config::default()).expect("multishot socket");
-		let weak = sock.downgrade();
-
-		fill(&shared);
-		shared.enter_faults.borrow_mut().push_back(libc::EBADF);
-		drop(sock);
-		assert!(weak.upgrade().is_some(), "the receive is still armed");
-
-		// Even a future that is ready on its first poll cannot return past it.
-		let err = worker
-			.block_on(std::future::ready(()))
-			.expect_err("the cancel failure surfaces");
-		assert!(
-			matches!(&err, Error::Io(err) if err.raw_os_error() == Some(libc::EBADF)),
-			"{err}"
-		);
-		// Reported once, like any other ring failure.
-		assert!(shared.failed.take().is_none());
-
-		// Teardown still cancels the receive.
-		drop(worker);
-		assert!(weak.upgrade().is_none(), "teardown leaked the receive");
-	}
-
-	/// An enter interrupted by a signal is retried, not surfaced.
-	#[test]
-	fn an_interrupted_enter_is_retried() {
-		let Some(worker) = worker() else { return };
-		let (_core, shared) = core(&worker.handle());
-		fill(&shared);
-		shared.enter_faults.borrow_mut().push_back(libc::EINTR);
-
-		let key = shared.insert(Op::Cancel);
-		shared
-			.push(&opcode::Nop::new().build().user_data(key))
-			.expect("an interrupted enter retries");
-		assert!(shared.enter_faults.borrow().is_empty());
-		assert_eq!(shared.ring.borrow_mut().submission().len(), 1);
-	}
-}
+mod test;

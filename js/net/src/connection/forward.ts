@@ -8,6 +8,7 @@ import { Duration } from "@moq/clock";
 import { type Dispose, race } from "@moq/signals";
 import type * as Announce from "../announced.ts";
 import { routesEqual, type WireRoute } from "../hop.ts";
+import type * as Identity from "../identity.ts";
 import { coveringPrefixes } from "../internal.ts";
 import type { Claim, Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -22,24 +23,15 @@ export const DISCOVERY_REMOVED =
 /** How long an announce request outlives its last watcher, so a watcher torn down and rebuilt reuses it. */
 const LINGER = Duration.millis(2000);
 
-/**
- * Names one route a session reports: its prefix, and on lite-07 the identity whose claim it is,
- * since a stream reports each identity's claim at a path as its own route.
- */
-type Key = string;
-
-function keyOf(prefix: Path.Valid, route: WireRoute): Key {
-	return route.claimed && route.identity !== undefined ? `${prefix}\u0000${route.identity}` : prefix;
-}
+// Lite-07 reports each identity separately. Older streams report one route per prefix.
+type Key = Identity.Valid | undefined;
 
 /** One announce request open on the session, and the routes it currently reports. */
 interface Interest {
-	readonly announced: Announce.Routes;
-	readonly reported: Set<Key>;
+	readonly announced: Announce.WireRoutes;
+	readonly reported: Map<Path.Valid, Set<Key>>;
 	/** The pending close, set while nothing at or beneath the prefix is watched. */
 	linger?: () => void;
-	/** Closed on purpose, so its end is not a discovery failure. */
-	closing: boolean;
 	/** Narrower requests nothing watches any more, kept open until this one goes. */
 	readonly held: Map<Path.Valid, Interest>;
 }
@@ -61,7 +53,7 @@ interface Reported {
  * requests with blind subscriptions.
  *
  * Discovery is lazy. One announce request opens per prefix in the origin's covering set of
- * watches (`announced(scope)` and every `request(path)`) that no open request
+ * watches (`announced(scope)`, `routes(scope)`, and every `request(path)`) that no open request
  * already covers, and closes {@link LINGER} after nothing at or beneath its prefix is watched.
  * A narrower watch rides an open broader request, and a narrower request already open stays
  * open until the broader one covering it goes, so neither takes the other's routes over
@@ -101,23 +93,33 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 	let blind = false;
 
 	const interests = new Map<Path.Valid, Interest>();
-	const routes = new Map<Key, Reported>();
+	const routes = new Map<Path.Valid, Map<Key, Reported>>();
 
 	void serveRequests(conn, origin);
 
-	const report = (interest: Interest, event: Announce.RouteEvent) => {
+	const report = (interest: Interest, event: Announce.WireRouteEvent) => {
 		const { prefix, route } = event;
-		const key = keyOf(prefix, route);
+		const key = route.claimed ? route.identity : undefined;
 		if (event.kind === "end" || event.kind === "offline") {
-			unreport(interest, key, event.kind === "end");
+			unreport(interest, prefix, key, event.kind === "end");
 			return;
 		}
-		interest.reported.add(key);
+		let keys = interest.reported.get(prefix);
+		if (!keys) {
+			keys = new Set();
+			interest.reported.set(prefix, keys);
+		}
+		keys.add(key);
 
-		const existing = routes.get(key);
+		let reported = routes.get(prefix);
+		if (!reported) {
+			reported = new Map();
+			routes.set(prefix, reported);
+		}
+		const existing = reported.get(key);
 		if (!existing) {
 			const handle = originWire.receive(prefix, route);
-			routes.set(key, { prefix, handle, reporters: new Map([[interest, route]]) });
+			reported.set(key, { prefix, handle, reporters: new Map([[interest, route]]) });
 			void drive(handle, conn);
 			return;
 		}
@@ -149,17 +151,22 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		}
 	};
 
-	/** Stop `interest` reporting the route `key` names, which its peer `ended` rather than lost. */
-	const unreport = (interest: Interest, key: Key, ended = false) => {
-		interest.reported.delete(key);
-		const existing = routes.get(key);
+	/** Stop reporting one route, distinguishing an explicit end from a lost session. */
+	const unreport = (interest: Interest, prefix: Path.Valid, key: Key, ended = false) => {
+		const keys = interest.reported.get(prefix);
+		if (!keys?.delete(key)) return;
+		if (!keys.size) interest.reported.delete(prefix);
+		const reported = routes.get(prefix);
+		if (!reported) return;
+		const existing = reported.get(key);
 		if (!existing) return;
 		const driving = existing.reporters.keys().next().value === interest;
 		if (!existing.reporters.delete(interest)) return;
 
 		const next = existing.reporters.values().next();
 		if (next.done) {
-			routes.delete(key);
+			reported.delete(key);
+			if (!reported.size) routes.delete(prefix);
 			if (ended) wireOf(existing.handle).end();
 			else existing.handle.close();
 		} else if (driving) {
@@ -179,23 +186,28 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 		detach = originWire.attach(false);
 	};
 
+	/**
+	 * Forget `interest` and close its request on purpose: a request no longer in `interests`
+	 * ends with no discovery failure, and a watch arriving meanwhile opens a fresh one.
+	 */
+	const retire = (prefix: Path.Valid, interest: Interest) => {
+		interests.delete(prefix);
+		interest.linger?.();
+		interest.linger = undefined;
+		interest.announced.close();
+	};
+
 	const open = (prefix: Path.Valid) => {
 		if (exclusive) {
 			for (const [other, narrower] of interests) {
-				if (other === prefix || !Path.hasPrefix(prefix, other)) continue;
-				interests.delete(other);
-				narrower.closing = true;
-				narrower.linger?.();
-				narrower.linger = undefined;
-				narrower.announced.close();
+				if (other !== prefix && Path.hasPrefix(prefix, other)) retire(other, narrower);
 			}
 		}
 
 		// Hidden and covering routes are mirrored too; each local reader opts in on its own.
 		const interest: Interest = {
-			announced: conn.routes(prefix, { hidden: true, covering: true, claims: true }),
-			reported: new Set(),
-			closing: false,
+			announced: conn.wireRoutes(prefix, { hidden: true, covering: true, claims: true }),
+			reported: new Map(),
 			held: new Map(),
 		};
 		interests.set(prefix, interest);
@@ -215,9 +227,14 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 			let failure: unknown;
 			try {
 				for (;;) {
-					const event = await interest.announced.next();
+					let event = await interest.announced.next();
 					if (!event) break;
-					if (originWire.accepts(event.prefix)) report(interest, event);
+					// Report what already arrived in the same turn, so a change spanning several
+					// routes, such as the session starting or stopping to drain, lands in the origin
+					// as one: no follower sees a winner that holds only midway.
+					for (; event; event = interest.announced.poll()) {
+						if (originWire.accepts(event.prefix)) report(interest, event);
+					}
 				}
 			} catch (err) {
 				// The session died mid-stream, or the peer refused or reset the request.
@@ -225,12 +242,16 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 			} finally {
 				synced();
 				snapshot();
-				for (const reported of [...interest.reported]) unreport(interest, reported);
+				for (const [path, keys] of interest.reported) {
+					for (const key of keys) unreport(interest, path, key);
+				}
 
 				interest.announced.close();
 				interest.linger?.();
-				if (interests.get(prefix) === interest) interests.delete(prefix);
-				if (!dead && !interest.closing) downgrade(failure);
+				// Only `retire` forgets a live request, and `open` never replaces one at its prefix.
+				const retired = interests.get(prefix) !== interest;
+				if (!retired) interests.delete(prefix);
+				if (!dead && !retired) downgrade(failure);
 				// What this request held now settles on its own, unless it is watched again.
 				for (const [held, narrower] of interest.held) {
 					if (!dead && interests.get(held) === narrower && !beneath.has(held)) release(held, narrower);
@@ -259,13 +280,7 @@ export function forwardAnnounced(conn: Session, origin: OriginProducer): void {
 			return;
 		}
 		interest.linger?.();
-		interest.linger = after(LINGER, () => {
-			// Forgotten now rather than once its stream winds down, so a watch arriving
-			// meanwhile opens a fresh request instead of reviving this one.
-			interests.delete(prefix);
-			interest.closing = true;
-			interest.announced.close();
-		});
+		interest.linger = after(LINGER, () => retire(prefix, interest));
 	};
 
 	const unsubscribe = originWire.interests((prefix, want) => {
@@ -378,8 +393,5 @@ async function serveRequests(conn: Session, origin: OriginProducer): Promise<voi
 	}
 
 	// Session gone: withdraw our answers, waking a standby session to provide fresh ones.
-	for (const { withdraw } of answered.values()) {
-		withdraw();
-	}
-	answered.clear();
+	for (const { withdraw } of answered.values()) withdraw();
 }

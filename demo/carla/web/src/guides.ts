@@ -8,6 +8,7 @@
  *
  * @module
  */
+import type { RemoteDriver } from "./drivers.ts";
 import type { DriveState } from "./schemas.ts";
 
 interface GuideStyle {
@@ -80,6 +81,16 @@ export function drawGuide(ctx: CanvasRenderingContext2D, w: number, h: number, d
 	ctx.setLineDash(style.dash ?? []);
 	stroke(ctx, left);
 	stroke(ctx, right);
+	ctx.restore();
+}
+
+/** Stagger the dashes so identical steering requests can share a rail. */
+export function drawRemoteGuides(ctx: CanvasRenderingContext2D, w: number, h: number, drivers: RemoteDriver[]) {
+	ctx.save();
+	for (const [index, { state, color }] of drivers.entries()) {
+		ctx.lineDashOffset = index * 6;
+		drawGuide(ctx, w, h, state, { color, width: 2, dash: [4, 8] });
+	}
 	ctx.restore();
 }
 

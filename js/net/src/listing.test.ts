@@ -3,6 +3,7 @@ import { yieldNow } from "@moq/clock";
 import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { defined } from "./defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "./error.ts";
+import { hooks } from "./internal.ts";
 import type { Tracks } from "./listing.ts";
 import { Timestamp } from "./time.ts";
 import type { Info } from "./track.ts";
@@ -553,4 +554,30 @@ test("a lister sees the broadcast end", async () => {
 	const lister = wireOf(broadcast).lister();
 	broadcast.close();
 	expect(lister.closed.peek()).toBeNull();
+});
+
+test("a stalled listing reports one loss before the reconciled names and sync", async () => {
+	const broadcast = new BroadcastProducer();
+	const lister = wireOf(broadcast).lister();
+	const tracks = broadcast.consume().tracks();
+	lister.synced();
+	expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
+	lister.unsync();
+	lister.synced();
+	lister.unsync();
+	lister.add("gone", { type: "track", info: INFO });
+	lister.add("kept", { type: "track", info: INFO });
+	lister.synced();
+	lister.remove("gone");
+	lister.add("live", { type: "track", info: INFO });
+	expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "incomplete" });
+	expect(await hooks.nextTracksUpdate(tracks)).toMatchObject({ kind: "added", name: "kept" });
+	expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
+	expect(await hooks.nextTracksUpdate(tracks)).toMatchObject({ kind: "added", name: "live" });
+	lister.unsync();
+	const failure = new NotFound("broadcast");
+	lister.abort(failure);
+	await expect(hooks.nextTracksUpdate(tracks)).rejects.toBe(failure);
+	tracks.close();
+	broadcast.close();
 });

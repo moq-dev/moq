@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// doesn't break this test independently of the production negotiation.
 /// We filter on the `moq-lite-` prefix specifically; the relay smoke test
 /// is asserting lite behavior, not IETF moqt drafts.
-fn newest_lite_version() -> moq_net::Version {
+pub(super) fn newest_lite_version() -> moq_net::Version {
 	moq_net::ALPNS
 		.iter()
 		.copied()
@@ -139,6 +139,16 @@ fn client_version(version: Option<moq_net::Version>) -> moq_tokio::Client {
 #[tokio::test]
 async fn relay_websocket_round_trip_uses_newest_version() {
 	let (port, web_handle) = spawn_relay().await;
+
+	let resp = kio::clock::timeout(TIMEOUT, reqwest::get(format!("http://127.0.0.1:{port}/health")))
+		.await
+		.expect("health request timeout")
+		.expect("health request failed");
+
+	assert_eq!(resp.status(), reqwest::StatusCode::OK);
+	let body = resp.text().await.expect("health body");
+	assert_eq!(body, "ok\n");
+
 	let url: url::Url = format!("ws://127.0.0.1:{port}/smoke").parse().expect("parse url");
 	let expected_version = newest_lite_version();
 
@@ -754,11 +764,16 @@ fn path_versions() -> Vec<moq_net::Version> {
 }
 
 /// Publisher and subscriber (both pinned to `version`) that announce/observe
-/// `broadcast` over the internal listener at `pub_url` / `sub_url`. Returns the
+/// `broadcast` at `pub_url` / `sub_url`. Returns the
 /// path the subscriber sees the publisher's broadcast announced at, proving
 /// whether the request path reached the server (it scopes the publisher's grant
 /// to that root).
-async fn path_round_trip(version: moq_net::Version, pub_url: url::Url, sub_url: url::Url, broadcast: &str) -> String {
+pub(super) async fn path_round_trip(
+	version: moq_net::Version,
+	pub_url: url::Url,
+	sub_url: url::Url,
+	broadcast: &str,
+) -> String {
 	let pub_origin = moq_tokio::origin::spawn();
 	let bc = pub_origin
 		.route(broadcast, moq_net::origin::RouteOptions::default())
@@ -883,23 +898,6 @@ async fn raw_quic_path_reaches_server() {
 	}
 
 	handle.abort();
-}
-
-/// `/health` is a liveness probe that always returns `200 ok`.
-#[tokio::test]
-async fn health_endpoint_reports_ok() {
-	let (port, web_handle) = spawn_relay().await;
-
-	let resp = kio::clock::timeout(TIMEOUT, reqwest::get(format!("http://127.0.0.1:{port}/health")))
-		.await
-		.expect("health request timeout")
-		.expect("health request failed");
-
-	assert_eq!(resp.status(), reqwest::StatusCode::OK);
-	let body = resp.text().await.expect("health body");
-	assert_eq!(body, "ok\n");
-
-	web_handle.abort();
 }
 
 /// Dial once and hand back the client with its connection.

@@ -2,13 +2,15 @@
 
 use std::{collections::VecDeque, task::Poll};
 
+mod by_id;
 mod cell;
 mod idle;
 #[cfg(feature = "async")]
 mod later;
 mod shrink;
 mod wake;
-pub(crate) use cell::SendCell;
+pub(crate) use by_id::ById;
+pub(crate) use cell::{SendBox, SendCell};
 pub(crate) use idle::Idle;
 #[cfg(feature = "async")]
 pub(crate) use later::{Later, Learning};
@@ -173,8 +175,12 @@ impl TaskSet {
 			}) else {
 				break;
 			};
-			while let Some(task) = state.queued.pop_front() {
-				self.active.push(task);
+			// Drain through the guard only when there is something to take: a write
+			// publishes, and an owner-only set is orphaned on every pass.
+			if !state.queued.is_empty() {
+				for task in state.queued.drain(..) {
+					self.active.push(task);
+				}
 			}
 			// No handles left: nothing can ever submit again.
 			if orphaned {
@@ -190,7 +196,7 @@ impl TaskSet {
 	}
 
 	/// The children queued or running.
-	#[cfg(all(feature = "async", any(test, feature = "fuzz")))]
+	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub fn len(&self) -> usize {
 		self.state.read().queued.len() + self.active.len()
 	}
@@ -231,34 +237,4 @@ pub(crate) fn poll_unwanted(demand: &mut crate::track::Demand, waiter: &kio::Wai
 }
 
 #[cfg(all(test, feature = "async"))]
-mod tests {
-	use std::sync::{
-		Arc,
-		atomic::{AtomicUsize, Ordering},
-	};
-
-	use super::*;
-
-	#[test]
-	fn task_set_runs_nested_work_without_a_runtime() {
-		let (tasks, task_set) = TaskSet::new();
-		let completed = Arc::new(AtomicUsize::new(0));
-
-		let nested_tasks = tasks.clone();
-		let outer_completed = completed.clone();
-		tasks.push(move |_: &kio::Waiter| {
-			outer_completed.fetch_add(1, Ordering::SeqCst);
-
-			let inner_completed = outer_completed.clone();
-			nested_tasks.push(move |_: &kio::Waiter| {
-				inner_completed.fetch_add(1, Ordering::SeqCst);
-				Poll::Ready(())
-			});
-			Poll::Ready(())
-		});
-		drop(tasks);
-
-		futures::executor::block_on(task_set.run());
-		assert_eq!(completed.load(Ordering::SeqCst), 2);
-	}
-}
+mod tests;

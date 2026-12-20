@@ -7,10 +7,12 @@ import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream, Writer } from "../stream.ts";
-import { Timescale } from "../time.ts";
+import { Timescale, Timestamp } from "../time.ts";
+import { wireOf } from "../wire.ts";
 import { Connection } from "./connection.ts";
 import { IetfSessionCode } from "./error.ts";
 import { Fetch, type FetchType } from "./fetch.ts";
+import { GoAway } from "./goaway.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
 import { Group } from "./object.ts";
@@ -19,9 +21,56 @@ import { Setup } from "./setup.ts";
 import { SetupOption, SetupOptions } from "./setup_options.ts";
 import { SubscribeOk } from "./subscribe.ts";
 import { SUBSCRIBE_TRACKS_ID, SubscribeNamespace, SubscribeNamespaceEntry } from "./subscribe_namespace.ts";
+import { TrackStatusRequest } from "./track.ts";
 import { ALPN, type IetfVersion, Version } from "./version.ts";
 
 const PADDING = 0x132b3e28n;
+
+for (const [version, alpn] of [
+	[Version.DRAFT_18, ALPN.DRAFT_18],
+	[Version.DRAFT_20, ALPN.DRAFT_20],
+	[Version.DRAFT_22, ALPN.DRAFT_22],
+	[Version.DRAFT_23, ALPN.DRAFT_23],
+] as const) {
+	test(`leaving sends an empty-URI GOAWAY on the client SETUP stream on ${alpn}`, async () => {
+		const pair = createMockTransportPair(alpn);
+		const [server, client] = await Promise.all([
+			exchangeSetup(pair.server, version, "test", { client: false }),
+			exchangeSetup(pair.client, version, "test", { client: true }),
+		]);
+		const connection = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.client,
+			control: client.control,
+			version,
+			client: true,
+		});
+		try {
+			const status = async (requestId: bigint) => {
+				const stream = await Stream.open(pair.server, { version });
+				const request = new TrackStatusRequest({
+					requestId,
+					trackNamespace: Path.from("room"),
+					trackName: "video",
+				});
+				await Message.write(stream.writer, TrackStatusRequest.id, request, version);
+				expect(await stream.reader.u53()).toBe(RequestError.id);
+				return RequestError.decode(stream.reader, version);
+			};
+			if (version === Version.DRAFT_18) await status(3n);
+			wireOf(connection).leave();
+			const reader = server.control.reader;
+			expect(await reader.u53()).toBe(GoAway.id);
+			const msg = await GoAway.decode(reader, version);
+			expect(msg.newSessionUri).toBe("");
+			expect(msg.timeout).toBe(0n);
+			expect(msg.requestId).toBe(version === Version.DRAFT_18 ? 5n : undefined);
+			if (version === Version.DRAFT_18) expect((await status(5n)).errorCode).toBe(0x6);
+		} finally {
+			connection.abort();
+		}
+	});
+}
 
 /** A server-side session over `version`, and a client uni stream that sends only `type`. */
 async function openUni(
@@ -123,15 +172,15 @@ for (const [version, alpn] of [
 }
 
 /**
- * We serve neither FETCH (only a relay answers it, from its cache) nor SUBSCRIBE_TRACKS (we list
- * no tracks by PUBLISH): each gets NOT_SUPPORTED on its own stream, and the session stays usable.
+ * Distinguish a missing broadcast from an unsupported listing. Both leave the session usable.
  */
 for (const [version, alpn] of [
 	[Version.DRAFT_18, ALPN.DRAFT_18],
 	[Version.DRAFT_20, ALPN.DRAFT_20],
 	[Version.DRAFT_22, ALPN.DRAFT_22],
+	[Version.DRAFT_23, ALPN.DRAFT_23],
 ] as const) {
-	test(`FETCH and SUBSCRIBE_TRACKS are refused on their own streams on ${alpn}`, async () => {
+	test(`Missing broadcasts and SUBSCRIBE_TRACKS are refused on their own streams on ${alpn}`, async () => {
 		const pair = createMockTransportPair(alpn);
 		const control = await Stream.open(pair.server, { version });
 		const connection = new Connection({
@@ -160,7 +209,7 @@ for (const [version, alpn] of [
 								trackNamespace: Path.from("room"),
 								trackName: "video",
 								start: { group: 0n, object: 0n },
-								end: { group: 1n, object: 0n },
+								end: { group: 0n, object: 0n },
 							}
 						: {
 								kind: "filtered",
@@ -179,7 +228,9 @@ for (const [version, alpn] of [
 				await request(stream.writer, requestId);
 				requestId += 2n;
 				expect(await stream.reader.u53()).toBe(RequestError.id);
-				expect((await RequestError.decode(stream.reader, version)).errorCode).toBe(0x3);
+				expect((await RequestError.decode(stream.reader, version)).errorCode).toBe(
+					request === requests[0] ? 0x3 : 0x10,
+				);
 				expect(await stream.reader.done()).toBe(true);
 			}
 		} finally {
@@ -187,6 +238,25 @@ for (const [version, alpn] of [
 		}
 	});
 }
+
+test("SOLICIT does not authorize overlapping namespace requests", async () => {
+	const version = Version.DRAFT_18;
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const control = await Stream.open(pair.server, { version });
+	const connection = new Connection({
+		url: new URL("https://example.com"),
+		quic: pair.server,
+		control,
+		version,
+		client: false,
+		solicit: true,
+	});
+	try {
+		expect(wireOf(connection).exclusive).toBe(true);
+	} finally {
+		connection.abort();
+	}
+});
 
 /** A SUBSCRIBE_NAMESPACE always asks for namespaces, so it gets the ones we publish. */
 test("SUBSCRIBE_NAMESPACE gets the published namespaces", async () => {
@@ -522,6 +592,61 @@ for (const [version, alpn] of [[Version.DRAFT_22, ALPN.DRAFT_22]] as const) {
 			expect(error.errorCode).toBe(0x4);
 		} finally {
 			close();
+		}
+	});
+}
+
+/** Direct single-session consumeBroadcast subscribes without announcements or SUBSCRIBE_NAMESPACE. */
+for (const [version, alpn] of [
+	[Version.DRAFT_18, ALPN.DRAFT_18],
+	[Version.DRAFT_22, ALPN.DRAFT_22],
+] as const) {
+	test(`consumeBroadcast subscribes directly without announcements on ${alpn}`, async () => {
+		const pair = createMockTransportPair(alpn);
+		const origin = new OriginProducer();
+		const route = origin.route(Path.from("direct/stream"));
+		const track = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI }));
+
+		const [serverSetup, clientSetup] = await Promise.all([
+			exchangeSetup(pair.server, version, "test", { client: false }),
+			exchangeSetup(pair.client, version, "test", { client: true }),
+		]);
+		const server = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.server,
+			control: serverSetup.control,
+			version,
+			client: false,
+			publish: origin.consume(),
+		});
+		const client = new Connection({
+			url: new URL("https://example.com"),
+			quic: pair.client,
+			control: clientSetup.control,
+			version,
+			client: true,
+		});
+
+		try {
+			const broadcast = client.consumeBroadcast("direct/stream");
+			const sub = broadcast.track("video").subscribe();
+			const group = track.appendGroup({
+				payload: new TextEncoder().encode("direct-ietf"),
+				timestamp: Timestamp.fromMillis(0),
+			});
+			group.finish();
+
+			const received = await sub.recvGroup();
+			expect(received).toBeDefined();
+			const frame = await defined(received).readFrame();
+			expect(new TextDecoder().decode(frame?.payload)).toBe("direct-ietf");
+			sub.close();
+			broadcast.close();
+		} finally {
+			client.abort();
+			server.abort();
+			route.broadcast.close();
+			origin.close();
 		}
 	});
 }

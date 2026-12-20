@@ -87,12 +87,13 @@ class DecoderOutput:
 
     ``delay.min`` is the jitter buffer to hold ahead of the playhead, and where a
     cold join starts; with ``estimate`` (the default) it floors the delay measured
-    from arrival timing instead. ``delay.max`` only bounds how stale a group may
+    from arrival timing instead. ``delay.max`` bounds how stale a group may
     get before it is skipped, and adds no buffering. ``min`` defaults to unstated, which the
     decoder starts as zero, or with ``estimate`` at the estimator's cold start, and ``max``
     to zero.
-    ``start`` picks where to begin on a track that already holds groups, ``None``
-    for the oldest: a live player passes ``DecodeStart.LATEST``, which skips the
+    ``start=None`` selects ``DecodeStart.OLDEST``, reaching back by ``delay.max`` plus audio warmup.
+    To decode every cached group, pass ``delay=Delay(min=None, max=None)``.
+    A live player passes ``DecodeStart.LATEST``, which skips the
     cached backlog but reaches back by the playout delay plus the warmup, as far as the
     max delay and the track's max age keep groups, so a player switching renditions trims
     at the last media it played.
@@ -201,9 +202,10 @@ class Consumer(_Stream[Read]):
     """Async iterator of decoded PCM :class:`Frame` reads, and the :class:`Gap` and
     :class:`End` breaks between them. Construct with :meth:`subscribe`.
 
-    The layout is fixed by the :class:`DecoderOutput` passed at subscribe time;
-    each frame's ``data`` is raw bytes in that format. Restart playback after a
-    gap or an end, since what follows does not continue what came before.
+    Each frame's ``data`` uses the requested :attr:`DecoderOutput.format` at the
+    resolved :attr:`sample_rate` and :attr:`channels`. The channel count alone
+    cannot identify native speaker positions. Restart playback after a gap
+    or an end, since what follows does not continue what came before.
     """
 
     @classmethod
@@ -232,6 +234,16 @@ class Consumer(_Stream[Read]):
         raise TypeError(f"unknown audio read: {value!r}")
 
     @property
+    def sample_rate(self) -> int:
+        """Delivered PCM sample rate in Hz after resampling."""
+        return self._inner.sample_rate()
+
+    @property
+    def channels(self) -> int:
+        """Delivered PCM channel count after remixing."""
+        return self._inner.channels()
+
+    @property
     def delay(self) -> timedelta:
         """The playout delay to hold ahead of the playhead: the fixed one, or the estimate so far.
 
@@ -250,6 +262,13 @@ class Encoder:
 
     Submit PCM with :meth:`encode` and pop packets with :meth:`receive` until it returns ``None``.
     At the end of input, :meth:`finish` drains the rest and closes it.
+
+    AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot
+    declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation
+    (Windows). Stamp packet ``n`` at ``origin + n * 1024 - priming`` samples, as
+    :class:`Producer` does, or the audio decodes that much late. :class:`Producer` picks an
+    origin at least the priming past zero and past the previous stream's end, so no packet
+    stamps negative or overlaps it.
     """
 
     def __init__(self, inner: MoqAudioEncoder) -> None:
@@ -282,7 +301,13 @@ class Encoder:
         return self._inner.receive()
 
     async def flush(self) -> None:
-        """Mark the end of input, so ``receive`` returns every packet the codec still holds."""
+        """Mark the end of input, so ``receive`` returns every packet the codec still holds.
+
+        Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC
+        on AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from the
+        next frame. Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with
+        :meth:`finish` instead.
+        """
         await self._inner.flush()
 
     async def finish(self, pcm: list[float] | None = None) -> EncoderFinish:

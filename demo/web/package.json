@@ -27,10 +27,10 @@
 		"@moq/common": "workspace:*",
 		"@tailwindcss/typography": "^0.5.20",
 		"@tailwindcss/vite": "^4.3.5",
-		"highlight.js": "^11.12.0",
+		"highlight.js": "^11.13.0",
 		"open": "^11.0.4",
 		"tailwindcss": "^4.1.13",
-		"typescript": "7.0.2",
-		"vite": "^8.4.0"
+		"typescript": "7.1.1-rc",
+		"vite": "^8.4.3"
 	}
 }

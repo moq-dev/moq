@@ -1,9 +1,10 @@
 /**
  * Samples a `<moq-watch>` every 250 ms, from its public signals and a tap on its output.
  *
- * Nothing here patches the player or reaches past its `out` surface, so a number it reports is one
- * any consumer could read. What the player does not publish (how full each render quantum was) is
- * read off its output by the tap in `tap.ts`, every quantum rather than a sample of them.
+ * Nothing here patches the player, and it reaches past its `out` surface only for the renderer's
+ * `@internal` painted frame, since a picture's paint time is the A/V rows' measure and no public
+ * signal carries it. What the player does not publish (how full each render quantum was) is read off
+ * its output by the tap in `tap.ts`, every quantum rather than a sample of them.
  *
  * Adapted from the black-box probe in `debug-findings/analysis/blackbox.js` on the reporter's fork
  * (`fperex/moq`, branch `debug/rt-audio`). See ../../../README.md.
@@ -14,8 +15,17 @@ import { Duration } from "@moq/clock";
 import { Effect } from "@moq/signals";
 import type MoqWatch from "@moq/watch/element";
 import { Capture } from "./capture.ts";
-import { type Arrival, type Environment, SAMPLE_INTERVAL_MS, type Sample, SILENCE_RMS, type Stall } from "./schema.ts";
-import { type Tap, tap } from "./tap.ts";
+import {
+	type Arrival,
+	type Environment,
+	type Frame,
+	RECORD_CHANNELS,
+	SAMPLE_INTERVAL_MS,
+	type Sample,
+	SILENCE_RMS,
+	type Stall,
+} from "./schema.ts";
+import { Recorder, type Tap, tap } from "./tap.ts";
 
 /** Chromium's render capacity surface, which is not in lib.dom. */
 type RenderCapacity = {
@@ -40,17 +50,24 @@ export type Probe = {
 	notes(): string[];
 	/** Whether the ring has a playhead and is not stalled. */
 	playing(): boolean;
+	/**
+	 * When recording, the PCM the tap heard since the last call: interleaved {@link RECORD_CHANNELS}
+	 * float32, base64, contiguous on the render clock from `frame`. Undefined with nothing new.
+	 */
+	recorded(): { frame: number; rate: number; pcm: string } | undefined;
+	/** Mute or unmute the player, as a viewer's button does. */
+	mute(muted: boolean): void;
 };
 
 /** Start sampling `watch`, from before it has produced anything, so startup is on the record too. */
-export function probe(watch: MoqWatch, capture = false): Probe {
+export function probe(watch: MoqWatch, capture = false, record = false): Probe {
 	const samples: Sample[] = [];
 	const notes: string[] = [];
 	const note = (line: string) => {
 		if (notes.length < 200) notes.push(line.slice(0, 200));
 	};
 
-	const { audio, sync, broadcast } = watch;
+	const { audio, video, sync, broadcast } = watch;
 	const recording = capture
 		? new Capture({
 				broadcast: audio.source.in.broadcast,
@@ -91,6 +108,22 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		return audio.out.stalled.peek() ? reported.timestamp : reported.timestamp + (at - reported.at);
 	};
 
+	// Every picture as the canvas paints it, not a sample of them: a freeze is the gap between two of
+	// them. Painted, not decoded, since a decoded frame the next replaced before a paint was never seen.
+	// A repaint of the same picture (a resize) is not a new one. The frame is read in the notification,
+	// before the renderer can replace and close it.
+	let frames: Frame[] = [];
+	let lastPainted: number | undefined;
+	signals.cleanup(
+		watch.renderer.painted.subscribe((frame) => {
+			if (!frame || frame.timestamp === lastPainted) return;
+			lastPainted = frame.timestamp;
+			const at = performance.now();
+			frames.push({ at, timestamp: frame.timestamp / 1000, height: frame.displayHeight, audio: playhead(at) });
+		}),
+	);
+
+	const recorder = new Recorder(note);
 	let tapped: AudioNode | undefined;
 	let current: Tap | undefined;
 	let renderLoad: number | undefined;
@@ -99,10 +132,12 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		const root = audio.out.root.peek();
 		if (!root || root === tapped) return;
 		tapped = root;
+		// What the old tap recorded and nobody drained yet is still what the listener heard.
+		if (current) recorder.add(current.recorded());
 		current?.close();
 		current = undefined;
 
-		tap(root, { floor: SILENCE_RMS }).then(
+		tap(root, { floor: SILENCE_RMS, record }).then(
 			(t) => {
 				if (tapped === root) current = t;
 				else t.close();
@@ -134,6 +169,8 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 		const gaps = current?.take() ?? [];
 		const taken = stalls;
 		stalls = [];
+		const pictures = frames;
+		frames = [];
 		const at = performance.now();
 		return {
 			// Read back to back, so the pair calibrates the render clock against the viewer's.
@@ -148,6 +185,8 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 			trimmed: audio.out.stats.peek()?.trimmed.asMillis(),
 			accelerated: audio.out.stats.peek()?.accelerated.asMillis(),
 			rtt: watch.connection.probe.peek()?.rtt?.asMillis(),
+			estimate: watch.connection.probe.peek()?.estimatedRecvRate,
+			rendition: video.source.out.track.peek(),
 			jitter: audio.source.out.config.peek()?.jitter,
 			renditionDelay: audio.source.out.config.peek()?.delay,
 			outputLatency: context ? context.outputLatency * 1000 : undefined,
@@ -155,8 +194,12 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 			renderLoad,
 			quanta: counts?.quanta,
 			quiet: counts?.quiet,
+			clicks: counts?.clicks,
+			buzz: counts?.buzz,
 			gaps: gaps.length > 0 ? gaps : undefined,
 			stalls: taken.length > 0 ? taken : undefined,
+			frames: pictures.length > 0 ? pictures : undefined,
+			videoLate: video.out?.stats.peek()?.late,
 		};
 	};
 
@@ -201,9 +244,30 @@ export function probe(watch: MoqWatch, capture = false): Probe {
 				config,
 				largest: recording?.largest(),
 				contextRate: audio.out.context.peek()?.sampleRate,
+				bitrate: config?.bitrate,
+				video: catalog.video
+					? Object.entries(catalog.video.renditions).map(([name, rendition]) => ({
+							name,
+							bitrate: rendition.bitrate,
+							height: rendition.codedHeight,
+							framerate: rendition.framerate,
+						}))
+					: undefined,
+				timeOrigin: performance.timeOrigin,
 			};
 		},
 		notes: () => notes.slice(),
+		mute(muted) {
+			watch.muted = muted;
+		},
+		recorded() {
+			if (current) recorder.add(current.recorded());
+			const context = audio.out.context.peek();
+			// Without a context there is no rate yet, and what is held waits for one.
+			if (!context) return undefined;
+			const run = recorder.drain();
+			return run && { ...run, rate: context.sampleRate };
+		},
 		playing: () => audio.out.timestamp.peek() !== undefined && !audio.out.stalled.peek(),
 	};
 }

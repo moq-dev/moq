@@ -14,12 +14,16 @@ default:
 install mode:
     uv run --no-project python ../sh/js/install.py {{ mode }}
 
+# Check a cut against its pre-release commit. Only the release workflow sets DRY_RUN=false.
+release base="origin/release":
+    cd .. && bun js/common/release.ts --cut {{ quote(base) }}
+
 # `build` runs here rather than as its own gate: the per-package `check` script
 # is `bun check --no-script`, which never runs declaration emit, so the errors that only
 # surface when emitting a `.d.ts` (TS4023 and friends) pass `check` and then
-# break an npm publish. It costs about 20s for every package.
+# break an npm publish.
 #
-# `common/deps.ts` runs first and cheaply: bundlers resolve an undeclared
+# `common/deps.ts` runs alongside the rest: bundlers resolve an undeclared
 # workspace import through hoisting, so nothing else in `check` notices one.
 # doc/ is in scope, so the binding pages' stats fields are checked here too.
 #
@@ -59,12 +63,6 @@ fix-changed list:
     uv run --no-project python ../sh/js/install.py update
     MOQ_API_REPORT=update python3 ../sh/js/workspace.py build '{{ list }}'
 
-# Model-check a TLA+ spec with TLC, e.g. `just js tla watch/verify/Watch.tla`.
-# Pass `-config js/<path>.cfg` for a config not named after the spec.
-# sh/tlc.py says how a run shares the host.
-tla spec *args:
-    python3 ../sh/tlc.py js/{{ spec }} {{ args }}
-
 # Run all unit tests.
 test:
     python3 ../sh/js/workspace.py test --all
@@ -77,7 +75,7 @@ test-changed list:
 coverage package="":
     python3 ../sh/js/coverage.py '{{ package }}'
 
-# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, or timed-joins.
+# Run one net benchmark: broadcasts, forward, requests, fills, fill-probe, reader, frames, track, resume, observed, drift, ledger, bandwidth, replay, varint, lite-varint, priority, subscribe-drop, drop-drain, window-drop, publisher-update, refresh, compression, datagrams, routed-claims, consume-claims, origin-claims, initial-listing, watches, or timed-joins.
 bench name:
     uv run --no-project python ../sh/js/install.py frozen
     bun net/bench/{{ name }}.ts
@@ -92,6 +90,11 @@ serve-bench:
 catalog-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun publish/bench/catalog.ts
+
+# Sweep paced video frame distribution over decoders x readers.
+video-fanout-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun video/bench/fanout.ts
 
 # Sweep QMux record decoding over record size x frames per record.
 qmux-record-bench:
@@ -193,3 +196,15 @@ raw-audio-bench:
     uv run --no-project python ../sh/js/install.py frozen
     bun check --no-script -p publish/bench/tsconfig.json
     bun publish/bench/audio.ts
+
+room-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun room/bench/room.ts
+
+auth-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun auth/bench/jwt.ts
+
+stats-bench:
+    uv run --no-project python ../sh/js/install.py frozen
+    bun stats/bench/stats.ts

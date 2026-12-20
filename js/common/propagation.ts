@@ -1,7 +1,7 @@
 import { Duration, sleep } from "@moq/clock";
 
-/** Waits between rechecks, 75 s in all: npm's CDN lags a fresh publish by tens of seconds. */
-export const DELAYS: Duration[] = [5, 10, 15, 20, 25].map((s) => Duration.secs(s));
+/** Waits between rechecks, 7 minutes in all: npm's CDN caches a package's metadata for 300 s (`max-age=300`), so a fresh publish can stay hidden that long. */
+export const DELAYS: Duration[] = [5, 10, 15, 30, 60, 120, 180].map((s) => Duration.secs(s));
 
 /**
  * Recheck each spec that is missing from the registry after each delay, and return those still missing once the delays run out.

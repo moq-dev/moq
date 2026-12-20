@@ -3,6 +3,11 @@ import type { Backend } from "./backend.ts";
 // The bun test preload sets `test` while each test runs; `real` is its hostTime() opt-out.
 export const guard: { test?: { real: boolean } } = {};
 
+// DOM-only builds see numeric IDs, while Bun and Node return timer handles.
+function unref(timer: number | { unref(): void }): void {
+	if (typeof timer !== "number") timer.unref();
+}
+
 // The origin is the realm's performance time origin, so DOM timestamps (rAF, events, media
 // callbacks) convert to an instant by unit alone.
 export const host: Backend = {
@@ -32,7 +37,7 @@ export const host: Backend = {
 			} else {
 				// Hosts clamp oversized delays to 1ms and may round shorter ones down.
 				timer = setTimeout(check, Math.min(Math.ceil(left / 1_000_000), 2_147_483_647));
-				if (!ref) (timer as unknown as { unref?: () => void }).unref?.();
+				if (!ref) unref(timer);
 			}
 		};
 		check();

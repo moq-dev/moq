@@ -118,6 +118,12 @@ async fn connect(version: &str) -> Pair {
 /// back until the subscription ends, then deliver or lose it. The subscriber reads with
 /// `max_delay`.
 async fn round(version: &str, late: Late, final_key: u64, max_delay: Option<Duration>) -> Outcome {
+	round_spanning(version, late, final_key, max_delay, false).await
+}
+
+/// [`round`], with the group finished whole up to the declared end when `span`, so its span
+/// covers every key it skipped.
+async fn round_spanning(version: &str, late: Late, final_key: u64, max_delay: Option<Duration>, span: bool) -> Outcome {
 	let Pair {
 		pair,
 		mut track,
@@ -165,7 +171,10 @@ async fn round(version: &str, late: Late, final_key: u64, max_delay: Option<Dura
 	pair.server_transport.hold_unis();
 	if final_key > 0 {
 		let group = track.append_next(PAYLOAD).unwrap();
-		group.finish().unwrap();
+		match span {
+			true => group.finish_at(final_key).unwrap(),
+			false => group.finish().unwrap(),
+		};
 	}
 	track.finish_at(moq_net::track::Position::group(final_key)).unwrap();
 	drop(track);
@@ -273,18 +282,21 @@ async fn a_session_death_before_the_tail_aborts_the_track() {
 }
 
 /// Skipped keys have no stream, so lite-05 and lite-06 publishers name them with SUBSCRIBE_DROP,
-/// and lite-07 proves them in the next group's header.
+/// and lite-07 proves them in the next group's header. So too when the last group's span covers
+/// them: the kept track refuses a recovery placed at a key inside it, which reads from that key.
 #[kio::test]
 async fn skipped_groups_end_without_the_grace() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
-		let outcome = round(version, Late::Delivered, 3, Some(Duration::ZERO)).await;
-		assert!(outcome.err.is_none(), "{version}: {:?}", outcome.err);
-		assert_eq!(outcome.frames, [PAYLOAD], "{version}");
-		assert!(
-			outcome.elapsed < GRACE / 10,
-			"{version}: ended after {:?}",
-			outcome.elapsed
-		);
+	for span in [false, true] {
+		for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07"] {
+			let outcome = round_spanning(version, Late::Delivered, 3, Some(Duration::ZERO), span).await;
+			assert!(outcome.err.is_none(), "{version} span={span}: {:?}", outcome.err);
+			assert_eq!(outcome.frames, [PAYLOAD], "{version} span={span}");
+			assert!(
+				outcome.elapsed < GRACE / 10,
+				"{version} span={span}: ended after {:?}",
+				outcome.elapsed
+			);
+		}
 	}
 }
 
@@ -339,10 +351,8 @@ async fn draft18_a_join_reaching_a_finished_track_keeps_its_head() {
 	kio::clock::timeout(TIMEOUT, support::harness::subscribed(&track))
 		.await
 		.expect("no subscriber appeared");
-	// Kept alive, as a publisher draining its session does: a finished track whose producer
-	// is gone lets its cache reclaim the head, and that FETCH is refused.
-	let track = track.finish().unwrap();
-	let _track = track;
+	// The joining FETCH is still an RTT away. Only the subscription keeps the head.
+	drop(track.finish().unwrap());
 
 	let (frames, err) = kio::clock::timeout(TIMEOUT, reader)
 		.await

@@ -29,6 +29,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use cudarc::driver::sys::CUresult;
 use cudarc::driver::{CudaContext, CudaStream};
 use kodecs_nvenc::cuvid;
 use kodecs_nvenc::sys::cuviddec::{
@@ -51,6 +52,15 @@ fn codec_err(msg: String) -> Error {
 	Error::codec(anyhow::anyhow!(msg))
 }
 
+/// Succeed on `CUDA_SUCCESS`, else name the failed NVDEC `call` and its status.
+fn check(call: &str, status: cuvid::Status) -> Result<(), Error> {
+	match CUresult::try_from(status) {
+		Ok(CUresult::CUDA_SUCCESS) => Ok(()),
+		Ok(result) => Err(codec_err(format!("{call}: {result:?}"))),
+		Err(unknown) => Err(codec_err(format!("{call}: {unknown}"))),
+	}
+}
+
 pub(crate) struct Nvdec {
 	/// `None` once a drain could not replace it: the decoder has failed for good.
 	parser: Option<CUvideoparser>,
@@ -63,7 +73,7 @@ pub(crate) struct Nvdec {
 	/// [`Timestamp`] at its own scale.
 	submitted: Submitted,
 	/// Pictures mapped and copied out, waiting for `receive`.
-	ready: VecDeque<Frame>,
+	ready: VecDeque<super::Picture>,
 }
 
 /// State shared with the parser's C callbacks via the user-data pointer.
@@ -75,6 +85,7 @@ struct State {
 	stream: Arc<CudaStream>,
 	/// Requested output size; `None` decodes at the stream's display size.
 	resize: Option<crate::Size>,
+	deinterlace: crate::Deinterlace,
 	decoder: Option<Decoder>,
 	/// Pictures the display callback queued, in presentation order. Drained
 	/// (mapped and copied out) after each parse call.
@@ -96,6 +107,7 @@ struct Decoder {
 	/// The display crop (left, top, right, bottom) it was created for; a crop
 	/// change alone also requires a new decoder.
 	display_area: (i32, i32, i32, i32),
+	deinterlace_mode: cudaVideoDeinterlaceMode,
 	/// Output size: cuvid scales to this while writing the output surface.
 	width: u32,
 	height: u32,
@@ -125,6 +137,7 @@ impl Nvdec {
 
 	fn new(stream: &Stream, config: &super::Config) -> Result<Self, Error> {
 		let codec = stream.codec;
+		let deinterlace = config.deinterlace.for_stream(stream.interlaced);
 		// cudarc panics when libcuda is missing, so probe it and turn a missing
 		// driver into a recoverable error; the cuvid table already loads fallibly.
 		if !driver_libs_present() {
@@ -162,6 +175,7 @@ impl Nvdec {
 			stream,
 			ctx,
 			resize: config.scale_hint,
+			deinterlace,
 			decoder: None,
 			ready: Vec::new(),
 			error: None,
@@ -198,9 +212,9 @@ impl Nvdec {
 			self.state.ready.clear();
 			return Err(error);
 		}
-		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+		if let Err(error) = check("cuvidParseVideoData", result) {
 			self.state.ready.clear();
-			return Err(codec_err(format!("cuvidParseVideoData: {result:?}")));
+			return Err(error);
 		}
 
 		// Taken out and put back so the callback's buffer keeps its capacity.
@@ -211,7 +225,10 @@ impl Nvdec {
 			let surface = self.state.map_frame(disp)?;
 			// Timestamps rode the parser from `decode` (microseconds, unsigned).
 			let timestamp = self.submitted.restore(disp.timestamp.max(0) as u64)?;
-			self.ready.push_back(Frame::new(timestamp, surface));
+			self.ready.push_back(super::Picture {
+				frame: Frame::new(timestamp, surface),
+				scan: super::Scan::Handled,
+			});
 			Ok(())
 		});
 		displayed.clear();
@@ -241,7 +258,7 @@ impl Backend for Nvdec {
 		self.parse(&mut packet)
 	}
 
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+	fn receive(&mut self) -> Result<Option<super::Picture>, Error> {
 		Ok(self.ready.pop_front())
 	}
 
@@ -317,9 +334,7 @@ fn create_parser(codec: cudaVideoCodec, state: &mut State) -> Result<CUvideopars
 	// the user-data pointer stays valid because `state` is boxed and owned by the
 	// backend alongside the parser.
 	let result = unsafe { (api.create_video_parser)(&mut parser, &mut params) };
-	if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-		return Err(codec_err(format!("cuvidCreateVideoParser: {result:?}")));
-	}
+	check("cuvidCreateVideoParser", result)?;
 	Ok(parser)
 }
 
@@ -355,6 +370,10 @@ impl State {
 		);
 
 		let surfaces = c_int::from(format.min_num_decode_surfaces.max(1));
+		let deinterlace_mode = match self.deinterlace.for_stream(format.progressive_sequence == 0) {
+			crate::Deinterlace::Always => cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Bob,
+			_ => cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
+		};
 
 		// A repeated sequence header with unchanged geometry (common at every
 		// keyframe) keeps the existing decoder. The display crop matters even at
@@ -363,6 +382,7 @@ impl State {
 		if let Some(decoder) = &self.decoder
 			&& decoder.coded == coded
 			&& decoder.display_area == display_area
+			&& decoder.deinterlace_mode == deinterlace_mode
 			&& (decoder.width, decoder.height) == (width, height)
 			&& decoder.surfaces >= surfaces
 		{
@@ -394,8 +414,8 @@ impl State {
 			ulMaxWidth: format.coded_width as c_ulong,
 			ulMaxHeight: format.coded_height as c_ulong,
 			OutputFormat: cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12,
-			// moq sources are progressive; Weave passes frames through untouched.
-			DeinterlaceMode: cudaVideoDeinterlaceMode::cudaVideoDeinterlaceMode_Weave,
+			// cuvid reconstructs the field before its built-in scaler runs.
+			DeinterlaceMode: deinterlace_mode,
 			ulTargetWidth: width as c_ulong,
 			ulTargetHeight: height as c_ulong,
 			// Each output surface is copied out and unmapped before the next map,
@@ -413,9 +433,7 @@ impl State {
 		let mut handle: CUvideodecoder = ptr::null_mut();
 		// SAFETY: info is fully initialized and the CUDA context is current.
 		let result = unsafe { (self.api.create_decoder)(&mut handle, &mut info) };
-		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-			return Err(codec_err(format!("cuvidCreateDecoder: {result:?}")));
-		}
+		check("cuvidCreateDecoder", result)?;
 
 		tracing::debug!(
 			decoder = NAME,
@@ -431,6 +449,7 @@ impl State {
 			handle,
 			coded,
 			display_area,
+			deinterlace_mode,
 			width,
 			height,
 			surfaces,
@@ -448,7 +467,14 @@ impl State {
 			.ok_or_else(|| codec_err("display callback fired before a decoder exists".into()))?;
 
 		let mut proc_params = CUVIDPROCPARAMS {
-			progressive_frame: disp.progressive_frame,
+			// Map exactly once, at the first field's presentation time. Force
+			// field processing even on mislabelled progressive input in Always.
+			progressive_frame: if self.deinterlace == crate::Deinterlace::Always {
+				0
+			} else {
+				disp.progressive_frame
+			},
+			second_field: 0,
 			top_field_first: disp.top_field_first,
 			output_stream: self.stream.cu_stream() as _,
 			..Default::default()
@@ -467,9 +493,7 @@ impl State {
 				&mut proc_params,
 			)
 		};
-		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-			return Err(codec_err(format!("cuvidMapVideoFrame: {result:?}")));
-		}
+		check("cuvidMapVideoFrame", result)?;
 
 		// The mapped surface is NV12 at the decoder's target size: `height` luma
 		// rows of `pitch` bytes, then `height / 2` interleaved-UV rows. Copy it
@@ -526,9 +550,7 @@ fn check_caps(api: &cuvid::Api, codec: cudaVideoCodec, coded: Coded) -> Result<(
 	};
 	// SAFETY: caps is fully initialized and the caller made the context current.
 	let result = unsafe { (api.get_decoder_caps)(&mut caps) };
-	if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-		return Err(codec_err(format!("cuvidGetDecoderCaps: {result:?}")));
-	}
+	check("cuvidGetDecoderCaps", result)?;
 	if caps.bIsSupported == 0 {
 		return Err(Error::UnsupportedCodec(format!("this GPU cannot decode {codec:?}")));
 	}
@@ -587,10 +609,8 @@ unsafe extern "C" fn decode_callback(user: *mut c_void, pic: *mut CUVIDPICPARAMS
 	};
 	// SAFETY: the decoder handle is valid and `pic` comes straight from cuvid.
 	let result = unsafe { (state.api.decode_picture)(decoder.handle, pic) };
-	if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-		state
-			.error
-			.get_or_insert_with(|| codec_err(format!("cuvidDecodePicture: {result:?}")));
+	if let Err(error) = check("cuvidDecodePicture", result) {
+		state.error.get_or_insert(error);
 		return 0;
 	}
 	1
@@ -622,360 +642,13 @@ fn driver_libs_present() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
-	use crate::encode::{Backend as EncodeBackend, Codec as EncodeCodec, Config as EncodeConfig, Encoder};
-	use crate::frame::I420;
-
-	/// Real hardware only: skip (return) on a box without the NVIDIA driver, so
-	/// these are no-ops on GPU-less CI and validate on a Linux + NVIDIA box.
-	fn hw_available() -> bool {
-		driver_libs_present() && cuvid::Api::get().is_ok()
+#[test]
+fn missing_driver_errors_instead_of_panicking() {
+	if driver_libs_present() && cuvid::Api::get().is_ok() {
+		return;
 	}
-
-	/// On a host without the NVIDIA driver, opening NVDEC must return an `Err`
-	/// (so `Backend::Auto` falls back to openh264) rather than panicking in cudarc
-	/// or the cuvid loader. On a box that does have the driver this is a no-op.
-	#[test]
-	fn missing_driver_errors_instead_of_panicking() {
-		if hw_available() {
-			return;
-		}
-		assert!(Nvdec::open(&Codec::H264.into(), &decode_config(None)).is_err());
-	}
-
-	/// A GPU that can't decode a stream says so, which is the stream's refusal
-	/// rather than a fault: a size past every NVDEC's range, and each codec this
-	/// backend takes either opening or being refused (AV1 before Ampere).
-	#[test]
-	fn the_gpu_refuses_what_it_cannot_decode() {
-		if !hw_available() {
-			return;
-		}
-
-		let oversized = Stream {
-			size: Some(crate::Size::new(16384, 16384)),
-			..Codec::H264.into()
-		};
-		match Nvdec::open(&oversized, &decode_config(None)) {
-			Err(Error::UnsupportedCodec(reason)) => assert!(reason.contains("decode range"), "{reason}"),
-			Err(other) => panic!("expected a refusal, got {other:?}"),
-			Ok(_) => panic!("opened a 16384x16384 H.264 decoder"),
-		}
-
-		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
-			match Nvdec::open(&codec.into(), &decode_config(None)) {
-				Ok(_) => {}
-				Err(Error::UnsupportedCodec(reason)) => assert!(reason.contains("cannot decode"), "{reason}"),
-				Err(other) => panic!("{codec:?} faulted on a working driver: {other:?}"),
-			}
-		}
-	}
-
-	fn decode_config(scale_hint: Option<crate::Size>) -> DecodeConfig {
-		DecodeConfig {
-			backend: DecodeBackend::Named(NAME.into()),
-			scale_hint,
-			..DecodeConfig::new()
-		}
-	}
-
-	/// A static RGBA gradient that varies in both axes, so the chroma planes have
-	/// spatial structure and a pitch/layout bug corrupts the decoded image.
-	fn gradient_rgba(width: u32, height: u32) -> Vec<u8> {
-		let (w, h) = (width as usize, height as usize);
-		let mut buf = vec![0u8; w * h * 4];
-		for y in 0..h {
-			for x in 0..w {
-				let i = (y * w + x) * 4;
-				buf[i] = (x * 255 / w) as u8;
-				buf[i + 1] = (y * 255 / h) as u8;
-				buf[i + 2] = ((x + y) * 255 / (w + h)) as u8;
-				buf[i + 3] = 255;
-			}
-		}
-		buf
-	}
-
-	/// Wrap a gradient RGBA buffer as the `index`th frame of a 30fps stream.
-	fn gradient_frame(rgba: &[u8], w: u32, h: u32, index: u64) -> crate::Frame {
-		let surface = crate::Surface::rgba(rgba, crate::Size::new(w, h)).unwrap();
-		crate::Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), surface)
-	}
-
-	/// Mean absolute error between two equal-length planes.
-	fn mae(a: &[u8], b: &[u8]) -> u64 {
-		assert_eq!(a.len(), b.len());
-		a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>() / a.len() as u64
-	}
-
-	/// Encode `frames` gradient frames with `encoder` and decode them through
-	/// NVDEC, returning the downloaded I420 pictures with their timestamps.
-	fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn Backend>, w: u32, h: u32) -> Vec<(u64, I420)> {
-		let rgba = gradient_rgba(w, h);
-		let mut out = Vec::new();
-		for i in 0..10u64 {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			for encoded in encoder.encode_all(&gradient_frame(&rgba, w, h, i)).unwrap() {
-				for decoded in decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap() {
-					let i420 = decoded.surface.to_i420().unwrap().into_owned();
-					out.push((decoded.timestamp.as_micros().unwrap() as u64, i420));
-				}
-			}
-		}
-		for decoded in decoder.flush_all().unwrap() {
-			let i420 = decoded.surface.to_i420().unwrap().into_owned();
-			out.push((decoded.timestamp.as_micros().unwrap() as u64, i420));
-		}
-		assert!(!out.is_empty(), "NVDEC produced no frames");
-		out
-	}
-
-	/// Counts `cuvidGetDecoderCaps` calls, forwarding each to the driver.
-	static CAPS_QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-	unsafe extern "C" fn counting_caps(caps: *mut CUVIDDECODECAPS) -> cudarc::driver::sys::CUresult {
-		CAPS_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		// SAFETY: forwards the caller's pointer unchanged to the real entry point.
-		unsafe { (cuvid::Api::get().unwrap().get_decoder_caps)(caps) }
-	}
-
-	/// The transcode feed drains at every group end, so a drain must leave the
-	/// decoder decoding the next keyframe and everything behind it, without
-	/// asking the driver for caps again: that query is serialized across every
-	/// process on the GPU and takes milliseconds.
-	#[test]
-	fn nvdec_decodes_after_a_flush() {
-		if !hw_available() {
-			return;
-		}
-		let (w, h) = (320u32, 240u32);
-		let mut encoder = Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Software,
-			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
-		})
-		.unwrap();
-		let mut decoder = Nvdec::new(&Codec::H264.into(), &decode_config(None)).expect("NVDEC H.264 decoder");
-		decoder.state.api = Box::leak(Box::new(cuvid::Api {
-			get_decoder_caps: counting_caps,
-			..*cuvid::Api::get().unwrap()
-		}));
-		let rgba = gradient_rgba(w, h);
-
-		let mut decoded = Vec::new();
-		for group in 0..3u64 {
-			let mut timestamps = Vec::new();
-			encoder.cut().unwrap();
-			for i in 0..10u64 {
-				for encoded in encoder
-					.encode_all(&gradient_frame(&rgba, w, h, group * 10 + i))
-					.unwrap()
-				{
-					let frames = decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap();
-					timestamps.extend(frames.iter().map(|frame| frame.timestamp.as_micros().unwrap() as u64));
-				}
-			}
-			let frames = decoder.flush_all().unwrap();
-			timestamps.extend(frames.iter().map(|frame| frame.timestamp.as_micros().unwrap() as u64));
-			// A second flush lands on a parser that has seen no packet yet.
-			assert!(
-				decoder.flush_all().unwrap().is_empty(),
-				"a repeated flush hands back nothing"
-			);
-			decoded.push(timestamps);
-		}
-
-		for (group, timestamps) in decoded.iter().enumerate() {
-			let expected: Vec<u64> = (0..10).map(|i| (group as u64 * 10 + i) * 33_333).collect();
-			assert_eq!(timestamps, &expected, "group {group} after {group} flushes");
-		}
-		assert_eq!(
-			CAPS_QUERIES.load(std::sync::atomic::Ordering::Relaxed),
-			1,
-			"only the decoder the first group created asked for caps"
-		);
-	}
-
-	/// H.264 through the real hardware: openh264 encodes a gradient (Annex-B,
-	/// inline SPS/PPS) and NVDEC decodes it. Asserts the downloaded NV12 -> I420
-	/// picture matches the input (a layout bug shears a plane and blows the MAE)
-	/// and that timestamps ride the parser through 1:1.
-	#[test]
-	fn nvdec_h264_round_trip() {
-		if !hw_available() {
-			return;
-		}
-		let (w, h) = (320u32, 240u32);
-		let encoder = Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Software,
-			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
-		})
-		.unwrap();
-		let decoder = Nvdec::open(&Codec::H264.into(), &decode_config(None)).expect("NVDEC H.264 decoder");
-
-		let expected = I420::from_rgba(&gradient_rgba(w, h), w * 4, crate::Size::new(w, h)).unwrap();
-		let decoded = round_trip(encoder, decoder, w, h);
-
-		for (i, (timestamp, i420)) in decoded.iter().enumerate() {
-			// Zero display delay and no B-frames: one-in one-out, in order.
-			assert_eq!(*timestamp, i as u64 * 33_333, "timestamp did not ride the parser");
-			assert_eq!((i420.width, i420.height), (w, h));
-			assert!(mae(i420.y(), expected.y()) < 8, "Y plane corrupt");
-			assert!(mae(i420.u(), expected.u()) < 8, "U plane corrupt");
-			assert!(mae(i420.v(), expected.v()) < 8, "V plane corrupt");
-		}
-	}
-
-	/// The decoder-side scaler: decode 320x240 at a 160x120 target and compare
-	/// against a CPU downscale of the input. Loose MAE bound (two different
-	/// scaling kernels), but a plane swap or a pitch bug still blows it up.
-	#[test]
-	fn nvdec_resize_scales_output() {
-		if !hw_available() {
-			return;
-		}
-		let (w, h) = (320u32, 240u32);
-		let encoder = Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Software,
-			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
-		})
-		.unwrap();
-		let decoder = Nvdec::open(&Codec::H264.into(), &decode_config(Some(crate::Size::new(160, 120))))
-			.expect("NVDEC H.264 decoder");
-
-		// Nearest-neighbor reference downscale of the expected picture.
-		let full = I420::from_rgba(&gradient_rgba(w, h), w * 4, crate::Size::new(w, h)).unwrap();
-		let sample = |plane: &[u8], pw: usize, x: usize, y: usize| plane[y * 2 * pw + x * 2];
-		let mut expected_y = vec![0u8; 160 * 120];
-		for y in 0..120 {
-			for x in 0..160 {
-				expected_y[y * 160 + x] = sample(full.y(), w as usize, x, y);
-			}
-		}
-
-		let decoded = round_trip(encoder, decoder, w, h);
-		for (_, i420) in &decoded {
-			assert_eq!((i420.width, i420.height), (160, 120), "resize was not applied");
-			assert!(mae(i420.y(), &expected_y) < 12, "scaled Y plane corrupt");
-		}
-	}
-
-	/// H.265 has no software encoder, so the HEVC round trip rides NVENC on the
-	/// encode side and NVDEC on the decode side.
-	#[test]
-	fn nvdec_h265_round_trip() {
-		if !hw_available() {
-			return;
-		}
-		let (w, h) = (320u32, 240u32);
-		let Ok(encoder) = Encoder::new(&EncodeConfig {
-			codec: EncodeCodec::H265,
-			backend: EncodeBackend::Named("nvenc".into()),
-			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
-		}) else {
-			// Driver present but NVENC unusable (e.g. GPU busy); don't fail.
-			return;
-		};
-		let decoder = Nvdec::open(&Codec::H265.into(), &decode_config(None)).expect("NVDEC H.265 decoder");
-
-		let expected = I420::from_rgba(&gradient_rgba(w, h), w * 4, crate::Size::new(w, h)).unwrap();
-		let decoded = round_trip(encoder, decoder, w, h);
-		for (_, i420) in &decoded {
-			assert_eq!((i420.width, i420.height), (w, h));
-			assert!(mae(i420.y(), expected.y()) < 8, "Y plane corrupt");
-			assert!(mae(i420.u(), expected.u()) < 8, "U plane corrupt");
-			assert!(mae(i420.v(), expected.v()) < 8, "V plane corrupt");
-		}
-	}
-
-	/// The full zero-copy loop: NVDEC decodes to CUDA frames, NVENC re-encodes
-	/// them straight from device memory (the registered-resource path), and a
-	/// software decode of the re-encoded stream still matches the original
-	/// picture. No CPU pixels exist between NVDEC and NVENC.
-	#[test]
-	fn nvdec_to_nvenc_zero_copy() {
-		if !hw_available() {
-			return;
-		}
-		let (w, h) = (320u32, 240u32);
-		// Source stream: software-encoded gradient.
-		let source = Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Software,
-			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
-		})
-		.unwrap();
-		// Decode at half size so the hardware scaler is in the loop too.
-		let decoder =
-			Nvdec::open(&Codec::H264.into(), &decode_config(Some(crate::Size::new(160, 120)))).expect("NVDEC decoder");
-
-		let mut nvenc = Encoder::new(&EncodeConfig {
-			backend: EncodeBackend::Named("nvenc".into()),
-			..EncodeConfig::new(160, 120, crate::FrameRate::new(30, 1).unwrap())
-		})
-		.expect("NVENC encoder");
-
-		// GPU transcode: every decoded frame must be CUDA-resident.
-		let decoded = {
-			let rgba = gradient_rgba(w, h);
-			let mut source = source;
-			let mut decoder = decoder;
-			let mut frames = Vec::new();
-			for i in 0..10u64 {
-				if i == 0 {
-					source.cut().unwrap();
-				}
-				for encoded in source.encode_all(&gradient_frame(&rgba, w, h, i)).unwrap() {
-					frames.extend(decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap());
-				}
-			}
-			frames
-		};
-		assert!(!decoded.is_empty());
-
-		let mut packets = Vec::new();
-		for (i, out) in decoded.into_iter().enumerate() {
-			assert!(
-				matches!(out.surface, Surface::Cuda(_)),
-				"NVDEC produced a non-CUDA frame; the zero-copy path is not exercised"
-			);
-			if i == 0 {
-				nvenc.cut().unwrap();
-			}
-			packets.extend(nvenc.encode_all(&out).unwrap());
-		}
-		packets.extend(nvenc.flush_all().unwrap());
-		assert!(!packets.is_empty(), "NVENC produced no packets from CUDA frames");
-
-		// Decode the re-encoded stream in software and compare to the source.
-		let expected = {
-			let full = I420::from_rgba(&gradient_rgba(w, h), w * 4, crate::Size::new(w, h)).unwrap();
-			let mut y = vec![0u8; 160 * 120];
-			for row in 0..120 {
-				for col in 0..160 {
-					y[row * 160 + col] = full.y()[row * 2 * w as usize + col * 2];
-				}
-			}
-			y
-		};
-		let mut check = crate::decode::backend::open(
-			&crate::decode::backend::Codec::H264.into(),
-			&DecodeConfig {
-				backend: DecodeBackend::Software,
-				..DecodeConfig::new()
-			},
-		)
-		.unwrap();
-		let mut last = None;
-		for (i, encoded) in packets.into_iter().enumerate() {
-			for out in check.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap() {
-				last = Some(out.surface.to_i420().unwrap().into_owned());
-			}
-		}
-		let last = last.expect("software decoder produced no frames");
-		assert_eq!((last.width, last.height), (160, 120));
-		assert!(mae(last.y(), &expected) < 16, "transcoded Y plane corrupt");
-	}
+	assert!(Nvdec::open(&Codec::H264.into(), &crate::decode::Config::new()).is_err());
 }
+
+#[cfg(test)]
+mod nvidia;

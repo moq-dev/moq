@@ -54,12 +54,6 @@ describe("Interaction", () => {
 		expect(interaction.remove("truck1/front")).toBe(false);
 		expect(interaction.driving.peek()).toBeUndefined();
 	});
-
-	test("targets a focused viewer's truck for modal e-stop", () => {
-		const interaction = new Interaction("truck1/front");
-		expect(interaction.driving.peek()).toBeUndefined();
-		expect(interaction.safetyTarget()).toBe("truck1/front");
-	});
 });
 
 describe("focus URL state", () => {

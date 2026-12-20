@@ -77,29 +77,3 @@
 .cal-actions .cal-cancel {
 	margin-left: auto;
 }
-.cal-safety {
-	display: flex;
-	align-items: center;
-	gap: 0.6rem;
-	border-top: 1px solid var(--line);
-	padding-top: 0.7rem;
-	font-size: 0.66rem;
-	color: var(--muted);
-	line-height: 1.4;
-}
-.cal-safety .estop-btn {
-	font:
-		600 0.68rem ui-monospace,
-		monospace;
-	letter-spacing: 0.06em;
-	color: #fff;
-	background: var(--danger);
-	border: 1px solid var(--danger);
-	border-radius: 4px;
-	padding: 0.25rem 0.6rem;
-	cursor: pointer;
-	flex: none;
-}
-.cal-safety .estop-btn:hover {
-	background: #c53437;
-}

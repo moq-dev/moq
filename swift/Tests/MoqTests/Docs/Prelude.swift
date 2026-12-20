@@ -9,3 +9,4 @@ var packet: Data { fatalError() }
 var pts: Timestamp { fatalError() }
 var rgba: Data { fatalError() }
 var session: Session { fatalError() }
+var viewerDone: Task<Void, Never> { fatalError() }

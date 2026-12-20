@@ -1,8 +1,8 @@
 //! Graceful shutdown coordination: the first shutdown signal fires a broadcast
-//! that every accepted session observes, draining it with a GOAWAY before the
-//! process exits. The cluster links the relay dialed drain the same way.
+//! that drains sessions with a GOAWAY. An embedder can supply a separate
+//! [final drain](crate::Config::cluster_shutdown) for cluster links.
 //!
-//! The drain has one deadline, fixed when it starts. A session accepted after
+//! Each drain has one deadline, fixed when it starts. A session accepted after
 //! that (a cached DNS resolve, a pool alias) is sent a GOAWAY at once, carrying
 //! only the time left, so no session outlives the window the relay promised.
 //!
@@ -17,22 +17,30 @@ use std::time::Duration;
 use kio::clock::Instant;
 use tokio::sync::watch;
 
-/// Fires the relay-wide shutdown broadcast. Held by `Relay::run` for the OS
+/// Fires a shutdown broadcast. Held by `Relay::run` for the OS
 /// signal path; an embedder clones one to stop the relay from its own task.
 #[derive(Clone)]
 pub struct Trigger {
 	tx: watch::Sender<Option<Window>>,
 	drain_timeout: Duration,
 	admission: moq_tokio::server::Admission,
+	/// Only the external trigger of a two-phase relay waits for a second drain.
+	pub(crate) cluster: Option<Observer>,
 }
 
 impl Trigger {
 	/// Start the drain: every [`Observer`] handle's [`started`](Observer::started)
-	/// resolves and sessions begin sending GOAWAY, including any accepted later.
+	/// resolves and sessions begin sending GOAWAY. By default later arrivals
+	/// get a GOAWAY too. With a [separate peer drain](crate::Config::cluster_shutdown)
+	/// the external trigger refuses new transports immediately.
 	/// Calling it again keeps the first deadline.
 	pub fn start(&self) {
 		let now = Instant::now();
 		let deadline = now.saturating_add(self.drain_timeout);
+		// Refuse new transports before anyone observes the external cutoff.
+		if self.cluster.is_some() {
+			self.admission.stop();
+		}
 		let first = self.tx.send_if_modified(|started| {
 			let first = started.is_none();
 			if first {
@@ -40,12 +48,10 @@ impl Trigger {
 			}
 			first
 		});
-		if !first {
-			return;
-		}
-
 		// Admission records its own completion, even if nobody polls `drained`.
-		self.admission.drain();
+		if first && self.cluster.is_none() {
+			self.admission.drain();
+		}
 	}
 }
 
@@ -171,8 +177,19 @@ pub struct Observer {
 	state: watch::Sender<State>,
 	changes: watch::Receiver<State>,
 	seen: Tally,
+	/// Only on the relay's peer observer. Links carry external publishers too.
+	external: Option<std::sync::Arc<Observer>>,
 	/// How long a drained session may keep running before it is force-closed.
 	pub drain_timeout: Duration,
+}
+
+impl std::fmt::Debug for Observer {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Observer")
+			.field("drain_timeout", &self.drain_timeout)
+			.field("deadline", &self.deadline())
+			.finish_non_exhaustive()
+	}
 }
 
 impl Observer {
@@ -184,6 +201,7 @@ impl Observer {
 			tx,
 			drain_timeout,
 			admission: observer.admission.clone(),
+			cluster: None,
 		};
 		(trigger, observer)
 	}
@@ -205,6 +223,7 @@ impl Observer {
 			state,
 			changes,
 			seen: Tally::default(),
+			external: None,
 			admission: Default::default(),
 			drain_timeout,
 		}
@@ -277,7 +296,10 @@ impl Observer {
 	/// One served after the deadline is closed at once and not counted: arrivals
 	/// a listener still lets through must not hold a drain that is past it.
 	///
-	/// A cluster link the relay dials is counted the same way, from before its first dial.
+	/// A cluster link the relay dials is counted the same way, from before its first dial,
+	/// but as a link, which the drain closes once the accepted sessions have left. Count
+	/// a link the embedder dials with [`Cluster::peer_link`](crate::cluster::Cluster::peer_link)
+	/// instead: counted here, the drain would wait for it to leave, which a neighbour never does.
 	pub fn serve(&self) -> Serving {
 		self.serve_as(false)
 	}
@@ -306,11 +328,36 @@ impl Observer {
 		}
 	}
 
-	/// Resolve once every accepted session has closed, leaving only dialed links open.
-	async fn accepted_left(&self) {
-		let mut state = self.state.subscribe();
-		// The sender lives in `self`, so this cannot close.
-		let _ = state.wait_for(|state| state.tally.open == state.links).await;
+	pub(crate) fn with_external(mut self, external: &Self) -> Self {
+		self.external = Some(std::sync::Arc::new(external.clone()));
+		self
+	}
+
+	pub(crate) fn clients(&self) -> &Self {
+		self.external.as_deref().unwrap_or(self)
+	}
+
+	/// During overlapping drains, a dialed link still carries the publishers
+	/// accepted under either observer. Watch both until the last one leaves.
+	async fn wait_accepted(&self, open: bool) {
+		let accepted = |state: &State| state.tally.open > state.links;
+		let mut peers = self.state.subscribe();
+		let Some(external) = &self.external else {
+			let _ = peers.wait_for(|state| accepted(state) == open).await;
+			return;
+		};
+		let mut clients = external.state.subscribe();
+		loop {
+			let peer_open = accepted(&peers.borrow_and_update());
+			let client_open = accepted(&clients.borrow_and_update());
+			if (peer_open || client_open) == open {
+				return;
+			}
+			tokio::select! {
+				_ = peers.changed() => {}
+				_ = clients.changed() => {}
+			}
+		}
 	}
 
 	/// The sessions counted so far.
@@ -331,12 +378,22 @@ impl Observer {
 	}
 
 	pub(crate) fn draining_count(&self) -> usize {
-		self.state.borrow().draining
+		let draining = self.state.borrow().draining;
+		draining
+			+ self
+				.external
+				.as_ref()
+				.map_or(0, |external| external.state.borrow().draining)
 	}
 
-	/// Resolve once the drain is over, logging how it ended: every admitted
-	/// connection has left, refusing any that arrives after that, or the deadline
-	/// passed and every established session it closed has reported its end.
+	/// Resolve once the drain is over and return the final [`Drained`] tally:
+	/// every admitted connection has left, refusing any that arrives after that,
+	/// or the deadline passed and every established session it closed has
+	/// reported its end.
+	///
+	/// Pure observation with no logging side effects; [`Relay::run`](crate::Relay::run)
+	/// logs the drain outcome once. Multiple observers may await this and receive
+	/// identical tallies.
 	///
 	/// Pending handshakes and admissions are cut at the deadline rather than waited
 	/// for, so they never hold this past it. Waits for [`Trigger::start`] first, and
@@ -361,18 +418,18 @@ impl Observer {
 			.expect("sender held");
 
 		let ended = wait_ended.max(state.last_left.unwrap_or(window.started));
-		let drained = Drained {
+		Drained {
 			forced: state.forced,
 			ending: state.ending,
 			elapsed: ended.saturating_duration_since(window.started),
-		};
-		match drained.forced {
-			0 => tracing::info!(elapsed = ?drained.elapsed, "drain ended with every session gone; exiting"),
-			forced => {
-				tracing::warn!(elapsed = ?drained.elapsed, forced, "drain deadline force-closed sessions; exiting")
-			}
 		}
-		drained
+	}
+
+	/// Count a session as draining until the returned guard drops, and as forced
+	/// if it is still open at `deadline`.
+	#[cfg(test)]
+	pub(crate) fn test_draining(&self, deadline: Instant) -> impl Drop + use<> {
+		self.draining(deadline)
 	}
 
 	/// Count a session as draining until the returned guard drops, and as forced
@@ -401,16 +458,22 @@ impl Observer {
 	/// session accepted after the deadline) the GOAWAY's zero timeout closes the
 	/// session at once with `GoawayTimeout`, likely before the GOAWAY is written.
 	pub async fn drain_session(&self, session: &moq_net::Session) {
-		self.drain(session, true).await;
+		self.drain(session, Counted::Now).await;
 	}
 
-	async fn drain(&self, session: &moq_net::Session, counted: bool) {
+	async fn drain(&self, session: &moq_net::Session, counted: Counted) {
 		let now = Instant::now();
-		let deadline = self.deadline().unwrap_or(now.saturating_add(self.drain_timeout));
+		let shutdown = self.deadline();
+		let mut deadline = shutdown.unwrap_or(now.saturating_add(self.clients().drain_timeout));
 		let remaining = deadline.saturating_duration_since(now);
 		// Dropped when this returns or is cancelled (a WebSocket driver ending
 		// first), so the count holds whichever way the session goes.
-		let _draining = counted.then(|| self.draining(deadline));
+		let mut draining = match counted {
+			Counted::Now => Some(self.draining(deadline)),
+			Counted::OnceStarted if shutdown.is_some() => Some(self.draining(deadline)),
+			Counted::OnceStarted | Counted::Never => None,
+		};
+		let mut started = self.clone();
 
 		// "Reconnect to me": the relay is restarting, not moving. An empty URI is
 		// legal from either side and this runs once per session, so neither error
@@ -419,14 +482,23 @@ impl Observer {
 			tracing::warn!(%err, "failed to drain session");
 		}
 
-		tokio::select! {
-			biased;
-			_ = session.closed() => return,
-			() = kio::clock::sleep_until(deadline) => {}
+		let mut aborted = false;
+		loop {
+			tokio::select! {
+				biased;
+				_ = session.closed() => return,
+				() = kio::clock::sleep_until(deadline), if !aborted => {
+					tracing::debug!("peer did not leave before the drain deadline; closing");
+					session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+					aborted = true;
+				}
+				// A final drain may give peers less time than a lease reconnect.
+				() = started.started(), if draining.is_none() && matches!(counted, Counted::OnceStarted) => {
+					deadline = deadline.min(started.deadline().expect("started"));
+					draining = Some(self.draining(deadline));
+				}
+			}
 		}
-		tracing::debug!("peer did not leave before the drain deadline; closing");
-		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
-		session.closed().await;
 	}
 
 	/// Drain a cluster link this relay dialed as [`drain`](Self::drain) does an
@@ -436,24 +508,86 @@ impl Observer {
 	/// the broadcasts of publishers still moving off this relay, so a neighbour whose
 	/// only route is this link never sees them withdrawn mid-handover. The GOAWAY
 	/// meanwhile moves the neighbour's readers to other routes.
-	async fn drain_link(&self, link: moq_tokio::Connection, counted: bool) {
+	///
+	/// `link` may still be on its first dial: the drain's stop decides atomically, so a
+	/// session published before it is drained, and a dial still running just stops.
+	async fn drain_link(&self, link: moq_tokio::Connecting, counted: bool) {
 		let now = Instant::now();
 		let deadline = self.deadline().unwrap_or(now.saturating_add(self.drain_timeout));
 		let _draining = counted.then(|| self.draining(deadline));
-		let hold = link.hold();
+		let holder = link.clone();
+		let mut hold = Some(link.hold());
 		let drain = link.drain(deadline.saturating_duration_since(now));
 		tokio::pin!(drain);
-		let res = tokio::select! {
-			biased;
-			res = &mut drain => res,
-			() = self.accepted_left() => {
-				drop(hold);
-				drain.await
+		// An accepted session counted after the last one left holds the link again, until it
+		// leaves too. One counted once the drain has closed the link is left to its own GOAWAY.
+		// Polled before the drain, as `drain_dialed` does, so a session counted in the same
+		// wakeup the link goes idle holds it rather than racing its close.
+		let res = loop {
+			tokio::select! {
+				biased;
+				() = self.wait_accepted(true), if hold.is_none() => hold = Some(holder.hold()),
+				res = &mut drain => break res,
+				() = self.wait_accepted(false), if hold.is_some() => hold = None,
 			}
 		};
 		if let Err(err) = res {
 			tracing::debug!(%err, "dialed link did not leave before the drain deadline");
 		}
+	}
+
+	/// Drain the live session of a cluster link an embedder dialed, as
+	/// [`drain_link`](Self::drain_link) does one the relay dialed: a GOAWAY, then a
+	/// close once every accepted session has left and the session carries nothing,
+	/// or an abort at the deadline.
+	async fn drain_dialed(&self, session: &moq_net::Session, deadline: Instant) {
+		let now = Instant::now();
+
+		// A client never names a redirect and this runs once per session, so neither error
+		// is reachable; the deadline closes the session regardless.
+		let goaway = moq_net::goaway::Goaway::new().with_timeout(Some(deadline.saturating_duration_since(now)));
+		if let Err(err) = session.goaway(goaway) {
+			tracing::warn!(%err, "failed to drain dialed link");
+		}
+
+		// An accepted session counted while the link is still read holds it again, so the
+		// close starts only with none open. One counted once the close has started is left
+		// to its own GOAWAY.
+		let idle = async {
+			loop {
+				self.wait_accepted(false).await;
+				tokio::select! {
+					biased;
+					() = self.wait_accepted(true) => {}
+					() = kio::wait(|waiter| session.poll_idle(waiter)) => return,
+				}
+			}
+		};
+		let expired = kio::clock::sleep_until(deadline);
+		tokio::pin!(expired);
+		tokio::select! {
+			biased;
+			_ = session.closed() => return,
+			() = &mut expired => {}
+			() = idle => {
+				tracing::debug!("drained dialed link carries nothing; closing");
+				// A clean close withdraws the link's announcements first, bounded by the
+				// same deadline.
+				tokio::select! {
+					biased;
+					res = session.clone().close() => {
+						if let Err(err) = res {
+							tracing::debug!(%err, "drained dialed link closed with an error");
+						}
+						return;
+					}
+					() = &mut expired => {}
+				}
+			}
+		}
+		tracing::debug!("dialed link did not leave before the drain deadline; closing");
+		session.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+		session.closed().await;
 	}
 }
 
@@ -482,14 +616,71 @@ enum Count {
 
 impl Serving {
 	pub(crate) async fn drain(&self, session: &moq_net::Session) {
-		let counted = !matches!(self.count, Count::Uncounted);
+		let counted = match self.count {
+			Count::Uncounted => Counted::Never,
+			Count::Open | Count::Ending(_) => Counted::Now,
+		};
+		self.shutdown.drain(session, counted).await;
+	}
+
+	/// Move `session` to a fresh one as a shutdown drains it, with a GOAWAY back to
+	/// this relay and the same deadline, while the relay keeps running: the shutdown's
+	/// deadline once one started, else [`drain_timeout`](Observer::drain_timeout) from
+	/// now. Counted as draining only while a shutdown is under way, so a reconnect
+	/// timing out on its own is never a shutdown's forced close.
+	pub(crate) async fn reconnect(&self, session: &moq_net::Session) {
+		let counted = match self.count {
+			Count::Uncounted => Counted::Never,
+			Count::Open | Count::Ending(_) => Counted::OnceStarted,
+		};
 		self.shutdown.drain(session, counted).await;
 	}
 
 	/// Drain a cluster link this relay dialed; see [`Observer::drain_link`].
-	pub(crate) async fn drain_link(&self, link: moq_tokio::Connection) {
+	pub(crate) async fn drain_link(&self, link: moq_tokio::Connecting) {
 		let counted = !matches!(self.count, Count::Uncounted);
 		self.shutdown.drain_link(link, counted).await;
+	}
+
+	/// Count the link once, even while a replacement is still handshaking
+	/// and the predecessor carries all the readers.
+	pub(crate) async fn drain_dialed(
+		&self,
+		live: Option<&moq_net::Session>,
+		predecessor: Option<(&moq_net::Session, Instant)>,
+	) {
+		use futures::future::OptionFuture;
+
+		if live.is_none() && predecessor.is_none() {
+			return;
+		}
+		let deadline = self
+			.shutdown
+			.deadline()
+			.unwrap_or_else(|| Instant::now().saturating_add(self.shutdown.drain_timeout));
+		let _draining = matches!(self.count, Count::Open | Count::Ending(_)).then(|| self.shutdown.draining(deadline));
+		tokio::join!(
+			OptionFuture::from(live.map(|session| self.shutdown.drain_dialed(session, deadline))),
+			OptionFuture::from(predecessor.map(|(old, until)| async move {
+				let until = deadline.min(until);
+				// Only the last serving session needs to stay for accepted clients.
+				if live.is_none() {
+					return self.shutdown.drain_dialed(old, until).await;
+				}
+				tokio::select! {
+					biased;
+					_ = old.closed() => {}
+					() = kio::clock::sleep_until(until) => {
+						old.abort(moq_net::Error::Session(moq_net::SessionError::GoawayTimeout));
+						old.closed().await;
+					}
+					_ = async {
+						kio::wait(|waiter| old.poll_idle(waiter)).await;
+						old.clone().close().await
+					} => {}
+				}
+			})),
+		);
 	}
 
 	/// The session closed: count it as ending until this drops. Only the first call counts.
@@ -532,6 +723,17 @@ impl Drop for Serving {
 	}
 }
 
+/// When a drained session counts toward the shutdown's [`Drained`].
+#[derive(Clone, Copy)]
+enum Counted {
+	/// From the GOAWAY: a shutdown's own drain.
+	Now,
+	/// Once a shutdown is under way: a reconnect drain.
+	OnceStarted,
+	/// Never: served after the shutdown's deadline.
+	Never,
+}
+
 /// A session sent a GOAWAY; see [`Observer::draining`].
 struct Draining {
 	state: watch::Sender<State>,
@@ -567,6 +769,9 @@ pub(crate) async fn raise(signal: libc::c_int) {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
@@ -596,15 +801,15 @@ mod tests {
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let shutdown = relay.shutdown().clone();
-		let running = tokio::spawn(relay.run());
-		let connecting = tokio::spawn(async move {
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
+		let connecting = tokio::spawn(crate::task::boxed(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
 				.await
-		});
+		}));
 		let admission = admissions.next().await.unwrap();
 		trigger.start();
 		let waited = shutdown.drained().now_or_never().is_none();
@@ -632,7 +837,7 @@ mod tests {
 		let addr = relay.web_addrs().http.unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let admission = relay.shutdown().admission.clone();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 
 		// Upgraded, then silent: no MoQ SETUP ever follows.
 		let (_session, driver) = qmux::ws::Client::new()
@@ -640,7 +845,7 @@ mod tests {
 			.connect(&format!("ws://{addr}/room"))
 			.await
 			.unwrap();
-		tokio::spawn(driver);
+		tokio::spawn(crate::task::boxed(driver));
 
 		// Only timers decide what follows.
 		tokio::time::pause();
@@ -661,7 +866,7 @@ mod tests {
 		let _admissions = relay.admissions().unwrap();
 		let active = relay.shutdown().admission().enter().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
 		trigger.start();
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert!(!running.is_finished(), "drain ended under an embedder's admission");
@@ -698,15 +903,15 @@ mod tests {
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
-		let connecting = tokio::spawn(async move {
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
+		let connecting = tokio::spawn(crate::task::boxed(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
 				.await
-		});
+		}));
 		let mut admission = admissions.next().await.unwrap();
 
 		// Only timers decide what follows; the embedded admission's own timeout
@@ -732,15 +937,15 @@ mod tests {
 		let url: url::Url = format!("tcp://{}/room", relay.tcp_addr().unwrap()).parse().unwrap();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
-		let running = tokio::spawn(relay.run());
-		let connecting = tokio::spawn(async move {
+		let running = tokio::spawn(crate::task::boxed(relay.run()));
+		let connecting = tokio::spawn(crate::task::boxed(async move {
 			moq_tokio::connect::Config::default()
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url)
 				.await
-		});
+		}));
 		let admission = admissions.next().await.unwrap();
 		trigger.start();
 		let all = moq_auth::Prefix::all;
@@ -763,10 +968,10 @@ mod tests {
 		assert_eq!(changes.changed().await, Tally { open: 2, ending: 0 });
 		trigger.start();
 
-		let drained = tokio::spawn({
+		let drained = tokio::spawn(crate::task::boxed({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
-		});
+		}));
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		drop(first);
 		tokio::task::yield_now().await;
@@ -844,10 +1049,10 @@ mod tests {
 		trigger.start();
 		shutdown.admission.close().await;
 		let serving = shutdown.serve();
-		let drained = tokio::spawn({
+		let drained = tokio::spawn(crate::task::boxed({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
-		});
+		}));
 		tokio::task::yield_now().await;
 		assert!(!drained.is_finished(), "drained under a counted session");
 
@@ -867,10 +1072,10 @@ mod tests {
 		kio::clock::sleep(window / 2).await;
 		established.closed();
 		drop(draining);
-		let drained = tokio::spawn({
+		let drained = tokio::spawn(crate::task::boxed({
 			let shutdown = shutdown.clone();
 			async move { shutdown.drained().await }
-		});
+		}));
 
 		kio::clock::sleep(window / 2).await;
 		let mut late = shutdown.serve();
@@ -898,6 +1103,246 @@ mod tests {
 		drop(late);
 		assert_eq!(shutdown.tally(), Tally::default());
 		assert_eq!(shutdown.drained().await, summary);
+	}
+
+	/// A dialed link holds on for an accepted session counted while a peer still reads
+	/// through it, and closes once that session leaves too, well before the deadline.
+	#[tokio::test(start_paused = true)]
+	async fn a_dialed_link_waits_for_a_session_counted_while_it_is_read() {
+		const DRAIN: Duration = Duration::from_secs(600);
+		let (trigger, shutdown) = Observer::new(DRAIN);
+		let (stop, external) = Observer::new(DRAIN);
+		let shutdown = shutdown.with_external(&external);
+
+		// The dialed side publishes `b`; its peer reads `b/t` through the link.
+		let published = moq_tokio::origin::spawn();
+		let route = published.route("b", moq_net::origin::RouteOptions::default()).unwrap();
+		let _track = route
+			.broadcast()
+			.create_track("t", moq_net::track::Info::default())
+			.unwrap();
+		let peer = moq_tokio::origin::spawn();
+		let version: moq_net::Version = moq_net::ALPNS[0].parse().unwrap();
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (client_link, server_link) = moq_net::transport::memory::pair(config);
+		let peer_side = tokio::spawn({
+			let peer = peer.clone();
+			async move {
+				let handshake = moq_net::Server::new()
+					.with_versions(version.into())
+					.handshake(moq_net::clock::Instant::now(), server_link)
+					.await
+					.unwrap();
+				let (_session, driver) = handshake.with_subscriber(peer).ok().await.unwrap();
+				let _ = moq_net::clock::run(driver).await;
+			}
+		});
+		let (session, driver) = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(published.consume())
+			.connect(moq_net::clock::Instant::now(), client_link)
+			.await
+			.unwrap();
+		let dialed_side = tokio::spawn(moq_net::clock::run(driver));
+		let broadcast = peer
+			.consume()
+			.follow("b", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.expect("announced");
+		let reader = broadcast.track("t").unwrap().subscribe(None).await.unwrap();
+
+		let link = shutdown.serve_link();
+		trigger.start();
+		let draining = tokio::spawn(async move { link.drain_dialed(Some(&session), None).await });
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!draining.is_finished(), "closed the link under a reader");
+
+		// Counted while the link is read, after every earlier accepted session left.
+		let accepted = shutdown.serve();
+		let publisher = external.serve();
+		stop.start();
+		drop(reader);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!draining.is_finished(), "closed the link under an accepted session");
+
+		drop(accepted);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!draining.is_finished(), "closed the link under an external publisher");
+		drop(publisher);
+		kio::clock::timeout(Duration::from_secs(1), draining)
+			.await
+			.expect("the link outlived every accepted session")
+			.unwrap();
+		peer_side.abort();
+		dialed_side.abort();
+	}
+
+	/// A link this relay dialed holds for an accepted session counted in the same wakeup
+	/// the link goes idle, rather than starting its close under that session.
+	#[tokio::test(start_paused = true)]
+	async fn a_relay_dialed_link_holds_for_a_session_counted_as_it_goes_idle() {
+		use futures::FutureExt;
+		const DRAIN: Duration = Duration::from_secs(600);
+		let (trigger, shutdown) = Observer::new(DRAIN);
+
+		// The relay's side publishes `b`; its peer reads `b/t` through the link.
+		let published = moq_tokio::origin::spawn();
+		let route = published.route("b", moq_net::origin::RouteOptions::default()).unwrap();
+		let _track = route
+			.broadcast()
+			.create_track("t", moq_net::track::Info::default())
+			.unwrap();
+		let (network, mut dials) = moq_tokio::sim::Network::new();
+		let mut config = moq_tokio::client::Config::default();
+		config.sim = Some(moq_tokio::client::Sim::Network(network));
+		let client = config.init().unwrap().with_publisher(published.consume());
+		let link = client.connect("https://peer/".parse::<url::Url>().unwrap());
+		let connecting = tokio::spawn(std::future::IntoFuture::into_future(link.clone()));
+
+		let dial = dials.next().await.expect("a dial");
+		let version = *dial.versions().iter().next().expect("a dial offers a version");
+		let mut link_config = moq_net::transport::memory::Config::default();
+		link_config.protocol = Some(version.alpn().to_string());
+		let server_link = dial.accept(link_config);
+		let peer = moq_tokio::origin::spawn();
+		let peer_side = tokio::spawn({
+			let peer = peer.clone();
+			async move {
+				let handshake = moq_net::Server::new()
+					.with_versions(version.into())
+					.handshake(moq_net::clock::Instant::now(), server_link)
+					.await
+					.unwrap();
+				let (_session, driver) = handshake.with_subscriber(peer).ok().await.unwrap();
+				let _ = moq_net::clock::run(driver).await;
+			}
+		});
+		let _established = connecting.await.unwrap().expect("dialed");
+		let broadcast = peer
+			.consume()
+			.follow("b", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.expect("announced");
+		let reader = broadcast.track("t").unwrap().subscribe(None).await.unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+
+		let serving = shutdown.serve_link();
+		trigger.start();
+		let drain = serving.drain_link(link);
+		tokio::pin!(drain);
+		// The GOAWAY goes out, and with no accepted session the link holds only for the reader.
+		assert!((&mut drain).now_or_never().is_none(), "closed the link under a reader");
+
+		// The reader leaves while the drain is not polled, so its next poll sees the link
+		// idle and a newly counted session together.
+		drop(reader);
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let accepted = shutdown.serve();
+		assert!(
+			kio::clock::timeout(Duration::from_secs(1), &mut drain).await.is_err(),
+			"closed the link under a session counted as it went idle"
+		);
+
+		drop(accepted);
+		kio::clock::timeout(Duration::from_secs(1), drain)
+			.await
+			.expect("the link outlived every accepted session");
+		peer_side.abort();
+	}
+
+	/// A cluster link whose first dial is under way, from a sim network the test answers.
+	fn first_dial(published: &moq_net::origin::Producer) -> (moq_tokio::Connecting, moq_tokio::sim::Dials) {
+		let (network, dials) = moq_tokio::sim::Network::new();
+		let mut config = moq_tokio::client::Config::default();
+		config.sim = Some(moq_tokio::client::Sim::Network(network));
+		let client = config.init().unwrap().with_publisher(published.consume());
+		let link = client.connect("https://peer/".parse::<url::Url>().unwrap());
+		(link, dials)
+	}
+
+	/// A link handed over still as its first dial's `Connecting`, whose session was
+	/// published after the drain began, hears a GOAWAY, so the neighbour ranks its routes
+	/// draining rather than seeing the link drop.
+	#[tokio::test(start_paused = true)]
+	async fn a_first_dial_published_as_the_drain_starts_hears_goaway() {
+		const DRAIN: Duration = Duration::from_secs(600);
+		let (trigger, shutdown) = Observer::new(DRAIN);
+		let published = moq_tokio::origin::spawn();
+		let _route = published.route("b", moq_net::origin::RouteOptions::default()).unwrap();
+		let (link, mut dials) = first_dial(&published);
+		let serving = shutdown.serve_link();
+		// A client still on this relay holds the link open while its neighbour moves off.
+		let accepted = shutdown.serve();
+		trigger.start();
+
+		// The neighbour answers only once the drain has begun.
+		let dial = dials.next().await.expect("a dial");
+		let version = *dial.versions().iter().next().expect("a dial offers a version");
+		let mut link_config = moq_net::transport::memory::Config::default();
+		link_config.protocol = Some(version.alpn().to_string());
+		let handshake = moq_net::Server::new()
+			.with_versions(version.into())
+			.handshake(moq_net::clock::Instant::now(), dial.accept(link_config))
+			.await
+			.unwrap();
+		let peer = moq_tokio::origin::spawn();
+		let mut routes = peer.consume().routes();
+		let (session, driver) = handshake.with_subscriber(peer.clone()).ok().await.unwrap();
+		let peer_side = tokio::spawn(async move { moq_net::clock::run(driver).await });
+		let _established = std::future::IntoFuture::into_future(link.clone())
+			.await
+			.expect("published before the drain decides");
+		let route = routes.next().await.expect("announced").announce.route;
+		assert!(!route.draining(), "the route drains before the GOAWAY");
+
+		let drain = tokio::spawn(async move { serving.drain_link(link).await });
+		kio::clock::timeout(
+			Duration::from_secs(1),
+			kio::wait(|waiter| session.draining().poll(waiter)),
+		)
+		.await
+		.expect("the neighbour heard no GOAWAY")
+		.expect("the link closed without a GOAWAY");
+		let route = kio::clock::timeout(Duration::from_secs(1), routes.next())
+			.await
+			.expect("the neighbour kept its route ranked live")
+			.expect("routes closed");
+		assert!(route.announce.route.draining(), "the neighbour did not move its route");
+
+		// Once the client leaves, nothing reads through the link, so it closes.
+		drop(accepted);
+		kio::clock::timeout(Duration::from_secs(1), drain)
+			.await
+			.expect("the idle link outlived its drain")
+			.unwrap();
+		peer_side.abort();
+	}
+
+	/// A first dial still running when the drain decides just stops, rather than holding
+	/// the drain for a session it may never establish.
+	#[tokio::test(start_paused = true)]
+	async fn a_first_dial_still_running_stops_at_the_drain() {
+		const DRAIN: Duration = Duration::from_secs(600);
+		let (trigger, shutdown) = Observer::new(DRAIN);
+		let published = moq_tokio::origin::spawn();
+		let (link, mut dials) = first_dial(&published);
+		let serving = shutdown.serve_link();
+		trigger.start();
+
+		let dial = dials.next().await.expect("a dial");
+		let established = tokio::spawn(std::future::IntoFuture::into_future(link.clone()));
+		kio::clock::timeout(Duration::from_secs(1), serving.drain_link(link))
+			.await
+			.expect("the drain waited on a dial that carries nothing");
+		drop(dial);
+		assert!(established.await.unwrap().is_err(), "the first dial outlived the drain");
 	}
 
 	#[tokio::test(start_paused = true)]

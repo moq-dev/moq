@@ -15,6 +15,8 @@
 # of their http(s) endpoints also runs as ws(s), its own column. Every other relay
 # is dialed only on the transports it registered.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
@@ -117,7 +119,7 @@ seen_url() {
 # is taken from the URL scheme rather than the registry's label.
 # The registry is third-party data: fall back to the key for a missing name,
 # and drop entries without a usable URL.
-jq -r '.implementations | to_entries[] | .key as $k |
+jq --binary -r '.implementations | to_entries[] | .key as $k |
     (.value.name | if type == "string" and . != "" then . else $k end) as $n |
     (.value.roles.relay.remote // [])[] |
     select((.url | type) == "string" and (.url | test("^[a-z][a-z0-9+.-]*://"))) |
@@ -186,7 +188,7 @@ run_url=""
 if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
     run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 fi
-jq -n --rawfile selected "$TMP/selected.tsv" --rawfile results "$TMP/results.tsv" \
+jq --binary -n --rawfile selected "$TMP/selected.tsv" --rawfile results "$TMP/results.tsv" \
     --arg required "$REQUIRED" --arg registry "$REGISTRY" --arg run_url "$run_url" \
     --arg generated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     def rows(s): s | split("\n") | map(select(length > 0) | split("\t"));
@@ -221,7 +223,7 @@ jq -n --rawfile selected "$TMP/selected.tsv" --rawfile results "$TMP/results.tsv
     }' >"$TMP/results.json"
 [[ -n "$JSON_OUT" ]] && cp "$TMP/results.json" "$JSON_OUT"
 
-jq -r '
+jq --binary -r '
     def icon: if . == "PASS" then "✅" elif . == "FAIL" then "❌" elif . == "SKIP" then "➖" else " " end;
     .pairs as $pairs |
     [.endpoints[] | select(.required)] as $req | [.endpoints[] | select(.required | not)] as $opt |
@@ -241,7 +243,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     cat "$TMP/summary.md" >>"$GITHUB_STEP_SUMMARY"
 fi
 
-failed_required=$(jq -r '[.endpoints[] | select(.required and (.ok | not)) | .url] | join(" ")' "$TMP/results.json")
+failed_required=$(jq --binary -r '[.endpoints[] | select(.required and (.ok | not)) | .url] | join(" ")' "$TMP/results.json")
 if [[ -n "$failed_required" ]]; then
     echo "relays: required relay(s) failed: $failed_required" >&2
     exit 1

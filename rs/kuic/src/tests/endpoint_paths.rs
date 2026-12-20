@@ -72,12 +72,39 @@ fn issue(endpoint: &mut Endpoint, ch: ConnectionHandle, path: PathId, n: u64) ->
 	identifiers(issued, path)
 }
 
+/// Connection IDs the endpoint issues a connection that closed meanwhile go unused and arm no
+/// timer to retire them, which would wake the closing connection for nothing
+#[test]
+fn identifiers_for_a_closed_connection_arm_nothing() {
+	let mut endpoint = Endpoint::new(
+		crate::endpoint::Config {
+			cid_generator: Some(Arc::new(|| {
+				Box::new(*RandomConnectionIdGenerator::new(8).set_lifetime(Duration::from_millis(10)))
+			})),
+			..crate::endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let (ch, mut conn) = dial(&mut endpoint);
+	conn.close(Instant::ZERO, 0u32.into(), String::new());
+	let closing = conn.poll_timeout();
+	let issued = event(
+		&mut endpoint,
+		ch,
+		EndpointEventInner::NeedIdentifiers(PathId::ZERO, Instant::ZERO, 1),
+	)
+	.expect("the endpoint issued nothing");
+	conn.handle_event(issued);
+	assert_eq!(conn.poll_timeout(), closing);
+}
+
 /// The identifiers in `event`, which must be for `path`
 fn identifiers(event: Option<ConnectionEvent>, path: PathId) -> Vec<crate::shared::IssuedCid> {
 	let Some(ConnectionEvent(ConnectionEventInner::Other(event))) = event else {
 		panic!("expected identifiers, got {event:?}");
 	};
-	let OtherEvent::NewIdentifiers(issued_for, ids, _) = *event else {
+	let OtherEvent::NewIdentifiers(issued_for, ids, ..) = *event else {
 		panic!("expected identifiers");
 	};
 	assert_eq!(issued_for, path);
@@ -115,7 +142,7 @@ fn route_datagram(
 				panic!("expected a datagram");
 			};
 			assert_ne!(datagram.path, PathId::ZERO, "path 0's datagram boxed");
-			assert_eq!(datagram.local_ip, local_ip);
+			assert_eq!(datagram.datagram.local_ip, local_ip);
 			assert_eq!(datagram.datagram.first_decode.len(), data.len());
 			Some((ch, datagram.path))
 		}
@@ -435,6 +462,7 @@ fn drained_handle_fails_before_any_change() {
 			EndpointEventInner::NeedIdentifiers(path, Instant::ZERO, 0),
 			EndpointEventInner::NeedIdentifiers(path, Instant::ZERO, 1),
 			EndpointEventInner::ResetToken(path, server(), token(9)),
+			EndpointEventInner::ForgetResetToken(path),
 			EndpointEventInner::RetireConnectionId(path, Instant::ZERO, 0, true),
 			EndpointEventInner::RetirePath(path),
 		] {
@@ -728,15 +756,10 @@ fn path_datagram_keeps_every_packet_and_its_metadata() {
 		else {
 			panic!("expected a path's datagram");
 		};
-		let OtherEvent::PathDatagram(PathDatagram {
-			path,
-			local_ip: at,
-			datagram,
-		}) = *event
-		else {
+		let OtherEvent::PathDatagram(PathDatagram { path, datagram }) = *event else {
 			panic!("expected a path's datagram");
 		};
-		assert_eq!((got, path, at), (ch, PathId(2), local_ip));
+		assert_eq!((got, path, datagram.local_ip), (ch, PathId(2), local_ip));
 		assert_eq!((datagram.now, datagram.arrival), (now, arrival));
 		assert_eq!((datagram.remote, datagram.ecn), (remote, Some(EcnCodepoint::Ce)));
 		assert_eq!(datagram.first_decode.len(), first);
@@ -823,6 +846,11 @@ enum Op {
 		remote: bool,
 		token: u8,
 	},
+	/// The path lets go of its reset token, as abandoning it does, keeping its connection IDs
+	ForgetToken {
+		conn: usize,
+		path: u32,
+	},
 	RetirePath {
 		conn: usize,
 		path: u32,
@@ -843,6 +871,7 @@ fn op() -> impl Strategy<Value = Op> {
 			.prop_map(|(conn, path, sequence, more)| Op::RetireCid { conn, path, sequence, more }),
 		3 => (conn.clone(), path.clone(), any::<bool>(), 0u8..3)
 			.prop_map(|(conn, path, remote, token)| Op::Token { conn, path, remote, token }),
+		1 => (conn.clone(), path.clone()).prop_map(|(conn, path)| Op::ForgetToken { conn, path }),
 		1 => (conn.clone(), path).prop_map(|(conn, path)| Op::RetirePath { conn, path }),
 		1 => conn.prop_map(|conn| Op::Drain { conn }),
 	]
@@ -899,6 +928,7 @@ impl Model {
 			Op::Issue { conn, .. }
 			| Op::RetireCid { conn, .. }
 			| Op::Token { conn, .. }
+			| Op::ForgetToken { conn, .. }
 			| Op::RetirePath { conn, .. }
 			| Op::Drain { conn } => conn,
 		};
@@ -964,6 +994,14 @@ impl Model {
 				model.token = Some((remote, token(n)));
 				model.recorded = true;
 				self.last.insert((remote, token(n)), (ch, PathId(path)));
+			}
+			Op::ForgetToken { path, .. } => {
+				let model = paths.entry(path).or_default();
+				if model.retired {
+					return;
+				}
+				event(endpoint, ch, EndpointEventInner::ForgetResetToken(PathId(path)));
+				model.token = None;
 			}
 			Op::RetirePath { path, .. } => {
 				let model = paths.entry(path).or_default();

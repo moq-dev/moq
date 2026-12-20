@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Publish a built report to moq's GitHub Pages branch under DIRECTORY/, and leave
-# that branch checked out in SITE for the Pages deploy.
+# Publish a built report under DIRECTORY/ of moq's GitHub Pages site, and assemble
+# the whole site in SITE for the Pages deploy.
 #
 #   sh/gh/pages-publish.sh DIRECTORY REPORT_DIR SITE_DIR
 #
-# gh-pages is one site shared by every nightly report: the benchmark table
-# (bench/ and the root index), the relay report (relays/), and the interop report
-# (interop/). Each writer commits only its own directory and deploys the whole
-# branch, so none clobbers another; the workflows serialize them through the
-# `benchmark-pages` concurrency group.
+# The site is shared by every nightly report: the benchmark table (bench/), the relay
+# report (relays/), and the interop reports (interop/, interop-runner/). The Pages
+# bucket (sh/gh/pages-bucket.sh) keeps each one's latest render, so each writer
+# replaces only its own directory there and deploys every directory, and none
+# clobbers another; the workflows serialize them through the `benchmark-pages`
+# concurrency group. The landing page lists whatever directories the site holds.
 set -euo pipefail
 
 if [[ $# != 3 || ! "$1" =~ ^[a-z][a-z0-9-]*$ ]]; then
@@ -19,15 +20,11 @@ directory=$1
 report=$(realpath "$2")
 site=$(realpath -m "$3")
 cd "$(git rev-parse --show-toplevel)"
+source sh/gh/pages-bucket.sh
 
-sh/gh/bench-publish.sh init
-git worktree add "$site" gh-pages
+sh/gh/pages-migrate.sh
+rclone sync "$report" "$bucket/site/$directory"
+rclone copy "$bucket/site" "$site" --exclude "/$directory/**"
 rm -rf "${site:?}/$directory"
 cp -r "$report" "$site/$directory"
-touch "$site/.nojekyll"
-git -C "$site" add -A "$directory" .nojekyll
-if ! git -C "$site" diff --cached --quiet; then
-    git -C "$site" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
-        commit -m "Update $directory report"
-fi
-git -C "$site" push origin HEAD:gh-pages
+python3 sh/gh/bench-report.py root "$site"

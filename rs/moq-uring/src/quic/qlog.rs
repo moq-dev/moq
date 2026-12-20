@@ -192,19 +192,11 @@ impl Inner {
 	}
 
 	fn reserve(&self, bytes: usize) -> bool {
-		let mut memory = self.memory.load(Ordering::Relaxed);
-		loop {
-			let Some(next) = memory.checked_add(bytes).filter(|next| *next <= MEMORY_MAX) else {
-				return false;
-			};
-			match self
-				.memory
-				.compare_exchange_weak(memory, next, Ordering::Relaxed, Ordering::Relaxed)
-			{
-				Ok(_) => return true,
-				Err(actual) => memory = actual,
-			}
-		}
+		self.memory
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |memory| {
+				memory.checked_add(bytes).filter(|next| *next <= MEMORY_MAX)
+			})
+			.is_ok()
 	}
 
 	fn release(&self, bytes: usize) {
@@ -353,8 +345,14 @@ mod tests {
 
 	use super::*;
 
-	#[test]
-	fn concurrent_sinks_use_distinct_files() {
+	/// A manual clock for the sink's start time, so naming files never reads the host's wall.
+	fn manual() -> kio::clock::Installed {
+		kio::clock::Manual::new().install(&tokio::runtime::Handle::current())
+	}
+
+	#[tokio::test]
+	async fn concurrent_sinks_use_distinct_files() {
+		let _clock = manual();
 		let dir = tempfile::tempdir().expect("temp dir");
 		let first = Sink::directory(dir.path()).expect("first sink");
 		let second = Sink::directory(dir.path()).expect("second sink");
@@ -376,8 +374,9 @@ mod tests {
 		assert_eq!(contents, [b"first".to_vec(), b"second".to_vec()]);
 	}
 
-	#[test]
-	fn traces_use_distinct_files() {
+	#[tokio::test]
+	async fn traces_use_distinct_files() {
+		let _clock = manual();
 		let dir = tempfile::tempdir().expect("temp dir");
 		let sink = Sink::directory(dir.path()).expect("sink");
 
@@ -432,8 +431,9 @@ mod tests {
 		drop(sink);
 	}
 
-	#[test]
-	fn a_trace_without_staging_memory_is_dropped() {
+	#[tokio::test]
+	async fn a_trace_without_staging_memory_is_dropped() {
+		let _clock = manual();
 		let dir = tempfile::tempdir().expect("temp dir");
 		let sink = Sink::directory(dir.path()).expect("sink");
 		let held = MEMORY_MAX - CHUNK + 1;

@@ -112,7 +112,7 @@ struct MkvTrack {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Read {
 	Live,
-	/// The track ended, cleanly or as a sibling identity went.
+	/// The track ended cleanly.
 	Finished,
 	/// The track itself failed. A spare of its kind may continue it.
 	Lost,
@@ -202,7 +202,8 @@ impl MkvTrack {
 		if self.declared.is_some() || depth.is_some() {
 			self.release(name, jitter, true)?;
 		}
-		self.declared = depth.map(crate::container::declared::DeclaredClock::new);
+		let prior = self.declared.take();
+		self.declared = depth.map(|depth| crate::container::declared::DeclaredClock::after(prior, depth));
 		Ok(())
 	}
 
@@ -276,7 +277,7 @@ impl MkvTrack {
 			if !self.finished() && !flush {
 				arrival.arrived = arrival.arrived.max(self.latest);
 			}
-			arrival.decode = moq_net::Timestamp::from_scale(dts, 90_000)?.try_into()?;
+			arrival.decode = crate::jitter::Decode::from_ticks(dts);
 			jitter.push(name.to_owned(), arrival)?;
 		}
 		Ok(())
@@ -315,7 +316,9 @@ struct ClusterBuilder {
 
 impl ClusterBuilder {
 	fn new(start_ticks: u64) -> Self {
-		let mut body = BytesMut::with_capacity(64 * 1024);
+		// Grown as blocks land: a cluster per group of a sparse track holds a few bytes, and
+		// reserving more per cluster costs a publisher's every tiny group that much.
+		let mut body = BytesMut::new();
 		// Cluster.Timestamp (id = 0xE7).
 		write_tag_id(&mut body, ID_TIMESTAMP as u32);
 		let ts_bytes = encode_uint(start_ticks);
@@ -404,7 +407,11 @@ impl<S: Stream> Export<S> {
 	/// [`Delay::min`](crate::container::Delay::min) releases each frame that long after its decode
 	/// time, dropping frames that arrive later, and is where each per-track source starts. A source
 	/// whose clock runs further off ours than the output's may follow fails the export once it has
-	/// used half of it. [`Delay::max`](crate::container::Delay::max) is how late a source's group may
+	/// used half of it. A feed more than 0.1 % off real time, as an importer starved of CPU or a
+	/// path narrower than the media drained oldest first, is no clock: the export re-anchors a
+	/// delay behind it once per timeline, and fails if it falls that far behind again once a new
+	/// upstream group arrived, or once a track's frames have missed every deadline for ten
+	/// minutes. [`Delay::max`](crate::container::Delay::max) is how late a source's group may
 	/// fall before it is skipped. Zero for both (the default) releases each frame as soon as it is
 	/// read and drops none as late, but a stalled group is still skipped once a newer one is ready.
 	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
@@ -473,7 +480,10 @@ impl<S: Stream> Export<S> {
 			let (name, frame) = match self.held.take() {
 				Some(held) => held,
 				None => match self.jitter.poll_next(waiter) {
-					Poll::Ready(ready) => (ready.track, ready.item),
+					Poll::Ready(ready) => {
+						let ready = ready?;
+						(ready.track, ready.item)
+					}
 					Poll::Pending if std::mem::take(&mut released) => {
 						self.fill(waiter)?;
 						continue;
@@ -609,6 +619,7 @@ impl<S: Stream> Export<S> {
 						sync: track.kind == TrackKind::Audio || frame.keyframe,
 						leading: false,
 						bytes: frame.payload.len() + name.len(),
+						delivered: track.source.take_heard(),
 						item: frame,
 					}
 				};

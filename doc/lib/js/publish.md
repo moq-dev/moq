@@ -46,14 +46,23 @@ suspends the element until corrected or removed. The
 [README](https://www.npmjs.com/package/@moq/publish) lists types and defaults.
 Removing the element only suspends it, so a reattached element resumes; call
 `el.close()` to release its connection and media for good.
+To share a connection the page owns, such as one whose `tokens` renew across
+redials, assign it: `el.connection = new Moq.Connection({ url, tokens })`. The
+element then publishes over it and suspends its own, never dialing, configuring,
+or closing the assigned one; `url` and `versions` keep configuring only the
+element's own. Use `effect.get(el.out.connection)` to follow connection swaps.
+The assigned connection's `enabled` governs the element:
+disabling a shared connection suspends every element using it, releasing camera
+and microphone, and assigning an enabled one resumes the element, capture
+included. Assigning `undefined` resumes the element's own connection under its
+own `enabled`.
 A nested `<video>` gets the raw capture stream; a `<canvas>` is drawn by the
 element. `<moq-publish-support>` shows what the browser can encode.
 
 Every source in `el.sources` reports its phase in `out.state`: `off`, `prompting`,
 `live`, or `ended` with a reason, `dismissed` when permission is refused, and
-`<moq-publish-ui>` shows camera and microphone failures. A refused capture waits
-for a permission, device, or settings change. Apps can toggle the source’s `enabled`
-state off and on to retry after a refusal.
+`<moq-publish-ui>` shows camera and microphone failures. To retry a failed capture
+without toggling the source off and on, call `retry()` on the enabled camera or microphone.
 
 ## Stats and feedback
 
@@ -64,7 +73,8 @@ busy, and the target bitrate. Its `transport` carries uptime, PROBE round-trip
 time, and any send rate and counters WebTransport supplies. The encoders'
 `out.stats` and the stats panel read the same counters, and a custom producer
 reports through its rendition's `stats` signal. The `Broadcast` takes the same
-options as `stats`, `probe`, and `echoPath` inputs.
+options as `stats`, `probe`, and `echoPath` inputs, and `broadcast.out.renditions`
+lists each registered rendition's kind, config and `stats`, read-only.
 
 `echo-path` only asks for feedback: a `<moq-watch echo="alice">` that reads the
 catalog publishes `room/viewers/alice.echo`, and `moq export echo` or a dashboard
@@ -89,11 +99,11 @@ HLS record tracks keep `@moq/net`'s zero default, since a viewer needs only
 their newest group. Capture stays open. Disabling an audio encoder keeps what it retained: a
 subscriber still gets that history, and it expires on its own. Players skip a
 disabled rendition, so that history reaches only subscribers that ask for the
-track directly. The codec stays configured across the disable, so re-enabling
-resumes at once. To pause audio that comes back, such as push-to-talk, set the
-encoder's `muted` instead: it sends nothing, keeps the rendition enabled, and
-marks where each utterance ends, so listeners stay subscribed and treat the gap
-as intentional silence.
+track directly. For push-to-talk, set the encoder's `muted` instead. It marks
+the end of each utterance and keeps listeners subscribed through the silence.
+Use Opus for immediate resume. AAC restarts at each mute, disable, or capture
+gap and discards its buffered lookahead, which can clip the last few dozen
+milliseconds before the break.
 
 A `voice` source, which the microphone is, does the same on its own while its
 talker is silent. Each frame is scored as libopus scores it for DTX at the
@@ -235,6 +245,10 @@ const audioCapture = new Publish.Audio.Capture({ source: audioSource });
 new Publish.Audio.Encoder("audio", { broadcast, capture: audioCapture, enabled: true });
 ```
 
+For a [custom preview](/lib/js/watch#custom-rendering),
+`Publish.latestFrame(effect, capture.out.frames)` follows capture changes
+and closes each borrowed picture when replaced or when the effect ends.
+
 Standalone components start enabled unless you pass `enabled: false` (or a
 signal). An enabled camera or microphone prompts for permission on
 construction, and a screen source must be built inside the user gesture that
@@ -251,6 +265,35 @@ a replacement encoder recovers it. Recovery keeps the catalog ID and uses a
 fresh `track` name. A new network broadcast (a rename or a `maxAge` change)
 also starts the encoder over, under the catalog ID, with its advertised
 maxima reset.
+
+## Alternate audio and captions
+
+Attach each language's audio source to its own capture and encoder. These
+encoders share the broadcast from the previous example.
+
+```ts
+const english = new Publish.Audio.Capture({ source: englishTrack });
+const spanish = new Publish.Audio.Capture({ source: spanishTrack });
+new Publish.Audio.Encoder("audio/en", { broadcast, capture: english, config: { lang: "en" } });
+new Publish.Audio.Encoder("audio/es", { broadcast, capture: spanish, config: { lang: "es-419" } });
+```
+
+Register a text rendition and write cues on the same media clock. This example
+writes a UTF-8 cue on each new track. An empty cue clears the displayed text.
+
+```ts
+const captions = broadcast.text("captions/en");
+captions.config.set({ format: "utf8", role: "caption", lang: "en", container: { kind: "legacy" } });
+const cues = new Publish.Signals.Effect();
+cues.run((effect) => {
+    const track = effect.get(captions.track);
+    if (!track) return;
+    const legacy = Publish.Hang.Container.Legacy;
+    const producer = new legacy.Producer(track, new legacy.Format("data"));
+    producer.encode(new TextEncoder().encode("Welcome"), Publish.MediaClock.now(), true);
+    producer.cut();
+});
+```
 
 ## Strict CSP
 

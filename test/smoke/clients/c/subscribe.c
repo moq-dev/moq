@@ -23,35 +23,38 @@ typedef struct {
     pthread_cond_t cv;
     int got;           // a non-empty frame arrived
     int video_started; // guard: start the video track only once
-    int32_t broadcast; // handle delivered by moq_origin_announced_broadcast (0 until it arrives)
+    int32_t broadcast; // handle delivered by moq_origin_follow (0 until it arrives)
 } ctx_t;
 
 // Callbacks run on libmoq's runtime thread; main waits on the condvar. ctx
 // lives on main's stack and outlives the callbacks (main blocks until got/
 // timeout, then the process exits), so there's no use-after-free.
-static void on_status(void *ud, int32_t status) {
+static void on_state(void *ud, const moq_connection_state *state) {
     (void)ud;
-    fprintf(stderr, "session status: %d\n", status);
+    fprintf(stderr, "session state: phase=%d connects=%llu\n", (int)state->phase,
+            (unsigned long long)state->connects);
 }
 
 static void on_frame(void *ud, int32_t frame) {
     ctx_t *c = (ctx_t *)ud;
     if (frame <= 0) return; // 0 = ended, negative = error
-    moq_frame item = {0};
-    if (moq_consume_frame((uint32_t)frame, &item) == 0 && item.payload_size > 0) {
+    // Gaps and encoder ends carry no payload; only a non-empty frame counts.
+    moq_media_read item = {0};
+    if (moq_consume_read((uint32_t)frame, &item) == 0 && item.kind == MOQ_DECODE_READ_FRAME &&
+        item.frame.payload_size > 0) {
         pthread_mutex_lock(&c->mu);
         c->got = 1;
         pthread_cond_signal(&c->cv);
         pthread_mutex_unlock(&c->mu);
     }
-    moq_consume_frame_free((uint32_t)frame);
+    moq_consume_read_free((uint32_t)frame);
 }
 
-// Delivers the broadcast handle once it's announced, then once more with a
-// terminal code (<= 0) we ignore. Store the first positive handle and wake main.
-static void on_broadcast(void *ud, int32_t broadcast) {
+// Delivers a broadcast handle for each publisher identity serving the path, and
+// offline/end events we ignore. Store the first handle and wake main.
+static void on_broadcast(void *ud, moq_follow_event event, int32_t broadcast) {
     ctx_t *c = (ctx_t *)ud;
-    if (broadcast <= 0) return; // 0 = ended, negative = error
+    if (event == MOQ_FOLLOW_EVENT_OFFLINE || event == MOQ_FOLLOW_EVENT_END) return;
     pthread_mutex_lock(&c->mu);
     if (c->broadcast <= 0) {
         c->broadcast = broadcast;
@@ -74,7 +77,7 @@ static void on_catalog(void *ud, int32_t catalog) {
         moq_video_config vcfg;
         memset(&vcfg, 0, sizeof(vcfg));
         if (moq_consume_video_config((uint32_t)catalog, 0, &vcfg) == 0) {
-            int32_t track = moq_consume_video((uint32_t)catalog, 0, 1000000, on_frame, ud); // max_age_us
+            int32_t track = moq_consume_video((uint32_t)catalog, 0, NULL, on_frame, ud); // default delay
             if (track > 0) {
                 pthread_mutex_lock(&c->mu);
                 c->video_started = 1;
@@ -114,7 +117,7 @@ int main(int argc, char **argv) {
 
     // NULL config dials with the defaults; origin_publish = 0 disables
     // publishing; consume via our origin.
-    int32_t session = moq_session_connect(url, strlen(url), NULL, 0, (uint32_t)origin, on_status, &c);
+    int32_t session = moq_session_connect(url, strlen(url), NULL, 0, (uint32_t)origin, on_state, &c);
     if (session <= 0) {
         fprintf(stderr, "error: moq_session_connect failed: %d\n", session);
         return 1;
@@ -125,11 +128,11 @@ int main(int argc, char **argv) {
     deadline.tv_sec += (time_t)timeout_s;
 
     // The broadcast arrives over the network after connect, so wait for it to be
-    // announced. moq_origin_announced_broadcast resolves via on_broadcast once it's
-    // available; we block on the condvar until then (or the deadline).
-    int32_t wait = moq_origin_announced_broadcast((uint32_t)origin, broadcast, strlen(broadcast), on_broadcast, &c);
+    // announced. moq_origin_follow resolves via on_broadcast once it's available;
+    // we block on the condvar until then (or the deadline).
+    int32_t wait = moq_origin_follow((uint32_t)origin, broadcast, strlen(broadcast), 0, on_broadcast, &c);
     if (wait <= 0) {
-        fprintf(stderr, "error: moq_origin_announced_broadcast failed: %d\n", wait);
+        fprintf(stderr, "error: moq_origin_follow failed: %d\n", wait);
         return 1;
     }
 
@@ -144,7 +147,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    int32_t cat = moq_consume_catalog((uint32_t)bc, on_catalog, &c);
+    int32_t cat = moq_consume_catalog((uint32_t)bc, 0, on_catalog, &c); // no catalog delay
     if (cat <= 0) {
         fprintf(stderr, "error: moq_consume_catalog failed: %d\n", cat);
         return 1;

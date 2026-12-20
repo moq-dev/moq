@@ -37,6 +37,116 @@ fn h3_endpoint(handle: &moq_uring::Handle, certs: &support::Certs) -> quic::Endp
 	quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), sock).expect("endpoint")
 }
 
+/// Advance the UDP path one flight at a time. The first server flight must
+/// finish both raw QUIC and SETTINGS. The only remaining RTT is CONNECT.
+#[test]
+fn webtransport_startup() {
+	let Some(mut worker) = worker("web") else { return };
+	let handle = worker.handle();
+	let certs = support::certs().expect("certificates");
+	let server = h3_endpoint(&handle, &certs);
+	let socket = || {
+		handle
+			.udp(UdpSocket::bind("127.0.0.1:0").unwrap(), udp::Config::default())
+			.unwrap()
+	};
+	let client = quic::Endpoint::new(Default::default(), socket()).unwrap();
+	let dial = quic::client::Config::new(support::client_tls(&["h3"]));
+	let front = socket();
+	let back = socket();
+
+	async fn forward(from: &udp::Socket, to: &udp::Socket, addr: std::net::SocketAddr) {
+		loop {
+			let packet = from.recv().await.unwrap();
+			let mut buf = to.acquire().await.unwrap();
+			buf.extend_from_slice(packet.payload());
+			buf.send(udp::Transmit::new(addr, packet.stride())).unwrap();
+		}
+	}
+
+	async fn flight<T>(path: impl Future<Output = ()>, until: impl Future<Output = T>) -> T {
+		let mut path = std::pin::pin!(path);
+		let mut until = std::pin::pin!(until);
+		std::future::poll_fn(|cx| {
+			assert!(path.as_mut().poll(cx).is_pending());
+			until.as_mut().poll(cx)
+		})
+		.await
+	}
+
+	worker
+		.block_on(within(&handle, "two WebTransport round trips", async {
+			let mut upstream = std::pin::pin!(forward(&front, &back, server.local_addr()));
+			let mut downstream = std::pin::pin!(forward(&back, &front, client.local_addr()));
+			let mut dial = std::pin::pin!(client.connect(&dial, front.local_addr().unwrap(), "localhost"));
+			// Forward the ClientHello until the first reply. Leave the client's
+			// Finished queued at the front until it has decoded SETTINGS.
+			let first = flight(&mut upstream, async {
+				let mut reply = std::pin::pin!(back.recv());
+				std::future::poll_fn(|cx| {
+					assert!(dial.as_mut().poll(cx).is_pending());
+					reply.as_mut().poll(cx)
+				})
+				.await
+				.unwrap()
+			})
+			.await;
+			let mut buf = front.acquire().await.unwrap();
+			buf.extend_from_slice(first.payload());
+			buf.send(udp::Transmit::new(client.local_addr(), first.stride()))
+				.unwrap();
+			let peer = flight(&mut downstream, dial).await.unwrap();
+			assert!(server.poll_accept(&kio::Waiter::noop()).is_pending());
+			let connecting = server.accept_connecting().await.unwrap();
+			assert_eq!(connecting.server_name(), Some("localhost"));
+			assert_eq!(connecting.protocol(), Some("h3"));
+			let mut accept = std::pin::pin!(quic::web::Request::accept_connecting(connecting));
+			assert!(futures::poll!(&mut accept).is_pending());
+			let _control = flight(&mut downstream, async {
+				let mut control = peer.accept_uni().await.unwrap();
+				let mut bytes = Vec::new();
+				loop {
+					read_more(&mut control, &mut bytes).await;
+					if let Ok(settings) = web_transport_proto::Settings::decode(&mut bytes.as_slice()) {
+						assert_eq!(settings.supports_webtransport(), 1);
+						break control;
+					}
+				}
+			})
+			.await;
+			assert!(futures::poll!(&mut accept).is_pending());
+
+			// CONNECT travels alongside Finished. No server reply can reach the
+			// client until the server has already accepted the request.
+			let mut bytes = Vec::new();
+			let mut send = peer.open_uni(Default::default()).await.unwrap();
+			let mut settings = web_transport_proto::Settings::default();
+			settings.enable_webtransport(1);
+			settings.encode(&mut bytes);
+			write_raw(&mut send, &bytes).await;
+			let (mut request, mut response) = peer.open_bi(Default::default()).await.unwrap();
+			bytes.clear();
+			web_transport_proto::ConnectRequest::new(url::Url::parse("https://localhost/").unwrap())
+				.encode(&mut bytes)
+				.unwrap();
+			write_raw(&mut request, &bytes).await;
+			let _session = flight(&mut upstream, async { accept.await.unwrap().ok().await.unwrap() }).await;
+			assert!(server.poll_accept_connecting(&kio::Waiter::noop()).is_pending());
+			flight(&mut downstream, async {
+				bytes.clear();
+				loop {
+					read_more(&mut response, &mut bytes).await;
+					if let Ok(reply) = web_transport_proto::ConnectResponse::decode(&mut bytes.as_slice()) {
+						assert_eq!(reply.status, http::StatusCode::OK);
+						break;
+					}
+				}
+			})
+			.await;
+		}))
+		.unwrap();
+}
+
 /// The tokio-side client, in its own runtime on its own thread.
 fn tokio_client(
 	url: String,

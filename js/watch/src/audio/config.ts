@@ -112,6 +112,8 @@ function frameSamples(config: FrameConfig): number | undefined {
 		case 5:
 		case 29:
 			return AAC_HE_FRAME_SAMPLES;
+		case undefined:
+			break;
 	}
 	if (config.codec === "mp3") {
 		// MPEG-1 Layer III has 1152 samples per frame; MPEG-2/2.5 have 576.

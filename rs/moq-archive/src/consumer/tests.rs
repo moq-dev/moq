@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::TryStreamExt;
 use kio::clock::{sleep, timeout};
 use moq_net::track::{Order, Position, Subscription};
 use moq_net::{Timescale, Timestamp, broadcast, track};
@@ -9,8 +10,8 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::Info;
-use crate::layout::{At, Entry, Frame};
-use crate::mock::Mock;
+use crate::layout::{At, Entry, Frame, SkipRecord};
+use crate::mock::{Mock, Op};
 
 const REFRESH: Duration = Duration::from_secs(1);
 
@@ -34,11 +35,40 @@ impl Archive {
 
 	/// Store one object whose first entry starts at `frame_start`.
 	async fn object(&self, track: &str, frame_start: u64, entries: Vec<Entry>) {
+		self.store_object(track, frame_start, entries, None).await;
+	}
+
+	/// Store one version 3 object, which records the skip runs `skips` inline.
+	async fn object_v3(&self, track: &str, entries: Vec<Entry>, skips: Vec<std::ops::Range<u64>>) {
+		self.store_object(track, 0, entries, Some(skips)).await;
+	}
+
+	async fn store_object(
+		&self,
+		track: &str,
+		frame_start: u64,
+		entries: Vec<Entry>,
+		skips: Option<Vec<std::ops::Range<u64>>>,
+	) {
 		let timed = self.store.get_info(track).await.unwrap().timescale.is_some();
-		let object = Object { frame_start, entries };
+		let version = if skips.is_some() { 3 } else { 2 };
+		let object = Object {
+			frame_start,
+			entries,
+			skips,
+		};
 		let name = object.start().unwrap().name().unwrap();
 		let path = crate::path::push(&self.dir(track), &name).unwrap();
-		let bytes = object.encode(timed).unwrap();
+		let bytes = object.encode(version, timed).unwrap();
+		self.store.inner().put(&path, bytes.into()).await.unwrap();
+	}
+
+	/// Store one skip-only record under `.skips/<track>/<19-digit-seq>`.
+	async fn skip_record(&self, track: &str, seq: u64, skips: Vec<std::ops::Range<u64>>) {
+		let record = SkipRecord { skips };
+		let dir = layout::track_skips_dir(self.store.prefix(), track).unwrap();
+		let path = crate::path::push(&dir, &layout::skip_name(seq).unwrap()).unwrap();
+		let bytes = record.encode(3).unwrap();
 		self.store.inner().put(&path, bytes.into()).await.unwrap();
 	}
 
@@ -79,11 +109,10 @@ impl Archive {
 	}
 }
 
-/// Frame `index` of `sequence`, its payload naming both. A timed one is `index` ticks past its
-/// group's start, which is its key.
+/// Adjacent groups have one tick each. The payload still identifies each frame.
 fn frame(timed: bool, sequence: u64, index: u64) -> Frame {
 	Frame {
-		timestamp: timed.then_some(sequence + index),
+		timestamp: timed.then_some(sequence),
 		payload: Bytes::from(format!("{sequence}/{index}")),
 	}
 }
@@ -184,6 +213,23 @@ fn not_found(result: moq_net::Result<Vec<String>>) {
 		matches!(result, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
 		"{result:?}"
 	);
+}
+
+/// Whether the archive serves no track `name`: with no handler, its lookup finds nothing.
+fn unserved(broadcast: &broadcast::Producer, name: &str) -> bool {
+	matches!(
+		broadcast.consume().track(name),
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+	)
+}
+
+/// The end of a read past a track that stopped without finishing: what it held, then the drop.
+async fn dropped(reader: &mut track::Ordered) {
+	let end = timeout(Duration::from_secs(10), reader.next_group())
+		.await
+		.expect("the read ends");
+	let end = end.map(|group| group.map(|group| group.start));
+	assert!(matches!(end, Err(moq_net::Error::Dropped)), "{end:?}");
 }
 
 /// Recorded through the real producer, served back with every group, frame, form, and
@@ -394,7 +440,11 @@ async fn a_fetch_fills_the_shed_head_of_an_open_group() {
 		archive.object("video", index, vec![entry]).await;
 	}
 
-	let broadcast = broadcast::Info::new().produce();
+	// No room for what a reader took, so a later fetch of the head asks the archive rather
+	// than riding a copy that still holds it.
+	let mut info = broadcast::Info::new();
+	info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(0));
+	let broadcast = info.produce();
 	let (indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
 	let track = broadcast.consume().track("video").unwrap();
 	let mut fetched = timeout(3 * REFRESH, track.fetch_group(1000, None))
@@ -644,29 +694,55 @@ async fn a_pruned_start_reads_as_dropped() {
 	not_found(fetch(&broadcast, "video", 5).await);
 	assert_eq!(fetch(&broadcast, "video", 6).await.unwrap(), expected(true, 6, 0..2));
 
-	// An object pruned after it was listed reads as dropped too.
-	archive.store.inner().hide_gets("rec/video/0000000000000000007-");
+	// An object pruned after it was listed reads as dropped too, though a store scoped to a
+	// prefix refuses its GET rather than reporting it missing.
+	archive.store.inner().deny_missing();
+	archive.prune("video", 7).await;
 	not_found(fetch(&broadcast, "video", 7).await);
 }
 
 /// A GET that fails while the store still lists the object refuses its group only for now, so
-/// a later read asks again once the store recovers.
+/// a later read asks again once the store recovers. The object stays indexed, found by one
+/// listing from the indexed object before it rather than a listing of the whole track, or of
+/// its key as a prefix, which some stores list as a directory.
 #[tokio::test(start_paused = true)]
 async fn a_failed_get_refuses_its_group_for_now() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
-	archive.object("video", 0, vec![frames(true, 0, 0..2)]).await;
-	archive.object("video", 0, vec![frames(true, 1, 0..1)]).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+	archive.object("video", 0, vec![frames(true, 1, 0..2)]).await;
+	archive.object("video", 0, vec![frames(true, 2, 0..1)]).await;
 
-	let (broadcast, _run) = serve(&archive.store).await;
-	archive.store.inner().fail_gets("rec/video/0000000000000000000-");
-	let err = fetch(&broadcast, "video", 0).await.unwrap_err();
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	let mock = archive.store.inner().clone();
+	mock.fail_gets("rec/video/0000000000000000001-");
+	mock.take();
+	let err = fetch(&broadcast, "video", 1).await.unwrap_err();
 	assert!(
 		!matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 		"{err}"
 	);
-	archive.store.inner().heal_gets();
-	assert_eq!(fetch(&broadcast, "video", 0).await.unwrap(), expected(true, 0, 0..2));
+	assert_eq!(indexes["video"].lock().unwrap().len(), 3, "the object stays indexed");
+	let listings: Vec<_> = mock
+		.take()
+		.into_iter()
+		.filter_map(|op| match op {
+			crate::mock::Op::List { prefix, offset } => Some((prefix, offset.unwrap_or_default())),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(
+		listings,
+		[(
+			"rec/video".to_string(),
+			"rec/video/0000000000000000000-0000000000000000000".to_string()
+		)],
+		"one listing from the object before it"
+	);
+
+	mock.heal_gets();
+	assert_eq!(fetch(&broadcast, "video", 1).await.unwrap(), expected(true, 1, 0..2));
 }
 
 /// A growing archive is followed through each track's own cursor, a key sorting before
@@ -695,10 +771,7 @@ async fn a_growing_archive_is_followed() {
 	assert_eq!(sequence(&mut a).await, Some(1));
 	assert_eq!(next(&mut b).await.unwrap(), (51, expected(true, 51, 0..2)));
 
-	assert!(matches!(
-		broadcast.consume().track("c").unwrap().info().await,
-		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
-	));
+	assert!(unserved(&broadcast, "c"));
 	archive.track("c", 0, false).await;
 	archive.object("c", 0, vec![frames(false, 0, 0..1)]).await;
 	sleep(2 * REFRESH).await;
@@ -732,14 +805,20 @@ async fn a_fetch_past_a_growing_archive_waits_for_its_group() {
 	archive.object("video", 0, vec![frames(true, 1, 0..2)]).await;
 	archive.object("video", 0, vec![frames(true, 3, 0..1)]).await;
 	assert_eq!(next.await.unwrap().unwrap(), expected(true, 1, 0..2));
-	not_found(passed.await.unwrap());
+	assert!(matches!(
+		passed.await.unwrap(),
+		Err(moq_net::Error::Stream(moq_net::StreamError::Skip))
+	));
 	sleep(3 * REFRESH).await;
 	assert!(!ended.is_finished(), "group 4 still waits for the recording");
 
 	// The recording ends past group 4 without storing it.
 	archive.end("video", End::Finish(At { group: 6, frame: 0 })).await;
 	archive.complete().await;
-	not_found(ended.await.unwrap());
+	assert!(matches!(
+		ended.await.unwrap(),
+		Err(moq_net::Error::Stream(moq_net::StreamError::Skip))
+	));
 }
 
 /// Retention pruning a growing archive's newest object before the reader lists again leaves a
@@ -910,13 +989,13 @@ async fn a_completed_archive_ends_as_recorded() {
 		assert_eq!(reader.finished().await.unwrap(), end, "{track}");
 	}
 
-	// A track that stopped without finishing replays every stored group, then ends cleanly just
-	// past the newest.
+	// A track that stopped without finishing replays every stored group, then reads as dropped
+	// just past the newest, while a read bounded below that ends cleanly.
 	let mut reader = subscribe(&broadcast, "dropped").await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..1)));
 	assert_eq!(next(&mut reader).await.unwrap(), (1, expected(true, 1, 0..1)));
-	assert!(next(&mut reader).await.is_none());
-	assert_eq!(reader.finished().await.unwrap(), Position::group(2));
+	dropped(&mut reader).await;
+	assert_eq!(read_range(&broadcast, "dropped", from(0).with_end(1)).await, [0, 1]);
 	assert_eq!(fetch(&broadcast, "dropped", 0).await.unwrap(), expected(true, 0, 0..1));
 
 	// The sequences the archive holds nothing for are skipped, and the end settles over them.
@@ -928,6 +1007,37 @@ async fn a_completed_archive_ends_as_recorded() {
 	let mut reader = subscribe(&broadcast, "headless").await;
 	assert_eq!(reader.finished().await.unwrap(), Position::new(1, 4));
 	assert_eq!(fetch(&broadcast, "headless", 0).await.unwrap(), expected(true, 0, 0..1));
+}
+
+/// A completed archive's track that stopped without finishing stays listed while its replay
+/// serves it, so a late recorder re-exporting the broadcast still finds it.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_track_stays_listed() {
+	let archive = Archive::new();
+	for track in ["video", "dropped"] {
+		archive.track(track, 0, true).await;
+		archive.object(track, 0, vec![frames(true, 0, 0..1)]).await;
+	}
+	archive.end("video", End::Finish(At { group: 1, frame: 0 })).await;
+	archive.complete().await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut tracks = broadcast.consume().tracks().unwrap();
+	let mut listed = Vec::new();
+	loop {
+		match tracks.next().await.unwrap().unwrap() {
+			broadcast::TracksEvent::Added { name, .. } => listed.push(name.to_string()),
+			broadcast::TracksEvent::Synced => break,
+			_ => panic!("only additions before the listing syncs"),
+		}
+	}
+	listed.sort();
+	assert_eq!(listed, ["dropped", "video"]);
+	sleep(2 * REFRESH).await;
+	assert!(
+		tracks.next().now_or_never().is_none(),
+		"nothing leaves while replay serves it"
+	);
 }
 
 /// Markers written while the consumer follows end the tracks then.
@@ -944,6 +1054,77 @@ async fn markers_end_a_followed_archive() {
 	archive.complete().await;
 	assert_eq!(next(&mut reader).await.unwrap(), (0, expected(true, 0, 0..3)));
 	assert!(next(&mut reader).await.is_none());
+}
+
+fn assert_read_only(mock: &Mock) {
+	assert!(mock.take().iter().all(|op| !matches!(op, Op::Put(_) | Op::Delete(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_finish_opens_a_read_only_archive() {
+	let archive = Archive::new();
+	archive.track("video", 0, false).await;
+	archive.object("video", 0, vec![frames(false, 0, 0..1)]).await;
+	archive.object("video", 0, vec![frames(false, 1, 0..2)]).await;
+	let mock = archive.store.inner().fork();
+	mock.fail_puts("").fail_deletes("");
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_finished(true);
+	let consumer = Consumer::open(Store::new(mock.clone(), "rec"), broadcast.clone(), config)
+		.await
+		.unwrap();
+	let _run = tokio::spawn(consumer.run());
+	let mut reader = subscribe(&broadcast, "video").await;
+	for (seq, count) in [(0, 1), (1, 2)] {
+		assert_eq!(next(&mut reader).await, Some((seq, expected(false, seq, 0..count))));
+	}
+	dropped(&mut reader).await;
+	assert_read_only(&mock);
+	sleep(2 * REFRESH).await;
+	assert!(mock.take().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_finish_relists_after_an_in_flight_refresh() {
+	let archive = Archive::new();
+	archive.track("video", 0, false).await;
+	archive.object("video", 0, vec![frames(false, 0, 0..1)]).await;
+	let mock = archive.store.inner().fork();
+	mock.fail_puts("").fail_deletes("");
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_refresh(20 * REFRESH);
+	let consumer = Consumer::open(Store::new(mock.clone(), "rec"), broadcast.clone(), config)
+		.await
+		.unwrap();
+	let finish = consumer.finisher();
+	let _run = tokio::spawn(consumer.run());
+	let mut reader = subscribe(&broadcast, "video").await;
+	let mut first = group(&mut reader).await.unwrap();
+	assert!(first.read_frame().await.unwrap().is_some());
+
+	// The listing has advanced the index through group 1, but its GET hasn't returned.
+	archive.object("video", 0, vec![frames(false, 1, 0..1)]).await;
+	let key = format!("rec/video/{:019}-", 1);
+	let gate = mock.stall_gets(&key);
+	sleep(21 * REFRESH).await;
+	assert!(mock.gets().iter().any(|get| get.starts_with(&key)));
+	archive.object("video", 0, vec![frames(false, 2, 0..1)]).await;
+	finish.finish();
+	gate.add_permits(1);
+
+	assert!(first.read_frame().await.unwrap().is_none());
+	for seq in 1..=2 {
+		assert_eq!(next(&mut reader).await, Some((seq, expected(false, seq, 0..1))));
+	}
+	dropped(&mut reader).await;
+	let mut late = subscribe(&broadcast, "video").await;
+	for seq in 0..=2 {
+		assert_eq!(next(&mut late).await, Some((seq, expected(false, seq, 0..1))));
+	}
+	dropped(&mut late).await;
+	assert_read_only(&mock);
+	sleep(21 * REFRESH).await;
+	assert!(mock.take().is_empty());
 }
 
 /// A track removed and re-added under its name replays both runs in sequence.
@@ -1083,7 +1264,12 @@ fn at(millis: u64) -> Option<u64> {
 /// Group `sequence`'s frames `frames` on a timed track, keyed by its first frame's time:
 /// `sequence` seconds.
 fn timed(sequence: u64, frames: std::ops::Range<u64>) -> Entry {
-	self::frames(true, sequence * 1000, frames)
+	let start = sequence * 1000;
+	let mut entry = self::frames(true, start, frames.clone());
+	for (frame, index) in entry.frames.iter_mut().zip(frames) {
+		frame.timestamp = Some(start + index);
+	}
+	entry
 }
 
 /// Groups `sequences` of a timed track, two to an object, each group starting at its
@@ -1125,6 +1311,27 @@ async fn a_time_range_resolves_from_the_archive() {
 	for expected in 7..10 {
 		assert_eq!(sequence(&mut reader).await, Some(expected * 1000));
 	}
+}
+
+/// A time start asked before the archive feeds its first object waits for that object,
+/// which may hold the group containing the time, rather than starting past it.
+#[tokio::test(start_paused = true)]
+async fn a_time_start_before_the_first_object_waits_for_it() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let track = broadcast.consume().track("video").unwrap();
+	let subscription = Subscription::default()
+		.with_ranges([track::Range::from(track::Start::Time(4_500)).with_order(Order::Ascending)]);
+	let mut reader = track.subscribe(subscription).await.unwrap().ordered();
+	kio::clock::sleep(2 * REFRESH).await;
+	stored(&archive, 0..10).await;
+	assert_eq!(
+		sequence(&mut reader).await,
+		Some(4_000),
+		"the group containing the time"
+	);
 }
 
 /// A time start whose lookup fails at the store, by a failing GET or an object that doesn't
@@ -1173,6 +1380,100 @@ async fn a_completed_archive_reads_a_time_range() {
 		read_range(&broadcast, "video", range).await,
 		[2_000, 3_000, 4_000, 5_000]
 	);
+}
+
+// Raw Opus packets and pictures for the Player's test codecs, one second per object.
+async fn media(archive: &Archive, name: &str, start: u64) {
+	let step = if name == "audio" { 20 } else { 40 };
+	let frames = (start..start + 1000)
+		.step_by(step)
+		.map(|time| Frame {
+			timestamp: Some(time),
+			payload: if name == "audio" {
+				Bytes::from_static(&[0xf8])
+			} else {
+				Bytes::from(vec![108, 1, u8::from(time == start)])
+			},
+		})
+		.collect();
+	let group = Entry {
+		sequence: start,
+		end: Some(start + 1000),
+		frames,
+	};
+	archive.object(name, 0, vec![group]).await;
+}
+
+/// Play a pruned archive across multiple windows on one lite-07 session, with both
+/// a stored end and a Finisher triggered by the player's first picture.
+#[tokio::test]
+#[ignore = "requires Bun; run by just test js-peers"]
+async fn dvr_interop() {
+	use std::process::Stdio;
+	use tokio::io::{AsyncBufReadExt, BufReader};
+
+	for sealed in [true, false] {
+		let archive = Archive::new();
+		let tracks = ["audio", "video"];
+		for name in tracks {
+			archive.track(name, 0, true).await;
+			for start in (0..6000).step_by(1000) {
+				media(&archive, name, start).await;
+			}
+			for start in [0, 1000, 2000] {
+				archive.prune(name, start).await;
+			}
+			if sealed {
+				media(&archive, name, 6000).await;
+				archive.end(name, End::Finish(At { group: 6001, frame: 0 })).await;
+			}
+		}
+		if sealed {
+			archive.complete().await;
+		}
+		let origin = moq_tokio::origin::spawn();
+		let route = origin
+			.route("recording", moq_net::origin::RouteOptions::hidden())
+			.unwrap();
+		let consumer = Consumer::open(archive.store.clone(), route.broadcast().clone(), Config::default())
+			.await
+			.unwrap();
+		let finish = consumer.finisher();
+		let _run = tokio::spawn(consumer.run());
+		route.announce().unwrap();
+
+		let ws = moq_tokio::websocket::Listener::bind("127.0.0.1:0".parse().unwrap())
+			.await
+			.unwrap();
+		let url = format!("ws://{}", ws.local_addr().unwrap());
+		let mut config = moq_tokio::server::Config::default();
+		config.listen.version = vec!["moq-lite-07".parse().unwrap()];
+		config.websocket = Some(ws);
+		let mut server = config.init_streams().unwrap().listen().await.unwrap();
+		let player = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
+			.join("../../test/interop/watch.ts");
+		let mut child = tokio::process::Command::new("bun")
+			.arg(player)
+			.arg(url)
+			.stdout(Stdio::piped())
+			.kill_on_drop(true)
+			.spawn()
+			.unwrap();
+		let request = tokio::select! {
+			request = server.accept() => request.unwrap(),
+			status = child.wait() => panic!("player exited before connecting: {status:?}"),
+		};
+		let _session = request.with_publisher(&origin).ok().await.unwrap();
+		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("playing"));
+		if !sealed {
+			for name in tracks {
+				media(&archive, name, 6000).await;
+			}
+			finish.finish();
+		}
+		assert!(child.wait().await.unwrap().success());
+	}
 }
 
 /// A time older than every stored object reaches back to the oldest stored group.
@@ -1420,30 +1721,37 @@ async fn a_seek_finds_objects_retention_replaced_the_index_with() {
 	);
 }
 
-/// A key the store still lists but no longer serves, as a listing that lags its deletes leaves
-/// it, costs a seek one GET: the listing its 404 starts never adds it back, so the lookup moves
-/// on to what the store serves instead of reading it again.
+/// An object retention deleted after the reader listed it costs a seek one GET, though a store
+/// scoped to a prefix refuses it rather than reporting it missing: the listing that confirms it
+/// gone never adds it back, so the lookup moves on to what the store serves instead of reading
+/// it again.
 #[tokio::test(start_paused = true)]
-async fn a_seek_reads_a_listed_but_missing_object_once() {
+async fn a_seek_reads_a_refused_pruned_object_once() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	stored(&archive, 0..10).await;
 
 	let broadcast = broadcast::Info::new().produce();
-	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
 	let mock = archive.store.inner().clone();
-	const STALE: &str = "rec/video/0000000000000002000-";
-	mock.hide_gets(STALE);
+	const PRUNED: &str = "rec/video/0000000000000002000-";
+	mock.deny_missing();
+	archive.prune("video", 2_000).await;
 	// Room for a second read, which a lookup that relisted it back would take and then wait on.
-	let gate = mock.stall_gets(STALE);
+	let gate = mock.stall_gets(PRUNED);
 	gate.add_permits(2);
 	mock.take();
 
 	let range = track::Range::from(track::Start::Time(2_500)).with_end(at(4_500));
 	// The newest group the store serves at or before the time, then the range's end.
 	assert_eq!(read_range(&broadcast, "video", range).await, [1_000, 4_000]);
-	let stale = mock.gets().iter().filter(|get| get.contains(STALE)).count();
-	assert_eq!(stale, 1, "the missing object is read once");
+	let pruned = mock.gets().iter().filter(|get| get.contains(PRUNED)).count();
+	assert_eq!(pruned, 1, "the pruned object is read once");
+	assert_eq!(
+		indexes["video"].lock().unwrap().len(),
+		4,
+		"only the pruned object is dropped"
+	);
 }
 
 /// Recorded through a real DVR producer while a reader stays attached for many rotations: its
@@ -1521,4 +1829,1056 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 	}
 	// Retention really rotated: the store held a few objects at a time, not all of them.
 	assert!(retained.iter().all(|count| *count <= 5), "{retained:?}");
+}
+
+/// A consumer decodes v3 media objects, ignores sibling `.skips/` during broadcast discovery,
+/// keeps `<track>/` media-only so live refreshes do not re-list skip records, and refuses a
+/// foreign `skip-*` key inside `<track>/`.
+#[tokio::test(start_paused = true)]
+async fn consumer_serves_v3_objects_and_keeps_media_listing_skip_free() {
+	let store = Store::new(Mock::memory(), "rec");
+	let source = broadcast::Info::new().produce();
+	let mut video = source
+		.create_track(
+			"video",
+			track::Info::default()
+				.with_timescale(Timescale::MILLI)
+				.with_max_age(None),
+		)
+		.unwrap();
+	let cfg = crate::producer::Config::default()
+		.with_duration(Duration::from_secs(1))
+		.with_flush(Duration::from_secs(2))
+		.with_version(3);
+	let recording = tokio::spawn(crate::Producer::new(store.clone(), source.consume(), cfg).run());
+	while video.subscription().is_none() {
+		sleep(Duration::from_millis(1)).await;
+	}
+
+	let req = video.requests();
+	let write = |pts: u64| {
+		req.create_group(moq_net::frame::Frame::new(
+			Timestamp::from_millis(pts).unwrap(),
+			Bytes::from(format!("{pts}")),
+		))
+		.unwrap()
+		.finish()
+		.unwrap();
+	};
+	req.skip_groups(0..1000);
+	write(1000);
+	req.skip_groups(1001..2000);
+	write(2000);
+	req.skip_groups(2001..3000);
+	video.finish_at(Position::group(3000)).unwrap();
+	source.close();
+	recording.await.unwrap().unwrap();
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&store, &broadcast, Config::default().with_cache(0)).await;
+	assert_eq!(indexes["video"].lock().unwrap().len(), 2);
+	assert_eq!(
+		read_range(&broadcast, "video", moq_net::track::Range::ALL).await,
+		[1000, 2000]
+	);
+	// Every key the source skipped replays as skipped, through the end.
+	let mut reader = subscribe(&broadcast, "video").await;
+	let verdicts = verdicts(&mut reader, 0, None).await;
+	let skipped: Vec<_> = (0..3000)
+		.filter(|key| *key != 1000 && *key != 2000)
+		.map(|key| (key, Verdict::Skipped))
+		.collect();
+	assert_eq!(verdicts, skipped);
+
+	// Skip-only records live under `.skips/<track>/`, so incremental media listing returns zero
+	// keys even when many skip records exist.
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![timed(0, 0..1)]).await;
+	for seq in 0..20 {
+		archive
+			.skip_record("video", seq, std::iter::once(seq + 1..seq + 2).collect())
+			.await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	assert_eq!(indexes["video"].lock().unwrap().len(), 1);
+	let dir = archive.dir("video");
+	let newest = indexes["video"].lock().unwrap().newest().unwrap().1;
+	let listed_after_media: Vec<_> = archive
+		.store
+		.inner()
+		.list_with_offset(Some(&dir), &newest)
+		.try_collect()
+		.await
+		.unwrap();
+	assert!(listed_after_media.is_empty());
+
+	// A foreign `skip-*` key inside `<track>/` is rejected rather than mixed with media.
+	let bogus = Archive::new();
+	bogus.track("video", 0, true).await;
+	bogus.raw("video/skip-0000000000000000000", b"\x03\x01\x00\x00").await;
+	let broadcast = broadcast::Info::new().produce();
+	let err = Consumer::open(bogus.store, broadcast, Config::default())
+		.await
+		.err()
+		.unwrap();
+	assert!(matches!(err, Error::Path(_)), "{err:?}");
+}
+
+/// A completed track that only recorded skips and no media objects opens and finishes cleanly.
+#[tokio::test(start_paused = true)]
+async fn consumer_opens_skip_only_track_without_media() {
+	let archive = Archive::new();
+	archive.track("empty", 0, true).await;
+	archive.skip_record("empty", 0, std::iter::once(0..50).collect()).await;
+	archive.end("empty", End::Finish(At { group: 50, frame: 0 })).await;
+	archive.complete().await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	assert_eq!(indexes["empty"].lock().unwrap().len(), 0);
+	assert_eq!(
+		read_range(&broadcast, "empty", moq_net::track::Range::ALL).await,
+		Vec::<u64>::new()
+	);
+}
+
+/// Under a lifecycle rule, a track's directory expires on its own schedule: one reduced to its
+/// `end`, and one whose `.info` expired before its objects, are skipped at open and on the
+/// refresh that first lists them, while every other track is served. A skipped track is served
+/// once its `.info` is back. The store refuses a missing key's GET, so only a listing confirms
+/// one gone, and a track already confirmed is rechecked by GET alone.
+#[tokio::test(start_paused = true)]
+async fn a_track_without_its_info_is_skipped_until_it_returns() {
+	let archive = Archive::new();
+	let mock = archive.store.inner().clone();
+	mock.deny_missing();
+	let info = |track: &str| crate::path::push(&archive.dir(track), layout::TRACK_INFO).unwrap();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+	archive.end("early", End::Finish(At { group: 1, frame: 0 })).await;
+	archive.track("orphan", 0, true).await;
+	archive.object("orphan", 0, vec![frames(true, 0, 0..1)]).await;
+	mock.delete(&info("orphan")).await.unwrap();
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut video = subscribe(&broadcast, "video").await;
+	assert_eq!(sequence(&mut video).await, Some(0));
+	for track in ["early", "orphan"] {
+		assert!(unserved(&broadcast, track), "{track}");
+	}
+
+	// Rechecked by GET alone; a track new to this refresh is confirmed by a listing.
+	archive.end("late", End::Finish(At { group: 1, frame: 0 })).await;
+	mock.take();
+	sleep(REFRESH + REFRESH / 2).await;
+	let ops = mock.take();
+	let listed = |track: &str| {
+		let dir = archive.dir(track).to_string();
+		ops.iter()
+			.any(|op| matches!(op, crate::mock::Op::List { prefix, offset: None } if *prefix == dir))
+	};
+	assert!(listed("late"));
+	assert!(!listed("early") && !listed("orphan"));
+	for track in ["early", "orphan", "late"] {
+		assert!(ops.contains(&crate::mock::Op::Get(info(track).to_string())), "{track}");
+	}
+
+	// A producer rewrites `.info` before the track's next object.
+	archive.track("orphan", 0, true).await;
+	sleep(2 * REFRESH).await;
+	let mut orphan = subscribe(&broadcast, "orphan").await;
+	assert_eq!(sequence(&mut orphan).await, Some(0));
+}
+
+/// An archive whose every track lost its `.info` holds nothing to serve.
+#[tokio::test(start_paused = true)]
+async fn an_archive_of_expired_tracks_is_refused() {
+	let archive = Archive::new();
+	archive.end("early", End::Finish(At { group: 1, frame: 0 })).await;
+	let broadcast = broadcast::Info::new().produce();
+	let err = Consumer::open(archive.store.clone(), broadcast, Config::default())
+		.await
+		.err();
+	assert!(matches!(err, Some(Error::NotFound(_))), "{err:?}");
+}
+
+/// How an ordered read answers a key the archive holds no group for.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Verdict {
+	Skipped,
+	NotFound,
+}
+
+/// Read `reader` through the group at `last`, or to the track's end with `None`, answering each
+/// key from `from` that held no group: a gap the read reports, which must be not found, or one
+/// the track declared skipped.
+async fn verdicts(reader: &mut track::Ordered, from: u64, last: Option<u64>) -> Vec<(u64, Verdict)> {
+	let mut groups = Vec::new();
+	let mut lost = Vec::new();
+	let end = loop {
+		let item = timeout(Duration::from_secs(10), reader.next_item())
+			.await
+			.expect("an item arrives")
+			.unwrap();
+		match item {
+			Some(track::Item::Group(group)) if Some(group.start) == last => break group.start,
+			Some(track::Item::Group(group)) => groups.push(group.start),
+			Some(track::Item::Gap { range, error, .. }) => {
+				assert!(
+					matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+					"{range:?}: {error:?}"
+				);
+				lost.extend(range);
+			}
+			None => break reader.finished().await.unwrap().group,
+			Some(_) => unreachable!(),
+		}
+	};
+	(from..end)
+		.filter(|key| !groups.contains(key))
+		.map(|key| match lost.contains(&key) {
+			true => (key, Verdict::NotFound),
+			false => {
+				assert!(reader.is_skipped(key..key + 1), "key {key} is unanswered");
+				(key, Verdict::Skipped)
+			}
+		})
+		.collect()
+}
+
+/// Fetch each key of `expected` and check it ends with its verdict.
+async fn fetch_verdicts(broadcast: &broadcast::Producer, track: &str, expected: &[(u64, Verdict)]) {
+	for (key, verdict) in expected {
+		let fetched = fetch(broadcast, track, *key).await;
+		match verdict {
+			Verdict::Skipped => assert!(
+				matches!(fetched, Err(moq_net::Error::Stream(moq_net::StreamError::Skip))),
+				"{key}: {fetched:?}"
+			),
+			Verdict::NotFound => not_found(fetched),
+		}
+	}
+}
+
+/// Single-frame untimed groups at `sequences`.
+fn groups(sequences: &[u64]) -> Vec<Entry> {
+	sequences
+		.iter()
+		.map(|sequence| frames(false, *sequence, 0..1))
+		.collect()
+}
+
+/// A hole a version 3 object bounds reads the same from the live feed as from a fill, and from
+/// a fetch: the keys recorded skipped, inline or in a skip-only record, as skipped, and every
+/// other key as not found. That holds inside an object, between two, below the oldest, and past
+/// the newest up to the end.
+#[tokio::test(start_paused = true)]
+async fn v3_holes_read_alike_live_and_historical() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+
+	let (live, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&live, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	// Fed live: a hole spanning two objects, whose skips a record holds, then one inside an
+	// object, whose skip it holds inline.
+	archive.skip_record("t", 0, std::iter::once(3..5).collect()).await;
+	archive
+		.object_v3("t", groups(&[5, 9]), std::iter::once(8..9).collect())
+		.await;
+	let expected = vec![
+		(1, NotFound),
+		(2, NotFound),
+		(3, Skipped),
+		(4, Skipped),
+		(6, NotFound),
+		(7, NotFound),
+		(8, Skipped),
+	];
+	assert_eq!(verdicts(&mut reader, 1, Some(9)).await, expected, "live");
+
+	// Past the newest group up to the end, as the end settles it.
+	archive.skip_record("t", 1, std::iter::once(11..12).collect()).await;
+	archive.end("t", End::Finish(At { group: 13, frame: 0 })).await;
+	archive.complete().await;
+	let tail = vec![(10, NotFound), (11, Skipped), (12, NotFound)];
+	assert_eq!(verdicts(&mut reader, 10, None).await, tail, "live tail");
+
+	// Every key from a fill, as a reader arriving later finds them.
+	let (historical, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&historical, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	assert_eq!(verdicts(&mut reader, 1, Some(9)).await, expected, "historical");
+	assert_eq!(verdicts(&mut reader, 10, None).await, tail, "historical tail");
+	// A fetch of each key ends the same way, from a fresh archive or the one already read.
+	let (fresh, _run) = serve(&archive.store).await;
+	for broadcast in [&fresh, &historical] {
+		fetch_verdicts(broadcast, "t", &expected).await;
+	}
+
+	// Below the oldest object, from its inline runs and the records.
+	let archive = Archive::new();
+	archive.track("oldest", 0, false).await;
+	archive.skip_record("oldest", 0, std::iter::once(0..1).collect()).await;
+	archive
+		.object_v3("oldest", groups(&[4, 5]), std::iter::once(2..3).collect())
+		.await;
+	let (historical, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&historical, "oldest").await;
+	let expected = vec![(0, Skipped), (1, NotFound), (2, Skipped), (3, NotFound)];
+	assert_eq!(verdicts(&mut reader, 0, Some(4)).await, expected);
+	fetch_verdicts(&historical, "oldest", &expected).await;
+}
+
+/// A hole a version 2 object bounds keeps the verdicts it read before version 3, skipped live
+/// and not found from a fill, including the hole between the last version 2 object and the
+/// first version 3 one of a track recorded across the switch.
+#[tokio::test(start_paused = true)]
+async fn holes_a_v2_object_bounds_keep_their_verdicts() {
+	use Verdict::{NotFound, Skipped};
+	for v3_upper in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object("t", 0, groups(&[0])).await;
+
+		let (live, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&live, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		archive.skip_record("t", 0, std::iter::once(2..3).collect()).await;
+		match v3_upper {
+			true => {
+				archive
+					.object_v3("t", groups(&[4]), std::iter::once(1..2).collect())
+					.await
+			}
+			false => archive.object("t", 0, groups(&[2, 4])).await,
+		}
+		let holes: &[u64] = if v3_upper { &[1, 2, 3] } else { &[1, 3] };
+		let verdict = |verdict| holes.iter().map(|key| (*key, verdict)).collect::<Vec<_>>();
+		assert_eq!(verdicts(&mut reader, 1, Some(4)).await, verdict(Skipped), "{v3_upper}");
+
+		let (historical, _run) = serve(&archive.store).await;
+		let mut reader = subscribe(&historical, "t").await;
+		assert_eq!(sequence(&mut reader).await, Some(0));
+		assert_eq!(verdicts(&mut reader, 1, Some(4)).await, verdict(NotFound), "{v3_upper}");
+		fetch_verdicts(&historical, "t", &verdict(NotFound)).await;
+	}
+}
+
+/// A time start exactly at a key a version 3 object records as skipped starts at the group
+/// before it, as one in a hole no record covers does, rather than failing the reader.
+#[tokio::test(start_paused = true)]
+async fn a_time_start_on_a_recorded_skip_starts_before_it() {
+	for recorded in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		let skips = || match recorded {
+			true => std::iter::once(1..2).collect(),
+			false => Vec::new(),
+		};
+		archive.object_v3("t", groups(&[0]), vec![]).await;
+		archive.object_v3("t", groups(&[2]), skips()).await;
+		archive.object_v3("t", groups(&[5]), vec![]).await;
+
+		let (broadcast, _run) = serve(&archive.store).await;
+		// The read of group 0 leaves it cached, so the time start's floor is the time itself.
+		assert_eq!(fetch(&broadcast, "t", 0).await.unwrap(), expected(false, 0, 0..1));
+		let range = track::Range::from(track::Start::Time(1)).with_end(Some(2));
+		assert_eq!(read_range(&broadcast, "t", range).await, [0, 2], "{recorded}");
+	}
+}
+
+/// A fetch past the newest stored group of a finished version 3 track answers from the tail
+/// hole, as the live feed's end does: skipped where a record covers it, otherwise not found.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_past_the_newest_group_of_a_finished_track_reads_its_tail() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.skip_record("t", 0, std::iter::once(2..3).collect()).await;
+	archive.end("t", End::Finish(At { group: 4, frame: 0 })).await;
+	archive.complete().await;
+
+	let tail = [(1, NotFound), (2, Skipped), (3, NotFound)];
+	let (broadcast, _run) = serve(&archive.store).await;
+	fetch_verdicts(&broadcast, "t", &tail).await;
+	let mut reader = subscribe(&broadcast, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(0));
+	assert_eq!(verdicts(&mut reader, 1, None).await, tail);
+}
+
+/// A skip-only record the store lists but fails to serve fails the refresh, so a finished
+/// archive, which never refreshes again, never serves its keys as not found. One retention
+/// deleted after the listing is passed over.
+#[tokio::test(start_paused = true)]
+async fn a_failed_skip_record_read_fails_unless_the_record_is_gone() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0, 4]), vec![]).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	archive.skip_record("t", 1, std::iter::once(2..3).collect()).await;
+	archive.end("t", End::Finish(At { group: 5, frame: 0 })).await;
+	archive.complete().await;
+
+	let mock = archive.store.inner().clone();
+	mock.fail_gets(".skips/");
+	let broadcast = broadcast::Info::new().produce();
+	let opened = Consumer::open(archive.store.clone(), broadcast, Config::default()).await;
+	assert!(opened.is_err(), "the refresh fails");
+	mock.heal_gets();
+
+	// Retention deletes the first record between the listing and its read.
+	let gate = mock.stall_gets(".skips/t/0000000000000000000");
+	let broadcast = broadcast::Info::new().produce();
+	let opening = tokio::spawn(Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default(),
+	));
+	sleep(Duration::from_millis(1)).await;
+	let dir = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let path = crate::path::push(&dir, &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&path).await.unwrap();
+	gate.add_permits(1);
+	let _run = tokio::spawn(opening.await.unwrap().unwrap().run());
+	fetch_verdicts(&broadcast, "t", &[(1, NotFound), (2, Skipped), (3, NotFound)]).await;
+}
+
+/// Once retention prunes objects and skip-only records, a consumer that read them answers as one
+/// opened after, and keeps no skip run of a pruned record.
+#[tokio::test(start_paused = true)]
+async fn pruned_skip_records_read_as_a_reopened_consumer_does() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.object_v3("t", groups(&[3]), vec![]).await;
+	archive.skip_record("t", 1, std::iter::once(6..7).collect()).await;
+	archive.object_v3("t", groups(&[5, 8]), vec![]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	assert!(indexes["t"].lock().unwrap().skips.within(1..2).next().is_some());
+	archive.prune("t", 0).await;
+	archive.prune("t", 3).await;
+	let dir = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let path = crate::path::push(&dir, &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&path).await.unwrap();
+	// A read finding the object gone lists the whole track, and the next refresh its records.
+	not_found(fetch(&broadcast, "t", 3).await);
+	sleep(REFRESH * 2).await;
+	assert!(indexes["t"].lock().unwrap().skips.within(0..5).next().is_none());
+
+	let expected = [(1, NotFound), (2, NotFound), (4, NotFound), (6, Skipped), (7, NotFound)];
+	let (fresh, _run) = serve(&archive.store).await;
+	for broadcast in [&broadcast, &fresh] {
+		fetch_verdicts(broadcast, "t", &expected).await;
+	}
+}
+
+/// A skip-only record written after the live feed or a fill answered its keys as not found
+/// turns them skipped for every later read, as a consumer opened after reads them, including a
+/// reader attached before the record that had yet to reach them.
+#[tokio::test(start_paused = true)]
+async fn a_late_skip_record_supersedes_the_drops_it_covers() {
+	use Verdict::{NotFound, Skipped};
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+
+	let (live, _run) = serve(&archive.store).await;
+	let mut passed = subscribe(&live, "t").await;
+	let mut lagging = subscribe(&live, "t").await;
+	assert_eq!(sequence(&mut passed).await, Some(0));
+	assert_eq!(sequence(&mut lagging).await, Some(0));
+	archive.object_v3("t", groups(&[3]), vec![]).await;
+	assert_eq!(verdicts(&mut passed, 1, Some(3)).await, [(1, NotFound), (2, NotFound)]);
+	// A fill answers a hole below the live feed's start as not found too.
+	archive.object_v3("t", groups(&[6]), vec![]).await;
+	let (historical, _run) = serve(&archive.store).await;
+	let mut filled = subscribe(&historical, "t").await;
+	assert_eq!(sequence(&mut filled).await, Some(0));
+	let mut held = subscribe(&historical, "t").await;
+	assert_eq!(sequence(&mut held).await, Some(0));
+	assert_eq!(
+		verdicts(&mut filled, 1, Some(6)).await,
+		[(1, NotFound), (2, NotFound), (4, NotFound), (5, NotFound)]
+	);
+
+	archive.skip_record("t", 0, vec![1..2, 4..5]).await;
+	sleep(REFRESH * 2).await;
+	let expected = [(1, Skipped), (2, NotFound), (4, Skipped), (5, NotFound)];
+	assert_eq!(verdicts(&mut lagging, 1, Some(6)).await, expected, "live");
+	assert_eq!(verdicts(&mut held, 1, Some(6)).await, expected, "historical");
+	let (fresh, _run) = serve(&archive.store).await;
+	for broadcast in [&live, &historical, &fresh] {
+		fetch_verdicts(broadcast, "t", &expected).await;
+	}
+}
+
+/// A group whose head is gone, continued by a later object, drops only itself: the groups that
+/// object holds whole stay readable.
+#[tokio::test(start_paused = true)]
+async fn a_continued_group_without_its_head_drops_only_itself() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object("t", 0, groups(&[5])).await;
+	archive
+		.object("t", 3, vec![frames(false, 7, 3..4), frames(false, 8, 0..1)])
+		.await;
+	archive.object("t", 0, groups(&[9])).await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mut reader = subscribe(&broadcast, "t").await;
+	assert_eq!(sequence(&mut reader).await, Some(5));
+	assert_eq!(next(&mut reader).await, Some((8, expected(false, 8, 0..1))));
+}
+
+/// Pruning a single object, as the first read to find it gone does, still drops the runs of the
+/// skip-only records retention deleted with it.
+#[tokio::test(start_paused = true)]
+async fn a_single_pruned_object_drops_its_pruned_skip_records() {
+	use Verdict::NotFound;
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.skip_record("t", 1, std::iter::once(6..7).collect()).await;
+	archive.object_v3("t", groups(&[3, 8]), vec![]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (indexes, _run) = open(&archive.store, &broadcast, Config::default()).await;
+	archive.prune("t", 0).await;
+	let dir = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let path = crate::path::push(&dir, &layout::skip_name(0).unwrap()).unwrap();
+	archive.store.inner().delete(&path).await.unwrap();
+	not_found(fetch(&broadcast, "t", 0).await);
+	sleep(REFRESH * 2).await;
+	assert!(indexes["t"].lock().unwrap().skips.within(0..3).next().is_none());
+	fetch_verdicts(&broadcast, "t", &[(1, NotFound)]).await;
+}
+
+/// A finished replay whose newest stored group is dropped, its head pruned or its first frame
+/// off its key, still settles: arrival readers see the end, and fills serve the history below.
+#[tokio::test(start_paused = true)]
+async fn a_finished_replay_settles_past_a_dropped_newest_group() {
+	let archive = Archive::new();
+	for track in ["finished", "unfinished", "offkey"] {
+		archive.track(track, 0, true).await;
+		archive.object(track, 0, vec![frames(true, 0, 0..1)]).await;
+	}
+	archive.object("finished", 2, vec![frames(true, 2, 2..3)]).await;
+	archive.end("finished", End::Finish(At { group: 4, frame: 0 })).await;
+	archive.object("unfinished", 2, vec![frames(true, 2, 2..3)]).await;
+	let mut offkey = frames(true, 2, 0..1);
+	offkey.frames[0].timestamp = Some(3);
+	archive.object("offkey", 0, vec![offkey]).await;
+	archive.end("offkey", End::Finish(At { group: 3, frame: 0 })).await;
+	archive.complete().await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	// The track that stopped without finishing reads as dropped past its newest stored group,
+	// whose head was pruned: a read bounded below that still ends cleanly.
+	for (track, end) in [
+		("finished", Some(Position::group(4))),
+		("unfinished", None),
+		("offkey", Some(Position::group(3))),
+	] {
+		let consumer = broadcast.consume().track(track).unwrap();
+		let subscription = Subscription::default().with_ranges([from(0).with_order(Order::Ascending)]);
+		let mut subscriber = consumer.subscribe(subscription).await.unwrap();
+		let mut arrived = Vec::new();
+		let ended = loop {
+			match timeout(Duration::from_secs(10), subscriber.recv_group())
+				.await
+				.unwrap_or_else(|_| panic!("{track}: the arrivals end"))
+			{
+				Ok(Some(group)) => arrived.push(group.start),
+				Ok(None) => break Ok(()),
+				Err(err) => break Err(err),
+			}
+		};
+		assert_eq!(arrived, [0], "{track}: the history is filled");
+		assert_eq!(ended.is_ok(), end.is_some(), "{track}: {ended:?}");
+		let mut reader = subscribe(&broadcast, track).await;
+		assert_eq!(next(&mut reader).await, Some((0, expected(true, 0, 0..1))), "{track}");
+		match end {
+			Some(end) => {
+				assert!(next(&mut reader).await.is_none(), "{track}");
+				assert_eq!(reader.finished().await.unwrap(), end, "{track}");
+			}
+			None => dropped(&mut reader).await,
+		}
+		assert_eq!(read_range(&broadcast, track, from(0).with_end(2)).await, [0], "{track}");
+		assert_eq!(
+			fetch(&broadcast, track, 0).await.unwrap(),
+			expected(true, 0, 0..1),
+			"{track}"
+		);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_racing_refresh_keeps_following() {
+	for started in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		if started {
+			archive.object_v3("t", groups(&[0]), vec![]).await;
+		}
+		let broadcast = broadcast::Info::new().produce();
+		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+			.await
+			.unwrap();
+		archive.object_v3("t", groups(&[1]), vec![]).await;
+		let gate = archive.store.inner().stall_gets("rec/t/");
+		let mut pending = Box::pin(refresh(
+			consumer.shared.clone(),
+			consumer.snapshots(),
+			HashSet::new(),
+			false,
+		));
+		assert!(futures::poll!(&mut pending).is_pending());
+		archive.prune("t", 1).await;
+		gate.add_permits(4);
+		consumer.apply(pending.await.unwrap()).unwrap();
+		archive.object_v3("t", groups(&[2]), vec![]).await;
+		archive.end("t", End::Finish(At { group: 3, frame: 0 })).await;
+		archive.complete().await;
+		let next = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+			.await
+			.unwrap();
+		consumer.apply(next).unwrap();
+		assert_eq!(consumer.tracks["t"].index.lock().unwrap().newest().unwrap().0, (2, 0));
+		let _run = tokio::spawn(consumer.run());
+		assert_eq!(fetch(&broadcast, "t", 2).await.unwrap(), expected(false, 2, 0..1));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_deletes_fail_until_confirmation_catches_up() {
+	for deny in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object_v3("t", groups(&[0]), vec![]).await;
+		archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+		let mock = archive.store.inner();
+		if deny {
+			mock.deny_missing();
+		}
+		let dir = archive.dir("t");
+		let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+		let index = Mutex::new(Index::new(dir.clone(), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+		index::refresh(mock, &index, false).await.unwrap();
+		mock.snapshot().await;
+		archive.prune("t", 0).await;
+		mock.delete(&crate::path::push(&dir, layout::TRACK_INFO).unwrap())
+			.await
+			.unwrap();
+		mock.delete(&crate::path::push(&skips, &layout::skip_name(0).unwrap()).unwrap())
+			.await
+			.unwrap();
+		assert!(
+			mock.list_with_delimiter(Some(archive.store.prefix()))
+				.await
+				.unwrap()
+				.common_prefixes
+				.contains(&dir)
+		);
+		assert!(index::info(mock, &dir, false).await.is_err());
+		assert!(index::refresh_skips(mock, &index).await.is_err());
+		assert!(!index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert_eq!(index.lock().unwrap().len(), 1);
+		mock.catch_up();
+		assert!(index::info(mock, &dir, false).await.unwrap().is_none());
+		assert!(index::refresh_skips(mock, &index).await.unwrap().is_empty());
+		assert!(index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert_eq!(index.lock().unwrap().len(), 0);
+		mock.take();
+		mock.fail_delimiter();
+		let broadcast = broadcast::Info::new().produce();
+		assert!(
+			Consumer::open(archive.store.clone(), broadcast, Config::default())
+				.await
+				.is_err()
+		);
+		assert!(mock.take().contains(&Op::Delimiter("rec".into())));
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_relist_still_expires_skip_records() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for seq in [0, 2] {
+		archive.object_v3("t", groups(&[seq]), vec![]).await;
+	}
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	let mock = archive.store.inner();
+	let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
+	let index = Mutex::new(Index::new(archive.dir("t"), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+	index::refresh(mock, &index, false).await.unwrap();
+	index::refresh_skips(mock, &index).await.unwrap();
+	archive.prune("t", 2).await;
+	mock.delete(&crate::path::push(&skips, &layout::skip_name(0).unwrap()).unwrap())
+		.await
+		.unwrap();
+	mock.stall_offset(crate::path::push(&archive.dir("t"), layout::TRACK_INFO).unwrap());
+	assert!(index::pruned(mock, &index, (2, 0)).now_or_never().is_none());
+	assert_eq!(index.lock().unwrap().len(), 1);
+	index::refresh_skips(mock, &index).await.unwrap();
+	assert!(index.lock().unwrap().skips.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_replay_reselects_the_newest_survivor() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for i in [3, 8] {
+		archive.object_v3("t", groups(&[i]), vec![]).await;
+	}
+	archive.complete().await;
+	clock.advance(2 * HOUR).unwrap();
+	let gate = archive.store.inner().stall_gets("0000000000000000008-");
+	let broadcast = broadcast::Info::new().produce();
+	let mut open = Box::pin(Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	));
+	assert!(futures::poll!(&mut open).is_pending());
+	archive.prune("t", 8).await;
+	gate.add_permits(1);
+	let _run = tokio::spawn(open.await.unwrap().run());
+	assert_eq!(fetch(&broadcast, "t", 3).await.unwrap(), expected(false, 3, 0..1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_a_continuation_aborts_only_that_group() {
+	for more in [false, true] {
+		let archive = Archive::new();
+		archive.track("t", 0, false).await;
+		archive.object("t", 0, groups(&[0])).await;
+		let broadcast = broadcast::Info::new().produce();
+		let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+			.await
+			.unwrap();
+		let mut reader = subscribe(&broadcast, "t").await;
+		let mut group = reader.next_group().await.unwrap().unwrap();
+		assert!(group.read_frame().await.unwrap().is_some());
+		archive.object("t", 1, vec![frames(false, 0, 1..2)]).await;
+		if more {
+			archive.object("t", 2, vec![frames(false, 0, 2..3)]).await;
+		}
+		archive.object("t", 0, groups(&[1])).await;
+		archive.complete().await;
+		let key = layout::Start { group: 0, frame: 1 }.name().unwrap();
+		let gate = archive.store.inner().stall_gets(&key);
+		let mut pending = Box::pin(refresh(
+			consumer.shared.clone(),
+			consumer.snapshots(),
+			HashSet::new(),
+			false,
+		));
+		assert!(futures::poll!(&mut pending).is_pending());
+		archive.store.inner().delete(&archive.dir("t").join(key)).await.unwrap();
+		gate.add_permits(1);
+		consumer.apply(pending.await.unwrap()).unwrap();
+		let _run = tokio::spawn(consumer.run());
+		assert!(group.read_frame().await.is_err());
+		assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), expected(false, 1, 0..1));
+		not_found(fetch(&broadcast, "t", 0).await);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fill_can_confirm_a_missing_continuation_before_the_live_cursor() {
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for sequence in [0, 1] {
+		archive.object("t", 0, groups(&[sequence])).await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let mut consumer = Consumer::open(archive.store.clone(), broadcast.clone(), Config::default())
+		.await
+		.unwrap();
+	let track = broadcast.consume().track("t").unwrap();
+	let mut reader = track
+		.subscribe(Subscription::default().with_ranges([from(1).with_order(Order::Ascending)]))
+		.await
+		.unwrap()
+		.ordered();
+	let mut group = reader.next_group().await.unwrap().unwrap();
+	assert!(group.read_frame().await.unwrap().is_some());
+	let index = &consumer.tracks["t"].index;
+	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
+	archive.prune("t", 0).await;
+	// A fill's reconciliation sees the new continuation without advancing the feed.
+	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
+	let path = index.lock().unwrap().newest().unwrap().1;
+	archive.store.inner().delete(&path).await.unwrap();
+	assert!(index::pruned(archive.store.inner(), index, (1, 1)).await.unwrap());
+	archive.complete().await;
+	let last = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+		.await
+		.unwrap();
+	consumer.apply(last).unwrap();
+	assert!(group.read_frame().await.is_err());
+}
+
+#[test]
+fn retention_preserves_unwind_safety() {
+	fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+	check::<Config>();
+	check::<broadcast::Producer>();
+	check::<track::Requests>();
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_on_finished_history() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("catalog", 0, false).await;
+	archive.object("catalog", 0, groups(&[1])).await;
+	archive.track("video", 0, true).await;
+	for hour in 0..36 {
+		clock.advance(HOUR).unwrap();
+		archive.object("video", 0, vec![timed(hour, 0..2)]).await;
+	}
+	archive
+		.end(
+			"video",
+			End::Finish(At {
+				group: 36_000,
+				frame: 0,
+			}),
+		)
+		.await;
+	archive.complete().await;
+	archive.store.inner().unordered();
+
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_retention(24 * HOUR);
+	let (_indexes, _run) = open(&archive.store, &broadcast, config).await;
+	let mut viewer = subscribe(&broadcast, "video").await;
+	let mut playing = group(&mut viewer).await.unwrap();
+	assert_eq!(playing.start, 12_000);
+	let mut warm = subscribe(&broadcast, "video").await;
+	for hour in 12..=16 {
+		assert_eq!(sequence(&mut warm).await, Some(hour * 1000));
+	}
+	drop(warm);
+	clock.step_wall(clock.wall() + 4 * HOUR);
+	not_found(fetch(&broadcast, "video", 12_000).await);
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "12000/0");
+	not_found(fetch(&broadcast, "video", 13_000).await);
+	assert_eq!(sequence(&mut viewer).await, Some(16_000));
+	let mut rewind = subscribe(&broadcast, "video").await;
+	assert_eq!(sequence(&mut rewind).await, Some(16_000));
+	assert_eq!(
+		read_range(&broadcast, "video", from(12_000).with_end(15_999)).await,
+		Vec::<u64>::new()
+	);
+	clock.advance(24 * HOUR).unwrap();
+	assert_eq!(fetch(&broadcast, "catalog", 1).await.unwrap(), ["1/0"]);
+	assert_eq!(sequence(&mut rewind).await, Some(35_000));
+	assert_eq!(sequence(&mut rewind).await, None);
+	assert_eq!(rewind.finished().await.unwrap(), Position::group(36_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_follows_new_media_on_the_same_track() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object_v3("t", groups(&[0]), vec![]).await;
+	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
+	clock.advance(36 * HOUR).unwrap();
+	let broadcast = broadcast::Info::new().produce();
+	let consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(24 * HOUR),
+	)
+	.await
+	.unwrap();
+	let mut run = Box::pin(consumer.run());
+	assert!(futures::poll!(&mut run).is_pending());
+	let _run = tokio::spawn(run);
+	let mut viewer = subscribe(&broadcast, "t").await;
+	let mut playing = group(&mut viewer).await.unwrap();
+	assert_eq!(playing.start, 0);
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "0/0");
+	archive
+		.store_object("t", 1, vec![frames(false, 0, 1..2)], Some(vec![]))
+		.await;
+	archive.object_v3("t", groups(&[2]), vec![]).await;
+	clock.advance(REFRESH).unwrap();
+	assert_eq!(sequence(&mut viewer).await, Some(2));
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "0/1");
+	assert!(playing.read_frame().await.unwrap().is_none());
+	not_found(fetch(&broadcast, "t", 0).await);
+	fetch_verdicts(&broadcast, "t", &[(1, Verdict::Skipped)]).await;
+	archive.object_v3("t", groups(&[3]), vec![]).await;
+	clock.advance(REFRESH).unwrap();
+	assert_eq!(sequence(&mut viewer).await, Some(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_only_keeps_the_split_newest_group_from_an_old_object() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object("t", 0, groups(&[0, 1])).await;
+	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
+	archive.complete().await;
+	let broadcast = broadcast::Info::new().produce();
+	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_retention(HOUR)).await;
+	assert_eq!(fetch(&broadcast, "t", 0).await.unwrap(), ["0/0"]);
+	clock.advance(HOUR).unwrap();
+	not_found(fetch(&broadcast, "t", 0).await);
+	assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), ["1/0", "1/1"]);
+	assert_eq!(read_range(&broadcast, "t", from(0).with_end(1)).await, [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_expires_a_pending_get() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for i in [0, 1] {
+		archive.object("t", 0, groups(&[i])).await;
+	}
+	archive.complete().await;
+	let broadcast = broadcast::Info::new().produce();
+	let consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	let mock = archive.store.inner();
+	let gate = mock.stall_gets("rec/t/");
+	let mut run = std::pin::pin!(consumer.run());
+	let mut read = std::pin::pin!(fetch(&broadcast, "t", 0));
+	assert!(futures::poll!(&mut read).is_pending());
+	assert!(futures::poll!(&mut run).is_pending());
+	assert!(mock.gets().last().unwrap().contains("0000000000000000000-"));
+	clock.step_wall(clock.wall() + HOUR);
+	gate.add_permits(1);
+	assert!(futures::poll!(&mut run).is_pending());
+	not_found(read.await);
+	assert_eq!(fetch(&broadcast, "t", 1).await.unwrap(), ["1/0"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_uses_a_recorders_refreshed_timestamp() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	archive.object("t", 0, groups(&[0])).await;
+	let broadcast = broadcast::Info::new().produce();
+	let mut consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	clock.advance(2 * HOUR).unwrap();
+	archive.object("t", 0, groups(&[0])).await;
+	archive.object("t", 0, groups(&[1])).await;
+	archive.complete().await;
+	let update = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), true)
+		.await
+		.unwrap();
+	consumer.apply(update).unwrap();
+	let _run = tokio::spawn(consumer.run());
+	assert_eq!(fetch(&broadcast, "t", 0).await.unwrap(), ["0/0"]);
+	clock.advance(HOUR).unwrap();
+	not_found(fetch(&broadcast, "t", 0).await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_expires_the_head_during_a_time_seek() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, true).await;
+	archive.object("t", 0, vec![timed(1, 0..1)]).await;
+	clock.advance(HOUR / 2).unwrap();
+	for i in [1, 2] {
+		archive.object("t", i, vec![timed(1, i..i + 1)]).await;
+	}
+	archive.object("t", 0, vec![timed(2, 0..1)]).await;
+	archive.complete().await;
+	let broadcast = broadcast::Info::new().produce();
+	let consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	let mock = archive.store.inner();
+	let key = layout::Start { group: 1000, frame: 1 }.name().unwrap();
+	let gate = mock.stall_gets(&key);
+	let mut run = Box::pin(consumer.run());
+	let mut read = std::pin::pin!(read_range(&broadcast, "t", from(1500).with_end(2000)));
+	assert!(futures::poll!(&mut read).is_pending());
+	assert!(futures::poll!(&mut run).is_pending());
+	assert!(mock.gets().last().unwrap().ends_with(&key));
+	clock.step_wall(clock.wall() + HOUR / 2);
+	gate.add_permits(1);
+	let _run = tokio::spawn(run);
+	assert_eq!(read.await, [2000]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rolling_retention_replays_continuations_already_indexed_by_a_fill() {
+	let _clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let archive = Archive::new();
+	archive.track("t", 0, false).await;
+	for sequence in [0, 1] {
+		archive.object("t", 0, groups(&[sequence])).await;
+	}
+	let broadcast = broadcast::Info::new().produce();
+	let mut consumer = Consumer::open(
+		archive.store.clone(),
+		broadcast.clone(),
+		Config::default().with_retention(HOUR),
+	)
+	.await
+	.unwrap();
+	let mut playing = broadcast
+		.consume()
+		.track("t")
+		.unwrap()
+		.fetch_group(1, None)
+		.await
+		.unwrap();
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "1/0");
+	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
+	for sequence in [2, 3] {
+		archive.object("t", 0, groups(&[sequence])).await;
+	}
+	archive.prune("t", 0).await;
+	let index = &consumer.tracks["t"].index;
+	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
+	let update = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+		.await
+		.unwrap();
+	consumer.apply(update).unwrap();
+	assert_eq!(playing.read_frame().await.unwrap().unwrap().payload, "1/1");
+	assert!(playing.read_frame().await.unwrap().is_none());
 }

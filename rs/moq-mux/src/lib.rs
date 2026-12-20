@@ -41,15 +41,16 @@
 //! The `poll_*` methods are always available. Enable the `async` feature for their generated
 //! async wrappers and the async constructors with no poll of their own; it is off by default.
 
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 mod allocation;
 pub mod catalog;
 mod clock;
 pub mod codec;
 pub mod container;
 mod error;
+pub mod estimate;
 pub mod follow;
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 pub mod import;
 mod ingest;

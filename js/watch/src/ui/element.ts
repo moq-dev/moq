@@ -18,6 +18,7 @@ import { offlineIndicator } from "./components/offline-indicator.ts";
 import { refusedIndicator } from "./components/refused-indicator.ts";
 import { settingsPanel } from "./components/settings-panel.ts";
 import { unsupportedIndicator } from "./components/unsupported-indicator.ts";
+import { observeIndicators } from "./indicators.ts";
 import type { Tab, UiState } from "./state.ts";
 import styles from "./styles/index.css?inline";
 
@@ -83,6 +84,7 @@ export default class MoqWatchUi extends HTMLElement {
 		if (!watch) return;
 
 		const state: UiState = {
+			indicators: observeIndicators(effect, watch),
 			chrome: new Signal(true),
 			panel: new Signal(false),
 			tab: new Signal<Tab>("quality"),
@@ -97,10 +99,10 @@ export default class MoqWatchUi extends HTMLElement {
 		const center = DOM.create("div", { className: "center" });
 		center.append(
 			centerPlay(effect, watch),
-			bufferingIndicator(effect, watch),
-			offlineIndicator(effect, watch),
-			refusedIndicator(effect, watch),
-			unsupportedIndicator(effect, watch),
+			bufferingIndicator(effect, state.indicators),
+			offlineIndicator(effect, state.indicators),
+			refusedIndicator(effect, state.indicators),
+			unsupportedIndicator(effect, state.indicators),
 			hiddenIndicator(effect, watch),
 		);
 

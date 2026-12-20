@@ -24,7 +24,13 @@ const RECORDING_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(
 
 /// An AVC rendition that declares a reorder depth of two.
 fn declared_avc() -> Live {
-	Live::new(".avc1", |catalog, name| {
+	pyramid_avc(Some(2))
+}
+
+/// An AVC rendition whose SPS declares a reorder depth of two at 25 fps, with the catalog
+/// `reorder` given.
+fn pyramid_avc(reorder: Option<u8>) -> Live {
+	Live::new(".avc1", move |catalog, name| {
 		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
 			profile: 100,
 			constraints: 0,
@@ -33,7 +39,7 @@ fn declared_avc() -> Live {
 		});
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
-		config.reorder = Some(2);
+		config.reorder = reorder;
 		config.container = hang::catalog::Container::Legacy;
 		config.description = Some(
 			crate::codec::h264::build_avcc(
@@ -79,7 +85,7 @@ async fn a_declared_depth_bounds_malformed_video_by_count_and_payload() {
 					}
 					assert!(export.held() <= 2, "a depth-two clock");
 				}
-				assert!(refused, "backwards={backwards} count={count} size={size}");
+				assert_eq!(refused, backwards, "count={count} size={size}");
 				assert!(export.held() <= 2 && export.buffered() <= 4);
 			}
 		}
@@ -97,7 +103,7 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 		catalog.modify(None).unwrap().audio.renditions.insert(name, config);
 	});
 	for start in [0, 400_000] {
-		for (index, offset) in [0, 160_000, 80_000, 40_000, 120_000].into_iter().enumerate() {
+		for (index, offset) in [0, 160_000, 80_000, 40_000, 120_000, 120_000].into_iter().enumerate() {
 			let payload = if index == 0 {
 				&b"\x00\x00\x00\x01\x65"[..]
 			} else {
@@ -136,7 +142,66 @@ async fn declared_reorder_starts_before_zero_and_resets_each_group() {
 			}
 		}
 	}
-	assert_eq!(timestamps, [0, 160, 80, 0, 40, 120, 400, 560, 480, 400, 440, 520]);
+	assert_eq!(
+		timestamps,
+		[0, 160, 80, 0, 40, 120, 120, 400, 560, 480, 400, 440, 520, 520]
+	);
+}
+
+/// A rendition whose catalog declares no reorder, presenting from PTS zero, decodes its leading
+/// frames the SPS's reorder delay before zero, so audio at zero orders after them rather than
+/// between frames bunched at zero.
+#[tokio::test(start_paused = true)]
+async fn inferred_reorder_starts_before_zero() {
+	let mut live = pyramid_avc(None);
+	let mut audio = add_aac(&mut live);
+	for (index, timestamp) in [0, 160, 80, 40, 120].into_iter().enumerate() {
+		live.track.write(video_frame(timestamp * 1_000, index == 0)).unwrap();
+	}
+	for timestamp in [0, 40_000] {
+		audio.write(raw_frame(timestamp, b"audio", true)).unwrap();
+	}
+	live.track.finish_in_place().unwrap();
+	let _finished = audio.finish().unwrap();
+	live.catalog.finish().unwrap();
+	let mut export = super::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(
+			crate::container::Delay::default()
+				.with_min(std::time::Duration::from_secs(5))
+				.with_max(std::time::Duration::from_secs(5)),
+		)
+		.with_fragment_duration(std::time::Duration::ZERO)
+		.with_replay();
+	export.next().await.unwrap().unwrap();
+	let mut blocks = Vec::new();
+	while let Some(chunk) = export.next().await.unwrap() {
+		let mut cursor = Cursor::new(chunk);
+		let mut base = 0;
+		for tag in WebmIterator::new(&mut cursor, &[]) {
+			match tag.unwrap() {
+				MatroskaSpec::Timestamp(timestamp) => base = timestamp as i64,
+				MatroskaSpec::SimpleBlock(bytes) => {
+					let block = SimpleBlock::try_from(bytes.as_slice()).unwrap();
+					let kind = if block.raw_frame_data() == b"audio" { 'a' } else { 'v' };
+					blocks.push((kind, base + i64::from(block.timestamp)));
+				}
+				_ => {}
+			}
+		}
+	}
+	// The SPS's depth of two at 40 ms: the video decodes at -80, -40, 0, 40 and 80 ms.
+	assert_eq!(
+		blocks,
+		[
+			('v', 0),
+			('v', 160),
+			('v', 80),
+			('a', 0),
+			('v', 40),
+			('a', 40),
+			('v', 120),
+		]
+	);
 }
 
 #[tokio::test(start_paused = true)]

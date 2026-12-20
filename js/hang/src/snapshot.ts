@@ -50,16 +50,16 @@ export const measurementSchema = measurement(u53Schema);
 export const durationMeasurementSchema = measurement(millisSchema);
 
 /**
- * A report's per-rendition map, keyed by the catalog's rendition IDs: any string, `__proto__`
- * included, with every entry parsed by `schema`. Unlike a catalog map, an entry carries no
- * `version`, so none is skipped. Mirrors the Rust `BTreeMap<String, Rendition>`.
+ * A map keyed by IDs naming `kind` entries (a report's catalog rendition IDs, or a composition's
+ * source IDs): any string, `__proto__` included, with every entry parsed by `schema`. Unlike a
+ * catalog map, an entry carries no `version`, so none is skipped. Mirrors a Rust
+ * `BTreeMap<String, T>`.
  */
-export function renditionsSchema<T extends z.ZodMiniType>(schema: T) {
+export function idMapSchema<T extends z.ZodMiniType, I = unknown>(kind: string, schema: T) {
 	return z.pipe(
 		// Not `z.record`, which would drop an ID like `__proto__` that JSON.parse keeps as its own.
-		z.custom<Record<string, unknown>>(
-			(value) => typeof value === "object" && value !== null && !Array.isArray(value),
-		),
+		// `I` types what a writer passes, independent of what parses out.
+		z.custom<Record<string, I>>((value) => typeof value === "object" && value !== null && !Array.isArray(value)),
 		z.transform((raw, ctx) => {
 			const kept: [string, z.infer<T>][] = [];
 			for (const [id, value] of Object.entries(raw)) {
@@ -68,7 +68,7 @@ export function renditionsSchema<T extends z.ZodMiniType>(schema: T) {
 				else
 					ctx.issues.push({
 						code: "custom",
-						message: `malformed rendition ${id}: ${result.error.message}`,
+						message: `malformed ${kind} ${id}: ${result.error.message}`,
 						input: value,
 					});
 			}

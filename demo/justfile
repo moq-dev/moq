@@ -1,4 +1,5 @@
 set fallback
+set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Run the web demo (default).
 #
@@ -13,3 +14,537 @@ default:
 [private]
 wait url="http://localhost:4443/certificate.sha256":
     ../sh/demo/wait.sh "$@"
+
+# Run the GB demo: relay + emulator publisher + web viewer.
+[working-directory("boy")]
+boy-default:
+    uv run --no-project python ../../sh/js/install.py update
+
+    bun run concurrently --kill-others --prefix-colors auto \
+        "just relay" \
+        "just wait && just boy-b2s" \
+        "just wait && just boy-dangan" \
+        "just wait && just boy-web"
+
+# Download the given ROM from our R2 bucket.
+[positional-arguments]
+[working-directory("boy")]
+boy-download rom:
+    @../../sh/demo/download.sh "https://rom.moq.dev/$1" "rom/$1"
+
+# Big2Small (puzzle): https://mdsteele.itch.io/big2small
+[working-directory("boy")]
+boy-b2s:
+    just boy-download big2small.gb
+    just boy-start rom/big2small.gb
+
+# Dangan GB2 (bullet hell): https://snorpung.itch.io/dangan-gb2
+[working-directory("boy")]
+boy-dangan:
+    just boy-download DanganGB2.gbc
+    just boy-start rom/DanganGB2.gbc
+
+# Opossum Country (horror): https://benjelter.itch.io/opossum-country
+[working-directory("boy")]
+boy-opossum:
+    just boy-download OpossumCountry.gbc
+    just boy-start rom/OpossumCountry.gbc
+
+# Swordbird Song - Iron Owl Tower
+[working-directory("boy")]
+boy-songbird:
+    just boy-download Swordbird.gb
+    just boy-start rom/Swordbird.gb
+
+# RunieStory
+[working-directory("boy")]
+boy-runiestory:
+    just boy-download RunieStory.gb
+    just boy-start rom/RunieStory.gb
+
+# GB Run (racing): https://biscuitlocker.itch.io/gb-run
+[working-directory("boy")]
+boy-gb-run:
+    just boy-download gb-run.gbc
+    just boy-start rom/gb-run.gbc
+
+# Start a Game Boy emulator publisher.
+[working-directory("boy")]
+boy-start rom url='http://localhost:4443':
+    cargo run --bin moq-boy --features openh264 -- --connect "{{ url }}" --rom "{{ rom }}" --location localhost
+
+# Host the web server
+[working-directory("boy")]
+boy-web url='http://localhost:4443':
+    VITE_RELAY_URL="{{ url }}" bun --bun vite --open
+
+# Deploy the rom.moq.dev worker
+[working-directory("boy")]
+boy-deploy:
+    uv run --no-project python ../../sh/js/install.py update
+    bun wrangler deploy
+
+# Upload a single ROM to R2
+[working-directory("boy")]
+boy-upload file:
+    uv run --no-project python ../../sh/js/install.py update
+    bun wrangler r2 object put "rom-moq-dev/{{ file }}" --file "rom/{{ file }}" --remote
+
+# Sync all ROMs to R2
+[positional-arguments]
+[working-directory("boy")]
+boy-sync dir="rom":
+    ../../sh/demo/sync.sh rom-moq-dev "$@"
+
+# List files in the R2 bucket
+[working-directory("boy")]
+boy-list:
+    uv run --no-project python ../../sh/js/install.py update
+    bun wrangler r2 object list "rom-moq-dev"
+
+carla_dev := "uv run --project ../../.. --isolated --only-group dev"
+
+# Run a local relay, both trucks, and the web player.
+[working-directory("carla")]
+carla-default:
+    uv run --no-project python ../../sh/js/install.py update
+    bun run concurrently --kill-others --names relay,trucks,web --prefix-colors auto \
+        "just relay" \
+        "just wait && just carla-wait-port 127.0.0.1 2000 && just carla-worker" \
+        "just wait && just carla-web"
+
+# relay from MOQ_URL itself, so a production token never reaches argv.
+[working-directory("carla")]
+carla-worker *ARGS:
+    @sim/python.sh -m moq_carla_sim.main {{ ARGS }}
+
+# Run the web player against a relay.
+[working-directory("carla")]
+carla-web url='http://localhost:4443':
+    cd web && VITE_RELAY_URL="{{ url }}" bun --bun vite --open
+
+# Build the worker's virtualenv, with moq's Python bindings from this checkout.
+[working-directory("carla")]
+carla-venv:
+    sim/venv.sh
+
+# Run the CARLA simulator on the local NVIDIA GPU, in podman.
+[working-directory("carla")]
+carla-server:
+    sim/server.sh
+
+# Generate the rootless NVIDIA CDI device the simulator runs with.
+[working-directory("carla")]
+carla-cdi:
+    sim/cdi.sh
+
+# Disable rendering on a simulator no worker owns, so an idle simulator stays idle.
+[working-directory("carla")]
+carla-park *ARGS:
+    @sim/python.sh -m moq_carla_sim.park {{ ARGS }}
+
+# Measure camera capture capacity on a separate, idle simulator.
+[working-directory("carla")]
+carla-benchmark *ARGS:
+    @sim/python.sh -m moq_carla_sim.benchmark {{ ARGS }}
+
+# Bake the running town's road network into the player's map; commit the result.
+[working-directory("carla")]
+carla-map *ARGS:
+    @sim/python.sh -m moq_carla_sim.roadmap --out web/src/maps {{ ARGS }}
+
+# Install the simulator and worker as rootless systemd user units.
+[working-directory("carla")]
+carla-service-install:
+    sim/systemd/install-user-service.sh
+
+# Start the units now and at login (at boot with `loginctl enable-linger`).
+[working-directory("carla")]
+carla-service-enable:
+    systemctl --user enable --now carla-worker.service
+
+# Stop the units and remove them from startup.
+[working-directory("carla")]
+carla-service-disable:
+    systemctl --user disable --now carla-worker.service carla-sim.service
+
+# Show the units' status.
+[working-directory("carla")]
+carla-service-status:
+    systemctl --user status carla-worker.service carla-sim.service
+
+# Follow the units' logs.
+[working-directory("carla")]
+carla-service-logs:
+    journalctl --user -u carla-worker.service -u carla-sim.service -f
+
+# Check the CARLA simulator and its service scripts.
+carla-check:
+    cd carla/sim && {{ carla_dev }} --locked pyright
+    cd carla/sim && {{ carla_dev }} --locked pytest -q
+    carla/sim/python.test.sh
+    carla/sim/server.test.sh
+    carla/sim/systemd/install-user-service.test.sh
+    carla/bridge/gpu.test.sh
+
+# Check the native bridge separately from the simulator.
+[working-directory("carla")]
+carla-bridge-check:
+    cd bridge && cargo fmt --check
+    cd bridge && CARGO_BUILD_WARNINGS=deny RUSTC_WORKSPACE_WRAPPER={{ quote(require("clippy-driver")) }} bash ../../../sh/local.sh cargo test --locked
+    cd bridge && [ -z "${CI_STRICT:-}" ] || RUSTDOCFLAGS="-D warnings" bash ../../../sh/local.sh cargo doc --locked --no-deps
+
+# Format the bridge and apply its lint fixes.
+[working-directory("carla")]
+carla-bridge-fix:
+    cd bridge && bash ../../../sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets
+    cd bridge && cargo fmt
+
+# Run the GPU bridge end to end on this host's NVIDIA GPU.
+[working-directory("carla")]
+carla-bridge-gpu:
+    cd bridge && ./gpu.sh cargo test --locked --test gpu -- --ignored
+
+# because the user units gate on this at boot and nc is not in the devshell.
+[private]
+[working-directory("carla")]
+carla-wait-port host port tries="60":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for _ in $(seq 1 {{ tries }}); do
+        if (exec 3<>/dev/tcp/{{ host }}/{{ port }}) 2>/dev/null; then
+            exit 0
+        fi
+        sleep 0.5
+    done
+    echo "timed out waiting for {{ host }}:{{ port }}" >&2
+    exit 1
+
+# Initialize the bucket (this is mine; make your own)
+[working-directory("pub")]
+pub-init:
+    bun install
+    bun wrangler r2 bucket create video-moq-dev
+
+# Deploy the worker
+[working-directory("pub")]
+pub-deploy:
+    bun install
+    bun wrangler deploy
+
+# Upload a single file to R2. Fragment videos first, e.g. `ffmpeg -i input.mp4 -c copy -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 output.mp4`.
+[working-directory("pub")]
+pub-upload file:
+    bun install
+    bun wrangler r2 object put "video-moq-dev/{{ file }}" --file "media/{{ file }}" --remote
+
+# Sync all files in a local directory to R2
+[positional-arguments]
+[working-directory("pub")]
+pub-sync dir="media":
+    ../../sh/demo/sync.sh video-moq-dev "$@"
+
+# List files in the bucket
+[working-directory("pub")]
+pub-list:
+    bun install
+    bun wrangler r2 object list "video-moq-dev"
+
+# Publish Big Buck Bunny to a relay server.
+[positional-arguments]
+[working-directory("pub")]
+pub-bbb url='http://localhost:4443' *args:
+    just pub-download bbb
+    just pub-download bbb-sd
+    cargo build --bin moq
+    ffmpeg -hide_banner -loglevel warning -copyts \
+        -stream_loop -1 -re -i media/bbb.mp4 \
+        -stream_loop -1 -re -i media/bbb-sd.mp4 \
+        -map 0 -map 1:v -c copy -f mpegts -pes_payload_size 0 -muxdelay 0 - \
+        | cargo run --bin moq -- "${@:2}" --connect "{{ url }}" --broadcast bbb.hang import ts
+
+# Retime the source's repeated timestamps in place, before encoding the SD rendition from it.
+[working-directory("pub")]
+pub-retime-bbb:
+    just pub-download bbb
+    python3 bbb.py retime
+
+# Encode the video-only SD rendition, preserving source timestamps and loop duration.
+[working-directory("pub")]
+pub-encode-bbb-sd:
+    just pub-download bbb
+    python3 bbb.py encode
+
+# Verify the hosted renditions' strictly increasing timestamps, frames, keyframes, and three complete loops.
+[working-directory("pub")]
+pub-check-bbb:
+    just pub-download bbb
+    just pub-download bbb-sd
+    python3 bbb.py check
+
+# Publish Tears of Steel to a relay server.
+[positional-arguments]
+[working-directory("pub")]
+pub-tos url='http://localhost:4443' *args:
+    just pub-download tos
+    just pub-ts tos "$@"
+
+# Publish a video using ffmpeg (CMAF / fMP4) to a relay server.
+[positional-arguments]
+[working-directory("pub")]
+pub-cmaf name url='http://localhost:4443' *args:
+    cargo build --bin moq
+    just pub-ffmpeg-cmaf "media/{{ name }}.mp4" | cargo run --bin moq -- "${@:3}" --connect "{{ url }}" --broadcast "{{ name }}.hang" import fmp4
+
+# cea608 text track, which moq-watch shows when its `captions` attribute names that track.
+[positional-arguments]
+[working-directory("pub")]
+pub-cc608-pub url='http://localhost:4443' *args:
+    [ -f media/cc608-avc1.mp4 ] || just pub-cc608
+    cargo build --bin moq
+    just pub-ffmpeg-cmaf media/cc608-avc1.mp4 | cargo run --bin moq -- "${@:2}" --connect "$1" --broadcast cc608.hang import fmp4
+
+# Publish a test picture, two audio tracks, and WebVTT captions over fMP4 (requires GPAC).
+[positional-arguments]
+[working-directory("pub")]
+pub-audio-languages url='http://localhost:4443' *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    cargo build --bin moq
+
+    ffmpeg -hide_banner -loglevel error -nostdin \
+        -f lavfi -i testsrc2=size=640x360:rate=30 \
+        -f lavfi -i sine=frequency=440:sample_rate=48000 \
+        -f lavfi -i sine=frequency=660:sample_rate=48000 \
+        -map 0:v:0 -map 1:a:0 -map 2:a:0 -t 12 \
+        -c:v libx264 -preset ultrafast -g 30 -c:a aac -b:a 64k \
+        -metadata:s:a:0 language=eng -metadata:s:a:1 language=spa "$work/av.mp4"
+    cat > "$work/subs.vtt" <<'EOF'
+    WEBVTT
+
+    00:00:01.000 --> 00:00:04.000
+    Audio track 1 has a 440 Hz tone.
+
+    00:00:06.000 --> 00:00:09.000
+    Audio track 2 has a 660 Hz tone.
+    EOF
+
+    # :alltk keeps the second audio track, which ffmpeg marks disabled in MP4.
+    gpac -i "$work/av.mp4:alltk" -i "$work/subs.vtt:#Language=en" \
+        reframer:rt=on -o stdout:ext=mp4:frag:cmaf=cmf2:cdur=1 \
+        | cargo run --bin moq -- "${@:2}" --connect "$1" --broadcast audio-languages.hang import fmp4
+
+# Publish a video using ffmpeg (MPEG-TS) to a relay server.
+[positional-arguments]
+[working-directory("pub")]
+pub-ts name url='http://localhost:4443' *args:
+    cargo build --bin moq
+    just pub-ffmpeg-ts "media/{{ name }}.mp4" | cargo run --bin moq -- "${@:3}" --connect "{{ url }}" --broadcast "{{ name }}.hang" import ts
+
+# Generate and ingest an HLS stream from a video file.
+[positional-arguments]
+[working-directory("pub")]
+pub-hls name relay="http://localhost:4443":
+    just pub-download "$1"
+    ../../sh/demo/hls.sh "$@"
+
+# Publish a video using H.264 Annex B format.
+[positional-arguments]
+[working-directory("pub")]
+pub-h264 name url="http://localhost:4443" *args:
+    just pub-download "{{ name }}"
+    cargo build --bin moq
+
+    ffmpeg -hide_banner -v quiet \
+        -stream_loop -1 -re \
+        -i "media/{{ name }}.mp4" \
+        -c:v copy -an \
+        -bsf:v h264_mp4toannexb \
+        -f h264 \
+        - | cargo run --bin moq -- "${@:3}" --connect "{{ url }}" --broadcast "{{ name }}.hang" import h264
+
+# Publish a video using ffmpeg directly from moq to the localhost.
+[positional-arguments]
+[working-directory("pub")]
+pub-serve name *args:
+    just pub-download "{{ name }}"
+    cargo build --bin moq
+    just pub-ffmpeg-ts "media/{{ name }}.mp4" | cargo run --bin moq -- "${@:2}" --listen "[::]:4443" --listen-tls-generate "localhost" --auth-public "" --broadcast "{{ name }}.hang" import ts
+
+# Generate and serve an HLS stream from a video for testing.
+[positional-arguments]
+[working-directory("pub")]
+pub-serve-hls name port="8000":
+    just pub-download "$1"
+    ../../sh/demo/serve-hls.sh "$@"
+
+# Publish the clock broadcast.
+[arg("action", pattern="publish|subscribe")]
+[positional-arguments]
+[working-directory("pub")]
+pub-clock action url="http://localhost:4443" *args:
+    cargo run -p moq-tokio --example clock -- --connect "{{ url }}" --broadcast "clock" "${@:3}" "{{ action }}"
+
+# gitignored media/.
+[positional-arguments]
+[working-directory("pub")]
+pub-cc608 out='media':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    out="$1"
+    # The oracle quotes the path inside an ffmpeg filtergraph, where a single quote cannot appear.
+    if [[ "$out" == *"'"* ]]; then
+        echo "cc608: the output directory must not contain a single quote: $out" >&2
+        exit 1
+    fi
+    mkdir -p "$out"
+
+    # -bf 0 keeps decode order equal to display order, which the injector relies on.
+    ffmpeg -hide_banner -v warning -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 30 -an \
+        -c:v libx264 -bf 0 -g 30 -keyint_min 30 -sc_threshold 0 \
+        -bsf:v h264_mp4toannexb -f h264 "$tmp/base.h264"
+    bun ../../test/cc608/inject.ts "$tmp/base.h264" "$tmp/cc608.h264" --srt "$tmp/expected.srt"
+
+    # A 440 Hz beep for the first 100 ms of every second, so A/V sync is easy to check by ear.
+    ffmpeg -hide_banner -v warning -y -f lavfi -i "aevalsrc='0.5*sin(2*PI*440*t)*lt(mod(t,1),0.1)':s=48000:d=30" \
+        -c:a aac -b:a 96k "$tmp/audio.m4a"
+
+    # Raw H.264 has no timestamps; setts gives frame N the time N/30 s.
+    ts='setts=pts=N/(30*TB):dts=N/(30*TB)'
+    ffmpeg -hide_banner -v warning -y -i "$tmp/cc608.h264" -i "$tmp/audio.m4a" -map 0:v -map 1:a -c copy -bsf:v "$ts" \
+        -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 "$out/cc608.mp4"
+    ffmpeg -hide_banner -v warning -y -i "$tmp/cc608.h264" -i "$tmp/audio.m4a" -map 0:v -map 1:a -c copy \
+        -bsf:v "$ts,filter_units=remove_types=7|8" -tag:v avc1 \
+        -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 "$out/cc608-avc1.mp4"
+
+    # The oracle: ffmpeg's 608 decoder must report the script's text at its frame times.
+    for file in "$out/cc608.mp4" "$out/cc608-avc1.mp4"; do
+        ffmpeg -hide_banner -v warning -y -f lavfi -i "movie='$file'[out0+subcc]" -map 0:1 -c:s srt "$tmp/decoded.srt"
+        # Drop the styling ffmpeg wraps around each cue.
+        sed -e 's/<font face="Monospace">{\\an7}//' -e 's#</font>##' "$tmp/decoded.srt" > "$tmp/actual.srt"
+        if ! diff -u "$tmp/expected.srt" "$tmp/actual.srt"; then
+            echo "$file: ffmpeg's 608 decoder does not match the caption script" >&2
+            exit 1
+        fi
+        echo "$file: captions match"
+    done
+
+# Publish a video using GStreamer to a relay server.
+[positional-arguments]
+[working-directory("pub")]
+pub-gst name url='http://localhost:4443' *args:
+    just pub-download "{{ name }}"
+    cargo build -p moq-gst
+
+    GST_PLUGIN_PATH_1_0="${PWD}/../../target/debug${GST_PLUGIN_PATH_1_0:+:$GST_PLUGIN_PATH_1_0}" \
+    gst-launch-1.0 -v -e multifilesrc location="media/{{ name }}.mp4" loop=true ! parsebin name=parse \
+        parse. ! queue ! identity sync=true ! mux.sink_0 \
+        parse. ! queue ! identity sync=true ! mux.sink_1 \
+        moqsink name=mux url="{{ url }}" broadcast="{{ name }}.hang" "${@:3}"
+
+# Download a test video (already fragmented on vid.moq.dev).
+[positional-arguments]
+[private]
+[working-directory("pub")]
+pub-download name:
+    @../../sh/demo/download.sh "https://vid.moq.dev/$1.mp4" "media/$1.mp4"
+
+# interleaves audio and video, landing two samples on one timestamp.
+[positional-arguments]
+[private]
+[working-directory("pub")]
+pub-ffmpeg-cmaf input output='-' *args:
+    ffmpeg -hide_banner -v quiet \
+        -stream_loop -1 -re \
+        -i "{{ input }}" \
+        -c copy \
+        -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 "${@:3}" "{{ output }}"
+
+# 0.35 s; -muxdelay 0 writes each one as soon as the next arrives.
+[positional-arguments]
+[private]
+[working-directory("pub")]
+pub-ffmpeg-ts input output='-' *args:
+    ffmpeg -hide_banner -v quiet \
+        -stream_loop -1 -re \
+        -i "{{ input }}" \
+        -c copy \
+        -f mpegts -pes_payload_size 0 -muxdelay 0 "${@:3}" "{{ output }}"
+
+# Run a localhost relay server without authentication.
+[working-directory("relay")]
+relay-default:
+    cargo run --bin moq-relay -- localhost.toml
+
+# Cluster peers still authenticate to each other via mTLS (the cert/ca recipes).
+[working-directory("relay")]
+relay-cluster:
+    uv run --no-project python ../../sh/js/install.py update
+
+    bun run concurrently --kill-others --names root,leaf0,leaf1,bbb,tos,web --prefix-colors auto \
+        "just relay-root" \
+        "just wait http://localhost:4443/certificate.sha256 && just relay-leaf0" \
+        "just wait http://localhost:4443/certificate.sha256 && just relay-leaf1" \
+        "just wait http://localhost:4444/certificate.sha256 && just pub bbb http://localhost:4444" \
+        "just wait http://localhost:4443/certificate.sha256 && just pub tos http://localhost:4443" \
+        "just wait http://localhost:4445/certificate.sha256 && VITE_RELAY_URL=http://localhost:4445 bun --cwd ../web --bun vite"
+
+# Run a localhost root server, accepting connections from leaf nodes.
+[working-directory("relay")]
+relay-root: (relay-cert "root")
+    cargo run --bin moq-relay -- root.toml
+
+# Run a localhost leaf, connecting to the root server.
+[working-directory("relay")]
+relay-leaf0: (relay-cert "leaf0")
+    cargo run --bin moq-relay -- leaf0.toml
+
+# Run a second localhost leaf, connecting to the root server.
+[working-directory("relay")]
+relay-leaf1: (relay-cert "leaf1")
+    cargo run --bin moq-relay -- leaf1.toml
+
+# Generate a self-signed CA
+[working-directory("relay")]
+relay-ca:
+    ../../sh/demo/ca.sh
+
+# Generate a self-signed certificate using the root CA.
+[positional-arguments]
+[working-directory("relay")]
+relay-cert name: relay-ca
+    ../../sh/demo/cert.sh "$@"
+
+# Generate a random secret key for authentication.
+[working-directory("relay")]
+relay-key:
+    ../../sh/demo/key.sh
+
+# Generate authentication tokens for local development.
+[working-directory("relay")]
+relay-token: relay-key
+    ../../sh/demo/token.sh
+
+# Run the direct-connection demo or one of its checks.
+[positional-arguments]
+relay-free *args:
+    just --justfile relay-free/justfile "$@"
+
+# Run the web server targeting the default relay.
+[working-directory("web")]
+web-default:
+    just web-serve
+
+# set DEMO_NO_OPEN=1 to skip opening a browser.
+[working-directory("web")]
+web-serve url='http://localhost:4443': web-install
+    VITE_RELAY_URL="{{ url }}" bun --bun vite
+
+# Install the workspace deps that vite and the demo's imports need.
+[working-directory("web")]
+web-install:
+    uv run --no-project python ../../sh/js/install.py update

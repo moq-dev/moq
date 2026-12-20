@@ -20,7 +20,6 @@ pub(super) struct Clock {
 	pmt: SectionReassembler,
 	association: Option<psi::Association>,
 	pmt_pcr_pid: Option<u16>,
-	crc_errors: u64,
 	// A group may start after its PAT and PMT. Keep its opening packets until the next PMT
 	// names the PID, then use the PCRs already in those packets to recover their timing.
 	probed: u64,
@@ -47,7 +46,11 @@ pub(super) struct Timed {
 	pub read: Instant,
 	pub restart: u64,
 	pub after_loss: bool,
+	/// What the upstream delivery said of the object this run opens, if it opens one.
+	pub delivered: crate::jitter::Delivered,
 	pub provisional: bool,
+	/// The PID of the PCR that opens the run, or before any, the one the tables name.
+	pub pcr_pid: Option<u16>,
 }
 
 struct Input {
@@ -57,6 +60,7 @@ struct Input {
 	from: usize,
 	cursor: usize,
 	after_loss: bool,
+	delivered: crate::jitter::Delivered,
 }
 
 impl Clock {
@@ -83,7 +87,13 @@ impl Clock {
 		self.declared.or(self.pmt_pcr_pid)
 	}
 
-	pub(super) fn push(&mut self, frame: Frame, arrived: Instant, after_loss: bool) -> crate::Result<()> {
+	pub(super) fn push(
+		&mut self,
+		frame: Frame,
+		arrived: Instant,
+		after_loss: bool,
+		delivered: crate::jitter::Delivered,
+	) -> crate::Result<()> {
 		let packets = frame.payload.as_chunks::<{ TsPacket::SIZE }>().0;
 		if packets.iter().any(|packet| packet[0] != 0x47) {
 			return Err(crate::Error::from(crate::container::ts::Error::InvalidObject));
@@ -109,6 +119,7 @@ impl Clock {
 			from: 0,
 			cursor: 0,
 			after_loss: after_loss || probe_loss,
+			delivered,
 		});
 		Ok(())
 	}
@@ -258,7 +269,10 @@ impl Clock {
 				read: input.read,
 				restart: self.restarts,
 				after_loss: std::mem::take(&mut self.after_loss),
+				// The object's first run carries it; the runs after it are the same delivery.
+				delivered: std::mem::take(&mut input.delivered),
 				provisional: false,
+				pcr_pid: self.last.map(|(pid, ..)| pid).or(self.pid()),
 			},
 		));
 		input.from = input.cursor;
@@ -271,20 +285,14 @@ impl Clock {
 		if let Some((last_pid, last_raw, last)) = self.last {
 			let step = (raw + PCR_WRAP - last_raw) % PCR_WRAP;
 			let flagged = flagged && !(self.samples.len() == 1 && last_raw == raw);
-			let spliced = splice(step, flagged);
-			if last_pid != pid || flagged || spliced {
+			if last_pid != pid || splice(step, flagged) {
 				self.drain(false, false)?;
 				// The packet count at the boundary is known unless the transport lost bytes.
-				ticks = if spliced || last_pid != pid {
-					if self.samples.is_empty() {
-						last.ticks
-					} else {
-						locate(at, &self.samples)
-					}
-					.max(self.last_micros.unwrap_or_default() * TICKS_PER_MICRO)
-				} else {
-					last.ticks + step
-				};
+				ticks = match self.samples.is_empty() {
+					true => last.ticks,
+					false => locate(at, &self.samples),
+				}
+				.max(self.last_micros.unwrap_or_default() * TICKS_PER_MICRO);
 				self.samples.clear();
 				self.restarts += 1;
 				self.after_loss = true;
@@ -361,7 +369,7 @@ impl Clock {
 			return;
 		}
 		if pid == Pid::PAT {
-			if let Some(pat) = self.pat.push(packet, &mut self.crc_errors) {
+			if let Some(pat) = self.pat.push(packet, &mut 0) {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});

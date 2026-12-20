@@ -32,6 +32,59 @@ class Instructions(unittest.TestCase):
         ]
         self.load = [dict(timestamp_ms=t, frames_recv=t * 2) for t in [1000, 1500, 2000, 2500]]
 
+    def test_ring_budget_includes_metadata_and_shares_memlock(self):
+        self.assertEqual(instructions.mmap_pages(516, 0, 64, 4096), 64)
+        self.assertEqual(instructions.mmap_pages(64, 4 * 4096, 4, 4096), 16)
+        self.assertEqual(instructions.mmap_pages(64, 0, 4, 4096), 8)
+        self.assertEqual(instructions.mmap_pages(11, 4096, 4, 4096), 1)
+        with self.assertRaisesRegex(ValueError, "locked memory"):
+            instructions.mmap_pages(4, 0, 4, 4096)
+
+    def test_probe_requires_working_counters_and_recording(self):
+        with (
+            patch.object(Path, "read_text", return_value="516"),
+            patch.object(instructions, "settings", return_value=dict(period=123)),
+            patch.object(instructions, "events", return_value=self.window["events"]),
+            patch.object(subprocess, "run") as run,
+        ):
+            run.return_value.stderr = "\n".join(map(json.dumps, self.stats))
+            instructions.probe("2 8")
+            stat, record = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(run.call_args_list[0].kwargs["env"]["LC_ALL"], "C")
+            self.assertIn("instructions,cycles,task-clock", stat)
+            self.assertEqual(record[record.index("-c") + 1], "123")
+            self.assertIn("-m", record)
+            run.side_effect = [run.return_value, subprocess.CalledProcessError(1, record)]
+            with self.assertRaisesRegex(ValueError, "record probe failed"):
+                instructions.probe("2 8")
+            run.side_effect = None
+            run.return_value.stderr = json.dumps(dict(self.stats[0], **{"counter-value": "<not supported>"}))
+            with self.assertRaisesRegex(ValueError, "cannot count instructions"):
+                instructions.probe("2 8")
+
+    def test_inline_changes_attribution_only(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run") as run:
+            directory = Path(tmp)
+            header = bytearray(56)
+            header[:8] = b"PERFILE2"
+            struct.pack_into("<QQ", header, 40, 56, 8)
+            (directory / "perf.data").write_bytes(header + struct.pack("<IHH", 9, 0, 8))
+            (directory / "window.json").write_text(json.dumps(dict(self.window, period=123, threads={"7": "worker"})))
+            (directory / "stat.json").write_text("\n".join(map(json.dumps, self.stats)))
+            load = directory / "load.jsonl"
+            load.write_text("\n".join(map(json.dumps, self.load)))
+            sample = "7 1.0: instructions:\n  123 moq_net::read (/relay)\n"
+            for inline in (False, True):
+                run.return_value.stdout = (sample + ("  123 poll (inlined)\n" if inline else "")) * 2
+                instructions.report(directory, load, inline)
+                self.assertIn("--inline" if inline else "--no-inline", run.call_args.args[0])
+                self.assertEqual(json.loads((directory / "instructions.json").read_text())["instruction_samples"], 2)
+                folded = (directory / "instructions.folded").read_text()
+                self.assertEqual(folded, "worker;" + ("poll;" if inline else "") + "moq_net::read 246\n")
+            run.return_value.stdout = sample.replace("moq_net::read", "unknown")
+            with self.assertRaisesRegex(ValueError, "resolved MoQ"):
+                instructions.report(directory, load)
+
     def test_frames_match_the_acknowledged_counter_window(self):
         result = instructions.reduce(self.window, self.stats, self.load)
         self.assertEqual(result["delivered_frames"], 2000)
@@ -236,6 +289,11 @@ run_workload() {
     printf '{"instructions_per_frame":1000,"recv_fps":100}\\n' > "$directory/instructions/instructions.json"
 }
 """)
+        # The fixture Cargo only builds worker binaries. Use the host helper for certificates.
+        (checkout / "sh").mkdir()
+        (checkout / "sh/jq.sh").write_text((root / "sh/jq.sh").read_text())
+        xtask = subprocess.check_output([root / "sh/xtask"], text=True).strip()
+        (checkout / "sh/xtask").symlink_to(xtask)
         commands = Path(directory) / "bin"
         commands.mkdir()
         cargo = commands / "cargo"
@@ -579,6 +637,11 @@ class Require(unittest.TestCase):
     def check(self, mode, paranoid):
         with patch.object(profile.Path, "read_text", return_value=paranoid + "\n"):
             profile.require(mode)
+
+    def test_instructions_allow_limited_buffers_but_require_kernel_access(self):
+        self.check("instructions", "1")
+        with self.assertRaisesRegex(ValueError, "kernel samples"):
+            self.check("instructions", "2")
 
     def test_refusal_names_the_command(self):
         # Ubuntu's default is 4; 2 forbids kernel samples; 1 and 0 cap the locked buffer.

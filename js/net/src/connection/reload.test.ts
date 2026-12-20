@@ -13,8 +13,18 @@ import "../ietf/connection.ts";
 import { defined } from "../defined.test-util.ts";
 import { ALPN as IetfALPN } from "../ietf/version.ts";
 import { hooks } from "../internal.ts";
+import { AnnounceStream } from "../lite/announce_stream.ts";
+import { announceWriter } from "../lite/announce_writer.test-util.ts";
 import * as Lite from "../lite/index.ts";
-import { createMockTransportPair, frameText, type MockTransport, manual, textFrame, waitFor } from "../mock.ts";
+import {
+	createMockTransportPair,
+	frameText,
+	type MockTransport,
+	manual,
+	settlesWithin,
+	textFrame,
+	waitFor,
+} from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { Stream } from "../stream.ts";
@@ -34,6 +44,24 @@ const realTransport = globalThis.WebTransport;
 function stubTransport(stub: unknown) {
 	globalThis.WebTransport = stub as typeof WebTransport;
 	onTestFinished(() => (globalThis.WebTransport = realTransport));
+}
+
+// Install mock browser `window`, `document`, and `navigator.onLine` globals for the duration of the test.
+function stubPage() {
+	const previousWindow = globalThis.window;
+	const previousDocument = globalThis.document;
+	const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+	const win = new EventTarget();
+	const doc = Object.assign(new EventTarget(), { hidden: false });
+	const nav = { onLine: true };
+	Object.assign(globalThis, { window: win, document: doc });
+	Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true, writable: true });
+	onTestFinished(() => {
+		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
+		if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+		else delete (globalThis as { navigator?: unknown }).navigator;
+	});
+	return { win, doc, nav };
 }
 
 function accept(transport: WebTransport, url: URL, props: Omit<AcceptProps, "transport" | "url"> = {}) {
@@ -197,8 +225,9 @@ test("an explicitly undefined backoff field falls back to its default", async ()
 		backoff: { initial: undefined, multiplier: undefined, max: undefined, timeout: null },
 	});
 	try {
-		await clock.advance(Duration.millis(100));
-		// The default initial delay is 1000ms, so the first retry is still pending.
+		await clock.advance(Duration.millis(40));
+		// The default initial delay is 200ms, jittered down to no less than 50ms, so the first
+		// retry is still pending.
 		expect(dials).toBe(1);
 	} finally {
 		reload.close();
@@ -206,7 +235,7 @@ test("an explicitly undefined backoff field falls back to its default", async ()
 });
 
 // The paths `routes` has announced and not retracted since, read as they arrive.
-function present(routes: Announce.Routes): Getter<ReadonlySet<Path.Valid>> {
+function present(routes: Announce.WireRoutes): Getter<ReadonlySet<Path.Valid>> {
 	const paths = new Signal<ReadonlySet<Path.Valid>>(new Set());
 	void (async () => {
 		for await (const event of routes) {
@@ -230,6 +259,71 @@ async function waitUntil(pred: () => boolean): Promise<void> {
 	}
 	throw new Error("timed out waiting for condition");
 }
+
+test("an offline connection leaves a local preview available", () => {
+	const origin = new OriginProducer();
+	const reload = new Reload({ consume: origin });
+	const path = Path.from("preview");
+	const route = origin.route(path);
+	const request = origin.request(path);
+	try {
+		expect(request.active.peek()?.identity).toBe(route.identity);
+	} finally {
+		request.close();
+		route.close();
+		reload.close();
+		origin.close();
+	}
+});
+
+test("a connection that gave up holds discovery open but another session can still serve", async () => {
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const origin = new OriginProducer();
+	const server = new OriginProducer();
+	const path = Path.from("remote");
+	const route = server.route(path);
+	const pair = createMockTransportPair(Lite.ALPN_06);
+	const accepted = accept(pair.server, url, { publish: server.consume() });
+	stubTransport(function Healthy() {
+		return pair.client;
+	});
+	const props = { url, consume: origin, websocket: { enabled: false } };
+	const healthy = new Reload(props);
+	const watching = origin.wireRoutes();
+	present(watching);
+	try {
+		await clock.drive(waitFor(watching.synced, Boolean));
+		stubTransport(function Offline() {
+			const failed = createMockTransportPair(Lite.ALPN_06);
+			failed.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
+			return failed.client;
+		});
+		const offline = new Reload(props);
+		try {
+			await clock.drive(waitFor(offline.error, Boolean));
+			expect(watching.synced.peek()).toBe(false);
+			const missing = origin.request(Path.from("missing"));
+			const request = origin.request(path);
+			expect(await clock.drive(request.broadcast())).toBeDefined();
+			expect(missing.closed.peek()).toBeUndefined();
+			offline.close();
+			await clock.drive(waitFor(watching.synced, Boolean));
+			expect(await clock.drive(missing.closed)).toBeInstanceOf(Error);
+			request.close();
+			missing.close();
+		} finally {
+			offline.close();
+		}
+	} finally {
+		watching.close();
+		healthy.close();
+		origin.close();
+		(await accepted).abort();
+		route.close();
+		server.close();
+	}
+});
 
 test("a follower follows the reconnect on the same handle", async () => {
 	using clock = manual();
@@ -321,11 +415,7 @@ test("an ended auth handle gives up instead of retrying", async () => {
 });
 
 test("a page hide after give-up does not retry the failed URL", async () => {
-	const previousWindow = globalThis.window;
-	const previousDocument = globalThis.document;
-	const win = new EventTarget();
-	const doc = Object.assign(new EventTarget(), { hidden: false });
-	Object.assign(globalThis, { window: win, document: doc });
+	const { win } = stubPage();
 
 	const url = new URL("https://example.com/");
 	let attempts = 0;
@@ -364,7 +454,6 @@ test("a page hide after give-up does not retry the failed URL", async () => {
 		await waitUntil(() => attempts > givenUp);
 	} finally {
 		reload.close();
-		Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 	}
 });
 
@@ -667,13 +756,17 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 	// Each connect attempt gets a fresh server session that publishes "remote" and records
 	// what the client announced to it.
 	const servers = new Signal<
-		readonly { session: { abort: () => void }; watching: Announce.Routes; saw: Getter<ReadonlySet<Path.Valid>> }[]
+		readonly {
+			session: { abort: () => void };
+			watching: Announce.WireRoutes;
+			saw: Getter<ReadonlySet<Path.Valid>>;
+		}[]
 	>([]);
 	const stub = function StubWebTransport() {
 		const pair = createMockTransportPair(Lite.ALPN_05);
 		const saw = new OriginProducer();
 		// The server watches everything, so it asks the client for announcements.
-		const watching = saw.routes();
+		const watching = saw.wireRoutes();
 		const serverOrigin = new OriginProducer();
 		void accept(pair.server, url, { publish: serverOrigin.consume(), consume: saw }).then((session) => {
 			publish(serverOrigin, Path.from("remote"));
@@ -693,7 +786,7 @@ test("origins span reconnects: local re-announces, remote re-populates", async (
 	});
 	const reader = subscribeOrigin.consume();
 	// A watch held across the reconnect: each session re-opens its announce request.
-	const watching = reader.routes();
+	const watching = reader.wireRoutes();
 	const remote = present(watching);
 
 	try {
@@ -755,51 +848,65 @@ function holdFins(transport: MockTransport) {
 // A page going away aborts: nothing would run to finish the drain. `linger` is how long after
 // `end` the session starts closing: the pool's two-second window, or at once for a private loop.
 // `hide` then sends the page away mid-drain, after the loop itself has closed.
-const teardowns = {
+const teardowns: Record<
+	string,
+	{
+		drains: boolean;
+		goaway: boolean;
+		linger: Duration;
+		hide?: "pagehide" | "freeze";
+		end: (handle: Connection, win: EventTarget, doc: EventTarget) => void;
+	}
+> = {
 	"release of the last handle": {
 		drains: true,
 		goaway: false,
 		linger: Duration.millis(2000),
-		hide: false,
 		end: (handle: Connection) => handle.close(),
 	},
 	disable: {
 		drains: true,
 		goaway: false,
 		linger: Duration.millis(2000),
-		hide: false,
 		end: (handle: Connection) => handle.enabled.set(false),
 	},
 	"release after a GOAWAY": {
 		drains: true,
 		goaway: true,
 		linger: Duration.millis(0),
-		hide: false,
 		end: (handle: Connection) => handle.close(),
 	},
 	pagehide: {
 		drains: false,
 		goaway: false,
 		linger: Duration.millis(0),
-		hide: false,
 		end: (_: Connection, win: EventTarget) => win.dispatchEvent(new Event("pagehide")),
 	},
 	"pagehide during a release's drain": {
 		drains: false,
 		goaway: false,
 		linger: Duration.millis(2000),
-		hide: true,
+		hide: "pagehide",
+		end: (handle: Connection) => handle.close(),
+	},
+	freeze: {
+		drains: false,
+		goaway: false,
+		linger: Duration.millis(0),
+		end: (_: Connection, _win: EventTarget, doc: EventTarget) => doc.dispatchEvent(new Event("freeze")),
+	},
+	"freeze during a release's drain": {
+		drains: false,
+		goaway: false,
+		linger: Duration.millis(2000),
+		hide: "freeze",
 		end: (handle: Connection) => handle.close(),
 	},
 };
 
 for (const [name, teardown] of Object.entries(teardowns)) {
 	test(`teardown by ${name} ${teardown.drains ? "drains" : "aborts"} the session`, async () => {
-		const previousWindow = globalThis.window;
-		const previousDocument = globalThis.document;
-		const win = new EventTarget();
-		const doc = Object.assign(new EventTarget(), { hidden: false });
-		Object.assign(globalThis, { window: win, document: doc });
+		const { win, doc } = stubPage();
 		// The linger and close deadline pass only when the test advances them, so the held FIN
 		// can't race the deadline.
 		using clock = manual();
@@ -857,9 +964,10 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 			last.finish();
 			producer.finish();
 			producer.close();
-			teardown.end(handle, win);
+			teardown.end(handle, win, doc);
 			await clock.advance(teardown.linger);
-			if (teardown.hide) win.dispatchEvent(new Event("pagehide"));
+			if (teardown.hide === "pagehide") win.dispatchEvent(new Event("pagehide"));
+			else if (teardown.hide === "freeze") doc.dispatchEvent(new Event("freeze"));
 
 			if (teardown.drains) {
 				expect(await (await track.nextGroup())?.readFrame().then(frameText)).toBe("last");
@@ -878,7 +986,6 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 			resetShared();
 			for (const dial of dials) (await dial.server).abort();
 			broadcast.close();
-			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
 }
@@ -887,18 +994,18 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 // active session at a time, so the closing one must give it up for the replacement to dial.
 // The page going away mid-drain aborts it too, since nothing would run to finish it.
 const drainEnds = {
-	"the close deadline": (clock: Manual, _: EventTarget) => clock.advance(Duration.millis(1000)),
-	pagehide: async (_: Manual, win: EventTarget) => {
+	"the close deadline": (clock: Manual, _win: EventTarget, _doc: EventTarget) => clock.advance(Duration.millis(1000)),
+	pagehide: async (_: Manual, win: EventTarget, _doc: EventTarget) => {
 		win.dispatchEvent(new Event("pagehide"));
+	},
+	freeze: async (_: Manual, _win: EventTarget, doc: EventTarget) => {
+		doc.dispatchEvent(new Event("freeze"));
 	},
 };
 
 for (const [name, drainEnd] of Object.entries(drainEnds)) {
 	test(`a URL change connects the replacement while the old session drains until ${name}`, async () => {
-		const previousWindow = globalThis.window;
-		const previousDocument = globalThis.document;
-		const win = new EventTarget();
-		Object.assign(globalThis, { window: win, document: Object.assign(new EventTarget(), { hidden: false }) });
+		const { win, doc } = stubPage();
 		using clock = manual();
 		const dials: { server: Promise<Session>; closed: boolean }[] = [];
 		const stub = function StubWebTransport(dialed: string | URL) {
@@ -937,7 +1044,7 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 			expect(reload.error.peek()).toBeUndefined();
 			expect(dials[0]?.closed).toBe(false);
 
-			await drainEnd(clock, win);
+			await drainEnd(clock, win, doc);
 			await waitUntil(() => dials[0]?.closed === true);
 		} finally {
 			track.close();
@@ -948,7 +1055,6 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 			producer.close();
 			broadcast.close();
 			origin.close();
-			Object.assign(globalThis, { window: previousWindow, document: previousDocument });
 		}
 	});
 }
@@ -1119,7 +1225,7 @@ test("announced refuses a starred prefix up front, before any session exists", (
 	const connection = new Connection({ enabled: false });
 	try {
 		expect(() => connection.announced(Path.from("room/*"))).toThrow();
-		expect(() => connection.routes(Path.from(Array(33).fill("a").join("/")))).toThrow();
+		expect(() => connection.wireRoutes(Path.from(Array(33).fill("a").join("/")))).toThrow();
 		expect(() => connection.announced(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
 	} finally {
 		connection.close();
@@ -1185,7 +1291,7 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 		};
 		const reload = viaOrigin ? new Reload({ ...props, consume: clientOrigin }) : undefined;
 		const connection = viaOrigin ? undefined : new Connection({ ...props, share: false });
-		const watching = connection ? connection.routes() : clientOrigin.routes();
+		const watching = connection ? connection.wireRoutes() : clientOrigin.wireRoutes();
 		const seen = new Set<string>();
 		void (async () => {
 			for await (const event of watching) {
@@ -1216,6 +1322,373 @@ test("a watcher syncs with the server's initial set, and again after a reconnect
 		}
 	}
 });
+
+/**
+ * A server closing a lite-07 session resets its Announce Stream before its close arrives, so the
+ * peer's routes end while the session still serves: the consume origin's listings hold unsynced
+ * from that departure until the next session's initial set lands.
+ */
+test("a leaving relay's routes go offline unsynced until the next session syncs", async () => {
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const sessions: { abort(): void; announce: ReturnType<typeof announceWriter> }[] = [];
+	stubTransport(function Relay() {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		const announce = announceWriter(pair.server);
+		void accept(pair.server, url, { publish: serverOrigin.consume() }).then((session) =>
+			sessions.push(Object.assign(session, { announce })),
+		);
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	try {
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const ended = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+
+		defined(sessions.at(-1)).announce.reset();
+		expect(await clock.drive(ended)).toMatchObject({ prefix: Path.from("a"), kind: "offline" });
+		expect(watching.synced.peek()).toBe(false);
+
+		defined(sessions.at(-1)).abort();
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const parked = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+		expect(sessions).toHaveLength(2);
+		watching.close();
+		expect(await parked).toBeUndefined();
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		live.close();
+		serverOrigin.close();
+		for (const session of sessions) session.abort();
+	}
+});
+
+/**
+ * A lite-07 relay may finish its Announce Stream and keep the session up: the loop closes that
+ * session and reconnects, and the consume origin's listings stay unsynced until a replacement serves.
+ */
+test("a relay that finishes announcing but stays connected is replaced", async () => {
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const servers: MockTransport[] = [];
+	stubTransport(function Relay() {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		servers.push(pair.server);
+		void accept(pair.server, url, { publish: serverOrigin.consume() });
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	try {
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const ended = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+		const first = defined(servers.at(-1));
+
+		await clock.drive(AnnounceStream.of(first, Lite.Version.DRAFT_07).finish());
+		expect(await clock.drive(ended)).toMatchObject({ prefix: Path.from("a"), kind: "offline" });
+		expect(watching.synced.peek()).toBe(false);
+		const missing = origin.request(Path.from("missing"));
+
+		expect(await clock.drive(watching.next())).toMatchObject({ prefix: Path.from("a"), kind: "start" });
+		const parked = watching.next();
+		await clock.drive(waitFor(watching.synced, Boolean));
+		expect(servers).toHaveLength(2);
+		expect(await clock.drive(missing.closed)).toBeInstanceOf(Error);
+		missing.close();
+		watching.close();
+		expect(await parked).toBeUndefined();
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		live.close();
+		serverOrigin.close();
+		for (const server of servers) server.close();
+	}
+});
+
+/**
+ * A relay that restarts may send a GOAWAY naming its replacement and finish its Announce Stream
+ * together. When both land in the same turn, the redirect still decides where the next dial goes.
+ */
+test("a GOAWAY redirect wins over a finished Announce Stream in the same turn", async () => {
+	using clock = manual();
+	spyOn(console, "warn").mockImplementation(() => {});
+	const url = new URL("https://relay.example/");
+	const elsewhere = new URL("https://relay.example:4444/");
+	// A relay opens its Announce Stream once it has something to announce.
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const servers: MockTransport[] = [];
+	const dialed: string[] = [];
+	stubTransport(function Relay(to: string | URL) {
+		dialed.push(String(to));
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		servers.push(pair.server);
+		void accept(pair.server, new URL(to), { publish: serverOrigin.consume() });
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	present(watching);
+	try {
+		await clock.drive(waitFor(watching.synced, Boolean));
+		const session = defined(reload.established.peek());
+		// The GOAWAY decodes in the same turn the client reads the FIN, after the loop heard it.
+		const goaway = session.draining as unknown as { set(drain: { uri: string }): void };
+		wireOf(session).onPeerLeaving(() => goaway.set({ uri: elsewhere.href }));
+		await clock.drive(AnnounceStream.of(defined(servers.at(-1)), Lite.Version.DRAFT_07).finish());
+		await elapse(clock, () => dialed.length === 2 && reload.established.peek() !== session);
+		expect(dialed.map((to) => new URL(to).port)).toEqual(["", elsewhere.port]);
+		expect(reload.redirect.peek()?.href).toBe(elsewhere.href);
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		live.close();
+		serverOrigin.close();
+		for (const server of servers) server.close();
+	}
+});
+
+/**
+ * A publisher closing gracefully finishes its Announce Stream before it waits on the tracks it
+ * still serves, so the FIN can overtake a direct subscription's last group: the loop reconnects,
+ * and the old session still delivers that group and the track's end.
+ */
+test("a direct subscription still drains after its relay finishes announcing", async () => {
+	using clock = manual();
+	spyOn(console, "warn").mockImplementation(() => {});
+	const url = new URL("https://relay.example/");
+	const serverOrigin = new OriginProducer();
+	const live = publish(serverOrigin, Path.from("a"));
+	const producer = defined(live.createTrack("video", { timescale: Timescale.MILLI }));
+	const servers: MockTransport[] = [];
+	stubTransport(function Relay() {
+		const pair = createMockTransportPair(Lite.ALPN_07);
+		servers.push(pair.server);
+		void accept(pair.server, url, { publish: serverOrigin.consume() });
+		return pair.client;
+	});
+	const origin = new OriginProducer();
+	const reload = new Reload({
+		url,
+		consume: origin,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+	});
+	const watching = origin.wireRoutes();
+	present(watching);
+	try {
+		await clock.drive(waitFor(watching.synced, Boolean));
+		const session = defined(reload.established.peek());
+		const remote = session.consumeBroadcast(Path.from("a"));
+		const track = remote.track("video").subscribe().ordered();
+		const frame = (text: string, ms: number) => ({
+			payload: new TextEncoder().encode(text),
+			timestamp: Timestamp.fromMillis(ms),
+		});
+		const opening = hooks.appendNext(producer);
+		opening.writeFrame(frame("first", 0));
+		opening.finish();
+		expect(await clock.drive(track.nextGroup().then((group) => group?.readFrame().then(frameText)))).toBe("first");
+
+		await clock.drive(AnnounceStream.of(defined(servers[0]), Lite.Version.DRAFT_07).finish());
+		await elapse(clock, () => servers.length === 2 && reload.established.peek() !== undefined);
+		expect(reload.established.peek()).not.toBe(session);
+
+		const closing = hooks.appendNext(producer);
+		closing.writeFrame(frame("last", 1));
+		closing.finish();
+		producer.finish();
+		expect(await clock.drive(track.nextGroup().then((group) => group?.readFrame().then(frameText)))).toBe("last");
+		expect(await clock.drive(track.nextGroup())).toBeUndefined();
+		track.close();
+		remote.close();
+	} finally {
+		watching.close();
+		reload.close();
+		origin.close();
+		producer.close();
+		live.close();
+		serverOrigin.close();
+		for (const server of servers) server.close();
+	}
+});
+
+// Every session's relay finishes its Announce Stream once the client synced its listing. Each end
+// closes and retries through the backoff, so the retry window counting from the first dial still
+// bounds the run: no end restarts it.
+for (const [name, timeout, dials] of [
+	["a zero window gives up at the first end", Duration.ZERO, 1],
+	// Dials at 0, 10, 20, 30, and 40; the wait after the last reaches the deadline at 45.
+	["a bounded window is spent, not restarted", Duration.millis(45), 5],
+] as const) {
+	test(`retry window: a relay that keeps finishing announcing: ${name}`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const serverOrigin = new OriginProducer();
+		const live = publish(serverOrigin, Path.from("a"));
+		const servers: MockTransport[] = [];
+		let closed = 0;
+		stubTransport(function Relay() {
+			const pair = createMockTransportPair(Lite.ALPN_07);
+			servers.push(pair.server);
+			void pair.client.closed.then(() => closed++);
+			void accept(pair.server, url, { publish: serverOrigin.consume() });
+			return pair.client;
+		});
+		const origin = new OriginProducer();
+		const reload = new Reload({
+			url,
+			consume: origin,
+			websocket: { enabled: false },
+			backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10), timeout },
+		});
+		const watching = origin.wireRoutes();
+		present(watching);
+		const start = clock.now();
+		try {
+			// Bounded, so a loop that restarts the window on every end fails rather than hangs.
+			for (let ended = 0; reload.error.peek() === undefined; ended++) {
+				expect(ended).toBeLessThan(20);
+				await clock.drive(waitFor(watching.synced, Boolean));
+				await clock.drive(AnnounceStream.of(defined(servers[ended]), Lite.Version.DRAFT_07).finish());
+				await elapse(clock, () => reload.error.peek() !== undefined || servers.length > ended + 1);
+			}
+			expect(reload.error.peek()).toBeDefined();
+			expect(servers).toHaveLength(dials);
+			expect(clock.now().since(start).asMillis()).toBe(timeout.asMillis());
+			expect(reload.status.peek()).toBe("disconnected");
+			// Giving up on the URL still lets each session deliver what it owes, up to its handover cap.
+			await settle();
+			expect(closed).toBe(0);
+		} finally {
+			watching.close();
+			reload.close();
+			origin.close();
+			live.close();
+			serverOrigin.close();
+			for (const server of servers) server.close();
+		}
+	});
+}
+
+// A session lingering after its relay finished announcing delivers only for the configured URL.
+// Leaving that URL aborts each one before its handover cap, so a broadcast started after reaches
+// only the replacement, never the relay the loop left.
+for (const [name, leave] of [
+	["a new URL", (reload: Reload) => reload.url.set(new URL("https://other.example/"))],
+	["removing the URL", (reload: Reload) => reload.url.set(undefined)],
+	["disabling the connection", (reload: Reload) => reload.enabled.set(false)],
+] as const) {
+	test(`${name} aborts the sessions lingering after their relay finished announcing`, async () => {
+		using clock = manual();
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/");
+		const handover = Duration.millis(1000);
+		const serverOrigin = new OriginProducer();
+		const live = publish(serverOrigin, Path.from("a"));
+		type Relay = { host: string; server: MockTransport; heard: Path.Valid[]; closed: Promise<unknown> };
+		const relays: Relay[] = [];
+		const sessions: Session[] = [];
+		stubTransport(function Relay(to: string | URL) {
+			const pair = createMockTransportPair(Lite.ALPN_07);
+			const relay: Relay = { host: new URL(to).host, server: pair.server, heard: [], closed: pair.client.closed };
+			relays.push(relay);
+			// Each relay watches the room before anything ends. The listing fails with its session,
+			// which is how most of them end here.
+			void accept(pair.server, new URL(to), { publish: serverOrigin.consume() })
+				.then(async (session) => {
+					sessions.push(session);
+					for await (const event of session.announced(Path.from("room"))) {
+						if (event.kind === "present") relay.heard.push(event.prefix);
+					}
+				})
+				.catch(() => {});
+			return pair.client;
+		});
+		const origin = new OriginProducer();
+		const local = new OriginProducer();
+		const reload = new Reload({
+			url,
+			consume: origin,
+			publish: local.consume(),
+			websocket: { enabled: false },
+			backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10) },
+			goaway: { handover },
+		});
+		const watching = origin.wireRoutes();
+		present(watching);
+		let fresh: BroadcastProducer | undefined;
+		try {
+			// Two sessions in turn finish announcing and linger, leaving the loop backing off.
+			for (const lingering of [1, 2]) {
+				await elapse(clock, () => relays.length === lingering && watching.synced.peek());
+				const session = defined(reload.established.peek());
+				await clock.drive(AnnounceStream.of(defined(relays.at(-1)).server, Lite.Version.DRAFT_07).finish());
+				for (let i = 0; i < 10 && reload.established.peek() === session; i++) await settle();
+				expect(reload.established.peek()).toBeUndefined();
+			}
+			const old = [...relays];
+			for (const relay of old) expect(await settlesWithin(relay.closed, clock)).toBe(false);
+
+			// Each closes at the instant the loop leaves, not at its own cap, which for the first
+			// session already runs out less than `handover` after the leave.
+			leave(reload);
+			for (const relay of old) expect(await settlesWithin(relay.closed, clock)).toBe(true);
+
+			fresh = publish(local, Path.from("room/fresh"));
+			if (name === "a new URL") {
+				await elapse(clock, () => relays.at(-1)?.heard.includes(Path.from("room/fresh")) ?? false);
+				expect(relays.map((relay) => relay.host)).toEqual(["relay.example", "relay.example", "other.example"]);
+			} else {
+				await clock.advance(handover);
+				expect(relays).toHaveLength(2);
+			}
+			for (const relay of old) expect(relay.heard).not.toContain(Path.from("room/fresh"));
+		} finally {
+			watching.close();
+			reload.close();
+			fresh?.close();
+			origin.close();
+			local.close();
+			live.close();
+			serverOrigin.close();
+			for (const session of sessions) session.abort();
+		}
+	});
+}
 
 /** Replacing a synced upstream with one already synced still owes the old routes' ends. */
 test("a pump owes the retractions of the upstream it replaces", async () => {
@@ -1376,8 +1849,8 @@ test("an attempt that outlives the connect timeout is retried after the backoff"
 		await elapse(clock, () => plan.dials() === 2);
 		statuses.length = 0;
 		const waited = await elapse(clock, () => plan.dials() === 3);
-		// The 50 ms timeout, then the backoff with its equal jitter (10 to 20 ms).
-		expect(waited).toBeGreaterThanOrEqual(60);
+		// The 50 ms timeout, then the backoff with its jitter (5 to 20 ms).
+		expect(waited).toBeGreaterThanOrEqual(55);
 		expect(waited).toBeLessThanOrEqual(70);
 		expect(plan.hungCloses()).toBe(1);
 
@@ -1388,6 +1861,126 @@ test("an attempt that outlives the connect timeout is retried after the backoff"
 		unsubscribe();
 		reload.close();
 		plan.restore();
+	}
+});
+
+const refusalBackoff = {
+	initial: Duration.millis(500),
+	multiplier: 1,
+	healthy: Duration.millis(1000),
+	timeout: Duration.millis(5000),
+};
+
+for (const transport of ["webtransport", "websocket"] as const) {
+	test(`retry window: slow refusals over ${transport} spend the original window`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const servers: WebTransport[] = [];
+		function dial(server: WebTransport) {
+			servers.push(server);
+			// Only the first session gets a SETUP accepting its credential.
+			if (servers.length === 1) void server.ready.then(() => accept(server, url));
+		}
+		stubTransport(function StubWebTransport() {
+			if (transport === "websocket") throw new Error("UDP blocked");
+			const pair = createMockTransportPair(Lite.ALPN_06);
+			dial(pair.server);
+			return pair.client;
+		});
+		const globals = globalThis as { WebSocketStream?: unknown };
+		const original = globals.WebSocketStream;
+		globals.WebSocketStream = linkedWebSocketStream((socket, protocol) => {
+			dial(Qmux.accept(socket, { protocol }) as unknown as WebTransport);
+		});
+		const reload = new Reload({ url, versions: [Lite.ALPN_06], backoff: refusalBackoff });
+		try {
+			await elapse(clock, () => reload.established.peek() !== undefined);
+			expect(reload.established.peek()?.transport).toBe(transport);
+			await clock.advance(Duration.millis(1000));
+			defined(servers[0]).close();
+			await settle();
+			// Dial at 0.5 and 3 s, refuse at 2.5 and 5 s.
+			for (const index of [1, 2]) {
+				await clock.advance(Duration.millis(500));
+				expect(servers).toHaveLength(index + 1);
+				await clock.advance(Duration.millis(2000));
+				expect(reload.established.peek()).toBeUndefined();
+				defined(servers[index]).close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
+				await settle();
+			}
+			expect(reload.error.peek()).toBeDefined();
+			await clock.advance(Duration.millis(500));
+			expect(servers).toHaveLength(3);
+		} finally {
+			reload.close();
+			globals.WebSocketStream = original;
+		}
+	});
+}
+
+for (const version of [Lite.ALPN_06, Lite.ALPN_04] as const) {
+	test(`retry window: a healthy ${version} replacement starts a fresh window`, async () => {
+		using clock = manual();
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+		const url = new URL("https://relay.example/room");
+		const servers: MockTransport[] = [];
+		stubTransport(function StubWebTransport() {
+			const pair = createMockTransportPair(version);
+			servers.push(pair.server);
+			void accept(pair.server, url);
+			return pair.client;
+		});
+		const reload = new Reload({ url, versions: [version], websocket: { enabled: false }, backoff: refusalBackoff });
+		try {
+			for (const index of [0, 1]) {
+				await settle();
+				// The replacement outlives the deadline started by the first drop.
+				await clock.advance(Duration.millis(index === 0 ? 1000 : 5000));
+				expect(reload.status.peek()).toBe("connected");
+				defined(servers[index]).close();
+				await settle();
+				await clock.advance(Duration.millis(500));
+				expect(servers).toHaveLength(index + 2);
+			}
+		} finally {
+			reload.close();
+		}
+	});
+}
+
+test("retry window: a GOAWAY before SETUP establishes the URL and migrates immediately", async () => {
+	using clock = manual();
+	spyOn(Math, "random").mockReturnValue(1);
+	spyOn(console, "warn").mockImplementation(() => {});
+	const servers: MockTransport[] = [];
+	stubTransport(function StubWebTransport() {
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(pair.server);
+		return pair.client;
+	});
+	const reload = new Reload({
+		url: new URL("https://relay.example/room"),
+		websocket: { enabled: false },
+		backoff: refusalBackoff,
+	});
+	try {
+		await settle();
+		await clock.advance(Duration.millis(5000));
+		const stream = await Stream.open(defined(servers[0]), { version: Lite.Version.DRAFT_06 });
+		await stream.writer.u53(Lite.StreamId.Goaway);
+		await new Lite.Goaway("").encode(stream.writer, Lite.Version.DRAFT_06);
+		await settle();
+		expect(servers).toHaveLength(2);
+		// The replacement fails after the old deadline. Only the drain earned a retry.
+		defined(servers[1]).close();
+		await settle();
+		await clock.advance(Duration.millis(500));
+		expect(servers).toHaveLength(3);
+	} finally {
+		reload.close();
 	}
 });
 
@@ -1483,6 +2076,11 @@ test("retry window: a backoff that fires past the window gives up", async () => 
 const backoffs: [string, Backoff, number[]][] = [
 	// Past `initial` but short of the default bar, so each end is a failed attempt.
 	["a session short of the default healthy bar escalates", {}, [10, 20, 40]],
+	[
+		"the defaults double from 200ms to the 5s cap",
+		{ initial: undefined, multiplier: undefined, max: undefined },
+		[200, 400, 800, 1600, 3200, 5000],
+	],
 	["a session past the healthy bar resets", { healthy: Duration.millis(50) }, [10, 10, 10]],
 	[
 		"a null max leaves the delay uncapped",
@@ -1654,6 +2252,10 @@ test("a WebSocket fallback returns to WebTransport once it is reachable", async 
 			await clock.advance(Duration.millis(100));
 		}
 		expect(reload.established.peek()?.transport).toBe("websocket");
+		expect(await reload.established.peek()?.stats()).toMatchObject({
+			creditStalls: 0,
+			creditStalled: Duration.ZERO,
+		});
 		const fallback = sessions[0];
 		if (!fallback) throw new Error("no fallback session");
 
@@ -1820,9 +2422,7 @@ test("a redirect from the draining WebSocket fallback outlives a replacement tha
 	}
 });
 
-// A WebSocket win is provisional: once the session it carried ends, the redial gives
-// WebTransport its head start again, since the outage that lost the race may be over.
-test("a WebSocket session ending restores WebTransport's head start", async () => {
+test("a WebSocket win survives the session ending for an immediate redial", async () => {
 	using clock = manual();
 	const originalWebTransport = globalThis.WebTransport;
 	const originalStream = (globalThis as { WebSocketStream?: unknown }).WebSocketStream;
@@ -1857,11 +2457,902 @@ test("a WebSocket session ending restores WebTransport's head start", async () =
 		}
 		const redial = dials[1];
 		if (redial === undefined) throw new Error("never redialed the fallback");
-		expect(redial.since(ended).ge(Duration.millis(500))).toBe(true);
+		expect(redial.since(ended)).toEqual(Duration.ZERO);
 	} finally {
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
 		globalThis.WebTransport = originalWebTransport;
 		(globalThis as { WebSocketStream?: unknown }).WebSocketStream = originalStream;
+	}
+});
+
+test("freeze suspends until visible and preserves established state across resume", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	const closed: boolean[] = [];
+
+	stubTransport(function StubWebTransport() {
+		const index = dials.peek();
+		dials.update((n) => n + 1);
+		// Fail the first redial after resume to prove #establishedHref survived suspend.
+		if (index === 1) {
+			const refused = Promise.reject(new Error("transient radio wakeup failure"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		const pos = closed.length;
+		closed.push(false);
+		void pair.client.closed.then(() => {
+			closed[pos] = true;
+		});
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 1, max: Duration.millis(100), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(1);
+
+		// Freezing a hidden tab aborts the active session and stays suspended.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("freeze"));
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await waitUntil(() => closed[0] === true);
+		expect(reload.status.peek()).toBe("disconnected");
+
+		// Page Lifecycle `resume` transitions frozen -> hidden (`doc.hidden === true`), so it
+		// must not redial while the tab is still in the background.
+		doc.dispatchEvent(new Event("resume"));
+		await clock.advance(Duration.millis(500));
+		expect(dials.peek()).toBe(1);
+		expect(reload.status.peek()).toBe("disconnected");
+
+		// Becoming visible resumes dialing; the transient failure retries instead of giving up.
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(dials, (n) => n >= 2));
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(3);
+		expect(reload.error.peek()).toBeUndefined();
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("resume when already visible reconnects immediately", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(1000), multiplier: 1, max: Duration.millis(1000), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(1);
+
+		doc.dispatchEvent(new Event("freeze"));
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+
+		// `doc.hidden` is false, so `resume` clears suspension without waiting for `visibilitychange`.
+		doc.dispatchEvent(new Event("resume"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(2);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("give-up survives freeze, resume, visibilitychange, and online", async () => {
+	const { win, doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	let attempts = 0;
+
+	stubTransport(function StubWebTransport() {
+		attempts++;
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10), timeout: null },
+	});
+	try {
+		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
+		const givenUp = attempts;
+
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("freeze"));
+		await settle();
+		doc.dispatchEvent(new Event("resume"));
+		await settle();
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		doc.dispatchEvent(new Event("resume"));
+		await settle();
+		win.dispatchEvent(new Event("online"));
+		await clock.advance(Duration.millis(100));
+
+		expect(attempts).toBe(givenUp);
+		expect(reload.error.peek()).toBe(err);
+		expect(reload.closed.peek()).toBeUndefined();
+	} finally {
+		reload.close();
+	}
+});
+
+test("online wakes a connection waiting in backoff and resets the escalated delay", async () => {
+	const { win } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	let fail = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (fail) {
+			const refused = Promise.reject(new Error("offline"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(1000),
+			multiplier: 4,
+			max: Duration.millis(16_000),
+			healthy: Duration.millis(1000),
+			timeout: null,
+		},
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Drop the healthy session and fail twice so the backoff escalates to 16s (wait >= 4s).
+		fail = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		// Advance past the 1s and 4s backoffs so dial 2 and dial 3 both fail.
+		await clock.advance(Duration.millis(1000));
+		await clock.drive(waitFor(dials, (n) => n >= 2));
+		await clock.advance(Duration.millis(4000));
+		await clock.drive(waitFor(dials, (n) => n >= 3));
+		await settle();
+		expect(dials.peek()).toBe(3);
+
+		// Still waiting in the 4-16s backoff after 10ms.
+		await clock.advance(Duration.millis(10));
+		expect(dials.peek()).toBe(3);
+
+		// `online` wakes the backoff immediately without waiting out 4-16s.
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n >= 4));
+		await settle();
+
+		// Dial 4 also failed, but `online` reset the escalated delay back to `initial` (<= 1000ms),
+		// so dial 5 starts within 1000ms rather than 4-16s.
+		fail = false;
+		await clock.advance(Duration.millis(1000));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(5);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("online does not disturb a live session, suspended loop, or expired retry window", async () => {
+	const { win, doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	let fail = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (fail) {
+			const refused = Promise.reject(new Error("offline"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(20_000),
+			multiplier: 2,
+			max: Duration.millis(20_000),
+			healthy: Duration.millis(1000),
+			timeout: Duration.millis(6000),
+		},
+	});
+	try {
+		const first = await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Online while connected leaves the live session untouched.
+		win.dispatchEvent(new Event("online"));
+		await settle();
+		expect(dials.peek()).toBe(1);
+		expect(reload.established.peek()).toBe(first);
+
+		// Online while suspended does not redial.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("freeze"));
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		win.dispatchEvent(new Event("online"));
+		await clock.advance(Duration.millis(100));
+		expect(dials.peek()).toBe(1);
+
+		// Resume and reconnect, then drop so the 6s timeout window starts.
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+		expect(dials.peek()).toBe(2);
+
+		fail = true;
+		(await servers[1])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+
+		// Online before the 6s deadline wakes and dials even if the backoff wait reached the deadline.
+		await clock.advance(Duration.millis(1000));
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n >= 3));
+
+		// Advancing past the 6s deadline gives up; a subsequent `online` does not redial.
+		await clock.advance(Duration.millis(6000));
+		await clock.drive(waitFor(reload.error, (error) => error !== undefined));
+		const afterGiveUp = dials.peek();
+		win.dispatchEvent(new Event("online"));
+		await clock.advance(Duration.millis(1000));
+		expect(dials.peek()).toBe(afterGiveUp);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("visibilitychange wakes a pending backoff without disturbing a live session", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(10_000),
+			multiplier: 1,
+			max: Duration.millis(10_000),
+			healthy: Duration.millis(1000),
+			timeout: null,
+		},
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Drop while backgrounded (not frozen): enters a 5-10s backoff.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await clock.advance(Duration.millis(10));
+		expect(dials.peek()).toBe(1);
+
+		// Returning to visible wakes the pending retry promptly.
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		const second = await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(2);
+
+		// Another visibilitychange while connected does not disturb the live session.
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(dials.peek()).toBe(2);
+		expect(reload.established.peek()).toBe(second);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("close removes all browser lifecycle and online listeners", () => {
+	const { win, doc } = stubPage();
+	const registered: { target: string; type: string; signal: AbortSignal | undefined }[] = [];
+	const record = (name: string, target: EventTarget) => {
+		const add = target.addEventListener.bind(target);
+		target.addEventListener = ((
+			type: string,
+			listener: EventListenerOrEventListenerObject,
+			options?: boolean | AddEventListenerOptions,
+		) => {
+			registered.push({
+				target: name,
+				type,
+				signal: typeof options === "object" ? options?.signal : undefined,
+			});
+			add(type, listener, options);
+		}) as typeof target.addEventListener;
+	};
+	record("window", win);
+	record("document", doc);
+
+	const reload = new Reload({ enabled: false });
+	const byTarget = (name: string) => registered.filter((r) => r.target === name).map((r) => r.type);
+	expect(byTarget("window")).toEqual(expect.arrayContaining(["pagehide", "pageshow", "unload", "online"]));
+	expect(byTarget("document")).toEqual(expect.arrayContaining(["freeze", "resume", "visibilitychange"]));
+	expect(registered.every((r) => r.signal !== undefined && !r.signal.aborted)).toBe(true);
+
+	reload.close();
+	expect(registered.every((r) => r.signal?.aborted === true)).toBe(true);
+});
+
+test("visibilitychange preserves an in-flight connection across hide and show", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	let aborts = 0;
+	const servers: Promise<Session>[] = [];
+
+	// Subcase 1: transport is still opening across a brief hide/show.
+	const dialReady = Promise.withResolvers<void>();
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		const close = pair.client.close.bind(pair.client);
+		pair.client.close = (info?: WebTransportCloseInfo) => {
+			aborts++;
+			close(info);
+		};
+		Object.defineProperty(pair.client, "ready", { value: dialReady.promise });
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const dialing = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 1, max: Duration.millis(100), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(dials, (n) => n === 1));
+		await settle();
+
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(aborts).toBe(0);
+		expect(dials.peek()).toBe(1);
+
+		dialReady.resolve();
+		await clock.drive(waitFor(dialing.established, (session) => session !== undefined));
+		expect(aborts).toBe(0);
+		expect(dials.peek()).toBe(1);
+	} finally {
+		dialing.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+
+	// Subcase 2: transport has opened and is waiting for auth acceptance across hide/show.
+	const authDials = new Signal(0);
+	let authAborts = 0;
+	const authServers: Promise<Session>[] = [];
+	const acceptAuth = Promise.withResolvers<void>();
+	stubTransport(function StubWebTransport() {
+		authDials.update((n) => n + 1);
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		const close = pair.client.close.bind(pair.client);
+		pair.client.close = (info?: WebTransportCloseInfo) => {
+			authAborts++;
+			close(info);
+		};
+		void acceptAuth.promise.then(() => {
+			authServers.push(accept(pair.server, url));
+		});
+		return pair.client;
+	});
+
+	const awaitingAuth = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 1, max: Duration.millis(100), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(authDials, (n) => n === 1));
+		await settle();
+		expect(awaitingAuth.status.peek()).toBe("connecting");
+		expect(awaitingAuth.established.peek()).toBeUndefined();
+
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await settle();
+		expect(authAborts).toBe(0);
+		expect(authDials.peek()).toBe(1);
+
+		acceptAuth.resolve();
+		await clock.drive(waitFor(awaitingAuth.established, (session) => session !== undefined));
+		expect(authAborts).toBe(0);
+		expect(authDials.peek()).toBe(1);
+	} finally {
+		awaitingAuth.close();
+		for (const server of authServers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("freeze aborts an in-flight dial and starts fresh on return", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	let aborts = 0;
+	const servers: Promise<Session>[] = [];
+	let hang = true;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (hang) {
+			return {
+				ready: new Promise<void>(() => {}),
+				closed: new Promise<void>(() => {}),
+				close() {
+					aborts++;
+				},
+			};
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 1, max: Duration.millis(100), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(dials, (n) => n === 1));
+		await settle();
+
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("freeze"));
+		await settle();
+		expect(aborts).toBe(1);
+
+		hang = false;
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(2);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("online restarts a hanging in-flight dial within the retry window and respects the deadline", async () => {
+	const { win } = stubPage();
+	using clock = manual();
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	let aborts = 0;
+	const servers: Promise<Session>[] = [];
+	let hang = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (hang) {
+			return {
+				ready: new Promise<void>(() => {}),
+				closed: new Promise<void>(() => {}),
+				close() {
+					aborts++;
+				},
+			};
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.millis(100),
+			multiplier: 1,
+			max: Duration.millis(100),
+			healthy: Duration.millis(1000),
+			timeout: Duration.millis(5000),
+		},
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.millis(1000));
+
+		// Drop the healthy session; attempt 2 hangs on a blackholed socket.
+		hang = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(dials, (n) => n === 2));
+
+		// Online before the 5s retry deadline aborts the hanging dial and starts attempt 3.
+		await clock.advance(Duration.millis(100));
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n === 3));
+		expect(aborts).toBe(1);
+
+		// Once past the 5s retry deadline, online does not start another dial.
+		await clock.advance(Duration.millis(5000));
+		const afterDeadline = dials.peek();
+		win.dispatchEvent(new Event("online"));
+		await settle();
+		expect(dials.peek()).toBe(afterDeadline);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+for (const mode of ["disabled", "unsupported"]) {
+	test(`WebSocket retries cap at 5 s with WebTransport ${mode} while hidden or offline`, async () => {
+		using clock = manual();
+		const { doc, nav } = stubPage();
+		doc.hidden = mode === "disabled";
+		nav.onLine = mode !== "unsupported";
+		stubTransport(mode === "disabled" ? class {} : undefined);
+		spyOn(Math, "random").mockReturnValue(1);
+		spyOn(console, "warn").mockImplementation(() => {});
+
+		const url = new URL("https://example.com/");
+		const servers: Promise<Session>[] = [];
+		const runtime = globalThis as { WebSocketStream?: unknown };
+		const original = runtime.WebSocketStream;
+		onTestFinished(() => (runtime.WebSocketStream = original));
+		runtime.WebSocketStream = linkedWebSocketStream((socket, protocol) => {
+			const transport = Qmux.accept(socket, { protocol }) as unknown as WebTransport;
+			servers.push(transport.ready.then(() => accept(transport, url)));
+		});
+
+		const reload = new Reload({
+			url,
+			versions: [Lite.ALPN_06],
+			webtransport: { enabled: mode !== "disabled" },
+			backoff: { initial: Duration.secs(4) },
+		});
+		try {
+			for (const [index, gap] of [4_000, 5_000].entries()) {
+				await clock.drive(waitFor(reload.established, Boolean));
+				(await servers[index])?.abort();
+				expect(await elapse(clock, () => servers.length === index + 2)).toBe(gap);
+			}
+		} finally {
+			reload.close();
+			for (const server of servers) (await server.catch(() => undefined))?.abort();
+		}
+	});
+}
+
+const backgroundDelays = [200, 400, 800, 1_600, 3_200, 6_400, 12_800, 25_600, 30_000, 30_000];
+
+test("default backoff caps at 30 s while hidden and clamps back to 5 s when visible", async () => {
+	const { doc } = stubPage();
+	using clock = manual();
+	// Pin jitter to the full delay.
+	spyOn(Math, "random").mockReturnValue(1);
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	let fail = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (fail) {
+			const refused = Promise.reject(new Error("offline"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.secs(1));
+		expect(dials.peek()).toBe(1);
+
+		// Hide the page and drop the healthy session so retries escalate while hidden.
+		doc.hidden = true;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		fail = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await settle();
+
+		// Hidden retries escalate past the 5 s visible cap.
+		for (const [step, expected] of backgroundDelays.entries()) {
+			const before = step + 1;
+			await clock.advance(Duration.millis(expected - 1));
+			expect(dials.peek()).toBe(before);
+			await clock.advance(Duration.millis(1));
+			await clock.drive(waitFor(dials, (n) => n === before + 1));
+			await settle();
+		}
+		expect(dials.peek()).toBe(11);
+
+		// Returning to visible wakes the pending 30 s wait immediately.
+		await clock.advance(Duration.millis(100));
+		expect(dials.peek()).toBe(11);
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(dials, (n) => n === 12));
+		await settle();
+
+		// That foreground dial also failed, but its backoff clamps back to the 5 s visible cap.
+		fail = false;
+		await clock.advance(Duration.millis(4_999));
+		expect(dials.peek()).toBe(12);
+		await clock.advance(Duration.millis(1));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(13);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("an explicit backoff.max is respected while hidden or offline", async () => {
+	const { doc, nav } = stubPage();
+	using clock = manual();
+	spyOn(Math, "random").mockReturnValue(1);
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	let fail = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (fail) {
+			const refused = Promise.reject(new Error("offline"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: { initial: Duration.millis(100), multiplier: 2, max: Duration.millis(200), timeout: null },
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.secs(1));
+
+		doc.hidden = true;
+		nav.onLine = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		fail = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await settle();
+
+		await clock.advance(Duration.millis(100));
+		await clock.drive(waitFor(dials, (n) => n === 2));
+		await settle();
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(dials, (n) => n === 3));
+		await settle();
+		await clock.advance(Duration.millis(200));
+		await clock.drive(waitFor(dials, (n) => n === 4));
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+});
+
+test("offline browser keeps retrying at the 30 s background ceiling and wakes on online or visibilitychange", async () => {
+	const { win, doc, nav } = stubPage();
+	using clock = manual();
+	spyOn(Math, "random").mockReturnValue(1);
+	spyOn(console, "warn").mockImplementation(() => {});
+
+	const url = new URL("https://example.com/");
+	const dials = new Signal(0);
+	const servers: Promise<Session>[] = [];
+	let fail = false;
+
+	stubTransport(function StubWebTransport() {
+		dials.update((n) => n + 1);
+		if (fail) {
+			const refused = Promise.reject(new Error("offline"));
+			refused.catch(() => {});
+			return { ready: refused, closed: refused, close() {} };
+		}
+		const pair = createMockTransportPair(Lite.ALPN_06);
+		servers.push(accept(pair.server, url));
+		return pair.client;
+	});
+
+	const reload = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+	});
+	try {
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		await clock.advance(Duration.secs(1));
+		expect(dials.peek()).toBe(1);
+
+		// Session drops while navigator.onLine is false: retries continue at the slower 30 s cap.
+		nav.onLine = false;
+		fail = true;
+		(await servers[0])?.abort();
+		await clock.drive(waitFor(reload.established, (session) => session === undefined));
+		await settle();
+
+		for (const [step, expected] of backgroundDelays.entries()) {
+			const before = step + 1;
+			await clock.advance(Duration.millis(expected - 1));
+			expect(dials.peek()).toBe(before);
+			await clock.advance(Duration.millis(1));
+			await clock.drive(waitFor(dials, (n) => n === before + 1));
+			await settle();
+		}
+		expect(dials.peek()).toBe(11);
+
+		// Even with a false offline signal, returning to the tab wakes the pending wait immediately.
+		await clock.advance(Duration.millis(100));
+		expect(dials.peek()).toBe(11);
+		doc.hidden = false;
+		doc.dispatchEvent(new Event("visibilitychange"));
+		await clock.drive(waitFor(dials, (n) => n === 12));
+		await settle();
+
+		// Coming back online wakes the wait immediately and resets the delay to `initial` (200 ms).
+		await clock.advance(Duration.millis(100));
+		expect(dials.peek()).toBe(12);
+		nav.onLine = true;
+		win.dispatchEvent(new Event("online"));
+		await clock.drive(waitFor(dials, (n) => n === 13));
+		await settle();
+
+		// The dial failed, but `online` reset the delay to 200 ms and restored the 5 s ceiling.
+		fail = false;
+		await clock.advance(Duration.millis(199));
+		expect(dials.peek()).toBe(13);
+		await clock.advance(Duration.millis(1));
+		await clock.drive(waitFor(reload.established, (session) => session !== undefined));
+		expect(dials.peek()).toBe(14);
+	} finally {
+		reload.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
+	}
+
+	// With a finite backoff.timeout, offline retries still give up at the deadline.
+	nav.onLine = true;
+	fail = false;
+	const bounded = new Reload({
+		enabled: true,
+		url,
+		websocket: { enabled: false },
+		backoff: {
+			initial: Duration.secs(1),
+			multiplier: 2,
+			timeout: Duration.secs(5),
+		},
+	});
+	try {
+		await clock.drive(waitFor(bounded.established, (session) => session !== undefined));
+		await clock.advance(Duration.secs(1));
+
+		nav.onLine = false;
+		fail = true;
+		(await servers.at(-1))?.abort();
+		await clock.drive(waitFor(bounded.established, (session) => session === undefined));
+		await settle();
+
+		await clock.advance(Duration.millis(4_999));
+		expect(bounded.error.peek()).toBeUndefined();
+		await clock.advance(Duration.millis(1));
+		await clock.drive(waitFor(bounded.error, (error) => error !== undefined));
+
+		const afterGiveUp = dials.peek();
+		nav.onLine = true;
+		win.dispatchEvent(new Event("online"));
+		await settle();
+		expect(dials.peek()).toBe(afterGiveUp);
+	} finally {
+		bounded.close();
+		for (const server of servers) (await server.catch(() => undefined))?.abort();
 	}
 });

@@ -114,7 +114,6 @@ jobs:
             --crate "$CRATE" \
             --bin "$BIN" \
             --binary "target/${TARGET}/release/${BIN}" \
-            --bare \
             --version "$VERSION" \
             --target "$TARGET" \
             --output dist

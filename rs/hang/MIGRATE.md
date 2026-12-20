@@ -7,7 +7,7 @@ How to update your code for each breaking change, newest first.
 ### `catalog::Consumer` subscribes itself and returns timed catalogs ([#7736](https://github.com/moq-dev/moq/pull/7736), [#8907](https://github.com/moq-dev/moq/pull/8907))
 
 `catalog::Consumer::new(track, delay)` takes the catalog track, a `moq_net::track::Consumer`, instead of a `track::Subscriber`, plus a `std::time::Duration` playout delay, and subscribes to it itself at the catalog priority.
-Pass `broadcast.track(Catalog::DEFAULT_NAME)?` and `Duration::ZERO` to read only the newest catalog, as before; a nonzero delay holds each update until its timestamp and yields them in order, each until it falls `delay` behind the live edge.
+Pass `broadcast.track(Catalog::DEFAULT_NAME)?` and `Duration::ZERO` to read only the newest catalog, as before; a nonzero delay yields every update in order, each until it falls `delay` behind the live edge. Hold an update read before its media reaches `.at`, and apply the first, a late one, or one on a scale-less track at once.
 `poll_next` and `next` return `moq_json::Timed<Catalog<E>>`: read `.value` for the catalog and `.at` for when it takes effect.
 `Catalog::subscribe(&broadcast)` keeps its shape and reads the newest, but now waits for the catalog track's info, so a refused or missing catalog fails there instead of on the first read. `Consumer::info()` (`poll_info`) returns that `moq_net::track::Info`; a consumer built with `new` surfaces a refusal from its first read.
 

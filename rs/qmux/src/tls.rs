@@ -313,7 +313,7 @@ pub(crate) struct Handshake {
 }
 
 impl Handshake {
-	fn new(peer_certificates: Option<&[CertificateDer<'static>]>, server_name: Option<&str>) -> Arc<Self> {
+	pub(crate) fn new(peer_certificates: Option<&[CertificateDer<'static>]>, server_name: Option<&str>) -> Arc<Self> {
 		Arc::new(Self {
 			peer_certificates: peer_certificates.map(<[_]>::to_vec),
 			server_name: server_name.map(str::to_owned),
@@ -322,17 +322,18 @@ impl Handshake {
 }
 
 impl Session {
-	fn with_tls(mut self, handshake: Arc<Handshake>) -> Self {
+	pub(crate) fn with_tls(mut self, handshake: Arc<Handshake>) -> Self {
 		self.tls = Some(handshake);
 		self
 	}
 
 	/// The certificate chain the peer presented in the TLS handshake, leaf first.
 	///
-	/// On a [`Client`] session this is the server's chain. On a [`Server`] session
-	/// it is the client's, and only when the `rustls::ServerConfig` asked for one
-	/// and the client sent it; its client-certificate verifier has already
-	/// accepted the chain. `None` on a session not carried by TLS.
+	/// On a [`Client`] session, or a [`crate::ws::Client`] session dialed over `wss://`,
+	/// this is the server's chain. On a [`Server`] session it is the client's, and only
+	/// when the `rustls::ServerConfig` asked for one and the client sent it; its
+	/// client-certificate verifier has already accepted the chain. `None` on a session
+	/// not carried by TLS.
 	pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
 		self.tls.as_ref()?.peer_certificates.as_deref()
 	}

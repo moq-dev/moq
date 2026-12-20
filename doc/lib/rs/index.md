@@ -5,9 +5,11 @@ description: The reference implementation, as a set of crates on crates.io
 
 # Rust
 
-The reference implementation. Published crates are on
-[crates.io](https://crates.io/search?q=moq) with API docs on docs.rs; source
-links cover crates awaiting their first release.
+The Rust crates are the reference implementation of MoQ. Find published crates on
+[crates.io](https://crates.io/search?q=moq) and their API docs on docs.rs.
+
+Building the crates requires Rust 1.96 or later. For release builds on macOS,
+use Rust 1.98 or later so macOS 27 can load stripped libraries reliably.
 
 Start with [moq-net](/lib/rs/moq-net) and `moq-tokio` for a connection,
 then add [hang](/lib/rs/hang) for media. To run a tool without embedding it,
@@ -39,12 +41,12 @@ missing required CPU feature before starting transport cryptography.
 | Crate | Does |
 | --- | --- |
 | [moq-net](/lib/rs/moq-net) | The pub/sub layer: sessions, origins, broadcasts, tracks, groups, frames. Transport-agnostic. |
-| [moq-tokio](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP, or Unix sockets (Unix only), from config or CLI flags. |
+| [moq-tokio](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP with or without TLS, or Unix sockets (Unix only), from config or CLI flags. |
 | [qmux](https://docs.rs/qmux) | QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix sockets (Unix only), on kuic's state machine. |
-| [kuic-sock](https://github.com/moq-dev/moq/tree/main/rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
+| [kuic-sock](https://docs.rs/kuic-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
 | [moq-uring](https://docs.rs/moq-uring) | Experimental Linux io\_uring server for moq-lite. |
 | [hang](/lib/rs/hang) | The media layer: catalog, containers, ordered frame delivery. |
-| [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B. |
+| [moq-mux](/lib/rs/moq-mux) | Import and export fMP4/CMAF, MPEG-TS, Matroska, FLV, and Annex-B, and import and index regular MP4. |
 | [moq-archive](https://docs.rs/moq-archive) | [Record and serve broadcasts](/concept/archives) on any `object_store` backend. |
 | [moq-video](/lib/rs/moq-video) | Native capture, hardware encode/decode (Apple, Windows, NVIDIA, VAAPI, V4L2, Android), and GPU rendering. |
 | [kodecs-v4l](https://docs.rs/kodecs-v4l) | Safe Video4Linux 2 bindings, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
@@ -57,9 +59,10 @@ missing required CPU feature before starting transport cryptography.
 | [moq-msf](https://docs.rs/moq-msf) | The IETF MSF catalog. The LOC container is `moq_mux::container::loc`. |
 | [moq-stats](https://docs.rs/moq-stats) | Publish and consume relay traffic counters as tracks. |
 | [kio](/lib/rs/kio) | The async primitives everything polls through, and one clock for time and timers on tokio and a deterministic test simulator. |
-| [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://github.com/moq-dev/moq/tree/main/rs/moq-rtsp), [moq-webrtc](https://github.com/moq-dev/moq/tree/main/rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
+| [kixel-net](https://docs.rs/kixel-net) | Media-agnostic networking primitives (paths, identities, grants, GOAWAY), the poll transport traits, and the sans-IO path-vector router that `moq-net` builds on. |
+| [moq-hls](https://docs.rs/moq-hls), [moq-rtmp](https://docs.rs/moq-rtmp), [moq-srt](https://docs.rs/moq-srt), [moq-rtsp](https://docs.rs/moq-rtsp), [moq-webrtc](https://docs.rs/moq-webrtc) | The [gateways](/bin/), as libraries you can embed with your own auth. |
 | [moq-ffi](https://docs.rs/moq-ffi), [libmoq](/lib/c/) | The UniFFI core behind the language bindings, and the C ABI. |
-| [moq-relay](/bin/relay/), [moq-cli](/bin/cli) | The binaries, also usable as crates. |
+| [moq-relay](/bin/relay/), [moq-cli](/bin/cli) | The relay and the `moq` command. You can also [embed the relay](/bin/relay/#embed). |
 | [web-transport](https://github.com/moq-dev/web-transport) | The WebTransport traits and the browser transport, in a sibling repository. |
 
 ## Quick start
@@ -118,7 +121,9 @@ URLs may be `https://` (QUIC or WebTransport, with a WebSocket fallback),
 `Client::with_credentials` (or `connect::Target::tokens`) rather than the URL: the first rides SETUP (and
 `?jwt=` while an offered version needs it), each other widens the grant in band,
 and `Connection::tokens().set(...)` replaces them before they expire, with
-`answered().await` reporting the relay's verdict. A `?jwt=`
+`answered().await` reporting the relay's verdict and `watch(&token)` following one
+token's own verdict and grant, revocations included (and, for the connection credential,
+a dial the relay refuses for auth before any session, such as with HTTP 401). A `?jwt=`
 already in the URL stays the connection credential, which reaches an older
 relay. `http://` is for a relay on localhost only: it fetches the certificate
 fingerprint unauthenticated, so never send a token over it. QUIC tuning shares

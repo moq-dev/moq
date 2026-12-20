@@ -264,7 +264,7 @@ final class SmokeTests: XCTestCase {
         async let acceptance = acceptNext(server)
 
         let client = try Client(
-            bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true,
+            bind: "127.0.0.1:0", versions: version, tokens: ["setup"], tls: ClientTls(insecure: true), once: true,
             implementation: "app/1.0")
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
@@ -293,15 +293,54 @@ final class SmokeTests: XCTestCase {
         XCTAssertNil(peer.tokens(), "an accepted session presents no tokens")
 
         guard let tokens = session.tokens() else { return XCTFail("a client session has tokens") }
-        try tokens.set(["extra"])
+        XCTAssertThrowsError(try tokens.watch("")) { error in
+            guard case MoqError.Config = error else { return XCTFail("expected Config") }
+        }
+        let setup = try tokens.watch("setup")
+        let extra = try tokens.watch("extra")
+        let late = try tokens.watch("extra")
+        var updates = extra.makeAsyncIterator()
+        guard case .pending = extra.status().verdict else { return XCTFail("expected pending") }
+        XCTAssertNil(extra.status().grant)
+        try tokens.set(["setup", "extra"])
         do {
             try await tokens.answered()
             XCTFail("the default acceptor refuses a token")
         } catch MoqError.Unsupported {}
         XCTAssertEqual(session.grants().grant(), everything)
 
-        peer.cancel(code: 0)
+        guard let denied = try await updates.next(), case .refused(.Unsupported) = denied.verdict else {
+            return XCTFail("expected unsupported")
+        }
+        XCTAssertNil(denied.grant)
+        guard case .refused(.Unsupported) = late.status().verdict else {
+            return XCTFail("expected the current refusal")
+        }
+        guard case .granted = setup.status().verdict else { return XCTFail("expected granted") }
+        XCTAssertEqual(setup.status().grant, everything)
+        setup.cancel()
+        do {
+            _ = try await setup.changed()
+            XCTFail("expected cancellation")
+        } catch MoqError.Cancelled {}
+        XCTAssertEqual(setup.status().grant, everything)
+
+        let idle = try tokens.watch("idle")
+        guard case .pending = idle.status().verdict else { return XCTFail("expected pending") }
+        var delayed = late.makeAsyncIterator()
+        guard case .refused(.Unsupported) = try await delayed.next()?.verdict else {
+            return XCTFail("expected refusal")
+        }
         session.cancel(code: 0)
+        do {
+            _ = try await idle.changed()
+            XCTFail("expected shutdown")
+        } catch MoqError.Closed {}
+        let end = try await updates.next()
+        XCTAssertNil(end)
+        let delayedEnd = try await delayed.next()
+        XCTAssertNil(delayedEnd)
+        peer.cancel(code: 0)
     }
 
     /// A credential is answered by the peer, names a route and a claim, and cancels.
@@ -614,12 +653,16 @@ final class SmokeTests: XCTestCase {
         dynamic.cancel()
     }
 
-    func testBroadcastProducerOpensTracks() throws {
+    func testBroadcastProducerOpensTracks() async throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "events")
         XCTAssertEqual(try track.demand().name, "events")
+        let requests = try track.requests()
         try track.finish()
         try broadcast.close()
+        for try await _ in requests {
+            XCTFail("unexpected fill after close")
+        }
     }
 
     func testBroadcastCloseTwiceIsNoop() throws {
@@ -1230,6 +1273,8 @@ final class SmokeTests: XCTestCase {
                 id: "mic", rendition: rendition,
                 output: Audio.DecoderOutput(format: .f32(), delay: Delay(min: 0, max: nil)))
         )
+        XCTAssertEqual(fixed.sampleRate, 48_000)
+        XCTAssertEqual(fixed.channels, 1)
         XCTAssertEqual(fixed.delay, 0.08, accuracy: 1e-9)
         let initial = estimated.delay
 
@@ -1268,7 +1313,7 @@ final class SmokeTests: XCTestCase {
         )
         try route.announce()
 
-        // Seed the track so a subscriber joining below lands on encoded media.
+        // Exercise an encoder that rested before the decoder subscribed.
         let rgba = Data(repeating: 0x80, count: 320 * 240 * 4)
         try await video.cut()
         for i in 0..<10 {

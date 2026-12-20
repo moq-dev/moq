@@ -1,8 +1,8 @@
 // Cross-language interop client for the smoke test, built against the ergonomic
-// moq.dev/moq wrapper (package moq: Dial, CreateBroadcast,
-// PublishVideoStream, SubscribeMedia, range-over-func frame iterators). The raw
-// uniffi-bindgen-go surface lives in moq.dev/moq-ffi; this client
-// exercises the idiomatic wrapper a real Go user would reach for.
+// moq.dev/moq wrapper (package moq: Dial, Route, Follow; package media: stream
+// importer, catalog, and track consumers). The raw uniffi-bindgen-go surface
+// lives in moq.dev/moq-ffi; this client exercises the idiomatic wrapper a real
+// Go user would reach for.
 //
 // publish reads raw Annex-B H.264 from stdin (e.g. piped from ffmpeg) and feeds
 // it to a streaming importer, which infers frame boundaries. subscribe connects,
@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"moq.dev/moq"
+	moqmedia "moq.dev/moq/media"
 )
 
 const readChunk = 64 * 1024
@@ -61,33 +62,36 @@ func main() {
 	}
 }
 
+// The relay uses a self-signed cert, so verification is off.
+var config = moq.ClientConfig{TLS: moq.ClientTLS{Insecure: true}}
+
 func publish(url, broadcast string) error {
-	// The relay uses a self-signed cert, so verification is off. With no origin
-	// options, Dial shares one origin for publish + consume.
-	client, err := moq.Dial(context.Background(), url, moq.WithTLSVerify(false))
+	client, err := moq.Dial(context.Background(), url, config)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
 
-	producer, err := client.CreateBroadcast(broadcast)
+	// Hold the route for the lifetime of the publish loop; Close on its
+	// broadcast unpublishes.
+	route, err := client.Route(broadcast, moq.RouteOptions{Hidden: true})
 	if err != nil {
 		return err
 	}
-	defer producer.Finish()
+	defer route.Cancel()
+	producer := route.Broadcast()
+	defer producer.Close()
 
-	// avc3: a self-describing Annex-B H.264 stream the importer can frame on its
-	// own. PublishVideoStream feeds the raw byte stream; whole frames are emitted
-	// as they complete.
-	media, err := producer.PublishVideoStream(moq.VideoFormatAvc3)
+	// The stream importer frames a raw Annex-B H.264 byte stream on its own and
+	// emits whole frames as they complete.
+	media, err := moqmedia.NewVideoTrackStreamProducer(producer, moqmedia.Named{}, moqmedia.VideoInit{Format: moqmedia.H264VideoFormat()})
 	if err != nil {
 		return err
 	}
-	defer media.Finish()
+	defer media.Close()
 
-	// CreateBroadcast only registers the path locally; Announce advertises it to
-	// the relay, once its tracks exist.
-	if err := producer.Announce(moq.Route{}); err != nil {
+	// Announce once the tracks exist, so a subscriber never sees an empty catalog.
+	if err := route.Announce(); err != nil {
 		return err
 	}
 
@@ -113,44 +117,50 @@ func publish(url, broadcast string) error {
 
 func subscribe(url, broadcast string, timeoutS float64) error {
 	// The whole subscribe must complete within the timeout; a cancelled context
-	// aborts any in-flight wrapper call and unblocks the frame iterator.
+	// aborts any in-flight wrapper call.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutS*float64(time.Second)))
 	defer cancel()
 
-	client, err := moq.Dial(ctx, url, moq.WithTLSVerify(false))
+	client, err := moq.Dial(ctx, url, config)
 	if err != nil {
 		return err
 	}
 	defer client.Close()
 
-	announced, err := client.AnnouncedBroadcast(broadcast)
+	following, err := client.Follow(broadcast, nil)
 	if err != nil {
 		return err
 	}
-	defer announced.Cancel()
+	defer following.Cancel()
 
-	bc, err := announced.Available(ctx)
-	if err != nil {
-		return err
-	}
-
-	name, video, err := videoTrack(ctx, bc)
+	// The first answer is the broadcast once it is announced.
+	bc, err := following.Available(ctx)
 	if err != nil {
 		return err
 	}
 
-	media, err := bc.SubscribeMedia(ctx, name, video.Container, nil)
+	id, video, err := videoTrack(ctx, bc)
+	if err != nil {
+		return err
+	}
+
+	media, err := moqmedia.NewTrackConsumer(ctx, bc, moqmedia.TrackConfig{Rendition: moqmedia.VideoRendition(id, video)})
 	if err != nil {
 		return err
 	}
 	defer media.Cancel()
 
-	for frame, err := range media.Frames(ctx) {
+	for read, err := range media.All(ctx) {
 		if err != nil {
 			return err
 		}
-		if len(frame.Payload) > 0 {
-			fmt.Fprintf(os.Stderr, "received %d bytes from %q\n", len(frame.Payload), broadcast)
+		// Gaps, the end marker, and unknown records carry no media payload.
+		value, ok := read.(moqmedia.ReadFrame)
+		if !ok {
+			continue
+		}
+		if len(value.Frame.Payload) > 0 {
+			fmt.Fprintf(os.Stderr, "received %d bytes from %q\n", len(value.Frame.Payload), broadcast)
 			return nil
 		}
 	}
@@ -160,20 +170,20 @@ func subscribe(url, broadcast string, timeoutS float64) error {
 // videoTrack waits for a catalog update that actually carries a video track. A
 // lazy publisher (e.g. the browser, which only encodes on demand) may announce
 // video in a later update, not the first snapshot.
-func videoTrack(ctx context.Context, bc *moq.BroadcastConsumer) (string, moq.Video, error) {
-	cat, err := bc.SubscribeCatalog(ctx)
+func videoTrack(ctx context.Context, bc *moq.BroadcastConsumer) (string, moqmedia.Video, error) {
+	catalogs, err := moqmedia.NewCatalogConsumer(ctx, bc, 0)
 	if err != nil {
-		return "", moq.Video{}, err
+		return "", moqmedia.Video{}, err
 	}
-	defer cat.Cancel()
+	defer catalogs.Cancel()
 
-	for catalog, err := range cat.Updates(ctx) {
+	for catalog, err := range catalogs.All(ctx) {
 		if err != nil {
-			return "", moq.Video{}, err
+			return "", moqmedia.Video{}, err
 		}
-		for name, video := range catalog.Video {
-			return name, video, nil
+		for id, video := range catalog.Video {
+			return id, video, nil
 		}
 	}
-	return "", moq.Video{}, fmt.Errorf("catalog stream ended without a video track")
+	return "", moqmedia.Video{}, fmt.Errorf("catalog stream ended without a video track")
 }

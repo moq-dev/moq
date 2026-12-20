@@ -4,9 +4,12 @@
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-	/// The source catalog has no rendition the transcoder can decode: it needs
-	/// an H.264, H.265, or AV1 rendition local to the source broadcast.
-	#[error("no transcodable video rendition in the source catalog")]
+	/// Linger and a session budget use incompatible lifecycle policies.
+	#[error("config.linger and config.sessions cannot both be set")]
+	LingerWithSessions,
+
+	/// The source ended before offering usable media.
+	#[error("no transcodable rendition in the source catalog")]
 	NoSource,
 
 	/// The chosen source rendition doesn't declare coded dimensions, so rungs
@@ -41,4 +44,8 @@ pub enum Error {
 	/// Frame scaling failure.
 	#[error("scale failed: {0}")]
 	Scale(String),
+
+	/// Audio decoding, sample conversion or encoding failed.
+	#[error(transparent)]
+	Audio(#[from] moq_audio::Error),
 }

@@ -27,7 +27,8 @@ interface Env {
 const ENDPOINT = "https://s3.us-east-005.backblazeb2.com";
 
 // A missing secret throws here: a deploy error, not a read failure. No
-// retries: a failed read is a miss now, not seconds of backoff while Nix waits.
+// retries: a failed read answers now, not after seconds of backoff while Nix
+// waits.
 function client(accessKeyId: string, secretAccessKey: string): AwsClient {
 	return new AwsClient({ accessKeyId, secretAccessKey, service: "s3", region: "us-east-005", retries: 0 });
 }
@@ -62,11 +63,41 @@ function cacheControl(key: string): string {
 	return "public, max-age=300";
 }
 
-// B2 answers a throttle or an outage this way; Nix should build from source
-// rather than disable the cache, which it does on a server error.
+// B2 answers a throttle or an outage this way. The read is inconclusive: the
+// path may well be in that bucket.
 function unavailable(status: number): boolean {
 	return status === 429 || status >= 500;
 }
+
+// S3's documented error codes for a request signed with a wrong or deleted
+// key: a deploy error. B2 answers a cap it reached with 403 AccessDenied
+// instead, the same code as a key lacking read access, so any other refusal
+// is inconclusive. The codes are B2's contract; its message text is not.
+const REJECTED_KEY = new Set(["SignatureDoesNotMatch", "InvalidAccessKeyId"]);
+
+function refused(status: number): boolean {
+	return status === 401 || status === 403;
+}
+
+// The S3 error code B2 refused a read with, if it gave one. A HEAD answer has
+// no body to carry it, so a refused HEAD asks again with a GET.
+async function refusalCode(client: AwsClient, url: string, response: Response): Promise<string | undefined> {
+	if (!response.body) {
+		const retried = await client.fetch(url).catch(() => undefined);
+		if (!retried) return undefined;
+		response = retried;
+	}
+	// Only an error body is short; a read that now succeeds is no refusal.
+	if (!refused(response.status)) {
+		await discard(response);
+		return undefined;
+	}
+	const text = await response.text().catch(() => "");
+	return /<Code>([^<]+)<\/Code>/.exec(text)?.[1];
+}
+
+// How long Nix should wait before asking again after an inconclusive read.
+const RETRY_AFTER = "1";
 
 // Drops a body the Worker won't forward. One that already failed has nothing
 // left to drop, and its failure must not end the bucket fallback.
@@ -113,19 +144,22 @@ function resume(
 					return controller.enqueue(chunk.value);
 				}
 
-				// Only the same object continues the stream: the etag guard turns an
-				// overwrite into 412, which ends the stream instead of splicing bytes.
+				// Only the same object continues the stream. Cloudflare doesn't
+				// forward conditional headers on a Worker's subrequests, so a signed
+				// If-Match fails B2's signature check; compare the answer instead.
 				try {
-					const next = await client.fetch(url, {
-						headers: { Range: `bytes=${sent}-`, "If-Match": first.etag },
-					});
-					if (next.status === 412) {
-						await discard(next);
-						return controller.error(new Error(`object changed mid-read: ${key}`));
-					}
+					const next = await client.fetch(url, { headers: { Range: `bytes=${sent}-` } });
 					if (next.status !== 206 || !next.body) {
 						await discard(next);
 						throw new Error(`ranged read answered ${next.status}`);
+					}
+					const range = next.headers.get("Content-Range");
+					if (
+						next.headers.get("ETag") !== first.etag ||
+						range !== `bytes ${sent}-${first.size - 1}/${first.size}`
+					) {
+						await discard(next);
+						return controller.error(new Error(`object changed mid-read: ${key}`));
 					}
 					if (cancelled) return next.body.cancel();
 					reader = next.body.getReader();
@@ -156,7 +190,7 @@ export default {
 		}
 
 		if (!key) {
-			return new Response("MoQ Nix binary cache. See https://moq.dev/setup/install for usage.\n", {
+			return new Response("MoQ Nix binary cache. See https://doc.moq.dev/setup/install for usage.\n", {
 				headers: { "Content-Type": "text/plain; charset=utf-8" },
 			});
 		}
@@ -174,18 +208,20 @@ export default {
 				failed = true;
 				continue;
 			}
-			// A rejected signature or key is a deploy error. The account sets no
-			// download cap, so B2 has no other reason to answer this way.
-			if (response.status === 401 || response.status === 403) {
-				await discard(response);
-				throw new Error(`${bucket} rejected the read of ${key}: ${response.status}`);
+			if (refused(response.status)) {
+				const code = await refusalCode(client, url, response);
+				if (code && REJECTED_KEY.has(code)) {
+					throw new Error(`${bucket} rejected the read of ${key}: ${response.status} ${code}`);
+				}
+				console.error(`Nix cache read refused: ${bucket}/${key} answered ${response.status} ${code ?? ""}`);
+				failed = true;
+				continue;
 			}
 			if (response.status !== 200) {
 				await discard(response);
-				// Treat an unavailable read as a miss, so the other bucket can still
-				// serve the path and Nix otherwise builds it from source without
-				// disabling the cache. Any other answer refuses the request's key,
-				// such as one too long, and is a plain miss.
+				// An unavailable read leaves the other bucket to serve the path. Any
+				// other answer refuses the request's key, such as one too long, and
+				// is a plain miss.
 				if (unavailable(response.status)) {
 					console.error(`Nix cache read unavailable: ${bucket}/${key} answered ${response.status}`);
 					failed = true;
@@ -219,8 +255,17 @@ export default {
 			return new Response(readable, { headers });
 		}
 
-		// Keep intermediaries from caching a transient failure as missing.
-		const headers = failed ? { "Cache-Control": "no-store" } : undefined;
-		return new Response("Not Found", { status: 404, headers });
+		// Nix caches a missing narinfo for an hour (narinfo-cache-negative-ttl)
+		// whatever Cache-Control says, and a CI-only path misses the release
+		// bucket, so one inconclusive read answered 404 would force source builds
+		// for that hour. A 503 is retried, and at worst skips the cache for a
+		// minute. Only a definite miss in every bucket is a 404.
+		if (failed) {
+			return new Response("Service Unavailable", {
+				status: 503,
+				headers: { "Cache-Control": "no-store", "Retry-After": RETRY_AFTER },
+			});
+		}
+		return new Response("Not Found", { status: 404 });
 	},
 };

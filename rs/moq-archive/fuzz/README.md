@@ -9,11 +9,11 @@ just rs fuzz archive
 ```
 
 Extra arguments pass through to libFuzzer, so `just rs fuzz archive -- -max_total_time=300`
-bounds a run. The Nightly workflow runs it for five minutes, resumes from the previous
+bounds a run. The Weekly workflow runs it for five minutes, resumes from the previous
 run's minimized corpus, and uploads failure inputs as workflow artifacts.
 
 The target body is in `moq-archive`'s `fuzz` module (`src/fuzz.rs`), because the layout is
-private, and so `just check` replays it on stable. `just rs fuzz` regenerates `seeds/` from
+private, and so `just check` replays it on stable. `just rs fuzz` regenerates `fuzz/seeds/<target>/` from
 `moq_archive::fuzz::seeds()` before each run. See
 [moq-mux's README](../../moq-mux/fuzz/README.md) for the corpus layout and calling
 `cargo fuzz` directly.

@@ -127,6 +127,19 @@ impl Published for hang::catalog::BinaryConfig {}
 impl Published for hang::catalog::VideoConfig {}
 impl Published for hang::catalog::AudioConfig {}
 impl Published for hang::catalog::TextConfig {}
+impl Published for hang::catalog::ThumbnailConfig {}
+
+impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::ThumbnailConfig {
+	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
+		catalog.thumbnail.renditions.insert(name.to_string(), self);
+	}
+	fn get_mut<'a>(catalog: &'a mut Catalog<E>, name: &str) -> Option<&'a mut Self> {
+		catalog.thumbnail.renditions.get_mut(name)
+	}
+	fn remove(catalog: &mut Catalog<E>, name: &str) {
+		catalog.thumbnail.remove(name);
+	}
+}
 
 impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::JsonConfig {
 	fn insert(self, catalog: &mut Catalog<E>, name: &str) {
@@ -329,7 +342,7 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::VideoConfig {
 			.with_jitter(self.jitter)
 			.with_bitrate(self.bitrate)
 			.with_delay(self.delay)
-			.with_framerate(self.framerate)
+			.with_framerate(self.framerate.filter(|fps| *fps != 0.0))
 	}
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;
@@ -362,7 +375,10 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::AudioConfig {
 	}
 	fn set_estimate(&mut self, estimate: Estimate) {
 		self.jitter = estimate.jitter;
-		self.bitrate = estimate.bitrate;
+		// Gaps change measured throughput, but PCM bitrate is fixed by the sample format.
+		if self.codec != hang::catalog::AudioCodec::Pcm {
+			self.bitrate = estimate.bitrate;
+		}
 		self.delay = estimate.delay;
 	}
 }
@@ -432,6 +448,13 @@ fn check_identity<E: CatalogExt>(previous: &Catalog<E>, next: &Catalog<E>, name:
 	}
 	if let (Some(previous), Some(next)) = (previous.text.renditions.get(name), next.text.renditions.get(name))
 		&& !previous.same_identity(next)
+	{
+		return Err(crate::Error::IdentityChanged(name.to_string()));
+	}
+	if let (Some(previous), Some(next)) = (
+		previous.thumbnail.renditions.get(name),
+		next.thumbnail.renditions.get(name),
+	) && (previous.mime != next.mime || previous.width != next.width || previous.height != next.height)
 	{
 		return Err(crate::Error::IdentityChanged(name.to_string()));
 	}
@@ -836,6 +859,14 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 		Ok(())
 	}
 
+	/// Write `config` into the catalog and publish it as a dropped catalog [`Guard`](super::Guard)
+	/// does: a failed publish drops the catalog tracks rather than returning. Errors only when
+	/// `config` is refused before it reaches the catalog.
+	pub(crate) fn replace_on_drop(&mut self, config: C) -> crate::Result<()> {
+		drop(self.stage(config)?);
+		Ok(())
+	}
+
 	/// Write `config` into the catalog, leaving the caller to choose how the guard publishes it.
 	fn stage(&mut self, config: C) -> crate::Result<super::Guard<'_, E>> {
 		if !self.present {
@@ -883,6 +914,7 @@ mod tests {
 	}
 
 	fn video_track() -> (moq_net::broadcast::Producer, super::super::Producer, VideoTrack) {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -954,6 +986,7 @@ mod tests {
 
 	#[test]
 	fn audio_identity_edits_are_refused_without_changing_the_catalog() {
+		let _clock = crate::clock::mock();
 		let original = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
 		let mut changed = Vec::new();
 		let mut codec = original.clone();
@@ -1171,6 +1204,7 @@ mod tests {
 
 	#[test]
 	fn published_text_jitter_never_decreases() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -1196,6 +1230,7 @@ mod tests {
 
 	#[test]
 	fn importer_returns_rejected_jitter() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		let reserved = catalog.reserve();
@@ -1446,6 +1481,7 @@ mod tests {
 	/// that hand-wrote one through the guard still gets to keep it.
 	#[test]
 	fn an_existing_entry_owns_its_name() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = super::super::Producer::new(&mut broadcast, super::super::Config::default()).unwrap();
 		catalog.edit().unwrap().video.insert("v", config(None, None)).unwrap();
@@ -1524,6 +1560,7 @@ mod tests {
 		}
 
 		fn produce() -> (moq_net::broadcast::Producer, crate::catalog::Producer<TelemetryExt>) {
+			let _clock = crate::clock::mock();
 			let mut broadcast = moq_net::broadcast::Info::new().produce();
 			let config = crate::catalog::Config::default().with_catalog(Catalog::<TelemetryExt>::default());
 			let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();

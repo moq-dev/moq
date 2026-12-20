@@ -18,6 +18,7 @@ import {
 	MAX_RENDER_DRIFT,
 	METRIC_KEYS,
 	type Ms,
+	type RateStep,
 	type Row,
 	type Sample,
 	type Shaper,
@@ -27,6 +28,7 @@ import {
 	type Summary,
 	type Void,
 } from "./schema.ts";
+import { video } from "./video.ts";
 
 /** Everything a row left behind. */
 export type Input = {
@@ -36,6 +38,8 @@ export type Input = {
 	voids: Void[];
 	notes: string[];
 	shaper: Shaper | null;
+	/** The shaped downlink rate over the run, on the `viewer` clock, or empty when no rate was shaped. */
+	schedule: RateStep[];
 	/** Discarded after first audio: every profile spends its first seconds converging on purpose. */
 	warmupMs: Ms;
 };
@@ -79,14 +83,17 @@ function slope(xs: number[], ys: number[]): number | null {
 /** How far before a disturbance audio's resting point is read from. */
 const REST_MS = 5000;
 
+/** Half a 10 ms stretch hop: inside this lag the player already holds on the shared clock. */
+const HALF_HOP_MS = 5;
+
 /** One codec frame of a row, the tolerance for audio being back where it rested. */
 const frameMs = (row: Row): Ms => (row.codec === "aac" ? (1024 / row.rate) * 1000 : BUCKET_MS);
 
 /**
  * The longest time audio took to return after a disturbance, in ms, or null when it never had a
  * resting point to leave. Audio rests at the median lag of the {@link REST_MS} before each sample,
- * leaving out earlier disturbances; one starts at the first sample stalled or more than `frame` off
- * that rest, either way, and ends at the next sample back within `frame` of it. One still open at
+ * leaving out earlier disturbances. A stall or excursion beyond both a frame from rest and half a
+ * hop from the clock ends when playing within either tolerance. One still open at
  * the end lasts to the last sample, so a later one, always shorter, cannot raise the longest. Samples
  * before `from` only set the rest, so where audio settled during a tune-in is its rest at `from`.
  */
@@ -109,7 +116,9 @@ export function recovery(
 		const rest = median(before);
 		if (rest === undefined) continue;
 		longest ??= 0;
-		const back = (s: Point) => !s.stalled && s.lag !== undefined && Math.abs(s.lag - rest) <= frame;
+		// After a reference change audio can settle on the clock and never revisit its former lag.
+		const back = (s: Point) =>
+			!s.stalled && s.lag !== undefined && (Math.abs(s.lag - rest) <= frame || Math.abs(s.lag) <= HALF_HOP_MS);
 		if (back(onset) || (onset.lag === undefined && !onset.stalled)) continue;
 		let end = samples.findIndex((s, j) => j > i && back(s));
 		if (end < 0) end = samples.length - 1;
@@ -220,6 +229,8 @@ export function analyze(input: Input): Summary {
 	const playerSkips = rise((s) => s.playerSkips);
 	const trimmed = rise((s) => s.trimmed);
 	const accelerated = rise((s) => s.accelerated);
+	const clicks = rise((s) => s.clicks);
+	const buzz = rise((s) => s.buzz);
 
 	// ── the playhead ────────────────────────────────────────────────────────
 	// The media clock's rate against the viewer's, a property of the source rather than the player.
@@ -241,8 +252,6 @@ export function analyze(input: Input): Summary {
 		const lag = lagOf(s);
 		return lag === undefined ? [] : [lag];
 	});
-	// Measured against where audio rested before each disturbance, not zero: a player may settle a
-	// little either side of the clock, and how far is `av_lag_ms_p50`'s to grade.
 	// The warmup's last `REST_MS` sets where audio rests going into the window, so a disturbance at its
 	// start is measured too.
 	const recover = recovery(
@@ -270,6 +279,34 @@ export function analyze(input: Input): Summary {
 
 	const loads = window.flatMap((s) => (s.renderLoad === undefined ? [] : [s.renderLoad]));
 
+	// ── video ───────────────────────────────────────────────────────────────
+	// A rate step before the window would grade pictures nobody measured, so the window must hold every
+	// change of the schedule.
+	const early = input.schedule.slice(1).find((step) => step.at < t0);
+	if (early && first) {
+		voids.push({
+			assertion: "window",
+			detail: `the rate changed ${round(t0 - early.at)} ms before the graded window began`,
+		});
+	}
+	const pictures = video({
+		frames: samples.flatMap((s) => s.frames ?? []),
+		ladder: environment?.video ?? [],
+		schedule: input.schedule,
+		audioBitrate: environment?.bitrate ?? 0,
+		from: t0,
+		to: t1,
+	});
+	// An A/V row graded on audio alone would pass as a baseline for video it never showed.
+	if (
+		(input.schedule.length > 0 || (environment?.video?.length ?? 0) > 0) &&
+		first &&
+		pictures.video_freezes_total === null
+	) {
+		voids.push({ assertion: "video", detail: "the player put up no picture in the graded window" });
+	}
+	const videoLate = rise((s) => s.videoLate);
+
 	const metrics: Record<string, number | null> = Object.fromEntries(METRIC_KEYS.map((k) => [k, null]));
 	const perMin = (total: number) => round(total / minutes);
 	Object.assign(metrics, {
@@ -290,6 +327,9 @@ export function analyze(input: Input): Summary {
 		trimmed_ms_per_min: trimmed === null ? null : perMin(trimmed),
 		accelerated_ms_total: round(accelerated),
 		accelerated_ms_per_min: accelerated === null ? null : perMin(accelerated),
+		clicks_total: clicks,
+		clicks_per_min: clicks === null ? null : perMin(clicks),
+		buzz_ms_total: round(buzz),
 		stalled_share: round(stalledShare, 3),
 		silence_share: round(silence, 3),
 		av_lag_ms_p50: round(percentile(behind, 50)),
@@ -300,6 +340,23 @@ export function analyze(input: Input): Summary {
 		target_ms_max: round(percentile(targets, 100)),
 		converge_ms_last: round(converge),
 		render_load_max: round(percentile(loads, 100), 3),
+		video_freezes_total: pictures.video_freezes_total,
+		video_freezes_per_min: pictures.video_freezes_total === null ? null : perMin(pictures.video_freezes_total),
+		video_freeze_ms_total: round(pictures.video_freeze_ms_total),
+		video_freeze_ms_max: round(pictures.video_freeze_ms_max),
+		video_cadence_ms_p95: round(percentile(pictures.video_cadence_ms, 95)),
+		video_cadence_ms_max: round(percentile(pictures.video_cadence_ms, 100)),
+		video_bursts_total: pictures.video_bursts_total,
+		video_bursts_per_min: pictures.video_bursts_total === null ? null : perMin(pictures.video_bursts_total),
+		video_late_total: videoLate,
+		video_late_per_min: videoLate === null ? null : perMin(videoLate),
+		video_skew_ms_p50: round(percentile(pictures.video_skew_ms, 50)),
+		video_skew_ms_p95: round(percentile(pictures.video_skew_ms, 95)),
+		video_recover_ms_max: round(pictures.video_recover_ms_max),
+		video_downgrade_ms_max: round(pictures.video_downgrade_ms_max),
+		video_upgrade_ms_max: round(pictures.video_upgrade_ms_max),
+		video_switches_total: pictures.video_switches_total,
+		video_reversals_max: pictures.video_reversals_max,
 	});
 
 	// ── stages ──────────────────────────────────────────────────────────────
@@ -332,7 +389,7 @@ export function analyze(input: Input): Summary {
 	];
 
 	return {
-		version: 1,
+		version: 2,
 		row,
 		windowMs: round(t1 - t0) ?? 0,
 		warmupMs,

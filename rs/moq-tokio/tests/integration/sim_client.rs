@@ -11,7 +11,7 @@ use std::{
 
 use kio::clock::Instant;
 use moq_net::{Timescale, Timestamp, track};
-use moq_tokio::quic::driver::sim::{Link, Network, Path};
+use moq_tokio::quic::driver::sim::{Bottleneck, Link, Network, Path};
 
 const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
 const PORT: u16 = 443;
@@ -69,6 +69,43 @@ fn transports() {
 	}
 }
 
+/// WebTransport costs one round trip over raw QUIC, its CONNECT, and no more: the server sends
+/// its HTTP/3 SETTINGS in its first 1-RTT flight (0.5-RTT data), so the client holds them by the
+/// time its own handshake completes and sends its CONNECT at once.
+#[test]
+fn webtransport_startup() {
+	const LATENCY: Duration = Duration::from_millis(50);
+	const RTT: Duration = Duration::from_millis(100);
+	let startup = |scheme: &'static str| {
+		kio::clock::sim::run(async move {
+			let network = Network::new(1);
+			let server = Server::start(&network, server_addr(1)).await;
+			let start = Instant::now();
+			let (connection, _publisher) = publish(&network, &[server.addr], scheme, &server.fingerprints, |client| {
+				let path = Path {
+					latency: LATENCY,
+					link: Link::default(),
+				};
+				network.path(client, server.addr, |p| *p = path.clone());
+				network.path(server.addr, client, |p| *p = path);
+			});
+			let _connection = kio::clock::timeout(TIMEOUT, connection)
+				.await
+				.expect("never connected")
+				.expect("the dial failed");
+			Instant::now() - start
+		})
+	};
+	let quic = startup("moqt");
+	let webtransport = startup("https");
+	// Each round trip also carries the packets' transmission times, a few microseconds.
+	let extra = webtransport.saturating_sub(quic);
+	assert!(
+		extra > RTT / 2 && extra < RTT * 3 / 2,
+		"raw QUIC connected after {quic:?}, WebTransport after {webtransport:?}"
+	);
+}
+
 /// Happy Eyeballs across two addresses: the first answers over a path whose handshake takes
 /// seconds, so the client dials the second after the race delay, and that one wins.
 #[test]
@@ -114,6 +151,62 @@ fn happy_eyeballs() {
 			"the slow address also connected"
 		);
 		assert_eq!(connection.connects(), 1);
+	});
+}
+
+/// Path MTU discovery is on by default: the client probes past 1200 bytes on a 1500-byte path,
+/// and when the path shrinks to QUIC's 1200-byte floor mid-broadcast, dropping larger datagrams
+/// without a word, it falls back and every group still arrives.
+#[test]
+fn a_shrinking_path_mtu_falls_back_to_the_floor() {
+	kio::clock::sim::run(async {
+		let network = Network::new(1);
+		let mut server = Server::start(&network, server_addr(1)).await;
+		let addr = server.addr;
+		let mut client = None;
+		let (connection, publisher) = publish(&network, &[addr], "moqt", &server.fingerprints.clone(), |from| {
+			client = Some(from);
+			// 2 Mbit/s behind 100 ms of queue, so the probes queue as the media does.
+			let mut link = Link::default();
+			link.bottleneck = Some(Bottleneck::timed(250_000, Duration::from_millis(100)));
+			link.set_mtu(Some(1500));
+			let path = Path {
+				latency: Duration::from_millis(20),
+				link,
+			};
+			network.path(from, addr, |p| *p = path.clone());
+			network.path(addr, from, |p| *p = path);
+		});
+		let client = client.expect("paths set");
+		let connection = kio::clock::timeout(TIMEOUT, connection)
+			.await
+			.expect("never connected")
+			.expect("the dial failed");
+		let session = kio::clock::timeout(TIMEOUT, server.sessions.recv())
+			.await
+			.expect("never connected")
+			.expect("the server stopped");
+
+		let shrink = async {
+			kio::clock::sleep(INTERVAL * (GROUPS / 2) as u32).await;
+			for (from, to) in [(client, addr), (addr, client)] {
+				network.path(from, to, |path| path.link.set_mtu(Some(1200)));
+			}
+		};
+		let groups = kio::clock::timeout(TIMEOUT, async {
+			let ((), groups, ()) = futures::join!(publisher.run(), read(&server.origin), shrink);
+			groups
+		})
+		.await
+		.expect("the track never finished");
+		assert_eq!(groups, (0..GROUPS).collect::<Vec<_>>());
+		let oversized: u64 = [(client, addr), (addr, client)]
+			.into_iter()
+			.map(|(from, to)| network.path(from, to, |path| path.link.oversized()))
+			.sum();
+		assert!(oversized > 0, "nothing ever sent past 1200 bytes");
+		assert_eq!(connection.connects(), 1, "the shrink cost the session");
+		drop(session);
 	});
 }
 
@@ -462,7 +555,7 @@ async fn redial_waits(accepts: &mut futures::channel::mpsc::UnboundedReceiver<In
 
 /// Two servers that each outlive the initial backoff can still bounce the client between them
 /// forever. The first move is a healthy migration; every return after it is a loop that waits
-/// out the jittered backoff, between half of a delay escalating to the cap and all of it. The
+/// out the jittered backoff, between a quarter of a delay escalating to the cap and all of it. The
 /// redirects are still honoured: a loop is something to slow down, not a failure.
 ///
 /// On the simulator, so each session lives exactly [`LIFE`]: on the host clock a stalled
@@ -480,7 +573,7 @@ fn two_peers_redirecting_to_each_other_escalate_the_backoff() {
 			for (hop, (wait, delay)) in waits.into_iter().zip(delays).enumerate() {
 				// The clean path's dial and handshake add only the simulator's per-step nanoseconds.
 				assert!(
-					wait >= delay / 2 && wait <= delay + Duration::from_micros(10),
+					wait >= delay / 4 && wait <= delay + Duration::from_micros(10),
 					"rotate {rotate}, hop {hop}: waited {wait:?} against a {delay:?} backoff"
 				);
 			}

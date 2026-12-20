@@ -30,13 +30,12 @@ import hashlib
 import sys
 from dataclasses import dataclass
 
-PKT = 188
-SYNC = 0x47
+import tslib
+
 HARD, SHAPE = "hard", "shape"
 AVC_STREAM_TYPE = 0x1B
 NAL_SLICE, NAL_IDR, NAL_SEI = 1, 5, 6
 SEI_RECOVERY_POINT = 6
-TS_WRAP = 1 << 33
 # Two recovery points with leading pictures is the least that crosses a GOP boundary
 # the fixture did not start at, which the first GOP after an IDR never does.
 MIN_RECOVERY_POINTS = 2
@@ -60,57 +59,24 @@ def fail(message):
 
 
 def packets(path):
-    with open(path, "rb") as f:
-        data = f.read()
-    if not data or len(data) % PKT or data[0] != SYNC:
-        fail(f"{path} is not a 188-byte-aligned transport stream")
-    return [data[i : i + PKT] for i in range(0, len(data), PKT)]
-
-
-def pid_of(pkt):
-    return ((pkt[1] & 0x1F) << 8) | pkt[2]
-
-
-def payload(pkt):
-    """The packet's payload, or None when it has none."""
-    afc = (pkt[3] >> 4) & 0x3
-    if not afc & 0x1:
-        return None
-    start = 4 + (1 + pkt[4] if afc & 0x2 else 0)
-    return pkt[start:] if start < PKT else None
-
-
-def section(pkt):
-    """The PSI section starting in this packet (PAT and PMT fit in one here)."""
-    body = payload(pkt)
-    if body is None or not pkt[1] & 0x40:
-        return None
-    return body[1 + body[0] :]
+    try:
+        return tslib.read(path)
+    except ValueError as err:
+        fail(f"{path}: {err}")
 
 
 def video_pid(path, pkts):
     pmt = None
     for pkt in pkts:
-        pid = pid_of(pkt)
-        if pmt is None and pid == 0 and (sec := section(pkt)):
-            # First program entry after the 8-byte header; program 0 is the NIT.
-            for i in range(8, 3 + (((sec[1] & 0x0F) << 8) | sec[2]) - 4, 4):
-                if (sec[i] << 8 | sec[i + 1]) != 0:
-                    pmt = ((sec[i + 2] & 0x1F) << 8) | sec[i + 3]
-                    break
-        elif pid == pmt and (sec := section(pkt)):
-            end = 3 + (((sec[1] & 0x0F) << 8) | sec[2]) - 4
-            i = 12 + (((sec[10] & 0x0F) << 8) | sec[11])
-            while i + 5 <= end:
-                if sec[i] == AVC_STREAM_TYPE:
-                    return ((sec[i + 1] & 0x1F) << 8) | sec[i + 2]
-                i += 5 + (((sec[i + 3] & 0x0F) << 8) | sec[i + 4])
+        pid = tslib.pid(pkt)
+        if pmt is None and pid == 0 and (sec := tslib.section(pkt)):
+            pmt = next(iter(tslib.pat(sec).values()), None)
+        elif pid == pmt and (sec := tslib.section(pkt)):
+            for stream_type, es, _ in tslib.pmt(sec)[1]:
+                if stream_type == AVC_STREAM_TYPE:
+                    return es
             fail(f"{path}: the PMT lists no H.264 stream")
     fail(f"{path}: no PAT/PMT found")
-
-
-def timestamp(b):
-    return ((b[0] >> 1) & 0x7) << 30 | b[1] << 22 | (b[2] >> 1) << 15 | b[3] << 7 | b[4] >> 1
 
 
 def nal_units(es):
@@ -154,7 +120,7 @@ def access_units(path):
     pid = video_pid(path, pkts)
     pes = []
     for pkt in pkts:
-        if pid_of(pkt) != pid or (body := payload(pkt)) is None:
+        if tslib.pid(pkt) != pid or not (body := tslib.payload(pkt)):
             continue
         if pkt[1] & 0x40:
             rai = bool(pkt[3] & 0x20 and pkt[4] and pkt[5] & 0x40)
@@ -165,8 +131,8 @@ def access_units(path):
     for rai, b in pes:
         if b[:3] != b"\x00\x00\x01" or not b[7] & 0x80:
             fail(f"{path}: a video PES carries no PTS")
-        pts = timestamp(b[9:14])
-        dts = timestamp(b[14:19]) if b[7] & 0x40 else pts
+        pts = tslib.timestamp(b[9:14])
+        dts = tslib.timestamp(b[14:19]) if b[7] & 0x40 else pts
         digest, idr, recovery = hashlib.sha1(), False, False
         for nal in nal_units(bytes(b[9 + b[8] :])):
             kind = nal[0] & 0x1F
@@ -176,11 +142,6 @@ def access_units(path):
             recovery |= kind == NAL_SEI and has_recovery_point(nal)
         units.append(AccessUnit(digest.digest(), pts, dts, rai, idr, recovery))
     return units
-
-
-def delta(a, b):
-    """a - b on the 33-bit timestamp circle."""
-    return (a - b + TS_WRAP // 2) % TS_WRAP - TS_WRAP // 2
 
 
 def is_rap(unit):
@@ -194,7 +155,7 @@ def leading(units):
         if is_rap(unit):
             rap = i
             out[rap] = []
-        elif rap is not None and delta(unit.pts, units[rap].pts) < 0:
+        elif rap is not None and tslib.delta(unit.pts, units[rap].pts) < 0:
             out[rap].append(i)
     return out
 
@@ -257,7 +218,7 @@ def main():
         )
     else:
         indices, recoveries = matched
-        backwards = [i for i in range(1, len(cap)) if delta(cap[i].dts, cap[i - 1].dts) <= 0]
+        backwards = [i for i in range(1, len(cap)) if tslib.delta(cap[i].dts, cap[i - 1].dts) <= 0]
         detail = f"{len(cap)} AUs in source order, {len(recoveries)} delivery recovery group(s)"
         if backwards:
             detail += f"; DTS does not advance at {len(backwards)} AU(s), first at {backwards[0]}"
@@ -271,7 +232,7 @@ def main():
             if i in recoveries:
                 anchor = i
             if (
-                abs(delta(cap[i].pts, cap[anchor].pts) - delta(src[original].pts, src[indices[anchor]].pts))
+                abs(tslib.delta(cap[i].pts, cap[anchor].pts) - tslib.delta(src[original].pts, src[indices[anchor]].pts))
                 > PTS_TOLERANCE
             ):
                 moved.append(i)
@@ -283,7 +244,7 @@ def main():
             if rap in positions and rap not in recovery_groups
         }
         owed = sum(sum(j <= indices[-1] for j in src_leading[indices[i]]) for i in kept)
-        found = sum(1 for i, lead in kept.items() for j in lead if delta(cap[j].pts, cap[i].pts) < 0)
+        found = sum(1 for i, lead in kept.items() for j in lead if tslib.delta(cap[j].pts, cap[i].pts) < 0)
         crossed = sum(bool(lead) and not src[indices[i]].idr for i, lead in kept.items())
         ok = not moved and found == owed and crossed >= MIN_RECOVERY_POINTS
         detail = (
@@ -308,8 +269,8 @@ def main():
         survived = [i for i in rps if cap[i].recovery]
         check("recovery-point-sei", SHAPE, len(survived) == len(rps), f"{len(survived)}/{len(rps)} kept the SEI")
 
-        late = [i for i in range(len(cap)) if delta(cap[i].dts, cap[i].pts) > 0]
-        worst = max((delta(cap[i].dts, cap[i].pts) for i in late), default=0)
+        late = [i for i in range(len(cap)) if tslib.delta(cap[i].dts, cap[i].pts) > 0]
+        worst = max((tslib.delta(cap[i].dts, cap[i].pts) for i in late), default=0)
         check(
             "dts-before-pts",
             SHAPE,

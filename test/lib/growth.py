@@ -1,4 +1,4 @@
-"""Sample the memory of running processes and judge whether it keeps growing.
+"""Sample process resources and judge whether they keep growing.
 
 Two subcommands, so a harness samples while its workload runs and judges once it ends:
 
@@ -6,15 +6,18 @@ Two subcommands, so a harness samples while its workload runs and judges once it
     growth.py judge samples.jsonl --warmup 60 --max allocated=400 --max rss=4000
 
 `sample` waits for each process to log that its SIGUSR1 handler is up, then on each tick reads
-its resident set (VmRSS) and I/O counters from /proc, sends it SIGUSR1, and waits for the
-`jemalloc heap allocated=N resident=N` line that `moq_tokio::jemalloc` logs in answer, so every
+its resident set (VmRSS), descriptor count and I/O counters from /proc, sends it SIGUSR1, and waits for the
+`jemalloc heap allocated=N resident=N tasks=N` line that `moq_tokio::jemalloc` logs in answer, so every
 sample pairs with the exact live heap at that moment. A process that exits, or never answers,
-fails the run: a gap is not a flat line.
+fails the run: a gap is not a flat line. `--rss-only` samples processes on the system allocator,
+which have no heap to report, for their resident set and counters alone.
 
 `judge` fits each process's slope after warm-up with the Theil-Sen estimator, the median of the
 slopes between every pair of samples, which in-flight data swinging between samples (cached
 groups, receive buffers) moves far less than a least-squares fit. It fails naming the process
-and measure whose slope exceeds its limit, in bytes per second.
+and measure whose slope exceeds its limit in bytes per second. Descriptor and task counts churn
+in a bounded band instead, so they fail only when the later half's floor rises above the earlier
+half's ceiling by more than their limit, in counts.
 """
 
 import argparse
@@ -32,15 +35,17 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 READY = "jemalloc heap profiling"
 # How long a process may take to start answering SIGUSR1.
 READY_SECONDS = 30
-HEAP = re.compile(r"jemalloc heap allocated=(\d+) resident=(\d+)")
+# The steady harness also accepts older binary overrides without task counts.
+HEAP = re.compile(r"jemalloc heap allocated=(\d+) resident=(\d+)(?: tasks=(\d+))?(?: worker_tasks=(\d+))?")
 # How long a process may take to log its heap after SIGUSR1; it answers on its runtime, so a
 # busy process takes milliseconds.
 ANSWER_SECONDS = 10
 
 
 def heap_lines(text):
-    """The (allocated, resident) pairs a log holds, in order."""
-    return [(int(a), int(r)) for a, r in HEAP.findall(ANSI.sub("", text))]
+    """Heap bytes and available runtime task counts from each complete report."""
+    fields = ("allocated", "resident", "tasks", "worker_tasks")
+    return [{key: int(v) for key, v in zip(fields, row) if v} for row in HEAP.findall(ANSI.sub("", text))]
 
 
 def proc_fields(path):
@@ -53,13 +58,15 @@ def proc_fields(path):
 
 
 class Process:
-    def __init__(self, spec):
+    def __init__(self, spec, heap=True):
         try:
             self.label, pid, log = spec.split("=", 2)
             self.pid = int(pid)
         except ValueError:
             raise SystemExit(f"error: expected label=pid=log, got {spec!r}")
         self.log = Path(log)
+        # Without a jemalloc heap to ask for, a sample is the resident set and counters alone.
+        self.heap = heap
         self.offset = 0
         self.pending = ""
 
@@ -82,6 +89,8 @@ class Process:
         return complete + "\n"
 
     def wait_ready(self):
+        if not self.heap:
+            return
         deadline = time.monotonic() + READY_SECONDS
         while READY not in ANSI.sub("", self._read_lines()):
             if not self.alive():
@@ -103,6 +112,7 @@ class Process:
     def sample(self):
         try:
             status = proc_fields(f"/proc/{self.pid}/status")
+            fds = len(os.listdir(f"/proc/{self.pid}/fd"))
             io = proc_fields(f"/proc/{self.pid}/io")
         except FileNotFoundError:
             status = {}
@@ -110,6 +120,9 @@ class Process:
             raise SystemExit(f"error: {self.label} (pid {self.pid}) exited while being sampled")
         # VmRSS reads `1234 kB`.
         rss = int(status["VmRSS"].split()[0]) * 1024
+        counters = {"label": self.label, "rss": rss, "fds": fds, "rchar": int(io["rchar"]), "wchar": int(io["wchar"])}
+        if not self.heap:
+            return counters
         # Drain any non-heap log output written since the previous sample before signalling.
         if heap_lines(self._read_lines()):
             raise SystemExit(f"error: {self.label} logged an unsolicited jemalloc heap report before SIGUSR1")
@@ -128,19 +141,11 @@ class Process:
             time.sleep(0.02)
         if len(answers) != 1:
             raise SystemExit(f"error: {self.label} answered {len(answers)} heap reports to one SIGUSR1")
-        allocated, resident = answers[0]
-        return {
-            "label": self.label,
-            "rss": rss,
-            "allocated": allocated,
-            "resident": resident,
-            "rchar": int(io["rchar"]),
-            "wchar": int(io["wchar"]),
-        }
+        return {**counters, **answers[0]}
 
 
 def sample(args):
-    processes = [Process(spec) for spec in args.process]
+    processes = [Process(spec, heap=not args.rss_only) for spec in args.process]
     for process in processes:
         process.wait_ready()
     start = time.monotonic()
@@ -167,6 +172,18 @@ def theil_sen(points):
     return statistics.median(slopes)
 
 
+COUNTS = {"tasks", "worker_tasks", "fds"}
+
+
+def rise(points):
+    """How far the later half's floor sits above the earlier half's ceiling.
+
+    Bounded churn, spikes and declines stay at or under zero; a leak keeps lifting the floor."""
+    values = [value for _, value in points]
+    half = len(values) // 2
+    return min(values[half:]) - max(values[:half])
+
+
 def human(rate):
     """A signed byte rate per second, as a short string."""
     for unit in ("B", "KiB", "MiB"):
@@ -182,7 +199,7 @@ def judge(args):
         try:
             limits[measure] = float(limit)
         except ValueError:
-            raise SystemExit(f"error: expected measure=bytes-per-second, got {spec!r}")
+            raise SystemExit(f"error: expected measure=units-per-second, got {spec!r}")
     flows = {}
     for spec in args.flow:
         label, _, counter = spec.partition("=")
@@ -209,17 +226,24 @@ def judge(args):
         span = after[-1]["t"] - after[0]["t"]
         entry = {"samples": len(after), "seconds": span}
         for measure, limit in limits.items():
+            if any(measure not in r for r in after):
+                raise SystemExit(f"error: {label} missing {measure} samples after warm-up")
             points = [(r["t"], r[measure]) for r in after]
             slope = theil_sen(points)
             entry[measure] = {"slope": slope, "first": points[0][1], "last": points[-1][1]}
+            if measure in COUNTS:
+                growth = entry[measure]["rise"] = rise(points)
+                rate, bound = f"{growth:+g} rise", f"{limit:+g}"
+            else:
+                growth = slope
+                rate, bound = human(slope), human(limit)
             verdict = "ok"
-            if slope > limit:
+            if growth > limit:
                 verdict = "GROWING"
-                failures.append(f"{label} {measure} grew {human(slope)}, over its {human(limit)} limit")
-            print(
-                f"{label:>8} {measure:>9}: {human(slope):>14} (limit {human(limit)}), "
-                f"{points[0][1] / 2**20:.1f} -> {points[-1][1] / 2**20:.1f} MiB  {verdict}"
-            )
+                failures.append(f"{label} {measure} grew {rate}, over its {bound} limit")
+            first, last = points[0][1], points[-1][1]
+            span_text = f"{first} -> {last}" if measure in COUNTS else f"{first / 2**20:.1f} -> {last / 2**20:.1f} MiB"
+            print(f"{label:>8} {measure:>9}: {rate:>14} (limit {bound}), {span_text}  {verdict}")
         # A process that stops moving data is idle, and an idle process has nothing to leak: every
         # interval after warm-up must move media, so a stall late in the run fails as one at its start.
         if label in flows:
@@ -254,13 +278,20 @@ def main(argv=None):
     s.add_argument("--out", required=True, help="JSON lines to write, one per process per tick")
     s.add_argument("--interval", type=float, default=5, help="seconds between ticks")
     s.add_argument("--seconds", type=float, required=True, help="how long to sample")
+    s.add_argument(
+        "--rss-only", action="store_true", help="sample VmRSS and counters alone, of processes built without jemalloc"
+    )
     s.add_argument("process", nargs="+", help="label=pid=log, the log the process writes its heap reports to")
 
     j = commands.add_parser("judge", help="fail on a slope after warm-up")
     j.add_argument("samples", help="what `sample` wrote")
     j.add_argument("--warmup", type=float, default=0, help="seconds of samples to ignore")
     j.add_argument(
-        "--max", action="append", default=[], required=True, help="measure=bytes-per-second (rss, allocated, resident)"
+        "--max",
+        action="append",
+        default=[],
+        required=True,
+        help="measure=limit: bytes/s for rss, allocated or resident; a count rise for tasks, worker_tasks or fds",
     )
     j.add_argument("--flow", action="append", default=[], help="label=rchar|wchar, a counter that must keep moving")
     j.add_argument(

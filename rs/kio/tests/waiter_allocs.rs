@@ -28,15 +28,17 @@ thread_local! {
 
 struct Counting;
 
-// Counting only. Every call forwards to the system allocator unchanged.
+// SAFETY: Counting only. Every call forwards to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
 	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
 		// `try_with`, because TLS is unavailable while a thread is being torn down.
 		let _ = ALLOCS.try_with(|allocs| allocs.set(allocs.get() + 1));
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.alloc(layout) }
 	}
 
 	unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+		// SAFETY: Forwarding the caller's GlobalAlloc contract to System.
 		unsafe { System.dealloc(ptr, layout) }
 	}
 }
@@ -111,11 +113,13 @@ fn a_partial_wake_reuses_the_parked_waiter() {
 	let mut quiet = [WaiterList::new(), WaiterList::new()];
 
 	let mut poll = || {
-		let waiter = park.hold(&cx);
-		woken.register(waiter);
-		for list in &mut quiet {
-			list.register(waiter);
-		}
+		let _ = park.poll(&cx, |waiter| {
+			woken.register(waiter);
+			for list in &mut quiet {
+				list.register(waiter);
+			}
+			std::task::Poll::<()>::Pending
+		});
 		woken.wake();
 	};
 
@@ -129,4 +133,61 @@ fn a_partial_wake_reuses_the_parked_waiter() {
 		0,
 		"a partial wake re-allocated the waiter"
 	);
+}
+
+/// Even the first deferred wake fits inline, for both kinds of registration.
+#[test]
+fn single_held_wakes_do_not_allocate() {
+	let waiter = Waiter::new(Waker::noop().clone());
+	let mut list = WaiterList::new();
+	waiter.register(&mut list);
+
+	// Some targets allocate when registering the thread-local destructor.
+	let hold = kio::hold();
+	let before = ALLOCS.get();
+	list.wake();
+	drop(hold);
+	let after_list = ALLOCS.get();
+	let hold = kio::hold();
+	kio::wake(Waker::noop().clone());
+	drop(hold);
+	assert_eq!((after_list - before, ALLOCS.get() - after_list), (0, 0));
+}
+
+/// Dispatch may open another hold while the outer batch still has wakes to deliver.
+#[test]
+fn held_bursts_allow_reentry_and_skip_dropped_waiters() {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	struct Count(AtomicUsize);
+	impl Wake for Count {
+		fn wake(self: Arc<Self>) {
+			self.0.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+	struct Again(Arc<Count>);
+	impl Wake for Again {
+		fn wake(self: Arc<Self>) {
+			let _hold = kio::hold();
+			kio::wake(self.0.clone().into());
+		}
+	}
+
+	let count = Arc::new(Count(AtomicUsize::new(0)));
+	let outer = kio::hold();
+	let mut list = WaiterList::new();
+	let live: Vec<_> = (0..8)
+		.map(|_| Waiter::new(Arc::new(Again(count.clone())).into()))
+		.collect();
+	for waiter in &live {
+		waiter.register(&mut list);
+		kio::wake(count.clone().into());
+	}
+	let cancelled = Waiter::new(count.clone().into());
+	cancelled.register(&mut list);
+	list.wake();
+	drop(cancelled);
+	assert_eq!(count.0.load(Ordering::Relaxed), 0);
+	drop(outer);
+	assert_eq!(count.0.load(Ordering::Relaxed), 2 * live.len());
 }

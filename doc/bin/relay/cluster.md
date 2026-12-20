@@ -8,7 +8,8 @@ description: Connect relays across hosts and regions
 Relays connect to each other and forward announcements and subscriptions. A
 viewer talks to the nearest relay; if the broadcast lives elsewhere, that relay
 pulls it from a peer and caches it, so the second viewer in a region costs no
-upstream bandwidth.
+upstream bandwidth. [Routing and federation](/concept/routing) explains the
+model and walks through a local cluster joining a CDN; this page configures it.
 
 Each broadcast carries the list of relays it passed through. That hop list
 catches loops and picks the shortest route, and every relay breaks ties the
@@ -42,16 +43,9 @@ moq-lite-07 only by listing it. A list that names the retired
 `moq-lite-07-wip` no longer loads: replace it with `moq-lite-07`, keeping
 `moq-lite-06` while older relays remain.
 
-While a mesh mixes versions, a peer or upstream link that negotiates a version
-older than moq-lite-07 ranks one step below its priority (a positive one counts
-as 0), and a route ranks by the lowest link on its path. A route through an
-older relay therefore loses to any moq-lite-07 path at the same priority, even
-a costlier one, while a broadcast reachable only through that relay still
-bridges.
-
 A track from a moq-transport publisher keeps its Object IDs, object properties,
-and END\_OF\_GROUP status objects across a moq-lite-07 link, since relays
-always offer the [ietf extension](/draft/moq-ietf) that carries them. Over an
+and END\_OF\_GROUP status objects across a moq-lite-07 link between `moq-relay`
+instances via an internal relay bridge. Over an
 older moq-lite link they are lost: a moq-transport subscriber behind it sees
 consecutive objects with no properties.
 
@@ -96,15 +90,19 @@ another stream, so it restarts.
 
 ## Topology
 
-List the peers each relay dials. That's the whole topology: a relay dials only
-peers from `connect`, [`api.url`](#dynamic-peer-lists), or
-[LAN discovery](#lan-discovery), never a URL learned from an announcement.
+A relay dials peers from `connect`, [`api.url`](#dynamic-peer-lists), embedded
+`Cluster::connect` registrations or [LAN discovery](#lan-discovery). It never
+dials a URL learned from an announcement.
 
 ```toml
 # us-west.toml
 [cluster]
 connect = ["https://us-east.example.com/"]
 ```
+
+A peer URL whose scheme the relay can't dial (such as `ftp://`, or `wss://`
+with WebSocket turned off) fails startup, naming the peer. One served later by
+`api.url` or LAN discovery is logged once and skipped instead of redialed.
 
 A chain (`eu-west <- us-east <- us-west`) dedupes fetches through the middle;
 a full mesh trades that for one fewer hop. Mix shapes as your traffic demands.
@@ -171,6 +169,58 @@ and the hub stops forwarding between them. A relay that predates the mark treats
 transit, so a cluster migrates one region at a time. There are no roles and no
 topology check; whatever generates the peer list applies the layout's rules.
 
+## Federation
+
+A local cluster behind a firewall joins a CDN by dialing out: the CDN never
+dials in. Each local relay lists its CDN uplinks in `connect`, marked
+`upstream` and scoped with the fields below, and its local peers as ordinary
+links. The CDN admits each uplink with a [grant](/bin/relay/auth#the-contract)
+that sets `"link": "peer"` and confines it, such as `"root": "tenant-a"`, so
+the link carries claims, never routes, and a broadcast outside the grant stays
+where it is. [Routing and federation](/concept/routing#walkthrough-a-local-cluster-behind-a-firewall)
+walks through the setup: admission, two-way delivery, a backup uplink,
+partitions, and the moq-lite-07 links it needs.
+
+### Peer scope
+
+A dialed peer's object can scope the link from this relay's side, as a grant
+scopes a peer that dials in:
+
+| Field | Meaning |
+| --- | --- |
+| `root` | The local path the link is rooted at: the peer's `x` is this relay's `root/x`. Match it to the CDN grant's root so paths line up on both sides. |
+| `import` | Prefixes, relative to `root`, the peer may publish here. Absent takes everything. |
+| `export` | Prefixes, relative to `root`, the peer may read from here. Absent offers everything. |
+| `mounts` | Subtrees the peer reads from elsewhere: each path, relative to `root`, resolves at the absolute local path it maps to. Read-only. |
+
+`import = []` or `export = []` makes the link one-way; a link that does
+neither is refused. A scoped link carries claims alone, like a scoped grant.
+A scope that names an invalid path, or mounts the origin refuses, fails
+startup, or rejects the whole [`api.url`](#dynamic-peer-lists) list.
+
+### Priority
+
+`priority`, from -128 to 127 (default 0), ranks the routes learned on a link
+before their cost: the higher wins, so a strictly cheaper route on a
+lower-priority link still loses. A route ranks by the lowest priority on its
+path, so raising a link above the ones before it gains nothing: lower the
+fallback instead. `cluster.lan.priority` (`--cluster-lan-priority`) ranks
+links to [LAN](#lan-discovery) peers the same way.
+
+A backup uplink set one step below the local links gives each CDN broadcast
+one copy into the local network ([Two uplinks, one
+copy](/concept/routing#two-uplinks-one-copy)).
+
+A client connected to both the CDN and a local relay ranks its sessions the
+same way ([Applications choose connections](/concept/routing#applications-choose-connections)).
+
+While a mesh mixes versions, a peer or upstream link that negotiates a version
+older than moq-lite-07 ranks one step below its `priority` (a positive one
+counts as 0), so a route through an older relay ranks below any moq-lite-07
+path at the same priority while the older links keep their order. Every path
+behind such a link drops with it, so while the CDN is older than moq-lite-07,
+rank a client's CDN fallback one step lower too (-2 rather than -1).
+
 ## TLS links
 
 A link inside a region is rarely congested, so it can skip QUIC: a `tls://`
@@ -225,8 +275,9 @@ it picked. Routes learned over an older version rank as above.
 connect = ["https://sibling.same-dc/?cost=1", "https://us-east.example.com/?cost=10"]
 ```
 
-The same policy reads as an object, the only form that accepts `token` and
-[`upstream`](#upstream-links):
+The same policy reads as an object, the only form that accepts `token`,
+[`upstream`](#upstream-links), and the [federation](#federation) fields
+`priority`, `root`, `import`, `export`, and `mounts`:
 
 ```toml
 [cluster]
@@ -273,6 +324,7 @@ node = "us-west.local:4443"
 enabled = true
 # secret = "/etc/moq/cluster.key"     # Optional. A file holding 64 hex chars (openssl rand -hex 32).
 # app = "default"                     # DNS-SD subtype; moq-cli shares this name.
+# priority = 0                        # Ranks routes learned from LAN peers; see Priority.
 ```
 
 A LAN peer authenticates with a credential carried in its mDNS record and is
@@ -352,6 +404,43 @@ so either relay on a link can shorten it for both. A set `quic.idle_timeout`
 governs WebSocket links too; unset, they keep 30s, since their probes wait
 behind TCP's retransmit backoff.
 
+A route can stop delivering without going away: a peer that vanished without a
+close keeps its session until the idle timeout, and one whose payload stalls
+while the session stays up never times out. With `cluster.standby`, a relay
+watches each track it reads from a peer on the next-best route to the same
+identity, through a metadata subscription that carries frame headers alone. Once
+a frame that route reported is still missing from the route the track reads after
+the readers' max age (2 s for readers asking none), the track moves to the
+standby's route, continuing from the first frame its readers lack, and stays
+there while that route delivers.
+
+```toml
+[cluster]
+standby = true
+```
+
+The same setting is `--cluster-standby` or `MOQ_CLUSTER_STANDBY`, and it is off
+by default. Each read track then costs its standby's metadata subscription on a
+second route. A group the serving route gives up as stale while it keeps
+delivering newer groups on time is no reason to move, and a track quiet on both
+routes never moves. A track moves alone: the rest of the broadcast stays on the
+route it reads. A track whose subscription the serving route never answers moves
+the same way. Only a route to a moq-lite-07 peer can be a standby: only that version
+carries the broadcast's identity, which says two routes serve the same stream.
+
+A publisher can also go silent without its route going: an importer whose
+source froze keeps its session and announcement up. With `cluster.standby`, the
+relay also watches one other publisher at the path through frame headers alone.
+Once the winning publisher shows no new frame for the readers' max age while the
+other reports one, and the standbys found none on the winner's other routes, the
+other replaces it at that path, and the relay's followers and listings move to
+it, as to any [redundant publisher](/setup/redundancy). Only publishers
+announced at the path itself over moq-lite-07 under an identity they named, or
+published in the relay's own process, are watched (one that crossed an older
+wire never is, even connected directly), and the verdict stays the relay's own;
+[`origin::Config::standby`](https://docs.rs/moq-net/latest/moq_net/origin/struct.Config.html#structfield.standby)
+has the details.
+
 ## Authentication
 
 Peers dial with **mTLS** (recommended: `connect.tls.cert`/`key` on the dialer,
@@ -411,13 +500,16 @@ services.moq-relay = {
 };
 ```
 
-Each dialed session binds its own UDP socket on an ephemeral port of
-`connect.bind`'s address. Once `connect.backoff.timeout` (10s when unset or `none`,
-which would otherwise retry forever) passes without a session, the redial leaves from a
-fresh port, so a network path that drops one UDP flow can't hold a link down
-while other ports to the same peer would work. A fixed `connect.bind` port opts
-out: static and API peers then share one socket on that port, and a redial
-reuses it.
+Cluster QUIC dials and redials use the Tokio listener on `cluster.listen.bind`
+when set, otherwise `listen.bind`. Peers see the port they dial to reach this
+relay. Choose a listener that can reach every peer. For example, an IPv4-only
+listener cannot dial an IPv6-only peer. Leave `connect.bind` unset.
+
+Without a Tokio QUIC listener, including on io\_uring workers without a
+cluster listener, dials use `connect.bind`. Static and API peers share a client.
+An ephemeral port may change after failed attempts. LAN dials take their own
+ephemeral ports. Without static or API peers, the first `Cluster::connect`
+registration reserves a fixed dial port until cluster close.
 
 The `/nodes` [internal endpoint](/bin/relay/http#get-nodes) lists the peers
 this relay dials, including peers still retrying, with their live transports and

@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,23 @@ ATTEMPT_1, ATTEMPT_2 = "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"
 
 
 class Ffi(unittest.TestCase):
+    def controlled_path(self):
+        if os.name != "nt":
+            utilities = [Path("/usr/bin"), Path("/bin")]
+            for utility in ["bash", "dirname", "jq", "python3", "grep", "head", "sed", "mkdir", "rm", "cp"]:
+                path = shutil.which(utility)
+                if path:
+                    utilities.append(Path(path).parent)
+        else:
+            utilities = [
+                Path(os.environ["ProgramFiles"]) / "Git/usr/bin",
+                Path(os.environ["ProgramFiles"]) / "Git/bin",
+            ]
+            jq = shutil.which("jq")
+            if jq:
+                utilities.append(Path(jq).parent)
+        return os.pathsep.join([str(self.bin), *(str(path) for path in utilities if path.is_dir())])
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -24,8 +42,9 @@ class Ffi(unittest.TestCase):
         self.env = dict(
             os.environ,
             BASH_ENV="/dev/null",
-            PATH=f"{self.bin}:{os.environ['PATH']}",
+            PATH=os.pathsep.join([str(self.bin), os.environ["PATH"]]),
             GITHUB_OUTPUT=str(self.root / "output"),
+            GH=str(self.bin / "gh.cmd") if os.name == "nt" else "gh",
             LIB_PREFIX="default",
             BUILD_TARGETS='["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]',
             GITHUB_EVENT_NAME="workflow_run",
@@ -37,11 +56,14 @@ class Ffi(unittest.TestCase):
         )
         # The native case asserts that only a cross build sets this linker.
         self.env.pop("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", None)
+        self.env.pop("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", None)
 
     def tool(self, name, body):
         path = self.bin / name
         path.write_text("#!/usr/bin/env python3\n" + body)
         path.chmod(0o755)
+        if os.name == "nt":
+            (self.bin / f"{name}.cmd").write_text(f'@echo off\r\n"{sys.executable}" "%~dp0{name}" %*\r\n')
 
     def run_helper(self, *args, success=True):
         result = subprocess.run(
@@ -189,15 +211,25 @@ print((root / "jobs").read_text())
         for name in ["llvm-nm", "llvm-readelf"]:
             (ndk / name).write_text("#!/bin/sh\n")
             (ndk / name).chmod(0o755)
-        for host, target, configured in [
-            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", False),
-            ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
-            ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
-            ("x86_64-unknown-linux-gnu", "aarch64-linux-android", False),
-            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", True),
-            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "wrong"),
+        for host, target, configured, mingw in [
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", False, False),
+            ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False, False),
+            ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False, False),
+            ("x86_64-unknown-linux-gnu", "aarch64-linux-android", False, False),
+            ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", False, True),
+            # A native gcc must not be accepted as a cross MinGW linker.
+            ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", False, "missing"),
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", True, False),
+            ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "wrong", False),
         ]:
             with self.subTest(host=host, target=target):
+                for compiler in ["x86_64-w64-mingw32-gcc", "gcc"]:
+                    for suffix in ["", ".cmd"]:
+                        (self.bin / f"{compiler}{suffix}").unlink(missing_ok=True)
+                if mingw is True:
+                    self.tool("x86_64-w64-mingw32-gcc", "pass\n")
+                elif mingw == "missing":
+                    self.tool("gcc", "pass\n")
                 payload = f"{host}:{target}".encode()
                 self.env["BUILD_ID"] = payload.decode()
                 self.env["CONFIGURED_TARGET"] = (
@@ -229,6 +261,7 @@ elif args[0] == "build-ffi":
     (root / "build").write_text(json.dumps({
         "target": target, "args": args,
         "linker": os.environ.get("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"),
+        "windows_linker": os.environ.get("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"),
     }))
     directory = pathlib.Path(args[args.index("--target-dir") + 1])
     effective = target or os.environ.get("CONFIGURED_TARGET")
@@ -237,15 +270,20 @@ elif args[0] == "build-ffi":
     directory.mkdir(parents=True, exist_ok=True)
     for name in ["libmoq_ffi.so", "libmoq_ffi.a"]:
         (directory / name).write_bytes(os.environ["BUILD_ID"].encode())
+    if effective and effective.endswith("-windows-gnu"):
+        (directory / "moq_ffi.dll").write_bytes(os.environ["BUILD_ID"].encode())
     if not ndk:
+        filenames = [directory / "libmoq_ffi.so", directory / "libmoq_ffi.a"]
+        if effective and effective.endswith("-windows-gnu"):
+            filenames.append(directory / "moq_ffi.dll")
         print(json.dumps({"reason": "compiler-artifact", "target": {"name": "moq_ffi"},
-                          "filenames": [str(directory / "libmoq_ffi.so"), str(directory / "libmoq_ffi.a")]}))
+                          "filenames": [str(path) for path in filenames]}))
 elif args[0] == "run":
     assert pathlib.Path(args[args.index("--library") + 1]).read_bytes() == os.environ["BUILD_ID"].encode()
 else: raise AssertionError(args)
 """,
                 )
-                for generator in ["uniffi-bindgen-go", "uniffi_bindgen_dart", "uniffi-bindgen-cpp"]:
+                for generator in ["uniffi-bindgen-go", "uniffi-bindgen-cpp"]:
                     self.tool(generator, "pass\n")
                 args = [
                     "bash",
@@ -257,7 +295,12 @@ else: raise AssertionError(args)
                     "--output",
                     str(self.root / "dist"),
                 ]
-                result = subprocess.run(args, env=self.env, cwd=self.root, capture_output=True, text=True)
+                env = self.env if mingw != "missing" else dict(self.env, PATH=self.controlled_path())
+                result = subprocess.run(args, env=env, cwd=self.root, capture_output=True, text=True)
+                if mingw == "missing":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("needs a MinGW gcc linker", result.stderr)
+                    continue
                 if configured == "wrong":
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("does not match the requested target", result.stderr)
@@ -269,11 +312,20 @@ else: raise AssertionError(args)
                     built["linker"],
                     "aarch64-linux-gnu-gcc" if target == "aarch64-unknown-linux-gnu" and target != host else None,
                 )
-                self.assertEqual(built["args"][built["args"].index("--target-dir") + 1], str(self.root / "target"))
+                self.assertEqual(
+                    built["windows_linker"],
+                    "x86_64-w64-mingw32-gcc" if target == "x86_64-pc-windows-gnu" and target != host else None,
+                )
+                self.assertEqual(
+                    built["args"][built["args"].index("--target-dir") + 1].replace("\\", "/"),
+                    str(self.root / "target").replace("\\", "/"),
+                )
                 staged = self.root / f"dist/moq-ffi-1.2.3-{target}/lib"
-                if not target.endswith("-android"):
+                if target.endswith("-windows-gnu"):
                     self.assertEqual((staged / "libmoq_ffi.a").read_bytes(), payload)
-                self.assertEqual((staged / "libmoq_ffi.so").read_bytes(), payload)
+                elif not target.endswith("-android"):
+                    self.assertEqual((staged / "libmoq_ffi.a").read_bytes(), payload)
+                    self.assertEqual((staged / "libmoq_ffi.so").read_bytes(), payload)
 
     def test_bindings_from_existing_library_never_build_moq_ffi(self):
         library = self.root / "libmoq_ffi.so"
@@ -291,7 +343,7 @@ else: raise AssertionError("unexpected native build")
 """,
         )
         self.tool("rustc", 'print("host: x86_64-unknown-linux-gnu")\n')
-        for tool in ["uniffi-bindgen-go", "uniffi_bindgen_dart", "uniffi-bindgen-cpp"]:
+        for tool in ["uniffi-bindgen-go", "uniffi-bindgen-cpp"]:
             self.tool(
                 tool,
                 """import os, pathlib, sys
@@ -316,7 +368,7 @@ pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).mkdir(parents=True)
         self.assertEqual([call[0] for call in calls], ["metadata", "run", "run", "run"])
         self.assertEqual(
             sorted(p.name for p in (self.root / "dist/bindings").iterdir()),
-            ["cpp", "dart", "go", "kotlin", "python", "swift"],
+            ["cpp", "go", "kotlin", "python", "swift"],
         )
         for suffix in [["--library", str(library)], ["--bindings-only", "--library", str(self.root / "missing")]]:
             result = subprocess.run(

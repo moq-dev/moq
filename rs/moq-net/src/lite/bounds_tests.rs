@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
-use kio::model::{self, Disabled, Explore, Machine};
+use kla::{Disabled, Explore, Machine};
 
 use super::{Anchor, Applied, LiveRanges, Range, RangeEdit, Retune, Version, range_size};
 use crate::track::{Order, Policy};
@@ -208,6 +208,16 @@ impl Machine for Ranges {
 }
 
 impl Explore for Ranges {
+	/// The model ends only once the stream fails or the subscriber has sent every edit and the
+	/// reply has taken them.
+	fn quiet(&self) -> Result<(), &'static str> {
+		if self.failed || (self.edits == 0 && self.pending.is_none()) {
+			Ok(())
+		} else {
+			Err("Deadlock")
+		}
+	}
+
 	fn events(&self, out: &mut Vec<Event>) {
 		if self.failed {
 			return;
@@ -254,5 +264,5 @@ impl Explore for Ranges {
 #[test]
 #[cfg_attr(miri, ignore = "explores thousands of states")]
 fn live_ranges_stay_within_one_subscribe() {
-	model::check(Ranges::new(4)).unwrap_or_else(|violation| panic!("{violation:?}"));
+	kla::checker(Ranges::new(4)).check().unwrap();
 }

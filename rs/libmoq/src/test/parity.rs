@@ -208,6 +208,7 @@ fn client_once_and_server_quic_options_parse() {
 
 #[test]
 fn session_tokens_and_grants() {
+	crate::ffi::start_host_clock();
 	let served = id(moq_origin_create());
 	let server_cb = Callback::new();
 	let (server, addr, fingerprint) = listen(&server_cb);
@@ -243,8 +244,7 @@ fn session_tokens_and_grants() {
 		0
 	);
 
-	// The grant is delivered at once: lite-07's AUTH_OK lets the client subscribe to what the
-	// server serves and publish nothing.
+	// The server serves every path and can read any client path directly.
 	let grants = Callback::new();
 	let watcher = id(unsafe { moq_session_grants(client, Some(channel_callback), grants.ptr) });
 	let grant = id(grants.recv());
@@ -252,7 +252,7 @@ fn session_tokens_and_grants() {
 	info.present = true;
 	assert_eq!(unsafe { moq_grant_info(grant, &mut info) }, 0);
 	assert!(info.present);
-	assert_eq!((info.publish_len, info.subscribe_len), (0, 1));
+	assert_eq!((info.publish_len, info.subscribe_len), (1, 1));
 	assert_eq!(moq_grant_free(grant), 0);
 	assert!(moq_grant_free(grant) < 0);
 	assert_eq!(moq_session_grants_cancel(watcher), 0);

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import random
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -77,6 +78,46 @@ class Judge(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("the chain stalled", err)
 
+    def test_counts_are_graded_separately(self):
+        samples = records("uring", [MIB] * 20)
+        for i, sample in enumerate(samples):
+            sample.update(fds=15, tasks=29, worker_tasks=30 + i)
+        status, err, _ = self.judge(samples, "--max", "fds=0", "--max", "tasks=0", "--max", "worker_tasks=0")
+        self.assertEqual(status, 1)
+        self.assertIn("uring worker_tasks grew +1 rise", err)
+        self.assertNotIn("uring tasks", err)
+        self.assertNotIn("fds", err)
+
+    def test_bounded_counter_oscillation_passes(self):
+        samples = records("uring", [MIB] * 12)
+        for value, sample in zip([34, 30, 33, 31, 34, 32, 30, 33, 31, 34, 32, 34], samples):
+            sample.update(fds=15, tasks=29, worker_tasks=value)
+        status, err, report = self.judge(samples, "--max", "worker_tasks=0")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(report["processes"]["uring"]["worker_tasks"]["first"], 34)
+
+    def test_counter_spike_and_decline_pass(self):
+        # Tasks draining after warm-up and one descriptor spike late in the window are no leak.
+        samples = records("tokio", [MIB] * 12)
+        tasks = [40, 38, 36, 34, 33, 32, 32, 33, 32, 32, 32, 32]
+        for task, fds, sample in zip(tasks, [15] * 9 + [25, 15, 15], samples):
+            sample.update(fds=fds, tasks=task)
+        status, err, _ = self.judge(samples, "--max", "tasks=0", "--max", "fds=0")
+        self.assertEqual(status, 0, err)
+
+    def test_counter_leak_fails_even_when_increment_is_infrequent(self):
+        samples = records("uring", [MIB] * 20)
+        for i, sample in enumerate(samples):
+            sample.update(fds=15, tasks=29, worker_tasks=34 + i // 2)
+        status, err, report = self.judge(samples, "--max", "worker_tasks=0")
+        self.assertEqual(status, 1)
+        self.assertIn("uring worker_tasks grew", err)
+        self.assertEqual(report["processes"]["uring"]["worker_tasks"]["rise"], 1)
+
+    def test_missing_worker_measure_fails(self):
+        with self.assertRaisesRegex(SystemExit, "uring missing worker_tasks"):
+            self.judge(records("uring", [MIB] * 20), "--max", "worker_tasks=0")
+
     def test_too_few_samples_after_warmup_is_an_error(self):
         with self.assertRaises(SystemExit):
             self.judge(records("relay", [MIB] * 12), "--warmup", "30", "--max", "allocated=1")
@@ -86,11 +127,15 @@ class HeapLines(unittest.TestCase):
     def test_reads_colored_tracing_fields(self):
         log = (
             "\x1b[2m2026-11-25T10:00:00Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mmoq_tokio::jemalloc\x1b[0m\x1b[2m:\x1b[0m "
-            "jemalloc heap \x1b[3mallocated\x1b[0m\x1b[2m=\x1b[0m123 \x1b[3mresident\x1b[0m\x1b[2m=\x1b[0m456\n"
+            "jemalloc heap \x1b[3mallocated\x1b[0m\x1b[2m=\x1b[0m123 \x1b[3mresident\x1b[0m\x1b[2m=\x1b[0m456 tasks=9"
+            " worker_tasks=32\n"
             "unrelated line\n"
             "jemalloc heap allocated=7 resident=8\n"
         )
-        self.assertEqual(growth.heap_lines(log), [(123, 456), (7, 8)])
+        self.assertEqual(
+            growth.heap_lines(log),
+            [{"allocated": 123, "resident": 456, "tasks": 9, "worker_tasks": 32}, {"allocated": 7, "resident": 8}],
+        )
 
     def test_incremental_log_reading_handles_partial_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,10 +147,26 @@ class HeapLines(unittest.TestCase):
                 f.write("jemalloc heap alloc")
             self.assertEqual(proc._read_lines(), "")
             with log.open("a") as f:
-                f.write("ated=100 resident=200\n")
-            self.assertEqual(growth.heap_lines(proc._read_lines()), [(100, 200)])
+                f.write("ated=100 resident=200 tasks=3\n")
+            self.assertEqual(growth.heap_lines(proc._read_lines()), [{"allocated": 100, "resident": 200, "tasks": 3}])
             # Nothing new appended: nothing re-read.
             self.assertEqual(proc._read_lines(), "")
+
+    @unittest.skipUnless(sys.platform == "linux", "samples a live child through /proc")
+    def test_rss_only_samples_without_a_heap(self):
+        # No SIGUSR1 reaches a process without jemalloc: the default action would kill it.
+        with tempfile.TemporaryDirectory() as tmp:
+            child = subprocess.Popen(["sleep", "30"])
+            try:
+                proc = growth.Process(f"plain={child.pid}={Path(tmp) / 'none.log'}", heap=False)
+                proc.wait_ready()
+                record = proc.sample()
+                self.assertGreater(record["rss"], 0)
+                self.assertNotIn("allocated", record)
+                self.assertIsNone(child.poll())
+            finally:
+                child.kill()
+                child.wait()
 
 
 if __name__ == "__main__":

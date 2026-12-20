@@ -42,10 +42,22 @@ impl Unpark {
 		})
 	}
 
+	/// Commit to sleeping only if no wake has arrived since the last poll.
+	pub(crate) fn try_park(&self) -> bool {
+		self.word
+			.compare_exchange(RUNNING, PARKED, Ordering::AcqRel, Ordering::Acquire)
+			.is_ok()
+	}
+
+	/// Publish the wake before deciding whether the kernel needs a kick.
+	fn notify(&self) -> bool {
+		self.word.swap(NOTIFIED, Ordering::AcqRel) == PARKED
+	}
+
 	/// Wake the worker: mark the word notified and, only if it was parked,
 	/// kick the futex so the armed `FUTEX_WAIT` completes.
 	pub(crate) fn unpark(&self) {
-		if self.word.swap(NOTIFIED, Ordering::AcqRel) == PARKED {
+		if self.notify() {
 			self.metrics.wakes.add(1);
 			// SAFETY: waking a futex reads no user memory beyond the address.
 			unsafe {
@@ -74,3 +86,6 @@ impl Wake for Unpark {
 		self.unpark();
 	}
 }
+
+#[cfg(test)]
+mod invariants;

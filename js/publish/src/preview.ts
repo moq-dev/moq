@@ -1,6 +1,5 @@
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import * as Video from "@moq/video";
-import type { Fanout } from "./fanout.ts";
 import { Transcode } from "./preview-transcode.ts";
 import { keyframeInterval } from "./video/encoder.ts";
 import type * as Encoder from "./video/index.ts";
@@ -18,23 +17,31 @@ export type Mode = "none" | "source" | "encoded";
 
 /** Signals the preview reads. */
 export type RendererInput = {
-	// The canvas to draw into, on the main thread or in a worker. Undefined renders nothing.
+	/** The canvas to draw into, on the main thread or in a worker. Undefined renders nothing. */
 	canvas: Getter<Video.Canvas | undefined>;
-	// The captured frames to draw. We subscribe for our own copies and close them.
-	frames: Getter<Fanout<VideoFrame> | undefined>;
-	// The display size, for sizing the canvas before the first frame.
-	display: Getter<{ width: number; height: number } | undefined>;
-	// Whether to mirror the video horizontally.
+	/** The captured frames to draw. The preview subscribes for its own copies and closes them. */
+	frames: Getter<Video.Fanout<VideoFrame> | undefined>;
+	/** The display size, for sizing the canvas before the first frame. */
+	display: Getter<
+		| {
+				/** The width in pixels. */
+				width: number;
+				/** The height in pixels. */
+				height: number;
+		  }
+		| undefined
+	>;
+	/** Whether to mirror the video horizontally. */
 	flip: Getter<boolean>;
-	// Clockwise rotation needed to display the video upright.
+	/** Clockwise rotation needed to display the video upright. */
 	rotation: Getter<number>;
-	// The encoder to re-encode through in `encoded` mode. Falls back to the raw frame when unset.
+	/** The encoder to re-encode through in `encoded` mode. Falls back to the raw frame when unset. */
 	encoder: Getter<Encoder.Encoder | undefined>;
-	// What to render. Defaults to `source`.
+	/** What to render. Defaults to `source`. */
 	mode: Getter<Mode>;
-	// Whether to render at all. Defaults to true.
+	/** Whether to render at all. Defaults to true. */
 	enabled: Getter<boolean>;
-	// Which graphics API draws the preview. See {@link Video.Backend}. Defaults to "auto".
+	/** Which graphics API draws the preview. See {@link Video.Backend}. Defaults to "auto". */
 	backend: Getter<Video.Backend>;
 };
 
@@ -112,8 +119,6 @@ export class Renderer {
 
 	// Pick the frame source based on the mode, spinning up a transcoder for `encoded`.
 	#runSelect(effect: Effect): void {
-		effect.cleanup(() => this.#show(undefined));
-
 		const mode = effect.get(this.in.mode);
 		if (mode === "none" || !effect.get(this.in.enabled)) return;
 
@@ -130,6 +135,7 @@ export class Renderer {
 					}),
 				});
 				effect.cleanup(() => transcode.close());
+				effect.cleanup(() => this.#show(undefined));
 
 				// Clone the transcoder's frame as soon as it changes: it is open whenever read, since
 				// the transcoder closes a frame only as it replaces it.
@@ -146,7 +152,8 @@ export class Renderer {
 			}
 		}
 
-		this.#pump(effect);
+		const frames = effect.get(this.in.frames);
+		if (frames) Video.holdLatest(effect, frames, this.#latest);
 	}
 
 	// Draw `frame` next, taking ownership of it and closing the one it replaces.
@@ -154,34 +161,6 @@ export class Renderer {
 		this.#latest.update((prev) => {
 			prev?.close();
 			return frame;
-		});
-	}
-
-	// Keep only the newest captured frame. A queue of 1 means a busy main thread drops frames at the
-	// fanout instead of drawing a backlog of stale ones.
-	#pump(effect: Effect): void {
-		const fanout = effect.get(this.in.frames);
-		if (!fanout) return;
-
-		const reader = fanout.subscribe(effect, 1).getReader();
-		effect.cleanup(() => {
-			reader.cancel().catch(() => {});
-		});
-
-		// Not raced against teardown, which would drop a frame whose read had already resolved.
-		effect.spawn(async () => {
-			for (;;) {
-				const { value: frame } = await reader.read();
-				if (!frame) break;
-
-				// The select cleanup already released the latest frame, so keep nothing past it.
-				if (effect.abort.aborted) {
-					frame.close();
-					break;
-				}
-
-				this.#show(frame);
-			}
 		});
 	}
 

@@ -82,7 +82,7 @@ mod tests {
 		assert_eq!(fixture.fingerprint.len(), 64);
 		let ready = fixture.relay.ready();
 		let trigger = fixture.relay.shutdown_trigger().clone();
-		let running = tokio::spawn(fixture.relay.run());
+		let running = tokio::spawn(crate::task::boxed(fixture.relay.run()));
 		ready.wait().await.expect("relay ready");
 		let served = reqwest::get(format!("http://{}/certificate.sha256", fixture.http))
 			.await
@@ -102,7 +102,7 @@ mod tests {
 		assert!(!off.relay.stats().registry().is_enabled());
 
 		let mut config = test_config();
-		config.stats.enabled = true;
+		config.stats.mode = Some(crate::stats::Mode::Full);
 		let on = TestRelay::start(config).await.expect("load stats relay");
 		assert!(on.relay.stats().registry().is_enabled());
 	}

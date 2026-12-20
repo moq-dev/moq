@@ -18,6 +18,7 @@ pub struct Writer<S: crate::transport::poll::SendStream, V> {
 	/// How much of `buffer` has already hit the stream.
 	flushed: usize,
 	version: V,
+	pub(super) log: crate::transport::boxed::ControlLog,
 	stats: crate::stats::Session,
 	/// Bytes the stream took through this writer.
 	written: u64,
@@ -33,6 +34,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			buffer: Default::default(),
 			flushed: 0,
 			version,
+			log: Default::default(),
 			stats: Default::default(),
 			written: 0,
 			billing: None,
@@ -44,7 +46,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// A stream carrying several groups bills all of them to the first meter: a stream serves one
 	/// track, so they count alike. Mark each later group with [`Self::group`].
 	pub(crate) fn bill(&mut self, meter: crate::stats::Meter) {
-		if self.billing.is_none() && meter.is_tracked() {
+		if self.billing.is_none() && meter.bills_payload() {
 			self.billing = Some(Box::new(Billing::new(meter)));
 		}
 	}
@@ -61,10 +63,10 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// It asks the transport nothing: this runs per frame on every subscriber stream, and the
 	/// serve loop's next park, close or drop bills what was delivered by then.
-	pub(crate) fn frame(&mut self, size: u64) {
+	pub(crate) fn frame(&mut self, size: u64, timestamp: Option<crate::Timestamp>) {
 		let start = self.written + (self.buffer.len() - self.flushed) as u64;
 		if let Some(billing) = &mut self.billing {
-			billing.delivery.frame(start, size);
+			billing.delivery.frame(start, size, timestamp);
 		}
 	}
 
@@ -73,6 +75,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	fn ask(&mut self) {
 		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
 			billing.ask(stream, self.written, false);
+			billing.mark(stream, self.written);
 		}
 	}
 
@@ -141,24 +144,49 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	///
 	/// A failed stream never takes another byte, so a write error drops the buffer too.
 	pub fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		while self.flushed < self.buffer.len() {
+		if self.buffer.is_empty() {
+			return Poll::Ready(Ok(()));
+		}
+		self.poll_buffer(waiter, false)
+	}
+
+	/// Flush the last buffered message and queue FIN with its last byte.
+	pub(crate) fn poll_flush_and_finish(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		self.poll_buffer(waiter, true)
+	}
+
+	fn poll_buffer(&mut self, waiter: &kio::Waiter, fin: bool) -> Poll<Result<(), Error>> {
+		loop {
 			let stream = self.stream.as_mut().unwrap();
-			match ready!(stream.poll_write(waiter, &self.buffer[self.flushed..])) {
-				Ok(n) => {
-					self.flushed += n;
-					self.written += n as u64;
-					self.ask();
-				}
-				Err(err) => {
-					self.buffer.clear();
-					self.flushed = 0;
-					return Poll::Ready(Err(self.version.transport_error(err)));
-				}
+			let mut rest = &self.buffer[self.flushed..];
+			let n = if fin {
+				ready!(stream.poll_write_buf_fin(waiter, &mut rest))
+			} else {
+				ready!(stream.poll_write(waiter, rest))
+			};
+			self.advance_buffer(n)?;
+			if self.buffer.is_empty() {
+				return Poll::Ready(Ok(()));
 			}
 		}
-		self.buffer.clear();
-		self.flushed = 0;
-		Poll::Ready(Ok(()))
+	}
+
+	/// Account for the entire write, returning only bytes past the buffered prefix.
+	fn advance_buffer(&mut self, result: Result<usize, S::Error>) -> Result<usize, Error> {
+		let n = result.map_err(|err| {
+			self.buffer.clear();
+			self.flushed = 0;
+			self.version.transport_error_with(err, |err| self.log.report(err))
+		})?;
+		let prefix = n.min(self.buffer.len() - self.flushed);
+		self.flushed += prefix;
+		if self.flushed == self.buffer.len() {
+			self.buffer.clear();
+			self.flushed = 0;
+		}
+		self.written += n as u64;
+		self.ask();
+		Ok(n - prefix)
 	}
 
 	/// Encode the given message to the stream.
@@ -190,9 +218,16 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Poll a write of `buf`, flushing any buffered message bytes first so the
 	/// stream never reorders around the buffer.
 	pub fn poll_write<Buf: bytes::Buf>(&mut self, waiter: &kio::Waiter, buf: &mut Buf) -> Poll<Result<usize, Error>> {
-		ready!(self.poll_flush(waiter))?;
+		while !self.buffer.is_empty() {
+			let mut chained = bytes::Buf::chain(&self.buffer[self.flushed..], &mut *buf);
+			let result = ready!(self.stream.as_mut().unwrap().poll_write_buf(waiter, &mut chained));
+			let payload = self.advance_buffer(result)?;
+			if payload > 0 || (self.buffer.is_empty() && !buf.has_remaining()) {
+				return Poll::Ready(Ok(payload));
+			}
+		}
 		let written = ready!(self.stream.as_mut().unwrap().poll_write_buf(waiter, buf))
-			.map_err(|err| self.version.transport_error(err))?;
+			.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err)))?;
 		self.written += written as u64;
 		self.ask();
 		Poll::Ready(Ok(written))
@@ -229,29 +264,22 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			.as_mut()
 			.unwrap()
 			.finish()
-			.map_err(|err| self.version.transport_error(err))
+			.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err)))
 	}
 
 	/// Abort the stream with the given error.
 	///
 	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't
 	/// reset a second time and overwrite the reason with a plain `Error::Stream(StreamError::Cancel)`.
-	pub fn abort(mut self, err: &Error) {
-		self.settle();
-		if let Some(mut stream) = self.stream.take() {
-			// The code comes from the negotiated protocol's registry: the same number means
-			// different things on the two wires, so the version is what picks the table.
-			stream.reset(self.version.encode_stream_code(&StreamError::from(err)));
-		}
+	pub fn abort(self, err: &Error) {
+		let code = self.version.encode_stream_code(&StreamError::from(err));
+		self.reset(code);
 	}
 
 	/// Reset the stream with `code`, for a condition no [`StreamError`] names, which the
 	/// caller has already looked up in the negotiated protocol's registry.
 	pub(crate) fn reset(mut self, code: u32) {
-		self.settle();
-		if let Some(mut stream) = self.stream.take() {
-			stream.reset(code);
-		}
+		self.reset_stream(code);
 	}
 
 	/// Finish the stream and wait for the peer to acknowledge everything written.
@@ -288,9 +316,12 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		let version = self.version.clone();
 		let mut stream = self.stream.take();
 		if let Some(stream) = &mut stream {
-			stream.finish().map_err(|err| version.transport_error(err))?;
+			stream
+				.finish()
+				.map_err(|err| version.transport_error_with(err, |err| self.log.report(err)))?;
 		}
 		Ok(Closing {
+			log: std::mem::take(&mut self.log),
 			stream,
 			version,
 			written: self.written,
@@ -304,7 +335,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 		self.poll_settle(waiter);
 		let closed = ready!(self.stream.as_mut().unwrap().poll_closed(waiter));
 		self.settle();
-		Poll::Ready(closed.map_err(|err| self.version.transport_error(err)))
+		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
 	}
 
 	/// Poll-friendly [`Self::close`] for a finished writer: once the peer acknowledges
@@ -319,7 +350,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// Let go of a stream [`Self::poll_closed`] found closed, so the [`Drop`] fallback cannot
 	/// reset it.
 	pub(crate) fn release(&mut self) {
-		self.stream = None;
+		self.take_stream();
 	}
 
 	/// Set the priority within the stream's send group, or session-wide when ungrouped.
@@ -346,6 +377,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			buffer: std::mem::take(&mut self.buffer),
 			flushed: self.flushed,
 			version,
+			log: std::mem::take(&mut self.log),
 			stats: self.stats.clone(),
 			written: self.written,
 			billing: self.billing.take(),
@@ -384,6 +416,11 @@ impl<V> Writer<crate::transport::boxed::SendStream, V> {
 struct Billing<O> {
 	delivery: crate::stats::Delivery,
 	ack: Ack<O>,
+	/// An offset minted at the end of the newest write no ask covers while payload waited, with
+	/// the bytes the stream had taken then. [`Self::transmit`] asks about it or the newest ask,
+	/// never the stream's current offset, which a reset the session makes (a preemption) or a
+	/// lost connection shortens.
+	mark: Option<(O, u64)>,
 }
 
 /// What a [`Billing`] learned from the transport about acknowledgments.
@@ -404,6 +441,19 @@ impl<O> Billing<O> {
 		Self {
 			delivery: crate::stats::Delivery::new(meter),
 			ack: Ack::Asking(Default::default()),
+			mark: None,
+		}
+	}
+
+	/// Keep an offset at `written` for [`Self::transmit`] once `stream` took that much, while
+	/// payload it took waits to count as transmitted. An ask minted there already serves, and a
+	/// write ending outside every frame's payload, like a frame's header, adds nothing to count,
+	/// so only a write ending within a frame's payload mints one here.
+	fn mark<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S, written: u64) {
+		if matches!(&self.ack, Ack::Asking(asked) if asked.back().is_some_and(|&(_, at)| at == written)) {
+			self.mark = None;
+		} else if self.delivery.within(written) && self.delivery.untransmitted(written) {
+			self.mark = Some((stream.offset(), written));
 		}
 	}
 
@@ -426,8 +476,29 @@ impl<O> Billing<O> {
 		ask && asked.len() == 1
 	}
 
+	/// Count what `stream` put on the wire of the bytes it took through the newest mark as
+	/// transmitted. Checked before an acknowledgment can fail, since a reset keeps what went out.
+	///
+	/// The transport is asked nothing while no payload waits on it, since it may lock to answer.
+	fn transmit<S: crate::transport::poll::SendStream<Offset = O>>(&mut self, stream: &S) {
+		let asked = match &self.ack {
+			Ack::Asking(asked) => asked.back(),
+			Ack::Ended => None,
+		};
+		let newest = match (self.mark.as_ref(), asked) {
+			(Some(mark), Some(asked)) => Some(if mark.1 >= asked.1 { mark } else { asked }),
+			(mark, asked) => mark.or(asked),
+		};
+		if let Some((offset, through)) = newest
+			&& self.delivery.untransmitted(*through)
+		{
+			let unsent = stream.unsent(offset);
+			self.delivery.transmit(through.saturating_sub(unsent));
+		}
+	}
+
 	/// Bill what `stream` acknowledged of its `written` bytes, and register `waiter` for the
-	/// oldest offset still waiting.
+	/// oldest offset still waiting. Payload it transmitted counts as such meanwhile.
 	///
 	/// The transport is asked nothing while no frame waits, since it may lock to answer.
 	fn poll<S: crate::transport::poll::SendStream<Offset = O>>(
@@ -436,24 +507,38 @@ impl<O> Billing<O> {
 		written: u64,
 		waiter: &kio::Waiter,
 	) {
+		self.delivery.written(written);
+		self.transmit(stream);
 		loop {
 			let Ack::Asking(asked) = &mut self.ack else {
 				return;
 			};
 			// The oldest first: a transport acknowledges a prefix, so the rest wait behind a
 			// pending one.
+			let mut acknowledged = None;
 			while let Some((offset, through)) = asked.front() {
 				match stream.poll_acked(waiter, offset) {
 					Poll::Pending => break,
 					Poll::Ready(Ok(())) => {
-						self.delivery.deliver(*through);
+						acknowledged = Some(*through);
 						asked.pop_front();
 					}
 					Poll::Ready(Err(_)) => {
+						// Keep the newest ask for what a reset still delivers afterwards.
+						if let Some(newest) = asked.pop_back()
+							&& self.mark.as_ref().is_none_or(|mark| mark.1 < newest.1)
+						{
+							self.mark = Some(newest);
+						}
 						self.ack = Ack::Ended;
 						break;
 					}
 				}
+			}
+			// A burst acknowledges one prefix. Settle all its frames and advance
+			// the viewer once, without taking its lock for every offset.
+			if let Some(through) = acknowledged {
+				self.delivery.deliver(through);
 			}
 			// A new offset alone outstanding is polled, which registers the waiter on it.
 			if matches!(self.ack, Ack::Asking(_)) && !self.ask(stream, written, true) {
@@ -467,6 +552,7 @@ impl<O> Billing<O> {
 ///
 /// Dropping it never resets the stream, so what was written still arrives.
 pub struct Closing<S: crate::transport::poll::SendStream, V> {
+	log: crate::transport::boxed::ControlLog,
 	stream: Option<S>,
 	version: V,
 	written: u64,
@@ -484,7 +570,7 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Closing<S, V> {
 		}
 		let closed = ready!(stream.poll_closed(waiter));
 		self.settle();
-		Poll::Ready(closed.map_err(|err| self.version.transport_error(err)))
+		Poll::Ready(closed.map_err(|err| self.version.transport_error_with(err, |err| self.log.report(err))))
 	}
 }
 
@@ -528,493 +614,56 @@ impl<S: crate::transport::poll::SendStream> Writer<S, ietf::Version> {
 	}
 }
 
+impl<S: crate::transport::poll::SendStream, V> Writer<S, V> {
+	/// Whether all bytes of the finished stream are acknowledged, independent of its FIN.
+	pub(crate) fn acknowledged(&self) -> bool {
+		debug_assert!(self.buffer.is_empty());
+		let stream = self.stream.as_ref().unwrap();
+		let offset = stream.offset();
+		matches!(stream.poll_acked(&kio::Waiter::noop(), &offset), Poll::Ready(Ok(())))
+	}
+
+	/// A STOP after FIN can leave an acknowledged prefix inside the last
+	/// frame, just as a local reset can. Observe it before releasing the stream.
+	fn take_stream(&mut self) -> Option<S> {
+		let stream = self.stream.take()?;
+		if let Some(mut billing) = self.billing.take() {
+			billing.poll(&stream, self.written, &kio::Waiter::noop());
+			let Billing {
+				mut delivery,
+				ack,
+				mark,
+			} = *billing;
+			let asked = match ack {
+				Ack::Asking(mut asks) => asks.pop_back(),
+				Ack::Ended => None,
+			};
+			if let Some((offset, through)) = [asked, mark].into_iter().flatten().max_by_key(|x| x.1)
+				&& delivery.waiting(through)
+			{
+				stream.observe_acks(
+					&offset,
+					Box::new(move |unsent, unacked| {
+						delivery.after_reset(through.saturating_sub(unsent), through.saturating_sub(unacked));
+					}),
+				);
+			}
+		}
+		Some(stream)
+	}
+
+	fn reset_stream(&mut self, code: u32) {
+		if let Some(mut stream) = self.take_stream() {
+			stream.reset(code);
+		}
+	}
+}
+
 impl<S: crate::transport::poll::SendStream, V> Drop for Writer<S, V> {
 	fn drop(&mut self) {
-		if let (Some(billing), Some(stream)) = (&mut self.billing, &self.stream) {
-			billing.poll(stream, self.written, &kio::Waiter::noop());
-		}
-		if let Some(mut stream) = self.stream.take() {
-			// Unlike the Quinn default, we abort the stream on drop.
-			//
-			// A `Drop` impl cannot add the bound that would reach the version's registry, and
-			// it does not need one: CANCELLED is 0x1 in moq-lite and in every moq-transport
-			// draft we negotiate, which `both_registries_agree_about_a_cancellation` pins.
-			stream.reset(StreamError::Cancel.to_code());
-		}
+		// Drop cannot add the version bound. Both protocol registries use the same cancel code.
+		self.reset_stream(StreamError::Cancel.to_code());
 	}
 }
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::lite::test_transport::{Log, SinkSend};
-
-	#[derive(Debug, Clone, thiserror::Error)]
-	#[error("stream stopped with {0}")]
-	struct Stopped(u32);
-
-	impl crate::transport::Error for Stopped {
-		fn session_error(&self) -> Option<(u32, String)> {
-			None
-		}
-
-		fn stream_error(&self) -> Option<u32> {
-			Some(self.0)
-		}
-	}
-
-	impl crate::transport::poll::SendStream for Stopped {
-		type Error = Self;
-		type Group = crate::transport::poll::Ungrouped;
-		type Offset = ();
-
-		fn offset(&self) -> Self::Offset {}
-
-		fn poll_write(&mut self, _: &kio::Waiter, _: &[u8]) -> Poll<Result<usize, Self::Error>> {
-			Poll::Ready(Err(self.clone()))
-		}
-
-		fn set_priority(&mut self, _: i64) {}
-
-		fn set_group(&mut self, group: &Self::Group) {
-			match *group {}
-		}
-
-		fn finish(&mut self) -> Result<(), Self::Error> {
-			Err(self.clone())
-		}
-
-		fn reset(&mut self, _: u32) {}
-
-		fn reset_at(&mut self, _: &(), _: u32) {}
-
-		fn poll_closed(&self, _: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
-			Poll::Ready(Err(self.clone()))
-		}
-	}
-
-	#[kio::test]
-	async fn raw_payload_stop_uses_the_negotiated_registry() {
-		for (version, expected) in [
-			(
-				crate::Version::ietf(crate::ietf::Version::Draft22),
-				Error::Stream(crate::StreamError::GoingAway),
-			),
-			(
-				crate::Version::lite(crate::lite::Version::Lite05),
-				Error::Stream(crate::StreamError::GoingAway),
-			),
-		] {
-			let mut writer = Writer::new(Stopped(0x4), version);
-			let err = writer.write_all(&mut b"payload".as_slice()).await.unwrap_err();
-			assert!(
-				matches!(
-					(&err, &expected),
-					(
-						Error::Stream(crate::StreamError::Unknown(4)),
-						Error::Stream(crate::StreamError::Unknown(4))
-					) | (
-						Error::Stream(crate::StreamError::GoingAway),
-						Error::Stream(crate::StreamError::GoingAway)
-					)
-				),
-				"{version} decoded the STOP_SENDING with the wrong registry: {err:?}"
-			);
-		}
-	}
-
-	#[test]
-	fn set_priority_forwards_send_order() {
-		let log = Log::default();
-		let mut writer = Writer::new(SinkSend::new(log.clone()), crate::lite::Version::Lite05);
-
-		for send_order in 0u8..=255 {
-			writer.set_priority(send_order.into());
-		}
-
-		assert_eq!(log.priorities(), (0i64..=255).collect::<Vec<_>>());
-	}
-
-	/// A message the stream has not taken whole cannot be finished, so closing resets rather
-	/// than hand the peer a truncated message.
-	#[kio::test]
-	async fn closing_an_unflushed_message_resets() {
-		let log = Log::default();
-		let budget = kio::Producer::new(0);
-		let mut writer = Writer::new(
-			SinkSend::stepped(log.clone(), budget.consume()),
-			crate::lite::Version::Lite05,
-		);
-		writer.buffer_varint(5).unwrap();
-		assert!(writer.poll_flush(&kio::Waiter::noop()).is_pending());
-		assert!(!writer.is_flushed());
-
-		assert!(matches!(writer.close().await, Err(Error::Stream(StreamError::Cancel))));
-		assert_eq!(log.resets(), vec![StreamError::Cancel.to_code()]);
-		assert!(
-			!log.trail()
-				.iter()
-				.any(|(_, sent)| matches!(sent, crate::lite::test_transport::Sent::Finish))
-		);
-	}
-
-	/// A stream that takes every write, acknowledging a prefix the test moves, or that cannot
-	/// see acknowledgments. It counts the polls waiting on acknowledgment, which stay pending.
-	#[derive(Clone, Default)]
-	struct Acking(std::sync::Arc<std::sync::Mutex<AckingState>>);
-
-	#[derive(Default)]
-	struct AckingState {
-		written: u64,
-		acked: u64,
-		unsupported: bool,
-		reset: bool,
-		waits: usize,
-	}
-
-	impl Acking {
-		fn unsupported() -> Self {
-			let stream = Self::default();
-			stream.0.lock().unwrap().unsupported = true;
-			stream
-		}
-
-		fn ack(&self, through: u64) {
-			self.0.lock().unwrap().acked = through;
-		}
-
-		fn waits(&self) -> usize {
-			std::mem::take(&mut self.0.lock().unwrap().waits)
-		}
-	}
-
-	impl crate::transport::poll::SendStream for Acking {
-		type Error = Stopped;
-		type Group = crate::transport::poll::Ungrouped;
-		type Offset = u64;
-
-		fn offset(&self) -> u64 {
-			self.0.lock().unwrap().written
-		}
-
-		fn poll_acked(&self, _: &kio::Waiter, offset: &u64) -> Poll<Result<(), Self::Error>> {
-			let mut state = self.0.lock().unwrap();
-			match () {
-				// As the trait's default answers.
-				_ if state.unsupported || *offset <= state.acked => Poll::Ready(Ok(())),
-				_ if state.reset => Poll::Ready(Err(Stopped(0))),
-				_ => {
-					state.waits += 1;
-					Poll::Pending
-				}
-			}
-		}
-
-		fn poll_write(&mut self, _: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
-			self.0.lock().unwrap().written += buf.len() as u64;
-			Poll::Ready(Ok(buf.len()))
-		}
-
-		fn set_priority(&mut self, _: i64) {}
-
-		fn set_group(&mut self, group: &Self::Group) {
-			match *group {}
-		}
-
-		fn finish(&mut self) -> Result<(), Self::Error> {
-			Ok(())
-		}
-
-		fn reset(&mut self, _: u32) {
-			self.0.lock().unwrap().reset = true;
-		}
-
-		fn reset_at(&mut self, _: &u64, _: u32) {
-			self.0.lock().unwrap().reset = true;
-		}
-
-		fn poll_closed(&self, _: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
-			Poll::Pending
-		}
-	}
-
-	/// The payload bytes and frames `registry` billed.
-	fn billed(registry: &crate::stats::Registry) -> (u64, u64) {
-		registry
-			.snapshot()
-			.traffic()
-			.into_iter()
-			.map(|(_, _, traffic)| (traffic.bytes, traffic.frames))
-			.fold((0, 0), |(bytes, frames), (b, f)| (bytes + b, frames + f))
-	}
-
-	/// A writer over `stream` that bills to a fresh registry, past a one-byte header.
-	fn billing(stream: &Acking) -> (Writer<Acking, crate::lite::Version>, crate::stats::Registry) {
-		let registry = crate::stats::Registry::new(crate::stats::Config::new());
-		let mut writer = Writer::new(stream.clone(), crate::lite::Version::Lite05);
-		writer.bill(registry.publisher_meter(crate::Path::from_static("demo"), &crate::stats::Tier::default()));
-		writer.buffer_varint(0).unwrap();
-		(writer, registry)
-	}
-
-	/// Buffer and flush a frame of `size`, writing only its first `written` bytes of payload.
-	fn write_frame(writer: &mut Writer<Acking, crate::lite::Version>, size: u64, written: usize) {
-		writer.buffer_varint(size).unwrap();
-		writer.frame(size);
-		writer.buffer_raw(&vec![b'x'; written]);
-		assert!(writer.poll_flush(&kio::Waiter::noop()).is_ready());
-	}
-
-	/// A frame bills once the transport acknowledges an offset past it, not as the stream takes
-	/// it: each write that ends a frame asks about its own offset, so a frame acknowledged before
-	/// a reset still bills, and nothing the reset discarded does. A park with nothing else to ask
-	/// about asks about a frame still being written, billing its acknowledged bytes.
-	#[test]
-	fn egress_bills_acknowledged_payload() {
-		let stream = Acking::default();
-		let (mut writer, registry) = billing(&stream);
-		let waiter = &kio::Waiter::noop();
-
-		// The header, then two 100-byte frames, each behind a two-byte size, written apart.
-		write_frame(&mut writer, 100, 100);
-		write_frame(&mut writer, 100, 100);
-		assert!(writer.poll_closed(waiter).is_pending());
-		assert_eq!(
-			billed(&registry),
-			(0, 0),
-			"the stream took it all, the transport acknowledged none"
-		);
-		assert_eq!(stream.waits(), 1, "the wait for the peer waits on acknowledgment too");
-
-		// Into the second frame: the first bills, though both went out before the park.
-		stream.ack(1 + 102 + 50);
-		assert!(writer.poll_closed(waiter).is_pending());
-		assert_eq!(billed(&registry), (100, 1));
-
-		// All of it: nothing is left to wait on.
-		stream.waits();
-		stream.ack(1 + 2 * 102);
-		assert!(writer.poll_closed(waiter).is_pending());
-		assert_eq!(billed(&registry), (200, 2));
-		assert_eq!(stream.waits(), 0);
-
-		// Half of a frame, then a park, which asks about the half.
-		write_frame(&mut writer, 100, 50);
-		assert!(writer.poll_closed(waiter).is_pending());
-		stream.ack(1 + 3 * 102);
-		assert!(writer.poll_closed(waiter).is_pending());
-		assert_eq!(
-			billed(&registry),
-			(250, 2),
-			"the acknowledged half bills, not the frame"
-		);
-
-		// A reset bills what was acknowledged by then, and nothing after.
-		writer.buffer_raw(&[b'x'; 50]);
-		assert!(writer.poll_flush(waiter).is_ready());
-		write_frame(&mut writer, 100, 100);
-		stream.ack(1 + 3 * 102 + 50);
-		writer.abort(&Error::Stream(StreamError::Cancel));
-		stream.ack(u64::MAX);
-		assert_eq!(billed(&registry), (300, 3));
-	}
-
-	/// The groups `registry` billed.
-	fn billed_groups(registry: &crate::stats::Registry) -> u64 {
-		registry
-			.snapshot()
-			.traffic()
-			.into_iter()
-			.map(|(_, _, traffic)| traffic.groups)
-			.sum()
-	}
-
-	/// Each group a stream carries, as an IETF fetch stream carries several, counts with its
-	/// first delivered frame: never before it, and never for a group reset before one.
-	#[test]
-	fn egress_counts_each_group_with_its_first_delivered_frame() {
-		let stream = Acking::default();
-		let (mut writer, registry) = billing(&stream);
-		let waiter = &kio::Waiter::noop();
-
-		// Two frames of the first group, then one of the second.
-		write_frame(&mut writer, 100, 100);
-		write_frame(&mut writer, 100, 100);
-		writer.group();
-		write_frame(&mut writer, 100, 100);
-
-		stream.ack(1 + 50);
-		assert!(writer.poll_closed(waiter).is_pending());
-		assert_eq!(billed_groups(&registry), 0, "half a frame delivers no group");
-		stream.ack(1 + 2 * 102);
-		assert!(writer.poll_closed(waiter).is_pending());
-		assert_eq!((billed(&registry), billed_groups(&registry)), ((200, 2), 1));
-		stream.ack(1 + 3 * 102);
-		assert!(writer.poll_closed(waiter).is_pending());
-		assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
-
-		// A third group reset before its frame was acknowledged counts nothing.
-		writer.group();
-		write_frame(&mut writer, 100, 100);
-		writer.abort(&Error::Stream(StreamError::Cancel));
-		stream.ack(u64::MAX);
-		assert_eq!((billed(&registry), billed_groups(&registry)), ((300, 3), 2));
-	}
-
-	/// A transport that cannot see acknowledgments bills the bytes the stream took.
-	#[test]
-	fn egress_bills_taken_payload_without_acknowledgments() {
-		let stream = Acking::unsupported();
-		let (mut writer, registry) = billing(&stream);
-		write_frame(&mut writer, 100, 100);
-		write_frame(&mut writer, 100, 60);
-		writer.poll_settle(&kio::Waiter::noop());
-		assert_eq!(billed(&registry), (160, 1));
-	}
-
-	/// Writes some bytes, then errors: the shape of a partial encode.
-	#[derive(Debug)]
-	struct Poison;
-
-	impl<V> Encode<V> for Poison {
-		fn encode(&self, w: &mut Encoder<'_>, _: V) -> Result<(), EncodeError> {
-			w.control = Some(crate::stats::Message::Probe);
-			w.slice(b"junk");
-			Err(EncodeError::BoundsExceeded)
-		}
-	}
-
-	/// A failed encode must leave the buffer exactly as it was: flushing its
-	/// partial bytes would desynchronize the stream for every later message.
-	#[test]
-	fn a_failed_encode_leaves_no_partial_bytes() {
-		let mut writer = Writer::new(SinkSend::new(Log::default()), crate::lite::Version::Lite05);
-
-		writer.buffer_varint(5).unwrap();
-		writer.buffer(&Poison).unwrap_err();
-		writer.buffer_varint(7).unwrap();
-
-		let log = writer.stream.as_ref().unwrap().log.clone();
-		let waiter = &kio::Waiter::noop();
-		assert!(writer.poll_flush(waiter).is_ready());
-		assert_eq!(*log.writes.lock().unwrap(), vec![5, 7], "the partial encode leaked");
-
-		// A control message's type goes with its body: a bare type would make the next
-		// message, or a FIN, a torn one.
-		let mut writer = Writer::new(SinkSend::new(Log::default()), crate::ietf::Version::Draft18);
-		writer.buffer_varint(5).unwrap();
-		writer.buffer_message(0x2, &Poison).unwrap_err();
-		writer.buffer_varint(7).unwrap();
-
-		let log = writer.stream.as_ref().unwrap().log.clone();
-		assert!(writer.poll_flush(waiter).is_ready());
-		assert_eq!(*log.writes.lock().unwrap(), vec![5, 7], "the message type leaked");
-	}
-
-	#[test]
-	fn control_body_counts_successful_encodes_once_before_transport_delivery() {
-		use crate::{
-			lite,
-			stats::{Message, Registry, Tier, Totals},
-		};
-		let stats = Registry::new(Default::default());
-		let session = stats
-			.tier(Tier::new(crate::Path::from_static("internal")))
-			.session(crate::stats::SessionInfo::new(crate::Path::from_static("")));
-		let gate = kio::Producer::new(false);
-		let mut writer =
-			Writer::new(SinkSend::gated(Log::default(), gate.consume()), lite::Version::Lite07).with_stats(&session);
-		writer.buffer(&lite::ControlType::Probe).unwrap();
-		let msg = lite::Probe {
-			bitrate: Some(1_000_000),
-			rtt: Some(12),
-		};
-		let size = msg.encode_bytes(lite::Version::Lite07).unwrap().len() as u64;
-		writer.buffer(&msg).unwrap();
-		writer.buffer(&Poison).unwrap_err();
-		assert!(writer.poll_flush(&kio::Waiter::noop()).is_pending());
-		assert!(writer.poll_flush(&kio::Waiter::noop()).is_pending());
-		assert_eq!(
-			stats.snapshot().control(),
-			vec![(
-				Tier::new(crate::Path::from_static("internal")),
-				Message::Probe,
-				Totals {
-					tx: size,
-					tx_messages: 1,
-					..Default::default()
-				}
-			)]
-		);
-		writer
-			.buffer(&lite::Track {
-				broadcast: crate::Path::from_static("test"),
-				identity: None,
-				node: None,
-				track: "video".into(),
-			})
-			.unwrap();
-		let track_info = || {
-			stats
-				.snapshot()
-				.control()
-				.into_iter()
-				.find(|(_, class, _)| *class == Message::TrackInfo)
-				.unwrap()
-				.2
-				.tx
-		};
-		let before = track_info();
-		let properties = lite::ietf::TrackProperties::default();
-		writer.buffer(&properties).unwrap();
-		assert_eq!(
-			track_info() - before,
-			properties.encode_bytes(lite::Version::Lite07).unwrap().len() as u64,
-			"negotiated track-property extensions are control bodies too"
-		);
-
-		writer
-			.buffer(&lite::SubscribeStart {
-				id: 0,
-				start: Some(3),
-				largest: lite::Edge::Unknown,
-			})
-			.unwrap();
-		writer.buffer(&lite::AnnounceBroadcast::Synced { prefix: 0 }).unwrap();
-		assert_eq!(
-			stats.snapshot().control().len(),
-			4,
-			"classes do not collapse into the same counter"
-		);
-	}
-
-	/// A flush interrupted mid-message resumes where it left off, so an
-	/// abandoned wrapper future never desynchronizes the stream.
-	#[test]
-	fn flush_resumes_after_pending() {
-		let gate = kio::Producer::new(false);
-		let mut writer = Writer::new(
-			SinkSend::gated(Log::default(), gate.consume()),
-			crate::lite::Version::Lite05,
-		);
-		let log = writer.stream.as_ref().unwrap().log.clone();
-
-		writer.buffer_varint(5).unwrap();
-		let waiter = &kio::Waiter::noop();
-		assert!(writer.poll_flush(waiter).is_pending());
-		assert!(log.writes.lock().unwrap().is_empty());
-
-		// The bytes survive the Pending (and a second message queued behind them).
-		writer.buffer_varint(7).unwrap();
-		let Ok(mut open) = gate.write() else {
-			panic!("gate closed")
-		};
-		*open = true;
-		drop(open);
-		assert!(writer.poll_flush(waiter).is_ready());
-		assert_eq!(
-			*log.writes.lock().unwrap(),
-			vec![5, 7],
-			"the flush lost or reordered bytes"
-		);
-	}
-}
+mod tests;

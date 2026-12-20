@@ -5,10 +5,10 @@
 //! RTSP connection (TCP interleaved), so it crosses NAT and firewalls with the session it
 //! already has: run it on the camera's network and the camera needs no inbound port.
 //!
-//! [`Client::pull`] ingests exactly one session and never reconnects. It returns once the
-//! session ends, fails, or its RTP timeline jumps ([`End::Jumped`]). A broadcast name always
-//! means the same content, so a restarted timeline is never spliced onto the old broadcast:
-//! the caller finishes it and starts a fresh one under a new identity, with a fresh catalog. Two
+//! [`Client::pull`] pulls continuously by default. Enable [`Config::on_demand`] to probe once
+//! for the catalog and release the camera between viewers. Each resume keeps the same tracks
+//! and catalog clock. A server close, failure, timeline jump, or incompatible resume ends the
+//! pull. After [`End::Jumped`], restart under a fresh identity with a fresh catalog. Two
 //! sessions (say a camera's SD and HD URLs) can publish renditions of one broadcast by
 //! sharing its catalog; each shifts onto the catalog's clock.
 //!
@@ -22,6 +22,8 @@ mod client;
 mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+#[cfg(any(test, feature = "_fuzz"))]
+pub mod fuzz;
 
 pub use client::{Client, Config, End};
 pub use error::{Error, Result};

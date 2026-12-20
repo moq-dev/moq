@@ -89,8 +89,9 @@ type Delay struct {
 	// group. moq-lite-07 sends it upstream.
 	Min *time.Duration
 	// Max is how far a non-latest group may fall behind the live edge before it is skipped. Zero
-	// skips immediately; a larger value tolerates that much reordering. It caps each live join,
-	// and bounds lateness only, never the start: a range with a Start is history, delivered in full.
+	// skips immediately; a larger value tolerates that much reordering. With no range Start
+	// and a nil Min, join this far behind live, or read from the oldest cached group with
+	// MaxUnlimited. A range with a Start is history, delivered in full.
 	Max time.Duration
 	// MaxUnlimited ignores Max and sets no subscriber limit, leaving the publisher's max age
 	// alone to bound it.
@@ -119,7 +120,9 @@ func delayFromFFI(d ffi.MoqDelay) Delay {
 // Subscription holds subscriber-side delivery preferences: the Delay (where a range with no
 // start begins and how late a non-latest group may fall before it is skipped) and the ranges
 // of the track to deliver, each with its own priority and order (nil for one Range with no
-// start at priority 0, newest first, while an empty non-nil slice asks for nothing).
+// start at priority 0, while an empty non-nil slice asks for nothing). With nil ranges,
+// media readers request buffered or historical groups oldest first, including decoder
+// warmup. Live-edge joins and ordinary track subscriptions default to newest first.
 //
 // The zero Subscription is moq-net's defaults, the same as DefaultSubscription.
 type Subscription struct {

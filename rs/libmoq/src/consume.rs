@@ -719,10 +719,11 @@ impl Consume {
 				driver
 					.watch(async move {
 						// The publisher must retain the history the decoder needs too.
-						let subscription = playout.subscription(
-							moq_net::track::Subscription::default()
-								.with_ranges([moq_net::track::Range::ALL.with_priority(C::PRIORITY)]),
-						);
+						let mut range = moq_net::track::Range::ALL.with_priority(C::PRIORITY);
+						if delay.min.or(delay.max) != Some(Duration::ZERO) || !playout.warmup.is_zero() {
+							range.order = moq_net::track::Order::Ascending;
+						}
+						let subscription = playout.subscription(range.into());
 						// Resolving a sibling broadcast can wait too, so the close races both steps.
 						let setup = async {
 							let binding = resolve(broadcast, origin, reference)?;
@@ -1130,8 +1131,8 @@ impl Consume {
 	}
 
 	/// Subscribe to a track's metadata by name, delivering each frame's header alone, group by
-	/// group in arrival order, and a gap for each group that failed partway, each borrowed for
-	/// its callback.
+	/// group in start order, and a gap for groups it read past, skipped or failed partway, as
+	/// [`Self::raw_track`] does, each borrowed for its callback.
 	pub fn meta_track(
 		&mut self,
 		broadcast: Id,
@@ -1172,7 +1173,7 @@ impl Consume {
 						Self::update_raw(&control, Self::raw_update(&control, subscription))?;
 					}
 				}
-				Self::run_meta(on_read, track, close).await
+				Self::run_meta(on_read, track.ordered(), close).await
 			}))
 			.await;
 
@@ -1188,25 +1189,43 @@ impl Consume {
 
 	async fn run_meta(
 		callback: OnMeta,
-		mut track: moq_net::meta::Subscriber,
+		mut track: moq_net::meta::Ordered,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
+		// Deliver every header in start order, as `run_raw` delivers frames: a group read past,
+		// skipped or failed partway, arrives as a gap, and only the track's own end ends this.
+		//
 		// `close` is a oneshot that panics if polled after completion, so a `Stop` must unwind
 		// the whole task rather than fall through to the outer loop.
 		loop {
-			let mut group = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Group>, Error>> {
+			let item = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Item>, Error>> {
 				if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
 					return Poll::Ready(Ok(RawStep::Stop));
 				}
-				Poll::Ready(Ok(match ready!(track.poll_recv_group(waiter))? {
-					Some(group) => RawStep::Item(group),
+				Poll::Ready(Ok(match ready!(track.poll_next_item(waiter))? {
+					Some(item) => RawStep::Item(item),
 					None => RawStep::End,
 				}))
 			})
 			.await?
 			{
-				RawStep::Item(group) => group,
+				RawStep::Item(item) => item,
 				RawStep::End | RawStep::Stop => return Ok(()),
+			};
+
+			let mut group = match item {
+				moq_net::meta::Item::Group(group) => group,
+				moq_net::meta::Item::Gap { range, error, .. } => {
+					let gap = RawGap::new(range, error);
+					callback.read(&moq_meta_read {
+						kind: moq_raw_read_kind::MOQ_RAW_READ_GAP,
+						header: moq_header::default(),
+						gap: gap.to_c(),
+					});
+					continue;
+				}
+				// An item this version does not know is nothing to deliver.
+				_ => continue,
 			};
 
 			loop {
@@ -1944,7 +1963,8 @@ mod tests {
 							.map(|max| max.saturating_add(warmup))
 							.filter(|max| *max != Duration::MAX),
 					})
-					.with_priority(hang::catalog::PRIORITY.audio)]
+					.with_priority(hang::catalog::PRIORITY.audio)
+					.with_order(moq_net::track::Order::Ascending)]
 				);
 				consumer.cancel().await;
 			}

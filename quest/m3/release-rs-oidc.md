@@ -9,7 +9,7 @@ secret is removed and revoked.
 ## Plan
 
 Moved to m2 on 2026-11-05 (/quest-unblock), with
-[crates.io trusts the workflow](/quest/m3/crates-trusted-publisher.md), which
+[crates.io trusts the workflow](/quest/0.22.0/crates-trusted-publisher.md), which
 waits on the cut's first publishes.
 
 
@@ -34,7 +34,7 @@ authentication Action is needed.
 
 ## Required
 
-- [crates.io trusts the workflow](/quest/m3/crates-trusted-publisher.md) - every published crate has the trusted publisher configured
+- [crates.io trusts the workflow](/quest/0.22.0/crates-trusted-publisher.md) - every published crate has the trusted publisher configured
 
 ## Related
 

@@ -63,7 +63,6 @@ mod runtime;
 pub mod send;
 #[cfg(feature = "test-support")]
 pub mod sim;
-mod work_limiter;
 
 pub(crate) use kio::clock::Instant;
 pub(crate) use std::time::Duration;
@@ -71,7 +70,9 @@ pub(crate) use std::time::Duration;
 pub use kuic::{ConfigError, Limits, LimitsError, Rate, VarInt, client, crypto, server, stream, transport};
 pub(crate) use kuic::{EcnCodepoint, Transmit};
 
-pub(crate) use crate::quic::driver::runtime::{Slot, wrap_udp_socket};
+#[cfg(test)]
+pub(crate) use runtime::wrap_udp_socket;
+pub(crate) use runtime::{Payload, Slot};
 
 #[cfg(test)]
 mod tests;
@@ -82,7 +83,8 @@ pub(crate) enum ConnectionEvent {
 		error_code: VarInt,
 		reason: String,
 	},
-	Proto(kuic::ConnectionEvent),
+	Datagram(kuic::ConnectionEvent),
+	NewIdentifiers(kuic::ConnectionEvent),
 	/// The endpoint switched sockets
 	#[cfg(test)]
 	Rebind,
@@ -111,11 +113,3 @@ fn udp_ecn(ecn: EcnCodepoint) -> kuic_sock::udp::EcnCodepoint {
 /// This helps ensure we don't starve anything when the CPU is slower than the link.
 /// Value is selected by picking a low number which didn't degrade throughput in benchmarks.
 const IO_LOOP_BOUND: usize = 160;
-
-/// The maximum amount of time that should be spent in `recvmsg()` calls per endpoint iteration
-///
-/// 50us are chosen so that an endpoint iteration with a 50us sendmsg limit blocks
-/// the runtime for a maximum of about 100us.
-/// Going much lower does not yield any noticeable difference, since a single `recvmmsg`
-/// batch of size 32 was observed to take 30us on some systems.
-const RECV_TIME_BOUND: Duration = Duration::from_micros(50);

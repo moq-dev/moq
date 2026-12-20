@@ -1,7 +1,7 @@
 /** Real WebCodecs preview across config changes and controlled codec failures. @module */
 import { Signals } from "@moq/publish";
-import { Fanout } from "../../../../../js/publish/src/fanout";
 import { Transcode } from "../../../../../js/publish/src/preview-transcode";
+import { Distributor } from "../../../../../js/video/src/fanout";
 
 const NativeEncoder = VideoEncoder,
 	NativeDecoder = VideoDecoder;
@@ -34,7 +34,7 @@ const context = (() => {
 context.fillStyle = "red";
 context.fillRect(0, 0, canvas.width, canvas.height);
 let push!: (frame: VideoFrame) => void;
-const source = new Fanout(
+const source = new Distributor(
 	new ReadableStream<VideoFrame>({
 		start: (c) => {
 			push = (f) => c.enqueue(f);

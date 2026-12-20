@@ -10,9 +10,8 @@ set -euo pipefail
 
 # Stock upstream by default. The worker needs the patched build (the GPU video
 # bridge and the RPC work guard), a local image built by
-# https://github.com/moq-dev/carla, so it is selected by pinning CARLA_IMAGE
-# rather than shipped here; put
-# that pin in ~/.config/moq/carla.env, which carla-sim.service reads. The
+# https://github.com/moq-dev/carla. Pin CARLA_IMAGE in the carla.env file
+# printed by the service installer, which carla-sim.service reads. The
 # resolved image is logged below, so a pin that went missing is visible. The
 # worker refuses a stock simulator by name.
 image="${CARLA_IMAGE:-docker.io/carlasim/carla:0.9.16}"

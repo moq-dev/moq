@@ -9,14 +9,25 @@ pub struct Admission {
 #[derive(Debug, Default)]
 struct AdmissionState {
 	active: usize,
-	draining: bool,
-	closed: Option<kio::clock::Instant>,
+	phase: Phase,
+}
+
+#[derive(Debug, Default)]
+enum Phase {
+	#[default]
+	Open,
+	Draining,
+	Stopped,
+	Closed(kio::clock::Instant),
 }
 
 impl Admission {
-	/// Hold the server active until the returned guard is dropped, or `None` once closed.
+	/// Hold the server active until the returned guard is dropped, or `None` once refusing.
 	pub fn enter(&self) -> Option<Admitted> {
 		let mut state = self.state.write().ok()?;
+		if matches!(state.phase, Phase::Stopped) {
+			return None;
+		}
 		state.active += 1;
 		Some(Admitted {
 			state: std::sync::Arc::downgrade(&self.state),
@@ -25,14 +36,23 @@ impl Admission {
 
 	/// Refuse new admissions as soon as every active connection has left.
 	pub fn drain(&self) {
+		self.finish(Phase::Draining);
+	}
+
+	/// Refuse new admissions immediately. [`Self::close`] still waits for existing guards.
+	pub fn stop(&self) {
+		self.finish(Phase::Stopped);
+	}
+
+	fn finish(&self, phase: Phase) {
 		let Ok(mut state) = self.state.write() else { return };
-		if state.draining {
-			return;
-		}
-		state.draining = true;
 		if state.active == 0 {
-			state.closed = Some(kio::clock::now());
+			state.phase = Phase::Closed(kio::clock::now());
 			state.close();
+		} else if matches!(state.phase, Phase::Open)
+			|| matches!((&state.phase, &phase), (Phase::Draining, Phase::Stopped))
+		{
+			state.phase = phase;
 		}
 	}
 
@@ -41,7 +61,10 @@ impl Admission {
 	pub fn poll_close(&self, waiter: &kio::Waiter) -> std::task::Poll<kio::clock::Instant> {
 		self.drain();
 		std::task::ready!(self.state.poll_closed(waiter));
-		std::task::Poll::Ready(self.state.read().closed.expect("admission closed"))
+		let Phase::Closed(when) = self.state.read().phase else {
+			unreachable!("admission closed")
+		};
+		std::task::Poll::Ready(when)
 	}
 }
 
@@ -58,8 +81,8 @@ impl Drop for Admitted {
 		let Some(source) = self.state.upgrade() else { return };
 		let Ok(mut state) = source.write() else { return };
 		state.active -= 1;
-		if state.draining && state.active == 0 {
-			state.closed = Some(kio::clock::now());
+		if state.active == 0 && !matches!(state.phase, Phase::Open) {
+			state.phase = Phase::Closed(kio::clock::now());
 			state.close();
 		}
 	}

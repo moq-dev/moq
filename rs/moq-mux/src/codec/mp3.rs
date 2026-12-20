@@ -101,6 +101,26 @@ pub(crate) fn duration(data: &[u8]) -> Option<Timestamp> {
 	Timestamp::from_scale(samples, config.sample_rate.into()).ok()
 }
 
+/// The length of the MPEG Layer III frame at the start of `data`, header included, from its
+/// header (ISO 11172-3 2.4.3.1, 13818-3 2.4.2.3). `None` when the header doesn't parse or names a
+/// free-format or invalid bitrate.
+pub(crate) fn frame_len(data: &[u8]) -> Option<usize> {
+	const MPEG1: [u32; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+	const MPEG2: [u32; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+	let config = Config::parse(data).ok()?;
+	let mpeg1 = (data[1] >> 3) & 0x03 == 0b11;
+	let (table, slots) = match mpeg1 {
+		true => (MPEG1, 144),
+		false => (MPEG2, 72),
+	};
+	let kbps = table[usize::from(data[2] >> 4)];
+	if kbps == 0 {
+		return None;
+	}
+	let padding = usize::from((data[2] >> 1) & 0x01);
+	Some((slots * kbps * 1000 / config.sample_rate) as usize + padding)
+}
+
 /// MP3 importer.
 ///
 /// Publishes raw MP3 frames to a single moq track. Build it with [`new`](Self::new),
@@ -255,6 +275,18 @@ mod tests {
 		// MPEG-2 at 24 kHz: 576 samples.
 		assert_eq!(micros([0xFF, 0xF3, 0x94, 0x44]), 24_000);
 		assert_eq!(duration(&[0xFF, 0xFD, 0x90, 0x44]), None, "a Layer II frame");
+	}
+
+	#[test]
+	fn frame_len_follows_the_bitrate_rate_and_padding() {
+		// MPEG-1, 128 kbps, 44.1 kHz: 144 * 128000 / 44100 = 417, plus a padding slot.
+		assert_eq!(frame_len(&[0xFF, 0xFB, 0x90, 0x44]), Some(417));
+		assert_eq!(frame_len(&[0xFF, 0xFB, 0x92, 0x44]), Some(418));
+		// MPEG-2, 80 kbps, 24 kHz: 72 * 80000 / 24000 = 240.
+		assert_eq!(frame_len(&[0xFF, 0xF3, 0x94, 0x44]), Some(240));
+		// Free format, and a Layer II header.
+		assert_eq!(frame_len(&[0xFF, 0xFB, 0x04, 0x44]), None);
+		assert_eq!(frame_len(&[0xFF, 0xFD, 0x90, 0x44]), None);
 	}
 
 	#[test]

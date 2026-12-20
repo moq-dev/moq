@@ -10,6 +10,8 @@ pub enum ControlType {
 	Session = 0,
 	Announce = 1,
 	Subscribe = 2,
+	/// Lite-05/06 only, served but never sent.
+	Fetch = 3,
 	Probe = 4,
 	Goaway = 5,
 	Track = 6,

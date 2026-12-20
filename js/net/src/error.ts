@@ -14,7 +14,10 @@ import { TimeoutError } from "./util/timeout.ts";
 declare const SESSION_CODE: unique symbol;
 
 /** A code from the session termination registry. */
-export type SessionCode = number & { readonly [SESSION_CODE]: true };
+export type SessionCode = number & {
+	/** Brands the number, so a plain integer is not accepted as a session code. */
+	readonly [SESSION_CODE]: true;
+};
 
 /**
  * Codes a peer sends when terminating the session, mirroring the Rust `Session`.
@@ -62,7 +65,10 @@ export const SessionCode = Object.freeze({
 declare const STREAM_CODE: unique symbol;
 
 /** A code from the stream reset registry. */
-export type StreamCode = number & { readonly [STREAM_CODE]: true };
+export type StreamCode = number & {
+	/** Brands the number, so a plain integer is not accepted as a stream code. */
+	readonly [STREAM_CODE]: true;
+};
 
 /**
  * Codes a peer sends when resetting a stream, mirroring the Rust `Stream`.
@@ -150,7 +156,15 @@ export class Session extends Error {
 	/** The session code the peer sent, verbatim. */
 	readonly code: SessionCode;
 
-	constructor(code: SessionCode, options?: { cause?: unknown; reason?: string }) {
+	constructor(
+		code: SessionCode,
+		options?: {
+			/** The local error that led to this one, if any. */
+			cause?: unknown;
+			/** The peer's reason phrase, appended to the message. */
+			reason?: string;
+		},
+	) {
 		super(options?.reason ? `remote error: ${code} (${options.reason})` : `remote error: ${code}`, options);
 		this.name = "Session";
 		this.code = code;
@@ -212,7 +226,10 @@ export class Stream extends Error {
  * @public
  */
 export class TooFarBehind extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.TooFarBehind, {
 			...options,
 			message: "lagged: frames were evicted before being read",
@@ -230,7 +247,10 @@ export class TooFarBehind extends Stream {
  * @public
  */
 export class FrameTooLarge extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.FrameTooLarge, {
 			...options,
 			message: "frame too large: larger than a group can cache",
@@ -248,7 +268,10 @@ export class FrameTooLarge extends Stream {
  * @public
  */
 export class GroupTooLarge extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.GroupTooLarge, {
 			...options,
 			message: "group too large: exceeded the cache budget",
@@ -267,7 +290,10 @@ export class GroupTooLarge extends Stream {
  * @public
  */
 export class TimestampMismatch extends Stream {
-	constructor(options?: { cause?: unknown }) {
+	constructor(options?: {
+		/** The error that led to this one, if any. */
+		cause?: unknown;
+	}) {
 		super(StreamCode.TimestampMismatch, {
 			...options,
 			message: "frame timestamp doesn't fit its track",
@@ -282,7 +308,13 @@ export class TimestampMismatch extends Stream {
  * @public
  */
 export class NotFound extends Stream {
-	constructor(what: string, options?: { cause?: unknown }) {
+	constructor(
+		what: string,
+		options?: {
+			/** The error that led to this one, if any. */
+			cause?: unknown;
+		},
+	) {
 		super(StreamCode.NotFound, { ...options, message: `not found: ${what}` });
 		this.name = "NotFound";
 	}
@@ -300,6 +332,20 @@ export class RefusedRedirect extends Error {
 	constructor(reason: string) {
 		super(`GOAWAY redirect refused: ${reason}`);
 		this.name = "RefusedRedirect";
+	}
+}
+
+/**
+ * A lite-07 subscription could not open its streams: the peer stopped returning bidirectional
+ * stream credit, which its open subscriptions hold. Other versions wait. Mirrors the Rust
+ * `Error::StreamCredit`.
+ *
+ * @public
+ */
+export class StreamCredit extends Error {
+	constructor() {
+		super("insufficient bidirectional stream credit");
+		this.name = "StreamCredit";
 	}
 }
 
@@ -334,7 +380,15 @@ export class ProtocolViolation extends Error {
 	/** The session code to close with: `ProtocolViolation` unless the draft names a more specific one. */
 	readonly code: SessionCode;
 
-	constructor(message: string, options?: { cause?: unknown; code?: SessionCode }) {
+	constructor(
+		message: string,
+		options?: {
+			/** The error that led to this one, if any. */
+			cause?: unknown;
+			/** The session code to close with, defaulting to `ProtocolViolation`. */
+			code?: SessionCode;
+		},
+	) {
 		super(message, options);
 		this.name = "ProtocolViolation";
 		this.code = options?.code ?? SessionCode.ProtocolViolation;
@@ -343,6 +397,16 @@ export class ProtocolViolation extends Error {
 
 /** Package-internal compatibility names used by the wire implementation. */
 export { Session as SessionError, Stream as StreamError, TooFarBehind as Lagged };
+
+/**
+ * A served track's or group's error as its subscriber reads it. A violation it carries is another
+ * session's, which leaves this one open: a reset saying SESSION_CLOSED would send a viewer waiting
+ * on a route change, so it reads as a malformed track instead.
+ */
+export function servedError<E>(err: E): E | Stream {
+	if (!(err instanceof ProtocolViolation)) return err;
+	return new Stream(StreamCode.MalformedTrack, { message: err.message, cause: err });
+}
 
 /** The WebTransport-shaped fields a stream reset code arrives in. */
 type StreamErrorLike = { source?: unknown; streamErrorCode?: unknown };
@@ -567,10 +631,10 @@ const legacyWebTransportErrors = new WeakSet<object>();
  * @internal
  */
 export function toTransport(code: StreamCode, message: string): Error {
-	const Native = (globalThis as { WebTransportError?: typeof WebTransportError }).WebTransportError;
+	type Legacy = new (init: { message: string; streamErrorCode: number }) => Error;
+	const Native = globalThis.WebTransportError as (typeof WebTransportError & Legacy) | undefined;
 	if (Native) {
-		const Legacy = Native as unknown as new (init: { message: string; streamErrorCode: number }) => Error;
-		if (legacyWebTransportErrors.has(Native)) return new Legacy({ message, streamErrorCode: code });
+		if (legacyWebTransportErrors.has(Native)) return new Native({ message, streamErrorCode: code });
 
 		try {
 			return new Native(message, { source: "stream", streamErrorCode: code });
@@ -578,7 +642,7 @@ export function toTransport(code: StreamCode, message: string): Error {
 			// Chromium still implements the previous single-dictionary constructor.
 			if (!(err instanceof TypeError)) throw err;
 			legacyWebTransportErrors.add(Native);
-			return new Legacy({ message, streamErrorCode: code });
+			return new Native({ message, streamErrorCode: code });
 		}
 	}
 

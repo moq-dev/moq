@@ -71,11 +71,7 @@ pub async fn web_connect(
 	let mut config = driver::client::Config::new(std::sync::Arc::new(crypto));
 	config.transport = transport;
 
-	let bind = match addr {
-		std::net::SocketAddr::V4(_) => "0.0.0.0:0",
-		std::net::SocketAddr::V6(_) => "[::]:0",
-	};
-	let socket = std::net::UdpSocket::bind(bind).expect("bind");
+	let socket = std::net::UdpSocket::bind((addr.ip(), 0)).expect("bind");
 	let endpoint = driver::endpoint::Endpoint::new(Default::default(), socket).expect("endpoint");
 	let conn = endpoint.connect(&config, addr, &host).expect("dial").await?;
 	web::Session::connect(conn, request).await
@@ -83,7 +79,10 @@ pub async fn web_connect(
 
 /// A default worker, or `None` after a note when the kernel lacks io_uring and
 /// `CI_STRICT` is unset, so `name`'s test skips loudly.
+///
+/// The worker runs on the host clock over real sockets, so the test opts into host time.
 pub fn worker(name: &str) -> Option<moq_uring::Worker> {
+	kio::clock::host_time();
 	match moq_uring::Worker::new(moq_uring::Config::default()) {
 		Ok(worker) => Some(worker),
 		Err(moq_uring::Error::Unsupported(reason)) if std::env::var_os("CI_STRICT").is_none() => {

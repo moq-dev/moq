@@ -308,6 +308,7 @@ fn path_validation_failure_reverts() {
 	}
 	pair.server.outbound.clear();
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), old);
+	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_tx.observed_address, 1);
 
 	// The connection still works on the old path
 	let s = pair
@@ -464,7 +465,11 @@ fn resend_after_falling_back(hops: u8) {
 	)
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
-	let (client_ch, server_ch) = pair.connect_with(client_with(|t| t.mtu_discovery = false));
+	// Multipath refuses the client's zero-length CIDs
+	let (client_ch, server_ch) = pair.connect_with(client_with(|t| {
+		t.mtu_discovery = false;
+		one_path(t);
+	}));
 	pair.drive();
 	let client = pair.client.addr;
 

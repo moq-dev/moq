@@ -16,6 +16,8 @@
 # outside rs/. The interop clients under test/ are moq-cli examples that only
 # the interop harness runs, so their scripts stay out.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 cd "$(git rev-parse --show-toplevel)"
 
@@ -45,7 +47,7 @@ awk '
     }
     { prev = $0 }
 ' $files |
-    jq -rRs --arg crates "$crates" --arg manifests "$manifests" '
+    jq --binary -rRs --arg crates "$crates" --arg manifests "$manifests" '
     def resolve: reduce split("/")[] as $s ([];
         if $s == ".." then .[:-1] elif $s == "." or $s == "" then . else . + [$s] end) | join("/");
     ($crates | split("\n") | map(select(. != ""))) as $crates

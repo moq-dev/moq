@@ -6,36 +6,13 @@
 
 set unstable
 
-# Per-language modules. Language-specific recipes live in their own justfiles.
+# Shared menus. The demo and published-package smoke suites also run standalone.
 mod js
 mod rs
-mod py
-mod kt
-mod swift
-mod go
-mod dart
-# The C and C++ packages over moq-ffi.
-mod c
-mod cpp
-# OBS Studio plugin (C++). See doc/bin/obs.md.
-mod obs 'cpp/obs'
-# Cross-language tests (`just test interop`, `just test drill`, ...).
+mod sdk
 mod test
-# Demos and infra.
-mod demo
 mod infra
-# IETF Internet-Drafts (`just drafts build`, `just drafts publish`).
-mod drafts
-# GitHub Actions workflow linting.
 mod gh '.github'
-# Shortcuts to avoid `demo::` prefix.
-mod boy 'demo/boy'
-mod carla 'demo/carla'
-mod pub 'demo/pub'
-mod relay 'demo/relay'
-mod sub 'demo/sub'
-mod vr 'demo/vr'
-mod web 'demo/web'
 
 # Run the demo by default.
 default:
@@ -45,14 +22,34 @@ default:
 dev:
     just demo
 
-# Benchmark the current tree, or compare it with a commit: `just bench origin/main`.
-# TRANSPORTS picks what chat and fanout dial. Example: `just bench origin/main ws`.
-bench $BASE="" $TRANSPORTS="quic ws wss tcp tls":
+# Start the web demo or a named demo recipe.
+[positional-arguments]
+demo *args:
+    just --justfile demo/justfile "$@"
+
+# Time the Cargo bench targets with swole, alone or paired with a commit: every target
+# without Cargo arguments, or those they select, such as
+# `just bench origin/main -- -p moq-net --features _fuzz --bench varint`.
+[positional-arguments]
+bench *args:
+    bench/swole.sh "$@"
+
+# Compare congestion control across QUIC stacks on a deterministic bufferbloat simulator and
+# rewrite the scorecard in bench/cc-sim/README.md. On demand only: nothing in CI runs it.
+bench-cc:
+    cargo run --release --locked --manifest-path bench/cc-sim/Cargo.toml -- --readme bench/cc-sim/README.md
+
+# Run the relay workloads, or compare them with a commit in paired rounds.
+# TRANSPORTS picks what chat and fanout dial. Example: `just bench-relay origin/main ws`.
+bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
     BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh "$BASE"
 
-# Run only the relay workloads, with the same paired rounds as `bench`.
-bench-relay $BASE="" $TRANSPORTS="quic ws wss tcp tls":
-    BENCH_TRANSPORTS="$TRANSPORTS" bench/run.sh --relay "$BASE"
+# Measure a kuic change's instruction counts against its merge-base (`just bench-kuic count`,
+# as rs/kuic/AGENTS.md asks), or run the code-size and hardware pass (`just bench-kuic compare
+# --hardware --base <rev>` for nightly/pre-release runs; see bench/README.md's kuic section).
+[positional-arguments]
+bench-kuic *args:
+    python3 bench/kuic.py "$@"
 
 # Compare admitted suites across checkouts and worker counts; see bench/README.md.
 [positional-arguments]
@@ -117,6 +114,7 @@ check $BASE="":
 # failed module.
 
 # Run the landing worker's Linux gate over the branch diff against BASE.
+# Local runs skip unchanged Rust phases on matching CI_STRICT; CHECK_RERUN=1 forces a rerun.
 ci $BASE="":
     CI_STRICT=1 NEXTEST_PROFILE=ci sh/dispatch.sh ci "$BASE"
 
@@ -125,8 +123,8 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
-# Diff every published API against its last release: `just api-diff [--deny] [rust|js|ffi]...`.
-# `--deny` fails on any break, as backports into `release` must.
+# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi]...`.
+# `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.
 [positional-arguments]
 api-diff *args:
     sh/api-diff/run.sh "$@"
@@ -135,15 +133,16 @@ api-diff *args:
 ci-select $BASE="":
     sh/dispatch.sh ci "$BASE" --query
 
-# Check every supported source file; exclusions live in biome.jsonc.
+# Check every supported source file, or --files=LIST's; exclusions live in biome.jsonc.
 biome *args:
     uv run --no-project python sh/js/install.py frozen
-    bun biome check --error-on-warnings {{ args }} .
+    bun js/common/no-double-cast.ts
+    sh/js/biome.sh {{ args }}
 
 # Apply Biome's fixes; installs without a frozen lockfile, like the other fixers.
-biome-fix:
+biome-fix *args:
     uv run --no-project python sh/js/install.py update
-    bun biome check --error-on-warnings --write .
+    sh/js/biome.sh --write {{ args }}
 
 # Auto-fix lint and formatting for what the branch changed since BASE.
 fix $BASE="":
@@ -154,10 +153,102 @@ fix $BASE="":
 oss-scanner *args:
     sh/oss-scanner.sh "$@"
 
-# Set every eligible package to one minor at a release cut; omit to check.
-version TARGET="":
-    python3 sh/version.py {{ if TARGET == "" { "" } else { quote(TARGET) } }}
+# Check versions; `just version 0.22.0` sets every eligible package's minor at a cut, and
+# `just version --group kuic 0.2.0` a Rust version group's.
+[positional-arguments]
+version *args:
+    python3 sh/version.py "$@"
 
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":
     sh/clean.sh {{ SCOPE }}
+
+[no-cd]
+[positional-arguments]
+c action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk c-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+cpp action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk cpp-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+go action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk go-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+kt action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk kt-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+py action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk py-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+swift action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} sdk swift-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+boy action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo boy-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+carla action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo carla-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+pub action="init" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo pub-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+relay action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo relay-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+relay-free *args:
+    just --justfile {{ quote(justfile()) }} demo relay-free "$@"
+
+[no-cd]
+[positional-arguments]
+web action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} demo web-"$action" "$@"
+
+[no-cd]
+[positional-arguments]
+drafts action="default" *args:
+    action="$1"; shift; just --justfile {{ quote(justfile()) }} drafts-"$action" "$@"
+
+# List the draft names (the argument to `build` / `publish`).
+[working-directory("drafts")]
+drafts-default:
+    @ls draft-*.md | sed 's/\.md$//'
+
+# Render one draft to <name>.txt and <name>.html (local editor's copy, gitignored).
+[working-directory("drafts")]
+drafts-build name:
+    ../sh/drafts/build.sh {{ name }}
+
+# Render every draft.
+[working-directory("drafts")]
+drafts-all:
+    ../sh/drafts/build.sh
+
+# Validate that every draft parses and that its generated XML passes validation.
+[working-directory("drafts")]
+drafts-check:
+    ../sh/drafts/check.sh
+
+# `just drafts publish draft-lcurley-moq-lite 05 you@example.com`.
+[working-directory("drafts")]
+drafts-publish name version email:
+    ../sh/drafts/publish.sh {{ name }} {{ version }} {{ email }}

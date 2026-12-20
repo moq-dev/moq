@@ -10,16 +10,19 @@
 //! (see [`window`]), so a hop holds about what its upstream peer can have in flight on
 //! that stream; twice that on a transport that shapes a paced stream's credit to the room
 //! left, which then buffers in the group what the transport no longer does. A local
-//! writer, which has no transport, uses [`AHEAD`] itself.
+//! writer, which has no transport to keep fed, uses the smaller [`LOCAL`].
 //!
 //! Progress is in bytes on one scale per group copy: each frame entering the copy's log
 //! ends where the frames before it, payload and slot, add up to. A frame larger than the
 //! window never stalls its writer, since a reader that took every committed frame is
 //! waiting on the writer.
+//!
+//! Every cursor also registers where it reads next, so a copy under memory pressure can
+//! shed what all of its readers took (behind the slowest) before what only the fastest did.
 
 use std::sync::{
-	Mutex, OnceLock, PoisonError,
-	atomic::{AtomicBool, AtomicU64, Ordering},
+	Arc, Mutex, PoisonError, Weak,
+	atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::task::Waker;
 
@@ -31,6 +34,11 @@ use crate::transport::ReceiveWindow;
 /// The furthest a paced writer runs ahead of its group's fastest reader: half the live
 /// tail, so the other half stays behind the fastest reader for slower ones.
 pub(crate) const AHEAD: u64 = MAX_CACHE_BYTES / 2;
+
+/// The furthest a local writer runs ahead of its group's fastest reader. It has no stream
+/// credit to keep filled, so it buffers only what smooths its own bursts; a single frame
+/// larger than this still goes ahead once that reader is waiting on the writer.
+pub(crate) const LOCAL: u64 = 2 * 1024 * 1024;
 
 /// How far ingest reading a stream runs ahead of its group's fastest reader: the credit one
 /// stream may hold under `receive`, the windows its transport grants, capped at [`AHEAD`].
@@ -47,7 +55,6 @@ pub(crate) fn window(receive: Option<ReceiveWindow>) -> u64 {
 }
 
 /// One group copy's reader progress, shared by its writer and every cursor.
-#[derive(Default)]
 pub(super) struct Pace {
 	// Where the last frame the fastest reader took ends.
 	read: AtomicU64,
@@ -59,32 +66,177 @@ pub(super) struct Pace {
 	parked: AtomicBool,
 	// The writer's waker: a group has one writer, so one slot, far smaller than a list.
 	writer: Mutex<Option<Waker>>,
-	// Told when the fastest reader takes a frame the copy still holds, set only while its
-	// session has a live-edge budget to shed those frames toward.
-	report: OnceLock<cache::Report>,
+	// Told when the fastest reader takes a frame the copy still holds, for the session
+	// live-edge budget and the pool's unread window.
+	report: Option<cache::Report>,
+	// Where each cursor of the copy reads next, and the slowest as a shed last found it.
+	readers: Mutex<Readers>,
+	// Set when a cursor joins, moves, or leaves, so the next shed looks for the slowest again
+	// rather than at every cursor on every write under pressure.
+	moved: AtomicBool,
+	// The window the writer last paced at: [`AHEAD`] until it paces, the most any writer
+	// may run ahead of the fastest reader.
+	window: AtomicU64,
+}
+
+impl Default for Pace {
+	fn default() -> Self {
+		Self {
+			read: AtomicU64::default(),
+			written: AtomicU64::default(),
+			front: AtomicU64::default(),
+			parked: AtomicBool::default(),
+			writer: Mutex::default(),
+			report: None,
+			readers: Mutex::default(),
+			moved: AtomicBool::default(),
+			window: AtomicU64::new(AHEAD),
+		}
+	}
+}
+
+/// One cursor's place, which its copy's [`Pace`] reads to find the slowest.
+struct Cursor {
+	// The frame it reads next.
+	at: AtomicUsize,
+	// Set as its cursor drops, before the registration does, so a look racing the drop
+	// never counts it.
+	gone: AtomicBool,
+	// The cache tick its reads last stamped the group at, kept here only to share the
+	// allocation: nothing but the cursor reads it.
+	refreshed: AtomicU64,
+}
+
+/// A copy's cursors: weak, so a cursor dropping leaves nothing to deregister.
+#[derive(Default)]
+struct Readers {
+	cursors: Vec<Weak<Cursor>>,
+	// The frame the slowest reads next as the last shed found it, `None` with none left.
+	slowest: Option<usize>,
+}
+
+/// Where one cursor reads next, registered with its copy's [`Pace`].
+pub(super) struct Reading(Arc<Cursor>);
+
+impl Reading {
+	/// The cache tick the cursor's reads last stamped its group at.
+	#[inline]
+	pub fn refreshed(&self) -> u64 {
+		self.0.refreshed.load(Ordering::Relaxed)
+	}
+
+	/// The cursor's reads stamped its group at `tick`.
+	#[inline]
+	pub fn refresh(&self, tick: u64) {
+		self.0.refreshed.store(tick, Ordering::Relaxed);
+	}
 }
 
 impl Pace {
+	/// Register a cursor reading frame `index` next, its reads last stamped at `refreshed`.
+	pub fn join(&self, index: usize, refreshed: u64) -> Reading {
+		let reading = Arc::new(Cursor {
+			at: AtomicUsize::new(index),
+			gone: AtomicBool::new(false),
+			refreshed: AtomicU64::new(refreshed),
+		});
+		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+		let cursors = &mut readers.cursors;
+		// Forget the cursors gone before growing, so churn never grows it past the live ones.
+		if cursors.len() == cursors.capacity() {
+			cursors.retain(|reader| reader.strong_count() > 0);
+		}
+		cursors.push(Arc::downgrade(&reading));
+		self.moved.store(true, Ordering::Relaxed);
+		if let Some(report) = &self.report {
+			report.update(|window| {
+				window.readers += 1;
+				self.snapshot(window);
+			});
+		}
+		Reading(reading)
+	}
+
+	/// `reading` reads frame `index` next.
+	#[inline]
+	pub fn at(&self, reading: &Reading, index: usize) {
+		if reading.0.at.load(Ordering::Relaxed) != index {
+			reading.0.at.store(index, Ordering::Relaxed);
+			self.moved();
+		}
+	}
+
+	/// `reading`'s cursor leaves the copy: it never counts as the slowest again, even to a look
+	/// already under way, which then leaves the next to look again.
+	pub fn leave(&self, reading: &Reading) {
+		reading.0.gone.store(true, Ordering::SeqCst);
+		if let Some(report) = &self.report {
+			report.update(|w| w.readers -= 1);
+		}
+		self.moved.store(true, Ordering::SeqCst);
+	}
+
+	/// Note that the slowest cursor may have changed. Writes only once after each shed looked,
+	/// so cursors moving under no pressure share the flag's line unmodified.
+	#[inline]
+	fn moved(&self) {
+		if !self.moved.load(Ordering::Relaxed) {
+			self.moved.store(true, Ordering::Relaxed);
+		}
+	}
+
+	/// The frame the slowest live cursor reads next, or `None` with no cursor left: looked for
+	/// again only once a cursor joined, moved, or left since the last call, so a write under
+	/// pressure while readers stall costs no scan of them.
+	///
+	/// A cursor moving while this looks may go unseen until the next move. A shed then keeps a
+	/// frame it could take, or takes one a rewound reader boards a flight for.
+	pub fn slowest(&self) -> Option<usize> {
+		let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+		// Cleared before looking, so a move during the look leaves it set for the next.
+		if !self.moved.swap(false, Ordering::SeqCst) {
+			return readers.slowest;
+		}
+		let mut slowest = None;
+		readers.cursors.retain(|reader| match reader.upgrade() {
+			Some(reader) if !reader.gone.load(Ordering::SeqCst) => {
+				let at = reader.at.load(Ordering::Relaxed);
+				slowest = Some(slowest.map_or(at, |slowest: usize| slowest.min(at)));
+				true
+			}
+			_ => false,
+		});
+		readers.slowest = slowest;
+		slowest
+	}
+
 	/// A reader took the frame ending at `end`, and every frame before it.
+	#[inline]
 	pub fn took(&self, end: u64) {
 		// The common case, a reader trailing the fastest one, writes nothing.
-		if self.read.load(Ordering::Relaxed) >= end {
+		let prior = self.read.load(Ordering::Relaxed);
+		if prior >= end {
 			return;
 		}
 		// SeqCst pairs with `park`: either this sees the writer parked, or it sees the read.
 		self.read.fetch_max(end, Ordering::SeqCst);
 		self.wake();
-		if let Some(report) = self.report.get()
+		if let Some(report) = &self.report
 			&& end > self.front.load(Ordering::SeqCst)
 		{
+			if Self::sample(prior, end) {
+				self.flush_window();
+			}
 			report.took();
 		}
 	}
 
-	/// Report reader progress through `report`, so the copy's session, past its live-edge
-	/// budget, visits only the edges with taken frames to shed.
-	pub fn report(&self, report: cache::Report) {
-		let _ = self.report.set(report);
+	/// Install the copy's progress sink before any cursor can join.
+	pub fn new(report: Option<cache::Report>) -> Self {
+		Self {
+			report,
+			..Self::default()
+		}
 	}
 
 	/// Report the taken frames the copy still holds again, as a frame read does: a shed that
@@ -93,7 +245,7 @@ impl Pace {
 		// SeqCst pairs with the fence a reclaim's shed takes: either that shed sees what made
 		// the frames sheddable, or this sees the track unlisted.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = self.report.get()
+		if let Some(report) = &self.report
 			&& self.read() > self.front.load(Ordering::SeqCst)
 		{
 			report.took();
@@ -105,7 +257,7 @@ impl Pace {
 	pub fn retake_inflated(&self) {
 		// SeqCst pairs with the fence a reclaim's shed takes, as [`Self::retake`] does.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = self.report.get() {
+		if let Some(report) = &self.report {
 			report.took();
 		}
 	}
@@ -116,7 +268,7 @@ impl Pace {
 	pub fn decoded(&self) {
 		// SeqCst pairs with the fence a reclaim's shed takes, as [`Self::retake`] does.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = self.report.get() {
+		if let Some(report) = &self.report {
 			report.decoded();
 		}
 	}
@@ -139,12 +291,41 @@ impl Pace {
 		self.took(self.written());
 	}
 
+	// Keep small groups exact. For longer runs, sample both ends together at the
+	// pool's settlement cadence, bounding drift to one batch per copy.
+	#[inline]
+	fn sample(prior: u64, end: u64) -> bool {
+		prior < cache::WRITE_CHARGE_THRESHOLD
+			|| prior / cache::WRITE_CHARGE_THRESHOLD != end / cache::WRITE_CHARGE_THRESHOLD
+	}
+
+	fn snapshot(&self, window: &mut cache::Window) {
+		window.written = self.written();
+		// The log's first slot is already pinned in the entry overhead.
+		window.front = self
+			.read()
+			.max(self.front.load(Ordering::Acquire))
+			.max(kio::log::Writer::<super::group::Entry>::ENTRY_HEAP as u64);
+	}
+
+	/// Flush any partial batch at the end of a copy.
+	#[inline(never)]
+	pub fn flush_window(&self) {
+		if let Some(report) = &self.report {
+			report.update(|window| self.snapshot(window));
+		}
+	}
+
 	/// Count a committed frame costing `cost`, returning where it ends.
 	///
 	/// Called under the group's lock, so commits never race.
 	pub fn commit(&self, cost: u64) -> u64 {
-		let end = self.written() + cost;
+		let prior = self.written();
+		let end = prior + cost;
 		self.written.store(end, Ordering::Release);
+		if self.report.is_some() && Self::sample(prior, end) {
+			self.flush_window();
+		}
 		end
 	}
 
@@ -153,6 +334,9 @@ impl Pace {
 	pub fn shed(&self, end: u64) {
 		// SeqCst pairs with `park`, as a read does.
 		self.front.fetch_max(end, Ordering::SeqCst);
+		if end > self.read() {
+			self.flush_window();
+		}
 		self.wake();
 	}
 
@@ -176,9 +360,23 @@ impl Pace {
 		read < written && read >= self.front.load(Ordering::SeqCst) && written.saturating_add(partial) - read > window
 	}
 
-	/// Whether the writer is paced, as [`Self::paced`] judges it now.
+	/// Whether the writer is paced, as [`Self::paced`] judges it now, recording `window` as
+	/// the one it paces at.
 	pub fn ahead(&self, partial: u64, window: u64) -> bool {
+		self.pace_at(window);
 		self.paced(self.read.load(Ordering::SeqCst), partial, window)
+	}
+
+	fn pace_at(&self, window: u64) {
+		if self.window.load(Ordering::Relaxed) != window {
+			self.window.store(window, Ordering::Relaxed);
+		}
+	}
+
+	/// How far the writer may run ahead of the fastest reader: the window it last paced at, or
+	/// [`AHEAD`] until it paces.
+	pub fn window(&self) -> u64 {
+		self.window.load(Ordering::Relaxed)
 	}
 
 	/// How many more bytes a writer `partial` bytes into an uncommitted frame may take
@@ -189,6 +387,7 @@ impl Pace {
 	/// Measured from where readers got even before one holds the group, since the first to
 	/// arrive starts there.
 	pub fn room(&self, partial: u64, window: u64, owed: impl FnOnce() -> bool) -> Option<u64> {
+		self.pace_at(window);
 		let read = self.read.load(Ordering::SeqCst);
 		if read < self.front.load(Ordering::SeqCst) {
 			return None;
@@ -216,559 +415,9 @@ impl Pace {
 }
 
 #[cfg(test)]
-mod tests {
-	use crate::frame::Frame;
-	use std::sync::Arc;
-	use std::task::Poll;
+mod tests;
 
-	use bytes::Bytes;
-
-	use super::*;
-	use crate::{Error, frame, group};
-
-	const MB: usize = 1 << 20;
-
-	struct Flag(AtomicBool);
-
-	impl std::task::Wake for Flag {
-		fn wake(self: Arc<Self>) {
-			self.0.store(true, Ordering::SeqCst);
-		}
-	}
-
-	impl Flag {
-		fn woken(&self) -> bool {
-			self.0.swap(false, Ordering::SeqCst)
-		}
-	}
-
-	fn flag() -> (Arc<Flag>, kio::Waiter) {
-		let flag = Arc::new(Flag(AtomicBool::new(false)));
-		let waiter = kio::Waiter::new(std::task::Waker::from(flag.clone()));
-		(flag, waiter)
-	}
-
-	/// An untimed group with `frames` frames of a megabyte each.
-	fn written(frames: usize) -> group::Producer {
-		let mut group = group::Info { start: 0 }.produce_untimed();
-		let payload = Bytes::from(vec![0u8; MB]);
-		for _ in 0..frames {
-			group
-				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), payload.clone()))
-				.unwrap();
-		}
-		group
-	}
-
-	fn info(size: usize) -> frame::Info {
-		frame::Info {
-			size: size as u64,
-			timestamp: crate::Timestamp::unscaled(0),
-		}
-	}
-
-	fn read(reader: &mut group::Consumer) {
-		let Poll::Ready(Ok(Some(_))) = reader.poll_read_frame(&kio::Waiter::noop()) else {
-			panic!("a committed frame is ready");
-		};
-	}
-
-	/// A writer more than the window ahead of its fastest reader waits, and that reader
-	/// taking frames lets it on; a slower reader is never waited on.
-	#[test]
-	fn the_fastest_reader_paces_the_writer() {
-		let (flag, waiter) = flag();
-		let mut group = written(15);
-		let mut fast = group.consume();
-		let _slow = group.consume();
-		assert_eq!(
-			group.poll_paced(&waiter, 0, AHEAD),
-			Poll::Ready(()),
-			"within the window"
-		);
-
-		group
-			.write_frame(Frame::new(
-				crate::Timestamp::unscaled(group.start),
-				Bytes::from(vec![0u8; MB]),
-			))
-			.unwrap();
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Pending, "past the window");
-		assert!(!flag.woken());
-
-		// A batch read takes several frames at once, which the writer counts as read.
-		read(&mut fast);
-		assert!(flag.woken(), "the fastest reader's read wakes the writer");
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
-	}
-
-	/// Ingest paces at its stream's receive credit, so a writer stops once that much is
-	/// past its fastest reader rather than half the live tail.
-	#[test]
-	fn a_smaller_window_paces_sooner() {
-		let (_flag, waiter) = flag();
-		let group = written(3);
-		let _reader = group.consume();
-		let credit = window(Some(ReceiveWindow::new(
-			std::num::NonZeroU64::new(4 * MB as u64),
-			MB as u64,
-		)));
-		assert_eq!(credit, MB as u64);
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()), "within the cap");
-		assert_eq!(group.poll_paced(&waiter, 0, credit), Poll::Pending, "past the credit");
-	}
-
-	/// The window is a stream's credit, no more than the connection's and never past the
-	/// ahead half of the live tail, which keeps the behind half for slower readers.
-	#[test]
-	fn the_window_is_the_stream_credit_capped() {
-		let mb = MB as u64;
-		assert_eq!(window(None), AHEAD, "a transport without windows never pauses");
-		assert_eq!(
-			window(Some(ReceiveWindow::new(std::num::NonZeroU64::new(4 * mb), mb))),
-			mb
-		);
-		assert_eq!(
-			window(Some(ReceiveWindow::new(std::num::NonZeroU64::new(mb / 2), mb))),
-			mb / 2
-		);
-		assert_eq!(window(Some(ReceiveWindow::new(None, 64 * mb))), AHEAD);
-	}
-
-	/// A one-byte frame whose properties hold `metadata` bytes.
-	#[cfg(feature = "async")]
-	fn fielded(id: u64, metadata: usize) -> frame::Header {
-		use crate::model::object::{Block, Fields, Properties};
-		let block = Block {
-			bytes: Bytes::from(vec![0u8; metadata]),
-			immutable: false,
-		};
-		frame::Header {
-			info: frame::Info {
-				size: 1,
-				timestamp: crate::Timestamp::unscaled(0),
-			},
-			fields: Some(Arc::new(Fields {
-				id,
-				properties: Properties { block: Some(block) },
-			})),
-			inflated: None,
-		}
-	}
-
-	/// Metadata counts toward the window as it does toward the live tail, both committed
-	/// and to admit a frame, so frames whose properties outweigh their payloads are paced.
-	#[test]
-	#[cfg(feature = "async")]
-	fn metadata_counts_toward_the_window() {
-		let (_flag, waiter) = flag();
-		let mut group = group::Info { start: 0 }.produce_untimed();
-		let _reader = group.consume();
-		for id in 0..15 {
-			let mut frame = group.create_object(fielded(id, MB)).unwrap();
-			frame.write(Bytes::from_static(b"f")).unwrap();
-			group = frame.finish().unwrap();
-		}
-		let group = crate::recv::Group::new(group);
-		assert_eq!(group.poll_admit(&waiter, &fielded(15, 0), AHEAD), Poll::Ready(()));
-		assert_eq!(
-			group.poll_admit(&waiter, &fielded(15, 2 * MB), AHEAD),
-			Poll::Pending,
-			"its metadata would pass the window"
-		);
-	}
-
-	/// Bytes measure the window, not frames, so an open frame counts as it fills.
-	#[test]
-	fn an_open_frame_counts_toward_the_window() {
-		let (_flag, waiter) = flag();
-		let group = written(15);
-		let _reader = group.consume();
-		let mut frame = group
-			.create_frame(frame::Info {
-				size: 2 * MB as u64,
-				timestamp: crate::Timestamp::unscaled(0),
-			})
-			.unwrap();
-		assert_eq!(frame.poll_ready(&waiter, AHEAD), Poll::Ready(()));
-		frame.write(Bytes::from(vec![0u8; MB])).unwrap();
-		assert_eq!(frame.poll_ready(&waiter, AHEAD), Poll::Pending);
-	}
-
-	/// A frame is admitted only once its declared size fits the window, since admitting
-	/// it trims the tail to fit, which would otherwise shed what the reader still wants.
-	#[test]
-	fn a_large_frame_waits_to_be_admitted() {
-		let (flag, waiter) = flag();
-		let group = written(15);
-		let mut reader = group.consume();
-		assert_eq!(group.poll_paced(&waiter, 20 * MB as u64, AHEAD), Poll::Pending);
-		while reader.poll_read_frame(&kio::Waiter::noop()).is_ready() {}
-		assert!(flag.woken());
-		assert_eq!(
-			group.poll_paced(&waiter, 20 * MB as u64, AHEAD),
-			Poll::Ready(()),
-			"the reader took everything, so the frame sheds nothing it wants"
-		);
-	}
-
-	/// A group nobody reads keeps writing, and a parked writer moves on once its last
-	/// reader leaves.
-	#[test]
-	fn a_group_without_readers_never_waits() {
-		let (flag, waiter) = flag();
-		let group = written(16);
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
-
-		let reader = group.consume();
-		assert_eq!(
-			group.poll_paced(&waiter, 0, AHEAD),
-			Poll::Pending,
-			"a reader that took nothing"
-		);
-		drop(reader);
-		assert!(flag.woken(), "the last reader leaving wakes the writer");
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
-	}
-
-	/// A group its track has not handed out yet is owed to the subscribers whose ranges admit
-	/// it, so its writer keeps to the window until one picks it up, however late. Once that
-	/// reader leaves, or the last subscriber admitting it does first, nobody is owed the rest.
-	#[test]
-	fn a_group_not_yet_handed_out_waits_for_its_subscribers() {
-		let (flag, waiter) = flag();
-		let window = MB as u64;
-		let track = crate::track::Producer::new(
-			Arc::new(crate::broadcast::Info::default()),
-			"test",
-			crate::track::Info::default(),
-		);
-		let subscriber = track.subscribe(None);
-		let fill = |start| {
-			let mut group = track.create_empty(group::Info { start }).unwrap();
-			for _ in 0..2 {
-				group
-					.write_frame(Frame::new(
-						crate::Timestamp::unscaled(start),
-						Bytes::from(vec![0u8; MB]),
-					))
-					.unwrap();
-			}
-			group
-		};
-
-		let group = fill(0);
-		assert_eq!(
-			group.poll_paced(&waiter, 0, window),
-			Poll::Pending,
-			"owed, not yet picked up"
-		);
-		assert_eq!(group.room(0, window), Some(0), "owed, so shaped to no room");
-		let reader = group.consume();
-		assert_eq!(
-			group.poll_paced(&waiter, 0, window),
-			Poll::Pending,
-			"a reader that took nothing"
-		);
-		drop(reader);
-		assert!(flag.woken(), "the reader leaving wakes the writer");
-		assert_eq!(group.poll_paced(&waiter, 0, window), Poll::Ready(()), "the reader left");
-		assert_eq!(group.room(0, window), None);
-
-		let group = fill(1);
-		assert_eq!(group.poll_paced(&waiter, 0, window), Poll::Pending);
-		drop(subscriber);
-		assert!(flag.woken(), "the last subscriber leaving wakes the writer");
-		assert_eq!(
-			group.poll_paced(&waiter, 0, window),
-			Poll::Ready(()),
-			"nobody to hand it to"
-		);
-	}
-
-	/// A group no subscriber's ranges or cap admit is owed to nobody, however many stay
-	/// attached: one narrowing away from a late group mid-ingest, while the other's ranges
-	/// never held it, lets its writer read on rather than wait for it to expire.
-	#[test]
-	fn a_group_every_subscriber_passes_over_reads_on() {
-		use crate::model::subscription::Subscription;
-
-		let (flag, waiter) = flag();
-		let window = MB as u64;
-		let track = crate::track::Producer::new(
-			Arc::new(crate::broadcast::Info::default()),
-			"test",
-			crate::track::Info::default(),
-		);
-		let fill = |start| {
-			let mut group = track.create_empty(group::Info { start }).unwrap();
-			for _ in 0..2 {
-				group
-					.write_frame(Frame::new(
-						crate::Timestamp::unscaled(start),
-						Bytes::from(vec![0u8; MB]),
-					))
-					.unwrap();
-			}
-			group
-		};
-		let _newest = fill(5);
-		let mut narrowing = track.subscribe(Subscription::default().with_range(3..));
-		let _elsewhere = track.subscribe(Subscription::default().with_range(5..=5));
-
-		let late = fill(3);
-		assert_eq!(
-			late.poll_paced(&waiter, 0, window),
-			Poll::Pending,
-			"owed to the subscriber whose ranges hold it"
-		);
-		narrowing.update(Subscription::default().with_range(5..)).unwrap();
-		assert!(flag.woken(), "narrowing away wakes the writer");
-		assert_eq!(
-			late.poll_paced(&waiter, 0, window),
-			Poll::Ready(()),
-			"no subscriber's ranges hold it"
-		);
-		assert_eq!(late.room(0, window), None);
-
-		// A local cap passes a group over the same way.
-		let next = fill(6);
-		assert_eq!(next.poll_paced(&waiter, 0, window), Poll::Pending);
-		let _narrowing = narrowing.with_range(..6);
-		assert!(flag.woken(), "capping below it wakes the writer");
-		assert_eq!(next.poll_paced(&waiter, 0, window), Poll::Ready(()), "past the cap");
-	}
-
-	/// A key-order reader passes every group below where it reads next, so one landing there
-	/// late is owed to nobody else and reads on.
-	#[test]
-	fn a_group_below_an_ordered_reader_reads_on() {
-		use crate::model::subscription::Subscription;
-
-		let (_flag, waiter) = flag();
-		let window = MB as u64;
-		let track = crate::track::Producer::new(
-			Arc::new(crate::broadcast::Info::default()),
-			"test",
-			crate::track::Info::default(),
-		);
-		let fill = |start| {
-			let mut group = track.create_empty(group::Info { start }).unwrap();
-			for _ in 0..2 {
-				group
-					.write_frame(Frame::new(
-						crate::Timestamp::unscaled(start),
-						Bytes::from(vec![0u8; MB]),
-					))
-					.unwrap();
-			}
-			group
-		};
-		let _newest = fill(5);
-		let mut ordered = track.subscribe(Subscription::default().with_range(3..)).ordered();
-		let read = ordered.poll_next_group(&waiter);
-		assert!(
-			matches!(&read, Poll::Ready(Ok(Some(group))) if group.start == 5),
-			"reads the newest first"
-		);
-
-		let late = fill(3);
-		assert_eq!(
-			late.poll_paced(&waiter, 0, window),
-			Poll::Ready(()),
-			"below where it reads next"
-		);
-	}
-
-	/// A local writer waits for a reader before it writes, then for room in the window, and
-	/// a reader arriving or reading wakes it.
-	#[test]
-	fn a_local_writer_waits_for_a_reader_and_room() {
-		let (flag, waiter) = flag();
-		let small = info(0);
-		let mut group = group::Info { start: 0 }.produce_untimed();
-		assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "nobody reads yet");
-		let mut reader = group.consume();
-		assert!(flag.woken(), "a reader arriving wakes the writer");
-		assert_eq!(group.poll_ready(&waiter, &small), Poll::Ready(()));
-
-		for _ in 0..17 {
-			group
-				.write_frame(Frame::new(
-					crate::Timestamp::unscaled(group.start),
-					Bytes::from(vec![0u8; MB]),
-				))
-				.unwrap();
-		}
-		assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "past the window");
-		read(&mut reader);
-		assert!(flag.woken(), "the reader's read wakes the writer");
-		assert_eq!(group.poll_ready(&waiter, &small), Poll::Ready(()));
-
-		drop(reader);
-		assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "the reader left");
-		group.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
-		assert_eq!(
-			group.poll_ready(&waiter, &small),
-			Poll::Ready(()),
-			"a closed group never waits"
-		);
-	}
-
-	/// A local writer waits until its next frame fits in the room left, not just until some
-	/// room is left, so a large frame never sheds what the fastest reader has yet to take.
-	/// A reader at the edge is waiting on the writer, so a frame larger than the whole window
-	/// still goes ahead.
-	#[test]
-	fn a_local_writer_waits_for_room_for_its_frame() {
-		let (_flag, waiter) = flag();
-		let mut group = group::Info { start: 0 }.produce_untimed();
-		let mut reader = group.consume();
-		group
-			.write_frame(Frame::new(
-				crate::Timestamp::unscaled(group.start),
-				Bytes::from(vec![0u8; MB]),
-			))
-			.unwrap();
-		read(&mut reader);
-		for _ in 0..8 {
-			group
-				.write_frame(Frame::new(
-					crate::Timestamp::unscaled(group.start),
-					Bytes::from(vec![0u8; MB]),
-				))
-				.unwrap();
-		}
-		assert_eq!(
-			group.poll_ready(&waiter, &info(MB)),
-			Poll::Ready(()),
-			"a small frame fits"
-		);
-		assert_eq!(
-			group.poll_ready(&waiter, &info(8 * MB)),
-			Poll::Pending,
-			"a frame larger than the room left waits"
-		);
-		for _ in 0..8 {
-			read(&mut reader);
-		}
-		assert_eq!(
-			group.poll_ready(&waiter, &info(20 * MB)),
-			Poll::Ready(()),
-			"a reader that took every frame never stalls a frame larger than the window"
-		);
-	}
-
-	/// A reader that took every committed frame is waiting on the writer, so a frame
-	/// larger than the window never stalls against it.
-	#[test]
-	fn a_reader_at_the_edge_never_stalls_a_large_frame() {
-		let (_flag, waiter) = flag();
-		let group = written(1);
-		let mut reader = group.consume();
-		read(&mut reader);
-		assert!(reader.poll_read_frame(&kio::Waiter::noop()).is_pending());
-
-		let mut frame = group
-			.create_frame(frame::Info {
-				size: 20 * MB as u64,
-				timestamp: crate::Timestamp::unscaled(0),
-			})
-			.unwrap();
-		frame.write(Bytes::from(vec![0u8; 18 * MB])).unwrap();
-		assert_eq!(frame.poll_ready(&waiter, AHEAD), Poll::Ready(()));
-	}
-
-	/// A reader whose next frame the tail shed fell off the group, so the writer stops
-	/// waiting on it.
-	#[test]
-	fn a_reader_that_fell_off_is_not_waited_on() {
-		let (_flag, waiter) = flag();
-		let mut group = written(1);
-		let _reader = group.consume();
-		// A local writer never waits, so it sheds the front past the 32 MB tail.
-		for _ in 0..40 {
-			group
-				.write_frame(Frame::new(
-					crate::Timestamp::unscaled(group.start),
-					Bytes::from(vec![0u8; MB]),
-				))
-				.unwrap();
-		}
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
-	}
-
-	/// A reader that skipped past what the writer has written is waiting on it, so it
-	/// never holds the writer back from the frame it wants.
-	#[test]
-	fn a_reader_ahead_of_the_writer_never_stalls_it() {
-		let (_flag, waiter) = flag();
-		let mut group = group::Info { start: 0 }.produce_untimed();
-		let mut reader = group.consume().with_range(20..);
-		assert!(reader.poll_read_frame(&kio::Waiter::noop()).is_pending());
-		for _ in 0..17 {
-			group
-				.write_frame(Frame::new(
-					crate::Timestamp::unscaled(group.start),
-					Bytes::from(vec![0u8; MB]),
-				))
-				.unwrap();
-		}
-		// Each commit wakes the parked reader, which polls again and reports the edge.
-		assert!(reader.poll_read_frame(&kio::Waiter::noop()).is_pending());
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
-	}
-
-	/// Shedding past the fastest reader under cache pressure wakes a parked writer: that
-	/// reader fell off.
-	#[test]
-	fn shedding_past_the_reader_wakes_the_writer() {
-		let (flag, waiter) = flag();
-		let group = written(17);
-		let _reader = group.consume();
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Pending);
-		group.handle().shed(u64::MAX, u64::MAX);
-		assert!(flag.woken());
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
-	}
-
-	/// An abort wakes a parked writer, so its next write surfaces why.
-	#[test]
-	fn an_abort_wakes_a_parked_writer() {
-		let (flag, waiter) = flag();
-		let group = written(17);
-		let _reader = group.consume();
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Pending);
-		group.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
-		assert!(flag.woken());
-		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
-	}
-
-	/// The room a writer has left runs from where its fastest reader got, even before one
-	/// holds the group; it is unbounded once that reader fell off, or past the window with
-	/// nobody reading, since the writer then reads on.
-	#[test]
-	fn room_runs_from_the_fastest_reader() {
-		let window = 4 * MB as u64;
-		let group = written(2);
-		let room = group.room(0, window).expect("within the window");
-		assert!(room < window - 2 * MB as u64, "frames cost more than their payload");
-		assert_eq!(
-			group.room(MB as u64, window),
-			Some(room - MB as u64),
-			"less what is partly in"
-		);
-		assert_eq!(group.room(0, MB as u64), None, "past the window with nobody reading");
-
-		let mut reader = group.consume();
-		assert_eq!(group.room(0, MB as u64), Some(0), "a reader holds it back");
-		read(&mut reader);
-		read(&mut reader);
-		assert_eq!(group.room(0, MB as u64), Some(MB as u64), "the reader caught up");
-
-		let group = written(17);
-		let _reader = group.consume();
-		group.handle().shed(u64::MAX, u64::MAX);
-		assert_eq!(group.room(0, AHEAD), None, "the reader fell off");
-	}
-}
+// Share the finite environment with kuic's lease model without a dependency cycle.
+#[cfg(all(test, feature = "async"))]
+#[path = "../../../kuic/src/connection/streams/lease/budget.rs"]
+pub(crate) mod budget;

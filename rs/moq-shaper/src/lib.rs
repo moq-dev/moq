@@ -34,6 +34,8 @@ use std::{
 
 #[cfg(any(test, feature = "test"))]
 pub mod ingress;
+#[cfg(any(test, feature = "test"))]
+use ingress::Watch;
 
 #[cfg(test)]
 mod mem;
@@ -165,6 +167,9 @@ pub struct Step {
 	/// The reorder from then on.
 	#[serde(default)]
 	pub reorder: Option<f64>,
+	/// Replace an active flow's target-facing UDP socket at this step.
+	#[serde(default)]
+	pub rebind: bool,
 	/// The rate limit's sustained rate from then on, which needs a rate limit to change.
 	#[serde(default)]
 	pub bits_per_second: Option<u64>,
@@ -236,7 +241,11 @@ impl Options {
 			// A step that leaves the profile as it was thinks it changes and does not.
 			let before = profile.clone();
 			step.apply(&mut profile);
-			anyhow::ensure!(profile != before, "the step at {:?} changes nothing", step.at);
+			anyhow::ensure!(
+				profile != before || step.rebind,
+				"the step at {:?} changes nothing",
+				step.at
+			);
 			profile
 				.validate(self.jitter_model)
 				.with_context(|| format!("after the step at {:?}", step.at))?;
@@ -414,6 +423,9 @@ impl From<Config> for Setup {
 pub struct Counters {
 	/// Datagrams received.
 	pub packets: u64,
+	/// Bytes of the datagrams received: UDP payload, so every transport header above UDP.
+	/// Left out of the text line, which `test/audio-quality` parses.
+	pub bytes: u64,
 	/// Datagrams dropped by `loss`.
 	pub lost: u64,
 	/// Datagrams dropped because the rate limit's queue was full.
@@ -443,6 +455,8 @@ pub struct Stats {
 	pub up: Counters,
 	/// From the target back toward clients.
 	pub down: Counters,
+	/// Target-facing UDP sockets replaced at configured rebind steps.
+	pub rebinds: u64,
 }
 
 impl fmt::Display for Stats {
@@ -474,6 +488,10 @@ impl Shaper {
 		let config = &setup.config;
 		setup.up.validate(&config.up).context("invalid up profile")?;
 		setup.down.validate(&config.down).context("invalid down profile")?;
+		anyhow::ensure!(
+			setup.down.steps.iter().all(|step| !step.rebind),
+			"rebind steps are only supported in the up direction"
+		);
 
 		let listen = UdpSocket::bind(config.bind)
 			.await
@@ -545,6 +563,21 @@ impl Shaper {
 		self.ingress[index].arm()
 	}
 
+	/// Hold every datagram leaving in `direction` until the returned [`ingress::Hold`] drops.
+	///
+	/// Datagrams still arrive and are treated meanwhile; on release, each leaves at its
+	/// departure time, at once if already due, in order. Holding one way while the other
+	/// flows lets a test see what a peer did before it hears the reply, such as a sender
+	/// before the acknowledgments of what it sent.
+	#[cfg(any(test, feature = "test"))]
+	pub fn hold(&self, direction: ingress::Direction) -> ingress::Hold {
+		let index = match direction {
+			ingress::Direction::Up => UP,
+			ingress::Direction::Down => DOWN,
+		};
+		self.ingress[index].gate.hold()
+	}
+
 	/// Take the path down both ways until the returned [`Outage`] drops.
 	///
 	/// Every datagram is dropped untreated meanwhile, the way a severed link
@@ -590,12 +623,14 @@ impl Shaper {
 		Stats {
 			up: self.tally[UP].snapshot(),
 			down: self.tally[DOWN].snapshot(),
+			rebinds: self.tally[UP].rebinds.lock().unwrap().values().sum(),
 		}
 	}
 
 	/// Fail unless the shaper is still forwarding, every impairment the profile
 	/// configures acted on some datagram, and some datagram saw every phase of
-	/// a direction with steps, before the first and after each.
+	/// a direction with steps, before the first and after each. Each rebind also
+	/// requires an existing flow to switch sockets, even on an otherwise idle path.
 	///
 	/// An impairment is only held to that once the traffic makes its silence
 	/// implausible: a short run can see no loss, but never no delay. The phases
@@ -640,6 +675,12 @@ impl Shaper {
 				}
 			}
 		}
+		let rebinds = self.tally[UP].rebinds.lock().unwrap();
+		for step in &self.setup.up.steps {
+			if step.rebind && !rebinds.contains_key(&step.at) {
+				missing.push(format!("the rebind step at {:?}", step.at));
+			}
+		}
 		anyhow::ensure!(
 			missing.is_empty(),
 			"the profile never applied {} ({stats}), so this run was not impaired as configured",
@@ -681,7 +722,10 @@ const DOWN: usize = 1;
 
 #[derive(Default)]
 struct Tally {
+	/// Successful socket changes per uplink rebind time, across all clients.
+	rebinds: Mutex<BTreeMap<Duration, u64>>,
 	packets: AtomicU64,
+	bytes: AtomicU64,
 	lost: AtomicU64,
 	overflowed: AtomicU64,
 	throttled: AtomicU64,
@@ -706,6 +750,7 @@ impl Tally {
 	fn snapshot(&self) -> Counters {
 		Counters {
 			packets: self.packets.load(Ordering::Relaxed),
+			bytes: self.bytes.load(Ordering::Relaxed),
 			lost: self.lost.load(Ordering::Relaxed),
 			overflowed: self.overflowed.load(Ordering::Relaxed),
 			throttled: self.throttled.load(Ordering::Relaxed),
@@ -738,6 +783,8 @@ async fn run(
 
 	// What a step's `at` counts from.
 	let start = Instant::now();
+	let mut changes = setup.up.steps.iter().peekable();
+	let mut mapping = None;
 
 	// A shared path is one link each way, drawing the streams the first flow would.
 	let shared = setup.shared.then(|| {
@@ -771,10 +818,28 @@ async fn run(
 		let to = *target.lock().expect("target poisoned");
 
 		let number = flows.len() as u64;
+		// A flow silent across several handoffs can only exercise the latest one.
+		while let Some(step) = changes.next_if(|step| step.at <= now - start) {
+			if step.rebind {
+				mapping = Some(step.at);
+			}
+		}
 		let flow = match flows.entry(from) {
-			hash_map::Entry::Occupied(entry) => entry.into_mut(),
+			hash_map::Entry::Occupied(entry) => {
+				let flow = entry.into_mut();
+				if let Some(at) = mapping
+					&& flow.mapping != mapping
+				{
+					// Bind while the old port is still occupied. Queued parcels keep their socket.
+					flow.updates.send_replace(Arc::new(bind_toward(to).await?));
+					flow.mapping = mapping;
+					*tally[UP].rebinds.lock().unwrap().entry(at).or_default() += 1;
+				}
+				flow
+			}
 			hash_map::Entry::Vacant(entry) => {
 				let upstream = Arc::new(bind_toward(to).await?);
+				let (updates, sockets) = tokio::sync::watch::channel(upstream);
 
 				let [up, down] = match &shared {
 					Some(links) => links.clone(),
@@ -792,7 +857,7 @@ async fn run(
 					}),
 				};
 				tasks.spawn(reply(
-					upstream.clone(),
+					sockets,
 					target.clone(),
 					down,
 					listen.clone(),
@@ -801,19 +866,22 @@ async fn run(
 					cuts.clone(),
 				));
 
-				entry.insert(Flow { upstream, up })
+				entry.insert(Flow { updates, up, mapping })
 			}
 		};
 		let datagram = buf[..size].to_vec();
+		tally[UP].bytes.fetch_add(size as u64, Ordering::Relaxed);
 		let mut up = flow.up.lock().expect("link poisoned");
-		up.push(now, datagram, &flow.upstream, to, &tally[UP]);
+		let upstream = flow.updates.borrow().clone();
+		up.push(now, datagram, &upstream, to, &tally[UP]);
 	}
 }
 
 /// One client: its socket toward the target, and the link it sends through.
 struct Flow {
-	upstream: Arc<UdpSocket>,
+	updates: tokio::sync::watch::Sender<Arc<UdpSocket>>,
 	up: Arc<Mutex<Link>>,
+	mapping: Option<Duration>,
 }
 
 /// One direction of the flow numbered `flow` as a link, and the task delivering
@@ -832,7 +900,11 @@ fn link(
 		_ => (&setup.config.down, &setup.down),
 	};
 	let (queue, queued) = mpsc::unbounded_channel();
-	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction));
+	#[cfg(any(test, feature = "test"))]
+	let gate = ingress[direction].gate.watch();
+	#[cfg(not(any(test, feature = "test")))]
+	let gate = Watch;
+	tasks.spawn(deliver(queued, options.batch, tally.clone(), direction, gate));
 	let stream = 2 * flow + direction as u64;
 	let link = Link::new(profile, options, setup.config.seed, stream, start, queue);
 	#[cfg(any(test, feature = "test"))]
@@ -863,7 +935,7 @@ fn local_ip(target: SocketAddr) -> IpAddr {
 
 /// Feed what the target sends a flow into the link back toward its client.
 async fn reply(
-	socket: Arc<UdpSocket>,
+	mut updates: tokio::sync::watch::Receiver<Arc<UdpSocket>>,
 	target: Arc<Mutex<SocketAddr>>,
 	link: Arc<Mutex<Link>>,
 	listen: Arc<UdpSocket>,
@@ -873,12 +945,21 @@ async fn reply(
 ) -> anyhow::Result<()> {
 	let mut buf = vec![0u8; u16::MAX as usize];
 	loop {
-		let (size, from) = recv(&socket, &mut buf).await.context("receive from the target")?;
+		let active = updates.borrow_and_update().clone();
+		let (size, from) = tokio::select! {
+			biased;
+			changed = updates.changed() => {
+				if changed.is_err() { return Ok(()); }
+				continue;
+			}
+			res = recv(&active, &mut buf) => res.context("receive from the target")?,
+		};
 		// Anything else reaching this ephemeral port is not part of the path.
 		if from != *target.lock().expect("target poisoned") || is_cut(&cuts) {
 			continue;
 		}
 		let datagram = buf[..size].to_vec();
+		tally[DOWN].bytes.fetch_add(size as u64, Ordering::Relaxed);
 		let mut down = link.lock().expect("link poisoned");
 		down.push(Instant::now(), datagram, &listen, client, &tally[DOWN]);
 	}
@@ -897,13 +978,29 @@ async fn recv(socket: &UdpSocket, buf: &mut [u8]) -> std::io::Result<(usize, Soc
 	}
 }
 
+/// Without the `test` feature, nothing holds a direction.
+#[cfg(not(any(test, feature = "test")))]
+struct Watch;
+
+#[cfg(not(any(test, feature = "test")))]
+impl Watch {
+	fn held(&self) -> bool {
+		false
+	}
+
+	async fn changed(&mut self) {
+		std::future::pending::<()>().await
+	}
+}
+
 /// Send each treated datagram at its departure time, after its batch if the
-/// link has one.
+/// link has one, and not while `gate` holds the direction.
 async fn deliver(
 	mut queue: mpsc::UnboundedReceiver<Parcel>,
 	batch: Option<Batch>,
 	tally: Arc<[Tally; 2]>,
 	direction: usize,
+	mut gate: Watch,
 ) -> anyhow::Result<()> {
 	// Ordered by departure, then by arrival, so ties keep their order.
 	let mut pending = BinaryHeap::<Reverse<(Instant, u64)>>::new();
@@ -913,7 +1010,8 @@ async fn deliver(
 	let mut ready = Vec::new();
 
 	loop {
-		let next = pending.peek().map(|Reverse((at, _))| *at);
+		// A held direction waits for its release, not for what is due.
+		let next = pending.peek().filter(|_| !gate.held()).map(|Reverse((at, _))| *at);
 		let wake = next.into_iter().chain(held.closes).min();
 		tokio::select! {
 			item = queue.recv() => {
@@ -924,6 +1022,7 @@ async fn deliver(
 					None => ready.push(parcel),
 				}
 			}
+			() = gate.changed() => {}
 			_ = kio::clock::sleep_until(wake.unwrap_or_else(Instant::now)), if wake.is_some() => {
 				// The window closes a batch that never filled.
 				if let Some(closes) = held.closes.filter(|&closes| closes <= Instant::now()) {
@@ -940,7 +1039,7 @@ async fn deliver(
 		// Whatever is due leaves now. The timer rounds up to the next
 		// millisecond, which would delay even a datagram given no delay.
 		let now = Instant::now();
-		while let Some(&Reverse((at, id))) = pending.peek() {
+		while let Some(&Reverse((at, id))) = pending.peek().filter(|_| !gate.held()) {
 			if at > now {
 				break;
 			}
@@ -1557,6 +1656,65 @@ mod tests {
 		assert_eq!(got, (0..10).collect::<Vec<_>>(), "the restored path lost datagrams");
 	}
 
+	/// On the paused clock, which the in-memory sockets keep from moving while a datagram is
+	/// in flight, so a quiet window passes only once everything sent was handled.
+	#[tokio::test(start_paused = true)]
+	async fn a_held_direction_delivers_in_order_on_release() {
+		const TIMEOUT: Duration = Duration::from_secs(10);
+		const QUIET: Duration = Duration::from_millis(50);
+
+		/// The next `count` numbered datagrams.
+		async fn receive(client: &UdpSocket, count: u32) -> Vec<u32> {
+			let mut got = Vec::new();
+			let mut buf = [0u8; 4];
+			for _ in 0..count {
+				kio::clock::timeout(TIMEOUT, client.recv(&mut buf))
+					.await
+					.expect("an echo timed out")
+					.unwrap();
+				got.push(u32::from_be_bytes(buf));
+			}
+			got
+		}
+
+		/// Anything that arrives within [`QUIET`].
+		async fn leaked(client: &UdpSocket) -> Option<u32> {
+			let mut buf = [0u8; 4];
+			let leaked = kio::clock::timeout(QUIET, client.recv(&mut buf)).await.ok()?;
+			leaked.unwrap();
+			Some(u32::from_be_bytes(buf))
+		}
+
+		let (shaper, client) = setup(1, Profile::default(), Profile::default()).await;
+		let hold = shaper.hold(ingress::Direction::Down);
+		for i in 0..10u32 {
+			client.send(&i.to_be_bytes()).await.unwrap();
+		}
+		assert_eq!(leaked(&client).await, None, "a held direction delivered");
+		let stats = shaper.stats();
+		assert_eq!(
+			(stats.up.packets, stats.down.packets),
+			(10, 10),
+			"a hold still treats what arrives: {stats}"
+		);
+
+		// A second hold keeps the direction held past the first's release.
+		let again = shaper.hold(ingress::Direction::Down);
+		drop(hold);
+		assert_eq!(leaked(&client).await, None, "released under a second hold");
+		drop(again);
+		assert_eq!(
+			receive(&client, 10).await,
+			(0..10).collect::<Vec<_>>(),
+			"the release lost or reordered datagrams"
+		);
+		for i in 0..5u32 {
+			client.send(&i.to_be_bytes()).await.unwrap();
+		}
+		assert_eq!(receive(&client, 5).await, (0..5).collect::<Vec<_>>());
+		assert_eq!(leaked(&client).await, None, "the release duplicated datagrams");
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn a_retarget_moves_the_flow_and_ignores_the_old_target() {
 		let first = UdpSocket::bind(LOCALHOST).await.unwrap();
@@ -1784,6 +1942,7 @@ mod tests {
 				packets,
 				..Default::default()
 			},
+			rebinds: 0,
 		};
 
 		// 0.95^20 is about a third: a short run seeing no loss proves nothing.
@@ -1830,6 +1989,7 @@ mod tests {
 				delayed: 227,
 				..Default::default()
 			},
+			rebinds: 0,
 		};
 
 		// Only the 436 survivors can skip delay: 0.98^436 is above 1e-4.
@@ -1861,6 +2021,7 @@ mod tests {
 			let stats = Stats {
 				up: tally.snapshot(),
 				down: Counters::default(),
+				rebinds: 0,
 			};
 			assert!(unapplied(&phased(&profile, &[], &counts), &stats).is_empty());
 		}
@@ -1899,6 +2060,7 @@ mod tests {
 				..Default::default()
 			},
 			down: Counters::default(),
+			rebinds: 0,
 		};
 		assert!(unapplied(&phases, &stats).is_empty());
 

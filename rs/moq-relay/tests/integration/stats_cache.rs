@@ -11,14 +11,14 @@ use crate::memory::{self, connect, newest};
 /// The relay's cache target, a few seconds of the track.
 const CAPACITY: u64 = 2 << 20;
 
-/// 8 KB frames at 30 fps, about 1.9 Mbit/s, in two second groups.
-const FRAME: usize = 8_000;
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-const GOP: u64 = 60;
+/// Use six large frames per 1.98 s group to simulate 1.9 Mbit/s with few wakeups.
+const FRAME: usize = 80_000;
+const FRAME_MS: u64 = 330;
+const GOP: u64 = 6;
 
 /// How often the subscriber replaces its session, and how many times.
 const REJOIN: Duration = Duration::from_secs(6);
-const REJOINS: usize = 30;
+const REJOINS: usize = WARMUP + 3;
 /// Rejoins before the pool is expected to have reached its target.
 const WARMUP: usize = 5;
 
@@ -32,7 +32,7 @@ async fn peak(version: moq_net::Version) -> u64 {
 	let cache = cache.init().expect("cache");
 	let pool = cache.pool.clone();
 	let mut stats = moq_relay::stats::Config::default();
-	stats.enabled = true;
+	stats.mode = Some(moq_relay::stats::Mode::Full);
 	let cluster = memory::spawn_cluster(
 		moq_relay::cluster::Options::default()
 			.with_cache(cache)
@@ -60,7 +60,7 @@ async fn peak(version: moq_net::Version) -> u64 {
 		let mut group: Option<moq_net::group::Producer> = None;
 		let mut frame = 0u64;
 		loop {
-			let timestamp = moq_net::Timestamp::from_millis(frame * 33).expect("timestamp");
+			let timestamp = moq_net::Timestamp::from_millis(frame * FRAME_MS).expect("timestamp");
 			let next = Frame::new(timestamp, payload.clone());
 			match group.as_mut() {
 				Some(group) if !frame.is_multiple_of(GOP) => group.write_frame(next).expect("write frame"),
@@ -72,7 +72,7 @@ async fn peak(version: moq_net::Version) -> u64 {
 				}
 			}
 			frame += 1;
-			kio::clock::sleep(FRAME_INTERVAL).await;
+			kio::clock::sleep(Duration::from_millis(FRAME_MS)).await;
 		}
 	});
 

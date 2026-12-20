@@ -1,0 +1,5 @@
+# Tokio publishes a freshly allocated ScheduledIo as mio's epoll token.
+# The driver can only receive that pointer after EPOLL_CTL_ADD, but TSan
+# misses the handoff between the cloned registry fd and the polling fd.
+# Match only initialization, leaving subsequent readiness and wake races visible.
+race:tokio::runtime::io::registration_set::RegistrationSet*::allocate

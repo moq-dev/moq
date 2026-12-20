@@ -1,7 +1,7 @@
 // Lite-07: what the peer sends on its Announce Stream as a publisher, and the prefixes this
 // session asks it for on its own.
 //
-// Every `routes()` reader of the session shares the one stream. The session asks the peer only
+// Every `wireRoutes()` reader of the session shares the one stream. The session asks the peer only
 // for the covering set of what its readers want, no prefix at or below another, edited in place
 // one ANNOUNCE_REQUEST at a time, and each reader is fed from the claims the stream carries,
 // presented under the reader's own prefix as the peer would present them to a request for it.
@@ -10,16 +10,17 @@
 // Each claim is one identity's at a path, with what the peer's own reader shows of it: its cost,
 // how far above the path it was made, and whether a route still reaches it.
 
-import { type Dispose, type GetPromise, type Getter, race } from "@moq/signals";
+import { type Dispose, type Getter, race } from "@moq/signals";
 import type * as announce from "../announced.ts";
 import type { Grant } from "../auth.ts";
-import type { Goaway } from "../connection/goaway.ts";
+import { Cursor, changes } from "../auth_tally.ts";
 import type { BroadcastCache } from "../consume.ts";
 import { error, ProtocolViolation, peerEnded } from "../error.ts";
 import { Cost, routesEqual, WireRoute } from "../hop.ts";
 import type * as Identity from "../identity.ts";
-import { arrival, bestOfTier, coveringPrefixes, type Filed, hiddenBelow } from "../internal.ts";
+import { arrival, bestOfTier, coveringPrefixes, type Filed, hiddenBelow, overlapping } from "../internal.ts";
 import * as Path from "../path.ts";
+import { type Filing, Front, Ranking } from "../ranking.ts";
 import { SlotMap, type Slots } from "../util/limits.ts";
 import {
 	type Add,
@@ -31,7 +32,7 @@ import {
 } from "./announce.ts";
 import type { Version } from "./version.ts";
 
-/** What a `routes()` reader asked for. */
+/** What a `wireRoutes()` reader asked for. */
 export interface Request {
 	/** The prefix the reader lists: claims at or beneath it. */
 	prefix: Path.Valid;
@@ -52,13 +53,12 @@ export interface Session {
 	slots: Slots;
 	/** The session's budget for the bytes of its claims' paths. */
 	bytes: Slots;
-	/** Rank a route last once the peer sent GOAWAY. */
-	drained(route: WireRoute): WireRoute;
 	/** What crossing this link adds to a claim's cost, once known. */
 	cost(): Promise<Cost>;
 	/** This link's rank, which every claim through it carries at most. */
 	priority: number;
-	goaway?: GetPromise<Goaway>;
+	/** Whether the session's claims rank last: the peer sent a GOAWAY or went stale. */
+	draining: Getter<boolean>;
 	/** Our grant: the peer answers a prefix wider than what it lets us subscribe to region by region. */
 	grant?: Getter<Grant | undefined>;
 	/** Send one message on this session's Announce Stream. */
@@ -70,7 +70,16 @@ interface Reader extends Request {
 	announced: announce.Producer;
 	/** What each path reports, by identity with `claims` and otherwise under `undefined`. */
 	reported: Map<Path.Valid, Map<Identity.Valid | undefined, WireRoute>>;
-	synced: boolean;
+}
+
+/** Readers sharing a prefix. The first hidden reader widens the request, the last to leave narrows it. */
+interface Scope {
+	prefix: Path.Valid;
+	readers: Set<Reader>;
+	hidden: number;
+	/** The claims shown at the prefix itself: each filed at or above it, ranked as a consume of
+	 * the prefix ranks them. */
+	root?: { front: Front<bigint>; readers: number };
 }
 
 /** A prefix this session asked the peer for, by its Prefix ID. */
@@ -78,9 +87,7 @@ interface Asked {
 	path: Path.Valid;
 	hidden: boolean;
 	/** The peer answered the ANNOUNCE_REQUEST adding it, so its stream may name it. */
-	live: boolean;
-	/** The peer sent its initial set. */
-	synced: boolean;
+	state: "pending" | "live" | "synced";
 }
 
 /** One live claim the peer sent, by its Announce ID. */
@@ -108,23 +115,27 @@ const checkAbove = (path: Path.Valid, above: bigint) => {
 		throw new ProtocolViolation(`a claim at ${path} cannot be ${above} segments above it`);
 };
 
-/** A claim covering a reader's path: filed at `prefix`, and shown to the reader as `shown`. */
-interface Candidate {
-	readonly prefix: Path.Valid;
-	readonly ref: object;
-	readonly filed: WireRoute;
-	readonly shown: WireRoute;
-}
-
 /** The claims a lite-07 session's peer sends, shared by every reader of the session. */
 export class Routed {
 	#session: Session;
-	#readers = new Set<Reader>();
+	#scopes = new Map<Path.Valid, Scope>();
+	#matching?: ReturnType<typeof overlapping<Scope>>;
 	/** The prefixes asked of the peer. */
 	#asked = new Map<bigint, Asked>();
+	/** The prefixes asked, indexed until #asked next changes. */
+	#askedRegions?: Regions;
+	/** Prefixes in effect on the peer's stream, changed only by ANNOUNCE_OK. */
+	#active = new Set<Path.Valid>();
+	/** Synced requests surviving the edit, indexed by path and hidden visibility. */
+	#ready = new Map<Path.Valid, boolean>();
+	#desired?: Map<Path.Valid, boolean>;
+	#grant = new Cursor();
+	#epoch = 0;
+	/** Unanswered widenings, indexed for readers joining before an OK. */
+	#widening = new Regions();
 	#nextPrefix = 0n;
-	/** The ANNOUNCE_REQUEST the peer has not answered yet. */
-	#editing?: { remove: bigint[]; add: bigint[] };
+	/** One edit at a time, from collecting synchronous changes through ANNOUNCE_OK. */
+	#editing?: { kind: "collecting" } | { kind: "sent"; remove: Set<bigint>; add: bigint[]; epoch: number };
 	/** The peer finished its stream: it answers nothing more. */
 	#finished = false;
 	/** This side finished its stream: it asks for nothing more. */
@@ -132,13 +143,13 @@ export class Routed {
 	/** The grant showed a reader more since the last edit: the next goes even when it changes
 	 * nothing, since its ANNOUNCE_OK follows what the change shows under a wider prefix. */
 	#regranted = false;
-	/** What our grant lets us subscribe to, as last seen. */
-	#granted?: Path.Prefixes;
 
 	// Each live claim holds one of the session's announce slots.
 	#claims: SlotMap<bigint, Live>;
-	// The claims shown at each path, oldest first.
-	#byPath = new Map<Path.Valid, Set<bigint>>();
+	// An unavailable claim still occupies its identity even before it enters the ranking.
+	#identities = new Map<Path.Valid, Set<Identity.Valid>>();
+	// The claims shown at each path, ranked as a reader beneath the path shows them.
+	#byPath = new Map<Path.Valid, Ranking<bigint>>();
 	#history = new AnnounceHistory();
 
 	// What crossing this link costs, known before the first claim arrives.
@@ -146,24 +157,38 @@ export class Routed {
 
 	// Set once the session lets go of its claims, which then show nothing anew.
 	#closing = false;
-	#stopDrain?: Dispose;
+	// The drain state every claim through this session carries: what a claim filed anew takes
+	// and what a change is compared against, so a flip between the two never strands a claim.
+	#draining: boolean;
+	#stopDrain: Dispose;
 	#stopGrant?: Dispose;
 
 	constructor(session: Session) {
 		this.#session = session;
 		this.#claims = new SlotMap(session.slots);
-		// A draining peer ranks its claims last from the GOAWAY itself.
-		this.#stopDrain = session.goaway?.changed(() => {
-			if (this.#closing) return;
-			// As one change, so a path its claims cover never passes through another route.
-			session.consumes.batch(() => {
-				for (const [id, live] of this.#claims) this.#serve(id, live, false, false);
-			});
-		});
-		this.#granted = session.grant?.peek()?.subscribe;
-		this.#stopGrant = session.grant?.subscribe(() => {
-			this.#ask();
-			this.#release();
+		// A draining or stale peer ranks its claims last from the session's state itself, and a
+		// stale one that is heard again restores them.
+		this.#draining = session.draining.peek();
+		this.#stopDrain = session.draining.subscribe(() => this.#drain());
+		this.#grant.read(session.grant, "subscribe");
+		this.#stopGrant = changes(session.grant)?.subscribe(() => this.#ask(false));
+	}
+
+	// A subscriber can attach a reader or a queued announce can change a claim before the
+	// session's drain listener runs. Re-rank the whole ranking before replay or mutation.
+	#drain(): void {
+		const draining = this.#session.draining.peek();
+		if (this.#closing || draining === this.#draining) return;
+		this.#draining = draining;
+		// As one change, so a path its claims cover never passes through another route: every
+		// claim re-ranked before any reader of a path they share is told.
+		this.#session.consumes.batch(() => {
+			const touched = new Set<Path.Valid>();
+			for (const [id, live] of this.#claims) {
+				const path = this.#file(id, live, false);
+				if (path !== undefined) touched.add(path);
+			}
+			for (const path of touched) this.#touch(path, false);
 		});
 	}
 
@@ -172,22 +197,45 @@ export class Routed {
 	// in the peer's answer, unheard here: the next edit goes, since its answer follows the change,
 	// and the readers there and any reader arriving before that answer wait for it. Elsewhere, and
 	// on a narrowing, nothing new can arrive, and a reader stays synced. Mirrors rs/moq-net.
-	#regrant(): void {
-		const next = this.#session.grant?.peek()?.subscribe;
-		const granted = this.#granted;
-		if (next === granted || (next && granted?.equals(next))) return;
-		this.#granted = next;
-		const regions = gained(granted, next);
-		const overlaps = (prefix: Path.Valid) =>
-			regions.some((region) => Path.hasPrefix(region, prefix) || Path.hasPrefix(prefix, region));
-		if ([...this.#asked.values()].some((asked) => overlaps(asked.path))) this.#regranted = true;
-		for (const reader of this.#readers) {
-			if (!overlaps(reader.prefix)) continue;
-			this.#regranted = true;
-			if (!reader.synced) continue;
-			reader.synced = false;
-			reader.announced.behind();
+	#regrant(): Path.Valid[] {
+		const { gone, came } = this.#grant.read(this.#session.grant, "subscribe");
+		if (!gone.length && !came.length) return [];
+		this.#epoch++;
+		const lost = new Map<Path.Valid, number | undefined>();
+		const changed: Path.Valid[] = [];
+		for (const p of gone) {
+			const path = p.text as Path.Valid;
+			lost.set(path, this.#widening.delete(path));
+			changed.push(path);
 		}
+		const gained: Path.Valid[] = [];
+		for (const p of came) {
+			const path = p.text as Path.Valid;
+			if (Path.check(path) !== undefined) continue;
+			// A narrower child inherits the parent's outstanding OK, if any.
+			let parent: Path.Valid | undefined;
+			for (const head of coveringPrefixes(path)) {
+				if (lost.has(head)) {
+					parent = head;
+					break;
+				}
+			}
+			const epoch = parent === undefined ? this.#epoch : lost.get(parent);
+			if (epoch === undefined) continue;
+			this.#widening.add(path, epoch);
+			changed.push(path);
+			if (parent === undefined) gained.push(path);
+		}
+		if (gained.length) {
+			this.#askedRegions ??= new Regions(Array.from(this.#asked.values(), (asked) => asked.path));
+			const asked = this.#askedRegions;
+			if (gained.some((region) => asked.touches(region))) this.#regranted = true;
+			for (const scope of this.#touching(gained)) {
+				this.#regranted = true;
+				for (const reader of scope.readers) reader.announced.behind();
+			}
+		}
+		return changed;
 	}
 
 	/** Feed `announced` what the stream carries for `request`, until its last consumer leaves. */
@@ -196,8 +244,21 @@ export class Routed {
 			announced.close();
 			return;
 		}
-		const reader: Reader = { ...request, announced, reported: new Map(), synced: false };
-		this.#readers.add(reader);
+		this.#drain();
+		const reader: Reader = { ...request, announced, reported: new Map() };
+		const { prefix, hidden } = request;
+		let scope = this.#scopes.get(prefix);
+		if (!scope) {
+			scope = { prefix, readers: new Set(), hidden: 0 };
+			this.#scopes.set(prefix, scope);
+			this.#matching = undefined;
+		}
+		if (!reader.claims) {
+			scope.root ??= { front: new Front(prefix, this.#byPath), readers: 0 };
+			scope.root.readers++;
+		}
+		scope.readers.add(reader);
+		if (hidden) scope.hidden++;
 		// What the stream already carries shows before the reader counts as synced.
 		const paths = new Set<Path.Valid>();
 		for (const path of this.#byPath.keys()) {
@@ -205,66 +266,88 @@ export class Routed {
 			if (at !== undefined) paths.add(at);
 		}
 		for (const path of paths) this.#refresh(reader, path, false);
-		this.#ask();
-		this.#release();
+		this.#ask(scope.readers.size === 1 || (hidden && scope.hidden === 1));
+		if ((this.#desired || this.#silent || this.#finished) && this.#answered(prefix)) announced.synced();
 		void race([announced.closed]).then(() => {
-			if (!this.#readers.delete(reader)) return;
-			this.#ask();
-			this.#release();
+			if (this.#closing) return;
+			scope.readers.delete(reader);
+			if (!reader.claims && scope.root && --scope.root.readers === 0) scope.root = undefined;
+			if (hidden) scope.hidden--;
+			if (scope.readers.size === 0) {
+				this.#scopes.delete(prefix);
+				this.#matching = undefined;
+			}
+			this.#ask(scope.readers.size === 0 || (hidden && scope.hidden === 0));
 		});
 	}
 
 	// The covering set of what the readers want: no prefix at or below another. A prefix asks for
 	// hidden claims when a reader beneath it does, or sits behind a hidden segment itself.
 	#wanted(): Map<Path.Valid, boolean> {
-		const heads = new Set<Path.Valid>();
-		for (const reader of this.#readers) heads.add(reader.prefix);
-		const covering = (head: Path.Valid): Path.Valid => {
-			let top = head;
-			for (const above of coveringPrefixes(head)) if (heads.has(above)) top = above;
-			return top;
-		};
 		const wanted = new Map<Path.Valid, boolean>();
-		for (const reader of this.#readers) {
-			const top = covering(reader.prefix);
-			const hidden = reader.hidden || hiddenBelow(top, reader.prefix);
+		for (const [prefix, scope] of this.#scopes) {
+			let top = prefix;
+			for (const above of coveringPrefixes(prefix)) if (this.#scopes.has(above)) top = above;
+			const hidden = scope.hidden > 0 || hiddenBelow(top, prefix);
 			wanted.set(top, (wanted.get(top) ?? false) || hidden);
 		}
 		// The whole set has to fit one request: past that, everything is asked for at the root.
 		if (!requestFits(wanted.keys(), this.#session.version)) {
-			const hidden = [...this.#readers].some(
-				(reader) => reader.hidden || hiddenBelow(Path.empty(), reader.prefix),
-			);
+			const hidden = [...wanted].some(([prefix, hidden]) => hidden || hiddenBelow(Path.empty(), prefix));
 			return new Map([[Path.empty(), hidden]]);
 		}
 		return wanted;
 	}
 
-	// The edit that brings what is asked of the peer in line with what the readers want.
-	#edit(): { remove: bigint[]; add: Add[] } {
-		const wanted = this.#wanted();
+	// Sending the first reader alone would cost every sibling a second round trip.
+	// Keep only the current demand and fold the rest of this turn into one edit.
+	#ask(changed: boolean): void {
+		if (this.#finished || this.#silent || this.#closing) return;
+		const regions = this.#regrant();
+		if ((changed || regions.length) && this.#desired) {
+			if (changed) this.#desired = undefined;
+			// Reconsider deferred SYNCEDs once per burst even if the wire is busy: every reader's
+			// after a demand change, and after a grant change only those its widening moved past.
+			if (this.#editing?.kind === "sent") {
+				const rewidened = changed ? undefined : regions;
+				queueMicrotask(() => this.#release(rewidened && this.#touching(rewidened)));
+			}
+		}
+		if (this.#editing) return;
+		if (!changed && !this.#regranted) return;
+		this.#editing = { kind: "collecting" };
+		queueMicrotask(() => this.#send());
+	}
+
+	#send() {
+		if (this.#finished || this.#silent || this.#closing) return;
+		this.#regrant();
+		this.#desired ??= this.#wanted();
+		const wanted = new Map(this.#desired);
 		const remove: bigint[] = [];
 		for (const [id, asked] of this.#asked) {
 			if (wanted.get(asked.path) === asked.hidden) wanted.delete(asked.path);
-			else remove.push(id);
+			else {
+				remove.push(id);
+				this.#ready.delete(asked.path);
+			}
 		}
-		return { remove, add: [...wanted].map(([prefix, hidden]) => ({ prefix, hidden })) };
-	}
-
-	// Ask the peer for what the readers now want, one edit at a time.
-	#ask(): void {
-		this.#regrant();
-		if (this.#editing || this.#finished || this.#silent || this.#closing) return;
-		const { remove, add } = this.#edit();
-		if (remove.length === 0 && add.length === 0 && !this.#regranted) return;
+		if (remove.length === 0 && !wanted.size && !this.#regranted) {
+			this.#editing = undefined;
+			this.#release();
+			return;
+		}
+		const add: Add[] = [...wanted].map(([prefix, hidden]) => ({ prefix, hidden }));
 		this.#regranted = false;
 		const added: bigint[] = [];
 		for (const { prefix, hidden } of add) {
 			const id = this.#nextPrefix++;
-			this.#asked.set(id, { path: prefix, hidden, live: false, synced: false });
+			this.#asked.set(id, { path: prefix, hidden, state: "pending" });
+			this.#askedRegions = undefined;
 			added.push(id);
 		}
-		this.#editing = { remove, add: added };
+		this.#editing = { kind: "sent", remove: new Set(remove), add: added, epoch: this.#epoch };
+		this.#release();
 		console.debug(`announced: remove=${remove.join(",")} add=${add.map(({ prefix }) => prefix).join(",")}`);
 		// However large, the edit goes whole, in as many messages as it takes. A peer that stopped
 		// the stream is leaving, which the session's own handling of the stop ends these routes for.
@@ -275,26 +358,32 @@ export class Routed {
 		}
 	}
 
-	// Let each reader see its prefix synced once its answer is in: the peer answered every
-	// request, and sent the initial set of each prefix asked for it.
-	#release(): void {
-		const done = this.#finished || this.#silent;
-		if (!done) {
-			this.#ask();
-			if (this.#editing) return;
-			const { remove, add } = this.#edit();
-			if (remove.length > 0 || add.length > 0) return;
+	// A late SYNCED can only certify the exact request current demand will keep.
+	#answered(prefix: Path.Valid): boolean {
+		if (this.#finished || this.#silent) return true;
+		if (!this.#ready.size) return false;
+		if (this.#widening.touches(prefix)) return false;
+		this.#desired ??= this.#wanted();
+		for (const path of coveringPrefixes(prefix)) {
+			const hidden = this.#desired.get(path);
+			if (hidden !== undefined) return this.#ready.get(path) === hidden;
 		}
-		for (const reader of this.#readers) {
-			if (reader.synced) continue;
-			const answered = [...this.#asked.values()].every(
-				(asked) =>
-					asked.synced ||
-					!(Path.hasPrefix(asked.path, reader.prefix) || Path.hasPrefix(reader.prefix, asked.path)),
-			);
-			if (!done && !answered) continue;
-			reader.synced = true;
-			reader.announced.synced();
+		return false;
+	}
+
+	// The reader scopes at, above, or beneath any of `regions`, each once.
+	#touching(regions: readonly Path.Valid[]): Set<Scope> {
+		this.#matching ??= overlapping(this.#scopes);
+		const scopes = new Set<Scope>();
+		for (const region of regions) for (const scope of this.#matching(region)) scopes.add(scope);
+		return scopes;
+	}
+
+	#release(scopes: Iterable<Scope> = this.#scopes.values()) {
+		if (this.#closing) return;
+		for (const scope of scopes) {
+			if (!this.#answered(scope.prefix)) continue;
+			for (const reader of scope.readers) reader.announced.synced();
 		}
 	}
 
@@ -306,6 +395,7 @@ export class Routed {
 
 	/** The peer finished its stream: it is leaving, its claims go, and it answers nothing more. */
 	finish(): void {
+		this.#drain();
 		this.#finished = true;
 		for (const id of [...this.#claims.keys()]) this.#end(id, true);
 		this.#release();
@@ -315,17 +405,22 @@ export class Routed {
 	close(err?: Error): void {
 		if (this.#closing) return;
 		this.#closing = true;
-		this.#stopDrain?.();
+		this.#stopDrain();
 		this.#stopGrant?.();
 		for (const live of this.#claims.values()) {
 			if (live.path !== undefined && live.taken) this.#session.consumes.withdraw(live.path, live.owner);
 		}
 		for (const live of this.#claims.values()) this.#session.bytes.release(live.bytes);
 		this.#claims.clear();
+		this.#identities.clear();
 		this.#byPath.clear();
-		const readers = [...this.#readers];
-		this.#readers.clear();
-		for (const reader of readers) reader.announced.close(err);
+		const scopes = this.#scopes;
+		this.#scopes = new Map();
+		this.#matching = undefined;
+		this.#ready.clear();
+		for (const scope of scopes.values()) {
+			for (const reader of scope.readers) reader.announced.close(err);
+		}
 	}
 
 	#claim(id: bigint): Live {
@@ -335,22 +430,20 @@ export class Routed {
 	}
 
 	// A claim through this session: its cost plus this link's; ranked below every available claim
-	// while the peer or a node on its way drains, then by the lowest priority on its way, this
-	// link's included; and unavailable while no route reaches it.
+	// while the peer or a node on its way drains, or the peer is stale, then by the lowest
+	// priority on its way, this link's included; and unavailable while no route reaches it.
 	#candidate(live: Live, claim: Claim): WireRoute {
 		if (this.#cost === undefined) throw new Error("a claim before the link was priced");
-		return this.#session.drained(
-			WireRoute.normalize({
-				identity: live.identity,
-				epoch: claim.epoch,
-				cost: Cost.charged(claim.cost, this.#cost),
-				claimed: true,
-				priority: Math.min(this.#session.priority, claim.priority),
-				above: claim.above,
-				draining: claim.draining || undefined,
-				available: !claim.unavailable,
-			}),
-		);
+		return WireRoute.normalize({
+			identity: live.identity,
+			epoch: claim.epoch,
+			cost: Cost.charged(claim.cost, this.#cost),
+			claimed: true,
+			priority: Math.min(this.#session.priority, claim.priority),
+			above: claim.above,
+			draining: claim.draining || this.#draining || undefined,
+			available: !claim.unavailable,
+		});
 	}
 
 	// Whether `live` is shown: at a path this node can hold, on a run that was told available.
@@ -362,37 +455,56 @@ export class Routed {
 	// not before the change. `restart` marks another epoch, whose consumes subscribe fresh, and
 	// `lost` a claim let go rather than withdrawn.
 	#serve(id: bigint, live: Live, restart: boolean, lost: boolean, was = this.#shown(live)) {
-		if (live.path === undefined) return;
+		const path = this.#file(id, live, restart, was);
+		if (path !== undefined) this.#touch(path, lost, live.identity);
+	}
+
+	// File the claim `id` as `live` in the rankings and the consume cache, telling no reader;
+	// returns the path whose readers must be told, unless nothing changed.
+	#file(id: bigint, live: Live, restart: boolean, was = this.#shown(live)): Path.Valid | undefined {
+		const path = live.path;
+		if (path === undefined) return;
 		const consumes = this.#session.consumes;
-		let ids = this.#byPath.get(live.path);
+		this.#matching ??= overlapping(this.#scopes);
+		let filed = this.#byPath.get(path);
 		if (this.#shown(live)) {
-			if (!ids) {
-				ids = new Set();
-				this.#byPath.set(live.path, ids);
+			// A claim shown anew or restarted ranks as the newest; a re-price keeps its place, as
+			// the consume cache does. See mostSpecific.
+			if (!was || restart) live.ref = {};
+			const route = this.#candidate(live, live.claim);
+			const filing = { prefix: path, depth: Path.parts(path).length, arrival: arrival(live.ref), route };
+			if (!filed) {
+				filed = new Ranking(path);
+				this.#byPath.set(path, filed);
 			}
-			// A claim shown anew or restarted iterates last, as the newest; a re-price keeps its
-			// place, as the consume cache does. See mostSpecific.
-			if (!was || restart) {
-				ids.delete(id);
-				live.ref = {};
-				arrival(live.ref);
+			filed.set(id, filing);
+			// Shown too at the root of each reader the path covers.
+			for (const scope of this.#matching(path)) {
+				if (Path.hasPrefix(path, scope.prefix)) scope.root?.front.update(live.identity);
 			}
-			ids.add(id);
-			consumes.announce(live.path, live.owner, this.#candidate(live, live.claim), restart);
+			consumes.announce(path, live.owner, route, restart);
 		} else if (was) {
-			ids?.delete(id);
-			if (ids?.size === 0) this.#byPath.delete(live.path);
-			consumes.withdraw(live.path, live.owner);
+			filed?.delete(id);
+			if (filed?.size === 0) this.#byPath.delete(path);
+			for (const scope of this.#matching(path)) {
+				if (Path.hasPrefix(path, scope.prefix)) scope.root?.front.update(live.identity);
+			}
+			consumes.withdraw(path, live.owner);
 		} else {
 			return;
 		}
-		this.#touch(live.path, lost);
+		return path;
 	}
 
 	// The claim `id` is gone: its publisher withdrew it unless `lost`.
 	#end(id: bigint, lost: boolean) {
 		const live = this.#claim(id);
 		this.#history.end(id);
+		if (live.path !== undefined) {
+			const identities = this.#identities.get(live.path);
+			identities?.delete(live.identity);
+			if (!identities?.size) this.#identities.delete(live.path);
+		}
 		this.#claims.delete(id);
 		this.#session.bytes.release(live.bytes);
 		const was = this.#shown(live);
@@ -400,76 +512,41 @@ export class Routed {
 		this.#serve(id, live, false, lost, was);
 	}
 
-	// The claims `reader` is shown at `path`, each with where it is filed and how it is shown:
-	// those at the path itself, and at the reader's own prefix each claim at or above it, as the
-	// peer presents a claim covering more than a requested prefix: that many segments more above
-	// the path, so a claim exactly there still outranks it. Oldest first at each filing.
-	#candidates(reader: Reader, path: Path.Valid): Candidate[] {
-		const candidates: Candidate[] = [];
-		for (const at of path === reader.prefix ? coveringPrefixes(path) : [path]) {
-			const by = BigInt(Path.parts(path).length - Path.parts(at).length);
-			for (const id of this.#byPath.get(at) ?? []) {
-				const live = this.#claim(id);
-				const filed = this.#candidate(live, live.claim);
-				const shown =
-					by === 0n ? filed : this.#candidate(live, { ...live.claim, above: live.claim.above + by });
-				candidates.push({ prefix: at, ref: live.ref, filed, shown });
-			}
-		}
-		return candidates;
-	}
-
 	// Report to `reader` the best claim at `path`, or with `claims` each identity's, and each
-	// one's end. `lost` marks the claims leaving as let go rather than withdrawn, so they go
-	// offline rather than ending.
-	#refresh(reader: Reader, path: Path.Valid, lost: boolean) {
+	// one's end. A change to one claim changes only its identity's pick, so with `claims` and
+	// `only` just that identity's is reported. `lost` marks the claims leaving as let go rather
+	// than withdrawn, so they go offline rather than ending.
+	#refresh(reader: Reader, path: Path.Valid, lost: boolean, only?: Identity.Valid) {
 		const { announced } = reader;
 		if (announced.closed.peek() !== undefined) return;
-		// Keyed by identity with `claims`, and otherwise the one key `undefined`.
+		// At the reader's own prefix, the same pick a consume of `path` makes from the cache: each
+		// claim at or above it, ranked where it is filed, and shown as the peer presents a claim
+		// covering more than a requested prefix. Beneath it, the best claim filed at `path`, as the
+		// origin's listing shows each row: each carries its Above, so the reader holds every filing.
+		const root = path === reader.prefix;
+		const filings = root ? [...coveringPrefixes(path)] : [path];
+		const scoped = reader.claims && only !== undefined;
 		const now = new Map<Identity.Valid | undefined, WireRoute>();
 		if (visible(reader, path)) {
-			const candidates = this.#candidates(reader, path);
-			// At the reader's own prefix, the same pick a consume of `path` makes from the cache,
-			// ranked where each claim is filed, newest first at each filing. Beneath it, the best
-			// claim filed at `path`, as the origin's listing shows each row: each carries its Above,
-			// so the reader holds every filing. Ranked from the claims alone, never walking the
-			// prefixes they are not filed at, so a refresh stays linear in the claims shown.
-			const depths = new Map<Path.Valid, number>();
-			const pick = (among: Candidate[]) => {
-				// Alone, it is the pick: nothing supersedes or outranks it.
-				if (among.length === 1) return among[0];
-				const orders = new Map<Path.Valid, number>();
-				const filed: Filed<Candidate>[] = [];
-				// Newest first at each filing, as mostSpecific numbers them.
-				for (let i = among.length - 1; i >= 0; i--) {
-					const candidate = among[i];
-					const { prefix, ref } = candidate;
-					let depth = depths.get(prefix);
-					if (depth === undefined) {
-						depth = Path.parts(prefix).length;
-						depths.set(prefix, depth);
-					}
-					const order = orders.get(prefix) ?? 0;
-					orders.set(prefix, order + 1);
-					filed.push({ prefix, depth, order, arrival: arrival(ref), candidate, route: candidate.filed });
-				}
-				return bestOfTier(path, filed)?.candidate;
-			};
-			if (reader.claims) {
-				// Each identity's pick, as a consume pinned to it makes, from one pass over the claims.
-				const identities = new Map<Identity.Valid | undefined, Candidate[]>();
-				for (const candidate of candidates) {
-					const own = identities.get(candidate.filed.identity);
-					if (own) own.push(candidate);
-					else identities.set(candidate.filed.identity, [candidate]);
-				}
-				for (const [identity, own] of identities) {
-					const best = pick(own);
-					if (best) now.set(identity, best.shown);
-				}
+			if (!reader.claims) {
+				const best = (root ? this.#scopes.get(path)?.root?.front : this.#byPath.get(path))?.best();
+				if (best) now.set(undefined, this.#presented(best, path));
 			} else {
-				const best = pick(candidates);
-				if (best) now.set(undefined, best.shown);
+				const identities = scoped
+					? [only]
+					: new Set(filings.flatMap((at) => [...(this.#byPath.get(at)?.identities() ?? [])]));
+				// Each identity's pick, as a consume pinned to it makes.
+				for (const identity of identities) {
+					const own: Filed<Filing & { key: bigint }>[] = [];
+					for (const at of filings) {
+						for (const row of this.#byPath.get(at)?.of(identity, path) ?? []) {
+							// Newest first at each filing, as mostSpecific numbers them.
+							own.push({ ...row, order: -row.arrival, candidate: row });
+						}
+					}
+					const best = bestOfTier(path, own)?.candidate;
+					if (best) now.set(identity, this.#presented(best, path));
+				}
 			}
 		}
 
@@ -478,47 +555,77 @@ export class Routed {
 		for (const [key, next] of now) {
 			const was = prev.get(key);
 			if (was && routesEqual(was, next)) continue;
-			const restart = !!was && (was.identity !== next.identity || was.epoch !== next.epoch);
-			const kind = !was ? "start" : restart ? "restart" : "update";
-			console.debug(`announced: broadcast=${path} ${kind} identity=${next.identity}`);
-			announced.append({ prefix: path, kind, route: next });
+			announced.append(
+				was && (was.identity !== next.identity || was.epoch !== next.epoch)
+					? { prefix: path, kind: "restart", route: next, old: was, lost }
+					: { prefix: path, kind: was ? "update" : "start", route: next },
+			);
 		}
-		for (const [key, was] of prev) {
-			if (now.has(key)) continue;
-			console.debug(`announced: broadcast=${path} active=false lost=${lost}`);
+		for (const [key, was] of scoped ? [[only, prev.get(only)] as const] : prev) {
+			if (!was || now.has(key)) continue;
 			announced.append({ prefix: path, kind: lost ? "offline" : "end", route: was });
 		}
-		if (now.size > 0) reader.reported.set(path, now);
+		if (scoped) {
+			const next = now.get(only);
+			if (next) prev.set(only, next);
+			else prev.delete(only);
+		}
+		const reported = scoped ? prev : now;
+		if (reported.size > 0) reader.reported.set(path, reported);
 		else reader.reported.delete(path);
 	}
 
+	// How the claim filed as `row` is shown at `path`: that many segments more above it than
+	// where it is filed, so a claim exactly there still outranks it.
+	#presented(row: Filing & { key: bigint }, path: Path.Valid): WireRoute {
+		const by = BigInt(Path.parts(path).length - row.depth);
+		if (by === 0n) return row.route;
+		const live = this.#claim(row.key);
+		return this.#candidate(live, { ...live.claim, above: live.claim.above + by });
+	}
+
 	// Report the claims at `path` to every reader it shows under: at the path itself for a reader
-	// above it, and at the reader's own prefix for one below.
-	#touch(path: Path.Valid, lost: boolean) {
-		for (const reader of this.#readers) {
-			const at = presentedAt(reader, path);
-			if (at !== undefined) this.#refresh(reader, at, lost);
+	// above it, and at the reader's own prefix for one below. With `only`, the claim that changed
+	// carries that identity.
+	#touch(path: Path.Valid, lost: boolean, only?: Identity.Valid) {
+		this.#matching ??= overlapping(this.#scopes);
+		for (const scope of this.#matching(path)) {
+			for (const reader of scope.readers) {
+				const at = Path.hasPrefix(reader.prefix, path) ? path : reader.prefix;
+				this.#refresh(reader, at, lost, only);
+			}
 		}
+	}
+
+	#requested(path: Path.Valid): boolean {
+		for (const prefix of coveringPrefixes(path)) if (this.#active.has(prefix)) return true;
+		return false;
 	}
 
 	// ANNOUNCE_OK: the last edit takes effect on the peer's stream. Both ends drop every claim
 	// within a prefix it removed, and the peer tells again what an added prefix covers.
 	#ok() {
 		const editing = this.#editing;
-		if (!editing) throw new ProtocolViolation("ANNOUNCE_OK with no ANNOUNCE_REQUEST unanswered");
+		if (editing?.kind !== "sent") throw new ProtocolViolation("ANNOUNCE_OK with no ANNOUNCE_REQUEST unanswered");
 		this.#editing = undefined;
 		const removed: Path.Valid[] = [];
 		for (const id of editing.remove) {
 			const asked = this.#asked.get(id);
-			if (asked) removed.push(asked.path);
+			if (asked) {
+				this.#ready.delete(asked.path);
+				this.#active.delete(asked.path);
+				removed.push(asked.path);
+			}
 			this.#asked.delete(id);
+			this.#askedRegions = undefined;
 		}
 		// Whether a prefix in effect before the edit survives it: the peer's claims within one stay.
-		const survives = [...this.#asked.values()].some((asked) => asked.live);
+		const survives = this.#active.size > 0;
 		for (const id of editing.add) {
 			const asked = this.#asked.get(id);
 			if (!asked) throw new Error("an added prefix");
-			asked.live = true;
+			asked.state = "live";
+			this.#active.add(asked.path);
 		}
 		if (removed.length > 0) {
 			for (const [id, live] of [...this.#claims]) {
@@ -531,9 +638,9 @@ export class Routed {
 				if (within) this.#end(id, true);
 			}
 		}
+		this.#widening.acknowledge(editing.epoch);
 		// What the readers want may have moved while the peer answered.
-		this.#ask();
-		this.#release();
+		this.#send();
 	}
 
 	/**
@@ -542,22 +649,32 @@ export class Routed {
 	 */
 	async receive(msg: AnnounceBroadcast): Promise<void> {
 		if (this.#closing || this.#finished) return;
+		this.#drain();
 		switch (msg.status) {
 			case "ok":
 				this.#ok();
 				break;
 			case "synced": {
 				const asked = this.#asked.get(msg.prefix);
-				if (!asked?.live) throw new ProtocolViolation(`SYNCED for unknown Prefix ID ${msg.prefix}`);
-				if (asked.synced) throw new ProtocolViolation(`duplicate SYNCED for Prefix ID ${msg.prefix}`);
-				asked.synced = true;
-				this.#release();
+				if (!asked || asked.state === "pending")
+					throw new ProtocolViolation(`SYNCED for unknown Prefix ID ${msg.prefix}`);
+				if (asked.state === "synced")
+					throw new ProtocolViolation(`duplicate SYNCED for Prefix ID ${msg.prefix}`);
+				asked.state = "synced";
+				if (this.#editing?.kind === "sent" && this.#editing.remove.has(msg.prefix)) break;
+				this.#ready.set(asked.path, asked.hidden);
+				console.debug(`announced: synced prefixId=${msg.prefix} sessionClaims=${this.#claims.size}`);
+				// A grant may have changed before its signal callback ran.
+				this.#ask(false);
+				this.#matching ??= overlapping(this.#scopes);
+				this.#release(this.#matching(asked.path));
 				break;
 			}
 			case "request":
 				// The peer's own request is answered by the publisher half.
 				break;
 			case "start": {
+				if (!this.#active.size) throw new ProtocolViolation("claim without an acknowledged prefix");
 				// Every claim, and every change to one, arrives after the first start.
 				this.#cost ??= await this.#session.cost();
 				if (this.#closing || this.#finished) return;
@@ -565,9 +682,11 @@ export class Routed {
 				const path = this.#history.start(msg);
 				const id = this.#history.next - 1n;
 				if (path === undefined) console.warn(`refusing a claim: claim=${id} reason=path`);
-				else checkAbove(path, msg.claim.above);
-				for (const other of path === undefined ? [] : (this.#byPath.get(path) ?? [])) {
-					if (this.#claim(other).identity === msg.identity)
+				else {
+					checkAbove(path, msg.claim.above);
+					if (!this.#requested(path))
+						throw new ProtocolViolation(`claim outside requested prefixes: ${path}`);
+					if (this.#identities.get(path)?.has(msg.identity))
 						throw new ProtocolViolation(`${path} claimed twice for one identity`);
 				}
 				const live: Live = {
@@ -587,6 +706,11 @@ export class Routed {
 				} catch (err) {
 					this.#claims.delete(id);
 					throw err;
+				}
+				if (path !== undefined) {
+					const identities = this.#identities.get(path) ?? new Set<Identity.Valid>();
+					identities.add(msg.identity);
+					this.#identities.set(path, identities);
 				}
 				live.taken = !msg.claim.unavailable;
 				this.#serve(id, live, false, false, false);
@@ -633,15 +757,41 @@ function presentedAt(reader: Reader, path: Path.Valid): Path.Valid | undefined {
 	return Path.hasPrefix(path, reader.prefix) ? reader.prefix : undefined;
 }
 
-// The prefixes holding what the grant `next` shows that `before` did not: each of its prefixes
-// `before` does not cover, less any too long for a path, which covers nothing a peer could name.
-// Empty for a narrowing. Mirrors rs/moq-net's `Permit::beyond`.
-function gained(before: Path.Prefixes | undefined, next: Path.Prefixes | undefined): Path.Valid[] {
-	if (!before) return [];
-	if (!next) return [Path.empty()];
-	return next
-		.toArray()
-		.filter((prefix) => !before.matches(prefix.text))
-		.map((prefix) => prefix.text as Path.Valid)
-		.filter((region) => Path.check(region) === undefined);
+/** A set of paths, indexed for whether a path lies at, above, or beneath one, without a scan of them. */
+class Regions {
+	#epochs = new Map<Path.Valid, number>();
+	#below = new Map<Path.Valid, number>();
+
+	constructor(paths: Path.Valid[] = []) {
+		for (const path of paths) this.add(path, 0);
+	}
+
+	add(path: Path.Valid, epoch: number) {
+		if (!this.#epochs.has(path)) {
+			for (const head of coveringPrefixes(path)) this.#below.set(head, (this.#below.get(head) ?? 0) + 1);
+		}
+		this.#epochs.set(path, epoch);
+	}
+
+	delete(path: Path.Valid): number | undefined {
+		const epoch = this.#epochs.get(path);
+		if (epoch === undefined) return;
+		this.#epochs.delete(path);
+		for (const head of coveringPrefixes(path)) {
+			const count = this.#below.get(head);
+			if (count && count > 1) this.#below.set(head, count - 1);
+			else this.#below.delete(head);
+		}
+		return epoch;
+	}
+
+	acknowledge(through: number) {
+		for (const [path, epoch] of this.#epochs) if (epoch <= through) this.delete(path);
+	}
+
+	touches(path: Path.Valid): boolean {
+		if (this.#below.has(path)) return true;
+		for (const head of coveringPrefixes(path)) if (this.#epochs.has(head)) return true;
+		return false;
+	}
 }

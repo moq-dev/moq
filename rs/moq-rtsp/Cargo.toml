@@ -13,6 +13,8 @@ keywords = ["rtsp", "moq", "media", "live", "camera"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
+# Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
+_fuzz = ["test-support"]
 # A scripted RTSP server for downstream integration tests, such as `moq-cli`'s.
 test-support = ["dep:base64", "dep:tokio", "tokio/io-util", "tokio/macros", "tokio/net", "tokio/rt", "tokio/sync"]
 
@@ -44,6 +46,11 @@ moq-mux = { path = "../moq-mux", features = ["async"] }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[example]]
+name = "fuzz-seeds"
+path = "examples/fuzz-seeds.rs"
+required-features = ["_fuzz"]
 
 [lints]
 workspace = true

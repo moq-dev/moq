@@ -146,6 +146,10 @@ pub struct Sink {
 	/// Keeps the driver thread running while this sink is alive, so dropping the
 	/// [`Engine`](super::Engine) that made it doesn't cut playback short.
 	engine: Arc<super::Handle>,
+	/// The stretch a [`playout`](crate::playout) opened it with, which each
+	/// [`playout::Sink::due`](crate::playout::Sink::due) applies.
+	pub(crate) stretch: Duration,
+	pub(crate) opening_latency: Duration,
 }
 
 impl Sink {
@@ -187,6 +191,10 @@ impl Sink {
 	/// The returned [`Write`] counts input sample frames accepted and dropped;
 	/// dropped live audio should be observed for telemetry, not retried.
 	pub fn write(&mut self, samples: &[u8]) -> Result<Write, Error> {
+		self.write_pcm(samples, false)
+	}
+
+	pub(crate) fn write_pcm(&mut self, samples: &[u8], hole: bool) -> Result<Write, Error> {
 		let channels = self.input.layout.channels();
 		let pcm = self.input.format.as_interleaved_f32(samples, channels)?;
 		let requested_sample_frames = pcm.len() / channels as usize;
@@ -201,17 +209,12 @@ impl Sink {
 			None => pcm.as_ref(),
 		};
 
-		let accepted_sample_frames = match channel.prod.push(pcm) {
-			// NotReady means the device has not read yet, so these samples are
-			// dropped rather than queued to play late.
+		let accepted_sample_frames = match channel.prod.push_pcm(pcm, hole) {
 			Push::Ok => {
 				self.overflowing = false;
 				requested_sample_frames
 			}
-			Push::NotReady => {
-				self.overflowing = false;
-				0
-			}
+			Push::NotReady => unreachable!("device channels start with pre-roll"),
 			Push::Overflow { accepted } => {
 				// Once per spell, not once per write: a writer that stays ahead
 				// of the device would otherwise warn every frame for as long as
@@ -286,7 +289,7 @@ impl Sink {
 	/// with the clock [`due`](Self::due) anchors it to.
 	///
 	/// Must be non-zero, at most [`moq_mux::container::DELAY_MAX`], and fit in the current
-	/// ring. Each device open or rebuild allocates the then-current target plus
+	/// ring. Each device open or rebuild allocates the opening target plus
 	/// three seconds, less a 30 ms processing window reserved as headroom.
 	/// Does not resize or reset the device.
 	pub fn set_latency(&mut self, latency: Duration) -> Result<(), Error> {
@@ -477,7 +480,8 @@ impl Registration {
 
 	/// Hand the consumer to a running mixer, if it hasn't been already.
 	pub(super) fn attach(&mut self, mixer: &SyncSender<mixer::Command>) {
-		let Some(cons) = self.pending.take() else { return };
+		let Some(mut cons) = self.pending.take() else { return };
+		cons.smooth();
 
 		let command = mixer::Command::Add {
 			id: self.id,
@@ -502,8 +506,8 @@ impl Registration {
 		let mut current = self.channel.lock().unwrap();
 		let mut input = self.input.clone();
 		input.latency = current.prod.latency();
-		let (mut channel, cons) = channel(&input, rate, bus);
-		channel.prod.carry(&current.prod);
+		let (mut channel, mut cons) = channel(&input, rate, bus, self.input.latency);
+		channel.prod.carry(&current.prod, &mut cons);
 		*current = channel;
 		self.pending = Some(Box::new(cons));
 	}
@@ -522,7 +526,7 @@ pub(super) fn new(
 ) -> Result<(Sink, Registration), Error> {
 	input.validate()?;
 
-	let (channel, cons) = self::channel(&input, rate, bus);
+	let (channel, cons) = self::channel(&input, rate, bus, input.latency);
 	let channel = Arc::new(Mutex::new(channel));
 	let gain = Arc::new(Gain::new());
 
@@ -532,12 +536,14 @@ pub(super) fn new(
 		completion: completion.clone(),
 		drained,
 		id,
+		opening_latency: input.latency,
 		input,
 		channel: channel.clone(),
 		control: Control { gain: gain.clone() },
 		overflowing: false,
 		shared,
 		engine,
+		stretch: Duration::ZERO,
 	};
 
 	let registration = Registration {
@@ -555,21 +561,24 @@ pub(super) fn new(
 
 /// The ring buffer between a writer and the audio thread, remixing the caller's
 /// layout to the device's and resampling its rate to the device's.
-fn channel(input: &Input, rate: u32, bus: Layout) -> (Channel, ring::Consumer) {
+fn channel(input: &Input, rate: u32, bus: Layout, opening: Duration) -> (Channel, ring::Consumer) {
 	let remix =
 		(input.layout != bus).then(|| Remix::new(input.layout, bus).expect("sink and bus layouts name their speakers"));
 
-	let (prod, cons) = ring::channel(
+	let (mut prod, mut cons) = ring::channel(
 		bus.channels() as usize,
 		input.sample_rate,
 		rate,
 		ring::Config {
 			latency: input.latency,
-			capacity: input.latency + HEADROOM,
+			capacity: opening + HEADROOM,
 			correction: ring::Correction::Stretch,
 			comfort: true,
 		},
 	);
+	// The first callback can play from the bounded ring immediately.
+	prod.tag_device(&mut cons);
+	cons.start();
 	(Channel { prod, remix }, cons)
 }
 
@@ -586,7 +595,7 @@ mod tests {
 				layout: Layout::SevenPointOne,
 				..Default::default()
 			};
-			let (_, stats) = crate::allocation::measure(|| channel(&input, 48_000, Layout::Stereo));
+			let (_, stats) = crate::allocation::measure(|| channel(&input, 48_000, Layout::Stereo, input.latency));
 			let baseline = *baseline.get_or_insert(stats.bytes);
 			assert!(
 				stats.bytes <= baseline,
@@ -628,14 +637,24 @@ mod tests {
 		let mut drain = sink.finish();
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 		assert!(Pin::new(&mut drain).poll(&mut cx).is_pending());
-		let mut heard = 0;
-		while heard < 123 * 2 {
+		// Five 10 ms periods of prime, then a clip shorter than the gain ramp.
+		for _ in 0..5 {
 			mixer.fill(&mut out, Duration::from_millis(100), crate::ring::host());
-			heard += out.iter().filter(|s| **s == 0.25).count();
+			assert!(out.iter().all(|&sample| sample == 0.));
 			registration.complete();
 			assert!(Pin::new(&mut drain).poll(&mut cx).is_pending());
 		}
-		assert_eq!(heard, 123 * 2);
+		mixer.fill(&mut out, Duration::from_millis(100), crate::ring::host());
+		let left: Vec<_> = out.iter().step_by(2).copied().collect();
+		assert!(left[0] > 0.);
+		assert!(left[..123].windows(2).all(|pair| pair[0] < pair[1]));
+		// The outgoing fade continues the slope of the interrupted attack.
+		assert!(left[123] > left[122]);
+		assert_eq!(
+			left.iter().rposition(|&x| x != 0.),
+			Some(123 + ring::fade::length(48_000) - 2)
+		);
+		assert_eq!(left[123 + ring::fade::length(48_000) - 1], 0.);
 		// Another staging chunk in the same callback does not finish the drain.
 		mixer.fill(&mut out, Duration::from_millis(100), crate::ring::host());
 		registration.complete();
@@ -775,7 +794,8 @@ mod tests {
 			assert!(out.iter().all(|s| s.abs() <= quiet * 3f32.sqrt() * 1.0001 && *s != 0.0));
 			until += out.len() / 2;
 		}
-		assert_eq!(until, 48_000 * 40 / 1000);
+		assert_eq!(until, 48_000 * 40 / 1000 + ring::fade::length(48_000) - 1);
+		assert!(out[0].abs() < 0.001 && out[2] > out[0]);
 		for _ in 0..10 {
 			let _ = sink.write(&pcm(0.5, 480)).unwrap();
 			mixer.fill(&mut out, Duration::ZERO, crate::ring::host());
@@ -835,17 +855,17 @@ mod tests {
 		let mut drain = sink.finish();
 		let mut cx = Context::from_waker(std::task::Waker::noop());
 
-		// Count frames past half amplitude, where the resampled edges cross, so
-		// the count is the tone's duration at the device rate.
+		// The nonzero output spans the input plus the causal fade, whose
+		// final sample reaches zero.
 		let mut heard = 0;
 		for period in 1..100 {
 			let now = Duration::from_millis(10 * period);
 			mixer.fill(&mut out, now, crate::ring::host());
 			mixer.complete(now);
 			registration.complete();
-			heard += out.iter().step_by(2).filter(|left| **left > 0.125).count();
+			heard += out.iter().step_by(2).filter(|left| **left != 0.).count();
 			if Pin::new(&mut drain).poll(&mut cx).is_ready() {
-				return heard;
+				return heard - (ring::fade::length(48_000) - 1);
 			}
 		}
 		panic!("the drain never completed, after {heard} frames");
@@ -901,20 +921,17 @@ mod tests {
 	}
 
 	#[test]
-	fn reports_output_not_ready_as_dropped() {
+	fn accepts_bounded_preroll_before_the_first_callback() {
 		let input = Input {
 			format: Format::S16,
 			..Default::default()
 		};
-		let (mut sink, _cons) = sink(input, 48_000);
-
-		assert_eq!(
-			sink.write(&s16(10, 2)).unwrap(),
-			Write {
-				accepted_sample_frames: 0,
-				dropped_sample_frames: 10,
-			}
-		);
+		let (mut sink, mut cons) = sink(input, 48_000);
+		let pcm = 16384_i16.to_le_bytes().repeat(2 * 960);
+		assert_eq!(sink.write(&pcm).unwrap().accepted_sample_frames, 960);
+		let mut out = vec![0.0; (2400 + 960) * 2];
+		cons.read(&mut out);
+		assert!(out[2400 * 2..].iter().all(|sample| *sample == 0.5));
 	}
 
 	#[test]
@@ -1036,9 +1053,11 @@ mod tests {
 			assert!(sink.set_latency(latency).is_err());
 			assert_eq!(sink.input().latency, LATENCY);
 		}
+		let room = crate::playout::Sink::room(&sink);
 		let latency = Duration::from_millis(120);
 		sink.set_latency(latency).unwrap();
 		assert_eq!(sink.input().latency, latency);
+		assert_eq!(crate::playout::Sink::room(&sink), room);
 		registration.rebuild(44_100, Layout::Mono);
 		assert_eq!(sink.channel.lock().unwrap().prod.latency(), latency);
 		assert!(registration.pending.as_ref().unwrap().available() == 0);

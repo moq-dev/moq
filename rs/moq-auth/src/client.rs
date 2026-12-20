@@ -9,6 +9,9 @@ use url::Url;
 use crate::lease::{self, Due, DueTimers, Reason};
 use crate::{Bytes, Error, Event, Grant, Refusal, Request, Token};
 
+mod trace;
+pub use trace::TraceContext;
+
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -38,9 +41,11 @@ impl<T> Clone for Client<T> {
 }
 
 /// Sends the client's authorization requests as JSON over HTTP.
+#[derive(Clone)]
 pub struct Http {
 	http: reqwest::Client,
 	url: Url,
+	trace: Option<trace::Trace>,
 }
 
 impl Client<Http> {
@@ -54,8 +59,12 @@ impl Client<Http> {
 		// No client-wide timeout: `connect` runs under its caller's deadline, and the
 		// requests that run after the handshake are bounded one by one. Every request carries
 		// a credential in its body, which a followed 307 or 308 would resend to wherever it
-		// points, so a redirect is refused rather than followed.
-		let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+		// points, so a redirect is refused rather than followed. Nor does a request take a detour
+		// through `HTTP_PROXY` and friends: the auth server is configured explicitly, and a
+		// proxy would see the credential in plaintext on `http://` and could answer for the server.
+		let builder = reqwest::Client::builder()
+			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none());
 
 		let (builder, url) = match url.scheme() {
 			"http" => {
@@ -89,7 +98,20 @@ impl Client<Http> {
 		Ok(Self::with_transport(Http {
 			http: builder.use_preconfigured_tls(tls).build()?,
 			url,
+			trace: None,
 		}))
+	}
+
+	/// Set the W3C trace headers for subsequent leases on this client clone.
+	///
+	/// Each header is limited to 512 bytes. A missing, invalid or repeated
+	/// `traceparent` clears both. Invalid `tracestate` is dropped independently. The headers
+	/// accompany each POST for the lease, outside the authorization JSON.
+	pub fn set_trace_context(&mut self, context: Option<TraceContext>) {
+		let trace = context.map(trace::Trace::from_context);
+		if trace.is_some() || self.transport.trace.is_some() {
+			Arc::make_mut(&mut self.transport).trace = trace;
+		}
 	}
 }
 
@@ -150,10 +172,31 @@ struct Connection {
 
 #[derive(Default)]
 struct Lifecycle {
-	ended: Option<(Reason, Bytes, Instant)>,
+	ended: Option<Ended>,
 	pending: usize,
 	/// The owner's driver stopped, so its `end` was posted or never will be.
 	reported: bool,
+}
+
+/// How a credential, or the connection, ended: what its `end` reports.
+#[derive(Clone)]
+struct Ended {
+	reason: Reason,
+	bytes: Bytes,
+	at: Instant,
+	/// The detail of the refusal that ended it [`Reason::Forbidden`].
+	detail: Option<crate::refusal::Detail>,
+}
+
+impl Ended {
+	fn new(reason: Reason, bytes: Bytes, detail: Option<crate::refusal::Detail>) -> Self {
+		Self {
+			detail: detail.filter(|_| reason == Reason::Forbidden),
+			reason,
+			bytes,
+			at: Instant::now(),
+		}
+	}
 }
 
 /// End must follow every request an attached credential has in flight for this
@@ -239,12 +282,12 @@ impl Context {
 		}
 	}
 
-	pub(crate) fn close(&self, reason: Reason, bytes: Bytes) {
+	pub(crate) fn close(&self, reason: Reason, bytes: Bytes, detail: Option<crate::refusal::Detail>) {
 		if self.owner {
 			self.lifecycle()
 				.lock()
 				.ended
-				.get_or_insert((reason, bytes, Instant::now()));
+				.get_or_insert_with(|| Ended::new(reason, bytes, detail));
 		}
 	}
 
@@ -271,12 +314,19 @@ impl Context {
 					std::task::Poll::Pending
 				}
 			}));
-			std::task::Poll::Ready(lifecycle.ended.as_ref().expect("waited for connection end").0.clone())
+			std::task::Poll::Ready(
+				lifecycle
+					.ended
+					.as_ref()
+					.expect("waited for connection end")
+					.reason
+					.clone(),
+			)
 		})
 		.await
 	}
 
-	async fn end(&self) -> (Reason, Bytes, Instant) {
+	async fn end(&self) -> Ended {
 		kio::wait(|waiter| {
 			let lifecycle = std::task::ready!(self.lifecycle().poll(waiter, |ended| {
 				if ended.ended.is_some() && ended.pending == 0 {
@@ -326,26 +376,30 @@ pub trait Server: Send + Sync + 'static {
 	fn end(&self, request: &Request) -> impl Future<Output = crate::Result<()>> + Send;
 }
 
+impl Http {
+	fn post(&self, request: &Request) -> reqwest::RequestBuilder {
+		let mut post = self.http.post(self.url.clone()).json(request);
+		if let Some(trace) = &self.trace {
+			post = post.header("traceparent", &trace.parent);
+			if let Some(state) = &trace.state {
+				post = post.header("tracestate", state);
+			}
+		}
+		post
+	}
+}
+
 impl Server for Http {
 	/// A 2xx carries the grant, a 401 or 403 refuses, and everything else, a redirect
 	/// included, is an outage the caller decides about. A JSON refusal carries its reason and
-	/// verified attribution; legacy bodies refuse without attribution.
+	/// verified attribution; other bodies refuse without attribution, as `forbidden` on a 403
+	/// and `refused` on a 401.
 	async fn request(&self, request: &Request) -> Result<Grant, Failure> {
-		let response = self
-			.http
-			.post(self.url.clone())
-			.json(request)
-			.send()
-			.await
-			.map_err(http_unavailable)?;
+		let response = self.post(request).send().await.map_err(http_unavailable)?;
 		let status = response.status();
 		if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-			let refusal = reply(response)
-				.await
-				.ok()
-				.flatten()
-				.and_then(|body| serde_json::from_slice(&body).ok());
-			return Err(Failure::Refused(refusal.unwrap_or_default()));
+			let body = reply(response).await.ok().flatten().unwrap_or_default();
+			return Err(Failure::Refused(refused(status, &body)));
 		}
 		check(status)?;
 		// A reply over the bound is as unreadable as one that does not parse: asking again gets the same.
@@ -356,8 +410,29 @@ impl Server for Http {
 	}
 
 	async fn end(&self, request: &Request) -> crate::Result<()> {
-		let response = self.http.post(self.url.clone()).json(request).send().await?;
+		let response = self.post(request).send().await?;
 		check(response.status()).map_err(Into::into)
+	}
+}
+
+/// Read a 401 or 403 body: the whole refusal, else its reason alone when its attribution
+/// does not parse, else the status, where a 403 knows the caller and a 401 does not.
+fn refused(status: reqwest::StatusCode, body: &[u8]) -> Refusal {
+	#[derive(serde::Deserialize)]
+	struct Reasoned {
+		reason: crate::refusal::Reason,
+	}
+	if let Ok(refusal) = serde_json::from_slice(body) {
+		return refusal;
+	}
+	let reason = match serde_json::from_slice::<Reasoned>(body) {
+		Ok(reasoned) => reasoned.reason,
+		Err(_) if status == reqwest::StatusCode::FORBIDDEN => crate::refusal::Reason::Forbidden,
+		Err(_) => crate::refusal::Reason::Refused,
+	};
+	Refusal {
+		reason,
+		..Default::default()
 	}
 }
 
@@ -441,8 +516,11 @@ async fn ask<S: Server>(server: &S, request: &Request) -> crate::Result<Grant> {
 		}
 	})?;
 	grant.validate().map_err(|err| match err {
-		// An empty grant is a refusal, not a malformed answer.
-		Error::UselessGrant => Error::Refused(Default::default()),
+		// An empty grant is a refusal, not a malformed answer: the credential reaches nothing.
+		Error::UselessGrant => Error::Refused(Refusal {
+			reason: crate::refusal::Reason::Forbidden,
+			..Default::default()
+		}),
 		other => other,
 	})?;
 	Ok(grant)
@@ -484,14 +562,15 @@ struct Driver<S> {
 impl<S: Server> Driver<S> {
 	async fn run(mut self) {
 		self.drive().await;
-		let (reason, bytes, ended) = self.context.end().await;
+		let ended = self.context.end().await;
 
 		let mut request = self.request.clone();
+		request.detail = ended.detail;
 		request.event = Event::End {
 			auth: self.context.auth(),
-			reason,
-			duration: ended.saturating_duration_since(self.started),
-			bytes,
+			reason: ended.reason,
+			duration: ended.at.saturating_duration_since(self.started),
+			bytes: ended.bytes,
 		};
 		// The session is already gone; nothing to do with a failure but say so.
 		if let Err(err) = bounded(self.server.end(&request)).await {
@@ -499,8 +578,8 @@ impl<S: Server> Driver<S> {
 		}
 	}
 
-	/// Re-check until the lease ends, returning why it did and the totals the session reported.
-	async fn drive(&mut self) -> (Reason, Bytes) {
+	/// Re-check until the lease ends.
+	async fn drive(&mut self) {
 		let producer = self
 			.producer
 			.take()
@@ -531,13 +610,7 @@ impl<S: Server> Driver<S> {
 					inflight = None;
 					match result {
 						Ok(fresh) => producer.update(fresh),
-						Err(Error::Refused(refusal)) => {
-							let reason = match refusal.reason {
-								crate::refusal::Reason::Expired => Reason::Expired,
-								_ => Reason::Refused,
-							};
-							break producer.finish(reason, Bytes::default());
-						},
+						Err(Error::Refused(refusal)) => break producer.finish_refused(refusal),
 						Err(err) if err.is_final_grant() => {
 							break producer.finish(Reason::Invalid, Bytes::default());
 						},
@@ -561,14 +634,13 @@ impl<S: Server> Driver<S> {
 				.lifecycle()
 				.lock()
 				.ended
-				.get_or_insert((ended.0.clone(), ended.1, Instant::now()));
+				.get_or_insert_with(|| Ended::new(ended.0, ended.1, producer.detail()));
 		}
 		// Land an in-flight Revalidate before releasing the connection's End, so
 		// End is the last request for this id however the lease ended.
 		if let Some(request) = inflight {
 			let _ = request.await;
 		}
-		ended
 	}
 
 	fn post_revalidate(&self) -> Pin<Box<dyn Future<Output = crate::Result<Grant>> + Send>> {
@@ -853,16 +925,17 @@ mod tests {
 		let reported = attached.reported();
 		drop(attached);
 		reported.await;
-		let events = log.0.read();
-		assert!(matches!(events.last().unwrap().event, Event::End { .. }));
-		let attachment = events[1].event.auth().expect("attachment identity");
-		assert_eq!(events[2].event.auth(), Some(attachment));
-		// The attachment speaks for the connection: its request, with the new token.
-		let mut expected = events[0].clone();
-		expected.token = Some(replacement());
-		expected.event = events[1].event.clone();
-		assert_eq!(events[1], expected);
-		drop(events);
+		{
+			let events = log.0.read();
+			assert!(matches!(events.last().unwrap().event, Event::End { .. }));
+			let attachment = events[1].event.auth().expect("attachment identity");
+			assert_eq!(events[2].event.auth(), Some(attachment));
+			// The attachment speaks for the connection: its request, with the new token.
+			let mut expected = events[0].clone();
+			expected.token = Some(replacement());
+			expected.event = events[1].event.clone();
+			assert_eq!(events[1], expected);
+		}
 		owner.close("done", Bytes { sent: 7, received: 11 });
 		match log.end().await.event {
 			Event::End { reason, bytes, .. } => {
@@ -1140,7 +1213,14 @@ mod tests {
 			let server = server(Log::default(), move |_| ResponseTemplate::new(status)).await;
 			let err = client(&server).connect(request()).await.unwrap_err();
 			match status {
-				401 | 403 => assert!(matches!(err, Error::Refused(_)), "{status}: {err}"),
+				401 => assert!(
+					matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Refused),
+					"{status}: {err}"
+				),
+				403 => assert!(
+					matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Forbidden),
+					"{status}: {err}"
+				),
 				_ => assert!(matches!(err, Error::Unavailable(_)), "{status}: {err}"),
 			}
 		}
@@ -1160,7 +1240,10 @@ mod tests {
 		})
 		.await;
 		let err = client(&nothing).connect(request()).await.unwrap_err();
-		assert!(matches!(err, Error::Refused(_)), "{err}");
+		assert!(
+			matches!(&err, Error::Refused(r) if r.reason == crate::refusal::Reason::Forbidden),
+			"{err}"
+		);
 	}
 
 	/// A reply of exactly `MAX_REPLY` bytes admits; one byte more is an unreadable grant, or a
@@ -1196,19 +1279,24 @@ mod tests {
 		let Error::Refused(actual) = client(&refused).connect(request()).await.unwrap_err() else {
 			panic!("expected refusal")
 		};
-		assert_eq!(actual, crate::Refusal::default());
+		let forbidden = crate::Refusal {
+			reason: crate::refusal::Reason::Forbidden,
+			..Default::default()
+		};
+		assert_eq!(actual, forbidden);
 	}
 
 	#[tokio::test]
-	async fn typed_refusal_preserves_reason_root_and_tier() {
+	async fn typed_refusal_preserves_reason_root_tier_and_detail() {
 		use crate::refusal::Reason;
 		for reason in [Reason::Refused, Reason::Forbidden, Reason::Expired, Reason::Malformed] {
 			for root in [None, Some("tenant")] {
-				for tier in [None, Some("edge")] {
+				for (tier, detail) in [(None, None), (Some("edge"), Some("plan-limit"))] {
 					let expected = crate::Refusal {
 						reason,
 						root: root.map(str::to_owned),
 						tier: tier.map(str::to_owned),
+						detail: detail.map(|detail| crate::refusal::Detail::new(detail).unwrap()),
 					};
 					let body = expected.clone();
 					let server = server(Log::default(), move |_| ResponseTemplate::new(403).set_body_json(&body)).await;
@@ -1223,7 +1311,10 @@ mod tests {
 
 	#[tokio::test]
 	async fn legacy_and_future_refusals_are_bounded() {
-		for status in [401, 403] {
+		for (status, reason) in [
+			(401, crate::refusal::Reason::Refused),
+			(403, crate::refusal::Reason::Forbidden),
+		] {
 			let server = server(Log::default(), move |_| {
 				ResponseTemplate::new(status).set_body_string("legacy refusal")
 			})
@@ -1231,8 +1322,21 @@ mod tests {
 			let Error::Refused(actual) = client(&server).connect(request()).await.unwrap_err() else {
 				panic!("expected refusal")
 			};
-			assert_eq!(actual, crate::Refusal::default());
+			let expected = crate::Refusal {
+				reason,
+				..Default::default()
+			};
+			assert_eq!(actual, expected, "{status}");
 		}
+		// Attribution that does not parse drops, keeping the explicit reason over the status.
+		let unattributed = server(Log::default(), |_| {
+			ResponseTemplate::new(403).set_body_json(serde_json::json!({"reason":"refused","tier":"a\"b"}))
+		})
+		.await;
+		let Error::Refused(actual) = client(&unattributed).connect(request()).await.unwrap_err() else {
+			panic!("expected refusal")
+		};
+		assert_eq!(actual, crate::Refusal::default());
 		let server = server(Log::default(), |_| {
 			ResponseTemplate::new(403)
 				.set_body_json(serde_json::json!({"reason":"future","root":"tenant","tier":"edge"}))
@@ -1267,13 +1371,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn http_error_redacts_url() {
-		// A freed port refuses the connection, so reqwest fails with the dialed URL attached.
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-		let address = listener.local_addr().expect("local address");
-		drop(listener);
+		// A bound, unlistening socket keeps the port reserved while refusing dials with ECONNREFUSED,
+		// so reqwest fails with the dialed URL attached without racing parallel tests.
+		let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+		socket.bind("127.0.0.1:0".parse().expect("address")).expect("bind");
+		let address = socket.local_addr().expect("local address");
 
 		let url = format!("http://user:pass@{address}/?jwt=secret").parse().unwrap();
 		let err = Client::new(url, None).unwrap().connect(request()).await.unwrap_err();
+		drop(socket);
 
 		assert!(matches!(err, Error::Unavailable(_)), "unexpected error: {err}");
 		let printed = format!("{err} {err:?}");
@@ -1354,13 +1460,23 @@ mod tests {
 		));
 	}
 
-	/// A 401 or 403 is the same refusal (`refusals_and_outages_refuse_at_connect` maps
-	/// them), and an empty grant is a no too.
+	/// A refusal ends the lease with its reason, and an empty grant is forbidden: the
+	/// credential still verifies but reaches nothing.
 	#[tokio::test(start_paused = true)]
 	async fn a_refusal_on_recheck_revokes() {
-		let refusals: [fn() -> Result<Grant, Failure>; 2] =
-			[|| Err(Failure::Refused(Default::default())), || Ok(Grant::default())];
-		for refuse in refusals {
+		type Answer = fn() -> Result<Grant, Failure>;
+		let forbidden = || {
+			Err(Failure::Refused(Refusal {
+				reason: crate::refusal::Reason::Forbidden,
+				..Default::default()
+			}))
+		};
+		let refusals: [(Answer, Reason); 3] = [
+			(|| Err(Failure::Refused(Default::default())), Reason::Refused),
+			(forbidden, Reason::Forbidden),
+			(|| Ok(Grant::default()), Reason::Forbidden),
+		];
+		for (refuse, expected) in refusals {
 			let script = Script::new(Log::default(), move |request| {
 				Some(match request.event {
 					Event::Connect | Event::Attach { .. } => {
@@ -1374,8 +1490,65 @@ mod tests {
 			let reason = kio::clock::timeout(Duration::from_secs(3), consumer.closed())
 				.await
 				.expect("revoked within the cadence");
-			assert_eq!(reason, Reason::Refused);
+			assert_eq!(reason, expected);
 		}
+	}
+
+	/// A forbidding re-check's detail reaches the session and the `end` report; another
+	/// reason's never does.
+	#[tokio::test(start_paused = true)]
+	async fn a_forbidding_recheck_carries_its_detail_to_the_end() {
+		let detail = crate::refusal::Detail::new("plan-limit").unwrap();
+		for (reason, expected) in [
+			(crate::refusal::Reason::Forbidden, Some(detail.clone())),
+			(crate::refusal::Reason::Refused, None),
+		] {
+			let refusal = Refusal {
+				reason,
+				detail: Some(detail.clone()),
+				..Default::default()
+			};
+			let log = Log::default();
+			let script = Script::new(log.clone(), move |request| {
+				Some(match request.event {
+					Event::Connect | Event::Attach { .. } => {
+						Ok(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1))))
+					}
+					_ => Err(Failure::Refused(refusal.clone())),
+				})
+			});
+			let consumer = script.connect().await.unwrap();
+			let ended = consumer.closed().await;
+			assert_eq!(consumer.detail(), expected, "{reason}");
+			consumer.close(ended, Bytes::default());
+			assert_eq!(log.end().await.detail, expected, "{reason}");
+		}
+	}
+
+	/// A session forbidden by another of its credentials reports that verdict's detail,
+	/// not the lease's own.
+	#[tokio::test(start_paused = true)]
+	async fn forbid_reports_the_named_detail() {
+		let detail = crate::refusal::Detail::new("plan-limit").unwrap();
+		let log = Log::default();
+		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
+		let consumer = script.connect().await.unwrap();
+		assert_eq!(
+			consumer.forbid(Some(detail.clone()), Bytes::default()),
+			Reason::Forbidden
+		);
+		let end = log.end().await;
+		assert!(
+			matches!(
+				end.event,
+				Event::End {
+					reason: Reason::Forbidden,
+					..
+				}
+			),
+			"{end:?}"
+		);
+		assert_eq!(end.detail, Some(detail));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1565,6 +1738,8 @@ mod tests {
 	/// so this covers a nudge during backoff too.
 	#[tokio::test]
 	async fn a_nudge_while_idle_posts_at_once() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		let log = Log::default();
 		let server = server(log.clone(), |_| {
 			ResponseTemplate::new(200)
@@ -1585,6 +1760,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_nudge_during_inflight_posts_once_more_when_the_reply_lands() {
+		// A real HTTP server, so this runs on the wall clock.
+		kio::clock::host_time();
 		let log = Log::default();
 		let server = server(log.clone(), |request| match request.event {
 			Event::Connect | Event::Attach { .. } => ResponseTemplate::new(200)

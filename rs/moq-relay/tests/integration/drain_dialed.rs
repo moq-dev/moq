@@ -39,10 +39,9 @@ impl Node {
 		config.listen.tls.generate = vec!["localhost".into()];
 		config.drain_timeout = Some(drain.into());
 		// Counted, but published only once.
-		config.stats.enabled = true;
+		config.stats.mode = Some(moq_relay::stats::Mode::Full);
 		config.stats.node = Some(name.into());
 		config.stats.interval = Some(Duration::from_secs(3600).into());
-		config.connect.bind = Some("127.0.0.1:0".parse().unwrap());
 		config.connect.tls.insecure = Some(true);
 		config.connect.websocket.enabled = Some(false);
 		// Only lite-07 carries the route layer, which a relay offers only when asked.

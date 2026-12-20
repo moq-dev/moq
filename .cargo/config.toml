@@ -10,8 +10,7 @@ moq = "run --bin moq --"
 # it. Append a profile, `--target`, or `--lib`, never features. A cdylib's file
 # name carries no feature hash, so a build with other features replaces
 # `libmoq_ffi.so` under everyone reading it; such a build takes a target
-# directory of its own (`target/ffi-testing`, shared by py and dart for their
-# `testing` builds).
+# directory of its own (`target/ffi-testing`, for py's `testing` build).
 # Aliases resolve from the working directory, so run it inside the checkout.
 build-ffi = "build --locked --package moq-ffi --features openh264"
 
@@ -28,3 +27,9 @@ CXXSTDLIB_x86_64_linux_android = "c++_static"
 
 [target.'cfg(target_os = "android")']
 rustflags = ["-C", "link-arg=-lc++abi", "-C", "link-arg=-Wl,--no-undefined"]
+
+# No linker is configured on purpose: rustc already links
+# x86_64-unknown-linux-gnu with its bundled rust-lld (other targets keep cc's).
+# mold measured 0.2-0.65 s faster per link (moq-relay, libmoq_ffi.so), under 3%
+# of a warm moq-net edit-to-link, while any rustflags change here re-keys every
+# mbx compilation and needs mold on every host.

@@ -201,6 +201,28 @@ fn expiring(expiry: Duration) -> cache::Pool {
 	cache::Pool::new(cache::Config::default().with_expiry(expiry))
 }
 
+/// Only the publisher has seen this history when the readers join after expiry.
+#[kio::test]
+async fn publisher_skip_boundary_reaches_late_readers() {
+	let pool = expiring(Duration::from_secs(1));
+	let chain = Chain::new([LITE07, LITE07], [pool, forever(), forever()]).await;
+	write(&chain.source, 0);
+	write(&chain.source, 3);
+	kio::clock::sleep(Duration::from_secs(3)).await;
+	let history = reading(None, [support::keys(0..4)]);
+	let direct = chain.source.subscribe(history.clone());
+	let relayed = chain.subscribe(history).await;
+	for mut reader in [direct.ordered(), relayed.ordered()] {
+		let Some(track::Item::Gap { range, error, .. }) = reader.next_item().await.unwrap() else {
+			panic!("the evicted group is missing");
+		};
+		assert_eq!(range, 0..1);
+		assert!(matches!(error, moq_net::Error::Stream(moq_net::StreamError::NotFound)));
+		assert_eq!(reader.next_group().await.unwrap().unwrap().start, 3);
+		assert_eq!(reader.next_skip().await, Some(1..3));
+	}
+}
+
 /// A group a relay evicted while its publisher still holds it is never reported dropped: a
 /// new reader, a reader that widens its budget, and a reader still owed it each fill it by
 /// range from the publisher.
@@ -573,9 +595,9 @@ async fn a_run_dropped_before_the_first_group_settles_a_later_range() {
 async fn relay_pool_pressure_folds_every_reported_run() {
 	/// The relay's readers each record this many disjoint dropped runs.
 	const RUNS: u64 = 200;
-	/// The groups that land on the relay at once once its pool shrinks: enough to leave the
-	/// records a debt, few enough that each reader keeps up, since a group evicted before its
-	/// reader took it is a promise no fold settles, and one hold per reader refills it.
+	/// The groups that land on the relay one by one once its pool shrinks: enough to leave the
+	/// records a debt. A reader with a debt gives up a group evicted before it took it, so each
+	/// reader takes each group as it lands.
 	const BURST: u64 = 100;
 	// Wider than every group written, one per second, so only the wall clock makes one stale.
 	let budget = Duration::from_secs(4 * RUNS);
@@ -602,22 +624,22 @@ async fn relay_pool_pressure_folds_every_reported_run() {
 			}
 
 			// The pool shrinks, and a burst of groups accrues the relay's debt: its own groups
-			// and drop set go first, then its readers' records.
+			// and drop set go first, then its readers' records. Each reader takes each group as
+			// it lands, since the relay evicts what a reader leaves behind once it ages.
 			pool.resize(4 * 1024);
-			for key in 2 * RUNS..2 * RUNS + BURST {
-				write(&chain.source, key);
-			}
 			let mut read = [0, 0];
 			let mut ended = [None, None];
-			for (index, reader) in [&mut local, &mut remote].into_iter().enumerate() {
-				while let Ok(group) = kio::clock::timeout(Duration::from_secs(1), reader.recv_group()).await {
-					match group {
-						Ok(Some(_)) => read[index] += 1,
-						Ok(None) => panic!("stale={stale}: reader {index} ended cleanly"),
-						Err(err) => {
-							ended[index] = Some(err);
-							break;
-						}
+			for key in 2 * RUNS..2 * RUNS + BURST {
+				write(&chain.source, key);
+				for (index, reader) in [&mut local, &mut remote].into_iter().enumerate() {
+					if ended[index].is_some() {
+						continue;
+					}
+					match kio::clock::timeout(Duration::from_secs(1), reader.recv_group()).await {
+						Ok(Ok(Some(_))) => read[index] += 1,
+						Ok(Ok(None)) => panic!("stale={stale}: reader {index} ended cleanly"),
+						Ok(Err(err)) => ended[index] = Some(err),
+						Err(_) => {}
 					}
 				}
 			}
@@ -663,4 +685,21 @@ async fn settle_even(writer: &track::Requests, runs: u64, stale: Option<Duration
 			}
 		}
 	}
+}
+
+/// A viewer's live join placed at the track's first group learns the skip below it, though the
+/// relay learns that skip only after serving the group: a skip rides the subscribe stream and a
+/// group its own, so either may land first. The viewer tells the track's first group by it.
+#[kio::test]
+async fn a_skip_below_the_first_group_learned_after_the_join_reaches_the_viewer() {
+	let chain = Chain::new([LITE07, LITE07], [forever(), forever(), forever()]).await;
+	let mut viewer = chain.subscribe(Subscription::default()).await;
+	let writer = chain.source.requests();
+	create(&writer, 5);
+	assert_eq!(received(&mut viewer).await, [5].into());
+	assert!(!viewer.is_skipped(0..5), "nothing declared the skip yet");
+	writer.skip_groups(0..5);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert!(viewer.is_skipped(0..5), "the viewer learned the skip");
+	chain.assert_open("late skip");
 }

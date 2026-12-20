@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 # Build and package libmoq for release.
 # Usage: ./build.sh [--target TARGET] [--version VERSION] [--output DIR]
@@ -75,7 +77,7 @@ if [[ "$TARGET" == *"-windows-"* ]]; then
     LIB_FILE="moq.lib"
     cp "$TARGET_DIR/$LIB_FILE" "$PACKAGE_DIR/lib/"
     # build.rs writes the header into its OUT_DIR, which only cargo's JSON names.
-    GEN_DIR=$(jq -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir' "$BUILD_LOG" | tail -1)
+    GEN_DIR=$(jq --binary -r 'select(.reason == "build-script-executed") | select(.package_id | test("/libmoq#")) | .out_dir | gsub("\\\\"; "/")' "$BUILD_LOG" | tail -1)
     cp "$GEN_DIR/include/moq.h" "$PACKAGE_DIR/include/"
 
     # Generate CMake config files from templates (no pkg-config on Windows).
@@ -131,9 +133,10 @@ for cmake_file in moq-config.cmake moq-config-version.cmake; do
     fi
 done
 
-# The workspace's dual license, plus the BSD notice of Opus (kodecs-opus) that
-# libmoq links through moq-audio, which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS; do
+# The workspace's dual license, plus the notices of Opus (kodecs-opus, through
+# moq-audio) and jpeg-encoder's IJG code (through moq-video) that libmoq links,
+# which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG; do
     cp "$WORKSPACE_DIR/${license%%:*}" "$PACKAGE_DIR/${license##*:}"
 done
 

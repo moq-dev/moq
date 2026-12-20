@@ -9,7 +9,7 @@
 //! session puts the ones it is handed into the origin, minting a source per request.
 
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	sync::Arc,
 	task::Poll,
 };
@@ -27,9 +27,9 @@ use crate::{
 
 use super::{AnnouncedRoute, Subscriber};
 
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 mod bench;
-#[cfg(feature = "fuzz")]
+#[cfg(feature = "_fuzz")]
 pub use bench::{ClaimBench, ClaimShape};
 
 /// A prefix this session asked the peer for, by its Prefix ID.
@@ -40,12 +40,12 @@ struct Asked {
 	relative: Path,
 	/// The peer answered the ANNOUNCE_REQUEST adding it, so its stream may name it.
 	live: bool,
-	/// The peer sent its initial set.
-	synced: bool,
 }
 
 /// An ANNOUNCE_REQUEST the peer has not answered yet.
 struct Editing {
+	/// This answer certifies only gains already observed when sent.
+	epoch: u64,
 	remove: Vec<u64>,
 	add: Vec<u64>,
 }
@@ -172,21 +172,42 @@ pub(in crate::lite) struct Routed {
 	routing: bool,
 	/// The permit the session filed under. The node holds the peer's claims only where
 	/// its limit admits them (see [`filing`]).
-	permit: crate::auth::Permit,
+	permit: crate::auth::View,
+	regions: BTreeSet<Path>,
 	root: Path,
 	/// The session's origin handle, whose exclusions and mounts also gate the claims.
 	origin: crate::origin::Producer,
+	/// What the origin's handle allows, relative to the root.
+	allowed: crate::auth::Members,
+	/// What the origin's handle and the permit's limit both allow, relative to the root: where
+	/// the node may hold the peer's claims.
+	scope: crate::auth::Members,
 	/// The prefixes the origin wants of the peer, relative to the root, each holding the
 	/// origin's readers unsynced until the peer's initial set for it is in.
 	wants: BTreeMap<Path, Option<crate::model::Snapshot>>,
 	/// The prefixes asked of the peer.
 	asked: BTreeMap<u64, Asked>,
-	/// What of the grant the peer's answers already cover, `None` for everything: what
-	/// a grant change shows beyond it may already be in the peer's answer, unheard here.
-	covered: Option<crate::Prefixes>,
-	/// What the grant shows beyond `covered` within the wants, held until an answer after
-	/// it is in: one per want and prefix of the grant, however often it changes.
-	gained: Vec<Gain>,
+	/// The latest Prefix ID sent for each absolute path, excluding retiring IDs.
+	ids: BTreeMap<Path, u64>,
+	/// Absolute paths whose desired membership differs from `asking`. Edits cancel
+	/// here while the peer is still answering the last one.
+	changed: BTreeSet<Path>,
+	/// Size of the exact, relative request before any coarsening.
+	size: lite::RequestSize,
+	/// What the session's key asks the peer for, absolute, the edit in flight included: the
+	/// node's set as [`Self::send_edit`] last edited it, the only one that does, so a grant change
+	/// reads it without the node's lock or a copy.
+	asking: BTreeSet<Path>,
+	/// Live requests still missing SYNCED, relative to the session like the wants.
+	unsynced: BTreeSet<Path>,
+	/// Current authorized requests without a surviving, synced answer, including unsent ones.
+	missing: BTreeSet<Path>,
+	/// An OK certifies gains through its send epoch. A narrowing inherits the
+	/// unanswered parent's epoch, but a revoke and re-add must wait for a fresh OK.
+	epoch: u64,
+	widening: BTreeMap<Path, u64>,
+	/// Initial snapshots may still be outstanding after the OK.
+	gained: BTreeMap<Path, Vec<Gain>>,
 	/// The grant showed more since the last edit: the next is sent even when it changes
 	/// nothing, since its ANNOUNCE_OK follows what the change shows under a wider prefix.
 	regranted: bool,
@@ -203,6 +224,15 @@ pub(in crate::lite) struct Routed {
 	named: HashMap<NodeName, u64>,
 	next_route: u64,
 	claims: HashMap<u64, WireClaim>,
+	/// Index by wire path so even a claim too long to join to the root retires with its prefix.
+	by_relative: BTreeMap<Path, BTreeSet<u64>>,
+	/// Claims whose wire path itself could not be resolved.
+	unresolved: BTreeSet<u64>,
+	/// The path and Identity of each live claim of a peer that exchanges no routes, which
+	/// names each at most once.
+	shown: HashSet<(Path, Identity)>,
+	/// The peer sent its first ANNOUNCE_OK: before it, the stream answers nothing asked.
+	answered: bool,
 	/// The claim changes since the last floor.
 	pending: Batch,
 	decoder: lite::AnnounceDecoder,
@@ -222,40 +252,24 @@ pub(in crate::lite) struct Routed {
 /// answer after it.
 struct Gain {
 	want: Path,
-	/// The prefix of the grant that showed it.
-	prefix: crate::Prefix,
 	/// The deeper of the want and the prefix, relative to the root.
 	held: Path,
 	/// Holds the readers until dropped.
 	_snapshot: crate::model::Snapshot,
 }
 
-/// The absolute prefixes a session asks a peer that grants `permit` for, to serve
-/// `wants`: the wider of any two nested, and few enough to fit one ANNOUNCE_REQUEST.
-fn asks(
-	root: &Path,
-	permit: &crate::auth::Permit,
-	wants: &BTreeMap<Path, Option<crate::model::Snapshot>>,
-) -> BTreeSet<Path> {
-	let granted = permit.granted_regions();
+/// The exact requests before coarsening, relative to the session root.
+fn asks(regions: &BTreeSet<Path>, wants: &BTreeMap<Path, Option<crate::model::Snapshot>>) -> BTreeSet<Path> {
 	let mut relative: BTreeSet<Path> = BTreeSet::new();
 	for want in wants.keys() {
-		match &granted {
-			// Whichever of the two lies within the other.
-			Some(regions) => relative.extend(regions.iter().filter_map(|region| match () {
-				_ if region.has_prefix(want) => Some(region.clone()),
-				_ if want.has_prefix(region) => Some(want.clone()),
-				_ => None,
-			})),
-			None => {
-				relative.insert(want.clone());
-			}
+		// Whichever of the two lies within the other: each region within the want, and the want
+		// within a region above it, each found by lookup rather than a scan of the grant.
+		relative.extend(route::within_set(regions, want).cloned());
+		if route::within_any(want, regions) {
+			relative.insert(want.clone());
 		}
 	}
-	let regions = granted.unwrap_or_default().into_iter().collect();
-	(coarsen(widest(&relative), &regions).iter())
-		.filter_map(|prefix| root.join(prefix).ok())
-		.collect()
+	widest(&relative)
 }
 
 /// The prefixes of `set` that lie inside no other.
@@ -328,7 +342,7 @@ impl Routed {
 	pub(in crate::lite) fn new(
 		subscriber: &Subscriber,
 		link_cost: u64,
-		permit: &crate::auth::Permit,
+		permit: impl Into<crate::auth::View>,
 		answering: Option<&crate::origin::Consumer>,
 		routing: Option<NodeName>,
 	) -> Result<Self, Error> {
@@ -357,22 +371,34 @@ impl Routed {
 			// Said here, since the peer is told only that it broke the protocol.
 			.inspect_err(|err| tracing::warn!(%err, peer = ?routing, "the route layer refused the session"))
 			.map_err(|err| {
-				subscriber.origin.stats().route_closed(err.close());
+				subscriber.origin.stats().route_closed(route::close(err));
 				Error::ProtocolViolation
 			})?
 			.with_clock(subscriber.runtime.clone())
-			.with_stats(subscriber.origin.stats().clone());
+			.with_stats(Arc::new(subscriber.origin.stats().clone()));
+		let allowed = crate::auth::Members::from(subscriber.origin.allowed());
+		let permit = permit.into();
 		Ok(Self {
 			me: node.me(),
 			stream: Arc::new(stream),
 			routing: routing.is_some(),
-			permit: permit.clone(),
+			regions: permit.granted.paths().collect(),
 			root,
 			origin: subscriber.origin.clone(),
+			scope: allowed.intersect(&permit.limit),
+			allowed,
+			permit,
 			wants: BTreeMap::new(),
 			asked: BTreeMap::new(),
-			covered: permit.grant().cloned(),
-			gained: Vec::new(),
+			ids: BTreeMap::new(),
+			changed: BTreeSet::new(),
+			size: lite::RequestSize::new(lite::Version::Lite07),
+			asking: BTreeSet::new(),
+			unsynced: BTreeSet::new(),
+			missing: BTreeSet::new(),
+			epoch: 0,
+			widening: BTreeMap::new(),
+			gained: BTreeMap::new(),
 			regranted: false,
 			next_prefix: 0,
 			edits: VecDeque::new(),
@@ -382,6 +408,10 @@ impl Routed {
 			named: HashMap::new(),
 			next_route: 0,
 			claims: HashMap::new(),
+			by_relative: BTreeMap::new(),
+			unresolved: BTreeSet::new(),
+			shown: HashSet::new(),
+			answered: false,
 			pending: Batch::default(),
 			decoder: Default::default(),
 			slots: subscriber.announces.clone(),
@@ -409,16 +439,22 @@ impl Routed {
 		self.stream.clone()
 	}
 
-	/// The origin wants `prefix` of the peer, holding `snapshot` until its initial set is in.
-	pub(in crate::lite) fn want(&mut self, prefix: Path, snapshot: crate::model::Snapshot) {
-		self.wants.insert(prefix, Some(snapshot));
-		self.reask();
-	}
-
-	/// The origin no longer wants `prefix` of the peer.
-	pub(in crate::lite) fn unwant(&mut self, prefix: &Path) {
-		self.wants.remove(prefix);
-		self.gained.retain(|gain| gain.want != *prefix);
+	/// Apply one burst of demand, holding each snapshot until its initial set is in.
+	pub(super) fn update(&mut self, changes: impl IntoIterator<Item = crate::discovery::Change>) {
+		for change in changes {
+			match change {
+				crate::discovery::Change::Open(prefix, snapshot) => {
+					self.wants.insert(prefix, Some(snapshot));
+				}
+				crate::discovery::Change::Close(prefix) => {
+					self.wants.remove(&prefix);
+					self.gained.retain(|_, gains| {
+						gains.retain(|gain| gain.want != prefix);
+						!gains.is_empty()
+					});
+				}
+			}
+		}
 		self.reask();
 	}
 
@@ -428,65 +464,139 @@ impl Routed {
 		if self.routing || self.finished || self.silent {
 			return;
 		}
-		// One edit at a time: its answer asks again for what the readers want by then, so
-		// a peer slow to answer holds one edit here, however often they come and go.
-		if !self.stream.answered() {
-			return;
+		let mut wanted = asks(&self.regions, &self.wants);
+		self.size = lite::RequestSize::new(lite::Version::Lite07);
+		for path in &wanted {
+			self.size.add(path);
 		}
-		let wanted = asks(&self.root, &self.permit, &self.wants);
-		let asking = self.stream.asking();
-		let edit = relay::Edit {
-			remove: asking.difference(&wanted).cloned().collect(),
-			add: wanted.difference(&asking).cloned().collect(),
-		};
-		let regranted = std::mem::take(&mut self.regranted);
-		if edit.remove.is_empty() && edit.add.is_empty() && !regranted {
-			return;
+		if !self.size.fits() {
+			wanted = coarsen(wanted, &self.regions);
 		}
-		// Refused only for a set with one prefix inside another, which `asks` never builds.
-		let _ = self.stream.ask(edit);
+		let wanted: BTreeSet<_> = wanted.iter().filter_map(|path| self.root.join(path).ok()).collect();
+		self.changed = self.asking.symmetric_difference(&wanted).cloned().collect();
+		self.missing.clear();
+		for path in wanted {
+			if let Some(relative) = path.strip_prefix(&self.root)
+				&& !self.synced(&path, &relative)
+			{
+				self.missing.insert(relative);
+			}
+		}
+		self.send_edit();
 	}
 
-	/// Let the origin's readers see each prefix synced whose answer is in: the peer
-	/// answered every request, and sent the initial set of each prefix asked for it.
+	/// A synced answer survives only while its ID is live and its path stays in the
+	/// node's set, including the edit queued there but not yet sent on the wire.
+	fn synced(&self, path: &Path, relative: &Path) -> bool {
+		self.asking.contains(path)
+			&& self
+				.ids
+				.get(path)
+				.and_then(|id| self.asked.get(id))
+				.is_some_and(|ask| ask.live)
+			&& !self.unsynced.contains(relative)
+	}
+
+	/// Each exact request belongs to just one disjoint grant region. Only the wants
+	/// reaching a changed region can change their part of the request.
+	fn adjust(&mut self, regions: &BTreeSet<Path>, add: bool) {
+		for region in regions {
+			let requests = if route::heads(region).any(|head| self.wants.contains_key(head)) {
+				BTreeSet::from([region.clone()])
+			} else {
+				widest(
+					&route::below(&self.wants, region)
+						.map(|(want, _)| want.clone())
+						.collect(),
+				)
+			};
+			for relative in requests {
+				if add {
+					self.size.add(&relative);
+				} else {
+					self.size.remove(&relative);
+				}
+				let Ok(path) = self.root.join(&relative) else { continue };
+				if add && !self.synced(&path, &relative) {
+					self.missing.insert(relative);
+				} else {
+					self.missing.remove(&relative);
+				}
+				if self.asking.contains(&path) == add {
+					self.changed.remove(&path);
+				} else {
+					self.changed.insert(path);
+				}
+			}
+		}
+	}
+
+	fn send_edit(&mut self) {
+		if self.routing || self.finished || self.silent {
+			return;
+		}
+		debug_assert_eq!(self.asking, self.stream.asking(), "only this edits what the key asks");
+		#[cfg(debug_assertions)]
+		if self.size.fits() {
+			let wanted = asks(&self.regions, &self.wants);
+			debug_assert!(lite::request_fits(wanted.iter(), lite::Version::Lite07));
+			let paths: BTreeSet<_> = wanted.iter().filter_map(|p| self.root.join(p).ok()).collect();
+			debug_assert_eq!(
+				self.changed,
+				self.asking.symmetric_difference(&paths).cloned().collect()
+			);
+			let mut missing: BTreeSet<_> = paths.iter().filter_map(|p| p.strip_prefix(&self.root)).collect();
+			for ask in self.asked.values() {
+				if ask.live && self.asking.contains(&ask.path) && !self.unsynced.contains(&ask.relative) {
+					missing.remove(&ask.relative);
+				}
+			}
+			debug_assert_eq!(self.missing, missing);
+		}
+		// Only one edit in flight. Its OK flushes whatever still differs by then.
+		if (self.changed.is_empty() && !self.regranted) || !self.stream.answered() {
+			return;
+		}
+		let (remove, add) = self
+			.changed
+			.iter()
+			.cloned()
+			.partition(|path| self.asking.contains(path));
+		if self.stream.ask(relay::Edit { remove, add }).is_ok() {
+			self.regranted = false;
+			for path in std::mem::take(&mut self.changed) {
+				if !self.asking.remove(&path) {
+					self.asking.insert(path);
+				}
+			}
+		}
+	}
+
+	/// Release each snapshot once every request covering its authorized regions has synced.
 	/// The caller serves what the node queued first.
 	pub(in crate::lite) fn release(&mut self) {
 		let done = self.finished || self.silent;
-		if !done && !self.stream.answered() {
+		if !done && self.routing && !self.stream.answered() {
 			return;
 		}
-		let (root, asked) = (&self.root, &self.asked);
-		// Whether every prefix asked that overlaps `prefix` sent its initial set.
+		// Coarsening can put the request above the want. A grant can split it
+		// across several requests below. Look up both without visiting siblings.
+		let missing = if self.routing { &self.unsynced } else { &self.missing };
+		let widening = &self.widening;
 		let answered = |prefix: &Path| {
-			let Ok(prefix) = root.join(prefix) else {
-				return true;
-			};
-			let mut answers = (asked.values())
-				.filter(|asked| route::within(&asked.path, &prefix) || route::within(&prefix, &asked.path));
-			done || answers.all(|asked| asked.synced)
+			done || (reaching(widening, prefix).next().is_none()
+				&& !route::within_any(prefix, missing)
+				&& route::within_set(missing, prefix).next().is_none())
 		};
 		for (want, snapshot) in &mut self.wants {
 			if snapshot.is_some() && answered(want) {
 				*snapshot = None;
 			}
 		}
-		let (released, held): (Vec<Gain>, Vec<Gain>) = std::mem::take(&mut self.gained)
-			.into_iter()
-			.partition(|gain| answered(&gain.held));
-		self.gained = held;
-		// The peer's answers now cover each released prefix, and once nothing is held, the
-		// whole grant.
-		if self.gained.is_empty() {
-			if self.covered.as_ref() != self.permit.grant() {
-				self.covered = self.permit.grant().cloned();
-			}
-		} else if let Some(covered) = self.covered.as_mut() {
-			for gain in released {
-				if !self.gained.iter().any(|held| held.prefix == gain.prefix) {
-					covered.insert(gain.prefix);
-				}
-			}
-		}
+		self.gained.retain(|_, gains| {
+			gains.retain(|gain| !answered(&gain.held));
+			!gains.is_empty()
+		});
 	}
 
 	/// The peer finished its stream: it is leaving, and answers nothing more.
@@ -520,6 +630,7 @@ impl Routed {
 		shrink(&mut self.routes);
 		shrink(&mut self.named);
 		shrink(&mut self.claims);
+		shrink(&mut self.shown);
 		shrink(&mut self.held);
 		shrink(&mut self.pending.live);
 		shrink(&mut self.served);
@@ -536,14 +647,14 @@ impl Routed {
 			return Vec::new();
 		}
 		let mut editing = Editing {
+			epoch: self.epoch,
 			remove: Vec::new(),
 			add: Vec::new(),
 		};
 		for path in &edit.remove {
 			// The latest one asked: an earlier one of the same path was removed since.
-			let id = self.asked.iter().rev().find(|(_, asked)| asked.path == *path);
-			if let Some((id, _)) = id {
-				editing.remove.push(*id);
+			if let Some(id) = self.ids.remove(path) {
+				editing.remove.push(id);
 			}
 		}
 		let mut add = Vec::new();
@@ -554,11 +665,11 @@ impl Routed {
 			};
 			let id = self.next_prefix;
 			self.next_prefix += 1;
+			self.ids.insert(path.clone(), id);
 			let asked = Asked {
 				path,
 				relative: relative.clone(),
 				live: false,
-				synced: false,
 			};
 			self.asked.insert(id, asked);
 			editing.add.push(id);
@@ -576,36 +687,41 @@ impl Routed {
 	/// neighbour asked for nothing.
 	fn ok(&mut self) -> Result<(), Error> {
 		let editing = self.edits.pop_front().ok_or(Error::ProtocolViolation)?;
+		self.answered = true;
 		let mut removed = Vec::new();
 		for id in &editing.remove {
 			if let Some(asked) = self.asked.remove(id) {
+				self.unsynced.remove(&asked.relative);
 				removed.push(asked.relative);
 			}
 		}
 		// Whether a prefix in effect before the edit survives it: the peer's claims within
-		// one stay.
-		let survives = self.asked.values().any(|asked| asked.live);
+		// one stay. Prefix IDs increase and OKs arrive in order, so live IDs come first.
+		let survives = self.asked.first_key_value().is_some_and(|(_, asked)| asked.live);
 		for id in &editing.add {
 			if let Some(asked) = self.asked.get_mut(id) {
 				asked.live = true;
+				self.unsynced.insert(asked.relative.clone());
 			}
 		}
 		if !removed.is_empty() {
 			// A claim whose path this node could not resolve lies in a prefix it cannot
 			// name. The peer may still hold it, and ends it by its id, so it goes only when
 			// no earlier prefix is left for it to lie in.
-			let within = |claim: &WireClaim| match &claim.relative {
-				Some(path) => removed.iter().any(|prefix| route::within(path, prefix)),
-				None => !survives,
-			};
-			let gone: Vec<u64> = (self.claims.iter())
-				.filter(|(_, claim)| within(claim))
-				.map(|(id, _)| *id)
-				.collect();
+			let mut gone = Vec::new();
+			for prefix in removed {
+				if let Some(ids) = self.by_relative.get(&prefix) {
+					gone.extend(ids.iter().copied());
+				}
+				for (_, ids) in route::below(&self.by_relative, &prefix) {
+					gone.extend(ids.iter().copied());
+				}
+			}
+			if !survives {
+				gone.extend(self.unresolved.iter().copied());
+			}
 			for id in gone {
-				self.decoder.end(id)?;
-				self.claims.remove(&id);
-				self.held.pop();
+				self.retire(id)?;
 			}
 			if self.routing {
 				self.held.truncate(self.held.len().saturating_sub(self.routes.len()));
@@ -616,7 +732,8 @@ impl Routed {
 		self.stream
 			.recv(Msg::Edited)
 			.map_err(|err| refused(err, &mut self.cause))?;
-		self.reask();
+		self.widening.retain(|_, epoch| *epoch > editing.epoch);
+		self.send_edit();
 		Ok(())
 	}
 
@@ -643,12 +760,15 @@ impl Routed {
 		match announce {
 			Wire::Ok => self.ok()?,
 			Wire::Synced { prefix } => {
-				let asked = (self.asked.get_mut(&prefix)).filter(|asked| asked.live && !asked.synced);
-				let asked = asked.ok_or(Error::ProtocolViolation)?;
-				asked.synced = true;
-				let path = asked.path.clone();
+				let asked = self.asked.get(&prefix).filter(|asked| asked.live).ok_or(Error::ProtocolViolation)?;
+				if !self.unsynced.remove(&asked.relative) {
+					return Err(Error::ProtocolViolation);
+				}
+				if self.asking.contains(&asked.path) && self.ids.get(&asked.path) == Some(&prefix) {
+					self.missing.remove(&asked.relative);
+				}
 				self.stream
-					.recv(Msg::Synced(path))
+					.recv(Msg::Synced(asked.path.clone()))
 					.map_err(|err| refused(err, &mut self.cause))?;
 			}
 			Wire::Route { offer } => {
@@ -675,9 +795,7 @@ impl Routed {
 				self.held.pop();
 				// The route's end retires every claim under it.
 				for claim in claims {
-					self.decoder.end(claim)?;
-					self.claims.remove(&claim);
-					self.held.pop();
+					self.retire(claim)?;
 				}
 				let offer = None;
 				self.stream
@@ -702,8 +820,18 @@ impl Routed {
 				identity,
 				claim,
 			} => {
+				if !self.answered {
+					return Err(refused(route::Error::Unasked, &mut self.cause));
+				}
 				let relative = self.decoder.start(Some(suffix))?;
 				let id = self.decoder.last();
+				// Kept per path the wire names, so a claim this node cannot file still counts.
+				if !self.routing
+					&& let Some(relative) = &relative
+					&& !self.shown.insert((relative.clone(), identity.clone()))
+				{
+					return Err(Error::ProtocolViolation);
+				}
 				let path = relative.as_ref().and_then(|relative| self.root.join(relative).ok());
 				// Fields valid alone can still resolve to a path this node cannot hold. The
 				// claim keeps its id, and reaches no reader here.
@@ -730,6 +858,11 @@ impl Routed {
 					filed: Vec::new(),
 					_bytes: bytes,
 				};
+				if let Some(relative) = &wire.relative {
+					self.by_relative.entry(relative.clone()).or_default().insert(id);
+				} else {
+					self.unresolved.insert(id);
+				}
 				self.claims.insert(id, wire);
 				self.changed(id, true)?;
 			}
@@ -740,9 +873,7 @@ impl Routed {
 				self.changed(id, false)?;
 			}
 			Wire::End { id, lost } => {
-				self.decoder.end(id)?;
-				let wire = self.claims.remove(&id).ok_or(Error::ProtocolViolation)?;
-				self.held.pop();
+				let wire = self.retire(id)?;
 				let change = match lost {
 					true => Change::Lost,
 					false => Change::Ended,
@@ -783,6 +914,21 @@ impl Routed {
 		Ok(())
 	}
 
+	/// Let go of the claim with Announce ID `id`.
+	fn forget(&mut self, id: u64) -> Option<WireClaim> {
+		let wire = self.claims.remove(&id)?;
+		if let Some(relative) = &wire.relative {
+			let ids = self.by_relative.get_mut(relative).expect("indexed claim");
+			ids.remove(&id);
+			if ids.is_empty() {
+				self.by_relative.remove(relative);
+			}
+		} else {
+			self.unresolved.remove(&id);
+		}
+		Some(wire)
+	}
+
 	/// A claim is no more than the segments of the path the peer names broader than the
 	/// path it is shown at.
 	fn above(&self, relative: Option<&Path>, claim: &Claim) -> Result<(), Error> {
@@ -790,6 +936,17 @@ impl Routed {
 			true => Ok(()),
 			false => Err(Error::ProtocolViolation),
 		}
+	}
+
+	/// Retire the live claim with Announce ID `id`, giving back its slot.
+	fn retire(&mut self, id: u64) -> Result<WireClaim, Error> {
+		self.decoder.end(id)?;
+		let wire = self.forget(id).ok_or(Error::ProtocolViolation)?;
+		self.held.pop();
+		if let Some(relative) = &wire.relative {
+			self.shown.remove(&(relative.clone(), wire.identity.clone()));
+		}
+		Ok(wire)
 	}
 
 	/// The claim with Announce ID `id` started, when `fresh`, or changed: a routing
@@ -808,7 +965,7 @@ impl Routed {
 		let Some((path, identity)) = broadcast else {
 			return Ok(());
 		};
-		let filing = filing(&self.origin, &self.root, &self.permit, &path);
+		let filing = filing(&self.origin, &self.root, &self.scope, &path);
 		// Counted once per claim: as it starts, or as a change takes it out of scope.
 		if filing.is_empty() && (fresh || !wire.filed.is_empty()) {
 			self.origin.stats().refuse_route(RouteRefusal::Scope);
@@ -864,74 +1021,56 @@ impl Routed {
 		self.stream.stale(stale);
 	}
 
-	/// The session's permit changed. A routing neighbour's must stay whole. For any
-	/// other, a new limit changes which of the peer's claims the node holds, and what
-	/// the peer granted changes the prefixes asked of it.
-	pub(in crate::lite) fn limit(&mut self, permit: &crate::auth::Permit) -> Result<(), Error> {
+	pub(super) fn whole(&self) -> bool {
+		self.permit.granted.matches("") && self.permit.limit.matches("")
+	}
+
+	pub(super) fn poll_permit(&mut self, auth: &crate::auth::Link, waiter: &kio::Waiter) -> Result<(), Error> {
+		while let Poll::Ready(change) = auth.poll_changes(crate::auth::Direction::Subscribe, &mut self.permit, waiter) {
+			self.apply(change)?;
+		}
+		Ok(())
+	}
+
+	/// Test and benchmark injection of a complete replacement.
+	#[cfg(any(test, feature = "_fuzz"))]
+	fn limit(&mut self, permit: &crate::auth::Permit) -> Result<(), Error> {
+		let next = crate::auth::View::from(permit);
+		self.apply(crate::auth::Changes {
+			granted: crate::auth::Delta::between(&self.permit.granted, &next.granted),
+			limit: crate::auth::Delta::between(&self.permit.limit, &next.limit),
+		})
+	}
+
+	fn apply(&mut self, change: crate::auth::Changes) -> Result<(), Error> {
+		self.permit.granted.apply(&change.granted);
+		self.permit.limit.apply(&change.limit);
 		if self.routing {
-			return match whole(permit) {
+			return match self.whole() {
 				true => Ok(()),
 				false => Err(Error::Stream(crate::StreamError::Unauthorized)),
 			};
 		}
-		let same = permit.same_limit(&self.permit);
-		// What a grant change newly shows within a prefix asked may already be in the
-		// peer's answer, unheard here: the next edit goes, since its answer follows the
-		// change, and the readers there and any reader arriving before that answer wait
-		// for it. Elsewhere, and on a narrowing, nothing new can arrive, and a reader stays
-		// synced.
-		if !permit.same_grant(&self.permit) {
-			// The peer's answers cover only what the new grant still shows of what they did.
-			self.covered = match (self.covered.take(), permit.grant()) {
-				(None, granted) => granted.cloned(),
-				(Some(covered), None) => Some(covered),
-				(Some(covered), Some(granted)) => Some(covered.intersect(granted)),
-			};
-			let overlaps = |a: &Path, b: &Path| a.has_prefix(b) || b.has_prefix(a);
-			let asking = self.stream.asking();
-			let mut before = std::mem::take(&mut self.gained);
-			for (granted, region) in permit.beyond(self.covered.as_ref()) {
-				// Too deep to lie beneath the root, it shows nothing here.
-				let Ok(absolute) = self.root.join(&region) else {
-					continue;
-				};
-				if asking.iter().any(|asked| overlaps(asked, &absolute)) {
-					self.regranted = true;
-				}
-				for want in self.wants.keys().filter(|want| overlaps(want, &region)) {
-					self.regranted = true;
-					// Held already: keep its snapshot, so its readers wait on unbroken.
-					let kept = (before.iter()).position(|gain| gain.want == *want && gain.prefix == granted);
-					if let Some(kept) = kept {
-						self.gained.push(before.swap_remove(kept));
-						continue;
-					}
-					let held = match region.has_prefix(want) {
-						true => region.clone(),
-						false => want.clone(),
-					};
-					self.gained.push(Gain {
-						want: want.clone(),
-						prefix: granted.clone(),
-						_snapshot: self.origin.snapshot(held.clone()),
-						held,
-					});
-				}
-			}
-			// What the grant no longer shows beyond what is covered can bring nothing more.
-			drop(before);
+		if !change.granted.is_empty() {
+			self.regrant(change.granted);
 		}
-		self.permit = permit.clone();
-		self.reask();
-		if same {
+		if change.limit.is_empty() {
 			return Ok(());
 		}
+		let mut delta = crate::auth::Delta::default();
+		delta.intersect(&change.limit, &self.allowed);
+		self.scope.apply(&delta);
+		let regions = route::Moved::scopes(&Path::empty(), &delta);
+		let moved: BTreeSet<u64> = regions
+			.iter()
+			.flat_map(|region| region.reach(&self.by_relative))
+			.flat_map(|(_, ids)| ids.iter().copied())
+			.collect();
 		let mut changes = Vec::new();
-		for wire in self.claims.values_mut() {
-			let Some(path) = wire.path.clone() else {
-				continue;
-			};
-			let filing = filing(&self.origin, &self.root, &self.permit, &path);
+		for id in moved {
+			let wire = self.claims.get_mut(&id).expect("indexed claims are held");
+			let Some(path) = wire.path.clone() else { continue };
+			let filing = filing(&self.origin, &self.root, &self.scope, &path);
 			let identity = wire.identity.clone();
 			changes.extend(refile(wire, &identity, filing, false));
 		}
@@ -945,6 +1084,74 @@ impl Routed {
 		Ok(())
 	}
 
+	/// Only a widening can deliver a previously unheard answer. Keep its readers
+	/// unsynced through the first OK after it, then through their initial sets.
+	fn regrant(&mut self, delta: crate::auth::Delta) {
+		self.epoch += 1;
+		let gone = paths(delta.gone.iter());
+		let came = paths(delta.came.iter());
+		let mut reask = false;
+		for region in gone.iter().chain(&came) {
+			reask |= reaching(&self.wants, region).next().is_some();
+		}
+		// Keep the old holds alive until their replacements have been acquired.
+		let mut previous = BTreeMap::new();
+		for region in &gone {
+			self.regions.remove(region);
+			previous.insert(region, (self.widening.remove(region), self.gained.remove(region)));
+		}
+		for region in &came {
+			self.regions.insert(region.clone());
+			let Ok(absolute) = self.root.join(region) else {
+				continue;
+			};
+			let inherited = route::ancestors(region).find_map(|p| previous.get(&p));
+			let epoch = match inherited {
+				Some((None, None)) => continue,
+				Some((epoch, _)) => *epoch,
+				None => Some(self.epoch),
+			};
+			let gains: Vec<_> = reaching(&self.wants, region)
+				.map(|(want, _)| {
+					let held = if region.has_prefix(want) {
+						region.clone()
+					} else {
+						want.clone()
+					};
+					Gain {
+						want: want.clone(),
+						_snapshot: self.origin.snapshot(held.clone()),
+						held,
+					}
+				})
+				.collect();
+			let needed = !gains.is_empty() || overlapping(&self.asking, &absolute);
+			if needed && let Some(epoch) = epoch {
+				self.widening.insert(region.clone(), epoch);
+				if inherited.is_none() {
+					self.regranted = true;
+					reask = true;
+				}
+			}
+			if !gains.is_empty() {
+				self.gained.insert(region.clone(), gains);
+			}
+		}
+		if !reask || self.finished || self.silent {
+			return;
+		}
+		if self.size.fits() {
+			self.adjust(&gone, false);
+			self.adjust(&came, true);
+			if self.size.fits() {
+				self.send_edit();
+				return;
+			}
+		}
+		// Coarsening can change the grouping of otherwise untouched siblings.
+		self.reask();
+	}
+
 	/// Act on a change to what the node serves through this session.
 	pub(in crate::lite) fn output(&mut self, subscriber: &Subscriber, output: node::Output) {
 		match output {
@@ -953,6 +1160,7 @@ impl Routed {
 				path,
 				identity,
 				served,
+				..
 			} => {
 				let key = (origin, path, identity);
 				let served = self.serve(subscriber, &key, served);
@@ -973,6 +1181,7 @@ impl Routed {
 				path,
 				identity,
 				gone,
+				..
 			} => {
 				if let Some(served) = self.served.remove(&(origin, path, identity)) {
 					release(served.route.dynamic, gone);
@@ -1000,7 +1209,7 @@ impl Routed {
 		};
 		// The node may hand over a claim another session of the same peer carries, which
 		// is served here only if this session may carry it too.
-		if !self.permit.within_limit(path.as_str()) {
+		if !self.permit.limit.matches(path.as_str()) {
 			return Err(None);
 		}
 		// The chain a claim travels to a lite-06 peer: the relays it entered or left a
@@ -1014,8 +1223,7 @@ impl Routed {
 			.filter(|relay| *relay != self.me.relay);
 		let mut hops = crate::Hops::new();
 		for relay in relays {
-			let pushed = route::node::hop(relay).is_some_and(|hop| hops.push(hop).is_ok());
-			if !pushed {
+			if hops.push(relay.into()).is_err() {
 				return Err(Some(RouteRefusal::Looped));
 			}
 		}
@@ -1090,26 +1298,34 @@ impl Drop for Routed {
 /// The node refuses what no node following the rule sends, closing the session for the
 /// `cause` it notes.
 fn refused(err: route::Error, cause: &mut Option<RouteClose>) -> Error {
-	*cause = Some(err.close());
+	*cause = Some(route::close(err));
 	Error::ProtocolViolation
 }
 
 /// Where the node files the peer's claim at the absolute `path`, as the origin files a
-/// producer's claim: there when the permit's limit and the origin's scope cover it, and
+/// producer's claim: there when `scope`, the permit's limit within the origin's, covers it, and
 /// otherwise at each of their prefixes beneath it, so a route through the session serves
 /// the whole subtree it is filed at. None when the origin would refuse it (an excluded
 /// subtree or a mount) or the session may carry nothing beneath it.
-fn filing(origin: &crate::origin::Producer, root: &Path, permit: &crate::auth::Permit, path: &Path) -> Vec<Path> {
+fn filing(origin: &crate::origin::Producer, root: &Path, scope: &crate::auth::Members, path: &Path) -> Vec<Path> {
 	let Some(relative) = path.strip_prefix(root) else {
 		return Vec::new();
 	};
 	if !origin.publishable(path) {
 		return Vec::new();
 	}
-	let scope = permit.limiting(origin.allowed());
-	let publishable = |prefix: &Path| root.join(prefix).is_ok_and(|prefix| origin.publishable(&prefix));
-	(crate::origin::filed(&scope, &relative, publishable).into_iter())
-		.filter_map(|(prefix, _)| root.join(&prefix).ok())
+	if scope.matches(relative.as_str()) {
+		return vec![path.clone()];
+	}
+	let Ok(prefix) = crate::Prefix::try_from(relative.as_str()) else {
+		return Vec::new();
+	};
+	scope
+		.beneath(&prefix)
+		.filter_map(|p| Path::new(p.as_str()).ok())
+		.filter(|p| crate::path::wire_depth(p) <= Path::MAX_PARTS)
+		.filter_map(|p| root.join(&p).ok())
+		.filter(|p| origin.publishable(p))
 		.collect()
 }
 
@@ -1123,14 +1339,14 @@ fn refile(
 	filing: Vec<Path>,
 	changed: bool,
 ) -> Vec<(node::Broadcast, Change)> {
-	let depth = wire.path.as_ref().map_or(0, |path| path.depth());
+	let depth = wire.path.as_ref().map_or(0, |path| path.parts().count());
 	let mut changes = Vec::new();
 	for path in &filing {
 		if !changed && wire.filed.contains(path) {
 			continue;
 		}
 		let mut claim = wire.claim.clone();
-		claim.item.above = claim.item.above.saturating_add((path.depth() - depth) as u64);
+		claim.item.above = claim.item.above.saturating_add((path.parts().count() - depth) as u64);
 		changes.push(((path.clone(), identity.clone()), Change::Live(claim)));
 	}
 	for path in &wire.filed {
@@ -1142,10 +1358,21 @@ fn refile(
 	changes
 }
 
-/// Whether `permit` trusts the peer with the whole tree: neither grant confines it,
-/// whether by setting no prefixes or by the empty one, which covers everything.
-pub(in crate::lite) fn whole(permit: &crate::auth::Permit) -> bool {
-	permit.matches("")
+/// The entries of `map` at or beneath `region`, and at each path above it: those a change at
+/// `region` reaches, found without visiting the rest.
+fn reaching<'a, V>(map: &'a BTreeMap<Path, V>, region: &'a Path) -> impl Iterator<Item = (&'a Path, &'a V)> {
+	let above = route::heads(region).filter_map(|head| map.get_key_value(head));
+	above.chain(route::below(map, region))
+}
+
+/// Whether some path of `set` lies at, above, or beneath `region`.
+fn overlapping(set: &BTreeSet<Path>, region: &Path) -> bool {
+	!set.is_empty() && (route::within_any(region, set) || route::within_set(set, region).next().is_some())
+}
+
+/// Grant members too long for a path cannot be requested.
+fn paths<'a>(members: impl Iterator<Item = &'a crate::Prefix>) -> BTreeSet<Path> {
+	members.filter_map(|p| Path::new(p.as_str()).ok()).collect()
 }
 
 #[cfg(test)]

@@ -22,11 +22,8 @@ def status(**overrides) -> Status:
     """A status with nothing set, so each test names only what it is about."""
     defaults = dict(
         accepted=DriveState.stopped(),
-        estopped=False,
-        estop_by=None,
+        drivers={},
         autonomous=False,
-        driver=None,
-        sequence=None,
         media_pipeline={},
         location=None,
         map_name=None,
@@ -98,13 +95,35 @@ def test_respawn_command_is_carla_only_control_input() -> None:
     assert command.sequence == 8
 
 
-def test_status_names_the_driver_that_latched_estop() -> None:
-    payload = status_payload(status(estopped=True, estop_by="bystander", driver="holder", sequence=4))
+@pytest.mark.parametrize("kind", ["estop", "reset_estop"])
+def test_legacy_controls_still_parse(kind: str) -> None:
+    assert parse_command("a", {"type": kind, "sequence": 3}, "run") == Command(kind, "a", "run", 3)
 
-    assert payload["driver"] == "holder"
-    assert payload["estop_by"] == "bystander"
+
+def test_status_echoes_each_input_and_keeps_the_earliest_active_driver() -> None:
+    gate = Drive()
+    first = Command("drive", "z", "one", 4, DriveState(-0.12345, 1.5, 0.23456, Gear.REVERSE))
+    second = Command("drive", "a", "two", 7, DriveState(0.25, 0.56789, -1, Gear.FORWARD))
+    assert gate.apply(first, now=0)
+    assert gate.apply(second, now=1)
+    assert gate.apply(Command("drive", "z", "one", 5, first.state), now=2)
+    assert gate.apply(second, now=3)
+    payload = status_payload(status(drivers=gate.drivers, accepted=gate.state))
+
+    assert payload["drivers"] == {
+        "z": {"steering": -0.123, "throttle": 1, "brake": 0.235, "gear": "reverse", "sequence": 5},
+        "a": {"steering": 0.25, "throttle": 0.568, "brake": 0, "gear": "forward", "sequence": 7},
+    }
+    assert (payload["driver"], payload["sequence"]) == ("z", 5)
+    assert payload["estopped"] is False
+    assert "estop_by" not in payload
     assert payload["mode"] == "simulated"
     assert payload["capabilities"] == ["respawn"]
+
+    assert gate.apply(Command("driver_left", "z", "one"), now=4)
+    payload = status_payload(status(drivers=gate.drivers, accepted=gate.state))
+    assert (payload["driver"], payload["sequence"]) == ("a", 7)
+    assert payload["accepted"]["throttle"] == 0.56789
 
 
 def test_status_carries_the_map_and_a_rounded_pose() -> None:
@@ -160,7 +179,9 @@ def test_status_carries_a_collision_until_a_later_one_replaces_it() -> None:
 def test_status_omits_everything_a_producer_has_none_of() -> None:
     payload = status_payload(status())
 
-    for absent in ("map", "pose", "measured", "motion", "collision"):
+    assert payload["drivers"] == {}
+    assert payload["estopped"] is False
+    for absent in ("driver", "sequence", "estop_by", "map", "pose", "measured", "motion", "collision"):
         assert absent not in payload
 
 
@@ -336,22 +357,22 @@ async def watching(scenario) -> None:
 
 async def next_command(commands: asyncio.Queue, gate: Drive):
     command = await commands.get()
-    gate.apply(command)
+    gate.apply(command, now=0)
     return command
 
 
-def test_a_driver_whose_broadcast_goes_absent_loses_the_lease() -> None:
+def test_a_driver_whose_broadcast_goes_absent_loses_control() -> None:
     async def scenario(relay: Relay, drivers, commands: asyncio.Queue, gate: Drive) -> None:
         await relay.announcements.present("abc")
         await relay.following("abc").run(DRIVE)
         command = await next_command(commands, gate)
         assert (command.kind, command.driver_id) == ("drive", "abc")
-        assert gate.driver == "abc"
+        assert list(gate.drivers) == ["abc"]
 
         await relay.announcements.absent("abc")
         left = await next_command(commands, gate)
         assert (left.kind, left.identity) == ("driver_left", command.identity)
-        assert gate.driver is None
+        assert not gate.drivers
 
     asyncio.run(watching(scenario))
 
@@ -364,7 +385,7 @@ def test_a_driver_that_returns_is_followed_afresh() -> None:
 
         await relay.announcements.absent("abc")
         assert (await next_command(commands, gate)).kind == "driver_left"
-        assert gate.driver is None
+        assert not gate.drivers
 
         # Back again, it is followed afresh.
         await relay.announcements.present("abc")
@@ -375,7 +396,7 @@ def test_a_driver_that_returns_is_followed_afresh() -> None:
     asyncio.run(watching(scenario))
 
 
-def test_a_driver_whose_run_goes_offline_loses_the_lease_until_it_returns() -> None:
+def test_a_driver_whose_run_goes_offline_loses_control_until_it_returns() -> None:
     async def scenario(relay: Relay, drivers, commands: asyncio.Queue, gate: Drive) -> None:
         await relay.announcements.present("abc")
         await relay.following("abc").run(DRIVE)
@@ -384,17 +405,17 @@ def test_a_driver_whose_run_goes_offline_loses_the_lease_until_it_returns() -> N
         await relay.following("abc").offline()
         left = await next_command(commands, gate)
         assert (left.kind, left.identity) == ("driver_left", first.identity)
-        assert gate.driver is None
+        assert not gate.drivers
 
         await relay.following("abc").run(DRIVE)
         second = await next_command(commands, gate)
         assert second.kind == "drive" and second.identity != first.identity
-        assert gate.driver == "abc"
+        assert list(gate.drivers) == ["abc"]
 
     asyncio.run(watching(scenario))
 
 
-def test_a_failed_control_track_still_releases_its_lease() -> None:
+def test_a_failed_control_track_still_removes_the_driver() -> None:
     async def scenario(relay: Relay, drivers, commands: asyncio.Queue, gate: Drive) -> None:
         await relay.announcements.present("abc")
         run = await relay.following("abc").run(DRIVE)
@@ -403,7 +424,7 @@ def test_a_failed_control_track_still_releases_its_lease() -> None:
         run.end(moq.Error("reset"))
         left = await next_command(commands, gate)
         assert (left.kind, left.identity) == ("driver_left", command.identity)
-        assert gate.driver is None
+        assert not gate.drivers
 
         # The run's own departure is its only one, however the follow ends it later.
         await relay.following("abc").offline()
@@ -435,7 +456,7 @@ def test_only_a_direct_child_names_a_driver() -> None:
 
 
 def test_a_refused_driver_is_still_followed() -> None:
-    """A refusal leaves the follow waiting, so the driver's next run still takes the lease."""
+    """A refusal leaves the follow waiting, so the driver's next run still can drive."""
 
     async def scenario(relay: Relay, drivers, commands: asyncio.Queue, gate: Drive) -> None:
         await relay.announcements.present("abc")
@@ -449,7 +470,7 @@ def test_a_refused_driver_is_still_followed() -> None:
 
 
 def test_a_driver_that_restarts_under_a_new_identity_is_a_new_driver() -> None:
-    """The old run's lease ends with it, even though the path and id are the same."""
+    """The old run's input expires with it, even though the path and id are the same."""
 
     async def scenario(relay: Relay, drivers, commands: asyncio.Queue, gate: Drive) -> None:
         await relay.announcements.present("abc")
@@ -465,9 +486,9 @@ def test_a_driver_that_restarts_under_a_new_identity_is_a_new_driver() -> None:
         # The path stays present across the restart, so one follow sees both runs.
         assert relay.followed == [f"{PREFIX}/abc"]
 
-        assert gate.holds(second)
-        assert not gate.apply(Command(kind="driver_left", driver_id="abc", identity=first.identity))
-        assert gate.driver == "abc"
+        assert gate.active(second)
+        assert not gate.apply(Command(kind="driver_left", driver_id="abc", identity=first.identity), now=0)
+        assert list(gate.drivers) == ["abc"]
 
     asyncio.run(watching(scenario))
 
@@ -508,7 +529,7 @@ def test_a_revoked_run_ends_and_nothing_it_sends_reaches_the_gate() -> None:
         # A heartbeat already queued ahead of the revoke.
         run.send(DRIVE)
         queued = await commands.get()
-        drivers.revoke(*gate.holder)
+        drivers.revoke(claim.driver_id, claim.identity)
         assert drivers.revoked(queued)
 
         # One still in flight stops the pump, which reports the departure last.

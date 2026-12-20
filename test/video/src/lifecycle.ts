@@ -35,6 +35,7 @@ function lifecycle() {
 				context: context?.state,
 				preview: preview.srcObject !== null,
 				devices: window.moqGpu.devices,
+				surfaces: window.moqGpu.surfaces,
 				retained: source !== undefined && publisher.sources.video.peek() === source,
 			};
 		},

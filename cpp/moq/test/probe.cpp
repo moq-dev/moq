@@ -1,10 +1,12 @@
 // Exercises the installed package end to end over a real QUIC session: connect, subscribe,
 // read a frame through a future, a continuation, and (on C++20) a coroutine, cancel pending
-// reads, and observe errors as returned values. Built with exceptions and RTTI disabled.
+// reads, and observe errors as returned values. Built with exceptions and RTTI disabled. With an
+// argument, it commits one fault instead (see fault).
 
 #include <moq/moq.hpp>
 
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -184,8 +186,10 @@ void group_finish_at()
 	};
 	ok(ok(track->append_group(at(10)), "append group 10")->finish_at(20), "finish group at 20");
 	CHECK(!ok(track->append_group(at(30)), "append group 30")->finish_at(25));
+	auto requests = ok(track->requests(), "fill requests");
 	ok(track->finish(), "finish ends track");
 	ok(broadcast->close(), "close finish_at broadcast");
+	CHECK(!ok(requests->requested_fill().get(), "fill after close"));
 }
 
 // A refresh reads back as published, and the first subscriber of a track with no group asks
@@ -241,6 +245,8 @@ void audio_roundtrip()
 	decoded.delay = moq::Delay{std::chrono::seconds(0), std::chrono::seconds(30)};
 	auto consumer = ok(moq::AudioConsumer::subscribe(receiver, {"tone", snapshot->audio.at("tone"), decoded}).get(),
 			   "audio consumer");
+	CHECK(consumer->sample_rate() == 48000);
+	CHECK(consumer->channels() == 2);
 	for (size_t packet = 0; packet < 8; packet++) {
 		std::vector<uint8_t> data(960 * 2 * sizeof(float));
 		for (size_t sample = 0; sample < 960; sample++) {
@@ -361,10 +367,42 @@ void minted_identity()
 	route->cancel();
 }
 
+// Negative controls for `just cpp sanitize`: each mode commits one fault that one sanitizer
+// reports, and exits 0 if none does, so a lane that stopped instrumenting fails instead of passing.
+int fault(int argc, const char *mode)
+{
+	if (std::strcmp(mode, "leak") == 0) {
+		// A handle the caller never releases.
+		auto *volatile leaked = new auto(moq::OriginProducer::init({}));
+		leaked = nullptr;
+		(void)leaked;
+		return 0;
+	}
+	if (std::strcmp(mode, "overflow") == 0) {
+		auto *volatile buffer = new char[8]();
+		// argc (2) keeps the index, one past the end, opaque to the compiler.
+		int read = buffer[argc + 6];
+		delete[] buffer;
+		return read & 0;
+	}
+	if (std::strcmp(mode, "undefined") == 0) {
+		volatile int base = INT_MAX;
+		// Stored, so the compiler cannot fold the overflowing sum away.
+		volatile int sum = base + argc;
+		(void)sum;
+		return 0;
+	}
+	std::fprintf(stderr, "unknown fault: %s\n", mode);
+	return 2;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
+	if (argc > 1) {
+		return fault(argc, argv[1]);
+	}
 	timestamp_roundtrip();
 	group_finish_at();
 	track_refresh();
@@ -437,6 +475,7 @@ int main()
 	moq::ClientConfig client_config;
 	client_config.tls.insecure = true;
 	client_config.versions = server_config.versions;
+	client_config.tokens = {"setup"};
 	client_config.implementation = moq::IMPLEMENTATION;
 	auto client = ok(moq::Client::init(client_config), "client init");
 	auto accepting = server->accept();
@@ -450,6 +489,26 @@ int main()
 	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "connect");
 	auto served = ok(serving.get(), "request accept");
+
+	auto tokens = session->tokens();
+	CHECK(tokens);
+	auto empty = tokens->watch("");
+	CHECK(!empty && std::holds_alternative<moq::Error::kConfig>(empty.error().get_variant()));
+	auto setup = ok(tokens->watch("setup"), "watch setup");
+	auto extra = ok(tokens->watch("extra"), "watch extra");
+	auto late = ok(tokens->watch("extra"), "watch late");
+	auto initial_status = extra->status();
+	CHECK(std::holds_alternative<moq::TokenVerdict::kPending>(initial_status.verdict.get_variant()) &&
+	      !initial_status.grant);
+	ok(tokens->set({"setup", "extra"}), "set tokens");
+	auto denied = ok(extra->changed().get(), "extra verdict");
+	const auto *reason = std::get_if<moq::TokenVerdict::kRefused>(&denied.verdict.get_variant());
+	CHECK(reason && std::holds_alternative<moq::Error::kUnsupported>(reason->error.get_variant()) && !denied.grant);
+	setup->cancel();
+	auto cancelled = setup->changed().get();
+	CHECK(!cancelled && std::holds_alternative<moq::Error::kCancelled>(cancelled.error().get_variant()));
+	auto granted = setup->status();
+	CHECK(std::holds_alternative<moq::TokenVerdict::kGranted>(granted.verdict.get_variant()) && granted.grant);
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");
@@ -538,7 +597,11 @@ int main()
 	CHECK(std::holds_alternative<moq::Error::kCancelled>(refused.error().get_variant()));
 
 	ok(broadcast->close(), "broadcast close");
+	auto delayed = ok(late->changed().get(), "late verdict");
+	CHECK(std::holds_alternative<moq::TokenVerdict::kRefused>(delayed.verdict.get_variant()));
 	session->cancel(0);
+	auto shutdown = late->changed().get();
+	CHECK(!shutdown && std::holds_alternative<moq::Error::kClosed>(shutdown.error().get_variant()));
 	served->cancel(0);
 	server->cancel();
 

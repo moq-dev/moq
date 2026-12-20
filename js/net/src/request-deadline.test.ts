@@ -1,14 +1,16 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { SessionCode, SessionError } from "./error.ts";
+import { SessionCode, SessionError, StreamCredit } from "./error.ts";
 import { toHop } from "./hop.ts";
 import { NativeSession } from "./ietf/session.ts";
 import { Subscriber as IetfSubscriber } from "./ietf/subscriber.ts";
 import { Version as Ietf } from "./ietf/version.ts";
+import { StreamId } from "./lite/stream.ts";
 import { Subscriber as LiteSubscriber } from "./lite/subscriber.ts";
 import { Version as Lite } from "./lite/version.ts";
 import * as Path from "./path.ts";
+import { fakeTransport } from "./transport.test-util.ts";
 
 // A transport whose creates wait for stream credit until `release`, or open at once.
 function limited(mode: "queue" | "open") {
@@ -28,14 +30,14 @@ function limited(mode: "queue" | "open") {
 			},
 		}),
 	});
-	const quic = {
+	const quic = fakeTransport({
 		closed: new Promise(() => {}),
 		createBidirectionalStream: (opts: unknown) => {
 			options.push(opts);
 			created.resolve();
 			return mode === "open" ? Promise.resolve(stream()) : slot.promise.then(stream);
 		},
-	} as unknown as WebTransport;
+	});
 	return {
 		quic,
 		created: created.promise,
@@ -51,8 +53,10 @@ const HOUR = Duration.millis(3_600_000);
 
 // A publisher may hold its answer, so a request waits until its caller leaves, as in Rust.
 // Cancellation resets opened streams and gives up queued opens without spending their credit.
+// A lite-07 subscription waits on credit only while it returns.
 for (const protocol of ["lite", "ietf"] as const) {
 	for (const mode of ["queue", "open"] as const) {
+		if (protocol === "lite" && mode === "queue") continue;
 		test(`${protocol}: ${mode} subscribe waits until its subscriber leaves`, async () => {
 			const clock = new Manual();
 			const installed = clock.install();
@@ -181,7 +185,7 @@ for (const protocol of ["lite", "ietf"] as const) {
 				protocol === "lite"
 					? new LiteSubscriber(transport.quic, Lite.DRAFT_06, toHop(1n))
 					: new IetfSubscriber({ session: new NativeSession(transport.quic, Ietf.DRAFT_18, true) });
-			const announced = subscriber.routes();
+			const announced = subscriber.wireRoutes();
 			try {
 				await transport.created;
 				await clock.advance(Duration.ZERO);
@@ -234,13 +238,13 @@ for (const protocol of ["lite", "ietf"] as const) {
 
 for (const protocol of ["lite", "ietf"] as const) {
 	test(`${protocol}: a create the closed session fails reports the session`, async () => {
-		const quic = {
+		const quic = fakeTransport({
 			closed: Promise.resolve({ closeCode: SessionCode.Unauthorized, reason: "bye" }),
 			createBidirectionalStream: () =>
 				Promise.reject(
 					Object.assign(new Error("session closed"), { source: "session", streamErrorCode: null }),
 				),
-		} as unknown as WebTransport;
+		});
 		const subscriber =
 			protocol === "lite"
 				? new LiteSubscriber(quic, Lite.DRAFT_07, toHop(1n))
@@ -258,3 +262,75 @@ for (const protocol of ["lite", "ietf"] as const) {
 		}
 	});
 }
+
+// A lite-07 subscription's TRACK stays open until its SUBSCRIBE answers, so credit that never
+// returns could hold both for good: the subscription fails once its line admits nothing for five
+// seconds, leaving the streams admitted after it unused.
+test("lite-07: a subscription fails once stream credit stops returning", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const transport = limited("queue");
+	const subscriber = new LiteSubscriber(transport.quic, Lite.DRAFT_07, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const track = broadcast.track("video").subscribe();
+	try {
+		await transport.created;
+		await clock.advance(Duration.millis(4_999));
+		expect(track.closed.peek()).toBeUndefined();
+		await clock.advance(Duration.millis(1));
+		expect(await track.closed).toBeInstanceOf(StreamCredit);
+		transport.release();
+		await clock.advance(Duration.ZERO);
+		expect(transport.written).toEqual([]);
+		expect(transport.options).toEqual([{ waitUntilAvailable: true }, { waitUntilAvailable: true }]);
+	} finally {
+		track.close();
+		broadcast.close();
+		subscriber.close();
+		installed.close();
+	}
+});
+
+// Setups started together queue each SUBSCRIBE right behind its own TRACK, so the TRACK that takes
+// the last stream, held until its SUBSCRIBE answers, leaves that SUBSCRIBE next in line rather than
+// another setup's TRACK.
+test("lite-07: concurrent setups queue each SUBSCRIBE behind its own TRACK", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const admits: (() => void)[] = [];
+	const kinds: number[] = [];
+	const stream = () => {
+		let first = true;
+		return {
+			readable: new ReadableStream<Uint8Array>(),
+			writable: new WritableStream<Uint8Array>({
+				write: (bytes) => {
+					if (first) kinds.push(bytes[0]);
+					first = false;
+				},
+			}),
+		};
+	};
+	const quic = fakeTransport({
+		closed: new Promise(() => {}),
+		createBidirectionalStream: () => new Promise((resolve) => admits.push(() => resolve(stream()))),
+	});
+	const subscriber = new LiteSubscriber(quic, Lite.DRAFT_07, toHop(1n));
+	const broadcast = subscriber.consume(Path.from("room"));
+	const tracks = ["a", "b", "c"].map((name) => broadcast.track(name).subscribe());
+	try {
+		await clock.advance(Duration.ZERO);
+		// One stream at a time, each to the next open in line.
+		for (let i = 0; i < 6; i++) {
+			admits.shift()?.();
+			await clock.advance(Duration.ZERO);
+		}
+		const pair = [StreamId.Track, StreamId.Subscribe];
+		expect(kinds).toEqual([...pair, ...pair, ...pair]);
+	} finally {
+		for (const track of tracks) track.close();
+		broadcast.close();
+		subscriber.close();
+		installed.close();
+	}
+});

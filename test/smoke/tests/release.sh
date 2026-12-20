@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise release discovery without registry access or client toolchains.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../../sh/jq.sh"
 script=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/release.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -37,7 +39,7 @@ expect_tag() {
         cat "$work/err" >&2
         exit 1
     }
-    [[ $(jq -r '.tag_name' "$work/out") == "$expected" ]]
+    [[ $(jq --binary -r '.tag_name' "$work/out") == "$expected" ]]
     jq -e '.assets[0].browser_download_url == "https://example.com/asset.tar.gz"' "$work/out" >/dev/null
 }
 expect_error() {
@@ -51,7 +53,7 @@ expect_error() {
 }
 
 reset_pages
-jq -n '[{tag_name:"libmoq-v9",draft:true,prerelease:false},
+jq --binary -n '[{tag_name:"libmoq-v9",draft:true,prerelease:false},
     {tag_name:"libmoq-v8-rc1",draft:false,prerelease:true}] +
     ["libmoq-v7", "moq-gst-v6", "libmoq-v5" | {tag_name:.,draft:false,prerelease:false,
     assets:[{browser_download_url:"https://example.com/asset.tar.gz"}]}]' >"$RELEASE_FIXTURES/1.json"
@@ -62,7 +64,7 @@ echo 'ok: selects the first stable matching release and preserves its assets'
 cp "$RELEASE_FIXTURES/1.json" "$RELEASE_FIXTURES/2.json"
 cp "$RELEASE_FIXTURES/1.headers" "$RELEASE_FIXTURES/2.headers"
 printf 'link: <https://api.github.com/repositories/508763694/releases?per_page=100&page=2>; rel="next"\r\n' >>"$RELEASE_FIXTURES/1.headers"
-jq -n '[range(100) | {tag_name:("other-v" + tostring),draft:false,prerelease:false}]' >"$RELEASE_FIXTURES/1.json"
+jq --binary -n '[range(100) | {tag_name:("other-v" + tostring),draft:false,prerelease:false}]' >"$RELEASE_FIXTURES/1.json"
 expect_tag libmoq-v libmoq-v7
 expect_tag moq-gst-v moq-gst-v6
 echo 'ok: finds both clients beyond the first 100 releases'

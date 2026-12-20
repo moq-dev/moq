@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { isWebTransportUserAgentSupported, parseUserAgent } from "./browser.ts";
+import { isWebTransportUserAgentSupported } from "./browser.ts";
 
 test.each([
 	[
@@ -41,11 +41,10 @@ test.each([
 	expect(isWebTransportUserAgentSupported(userAgent)).toBeTrue();
 });
 
-test("iPadOS desktop Safari is WebKit and exposes its Safari version", () => {
+test("iPadOS desktop Safari is WebKit", () => {
 	const ua =
 		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
 	expect(isWebTransportUserAgentSupported(ua)).toBeFalse();
-	expect(parseUserAgent(ua)).toMatchObject({ webkit: true, ios: "unknown", safari: "18.5" });
 });
 test("desktop Edge's AppleWebKit token is Chromium", () => {
 	const ua =

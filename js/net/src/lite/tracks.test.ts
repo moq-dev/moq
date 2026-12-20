@@ -8,9 +8,11 @@ import { defined } from "../defined.test-util.ts";
 import { fromTransport, NotFound, SessionCode, StreamCode, StreamError } from "../error.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
+import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
+import { Front } from "../resume.ts";
 import { Reader, Stream, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import { LIMITS, type Limits } from "../util/limits.ts";
@@ -280,6 +282,7 @@ test("a peer's malformed listing closes the session", async () => {
 		],
 		[{ kind: "removed", name: "a", type: "track" } as const],
 		[{ kind: "synced" } as const, { kind: "synced" } as const],
+		[{ kind: "synced" } as const, { kind: "incomplete" } as const],
 	]) {
 		const { subscriber, listed, closing } = handPlayed();
 		const tracks = subscriber.consume(Path.from("room")).tracks();
@@ -293,9 +296,9 @@ test("a peer's malformed listing closes the session", async () => {
 	}
 });
 
-test("a listing past the announces cap is reset, and the session stays", async () => {
+test("a listing past the tracks cap is reset, and the session stays", async () => {
 	const cap = 3;
-	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, announces: cap } });
+	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, tracks: cap } });
 	const tracks = subscriber.consume(Path.from("room")).tracks();
 	const peer = await listed();
 	// Read in step: the reset withdraws whatever adds are still unread.
@@ -317,6 +320,35 @@ test("a listing past the announces cap is reset, and the session stays", async (
 	again.close();
 });
 
+test("a front reports the local listing limit while its session stays open", async () => {
+	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, tracks: 0 } });
+	const front = new Front();
+	front.serve(subscriber.consume(Path.from("room")));
+	const tracks = front.consumer.tracks();
+	try {
+		const peer = await listed();
+		await peer.send({ kind: "added", name: "a", type: "track", info });
+		await expect(tracks.next()).rejects.toThrow("too many listed tracks");
+		expect(closing).not.toHaveBeenCalled();
+	} finally {
+		tracks.close();
+		front.consumer.close();
+		subscriber.close();
+	}
+});
+
+test("a listing draws on the tracks cap, not the announces cap", async () => {
+	const { subscriber, listed, closing } = handPlayed({ limits: { ...LIMITS, announces: 0 } });
+	const tracks = subscriber.consume(Path.from("room")).tracks();
+	const peer = await listed();
+	for (let i = 0; i < 3; i++) await peer.send({ kind: "added", name: `t${i}`, type: "track", info });
+	await peer.send({ kind: "synced" });
+	for (let i = 0; i < 3; i++) expect(await next(tracks)).toBe(`+t${i}`);
+	expect(await next(tracks)).toBe("synced");
+	expect(closing).not.toHaveBeenCalled();
+	tracks.close();
+});
+
 // The budget's CPU slice is stubbed to pass on every check, so the yield does not depend on load
 // and a short flood still spans many slices.
 // biome-ignore lint/style/noRestrictedGlobals: stubs the host CPU clock the budget reads.
@@ -328,7 +360,7 @@ test("a flood of a peer's listing churn yields to the host's tasks", async () =>
 	const { subscriber, listed } = handPlayed();
 	const tracks = subscriber.consume(Path.from("room")).tracks();
 	const peer = await listed();
-	// Churn of one name never reaches the announces cap, so only the budget bounds it.
+	// Churn of one name never reaches the tracks cap, so only the budget bounds it.
 	const flood = await bytes(async (w) => {
 		await encodeTracksEvent(w, { kind: "added", name: "first", type: "track", info }, version);
 		for (let i = 0; i < 1024; i++) {
@@ -597,7 +629,7 @@ test("an identity-pinned front lists its serving route's tracks", async () => {
 	broadcastRoute.announce();
 
 	const reader = clientOrigin.consume();
-	const announced = reader.routes();
+	const announced = reader.wireRoutes();
 	expect(await announced.next()).toMatchObject({ prefix: Path.from("room"), kind: "start" });
 	const request = reader.request(Path.from("room"));
 	await settle();
@@ -652,4 +684,40 @@ test("lite-06 cannot list over a session", async () => {
 	broadcast.close();
 	client.abort();
 	server.abort();
+});
+
+test("a synced listing loses and regains completeness through lite-07 and a front", async () => {
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const lister = wireOf(route.broadcast).lister();
+	lister.synced();
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ transport: pair.server, url, publish: origin.consume() }),
+	]);
+	const front = new Front();
+	front.serve(wireOf(client).consume(Path.from("room")));
+	const tracks = front.consumer.tracks();
+	const legacy = front.consumer.tracks();
+	try {
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
+		expect(await next(legacy)).toBe("synced");
+		lister.unsync();
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "incomplete" });
+		defined(route.broadcast.createTrack("late"));
+		expect(await hooks.nextTracksUpdate(tracks)).toMatchObject({ kind: "added", name: "late" });
+		expect(await next(legacy)).toBe("+late");
+		lister.synced();
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
+		route.broadcast.removeTrack("late");
+		expect(await next(legacy)).toBe("-late");
+	} finally {
+		tracks.close();
+		legacy.close();
+		front.consumer.close();
+		origin.close();
+		client.abort();
+		server.abort();
+	}
 });

@@ -35,7 +35,7 @@ export interface Grant {
 	publish: Path.Prefixes;
 	/** The broadcasts this side may subscribe to from the peer. */
 	subscribe: Path.Prefixes;
-	/** When the grant lapses on the `@moq/clock` wall clock, or undefined for never. */
+	/** When the grant ends on the `@moq/clock` wall clock, or undefined for never; the acceptor revokes it then. */
 	expires?: Wall;
 }
 

@@ -103,3 +103,12 @@ rm -rf "$(cat "$scratch/binary.run")"
     exit 1
 }
 echo "cross-shell port reservations passed"
+
+# Verify the issuer as well as the leaf. A self-signed certificate without
+# CA constraints can issue a certificate that clients then refuse.
+(
+    cd "$scratch"
+    "$checkout/sh/demo/ca.sh"
+    "$checkout/sh/demo/cert.sh" relay
+    openssl verify -CAfile ca.pem -verify_hostname localhost relay.crt
+)

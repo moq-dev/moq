@@ -165,6 +165,17 @@ struct MkvTrack {
 	record: Option<Record>,
 	/// Where an audio track's open group closes.
 	join: crate::container::Join,
+	/// The CEA-608 captions an H.264 or H.265 track's SEI carries.
+	captions: Option<Box<Captioned>>,
+}
+
+/// The CEA-608 captions of a video track, read from its frames as they stream in and published as
+/// `cea608` text tracks while the SEI stays in the video.
+struct Captioned {
+	scanner: crate::codec::cea608::Scanner,
+	captions: crate::container::captions::Captions,
+	/// The open frame's presentation time and keyframe flag.
+	open: Option<(Timestamp, bool)>,
 }
 
 struct Record {
@@ -361,7 +372,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Select the container this importer wraps decoded media renditions in.
 	///
 	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
-	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	/// this input demuxes, since the tracks are discovered rather than named by the caller, except
+	/// the `cea608` caption tracks extracted from the video, which are always Legacy.
 	/// [`Cmaf`](hang::catalog::Container::Cmaf) is refused when the first track is declared, since a
 	/// block's payload streams into its frame.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
@@ -690,10 +702,34 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				TrackKind::Audio => crate::container::Kind::Audio,
 			},
 		)?;
+		let mut captions = None;
 		let (media, record) = match kind {
 			TrackKind::Video => {
 				let mut config = build_video_config(&codec_id, codec_private.as_ref(), video_children.as_deref())?;
 				config.container = self.container.clone();
+				let record = codec_private.as_deref().unwrap_or_default();
+				let captioned = match config.codec {
+					VideoCodec::H264(_) => Some((
+						crate::codec::cea608::avcc_length_size(record),
+						crate::codec::cea608::Codec::H264,
+					)),
+					VideoCodec::H265(_) => Some((
+						crate::codec::cea608::hvcc_length_size(record),
+						crate::codec::cea608::Codec::H265,
+					)),
+					_ => None,
+				};
+				captions = captioned.map(|(length_size, codec)| {
+					Box::new(Captioned {
+						scanner: crate::codec::cea608::Scanner::new(length_size, codec),
+						captions: {
+							let mut captions = crate::container::captions::Captions::new(self.catalog.clone(), codec);
+							captions.declare((codec.record)(record));
+							captions
+						},
+						open: None,
+					})
+				});
 				match config.codec {
 					VideoCodec::H264(_) | VideoCodec::H265(_) => {
 						let record = Record { config, keyframe: None };
@@ -717,6 +753,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				track: media,
 				record,
 				join: crate::container::Join::default(),
+				captions,
 			},
 		);
 
@@ -899,6 +936,18 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					let keyframe = match frames.kind {
 						// Any audio frame can open a group; the join decides where one closes.
 						TrackKind::Audio => {
+							// A block a whole span past the open group's start can't continue it,
+							// so the group closes before it rather than taking the gap as a packet's
+							// spacing, which would estimate its end past this block. A block's laced
+							// frames stay in one group.
+							if let Media::Audio(audio) = &mut track.track
+								&& frames.index == 0 && !audio.needs_keyframe()
+								&& track.join.gaps(Timestamp::from_nanos(frames.pts_ns)?)
+							{
+								// A BlockDuration read after its block reached the join, not the producer.
+								let known = track.join.reach().map(|reach| self.timebase.shift(reach)).transpose()?;
+								audio.cut_before(timestamp, known)?;
+							}
 							let opens = track.track.needs_keyframe();
 							if opens {
 								track.join.reset();
@@ -924,6 +973,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						// A keyframe a failed block cut short starts over.
 						record.keyframe = Some(crate::codec::video::InBand::new(&record.config)?);
 					}
+					if let Some(captioned) = &mut track.captions {
+						// A frame a failed block cut short leaves no captions.
+						captioned.scanner.finish();
+						captioned.open = Some((timestamp, keyframe));
+					}
 					frames.open.insert(frame)
 				}
 			};
@@ -936,6 +990,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				{
 					scan.scan(bytes);
 				}
+				if let Some(captioned) = &mut track.captions {
+					captioned.scanner.push(bytes);
+				}
 			}
 			chunk = rest;
 			if frame.remaining() > 0 {
@@ -943,6 +1000,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			let frame = frames.open.take().expect("a frame is open");
 			track.track.commit(frame)?;
+			if let Some(captioned) = &mut track.captions
+				&& let Some((timestamp, keyframe)) = captioned.open.take()
+			{
+				let access = captioned.scanner.finish();
+				captioned.captions.push(timestamp, None, keyframe, access);
+			}
 			if let Some(Record {
 				mut config,
 				keyframe: Some(scan),
@@ -1055,6 +1118,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		for track in self.tracks.values_mut() {
 			// End every track even on refusal, keeping the first error. A track whose finish fails
 			// is given up, so none is left taking frames.
+			if let Some(captioned) = &mut track.captions {
+				captioned.captions.end();
+			}
 			result = result.and(track.track.end());
 		}
 		match &result {
@@ -1678,6 +1744,7 @@ mod tests {
 
 	#[test]
 	fn ignored_payload_does_not_accumulate_under_a_large_metadata_master() {
+		let _clock = crate::clock::mock();
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve());
@@ -1701,6 +1768,7 @@ mod tests {
 
 	#[test]
 	fn completed_live_elements_do_not_accumulate_a_metadata_prefix() {
+		let _clock = crate::clock::mock();
 		let mut header = Vec::new();
 		{
 			let mut writer = WebmWriter::new(&mut header);
@@ -1822,7 +1890,7 @@ mod tests {
 
 	const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_block_streams_into_its_frame_before_it_completes() {
 		const SIZE: usize = 1024 * 1024;
 		let (mut import, catalog, consumer) = import();
@@ -1852,6 +1920,7 @@ mod tests {
 
 	#[test]
 	fn a_block_past_the_frame_limit_is_refused_before_its_payload() {
+		let _clock = crate::clock::mock();
 		let (mut import, _catalog, _consumer) = import();
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
 		let err = import.decode(&simple_block(1, 1 << 40)).unwrap_err();
@@ -1875,6 +1944,7 @@ mod tests {
 
 	#[test]
 	fn a_track_entry_publishes_before_its_tracks_master_ends() {
+		let _clock = crate::clock::mock();
 		let (mut import, _catalog, _consumer) = import();
 		let mut data = Vec::new();
 		{
@@ -1958,6 +2028,7 @@ mod tests {
 
 	#[test]
 	fn unused_track_fields_are_discarded_as_they_arrive() {
+		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
 		// Name, Language, and LanguageIETF have no effect on output.
 		for id in [&[0x53, 0x6e][..], &[0x22, 0xb5, 0x9c], &[0x22, 0xb5, 0x9d]] {
@@ -1971,6 +2042,7 @@ mod tests {
 
 	#[test]
 	fn unsupported_projection_private_data_is_not_held() {
+		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
 		for projection_type in [0, 1] {
 			// Video: PixelWidth 320, PixelHeight 240, then Projection: ProjectionType, then the
@@ -2013,6 +2085,7 @@ mod tests {
 
 	#[test]
 	fn leaves_larger_than_supported_are_refused_at_their_header() {
+		let _clock = crate::clock::mock();
 		const HUGE: u64 = 1 << 30;
 		let ebml = [
 			header(&[0x1a, 0x45, 0xdf, 0xa3], HUGE + 16),
@@ -2118,6 +2191,7 @@ mod tests {
 
 	#[test]
 	fn hvcc_sei_is_discarded_as_it_arrives() {
+		let _clock = crate::clock::mock();
 		// Like x265's encoder settings: prefix SEI (39) arrays, here of NAL units at the 64 KiB limit.
 		let sei = hvcc_array(39, 2, u16::MAX);
 		let (canonical, record) = hvcc_around(&[sei.clone(), sei]);
@@ -2140,6 +2214,7 @@ mod tests {
 
 	#[test]
 	fn hvcc_past_its_parameter_sets_or_framing_is_refused() {
+		let _clock = crate::clock::mock();
 		let (_, record) = hvcc_around(&[]);
 		let unsupported = [
 			// One more VPS, SPS, or PPS than there are ids, counted across arrays.
@@ -2177,6 +2252,7 @@ mod tests {
 
 	#[test]
 	fn unused_codec_fields_are_discarded_as_they_arrive() {
+		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
 		// A CodecID longer than any supported one fails only a track that needs its codec.
 		for (track_type, supported) in [(3, true), (1, false)] {
@@ -2204,7 +2280,7 @@ mod tests {
 		let _finished = import.finish().unwrap();
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn skipped_and_unknown_track_payloads_are_discarded_as_they_arrive() {
 		let (mut import, catalog, consumer) = import();
 		// Track 2 is a role the importer skips; track 9 is never declared.
@@ -2229,6 +2305,7 @@ mod tests {
 	/// Output nobody reads is evicted by its track, so the importer keeps accepting input.
 	#[test]
 	fn unread_output_does_not_stall_the_importer() {
+		let _clock = crate::clock::mock();
 		let (mut import, _catalog, _consumer) = import();
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();
 		let payload = vec![3; 1024 * 1024];
@@ -2340,7 +2417,7 @@ mod tests {
 		drop(import);
 	}
 
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_drop_fails_the_frame_cut_short() {
 		let (mut import, catalog, consumer) = import();
 		import.decode(&live(vec![entry(1, 1, "V_VP9")])).unwrap();

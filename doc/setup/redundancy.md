@@ -57,6 +57,31 @@ again as a new broadcast. This is not a fixed primary/standby priority unless
 the routes' costs make it one, and a restarted publisher takes a fresh
 identity, so it may rank either way.
 
+A publisher can also stall without its route going: an importer whose source
+froze keeps its session and announcement, so the path keeps resolving to it.
+Turn on `cluster.standby` (`--cluster-standby`) where the followers read, on
+their relay or on a `moq` client itself, to switch past it: once no track read
+from the winning publisher shows a new frame for the readers' max age (2s for
+readers asking none) while another publisher's copy keeps advancing, that node
+first watches each of the winning publisher's other routes for that max age,
+then replaces the silent publisher with the live one at the path and its
+followers switch to it, as above. With three or more publishers, the node gives
+each of the others a turn, waiting twice as long after each full round, until
+one shows progress. Both publishers quiet switches nothing, and the silent
+publisher wins again only once the live one stops serving the path or leaves it,
+or the silent one leaves the path or restarts with a newer epoch, whether or not
+anyone still follows the path. Every publisher must announce the path itself
+under an identity it names and reach that node over `moq-lite-07`, or publish
+in that node's own process: one that crossed an older wire on the way is never
+watched, even connected directly. See
+[Cluster](/bin/relay/cluster) for what a standby costs.
+
+```bash
+moq --connect https://edge.example.com/anon --connect-version moq-lite-07 \
+    --cluster-standby --broadcast event.hang \
+    export ts --stitch --follow 10s > event.ts
+```
+
 The path stays announced across the switch, and a follower hands out the
 replacement broadcast. Players that follow the path begin it. Existing
 subscriptions stay on the old identity while it remains available, unless the
@@ -125,8 +150,10 @@ only publisher cannot be repaired by adding routes to it.
 
 ## Hitless protection at the boundaries
 
-For ST 2022-7 protection downstream, form both RTP legs from one broadcast and
-supply matching RTP packetization in the downstream system. Independent
+For ST 2022-7 protection downstream, form both RTP legs from one broadcast.
+Two [`moq export ts --passthrough --rtp`](/bin/ts#passthrough-mode) exports of a
+constant-rate source send matching datagrams through independent importers and
+relays; otherwise supply matching RTP packetization in the downstream system. Independent
 publishers switching at one path are different broadcasts, so their output is
 not a pair of identical protection legs.
 

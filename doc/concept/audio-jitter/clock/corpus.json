@@ -48,5 +48,27 @@
 			{ "tracks": ["video", "audio"], "start": 0, "every": 10, "frames": 300, "offsets": [0, 10], "reference": 0 },
 			{ "tracks": ["audio"], "start": 3000, "every": 20, "frames": 300, "offsets": [70], "reference": 0 }
 		]
+	},
+	{
+		"name": "speaker-latency-deadband",
+		"about": "A 60 ms step exceeds half the network target despite 250 ms of speaker latency",
+		"delay": 310,
+		"audio": { "network": 60, "extra": 250 },
+		"runs": [
+			{ "tracks": ["audio"], "start": 0, "every": 20, "frames": 100, "offsets": [5], "reference": 5 },
+			{ "tracks": ["audio"], "start": 2000, "every": 20, "frames": 101, "offsets": [65], "reference": 65 }
+		]
+	},
+	{
+		"name": "mixed-targets",
+		"about": "Video sets the 50 ms deadband while audio sets the presentation delay",
+		"delay": 290,
+		"audio": { "network": 40, "extra": 250 },
+		"video": { "network": 100, "extra": 30 },
+		"runs": [
+			{ "tracks": ["audio", "video"], "start": 0, "every": 10, "frames": 200, "offsets": [0], "reference": 0 },
+			{ "tracks": ["audio", "video"], "start": 2000, "every": 10, "frames": 400, "offsets": [40], "reference": 0 },
+			{ "tracks": ["audio", "video"], "start": 6000, "every": 10, "frames": 402, "offsets": [60], "reference": 60 }
+		]
 	}
 ]

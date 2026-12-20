@@ -16,11 +16,13 @@ mod paths;
 mod reset;
 mod schedule;
 
-/// The transport every characterization pair runs: Cubic with deterministic packet numbers
+/// The transport every characterization pair runs: Cubic with deterministic packet numbers, and
+/// RFC 9000's 25 ms `max_ack_delay`, which caps the adaptive ACK_FREQUENCY request at its floor
 fn transport() -> transport::Config {
 	transport::Config {
 		congestion: Arc::new(congestion::cubic::Config::default()),
 		deterministic_packet_numbers: true,
+		max_ack_delay: Duration::from_millis(25),
 		..transport::Config::default()
 	}
 }

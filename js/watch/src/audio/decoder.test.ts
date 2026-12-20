@@ -26,13 +26,15 @@ const { Decoder } = await import("./decoder.ts");
 
 // Every context built, and a gate the worklet module load waits on.
 let contexts: FakeContext[] = [];
+// The output latency each context built reports, in seconds.
+let outputLatency = 0;
 let moduleLoaded: Promise<void> = Promise.resolve();
 
 class FakeContext extends EventTarget {
 	state: AudioContextState = "running";
-	readonly currentTime = 0;
+	currentTime = 0;
 	readonly baseLatency = 0;
-	readonly outputLatency = 0;
+	readonly outputLatency = outputLatency;
 	readonly sampleRate: number;
 	// No output position yet, so the ring plays without a clock.
 	getOutputTimestamp(): AudioTimestamp {
@@ -123,7 +125,7 @@ class FakeWorklet {
 		const state: State = {
 			type: "state",
 			timestamp: ring.timestamp,
-			time: 0,
+			time: this.context.currentTime,
 			stalled: ring.stalled,
 			anchored: ring.anchored,
 			underruns: ring.underruns,
@@ -139,10 +141,12 @@ class FakeWorklet {
 	disconnect() {}
 }
 
+let decodedRate = 48_000;
+
 class FakeData {
-	readonly sampleRate = 48_000;
+	readonly sampleRate = decodedRate;
 	readonly numberOfChannels = 2;
-	readonly numberOfFrames = 960;
+	readonly numberOfFrames = this.sampleRate / 50;
 	readonly timestamp: number;
 	constructor(timestamp: number) {
 		this.timestamp = timestamp;
@@ -194,6 +198,7 @@ let audioSupport: (config: AudioDecoderConfig) => Promise<boolean>;
 beforeEach(() => {
 	audioSupport = async () => true;
 	frameTimestamp = 0;
+	decodedRate = 48_000;
 	codecs = 0;
 	codecErrors = [];
 	decodeThrows = undefined;
@@ -204,6 +209,7 @@ beforeEach(() => {
 	audioConfigs = [];
 	audioChunks = [];
 	contexts = [];
+	outputLatency = 0;
 	worklets = [];
 	moduleLoaded = Promise.resolve();
 	for (const name of globals) originals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -283,7 +289,7 @@ function feed() {
 	let currentConsumer: Container.Consumer | undefined;
 	const closed = new WeakSet<Container.Consumer>();
 	const queue: (Read | Error)[] = [];
-	const finished = new WeakSet<Container.Consumer>();
+	const finished = new WeakMap<Container.Consumer, (Read | Error)[]>();
 	let waiter:
 		| { consumer: Container.Consumer; resolve: (read: Read | undefined) => void; reject: (err: Error) => void }
 		| undefined;
@@ -291,7 +297,7 @@ function feed() {
 	spyOn(Container.Consumer.prototype, "next").mockImplementation(function (this: Container.Consumer) {
 		currentConsumer = this;
 		if (closed.has(this)) return Promise.resolve(undefined);
-		const read = queue.shift();
+		const read = (finished.get(this) ?? queue).shift();
 		if (read instanceof Error) return Promise.reject(read);
 		if (read || finished.has(this)) return Promise.resolve(read);
 		return new Promise<Read | undefined>((resolve, reject) => {
@@ -318,7 +324,7 @@ function feed() {
 	};
 	// Finish the track the current consumer reads.
 	const finish = () => {
-		if (currentConsumer) finished.add(currentConsumer);
+		if (currentConsumer) finished.set(currentConsumer, queue.splice(0));
 		waiter?.resolve(undefined);
 		waiter = undefined;
 	};
@@ -334,7 +340,7 @@ function feed() {
 	};
 }
 
-async function play(initial: Delay, buffered = false, cmaf = false) {
+async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Container.MAX_AGE) {
 	// These cases test timeline handover after the optional decoder has loaded.
 	if (cmaf) await import("@moq/hang/cmaf");
 	const { push, finish, reading, buffered: queued } = feed();
@@ -357,8 +363,7 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 	const relativeBroadcast = mock(() => consumer);
 	// Published, so finishing it declares the subscription's end as a publisher's FIN does. The
 	// reads themselves come from `feed`.
-	const publish = () =>
-		defined(producer.createTrack("audio", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }));
+	const publish = () => defined(producer.createTrack("audio", { timescale: Moq.Time.Timescale.MILLI, maxAge }));
 	let track = publish();
 	let audio = Catalog.AudioConfigSchema.parse({
 		codec: "opus",
@@ -384,6 +389,8 @@ async function play(initial: Delay, buffered = false, cmaf = false) {
 		in: { enabled, name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active },
 		relativeBroadcast,
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 
 	const delay = new Signal<Delay>(initial);
@@ -557,6 +564,30 @@ for (const cmaf of [false, true]) {
 	});
 }
 
+it("flushes on an unmarked jump and preserves continuous variable-duration packets", async () => {
+	const playback = await play(Duration.millis(100));
+	const reset = spyOn(AudioDecoder.prototype, "reset");
+	deferAudioOutput = true;
+	try {
+		for (const [at, duration] of [
+			[20, 20],
+			[60, 20],
+			[80, 40],
+			[120, 20],
+		] as const) {
+			const read = frame();
+			read.frame.timestamp = Duration.millis(at);
+			read.frame.duration = Duration.millis(duration);
+			playback.push(read);
+			await playback.caughtUp();
+			expect(reset).toHaveBeenCalledTimes(at === 20 ? 0 : 1);
+		}
+		expect(playback.inserted()).toContain(20_000);
+	} finally {
+		playback.close();
+	}
+});
+
 it("decodes an audio packet inside a group after a gap", async () => {
 	const playback = await play(Duration.millis(100));
 	try {
@@ -639,23 +670,23 @@ it("re-primes an AAC decoder on frames that state no duration", async () => {
 	}
 });
 
-// A subscription's head arrives newest-first, one group per frame. Chrome's AudioDecoder stamps every
-// output from its first input, so decoding the older frames after it shifts the rest of the track.
+// A head arriving newest-first, one group per frame, as a relay serving a live audience too sends it.
+// Chrome's AudioDecoder stamps every output from its first input, so decoding the older frames after
+// it shifts the rest of the track.
 for (const cmaf of [false, true]) {
 	it(`decodes a ${cmaf ? "CMAF" : "legacy"} buffered subscription head in timestamp order`, async () => {
 		const playback = await play(Duration.millis(100), true, cmaf);
 		try {
-			for (const ms of [140, 120, 100, 80, 60, 40, 20, 0]) {
+			for (const ms of [60, 40, 20, 0]) {
 				frameTimestamp = (ms - 20) * 1000;
 				playback.push({ ...frame(), group: BigInt(ms / 20) });
 				await playback.caughtUp();
 			}
 			expect(playback.inserted()).toEqual([]);
 
-			// The live edge moves on, so the head is complete and plays from its oldest frame, refilling
-			// the 100 ms floor.
-			frameTimestamp = 140_000;
-			playback.push({ ...frame(), group: 8n });
+			// Five 20 ms packets span the 100 ms floor, so the head plays from its oldest frame.
+			frameTimestamp = 60_000;
+			playback.push({ ...frame(), group: 4n });
 			await waitFor(playback.inserted, (value) => value.length >= 5);
 			expect(playback.inserted()).toEqual([0, 20_000, 40_000, 60_000, 80_000]);
 		} finally {
@@ -686,16 +717,18 @@ for (const cmaf of [false, true]) {
 		it("starts a buffered Opus head whose pre-skip outlasts the floor", async () => {
 			const playback = await play(Duration.millis(1000), true);
 			try {
-				// OpusHead, version 1, stereo, a 520 ms pre-skip of 24,960 samples: past the 500 ms floor, yet
-				// within the head the harness covers, since it queues nothing behind a released batch.
+				// OpusHead, version 1, stereo, a 520 ms pre-skip of 24,960 samples: past the 500 ms floor.
 				playback.restore({ description: "4f707573486561640102" + "8061" + "80bb0000" + "0000" + "00" });
 				await waitFor(
 					() => audioConfigs.at(-1),
 					(value) => value?.description !== undefined,
 				);
 				const target = playback.target().asMillis();
+				const first = frameTimestamp + 20_000;
 				while (frameTimestamp <= (target + 2000) * 1000) {
 					playback.push(frame());
+					// What arrives while the decode loop waits is still queued behind it, as a consumer reports.
+					playback.queued([{ start: Duration.micros(first), end: Duration.micros(frameTimestamp + 20_000) }]);
 					await playback.caughtUp();
 				}
 				// The first output to outlast the pre-skip lands at the start of the timeline.
@@ -812,6 +845,39 @@ function liveMax(subscription: Moq.Track.Subscription | undefined): Duration | n
 	return typeof start === "object" ? (start.live.max ?? Duration.ZERO) : undefined;
 }
 
+// A reply written in one burst has its future-dated end as the live edge, so a buffered player
+// joins the whole lookahead further back, where live playback joins at the delay. Fixed-delay mode
+// opens only the delivery subscription (skipping the 2 s NetEQ observer); `"auto"` mode opens both.
+for (const buffered of [false, true]) {
+	it(`joins ${buffered ? "a buffered" : "live"} subscription ${buffered ? "delay + lookahead" : "the delay"} behind the live edge`, async () => {
+		const joins: (Duration | null | undefined)[] = [];
+		const subscribe = Moq.Track.Consumer.prototype.subscribe;
+		const subscribes = spyOn(Moq.Track.Consumer.prototype, "subscribe").mockImplementation(function (
+			this: Moq.Track.Consumer,
+			...args: Parameters<typeof subscribe>
+		) {
+			const start = args[0]?.ranges?.[0]?.start;
+			joins.push(typeof start === "object" ? start.live.min : undefined);
+			return subscribe.apply(this, args);
+		});
+		const playback = await play(Duration.millis(100), buffered);
+		try {
+			await playback.play();
+			expect(joins).toEqual([Duration.millis(buffered ? 1100 : 100)]);
+			// Switching to `"auto"` opens the arrival-order observer subscription without restarting `read`.
+			playback.delay.set("auto");
+			await waitFor(
+				() => joins.length,
+				(n) => n === 2,
+			);
+			expect(joins).toHaveLength(2);
+		} finally {
+			subscribes.mockRestore();
+			playback.close();
+		}
+	});
+}
+
 describe("Decoder across a delay change", () => {
 	it("reaches back and trims the join for a catalog warmup no further than the delay cap", async () => {
 		const trims = spyOn(Terminal.prototype, "clear");
@@ -844,12 +910,26 @@ describe("Decoder across a delay change", () => {
 				(value) => value?.eq(base.add(DELAY_MAX)) === true,
 			);
 			await playback.play();
-			expect(asked.at(-1)).toEqual(base.add(DELAY_MAX));
+			expect(asked.at(-1)).toEqual(base);
 			expect(trims.mock.calls.at(-1)?.[1]).toBe(DELAY_MAX.asMicros());
 		} finally {
 			trims.mockRestore();
 			subscribes.mockRestore();
 			updates.mockRestore();
+			playback.close();
+		}
+	});
+
+	it("keeps a fixed 100 ms total with audio and video floors above it", async () => {
+		const playback = await play(Duration.millis(100));
+		const video = playback.sync.track({ target: new Signal(Duration.millis(186)) });
+		try {
+			playback.restore({ jitter: 186, delay: 300 });
+			await playback.play();
+			expect(playback.target()).toEqual(Duration.millis(100));
+			expect(playback.sync.out.maxDelay.peek()).toEqual(Duration.millis(100));
+		} finally {
+			video.close();
 			playback.close();
 		}
 	});
@@ -875,6 +955,23 @@ describe("Decoder across a delay change", () => {
 			}
 		});
 	}
+
+	it("resumes the same source when the fixed delay fits retention again", async () => {
+		const playback = await play(Duration.millis(100), false, false, Duration.millis(500));
+		try {
+			playback.delay.set(Duration.millis(600));
+			await waitFor(playback.error, Boolean);
+			expect(playback.error.peek()).toBeInstanceOf(RangeError);
+			playback.delay.set(Duration.millis(100));
+			await waitFor(playback.sync.out.delay, (value) => value.eq(Duration.millis(100)));
+			await waitFor(playback.codecs, (value) => value === 2);
+			expect(playback.error.peek()).toBeUndefined();
+			await playback.play();
+			expect(playback.codecs()).toBe(2);
+		} finally {
+			playback.close();
+		}
+	});
 
 	it("rebuilds on a switch to and from instant", async () => {
 		const playback = await play(Duration.millis(100));
@@ -1022,6 +1119,55 @@ describe("Decoder across a rendition's absence", () => {
 			playback.close();
 		}
 	});
+
+	it("fills buffered startup while suspended and stops decoding until resume", async () => {
+		const playback = await play(Duration.millis(100), true);
+		try {
+			const context = contexts[0];
+			await context.suspend();
+			for (let i = 0; i < 12; i++) playback.push(frame());
+			await waitFor(playback.sync.playing, Boolean);
+			const queued = audioInputs.length;
+			expect(queued).toBeLessThan(12);
+			await context.resume();
+			await playOut(playback.rings()[0]);
+			await waitFor(
+				() => audioInputs.length,
+				(count) => count === 12,
+			);
+		} finally {
+			playback.close();
+		}
+	});
+
+	for (const lost of [false, true]) {
+		it(`holds a distant utterance until the preceding PCM drains${lost ? " after packet loss" : ""}`, async () => {
+			const playback = await play(Duration.millis(100), true);
+			try {
+				await playback.play(5);
+				const [ring] = playback.rings();
+				const tail = ring.length;
+				playback.push({
+					kind: "end",
+					group: 0n,
+					end: Duration.micros(frameTimestamp + (lost ? 40_000 : 20_000)),
+				});
+				await playback.caughtUp();
+				frameTimestamp += 2_000_000;
+				const next = { ...frame(), group: 1n };
+				const flush = spyOn(AudioDecoder.prototype, "flush");
+				playback.push(next);
+				await waitFor(() => flush.mock.calls.length, Boolean);
+				await yieldNow();
+				expect(playback.inserted()).not.toContain(next.frame.timestamp.asMicros());
+				expect(ring.skips).toBe(0);
+				expect(drain(ring)).toBe(tail);
+				await waitFor(playback.inserted, (times) => times.includes(next.frame.timestamp.asMicros()));
+			} finally {
+				playback.close();
+			}
+		});
+	}
 
 	// A push-to-talk publisher stays enabled and declares where each utterance ends. The silence that
 	// follows is intentional: no stall, no underrun, the context keeps running for its comfort noise,
@@ -1287,18 +1433,240 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	it("rebuilds the graph on a new channel count", async () => {
+	for (const silent of ["mute", "finish"]) {
+		it(`retires the playing rendition when the selected one signals ${silent} without PCM`, async () => {
+			const playback = await play(Duration.millis(100));
+			const close = spyOn(AudioDecoder.prototype, "close");
+			try {
+				await playback.play();
+				const [ring] = playback.rings();
+				const held = ring.length;
+				playback.restore({ numberOfChannels: 1 });
+				await waitFor(playback.codecs, (n) => n === 2);
+				expect(close).not.toHaveBeenCalled();
+				if (silent === "finish") playback.finish();
+				else playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
+				await waitFor(playback.truncates, (n) => n === 1);
+				// The playing decoder stops at once, but what it already decoded is still due.
+				expect(close).toHaveBeenCalled();
+				expect(ring.length).toBe(held);
+				if (silent === "finish") await waitFor(playback.ended, Boolean);
+				else expect(playback.ended()).toBe(false);
+			} finally {
+				playback.close();
+			}
+		});
+	}
+
+	it("keeps buffered audio when the replacement has only caught up with the speaker", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
 		const playback = await play(Duration.millis(100));
 		try {
 			await playback.play();
+			const [ring] = playback.rings();
+			await clock.advance(Duration.millis(40));
+			ring.context.currentTime = 0.04;
+			ring.context.getOutputTimestamp = () => ({ contextTime: 0, performanceTime: 40 });
+			const output = [new Float32Array(1920), new Float32Array(1920)];
+			expect(ring.read(output)).toBe(1920);
+			await yieldNow();
+			expect(playback.timestamp()?.asMillis()).toBe(20);
 			playback.restore({ numberOfChannels: 1 });
-			await waitFor(
-				() => contexts.length,
-				(value) => value >= 2,
-			);
+			await waitFor(playback.codecs, (n) => n === 2);
+			// The output device already holds these packets. Neither can replace
+			// what the worklet still has to play from 60 ms onward.
+			frameTimestamp = 0;
+			await playback.play(2);
+			expect(playback.truncates()).toBe(0);
+			expect(ring.length).toBe(3840);
+			await playback.play(1);
+			expect(playback.truncates()).toBe(1);
+		} finally {
+			playback.close();
+			installed.close();
+		}
+	});
 
-			expect(contexts).toHaveLength(2);
-			expect(contexts[0].calls.close).toBe(1);
+	it("plays the first replacement packet when the declared tail has just drained", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			await playback.caughtUp();
+			expect(drain(ring)).toBe(6 * 960);
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			await playback.play(1);
+			expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(960);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("keeps rendering when a replacement overlaps the playhead of a declared tail", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.push({ kind: "end", group: 0n, end: Duration.micros(frameTimestamp + 20_000) });
+			await playback.caughtUp();
+			const output = [new Float32Array(960), new Float32Array(960)];
+			expect(ring.read(output)).toBe(960);
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			// First replacement packet starts exactly where the worklet is rendering.
+			frameTimestamp = 20_000;
+			await playback.play(1);
+			expect(playback.truncates()).toBe(1);
+			expect(ring.read(output)).toBe(960);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("decodes the outgoing audio held above the ring floor before switching", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const playback = await play(Duration.millis(1000), true);
+		try {
+			const timestamps = await playback.play(50);
+			playback.finish();
+			await waitFor(playback.sync.playing, Boolean);
+			const [ring] = playback.rings();
+			await waitFor(() => ring.playing, Boolean);
+			expect(playback.inserted().length).toBeLessThan(45);
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			// The replacement overlaps only the final 100 ms of the outgoing second.
+			frameTimestamp = 900_000;
+			await playback.play(55);
+			await yieldNow();
+			expect(playback.truncates()).toBe(0);
+			await playOut(ring);
+			expect(playback.truncates()).toBe(1);
+			expect(playback.inserted().slice(0, 46)).toEqual(timestamps.slice(0, 46));
+		} finally {
+			playback.close();
+			installed.close();
+		}
+	});
+
+	it("keeps playing through a layout change until the replacement emits PCM", async () => {
+		const playback = await play(Duration.millis(100));
+		const close = spyOn(AudioDecoder.prototype, "close");
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (value) => value === 2);
+			expect(contexts).toHaveLength(1);
+			expect(close).not.toHaveBeenCalled();
+			expect(playback.truncates()).toBe(0);
+			await playback.play(1);
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(playback.truncates()).toBe(1);
+			expect(playback.rings()).toEqual([ring]);
+			expect(ring.length).toBe(7 * 960);
+		} finally {
+			playback.close();
+		}
+	});
+
+	for (const [label, patch, rate] of [
+		["channel-count", { numberOfChannels: 1 }, 48_000],
+		["sample-rate", { sampleRate: 24_000 }, 24_000],
+		["codec", { codec: "mp4a.40.2" }, 48_000],
+	] as const) {
+		// A joining subscription's group opens up to its join span behind live, so the replacement's
+		// first frames land behind the outgoing tail, just ahead of the playhead.
+		it(`keeps the outgoing tail when a ${label} switch opens behind it`, async () => {
+			const clock = new Manual();
+			const installed = clock.install();
+			const playback = await play(Duration.millis(100));
+			try {
+				await playback.play(8);
+				const [ring] = playback.rings();
+				ring.read([new Float32Array(128), new Float32Array(128)]);
+				const held = ring.length;
+				decodedRate = rate;
+				playback.restore(patch);
+				await waitFor(playback.codecs, (value) => value === 2);
+				frameTimestamp = 20_000;
+				await playback.play(2);
+				await waitFor(playback.truncates, (value) => value === 1);
+				expect(playback.rings()).toEqual([ring]);
+				expect(ring.length).toBe(held);
+			} finally {
+				playback.close();
+				installed.close();
+			}
+		});
+	}
+
+	// A publisher that idled the rendition while nobody watched left its newest group ended, so a
+	// switch back reads that stale end before the frames of the group that resumed it.
+	it("keeps the outgoing tail when a switch back opens with a stale end", async () => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play(8);
+			const [ring] = playback.rings();
+			ring.read([new Float32Array(128), new Float32Array(128)]);
+			const held = ring.length;
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (value) => value === 2);
+			playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
+			await waitFor(playback.truncates, (value) => value === 1);
+			frameTimestamp = 20_000;
+			await playback.play(2);
+			expect(playback.rings()).toEqual([ring]);
+			expect(ring.length).toBe(held);
+			expect(playback.stalled()).toBe(false);
+		} finally {
+			playback.close();
+			installed.close();
+		}
+	});
+
+	it("cancels a rapid switch back without retiring or truncating the active decoder", async () => {
+		const playback = await play(Duration.millis(100));
+		const close = spyOn(AudioDecoder.prototype, "close");
+		try {
+			await playback.play();
+			playback.restore({ numberOfChannels: 1 });
+			await waitFor(playback.codecs, (value) => value === 2);
+			deferAudioOutput = true;
+			await playback.play(1);
+			playback.restore();
+			await waitFor(
+				() => close.mock.calls.length,
+				(n) => n === 1,
+			);
+			for (const emit of pendingAudio.splice(0)) emit();
+			expect(playback.truncates()).toBe(0);
+			expect(playback.codecs()).toBe(2);
+		} finally {
+			playback.close();
+		}
+	});
+
+	it("converts actual 24 kHz output onto the playing 48 kHz ring", async () => {
+		const playback = await play(Duration.millis(100));
+		try {
+			await playback.play();
+			const [ring] = playback.rings();
+			playback.restore({ sampleRate: 24_000 });
+			await waitFor(playback.codecs, (n) => n === 2);
+			decodedRate = 24_000;
+			await playback.play(2);
+			expect(playback.rings()).toEqual([ring]);
+			expect(playback.truncates()).toBe(1);
+			// 160 ms less the converter's sub-millisecond lookahead.
+			expect(ring.length).toBeGreaterThan(159 * 48);
+			expect(ring.length).toBeLessThanOrEqual(160 * 48);
 		} finally {
 			playback.close();
 		}
@@ -1447,6 +1815,19 @@ describe("Decoder stalls", () => {
 			playback.close();
 		}
 	}
+
+	it("keeps on-time groups eligible when the ring runs dry without stretch", async () => {
+		const updates = spyOn(Moq.Track.Subscriber.prototype, "update");
+		try {
+			await stopAfterPlaying(async (playback) => {
+				playback.stretch.set(Duration.ZERO);
+				await waitFor(() => updates.mock.calls.some(([sub]) => liveMax(sub)?.asMillis() === 130), Boolean);
+			});
+			expect(liveMax(updates.mock.calls.at(-1)?.[0])?.asMillis()).toBeGreaterThanOrEqual(100);
+		} finally {
+			updates.mockRestore();
+		}
+	});
 
 	it("counts a playing rendition that runs dry", async () => {
 		expect(await stopAfterPlaying(async () => {})).toEqual({ stalls: 1, feedback: 1 });
@@ -1653,6 +2034,7 @@ function legacyFrame(media: Duration): Moq.Group.Frame {
 	const timestamp = Moq.Varint.encode(media.asMicros());
 	const payload = new Uint8Array(timestamp.byteLength + 1);
 	payload.set(timestamp, 0);
+	payload[timestamp.byteLength] = 0x08; // One 20 ms Opus frame (RFC 6716, Table 1).
 	return { payload, timestamp: Moq.Time.Timestamp.fromMicros(media.asMicros()) };
 }
 
@@ -1679,9 +2061,12 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 		in: { enabled: new Signal(true), name: new Signal(Moq.Path.from("watched")) },
 		out: { catalog, active: new Signal({ closed: {} }) },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
 	} as unknown as Broadcast);
 	const source = new Source({ broadcast });
-	const sync = new Sync({ delay: new Signal<Delay>("auto") });
+	const delay = new Signal<Delay>("auto");
+	const sync = new Sync({ delay });
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
 	let track = defined(
@@ -1701,8 +2086,27 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 	const ring = () => worklets.findLast((worklet) => worklet.ring && insert.mock.contexts.includes(worklet.ring));
 	return {
 		sync,
+		delay,
 		enabled,
 		error: decoder.out.error,
+		jitter: defined(decoder.out.jitter),
+		// A muted preview observing the same arrivals through its own subscription.
+		preview(path: Moq.Path.Valid) {
+			enabled.set(false);
+			const consumer = new Container.Consumer(track.subscribe({ ranges: [{}] }), {
+				format: new Container.Legacy.Format("audio"),
+				delay: { min: Duration.millis(33), max: Duration.millis(33) },
+			});
+			const video = sync.track({ target: new Signal(Duration.millis(33)), active: () => ({ path, consumer }) });
+			const drain = async () => {
+				for (;;) {
+					const read = await consumer.next();
+					if (!read) return;
+					if (read.kind === "frame") video.received(read.frame.timestamp, read.frame.arrival);
+				}
+			};
+			return { consumer, video, drained: drain() };
+		},
 		// Lose one whole group without changing the following media timestamps or arrival cadence.
 		// An open fill nobody serves stands in for a session's feed, which owes the group until the
 		// reader gives up on it.
@@ -1783,6 +2187,55 @@ async function livePlayback(burst: number, priority?: Signal<number>) {
 	};
 }
 
+for (const same of [true, false]) {
+	it(`first unmute ${same ? "inherits the preview estimate" : "starts cold on another media path"}`, async () => {
+		outputLatency = 0.1;
+		const playback = await livePlayback(1);
+		const { consumer, video, drained } = playback.preview(same ? Moq.Path.empty() : Moq.Path.from("other"));
+		try {
+			await playback.run(20_000);
+			const warm = consumer.spread.peek().asMillis();
+			expect(warm).toBeLessThan(33);
+			expect(playback.sync.out.delay.peek().asMillis()).toBe(33);
+			playback.enabled.set(true);
+			await playback.run(20_100);
+			expect(playback.sync.out.delay.peek().asMillis()).toBe((same ? warm : 100) + 20 + 100);
+		} finally {
+			video.close();
+			consumer.close();
+			await drained;
+			await playback.close();
+		}
+	});
+}
+
+it("exposes the measured arrival jitter while decoding", async () => {
+	const smooth = await livePlayback(1);
+	try {
+		await smooth.run(20_000);
+		const steady = smooth.jitter.peek();
+		expect(steady?.asMillis()).toBeLessThan(33);
+
+		smooth.enabled.set(false);
+		await smooth.run(20_100);
+		expect(smooth.jitter.peek()).toBeUndefined();
+	} finally {
+		await smooth.close();
+	}
+
+	// Flushed in runs of 12, so each run's first frame lands ~220ms late.
+	const bursty = await livePlayback(12);
+	try {
+		expect(bursty.jitter.peek()).toBeUndefined();
+		await bursty.run(20_000);
+		expect(bursty.jitter.peek()?.asMillis()).toBeGreaterThan(200);
+	} finally {
+		await bursty.close();
+	}
+	// Closing mid-playback stops decoding, so no estimate remains.
+	expect(bursty.jitter.peek()).toBeUndefined();
+});
+
 // The arrival estimate and the ordered read are two subscriptions to one track, and the publisher
 // sees the higher priority, so a drop reaches it only when both follow.
 it("subscribes at the hang audio priority unless given one, and follows a change", async () => {
@@ -1860,6 +2313,30 @@ describe("Decoder across a rename or a pause", () => {
 			expect({ skips, silent: playback.counts.silent - before.silent }).toEqual({ skips: 0, silent: 0 });
 			expect(playback.ring()).toBe(ring);
 			expect(lowest.ge(delay)).toBe(true);
+		} finally {
+			await playback.close();
+		}
+	});
+
+	it("keeps the learned spread after a minute at a fixed delay and one late burst", async () => {
+		const playback = await livePlayback(1);
+		try {
+			await playback.run(20_000);
+			const warm = playback.sync.out.delay.peek();
+			const ring = playback.ring();
+			playback.delay.set(Duration.millis(100));
+			await playback.run(80_000);
+			expect(playback.sync.out.delay.peek()).toEqual(Duration.millis(100));
+			playback.delay.set("auto");
+			await playback.run(82_000);
+			expect(playback.sync.out.delay.peek()).toEqual(warm);
+			expect(playback.ring()).toBe(ring);
+
+			playback.burst = 40;
+			await playback.run(82_800);
+			playback.burst = 1;
+			await playback.run(85_000);
+			expect(playback.sync.out.delay.peek()).toEqual(warm);
 		} finally {
 			await playback.close();
 		}
@@ -2006,6 +2483,8 @@ it("starts above the decoded audio floor without expanding PCM storage", async (
 });
 
 it("waits for video support before allowing audio-only startup", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
 	const playback = await play(Duration.millis(100), true);
 	let resolve!: (supported: boolean) => void;
 	using _decoder = stubSupport({
@@ -2017,6 +2496,7 @@ it("waits for video support before allowing audio-only startup", async () => {
 	const source = new VideoSource({
 		broadcast: {
 			out: {
+				active: new Signal(undefined),
 				catalog: new Signal({
 					video: {
 						renditions: {
@@ -2025,6 +2505,8 @@ it("waits for video support before allowing audio-only startup", async () => {
 					},
 				}),
 			},
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 	});
 	const video = new VideoDecoder({ source, sync: playback.sync });
@@ -2034,6 +2516,9 @@ it("waits for video support before allowing audio-only startup", async () => {
 		const ring = playback.rings()[0];
 		expect(ring).toBeDefined();
 		expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(0);
+		await clock.advance(Duration.millis(201));
+		expect(playback.sync.playing.peek()).toBe(false);
+		expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(0);
 		resolve(false);
 		await waitFor(playback.sync.playing, (value) => Boolean(value));
 		expect(ring.read([new Float32Array(960), new Float32Array(960)])).toBe(960);
@@ -2041,6 +2526,7 @@ it("waits for video support before allowing audio-only startup", async () => {
 		video.close();
 		source.close();
 		playback.close();
+		installed.close();
 	}
 });
 
@@ -2155,6 +2641,8 @@ it("a rejected audio support probe does not leave buffered video waiting on a pe
 					},
 				}),
 			},
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
 		} as unknown as Broadcast,
 	});
 	const decoder = new Decoder({ source, sync });
@@ -2198,6 +2686,8 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 		const next = frame();
 		next.group = 1n;
 		playback.push(next);
+		// The ordered read reports the hole once it gives up on it, which releases the held head.
+		playback.push({ kind: "gap", timestamp: Duration.millis(620), duration: Duration.millis(880) });
 		await clock.advance(Duration.ZERO);
 		const ring = playback.rings()[0];
 		expect(ring.ring?.length).toBe(24000);
@@ -2219,12 +2709,19 @@ it.each([false, true])("releases shared startup across a hole in queued audio (C
 });
 
 // Audio may trail the clock by the stretch, or a buffered player's whole lookahead when that is longer,
-// and a zero stretch turns the time stretch off in either mode. The subscription reaches the
-// estimator's 2 s ceiling past the delay whatever the stretch is, while the ordered reader that
-// delivers the audio waits a hole out for as long as the ring could still play it: the delay it holds
-// plus that bound, never less than one stretch window.
-for (const buffered of [false, true]) {
-	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone`, async () => {
+// and a zero stretch turns the time stretch off in either mode. Fixed-delay mode runs only the ordered
+// delivery subscription (no 2 s NetEQ observer), and the device consumes part of the fixed delay.
+for (const [buffered, latency] of [
+	[false, 0],
+	[true, 0],
+	[false, 40],
+	[true, 40],
+] as const) {
+	it(`bounds ${buffered ? "buffered" : "live"} audio's lag by the stretch alone at ${latency} ms output latency`, async () => {
+		outputLatency = latency / 1000;
+		const held = 100 - latency;
+		const join = 1100;
+		const hole = (wait: number) => (buffered ? Math.max(held + wait, join) : held + wait);
 		// The max delay each subscription last asked for, in the order they opened.
 		const asked = new Map<Moq.Track.Subscriber, Duration | null | undefined>();
 		const subscribe = Moq.Track.Consumer.prototype.subscribe;
@@ -2249,16 +2746,16 @@ for (const buffered of [false, true]) {
 			await playback.play(12);
 			const bound = () => worklets.at(-1)?.terms?.bound;
 			expect(bound()).toBe(buffered ? 1000 : 200);
-			const budgets = (hole: number) => [Duration.millis(2100), Duration.millis(hole)];
-			expect([...asked.values()].slice(-2)).toEqual(budgets(buffered ? 1100 : 300));
+			// Fixed-delay mode skips the 2 s NetEQ observer, opening only the ordered delivery subscription.
+			expect([...asked.values()]).toEqual([Duration.millis(hole(200))]);
 			playback.stretch.set(Duration.millis(1500));
 			await waitFor(bound, (value) => value === 1500);
 			expect(bound()).toBe(1500);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(1600));
+			expect([...asked.values()]).toEqual([Duration.millis(hole(1500))]);
 			playback.stretch.set(Duration.ZERO);
 			await waitFor(bound, (value) => value === 0);
 			expect(bound()).toBe(0);
-			expect([...asked.values()].slice(-2)).toEqual(budgets(130));
+			expect([...asked.values()]).toEqual([Duration.millis(hole(30))]);
 		} finally {
 			subscribes.mockRestore();
 			updates.mockRestore();
@@ -2278,7 +2775,10 @@ for (const cmaf of [false, true]) {
 				await playback.caughtUp();
 				const inserted = playback.inserted().length;
 				const start = frameTimestamp;
-				for (const ms of [140, 120, 100, 80, 60, 40, 20, 0, 160]) {
+				// A newest-first head: buffered audio holds it until it spans the floor and plays it sorted,
+				// where live audio skips what is older than its live edge.
+				const head = buffered ? [80, 60, 40, 20, 0, 100] : [140, 120, 100, 80, 60, 40, 20, 0, 160];
+				for (const ms of head) {
 					frameTimestamp = start + (ms - 20) * 1000;
 					playback.push({ ...frame(), group: BigInt(1 + ms / 20) });
 					await playback.caughtUp();

@@ -138,6 +138,7 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 		codec: track.codec,
 		container,
 		description,
+		lang: track.lang,
 		sampleRate: positive("samplerate", track.samplerate ?? derived?.sampleRate ?? DEFAULT_SAMPLE_RATE),
 		numberOfChannels: positive(
 			"channelConfig",
@@ -151,24 +152,21 @@ function toAudioConfig(track: Msf.Track): Catalog.AudioConfig | undefined {
 	};
 }
 
-// MSF namespaces are absolute, but each side sees paths under its own connection root. Draft
-// catalogs repeat the publisher's full namespace on every track, so a namespace matching the
-// catalog's path on whole trailing segments is the catalog seen from a different root.
+// A publisher may repeat the full catalog namespace when the subscriber sees only its tail.
+// A shorter namespace can name a parent broadcast, so resolve it from the connection root.
 function namesCatalog(namespace: Path.Valid, base: Path.Valid): boolean {
 	if (namespace === base) return true;
-	const a = Path.parts(namespace);
-	const b = Path.parts(base);
-	if (a.length === 0 || b.length === 0) return false;
-	const endsWith = (long: string[], short: string[]) =>
-		short.length <= long.length && short.every((part, i) => part === long[long.length - short.length + i]);
-	return endsWith(a, b) || endsWith(b, a);
+	const target = Path.parts(namespace);
+	const catalog = Path.parts(base);
+	const offset = target.length - catalog.length;
+	return catalog.length > 0 && offset >= 0 && catalog.every((part, i) => part === target[offset + i]);
 }
 
 /**
  * Convert an MSF catalog to a hang catalog, as the player reads it.
  *
  * A track's `role` picks its kind: `video` and `audio` are renditions, and `caption`, `subtitle`,
- * or any other role with a text codec (`vtt`, `ttml`, `utf8`, `transcript`) is text, except `audiodescription`
+ * or any other role with a text codec (`vtt`, `ttml`, `utf8`, `transcript`, `cea608`) is text, except `audiodescription`
  * and `signlanguage`. A track without a role, an `audiodescription` track, and a timeline are
  * dropped, as is a track whose packaging is unusable. A later track with a repeated name removes
  * the earlier one, whatever its namespace or role, even when the later track is itself dropped.
@@ -221,7 +219,7 @@ export function toHang(msf: Msf.Catalog, base?: Path.Valid): Catalog.Root {
 			(track.role &&
 				track.role !== "audiodescription" &&
 				track.role !== "signlanguage" &&
-				["vtt", "ttml", "utf8", "transcript"].includes(track.codec ?? ""))
+				["vtt", "ttml", "utf8", "transcript", "cea608"].includes(track.codec ?? ""))
 		) {
 			const info = toContainer(track);
 			// A player selects usable renditions; an optional unsupported track cannot invalidate A/V.

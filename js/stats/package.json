@@ -10,18 +10,18 @@
 		".": "./src/index.ts"
 	},
 	"scripts": {
-		"check": "bun check --no-script",
+		"check": "bun check --no-script && bun check --no-script -p bench/tsconfig.json",
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
+		"@moq/clock": "workspace:^",
 		"@moq/json": "workspace:^",
 		"@moq/net": "workspace:^",
 		"@moq/signals": "workspace:^",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
-		"@moq/clock": "workspace:^",
 		"@types/bun": "^1.4.5",
-		"typescript": "7.0.2"
+		"typescript": "7.1.1-rc"
 	}
 }

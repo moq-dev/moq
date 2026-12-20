@@ -148,23 +148,19 @@ const CANDIDATES: &[&str] = &[
 	"mediafoundation",
 	#[cfg(target_os = "android")]
 	"mediacodec",
-	#[cfg(all(target_os = "linux", feature = "nvidia"))]
-	"nvdec",
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
 	"vaapi",
 	#[cfg(all(target_os = "linux", feature = "v4l2"))]
 	"v4l2",
 ];
 
-/// Open `name`, or `None` where the host cannot: no driver, no render node, no
-/// hardware. Same self-skip as the VAAPI round trip rather than `#[ignore]`, so
-/// these run wherever the hardware exists and are silent everywhere else.
-fn open(name: &str) -> Option<Box<dyn Backend>> {
+/// Open the decoder without allowing backend fallback.
+fn open(name: &str) -> Result<Box<dyn Backend>, crate::Error> {
 	let config = Config {
 		backend: Choice::Named(name.to_owned()),
 		..Config::new()
 	};
-	backend::open(&Codec::H264.into(), &config).ok()
+	backend::open(&Codec::H264.into(), &config)
 }
 
 /// The backends that opened on this host.
@@ -173,7 +169,7 @@ fn open(name: &str) -> Option<Box<dyn Backend>> {
 /// the host, so it is always here; asserting that keeps a suite that self-skips
 /// per backend from quietly self-skipping altogether.
 fn decoders() -> Vec<&'static str> {
-	let open: Vec<&'static str> = CANDIDATES.iter().copied().filter(|name| open(name).is_some()).collect();
+	let open: Vec<&'static str> = CANDIDATES.iter().copied().filter(|name| open(name).is_ok()).collect();
 	assert!(open.contains(&"openh264"), "the software H.264 decoder would not open");
 	open
 }
@@ -266,7 +262,7 @@ fn repeated_parameter_sets_start_the_following_access_unit() {
 
 /// Decode a whole fixture with one backend, in stream order.
 fn decode(name: &str, vector: &Vector) -> Vec<Frame> {
-	let mut decoder = open(name).expect("backend opened during probing");
+	let mut decoder = open(name).unwrap_or_else(|e| panic!("open {name}: {e}"));
 	let mut decoded = Vec::new();
 	for unit in access_units(vector) {
 		let frames = decoder
@@ -355,38 +351,42 @@ fn describe(got: &I420, want: &I420) -> String {
 /// backend the host can open.
 fn check(vector: &Vector) {
 	for name in decoders() {
-		for (i, got) in pictures(name, vector).into_iter().enumerate() {
-			match vector.expect {
-				Expect::Solid { y, u, v } => {
-					for (label, plane, value) in [("Y", got.y(), y), ("U", got.u(), u), ("V", got.v(), v)] {
-						if let Some((at, &sample)) = plane.iter().enumerate().find(|&(_, &b)| b != value) {
-							panic!(
-								"{name}: {} picture {i} {label} sample {at} is {sample}, expected {value}",
-								vector.name
-							);
-						}
+		check_pictures(name, vector);
+	}
+}
+
+fn check_pictures(name: &str, vector: &Vector) {
+	for (i, got) in pictures(name, vector).into_iter().enumerate() {
+		match vector.expect {
+			Expect::Solid { y, u, v } => {
+				for (label, plane, value) in [("Y", got.y(), y), ("U", got.u(), u), ("V", got.v(), v)] {
+					if let Some((at, &sample)) = plane.iter().enumerate().find(|&(_, &b)| b != value) {
+						panic!(
+							"{name}: {} picture {i} {label} sample {at} is {sample}, expected {value}",
+							vector.name
+						);
 					}
 				}
-				Expect::Reference(reference) => {
-					let size = crate::Size::new(vector.width, vector.height);
-					let len = I420::len(size).expect("reference size");
-					assert_eq!(
-						reference.len(),
-						len * vector.pictures,
-						"the reference decode for {} is not {} pictures of {}x{}",
-						vector.name,
-						vector.pictures,
-						vector.width,
-						vector.height
-					);
-					let want = I420::new(size, reference[i * len..(i + 1) * len].to_vec()).expect("reference picture");
-					assert!(
-						got.data() == want.data(),
-						"{name}: {} picture {i} differs from the reference decode ({})",
-						vector.name,
-						describe(&got, &want)
-					);
-				}
+			}
+			Expect::Reference(reference) => {
+				let size = crate::Size::new(vector.width, vector.height);
+				let len = I420::len(size).expect("reference size");
+				assert_eq!(
+					reference.len(),
+					len * vector.pictures,
+					"the reference decode for {} is not {} pictures of {}x{}",
+					vector.name,
+					vector.pictures,
+					vector.width,
+					vector.height
+				);
+				let want = I420::new(size, reference[i * len..(i + 1) * len].to_vec()).expect("reference picture");
+				assert!(
+					got.data() == want.data(),
+					"{name}: {} picture {i} differs from the reference decode ({})",
+					vector.name,
+					describe(&got, &want)
+				);
 			}
 		}
 	}
@@ -446,15 +446,72 @@ fn backends_agree() {
 	for vector in VECTORS {
 		let reference = pictures(anchor, vector);
 		for name in others {
-			for (i, (got, want)) in pictures(name, vector).iter().zip(&reference).enumerate() {
-				assert!(
-					got.data() == want.data(),
-					"{name} and {anchor} disagree on {} picture {i} ({})",
-					vector.name,
-					describe(got, want)
-				);
-			}
+			check_agreement(name, anchor, vector, &reference);
 		}
+	}
+}
+
+fn check_agreement(name: &str, anchor: &str, vector: &Vector, reference: &[I420]) {
+	for (i, (got, want)) in pictures(name, vector).iter().zip(reference).enumerate() {
+		assert!(
+			got.data() == want.data(),
+			"{name} and {anchor} disagree on {} picture {i} ({})",
+			vector.name,
+			describe(got, want)
+		);
+	}
+}
+
+/// `bframes_64x64_pattern_30f.h264` (libx264 High, three B-frames with a
+/// pyramid, a keyframe every 15) puts each access unit, in decode order, at this
+/// place in presentation order. Read off the order `ffprobe -show_frames`
+/// returns the pictures in, matched to `ffprobe -show_packets` by byte
+/// position.
+const BFRAMES_PRESENTATION: [u64; 30] = [
+	0, 4, 2, 1, 3, 6, 5, 9, 7, 8, 12, 10, 11, 14, 13, 15, 19, 17, 16, 18, 23, 21, 20, 22, 24, 26, 25, 28, 27, 29,
+];
+
+/// Decode the B-frame fixture with `decoder`, each access unit stamped with its
+/// presentation time, and check that the pictures come out in presentation
+/// order, flush included, each with its own access unit's timestamp.
+pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
+	let mut units = split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264"));
+	assert_eq!(units.len(), BFRAMES_PRESENTATION.len(), "the fixture split wrongly");
+	for (unit, place) in units.iter_mut().zip(BFRAMES_PRESENTATION) {
+		unit.timestamp = Timestamp::from_micros(place * FRAME_MICROS).expect("fixture timestamp");
+	}
+
+	// Only timestamps are kept, so each picture's surface returns to its
+	// backend's pool (MediaCodec has a few) as soon as it is read. Timestamps
+	// have no total order across scales, so they compare as microseconds.
+	let micros = |frames: Vec<Frame>| frames.into_iter().map(|frame| frame.timestamp.as_micros().unwrap());
+	let mut got: Vec<u128> = Vec::new();
+	for unit in units {
+		got.extend(micros(
+			decoder
+				.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+				.unwrap_or_else(|e| panic!("{name} failed to decode: {e}")),
+		));
+	}
+	got.extend(micros(
+		decoder
+			.flush_all()
+			.unwrap_or_else(|e| panic!("{name} failed to flush: {e}")),
+	));
+	let want: Vec<u128> = (0..BFRAMES_PRESENTATION.len() as u128)
+		.map(|place| place * FRAME_MICROS as u128)
+		.collect();
+	assert_eq!(got, want, "{name} returned pictures out of presentation order");
+}
+
+/// Every backend returns the pictures of a stream with B-frames in presentation
+/// order, which is what [`Decoder`](super::Decoder) and its callers rely on.
+#[test]
+#[cfg(feature = "openh264")]
+fn b_frames_come_out_in_presentation_order() {
+	for name in decoders() {
+		let mut decoder = open(name).unwrap_or_else(|e| panic!("open {name}: {e}"));
+		check_presentation_order(name, decoder.as_mut());
 	}
 }
 
@@ -465,39 +522,70 @@ fn backends_agree() {
 #[test]
 #[cfg(feature = "openh264")]
 fn timestamps_keep_their_scale() {
+	for name in decoders() {
+		check_timestamps(name);
+	}
+}
+
+fn check_timestamps(name: &str) {
 	let ninety_khz = moq_net::Timescale::new(90_000).unwrap();
 	let nanos = moq_net::Timescale::new(1_000_000_000).unwrap();
 	// Each tick is off the microsecond grid at its scale, as a real one is.
 	let scales = [(ninety_khz, 3003, 1), (nanos, 33_333_333, 1)];
 
-	for name in decoders() {
-		for (scale, step, offset) in scales {
-			let mut decoder = open(name).expect("backend opened during probing");
-			let mut sent = Vec::new();
-			let mut got = Vec::new();
-			for (i, unit) in access_units(&SEQ_PATTERN).into_iter().enumerate() {
-				let timestamp = Timestamp::new(i as u64 * step + offset, scale).unwrap();
-				assert_ne!(
-					Timestamp::from_micros(timestamp.as_micros().unwrap() as u64).unwrap(),
-					timestamp,
-					"the fixture timestamp must not be a whole microsecond"
-				);
-				sent.push(timestamp);
-				let frames = decoder
-					.decode_all(unit.payload, timestamp, unit.keyframe)
-					.unwrap_or_else(|e| panic!("{name} failed to decode: {e}"));
-				got.extend(frames.into_iter().map(|frame| frame.timestamp));
-			}
-
-			// The tail the group's end drains, which is what a transcode reads next.
-			let tail = decoder
-				.flush_all()
-				.unwrap_or_else(|e| panic!("{name} failed to flush: {e}"));
-			got.extend(tail.into_iter().map(|frame| frame.timestamp));
-
-			// IPPP with no reordering, so pictures come back in the order they were
-			// fed, every one of them once the drain has run.
-			assert_eq!(got, sent, "{name} changed a timestamp at {scale:?}");
+	for (scale, step, offset) in scales {
+		let mut decoder = open(name).unwrap_or_else(|e| panic!("open {name}: {e}"));
+		let mut sent = Vec::new();
+		let mut got = Vec::new();
+		for (i, unit) in access_units(&SEQ_PATTERN).into_iter().enumerate() {
+			let timestamp = Timestamp::new(i as u64 * step + offset, scale).unwrap();
+			assert_ne!(
+				Timestamp::from_micros(timestamp.as_micros().unwrap() as u64).unwrap(),
+				timestamp,
+				"the fixture timestamp must not be a whole microsecond"
+			);
+			sent.push(timestamp);
+			let frames = decoder
+				.decode_all(unit.payload, timestamp, unit.keyframe)
+				.unwrap_or_else(|e| panic!("{name} failed to decode: {e}"));
+			got.extend(frames.into_iter().map(|frame| frame.timestamp));
 		}
+
+		// The tail the group's end drains, which is what a transcode reads next.
+		let tail = decoder
+			.flush_all()
+			.unwrap_or_else(|e| panic!("{name} failed to flush: {e}"));
+		got.extend(tail.into_iter().map(|frame| frame.timestamp));
+
+		// IPPP with no reordering, so pictures come back in the order they were
+		// fed, every one of them once the drain has run.
+		assert_eq!(got, sent, "{name} changed a timestamp at {scale:?}");
+	}
+}
+
+#[cfg(all(target_os = "linux", feature = "nvidia", feature = "openh264"))]
+mod nvidia {
+	use super::*;
+
+	#[test]
+	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+	fn nvdec_matches_h264_references() {
+		for vector in VECTORS {
+			check_pictures("nvdec", vector);
+			check_agreement("nvdec", "openh264", vector, &pictures("openh264", vector));
+		}
+	}
+
+	#[test]
+	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+	fn nvdec_keeps_timestamp_scale() {
+		check_timestamps("nvdec");
+	}
+
+	#[test]
+	#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+	fn nvdec_b_frames_come_out_in_presentation_order() {
+		let mut decoder = open("nvdec").unwrap_or_else(|e| panic!("open nvdec: {e}"));
+		check_presentation_order("nvdec", decoder.as_mut());
 	}
 }

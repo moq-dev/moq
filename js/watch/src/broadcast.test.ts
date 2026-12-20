@@ -210,7 +210,7 @@ it("reports a catalog that ends empty as offline", async () => {
 		track: defined(published.createTrack(Catalog.TRACK)),
 		deltas: false,
 	});
-	const source = new Broadcast({ origin: owner, name, catalogFormat: "hang", enabled: true });
+	const source = new Broadcast({ origin: owner, name });
 	try {
 		await waitFor(source.out.status, (value) => value === "loading");
 		producer.finish();
@@ -846,6 +846,16 @@ describe("cross-broadcast renditions", () => {
 						remote: video("avc1.640028", "../private/source"),
 					},
 				},
+				thumbnail: {
+					renditions: {
+						preview: {
+							mime: "image/jpeg",
+							width: Catalog.u53(320),
+							height: Catalog.u53(180),
+							broadcast: Path.normalizeRelative("../private/source"),
+						},
+					},
+				},
 			} as Catalog.Root,
 		});
 
@@ -858,6 +868,7 @@ describe("cross-broadcast renditions", () => {
 						.join(",") === "local",
 			);
 			expect(videoRenditions(source)).toEqual(["local"]);
+			expect(source.out.catalog.peek()?.thumbnail?.renditions).toEqual({});
 
 			// The source is announced, so it becomes usable without a new catalog.
 			const published = publish(owner, Path.from("private/source"));
@@ -869,6 +880,7 @@ describe("cross-broadcast renditions", () => {
 						.join(",") === "local,remote",
 			);
 			expect(videoRenditions(source)).toEqual(["local", "remote"]);
+			expect(source.out.catalog.peek()?.thumbnail?.renditions.preview).toBeDefined();
 
 			// ...and withdrawn again when it goes away.
 			published.close();
@@ -880,6 +892,7 @@ describe("cross-broadcast renditions", () => {
 						.join(",") === "local",
 			);
 			expect(videoRenditions(source)).toEqual(["local"]);
+			expect(source.out.catalog.peek()?.thumbnail?.renditions).toEqual({});
 		} finally {
 			source.close();
 			owner.close();

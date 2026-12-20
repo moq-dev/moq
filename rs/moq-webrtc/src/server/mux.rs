@@ -19,10 +19,15 @@
 //! and a spoofed source proves nothing. The claim takes the address once the
 //! claimant's own ICE connects, if the address answered one of the claimant's checks
 //! ([`Route::confirm`]), which proves its peer is there since only that address saw the
-//! check (STUN responses go to both sessions meanwhile), or once the holder ends. So
+//! check (STUN responses and DTLS go to both sessions meanwhile), or once the holder ends. So
 //! a peer that re-offers from the same address reaches its new session, and neither
 //! a forged request nor a session answering its own check from a spoofed source
-//! moves anyone's traffic.
+//! moves anyone's traffic. DTLS goes to the claimant too because a re-offering peer starts
+//! its handshake as soon as its own ICE connects, which can be just before ours confirms;
+//! otherwise its first flight would reach only the abandoned session and wait out a
+//! retransmit. str0m accepts DTLS from any source but answers only on its ICE-selected
+//! pair, so a forged claimant cannot reply toward the claimed address. Media stays with
+//! the holder, so a standing forged claim copies no media, and the copy counts only once.
 //!
 //! Backpressure mirrors a UDP socket buffer: each session has a bounded inbox
 //! and a full inbox drops the datagram (WebRTC tolerates loss). A closed inbox
@@ -34,11 +39,15 @@
 //! own short list, and a session's end removes its entries without a sweep.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::io::IoSliceMut;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use crate::ice::{Inbound, Packet};
+use kuic_sock::udp::{RecvMeta, UdpSocketState};
+use socket2::{Domain, Protocol, Socket, Type};
 use str0m::ice::{IceCreds, StunMessage};
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
@@ -84,6 +93,7 @@ struct Entry {
 /// One per [`Server`](crate::server::Server), bound when the server is.
 pub(crate) struct Mux {
 	socket: Arc<UdpSocket>,
+	state: Arc<UdpSocketState>,
 	/// The address `socket` is bound to.
 	local: SocketAddr,
 	registry: Arc<Mutex<Registry>>,
@@ -123,12 +133,33 @@ impl Drop for Registration {
 
 /// A session's handle on its routing, which it confirms an address on.
 pub(crate) struct Route {
+	pub(crate) state: Arc<UdpSocketState>,
+	// The public candidate can be forwarded to a different local IP. Keep each
+	// peer's paths separate, even when it checks several candidates at once.
+	paths: VecDeque<((SocketAddr, SocketAddr), IpAddr)>,
 	ufrag: String,
 	registry: Arc<Mutex<Registry>>,
 }
 
 impl Route {
-	/// Take `src` if this session claimed it: its ICE connected, and `src` answered a check
+	pub(crate) fn learn(&mut self, peer: SocketAddr, candidate: SocketAddr, ip: IpAddr) {
+		let pair = (crate::ice::canonical(peer), candidate);
+		self.paths.retain(|(key, _)| *key != pair);
+		self.paths.push_front((pair, ip));
+		self.paths.truncate(MAX_ADDRS);
+	}
+
+	pub(crate) fn source(&self, peer: SocketAddr, candidate: SocketAddr) -> Option<IpAddr> {
+		let pair = (crate::ice::canonical(peer), candidate);
+		self.paths.iter().find(|(key, _)| *key == pair).map(|(_, ip)| *ip)
+	}
+
+	/// A request for an unknown ufrag can fall through to the address holder.
+	pub(crate) fn named_by(&self, request: &StunMessage<'_>) -> bool {
+		request.split_username().is_some_and(|(local, _)| self.ufrag == local)
+	}
+
+	/// Take `src` if this session claimed it: its ICE connected, and `src` successfully answered a check
 	/// the session sent there, which proves its peer is at `src` (see `ice::agent::answers_check`).
 	pub(crate) fn confirm(&self, src: SocketAddr) {
 		let mut registry = self.registry.lock().unwrap();
@@ -142,23 +173,40 @@ impl Route {
 }
 
 impl Registry {
+	fn register(&mut self, creds: &IceCreds, sender: mpsc::Sender<Packet>) {
+		let entry = Arc::new(Entry {
+			ufrag: creds.ufrag.clone(),
+			pass: creds.pass.clone(),
+			sender,
+		});
+		self.by_ufrag.insert(
+			creds.ufrag.clone(),
+			Session {
+				entry,
+				addrs: VecDeque::new(),
+			},
+		);
+	}
+
 	/// The sessions a datagram from `src` goes to.
 	///
 	/// A binding request goes to the session it names. Signed with that session's password,
 	/// it takes `src` if no live session holds it, or else claims it. A forged one moves
 	/// nothing, and the named session drops it. A STUN answer goes to both the holder and
-	/// the claimant, since either may have sent the check; anything else to the holder.
-	fn route(&mut self, src: SocketAddr, datagram: &Datagram) -> [Option<Arc<Entry>>; 2] {
+	/// the claimant, since either may have sent the check, and so does DTLS, since a
+	/// re-offering peer's first flight can beat its claim's confirm; media to the holder.
+	fn route(&mut self, src: SocketAddr, datagram: &Datagram) -> ([Option<Arc<Entry>>; 2], bool) {
 		match datagram {
 			Datagram::Request(request) => {
 				let named = (request.split_username())
 					.and_then(|(local, _remote)| self.by_ufrag.get(local))
 					.map(|session| session.entry.clone());
 				let Some(entry) = named else {
-					return [self.holder(src), None];
+					return ([self.holder(src), None], false);
 				};
 				let hmac = self.hmac;
-				if request.verify(entry.pass.as_bytes(), |key, payloads| hmac.sha1_hmac(key, payloads)) {
+				let signed = request.verify(entry.pass.as_bytes(), |key, payloads| hmac.sha1_hmac(key, payloads));
+				if signed {
 					match self.holder(src) {
 						None => {
 							self.by_addr.insert(src, entry.clone());
@@ -176,10 +224,10 @@ impl Registry {
 					}
 					self.touch(&entry, src);
 				}
-				[Some(entry), None]
+				([Some(entry), None], signed)
 			}
-			Datagram::Answer => [self.holder(src), self.claims.get(&src).cloned()],
-			Datagram::Other => [self.holder(src), None],
+			Datagram::Answer | Datagram::Dtls => ([self.holder(src), self.claims.get(&src).cloned()], false),
+			Datagram::Other => ([self.holder(src), None], false),
 		}
 	}
 
@@ -232,21 +280,26 @@ impl Registry {
 enum Datagram<'a> {
 	/// A STUN binding request, which names its session.
 	Request(Box<StunMessage<'a>>),
-	/// Any other STUN message, such as the answer to a check.
+	/// A successful or failed STUN binding response.
 	Answer,
-	/// DTLS, RTP, or RTCP, which carries no session.
+	/// A DTLS record (RFC 7983).
+	Dtls,
+	/// Traffic for the address holder, including STUN keepalives, RTP and RTCP.
 	Other,
 }
 
 impl<'a> Datagram<'a> {
 	fn parse(data: &'a [u8]) -> Self {
 		// Only STUN starts with 0..=3 (RFC 7983), so media skips the parse.
-		if data.first().is_none_or(|first| *first > 3) {
-			return Self::Other;
+		match data.first() {
+			Some(0..=3) => {}
+			Some(20..=63) => return Self::Dtls,
+			_ => return Self::Other,
 		}
 		match StunMessage::parse(data) {
 			Ok(message) if message.is_binding_request() => Self::Request(Box::new(message)),
-			_ => Self::Answer,
+			Ok(message) if crate::ice::binding_response(&message) => Self::Answer,
+			_ => Self::Other,
 		}
 	}
 }
@@ -257,8 +310,16 @@ impl Mux {
 	/// the bound port), or the bound address when none are configured. An
 	/// unspecified bind falls back to loopback for local testing.
 	pub(crate) async fn bind(udp_bind: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
-		let socket = Arc::new(UdpSocket::bind(udp_bind).await?);
+		let socket = Socket::new(Domain::for_address(udp_bind), Type::DGRAM, Some(Protocol::UDP))?;
+		// Windows defaults to IPv6-only. A wildcard mux must also accept IPv4 peers.
+		if udp_bind.is_ipv6() && udp_bind.ip().is_unspecified() {
+			socket.set_only_v6(false)?;
+		}
+		socket.bind(&udp_bind.into())?;
+		socket.set_nonblocking(true)?;
+		let socket = Arc::new(UdpSocket::from_std(socket.into())?);
 		let local = socket.local_addr()?;
+		let state = Arc::new(UdpSocketState::new(socket.as_ref().into())?);
 		let candidates = advertised_candidates(ice_candidates, local)?;
 
 		let crypto = rind_str0m::default_provider();
@@ -268,10 +329,11 @@ impl Mux {
 			by_addr: HashMap::new(),
 			claims: HashMap::new(),
 		}));
-		let demux = tokio::spawn(demux(socket.clone(), registry.clone()));
+		let demux = tokio::spawn(demux(socket.clone(), state.clone(), registry.clone()));
 
 		tracing::info!(?candidates, bound = %local, "webrtc media mux listening");
 		Ok(Self {
+			state,
 			socket,
 			local,
 			registry,
@@ -292,31 +354,21 @@ impl Mux {
 	pub(crate) fn register(&self) -> (IceCreds, Inbound, Registration) {
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
-		let entry = Arc::new(Entry {
-			ufrag: creds.ufrag.clone(),
-			pass: creds.pass.clone(),
-			sender: tx,
-		});
-		let session = Session {
-			entry,
-			addrs: VecDeque::new(),
-		};
-		self.registry
-			.lock()
-			.unwrap()
-			.by_ufrag
-			.insert(creds.ufrag.clone(), session);
+		self.registry.lock().unwrap().register(&creds, tx);
 		let registration = Registration {
 			ufrag: creds.ufrag.clone(),
 			registry: self.registry.clone(),
 		};
 		let route = Route {
+			state: self.state.clone(),
+			paths: VecDeque::new(),
 			ufrag: creds.ufrag.clone(),
 			registry: self.registry.clone(),
 		};
 		let inbound = Inbound {
 			packets: rx,
 			route: Some(route),
+			failure: None,
 		};
 		(creds, inbound, registration)
 	}
@@ -326,20 +378,29 @@ impl Mux {
 		self.socket.clone()
 	}
 
-	/// ICE host candidates to advertise in the SDP answer. The session tags each
-	/// inbound datagram with the family-matching candidate; never empty (falls
-	/// back to the bound address or loopback).
+	/// ICE host candidates to advertise in the SDP answer, defaulting to the bound address or loopback.
 	pub(crate) fn candidates(&self) -> &[SocketAddr] {
 		&self.candidates
 	}
 }
 
 /// Read the shared socket forever, routing each datagram to its session.
-async fn demux(socket: Arc<UdpSocket>, registry: Arc<Mutex<Registry>>) {
+async fn demux(socket: Arc<UdpSocket>, state: Arc<UdpSocketState>, registry: Arc<Mutex<Registry>>) {
 	let mut buf = vec![0u8; 65_535];
 	loop {
-		let (len, src) = match socket.recv_from(&mut buf).await {
-			Ok(v) => v,
+		let mut meta = RecvMeta::default();
+		match socket
+			.async_io(Interest::READABLE, || {
+				state.recv(
+					socket.as_ref().into(),
+					&mut [IoSliceMut::new(&mut buf)],
+					std::slice::from_mut(&mut meta),
+				)
+			})
+			.await
+		{
+			Ok(0) => continue,
+			Ok(_) => {}
 			// recv errors on UDP are typically transient (e.g. an ICMP
 			// port-unreachable surfacing as ECONNREFUSED); keep serving.
 			Err(err) => {
@@ -349,18 +410,34 @@ async fn demux(socket: Arc<UdpSocket>, registry: Arc<Mutex<Registry>>) {
 		};
 		// A dual-stack bind reports IPv4 peers as `::ffff:a.b.c.d`; unmap before
 		// this address becomes a registry key or reaches ICE (see `crate::ice::canonical`).
-		let src = crate::ice::canonical(src);
-		let data = &buf[..len];
-
-		let datagram = Datagram::parse(data);
-		let targets = registry.lock().unwrap().route(src, &datagram);
-		for entry in targets.into_iter().flatten() {
-			// Bounded like a socket buffer: drop on full, as WebRTC tolerates loss. A closed
-			// inbox is evicted on its address's next route.
-			let _ = entry.sender.try_send((data.to_vec(), src));
+		let src = crate::ice::canonical(meta.addr);
+		// GRO may deliver several datagrams in one read. An empty UDP packet has zero stride.
+		for data in buf[..meta.len].chunks(meta.stride.max(1)) {
+			let datagram = Datagram::parse(data);
+			let (targets, signed) = registry.lock().unwrap().route(src, &datagram);
+			// DTLS fanned out to a claimant counts once. A shared STUN answer counts
+			// only on the session whose check it answers.
+			let mut counted = false;
+			for entry in targets.into_iter().flatten() {
+				// A full inbox drops the packet, just like a UDP socket.
+				let sent = entry.sender.try_send(Packet {
+					data: data.to_vec(),
+					src,
+					dst_ip: meta.dst_ip,
+					signed,
+					copy: counted,
+				});
+				counted |= sent.is_ok() && matches!(datagram, Datagram::Dtls);
+			}
 		}
 	}
 }
+
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
+
+#[cfg(all(test, target_os = "linux"))]
+mod reply;
 
 #[cfg(test)]
 mod tests {
@@ -388,7 +465,7 @@ mod tests {
 	/// Forge the STUN binding request a peer opens an ICE session with, addressed
 	/// to the session holding `creds`. Signed with that session's password, which
 	/// is what str0m authenticates an inbound request against.
-	fn binding_request(creds: &IceCreds) -> Vec<u8> {
+	pub(super) fn binding_request(creds: &IceCreds) -> Vec<u8> {
 		let username = format!("{}:peer", creds.ufrag);
 		let msg = StunMessage::binding_request(&username, TransId::new(), true, 0, 0, false);
 		let mut buf = vec![0u8; 1024];
@@ -415,37 +492,37 @@ mod tests {
 		let address_a = "127.0.0.1:10001".parse().unwrap();
 		let address_b = "127.0.0.1:10002".parse().unwrap();
 		let mut registry = mux.registry.lock().unwrap();
-		assert!(registry.route(address_a, &parse(&request_unknown))[0].is_none());
-		registry.route(address_a, &parse(&request_a))[0]
+		assert!(registry.route(address_a, &parse(&request_unknown)).0[0].is_none());
+		registry.route(address_a, &parse(&request_a)).0[0]
 			.clone()
 			.unwrap()
 			.sender
-			.try_send((vec![1], address_a))
+			.try_send(Packet::new(vec![1], address_a))
 			.unwrap();
 		// A cached address routes without a ufrag.
-		registry.route(address_a, &Datagram::Other)[0]
+		registry.route(address_a, &Datagram::Other).0[0]
 			.clone()
 			.unwrap()
 			.sender
-			.try_send((vec![2], address_a))
+			.try_send(Packet::new(vec![2], address_a))
 			.unwrap();
-		registry.route(address_b, &parse(&request_b))[0]
+		registry.route(address_b, &parse(&request_b)).0[0]
 			.clone()
 			.unwrap()
 			.sender
-			.try_send((vec![3], address_b))
+			.try_send(Packet::new(vec![3], address_b))
 			.unwrap();
 		drop(registry);
-		assert_eq!(inbound_a.packets.try_recv().unwrap().0, [1]);
-		assert_eq!(inbound_a.packets.try_recv().unwrap().0, [2]);
-		assert_eq!(inbound_b.packets.try_recv().unwrap().0, [3]);
+		assert_eq!(inbound_a.packets.try_recv().unwrap().data, [1]);
+		assert_eq!(inbound_a.packets.try_recv().unwrap().data, [2]);
+		assert_eq!(inbound_b.packets.try_recv().unwrap().data, [3]);
 
 		// Unregister even while an inbox is still held: cached addresses cannot
 		// keep routing traffic after the peer ends.
 		drop(registration_a);
 		let mut registry = mux.registry.lock().unwrap();
-		assert!(registry.route(address_a, &Datagram::Other)[0].is_none());
-		assert!(registry.route(address_a, &parse(&request_a))[0].is_none());
+		assert!(registry.route(address_a, &Datagram::Other).0[0].is_none());
+		assert!(registry.route(address_a, &parse(&request_a)).0[0].is_none());
 	}
 
 	/// A signed binding request for an address another session holds only claims it: the
@@ -465,10 +542,16 @@ mod tests {
 				.await
 				.expect("the demux routes the datagram")
 				.expect("session inbox stayed open")
-				.0
+				.data
 		};
 		const DTLS: &[u8] = &[22, 254, 253];
-		const ANSWER: &[u8] = &[1, 1, 0, 0];
+		const RTP: &[u8] = &[128, 111, 0, 1];
+		let peer_addr = peer.local_addr().unwrap();
+		let mut buf = [0; 1024];
+		let len = StunMessage::binding_reply(TransId::new(), peer_addr)
+			.to_bytes(Some(b"peer"), &mut buf, sha1_hmac)
+			.unwrap();
+		let answer = &buf[..len];
 
 		let request = binding_request(&old);
 		send(&request).await;
@@ -481,25 +564,30 @@ mod tests {
 		});
 		send(&forged).await;
 		assert_eq!(recv(&mut new_inbound).await, forged);
-		send(ANSWER).await;
-		assert_eq!(recv(&mut old_inbound).await, ANSWER);
+		send(answer).await;
+		assert_eq!(recv(&mut old_inbound).await, answer);
 
-		// Signed: a claim, so the new session gets the answers to its checks, while the old one
-		// keeps the address.
+		// Signed: a claim, so the new session gets the answers to its checks and DTLS, which a
+		// re-offering peer can send before the claim confirms, while the old one keeps the
+		// address and alone gets media.
 		let request = binding_request(&new);
 		send(&request).await;
 		assert_eq!(recv(&mut new_inbound).await, request);
-		send(ANSWER).await;
-		assert_eq!(recv(&mut old_inbound).await, ANSWER);
-		assert_eq!(recv(&mut new_inbound).await, ANSWER);
+		send(answer).await;
+		assert_eq!(recv(&mut old_inbound).await, answer);
+		assert_eq!(recv(&mut new_inbound).await, answer);
 		send(DTLS).await;
 		assert_eq!(recv(&mut old_inbound).await, DTLS, "a claim moved the address");
+		assert_eq!(recv(&mut new_inbound).await, DTLS, "the claimant missed DTLS");
+		send(RTP).await;
+		assert_eq!(recv(&mut old_inbound).await, RTP, "a claim moved the address");
 
 		// Confirmed: the address moves.
-		let peer_addr = peer.local_addr().unwrap();
 		new_inbound.route.as_ref().unwrap().confirm(peer_addr);
 		send(DTLS).await;
-		assert_eq!(recv(&mut new_inbound).await, DTLS);
+		assert_eq!(recv(&mut new_inbound).await, DTLS, "an unconfirmed claim got media");
+		send(RTP).await;
+		assert_eq!(recv(&mut new_inbound).await, RTP);
 		assert!(
 			old_inbound.packets.try_recv().is_err(),
 			"the old session kept the address"
@@ -560,9 +648,9 @@ mod tests {
 
 		let (victim, _victim_inbound, _victim_registration) = mux.register();
 		let deliver = |data: &[u8], src: SocketAddr| {
-			let targets = mux.registry.lock().unwrap().route(src, &Datagram::parse(data));
+			let (targets, _) = mux.registry.lock().unwrap().route(src, &Datagram::parse(data));
 			for entry in targets.into_iter().flatten() {
-				let _ = entry.sender.try_send((data.to_vec(), src));
+				let _ = entry.sender.try_send(Packet::new(data.to_vec(), src));
 			}
 		};
 		deliver(&binding_request(&victim), held);
@@ -698,7 +786,7 @@ mod tests {
 		drop(registry);
 
 		new_inbound.route.as_ref().unwrap().confirm(address);
-		let [holder, _] = mux.registry.lock().unwrap().route(address, &Datagram::Other);
+		let ([holder, _], _) = mux.registry.lock().unwrap().route(address, &Datagram::Other);
 		assert_eq!(holder.unwrap().ufrag, new.ufrag, "the refresh dropped the claim");
 	}
 
@@ -756,11 +844,11 @@ mod tests {
 		drop((old_inbound, old_registration));
 
 		let mut registry = mux.registry.lock().unwrap();
-		let [holder, claimant] = registry.route(address, &Datagram::Other);
+		let ([holder, claimant], _) = registry.route(address, &Datagram::Other);
 		assert!(claimant.is_none());
-		holder.unwrap().sender.try_send((vec![1], address)).unwrap();
+		holder.unwrap().sender.try_send(Packet::new(vec![1], address)).unwrap();
 		drop(registry);
-		assert_eq!(new_inbound.packets.try_recv().unwrap().0, [1]);
+		assert_eq!(new_inbound.packets.try_recv().unwrap().data, [1]);
 	}
 
 	/// An IPv4 peer reaching a dual-stack (`[::]`) mux must route to its session
@@ -787,7 +875,7 @@ mod tests {
 			.await
 			.expect("IPv4 peer must reach a dual-stack mux");
 
-		let (_data, src) = kio::clock::timeout(Duration::from_secs(5), rx.packets.recv())
+		let Packet { src, .. } = kio::clock::timeout(Duration::from_secs(5), rx.packets.recv())
 			.await
 			.expect("the demux must route the IPv4 peer's binding request")
 			.expect("session inbox stayed open");
@@ -797,3 +885,6 @@ mod tests {
 		drop(registration);
 	}
 }
+
+#[cfg(test)]
+mod model;

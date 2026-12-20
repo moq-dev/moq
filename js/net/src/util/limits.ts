@@ -30,10 +30,16 @@ export interface Limits {
 	 * may copy most of its path from another, so a few bytes on the wire can name a long path.
 	 */
 	announceBytes: number;
+	/** Tracks the peer's TRACKS listings of its broadcasts may have us hold at once. */
+	tracks: number;
 }
 
 /** The default limits, matching moq-net's. @internal */
-export const LIMITS: Readonly<Limits> = Object.freeze({ announces: 100_000, announceBytes: 16 << 20 });
+export const LIMITS: Readonly<Limits> = Object.freeze({
+	announces: 100_000,
+	announceBytes: 16 << 20,
+	tracks: 100_000,
+});
 
 /** A session's count of live peer requests, which closes the session past its cap. @internal */
 export class Slots {

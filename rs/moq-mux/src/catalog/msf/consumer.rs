@@ -100,7 +100,8 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 /// Each MSF track is mapped onto a `hang::Catalog` rendition based on its [`moq_msf::Role`]:
 /// video tracks become [`VideoConfig`] entries, audio tracks become [`AudioConfig`] entries.
 /// Caption and subtitle tracks become text renditions; custom roles do too when their codec
-/// identifies text. Unsupported text packaging is an error so a gateway cannot silently lose it.
+/// identifies text. Text packaging hang cannot carry, such as `eventtimeline`, becomes an
+/// [unknown container](Container::unknown) so a gateway lists it rather than silently losing it.
 /// Tracks with no role, sign language, audio description, other custom roles, and audio/video
 /// with packaging other than [`moq_msf::Packaging::Loc`], [`moq_msf::Packaging::Cmaf`],
 /// [`moq_msf::Packaging::Legacy`], [`moq_msf::Packaging::Raw`], or [`moq_msf::Packaging::Cts`]
@@ -116,6 +117,9 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 /// sections the hang catalog carries flat alongside `video`/`audio`. A member `E` does not
 /// declare is dropped, as it is on the hang track.
 ///
+/// The root `sync.interval` is the longest audio or video `maxGroupDuration`, once every audio and
+/// video track declares a positive one (see [`join_interval`]).
+///
 /// Fields with no representation in `hang::Catalog` (`generated_at`, `is_complete`, `is_live`,
 /// `render_group`, `alt_group`, `max_grp_sap_starting_type`, `max_obj_sap_starting_type`) are
 /// dropped.
@@ -123,6 +127,8 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 	let mut catalog = Catalog::default();
 	catalog.ext = msf.ext.clone();
 	let mut init_cache = InitDataCache::new();
+	// Each listed audio and video rendition's `maxGroupDuration`, for the join interval.
+	let mut groups = HashMap::new();
 
 	for track in &msf.tracks {
 		// The track name is the rendition ID, so a later track with the name replaces the earlier
@@ -130,6 +136,7 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 		catalog.video.renditions.remove(&track.name);
 		catalog.audio.renditions.remove(&track.name);
 		catalog.text.renditions.remove(&track.name);
+		groups.remove(track.name.as_str());
 		let broadcast = track
 			.namespace
 			.as_ref()
@@ -156,6 +163,7 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 				Some(mut config) => {
 					config.broadcast = broadcast;
 					catalog.video.renditions.insert(track.name.clone(), config);
+					groups.insert(track.name.as_str(), track.max_group_duration);
 				}
 				None => {
 					tracing::warn!(
@@ -169,6 +177,7 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 				Some(mut config) => {
 					config.broadcast = broadcast;
 					catalog.audio.renditions.insert(track.name.clone(), config);
+					groups.insert(track.name.as_str(), track.max_group_duration);
 				}
 				None => {
 					tracing::warn!(
@@ -184,7 +193,10 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 				catalog.text.renditions.insert(track.name.clone(), config);
 			}
 			moq_msf::Role::Unknown(_)
-				if matches!(track.codec.as_deref(), Some("vtt" | "ttml" | "utf8" | "transcript")) =>
+				if matches!(
+					track.codec.as_deref(),
+					Some("vtt" | "ttml" | "utf8" | "transcript" | "cea608")
+				) =>
 			{
 				let mut config = text_config_from_msf(track, &mut init_cache)?;
 				config.broadcast = broadcast;
@@ -196,14 +208,35 @@ pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net:
 		}
 	}
 
+	catalog.sync.interval = join_interval(groups.into_values());
 	Ok(catalog)
+}
+
+/// The join interval promised by the audio and video renditions' `maxGroupDuration`s: the longest,
+/// once every one declares a positive duration, else none.
+///
+/// Rounded up to whole milliseconds, as the hang catalog writes `sync.interval`, so an export reading
+/// this catalog and one reading its hang copy draw the same segment grid.
+///
+/// Like the hang catalog's `sync.interval`, the result is expected to stay fixed for the broadcast
+/// identity: an HLS or DASH export numbers its segments on it, so a publisher that raises a track's
+/// maximum mints a new identity rather than republishing under the old one.
+fn join_interval(groups: impl IntoIterator<Item = Option<std::time::Duration>>) -> Option<std::time::Duration> {
+	let longest = groups.into_iter().try_fold(None, |longest, group| {
+		let group = group.filter(|group| !group.is_zero())?;
+		Some(longest.max(Some(group)))
+	})??;
+	// At most 2^53 - 1 ms, as `moq_msf` reads it, so this fits.
+	Some(std::time::Duration::from_millis(
+		longest.as_nanos().div_ceil(1_000_000) as u64
+	))
 }
 
 /// Decode the [`Container`] for a track based on its packaging and `init_data`.
 ///
 /// Returns `Ok(None)` when the packaging is unsupported (e.g. `MediaTimeline`,
-/// `EventTimeline`, or an unknown variant). Text conversion refuses it to prevent silent
-/// loss; audio/video callers retain their existing skip policy.
+/// `EventTimeline`, or an unknown variant). Text conversion keeps it as an unknown container to
+/// prevent silent loss; audio/video callers retain their existing skip policy.
 ///
 /// Returns `Err` when a CMAF track is missing or has malformed `init_data`. This is an
 /// intentional hard error: a CMAF rendition is unusable without its `ftyp+moov` init
@@ -268,17 +301,32 @@ fn legacy_description(track: &moq_msf::Track, init_cache: &mut InitDataCache) ->
 }
 
 fn text_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache) -> Result<TextConfig> {
-	// A gateway must not silently delete text that its output is expected to preserve.
-	let container = container_from_msf(track, init_cache)?.ok_or_else(|| Error::UnsupportedPackaging {
-		name: track.name.clone(),
-		packaging: track.packaging.to_string(),
-	})?;
-	let codec = track
-		.codec
-		.as_deref()
-		.ok_or_else(|| Error::MissingTextCodec(track.name.clone()))?;
-	// Keep unfamiliar codecs unfamiliar: a guessed WebVTT format could make a player render garbage.
-	let Ok(format) = TextFormat::from_str(codec);
+	// A gateway must not silently delete text its output is expected to preserve, so packaging hang
+	// cannot carry (such as `eventtimeline`) stays listed as an unknown container consumers ignore.
+	let (container, format) = match container_from_msf(track, init_cache)? {
+		Some(container) => {
+			let codec = track
+				.codec
+				.as_deref()
+				.ok_or_else(|| Error::MissingTextCodec(track.name.clone()))?;
+			// Keep unfamiliar codecs unfamiliar: a guessed WebVTT format could make a player render
+			// garbage.
+			let Ok(format) = TextFormat::from_str(codec);
+			(container, format)
+		}
+		None => {
+			let packaging = track.packaging.to_string();
+			// `eventtimeline` names its payload with `eventType`, not `codec`.
+			let format = match track.codec.as_deref() {
+				Some(codec) => {
+					let Ok(format) = TextFormat::from_str(codec);
+					format
+				}
+				None => TextFormat::Unknown(packaging.clone()),
+			};
+			(Container::unknown(packaging), format)
+		}
+	};
 	let mut config = TextConfig::new(format);
 	let Ok(role) = TextRole::from_str(&track.role.as_ref().unwrap().to_string());
 	config.role = role;
@@ -308,6 +356,14 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 		codec: codec_str.to_string(),
 	})?;
 
+	if track.width == Some(0)
+		|| track.height == Some(0)
+		|| track.framerate.is_some_and(|fps| !fps.is_finite() || fps < 0.0)
+	{
+		tracing::warn!(track = %track.name, "invalid MSF video dimensions or frame rate");
+		return Err(Error::ParseFrame.into());
+	}
+
 	let mut config = VideoConfig::new(codec);
 	config.description = match &container {
 		Container::Cmaf { init } => cmaf_video_description(track, init, &config.codec)?,
@@ -316,7 +372,7 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	config.coded_width = track.width;
 	config.coded_height = track.height;
 	config.bitrate = track.bitrate;
-	config.framerate = track.framerate;
+	config.framerate = track.framerate.filter(|fps| *fps != 0.0);
 	config.container = container;
 	config.jitter = track.jitter;
 	config.delay = track.delay;
@@ -354,7 +410,13 @@ fn audio_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 		}
 	};
 
+	if sample_rate == 0 || channel_count == 0 {
+		tracing::warn!(track = %track.name, "invalid MSF audio sample rate or channel count");
+		return Err(Error::ParseFrame.into());
+	}
+
 	let mut config = AudioConfig::new(codec, sample_rate, channel_count);
+	config.lang = track.lang.clone();
 	// MSF cannot advertise decoder warmup, so derive Opus's seek pre-roll.
 	if matches!(config.codec, AudioCodec::Opus) {
 		config.warmup = Some(crate::codec::opus::WARMUP);
@@ -543,6 +605,8 @@ fn derive_from_cmaf_moov(track: &moq_msf::Track, init: bytes::Bytes) -> Result<D
 
 #[cfg(test)]
 mod test {
+	mod rendition;
+
 	#[test]
 	fn received_metadata_is_bounded() {
 		let track = moq_msf::Track::new("video", moq_msf::Packaging::Cmaf);
@@ -586,8 +650,15 @@ mod test {
 
 	#[test]
 	fn namespace_must_be_expressible_as_a_relative_broadcast() {
-		let base = moq_net::Path::from_static("room/catalog");
-		for (namespace, expected) in [("room/catalog", None), ("", Some(".."))] {
+		for (path, namespace, expected) in [
+			("room/catalog", "room/catalog", None),
+			("room/catalog", "x/room/catalog", None),
+			("room/catalog", "catalog", Some("../catalog")),
+			("room/catalog", "", Some("..")),
+			("composition/composition", "composition", Some(".")),
+			("anon/anon", "anon", Some(".")),
+		] {
+			let base = moq_net::Path::from_static(path);
 			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
 			track.namespace = Some(namespace.into());
 			track.role = Some(moq_msf::Role::Video);
@@ -601,15 +672,7 @@ mod test {
 				expected
 			);
 		}
-		// A namespace aligned with the catalog's tail is the catalog seen from another root.
-		for namespace in ["catalog", "x/room/catalog"] {
-			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
-			track.namespace = Some(namespace.into());
-			track.role = Some(moq_msf::Role::Video);
-			track.codec = Some("vp8".into());
-			let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &base).unwrap();
-			assert!(catalog.video.renditions["video"].broadcast.is_none(), "{namespace}");
-		}
+		let base = moq_net::Path::from_static("room/catalog");
 		for namespace in ["room/..", "room//left", "/room/left", "room/left/"] {
 			let mut track = moq_msf::Track::new("video", moq_msf::Packaging::Loc);
 			track.namespace = Some(namespace.into());
@@ -621,11 +684,11 @@ mod test {
 	}
 
 	/// Example 1 from draft-ietf-moq-msf-00 repeats the publisher's full namespace on every
-	/// track. A subscriber under a different root still reads both tracks from the catalog's
-	/// own broadcast instead of a path it cannot see. The example's truncated AV1 codec string
+	/// track. A subscriber with an extra mount prefix resolves that namespace from its own
+	/// connection root. The example's truncated AV1 codec string
 	/// omits fields the AV1 codecs parameter requires all or none of, so it is shortened here.
 	#[test]
-	fn draft_namespace_is_the_catalog_from_any_root() {
+	fn draft_namespace_is_absolute_under_a_subscriber_mount() {
 		let msf = moq_msf::Catalog::<()>::from_str(
 			r#"{
 			"version": 1,
@@ -643,13 +706,21 @@ mod test {
 		.unwrap();
 		for base in [
 			"conference.example.com/conference123/alice",
-			"anon/conference.example.com/conference123/alice",
 			"conference123/alice",
 			"alice",
 		] {
 			let catalog = from_msf(&msf, &moq_net::Path::new(base).unwrap()).unwrap();
 			assert!(catalog.video.renditions["1080p-video"].broadcast.is_none(), "{base}");
 			assert!(catalog.audio.renditions["audio"].broadcast.is_none(), "{base}");
+		}
+		let base = moq_net::Path::from_static("anon/conference.example.com/conference123/alice");
+		let catalog = from_msf(&msf, &base).unwrap();
+		for reference in [
+			&catalog.video.renditions["1080p-video"].broadcast,
+			&catalog.audio.renditions["audio"].broadcast,
+		] {
+			let target = base.try_resolve(reference.as_ref().unwrap()).unwrap();
+			assert_eq!(target.as_str(), "conference.example.com/conference123/alice");
 		}
 	}
 
@@ -713,7 +784,7 @@ mod test {
 	}
 
 	#[test]
-	fn unsupported_text_packaging_is_refused_instead_of_lost() {
+	fn unsupported_text_packaging_is_kept_as_an_unknown_container() {
 		for packaging in [
 			moq_msf::Packaging::MediaTimeline,
 			moq_msf::Packaging::EventTimeline,
@@ -727,9 +798,150 @@ mod test {
 				let mut track = moq_msf::Track::new("text", packaging.clone());
 				track.role = Some(role);
 				track.codec = Some("vtt".into());
-				let error = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &moq_net::Path::empty()).unwrap_err();
-				assert!(matches!(error, crate::Error::Msf(Error::UnsupportedPackaging { .. })));
+				let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &moq_net::Path::empty()).unwrap();
+				let text = &catalog.text.renditions["text"];
+				assert_eq!(text.container, Container::unknown(packaging.to_string()));
+				assert_eq!(text.format, TextFormat::Vtt);
 			}
+		}
+	}
+
+	/// An `eventtimeline` caption names its payload with `eventType`, not `codec`, and still lists.
+	#[test]
+	fn a_codecless_eventtimeline_caption_is_listed() {
+		let mut track = moq_msf::Track::new("events", moq_msf::Packaging::EventTimeline);
+		track.role = Some(moq_msf::Role::Caption);
+		track.lang = Some("en".into());
+		let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &moq_net::Path::empty()).unwrap();
+		catalog.check_renditions().unwrap();
+		let text = &catalog.text.renditions["events"];
+		assert_eq!(text.container, Container::unknown("eventtimeline"));
+		assert_eq!(text.format, TextFormat::Unknown("eventtimeline".into()));
+		assert_eq!(text.role, TextRole::Caption);
+		assert_eq!(text.lang.as_deref(), Some("en"));
+	}
+
+	/// Build a catalog of video and audio tracks declaring these `maxGroupDuration`s, in milliseconds.
+	fn with_max_groups(video: &[Option<u64>], audio: &[Option<u64>]) -> Catalog {
+		let video = video.iter().enumerate().map(|(n, millis)| {
+			let mut track = video_track(&format!("video{n}"), moq_msf::Packaging::Loc, None);
+			track.max_group_duration = millis.map(std::time::Duration::from_millis);
+			track
+		});
+		let audio = audio.iter().enumerate().map(|(n, millis)| {
+			let mut track = audio_track(&format!("audio{n}"), moq_msf::Packaging::Loc);
+			track.max_group_duration = millis.map(std::time::Duration::from_millis);
+			track
+		});
+		let msf = moq_msf::Catalog::new(video.chain(audio).collect());
+		from_msf(&msf, &moq_net::Path::empty()).unwrap()
+	}
+
+	#[test]
+	fn sync_interval_is_the_longest_max_group_duration() {
+		let ms = |millis| Some(std::time::Duration::from_millis(millis));
+		assert_eq!(with_max_groups(&[Some(2000)], &[]).sync.interval, ms(2000));
+		assert_eq!(
+			with_max_groups(&[Some(2000), Some(1000)], &[Some(2500)]).sync.interval,
+			ms(2500)
+		);
+		assert_eq!(with_max_groups(&[], &[Some(20)]).sync.interval, ms(20));
+
+		// Every audio and video track must promise a positive maximum.
+		assert_eq!(with_max_groups(&[Some(2000), None], &[]).sync.interval, None);
+		assert_eq!(with_max_groups(&[Some(2000)], &[None]).sync.interval, None);
+		assert_eq!(with_max_groups(&[Some(2000)], &[Some(0)]).sync.interval, None);
+		assert_eq!(with_max_groups(&[], &[]).sync.interval, None);
+	}
+
+	/// A fractional maximum rounds up to the millisecond the hang catalog would carry, so both
+	/// catalogs draw one segment grid.
+	#[test]
+	fn sync_interval_rounds_up_to_whole_milliseconds() {
+		let mut track = video_track("video", moq_msf::Packaging::Loc, None);
+		track.max_group_duration = Some(std::time::Duration::from_micros(499_500));
+		let catalog = from_msf(&moq_msf::Catalog::new(vec![track]), &moq_net::Path::empty()).unwrap();
+		assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_millis(500)));
+		let hang: Catalog = serde_json::from_str(&serde_json::to_string(&catalog).unwrap()).unwrap();
+		assert_eq!(hang.sync.interval, catalog.sync.interval);
+	}
+
+	/// Republished as MSF, an unknown-container caption keeps its packaging and names its format as
+	/// its codec, whether the source omitted one or gave one.
+	#[test]
+	fn an_unknown_container_caption_republishes_its_packaging() {
+		let codecless = {
+			let mut track = moq_msf::Track::new("events", moq_msf::Packaging::EventTimeline);
+			track.role = Some(moq_msf::Role::Caption);
+			track
+		};
+		let mut explicit = codecless.clone();
+		explicit.codec = Some("eventtimeline".into());
+		for source in [codecless, explicit] {
+			let catalog = from_msf(&moq_msf::Catalog::new(vec![source]), &moq_net::Path::empty()).unwrap();
+			let msf = crate::catalog::to_msf(&catalog, &moq_net::Path::empty());
+			let [track] = msf.tracks.as_slice() else {
+				panic!("one track: {msf:?}");
+			};
+			assert_eq!(track.packaging.to_string(), "eventtimeline");
+			assert_eq!(track.codec.as_deref(), Some("eventtimeline"));
+			assert_eq!(track.role, Some(moq_msf::Role::Caption));
+			// And it reads back as the same rendition.
+			let again = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+			assert_eq!(again.text.renditions["events"], catalog.text.renditions["events"]);
+		}
+	}
+
+	/// A `null` maximum reads as absent: on a caption it changes nothing, and on a video track it
+	/// leaves no interval, without failing the catalog either way.
+	#[test]
+	fn a_null_max_group_duration_is_absent() {
+		let parse = |video: &str, caption: &str| {
+			let json = format!(
+				r#"{{"version":"draft-01","tracks":[
+					{{"name":"video","packaging":"loc","role":"video","codec":"avc1.640028","maxGroupDuration":{video}}},
+					{{"name":"caption","packaging":"loc","role":"caption","codec":"vtt","maxGroupDuration":{caption}}}
+				]}}"#
+			);
+			let msf = moq_msf::Catalog::<()>::from_str(&json).unwrap();
+			from_msf(&msf, &moq_net::Path::empty()).unwrap()
+		};
+		let catalog = parse("2000", "null");
+		assert!(catalog.video.renditions.contains_key("video"));
+		assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_millis(2000)));
+		assert_eq!(parse("null", "2000").sync.interval, None);
+	}
+
+	#[test]
+	fn sync_interval_ignores_tracks_that_are_not_listed() {
+		let mut video = video_track("video", moq_msf::Packaging::Loc, None);
+		video.max_group_duration = Some(std::time::Duration::from_millis(2000));
+		// Skipped for its packaging, so it promises nothing about the listed renditions.
+		let timeline = video_track("timeline", moq_msf::Packaging::MediaTimeline, None);
+		// A caption's groups are not a join point.
+		let mut caption = moq_msf::Track::new("caption", moq_msf::Packaging::Loc);
+		caption.role = Some(moq_msf::Role::Caption);
+		caption.codec = Some("vtt".into());
+		// Replaced by the later track of the same name, which declares a maximum.
+		let mut replaced = audio_track("audio", moq_msf::Packaging::Loc);
+		replaced.max_group_duration = None;
+		let mut audio = audio_track("audio", moq_msf::Packaging::Loc);
+		audio.max_group_duration = Some(std::time::Duration::from_millis(1000));
+
+		let msf = moq_msf::Catalog::new(vec![video, timeline, caption, replaced, audio]);
+		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+		assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_millis(2000)));
+	}
+
+	/// A track with a custom role is text when its codec names a text format, `cea608` included.
+	#[test]
+	fn a_custom_role_with_a_text_codec_is_text() {
+		for (codec, format) in [("utf8", TextFormat::Utf8), ("cea608", TextFormat::Cea608)] {
+			let mut track = moq_msf::Track::new("text", moq_msf::Packaging::Legacy);
+			track.role = Some(moq_msf::Role::Unknown("commentary".into()));
+			track.codec = Some(codec.into());
+			let catalog = from_msf(&moq_msf::Catalog::<()>::new(vec![track]), &moq_net::Path::empty()).unwrap();
+			assert_eq!(catalog.text.renditions["text"].format, format);
 		}
 	}
 

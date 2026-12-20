@@ -77,7 +77,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 	}
 }
 
-fn json_error(err: moq_json::Error) -> crate::Error {
+pub(crate) fn json_error(err: moq_json::Error) -> crate::Error {
 	match err {
 		// A transport failure stays typed so callers can tell a lost source from a bad catalog.
 		moq_json::Error::Net(err) => crate::Error::Moq(err),
@@ -93,6 +93,7 @@ fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 	let video = catalog.video.renditions.iter();
 	let audio = catalog.audio.renditions.iter();
 	let text = catalog.text.renditions.iter();
+	let thumbnail = catalog.thumbnail.renditions.iter();
 	let json = catalog.json.tracks.iter();
 	let binary = catalog.binary.tracks.iter();
 
@@ -100,6 +101,7 @@ fn check_resolvable<E>(base: &Path, catalog: &Catalog<E>) -> Result<()> {
 		.map(|(_, config)| config.broadcast.as_ref())
 		.chain(audio.map(|(_, config)| config.broadcast.as_ref()))
 		.chain(text.map(|(_, config)| config.broadcast.as_ref()))
+		.chain(thumbnail.map(|(_, config)| config.broadcast.as_ref()))
 		.chain(json.map(|(_, config)| config.broadcast.as_ref()))
 		.chain(binary.map(|(_, config)| config.broadcast.as_ref()))
 		.flatten()

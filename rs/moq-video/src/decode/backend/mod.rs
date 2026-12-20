@@ -37,6 +37,10 @@ pub(crate) mod probe;
 #[cfg(feature = "vpx")]
 mod vpx;
 
+#[cfg(any(apple, test))]
+#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+mod reorder;
+
 #[cfg(apple)]
 mod videotoolbox;
 
@@ -100,6 +104,8 @@ impl Codec {
 #[derive(Clone, Debug)]
 pub(crate) struct Stream {
 	pub codec: Codec,
+	/// Field coding declared by the catalog.
+	pub interlaced: bool,
 	/// The H.264 `profile_idc` the codec string declares.
 	#[cfg_attr(
 		not(all(target_os = "linux", feature = "vaapi")),
@@ -123,6 +129,10 @@ pub(crate) struct Stream {
 		allow(dead_code, reason = "only VideoToolbox builds its session from them")
 	)]
 	pub parameter_sets: Option<Bytes>,
+	/// The catalog's `reorder`: the most pictures the publisher declares any
+	/// picture follows in decode order and precedes in presentation order.
+	#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+	pub reorder: Option<u8>,
 }
 
 impl From<Codec> for Stream {
@@ -130,16 +140,44 @@ impl From<Codec> for Stream {
 	fn from(codec: Codec) -> Self {
 		Self {
 			codec,
+			interlaced: false,
 			h264_profile: None,
 			size: None,
 			parameter_sets: None,
+			reorder: None,
+		}
+	}
+}
+
+/// Keep the backend's field information with the picture through reordering.
+pub(crate) struct Picture {
+	pub frame: Frame,
+	pub scan: Scan,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scan {
+	Unknown,
+	#[cfg(target_os = "windows")]
+	Interlaced,
+	#[cfg(all(target_os = "linux", feature = "nvidia"))]
+	/// The backend applied the requested policy before handing out this picture.
+	Handled,
+}
+
+impl From<Frame> for Picture {
+	fn from(frame: Frame) -> Self {
+		Self {
+			frame,
+			scan: Scan::Unknown,
 		}
 	}
 }
 
 /// An opened decoder. Submit prepared access units in decode order, then
-/// receive zero or more decoded frames (zero while the decoder is still
-/// buffering, e.g. before the first keyframe's parameter sets).
+/// receive zero or more decoded frames in presentation order (zero while the
+/// decoder is still buffering, e.g. before the first keyframe's parameter sets,
+/// or holding a picture back to reorder it).
 ///
 /// A backend that readies pictures synchronously holds them in a reused queue,
 /// so no call allocates to hand them back.
@@ -153,7 +191,7 @@ pub(crate) trait Backend {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error>;
 
 	/// Pop the oldest ready picture, or `None` while the codec holds the rest.
-	fn receive(&mut self) -> Result<Option<Frame>, Error>;
+	fn receive(&mut self) -> Result<Option<Picture>, Error>;
 
 	/// Mark the end of input, so [`receive`](Self::receive) returns every picture
 	/// the codec still holds. The next access unit submitted starts new input.
@@ -181,8 +219,8 @@ pub(crate) trait Backend {
 	#[cfg(test)]
 	fn receive_all(&mut self) -> Result<Vec<Frame>, Error> {
 		let mut frames = Vec::new();
-		while let Some(frame) = self.receive()? {
-			frames.push(frame);
+		while let Some(picture) = self.receive()? {
+			frames.push(picture.frame);
 		}
 		Ok(frames)
 	}
@@ -214,6 +252,8 @@ type Open = fn(&Stream, &Config) -> Result<Box<dyn Backend>, Error>;
 struct Candidate {
 	name: &'static str,
 	supports: fn(Codec) -> bool,
+	/// Static stream restrictions checked by the opener before touching its device.
+	configured: fn(&Stream) -> bool,
 	open: Open,
 	/// The kind of [`Device`](crate::Device) it opens, which a named one steers selection by.
 	drives: Drives,
@@ -226,6 +266,7 @@ const HARDWARE: &[Candidate] = &[
 	Candidate {
 		name: videotoolbox::NAME,
 		supports: |c| matches!(c, Codec::H264 | Codec::H265),
+		configured: |_| true,
 		open: videotoolbox::VideoToolbox::open,
 		drives: Drives::Own,
 	},
@@ -233,6 +274,7 @@ const HARDWARE: &[Candidate] = &[
 	Candidate {
 		name: mediafoundation::NAME,
 		supports: |c| matches!(c, Codec::H264 | Codec::H265),
+		configured: |_| true,
 		open: mediafoundation::MediaFoundation::open,
 		drives: Drives::Own,
 	},
@@ -240,6 +282,7 @@ const HARDWARE: &[Candidate] = &[
 	Candidate {
 		name: mediacodec::NAME,
 		supports: |c| matches!(c, Codec::H264 | Codec::H265 | Codec::Av1),
+		configured: |_| true,
 		open: mediacodec::MediaCodec::open,
 		drives: Drives::Own,
 	},
@@ -247,6 +290,7 @@ const HARDWARE: &[Candidate] = &[
 	Candidate {
 		name: nvdec::NAME,
 		supports: |c| matches!(c, Codec::H264 | Codec::H265 | Codec::Av1),
+		configured: |_| true,
 		open: nvdec::Nvdec::open,
 		drives: Drives::Nvidia,
 	},
@@ -254,6 +298,7 @@ const HARDWARE: &[Candidate] = &[
 	Candidate {
 		name: vaapi::NAME,
 		supports: |c| matches!(c, Codec::H264 | Codec::H265),
+		configured: |stream| vaapi::Vaapi::configuration(stream).is_ok(),
 		open: vaapi::Vaapi::open,
 		drives: Drives::Render,
 	},
@@ -264,6 +309,7 @@ const HARDWARE: &[Candidate] = &[
 	Candidate {
 		name: v4l2::NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: v4l2::V4l2::open,
 		drives: Drives::Video,
 	},
@@ -274,6 +320,7 @@ const SOFTWARE: &[Candidate] = &[
 	Candidate {
 		name: openh264::NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |stream| openh264::Openh264::configuration(stream).is_ok(),
 		open: openh264::Openh264::open,
 		drives: Drives::Own,
 	},
@@ -281,6 +328,7 @@ const SOFTWARE: &[Candidate] = &[
 	Candidate {
 		name: vpx::NAME,
 		supports: |c| matches!(c, Codec::Vp8 | Codec::Vp9),
+		configured: |_| true,
 		open: vpx::Vpx::open,
 		drives: Drives::Own,
 	},
@@ -294,55 +342,63 @@ const NAMED_ONLY: &[Candidate] = &[
 	Candidate {
 		name: probe::NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: probe::Probe::open,
 		drives: Drives::Own,
 	},
 	Candidate {
 		name: probe::BUFFERED_NAME,
 		supports: |c| matches!(c, Codec::H264 | Codec::H265 | Codec::Vp9),
+		configured: |_| true,
 		open: probe::Buffered::open,
 		drives: Drives::Own,
 	},
 	Candidate {
 		name: probe::FAILING_FLUSH_NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: probe::Buffered::open_failing_flush,
 		drives: Drives::Own,
 	},
 	Candidate {
 		name: probe::REORDER_NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: probe::Reorder::open,
 		drives: Drives::Own,
 	},
 	Candidate {
 		name: probe::HOLDING_NAME,
 		supports: |c| matches!(c, Codec::H264 | Codec::H265),
+		configured: |_| true,
 		open: probe::Reorder::open_holding,
 		drives: Drives::Own,
 	},
 	Candidate {
 		name: probe::IMMEDIATE_NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: probe::Immediate::open,
 		drives: Drives::Own,
 	},
 	Candidate {
 		name: probe::NATIVE_NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: probe::Native::open,
 		drives: Drives::Own,
 	},
 	Candidate {
 		name: probe::REFUSING_NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: probe::Refusing::open,
 		drives: Drives::Own,
 	},
-	#[cfg(not(apple))]
 	Candidate {
 		name: probe::BLOCKING_FLUSH_NAME,
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: probe::BlockingFlush::open,
 		drives: Drives::Own,
 	},
@@ -487,7 +543,7 @@ fn select(stream: &Stream, attempts: Vec<Attempt>, config: &Config) -> Result<Bo
 	}
 	tried.append(&mut passed);
 	if tried.is_empty() {
-		let available = available_names(codec);
+		let available = available_names(stream);
 		return match &config.backend {
 			Choice::Named(name) => Err(Error::UnknownDecoder {
 				name: name.clone(),
@@ -512,15 +568,15 @@ fn select(stream: &Stream, attempts: Vec<Attempt>, config: &Config) -> Result<Bo
 	Err(Error::NoDecoder(tried.join(", ")))
 }
 
-/// Returns the decoders this build has for `codec`, in priority order.
+/// Returns the decoders this build has for `stream`, in priority order.
 ///
 /// Only the ones a user could ask for: the test-only list is left out, since it
 /// exists to be named by a test rather than offered to anybody.
-fn available_names(codec: Codec) -> Vec<&'static str> {
+pub(super) fn available_names(stream: &Stream) -> Vec<&'static str> {
 	HARDWARE
 		.iter()
 		.chain(SOFTWARE.iter())
-		.filter(|candidate| (candidate.supports)(codec))
+		.filter(|candidate| (candidate.supports)(stream.codec) && (candidate.configured)(stream))
 		.map(|candidate| candidate.name)
 		.collect()
 }
@@ -544,7 +600,7 @@ mod tests {
 			Ok(())
 		}
 
-		fn receive(&mut self) -> Result<Option<Frame>, Error> {
+		fn receive(&mut self) -> Result<Option<Picture>, Error> {
 			Ok(None)
 		}
 
@@ -560,6 +616,7 @@ mod tests {
 	const WORKING: Candidate = Candidate {
 		name: "stub",
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: Stub::open,
 		drives: Drives::Own,
 	};
@@ -569,6 +626,7 @@ mod tests {
 	const DRIVERLESS: Candidate = Candidate {
 		name: "driverless",
 		supports: |c| matches!(c, Codec::H264),
+		configured: |_| true,
 		open: |_, _| Err(Error::codec(anyhow::anyhow!("driver libraries not found"))),
 		drives: Drives::Own,
 	};
@@ -626,6 +684,7 @@ mod tests {
 		const H265_ONLY: Candidate = Candidate {
 			name: "driverless",
 			supports: |c| matches!(c, Codec::H265),
+			configured: |_| true,
 			open: |_, _| Err(Error::codec(anyhow::anyhow!("driver libraries not found"))),
 			drives: Drives::Own,
 		};
@@ -644,6 +703,7 @@ mod tests {
 		const NVIDIA: Candidate = Candidate {
 			name: "nvidia",
 			supports: |c| matches!(c, Codec::H264),
+			configured: |_| true,
 			open: |_, _| panic!("opened NVIDIA for an unreadable node"),
 			drives: Drives::Nvidia,
 		};
@@ -674,6 +734,7 @@ mod tests {
 		const RENDER: Candidate = Candidate {
 			name: "render",
 			supports: |c| matches!(c, Codec::H264),
+			configured: |_| true,
 			open: |_, _| panic!("opened a render backend for a codec node"),
 			drives: Drives::Render,
 		};
@@ -704,6 +765,7 @@ mod tests {
 		const RENDER: Candidate = Candidate {
 			name: "render",
 			supports: |c| matches!(c, Codec::H264),
+			configured: |_| true,
 			open: |_, _| Err(Error::UnsupportedCodec("too large".into())),
 			drives: Drives::Render,
 		};

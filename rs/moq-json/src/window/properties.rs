@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config as RunnerConfig, RngSeed, TestCaseResult, TestRunner};
+use proptest::test_runner::TestCaseResult;
 use serde_json::Value;
 
 use super::{Config, Decoder, Encoded, Encoder, Event, consumer};
@@ -42,7 +42,8 @@ fn value() -> BoxedStrategy<Value> {
 	.boxed()
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum Edit {
 	Push(Value),
 	Pop(u64),
@@ -50,7 +51,7 @@ enum Edit {
 	Restate,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Step {
 	edit: Edit,
 	reset: bool,
@@ -83,7 +84,19 @@ fn ranges(indices: impl IntoIterator<Item = u64>) -> Vec<Range<u64>> {
 	result
 }
 
-fn check(config: Config, steps: Vec<Step>, join: usize) -> TestCaseResult {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Regression {
+	name: String,
+	config: Config,
+	steps: Vec<Step>,
+	join: usize,
+}
+
+fn check(
+	Regression {
+		config, steps, join, ..
+	}: Regression,
+) -> TestCaseResult {
 	let mut encoder = Encoder::<Value>::new(config.clone());
 	let mut groups: Vec<Group> = Vec::new();
 	let mut offset = 0;
@@ -225,27 +238,18 @@ fn check(config: Config, steps: Vec<Step>, join: usize) -> TestCaseResult {
 }
 
 #[test]
+fn window_codec_property_regressions() {
+	let cases: Vec<Regression> =
+		serde_json::from_str(include_str!("../../../../vectors/json/window-regressions.json")).unwrap();
+	assert!(!cases.is_empty());
+	for case in cases {
+		eprintln!("{}", case.name);
+		check(case).unwrap();
+	}
+}
+
+#[test]
 fn window_codec_property_matches_every_readers_logical_window() {
-	let setting = |name: &str, fallback: u32, min: u32| {
-		let value = std::env::var(name).map_or(fallback, |value| {
-			value.parse::<u32>().expect("integer property setting")
-		});
-		assert!(
-			(min..=i32::MAX as u32).contains(&value),
-			"{name} outside supported range"
-		);
-		value
-	};
-	let seed = setting("MOQ_JSON_SEED", 0x6d6f71, 0);
-	let cases = setting("MOQ_JSON_CASES", 256, 1);
-	eprintln!("MOQ_JSON_SEED={seed} MOQ_JSON_CASES={cases}");
-	let mut runner = TestRunner::new(RunnerConfig {
-		cases,
-		rng_seed: RngSeed::Fixed(u64::from(seed)),
-		rng_algorithm: proptest::test_runner::RngAlgorithm::XorShift,
-		failure_persistence: None,
-		..Default::default()
-	});
 	let steps = proptest::collection::vec(
 		(
 			prop_oneof![
@@ -271,7 +275,13 @@ fn window_codec_property_matches_every_readers_logical_window() {
 		steps,
 		0usize..64,
 	);
-	runner
-		.run(&sequence, |(config, steps, join)| check(config, steps, join))
-		.unwrap();
+	crate::property::run(
+		sequence.prop_map(|(config, steps, join)| Regression {
+			name: "window regression".into(),
+			config,
+			steps,
+			join,
+		}),
+		check,
+	);
 }

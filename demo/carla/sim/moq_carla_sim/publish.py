@@ -14,13 +14,14 @@ import itertools
 import json
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
 import moq
 
-from .drive import Command, DriveState, Gear, TimestampEntry
+from .drive import Command, Driver, DriveState, Gear, TimestampEntry
 
 log = logging.getLogger(__name__)
 
@@ -96,15 +97,21 @@ class Telemetry:
 @dataclass(frozen=True)
 class Status:
     accepted: DriveState
-    estopped: bool
-    estop_by: str | None
+    drivers: Mapping[str, Driver]
     autonomous: bool
-    driver: str | None
-    sequence: int | None
     media_pipeline: dict[str, list[dict[str, Any]]]
     location: str | None
     map_name: str | None
     telemetry: Telemetry | None
+
+
+def _rounded(state: DriveState) -> dict[str, float | str]:
+    return {
+        "steering": round(state.steering, 3),
+        "throttle": round(state.throttle, 3),
+        "brake": round(state.brake, 3),
+        "gear": state.gear.value,
+    }
 
 
 def status_payload(status: Status) -> dict[str, Any]:
@@ -129,17 +136,19 @@ def status_payload(status: Status) -> dict[str, Any]:
         "mode": "simulated",
         "capabilities": ["respawn"],
         "autonomy": "autonomous" if status.autonomous else "manual",
-        "estopped": status.estopped,
+        "estopped": False,
+        "drivers": {
+            name: {**_rounded(driver.state), "sequence": driver.sequence} for name, driver in status.drivers.items()
+        },
         "media_pipeline": status.media_pipeline,
     }
     # Omitted rather than null when absent; the player reads a missing field
     # as unset.
-    if status.driver is not None:
-        payload["driver"] = status.driver
-    if status.estop_by is not None:
-        payload["estop_by"] = status.estop_by
-    if status.sequence is not None:
-        payload["sequence"] = status.sequence
+    if status.drivers:
+        # Older players release control if a heartbeat changes this id.
+        name, first = next(iter(status.drivers.items()))
+        payload["driver"] = name
+        payload["sequence"] = first.sequence
     if status.location is not None:
         payload["location"] = status.location
     if status.map_name is not None:
@@ -156,13 +165,7 @@ def status_payload(status: Status) -> dict[str, Any]:
             "yaw": round(pose.yaw, 1),
             "speed": round(pose.speed, 2),
         }
-        measured = status.telemetry.measured
-        payload["measured"] = {
-            "steering": round(measured.steering, 3),
-            "throttle": round(measured.throttle, 3),
-            "brake": round(measured.brake, 3),
-            "gear": measured.gear.value,
-        }
+        payload["measured"] = _rounded(status.telemetry.measured)
         motion = status.telemetry.motion
         payload["motion"] = {
             "yaw_rate": round(motion.yaw_rate, 1),
@@ -217,7 +220,7 @@ class StatusPublisher:
 
 
 # The player's pipeline stages. Anything else a driver sends is dropped, so an
-# anonymous lease holder cannot grow the status the truck echoes.
+# anonymous driver cannot grow the status the truck echoes.
 TIMESTAMP_LABELS = ("received", "decoded", "rendered")
 
 
@@ -306,7 +309,7 @@ def _number_or_none(value: Any) -> float | None:
 # arrives whole and in order, so a reset never loses to the drive right after it.
 CONTROL_DELAY = timedelta(milliseconds=250)
 
-# Names each driver run for the lease. The bindings hand out a run's broadcast
+# Names each driver run. The bindings hand out a run's broadcast
 # without its route identity, and a process-wide count keeps a run's late
 # `driver_left` from releasing a later run of the same driver.
 _runs = itertools.count(1)
@@ -335,8 +338,7 @@ class Drivers:
 
     A driver publishes a broadcast at `{prefix}/{driverId}` whose `control` track
     holds one JSON control per group. Each publisher identity serving that path
-    is a run of the driver, which the lease tells apart from the driver's other
-    runs. The truck answers on its shared `status` track.
+    is a separate run of that driver. The truck answers on its shared `status` track.
     """
 
     def __init__(self, commands: asyncio.Queue[Command]) -> None:
@@ -350,7 +352,7 @@ class Drivers:
         """Drop what a driver run still sends, until it ends.
 
         The player lets go once `status` stops naming it, but heartbeats already
-        queued or in flight would otherwise claim the lease straight back.
+        queued or in flight would otherwise reclaim the fresh spawn.
         """
         self._revoked.add((driver, identity))
 
@@ -373,7 +375,7 @@ class Drivers:
         Each driver path the listing reports present gets its own task, so one
         slow or stuck driver cannot hold up the others. That task follows the
         path across the driver's runs; a run that another takes over, or whose
-        path goes away, ends, and with it its lease. Only a direct child of
+        path goes away, ends, removing its input. Only a direct child of
         `prefix` names a driver: the prefix itself and anything deeper are skipped.
         """
         drivers: dict[str, asyncio.Task[None]] = {}
@@ -431,7 +433,7 @@ class Drivers:
                 await self._end(driver, *run)
 
     async def _end(self, driver: str, task: asyncio.Task[None], identity: str) -> None:
-        """Stop a run, releasing its lease after the last command it queued.
+        """Stop a run, removing its input after the last command it queued.
 
         A run that ended on its own already queued its `driver_left`, and a
         shutting-down truck must not wait to enqueue one.
@@ -445,7 +447,7 @@ class Drivers:
         """Feed one driver run's `control` track into the command queue.
 
         Emits `driver_left` once the run ends on its own, however it ends, so the
-        gate releases a lease even when the track fails. A stopped run leaves that
+        gate removes its input even when the track fails. A stopped run leaves that
         to `_end`.
         """
         key = (driver, identity)

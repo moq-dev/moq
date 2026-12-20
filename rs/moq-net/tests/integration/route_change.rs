@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use futures::{StreamExt, channel::mpsc};
-use moq_net::{Error, Timestamp, Version, origin, track};
+use moq_net::{Error, Timestamp, Version, group, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 /// A millisecond track with no publisher max age: the frames written here carry timestamps,
@@ -208,37 +208,63 @@ impl Topology {
 /// A frame as the reader saw it: its group, then its timestamp and payload.
 pub(super) type Delivery = (u64, moq_net::Result<(Timestamp, Vec<u8>)>);
 
-/// Read every group in full, reporting each frame as it arrives.
-pub(super) fn read(mut sub: track::Subscriber) -> mpsc::UnboundedReceiver<Delivery> {
+/// Read every group in full, one after another, reporting each frame as it arrives.
+pub(super) fn read(sub: track::Subscriber) -> mpsc::UnboundedReceiver<Delivery> {
+	read_groups(sub, false)
+}
+
+/// [`read`], reading each group in its own task so the reader keeps up: a newest-first
+/// subscription hands a sequential reader only the live edge once it lands, leaving a
+/// backlog behind it to age out.
+pub(super) fn read_concurrently(sub: track::Subscriber) -> mpsc::UnboundedReceiver<Delivery> {
+	read_groups(sub, true)
+}
+
+fn read_groups(mut sub: track::Subscriber, concurrently: bool) -> mpsc::UnboundedReceiver<Delivery> {
 	let (tx, rx) = mpsc::unbounded();
 	kio::clock::sim::spawn(async move {
 		loop {
-			let mut group = match sub.recv_group().await {
+			let group = match sub.recv_group().await {
 				Ok(Some(group)) => group,
-				Ok(None) => return,
+				// Group tasks still hold senders: close the channel so a clean end reads as one.
+				Ok(None) => return tx.close_channel(),
 				Err(err) => {
 					let _ = tx.unbounded_send((u64::MAX, Err(err)));
 					return;
 				}
 			};
-			loop {
-				match group.read_frame().await {
-					Ok(Some(frame)) => {
-						let frame = (frame.timestamp, frame.payload.to_vec());
-						if tx.unbounded_send((group.start, Ok(frame))).is_err() {
-							return;
-						}
-					}
-					Ok(None) => break,
-					Err(err) => {
-						let _ = tx.unbounded_send((group.start, Err(err)));
-						break;
-					}
-				}
+			if tx.is_closed() {
+				return;
+			}
+			let forward = forward_group(group, tx.clone());
+			if concurrently {
+				kio::clock::sim::spawn(async move {
+					forward.await;
+				});
+			} else if !forward.await {
+				return;
 			}
 		}
 	});
 	rx
+}
+
+/// Report each frame of `group` until it ends or fails, returning whether the reader still listens.
+async fn forward_group(mut group: group::Consumer, tx: mpsc::UnboundedSender<Delivery>) -> bool {
+	loop {
+		let frame = match group.read_frame().await {
+			Ok(Some(frame)) => Ok((frame.timestamp, frame.payload.to_vec())),
+			Ok(None) => return true,
+			Err(err) => Err(err),
+		};
+		let failed = frame.is_err();
+		if tx.unbounded_send((group.start, frame)).is_err() {
+			return false;
+		}
+		if failed {
+			return true;
+		}
+	}
 }
 
 /// Wait for the next frame the reader reports, failing on an error or a hang.
@@ -845,7 +871,7 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 		.unwrap()
 		.unwrap();
 	let prefs = track::Subscription::default().with_max(budget);
-	let mut rx = read(remote.track("video").unwrap().subscribe(prefs).await.unwrap());
+	let mut rx = read_concurrently(remote.track("video").unwrap().subscribe(prefs).await.unwrap());
 	let m2_e = priced_link(version, &m2, &e, Some(1_000)).await;
 	settle().await;
 

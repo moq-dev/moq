@@ -48,7 +48,7 @@ impl From<Prefixes> for Access {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Capped<P> {
+pub(crate) struct Capped<P> {
 	path: P,
 	rate: Rate,
 }

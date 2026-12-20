@@ -29,8 +29,14 @@ pub struct Driver {
 	//
 	// In a `Cell`, which is never `Sync` whatever it holds, so the `Sync` check stops there
 	// instead of walking into the box (which overflows the recursion limit).
+	#[cfg(feature = "unsafe")]
 	state: std::cell::Cell<Box<State>>,
+	// Reuse the existing allocation to stop downstream Send checks at the driver.
+	#[cfg(not(feature = "unsafe"))]
+	state: std::cell::Cell<Box<dyn std::borrow::BorrowMut<State> + Send>>,
 	clock: Deadlines,
+	/// The direct broadcasts' cache pool, when no origin driver collects it.
+	pool: Option<crate::cache::Pool>,
 }
 
 // An executor may catch the panic and only drop the future after unwinding ended. Publish at
@@ -54,7 +60,8 @@ impl Drop for Polling<'_> {
 pub(crate) enum Protocol {
 	/// Boxed for size only.
 	Lite(Box<crate::lite::Driver>),
-	Ietf(crate::ietf::Driver),
+	/// Boxed for size only.
+	Ietf(Box<crate::ietf::Driver>),
 }
 
 /// The transport every session runs on, boxed once by `Client` or `Server`.
@@ -77,11 +84,12 @@ pub(crate) struct State {
 }
 
 impl Driver {
-	pub(crate) fn new(clock: Deadlines, state: State) -> Self {
+	pub(crate) fn new(clock: Deadlines, state: State, pool: Option<crate::cache::Pool>) -> Self {
 		Self {
 			not_sync: std::marker::PhantomData,
 			state: std::cell::Cell::new(Box::new(state)),
 			clock,
+			pool,
 		}
 	}
 
@@ -89,13 +97,25 @@ impl Driver {
 	///
 	/// Panics if `now` is earlier than the previous poll or construction time.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
-		let state = Polling(self.state.get_mut());
+		let state = self.state.get_mut().as_mut();
+		#[cfg(not(feature = "unsafe"))]
+		let state = state.borrow_mut();
+		let state = Polling(state);
 		waiter.batch(|| {
 			self.clock.advance(now);
 			match state.0.poll(waiter) {
 				Poll::Ready(Ok(())) => Err(Error::Closed),
 				Poll::Ready(Err(err)) => Err(err),
-				Poll::Pending => Ok(self.clock.park(waiter)),
+				Poll::Pending => {
+					// Only this driver receives groups into the private pool. Even an empty
+					// group charges its header, so an idle session needs no sweep timer.
+					let gc = self
+						.pool
+						.as_ref()
+						.filter(|pool| pool.used() != 0)
+						.and_then(|pool| pool.poll(now, waiter));
+					Ok(self.clock.park(waiter).into_iter().chain(gc).min())
+				}
 			}
 		})
 	}
@@ -186,12 +206,19 @@ const _: () = {
 	fn assert_send<T: Send>(_: &T) {}
 	#[allow(dead_code, reason = "only type-checked, never called")]
 	fn fields(driver: &Driver) {
-		let Driver { not_sync, state, clock } = driver;
+		let Driver {
+			not_sync,
+			state,
+			clock,
+			pool,
+		} = driver;
 		assert_send(not_sync);
 		assert_send(state);
 		assert_send(clock);
+		assert_send(pool);
 	}
 };
 
 // SAFETY: the assertion above proves every field `Send`.
+#[cfg(feature = "unsafe")]
 unsafe impl Send for Driver {}

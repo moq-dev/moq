@@ -11,7 +11,6 @@
 //! wrapper over the two.
 
 #![warn(missing_docs)]
-
 pub mod auth;
 pub mod cache;
 /// Joining other relays into a cluster that shares one origin.
@@ -36,6 +35,7 @@ pub mod shutdown;
 pub mod sim;
 mod size;
 pub mod stats;
+mod task;
 #[cfg(feature = "test-support")]
 mod test_support;
 #[cfg(uring)]
@@ -66,6 +66,7 @@ pub use connection::*;
 #[cfg(feature = "test-support")]
 pub use incoming::Accepted;
 pub use relay::*;
+pub use session::activity;
 pub use size::Size;
 #[cfg(feature = "test-support")]
 pub use test_support::*;

@@ -70,6 +70,7 @@ set_target_properties(moq-c PROPERTIES
     MSVC_RUNTIME_LIBRARY MultiThreadedDLL
 )
 target_compile_features(moq-c PUBLIC c_std_11)
+target_compile_options(moq-c PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_include_directories(moq-c PUBLIC
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>"

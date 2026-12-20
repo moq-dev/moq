@@ -82,6 +82,14 @@ impl Scratch {
 		buffer
 	}
 
+	/// What the encoder last wrote to [`next_buffer`](Self::next_buffer).
+	pub(crate) fn written(&self) -> &[u8] {
+		match self.memo.as_ref() {
+			Some(memo) => &memo.next.doc,
+			None => &self.unmemoized,
+		}
+	}
+
 	fn buffer(&mut self, depth: usize) -> &mut Vec<u8> {
 		if self.bytes.len() <= depth {
 			self.bytes.resize_with(depth + 1, Vec::new);
@@ -670,7 +678,9 @@ impl<'a> Serializer for Differ<'a> {
 		// An externally-tagged newtype variant serializes as `{ "Variant": value }`. Diff that object
 		// against the baseline like any other object, so the tag is preserved and the payload diffs
 		// minimally (a variant switch deletes the old tag and adds the new one).
-		Variant { name: variant, value }.serialize(self)
+		let mut map = self.serialize_map(Some(1))?;
+		map.serialize_entry(variant, value)?;
+		SerializeMap::end(map)
 	}
 	fn serialize_seq(self, len: Option<usize>) -> Result<SeqDiff<'a>, Error> {
 		let _ = len;
@@ -727,20 +737,6 @@ impl<'a> Serializer for Differ<'a> {
 			variant,
 			fields: self.child(variant).0.serialize_map(Some(_len))?,
 		})
-	}
-}
-
-/// Serialize an externally tagged newtype without materializing its payload.
-struct Variant<'a, T: ?Sized> {
-	name: &'static str,
-	value: &'a T,
-}
-
-impl<T: Serialize + ?Sized> Serialize for Variant<'_, T> {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		let mut map = serializer.serialize_map(Some(1))?;
-		map.serialize_entry(self.name, self.value)?;
-		map.end()
 	}
 }
 

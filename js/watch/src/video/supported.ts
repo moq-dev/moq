@@ -1,11 +1,6 @@
 import * as Catalog from "@moq/hang/catalog";
 import { base64ToBytes } from "../base64.ts";
-import { hardwareAcceleration } from "./config.ts";
-
-/** Whether the WebCodecs video decoder can play this config. */
-export async function supported(config: Catalog.VideoConfig): Promise<boolean> {
-	return (await accepted(config)) !== undefined;
-}
+import { displayAspect, hardwareAcceleration } from "./config.ts";
 
 /**
  * The codec string WebCodecs accepts for this config, or undefined when none fits. It never rewrites
@@ -45,8 +40,7 @@ export async function accepted(config: Catalog.VideoConfig): Promise<string | un
 		const { supported } = await VideoDecoder.isConfigSupported({
 			codec,
 			description,
-			displayAspectWidth: config.displayAspectWidth,
-			displayAspectHeight: config.displayAspectHeight,
+			...displayAspect(config),
 			optimizeForLatency: config.optimizeForLatency ?? true,
 			hardwareAcceleration: hardwareAcceleration(config),
 		});

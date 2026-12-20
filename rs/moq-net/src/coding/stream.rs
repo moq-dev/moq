@@ -39,14 +39,25 @@ impl<V: StreamCodes + Clone> Stream<crate::driver::Transport, V> {
 		version: V,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Self, Error>> {
+		Self::poll_open_with_log(session, open, version, waiter, Default::default())
+	}
+
+	/// Open a stream whose transport faults are reported at the point of conversion.
+	pub(crate) fn poll_open_with_log(
+		session: &crate::driver::Transport,
+		open: &mut crate::transport::open::Open,
+		version: V,
+		waiter: &kio::Waiter,
+		log: crate::transport::boxed::ControlLog,
+	) -> Poll<Result<Self, Error>> {
 		// Ranked for credit as it is sent, at the control send order.
 		let options = crate::transport::poll::SendOptions {
 			group: None,
 			priority: CONTROL_SEND_ORDER.into(),
 		};
-		let (send, recv) =
-			ready!(session.poll_open_bi(open, waiter, options)).map_err(|err| version.transport_error(err))?;
-		Poll::Ready(Ok(Self::build(send, recv, version)))
+		let (send, recv) = ready!(session.poll_open_bi(open, waiter, options))
+			.map_err(|err| version.transport_error_with(err, |err| log.report(err)))?;
+		Poll::Ready(Ok(Self::build(send, recv, version).with_log(log)))
 	}
 
 	/// [`Self::poll_open`] as a future, for tests.
@@ -96,6 +107,12 @@ impl<S: crate::transport::poll::Session, V: StreamCodes> Stream<S, V> {
 		Self { writer, reader }
 	}
 
+	pub(crate) fn with_log(mut self, log: crate::transport::boxed::ControlLog) -> Self {
+		self.reader.log = log.clone();
+		self.writer.log = log;
+		self
+	}
+
 	pub(crate) fn with_stats(self, stats: &crate::stats::Session) -> Self {
 		Self {
 			writer: self.writer.with_stats(stats),
@@ -113,45 +130,4 @@ impl<S: crate::transport::poll::Session, V: StreamCodes> Stream<S, V> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use crate::lite::{Version, test_transport::SinkSession};
-
-	/// Opening a control stream must set its send order, or a saturated link
-	/// starves it: quinn schedules strictly by priority and round-robins only
-	/// within a level, so a rank-0 group with bytes pending is enough to keep
-	/// the scheduler from ever reaching the transport's default of 0.
-	#[kio::test]
-	async fn open_prioritises_the_stream() {
-		let gate = kio::Producer::new(true);
-		let session = SinkSession::gated_bi(gate.consume());
-		let log = session.log.clone();
-		let session = crate::driver::Transport::new(session);
-
-		let _stream = Stream::open(&session, Version::Lite05).await.unwrap();
-
-		assert_eq!(
-			log.priorities(),
-			vec![i64::from(CONTROL_SEND_ORDER)],
-			"a control stream left at the transport default loses to every group",
-		);
-	}
-
-	/// The accepted half answers on the stream it was handed (track info, subscribe
-	/// responses), so it needs the same order as one we opened. A fix that only
-	/// covered `open` would leave every reply behind the media.
-	#[kio::test]
-	async fn accept_prioritises_the_stream() {
-		let gate = kio::Producer::new(true);
-		let mut session = SinkSession::accepted_bi(gate.consume());
-		let log = session.log.clone();
-
-		let _stream = Stream::accept(&mut session, Version::Lite05).await.unwrap();
-
-		assert_eq!(
-			log.priorities(),
-			vec![i64::from(CONTROL_SEND_ORDER)],
-			"an accepted control stream left at the transport default loses to every group",
-		);
-	}
-}
+mod tests;

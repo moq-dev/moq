@@ -108,7 +108,7 @@ impl Delivery {
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.2.3>
     pub fn on_ack(&mut self, ack: &Ack<'_>) {
         for acked in ack.packets {
-            self.delivered += u64::from(acked.bytes);
+            self.delivered = self.delivered.saturating_add(u64::from(acked.bytes));
             self.delivered_time = Some(ack.now);
         }
         if self.app_limited != 0 && self.delivered > self.app_limited {
@@ -122,7 +122,7 @@ impl Delivery {
     /// Counts a loss's packets lost.
     pub fn on_loss(&mut self, loss: &Loss<'_>) {
         for lost in loss.packets {
-            self.lost += u64::from(lost.bytes);
+            self.lost = self.lost.saturating_add(u64::from(lost.bytes));
         }
     }
 
@@ -130,7 +130,7 @@ impl Delivery {
     /// delivered are application-limited.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1.2.4>
     pub fn mark_app_limited(&mut self, in_flight: u64) {
-        self.app_limited = Ord::max(self.delivered + in_flight, 1);
+        self.app_limited = self.delivered.saturating_add(in_flight).max(1);
     }
 
     /// equivalent to C.delivered: bytes delivered on this path.
@@ -168,6 +168,10 @@ impl Delivery {
 fn newest<'a>(ack: &Ack<'a>) -> Option<&'a crate::Acked> {
     ack.packets.last()
 }
+
+/// The shortest interval a rate sample divides by, the floor BBR3's
+/// `init_pacing_rate_from_rtt` puts under a zero RTT.
+const MIN_INTERVAL: Duration = Duration::from_micros(1);
 
 /// A rate sample from one ACK, equivalent to the draft's `RS`.
 /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-2.3>
@@ -220,8 +224,14 @@ impl Sample {
         let interval = Ord::max(send_elapsed, ack_elapsed);
         let delivered = delivery.delivered.saturating_sub(p.delivered);
         let mut delivery_rate = 0.0;
-        if interval >= Ord::min(min_rtt, rtt) && interval != Duration::ZERO {
-            delivery_rate = delivered as f64 / interval.as_secs_f64();
+        if interval >= Ord::min(min_rtt, rtt) {
+            // Only a zero RTT admits a zero interval: the bytes arrived faster than the clock
+            // resolves. Discarded, a path whose round trips the clock cannot see would sample
+            // only intervals spanning an idle wait or an outage, and its estimate would fall to
+            // bytes per second with nothing to lift it. A zero interval divides as 1us, the
+            // floor `init_pacing_rate_from_rtt` puts under a zero RTT, so a path below the
+            // clock's resolution or with no latency at all samples a rate as it paces one.
+            delivery_rate = delivered as f64 / interval.max(MIN_INTERVAL).as_secs_f64();
         }
         Some(Self {
             delivery_rate,
@@ -234,3 +244,6 @@ impl Sample {
         })
     }
 }
+
+#[cfg(kani)]
+mod proofs;

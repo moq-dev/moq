@@ -1,15 +1,15 @@
 import { Signal } from "@moq/signals";
-import type { Options, Routes } from "./announced";
+import type { Options, WireRoutes } from "./announced";
 import type { WireRoute } from "./hop";
 import type * as Path from "./path";
 
 /** A closeable announcement snapshot for tests and benchmarks. @internal */
 export async function announcedView(
-	origin: { routes(prefix?: Path.Valid, options?: Options): Routes },
+	origin: { wireRoutes(prefix?: Path.Valid, options?: Options): WireRoutes },
 	prefix?: Path.Valid,
 	options?: Options,
 ) {
-	const stream = origin.routes(prefix, options);
+	const stream = origin.wireRoutes(prefix, options);
 	const value = new Signal<ReadonlyMap<Path.Valid, WireRoute>>(new Map());
 	const done = (async () => {
 		for await (const event of stream)

@@ -176,6 +176,7 @@ pub enum Error {
 		/// The failure the importer reported.
 		source: moq_mux::Error,
 	},
+
 	/// A recording source closed without confirming its complete end.
 	#[error("recording closed before finishing")]
 	IncompleteRecording,
@@ -292,10 +293,11 @@ mod tests {
 	#[cfg(feature = "async")]
 	#[tokio::test]
 	async fn http_error_redacts_url() {
-		// A freed port refuses the connection, so reqwest fails with the dialed URL attached.
-		let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-		let address = listener.local_addr().expect("local address");
-		drop(listener);
+		// A bound, unlistening socket keeps the port reserved while refusing dials with ECONNREFUSED,
+		// so reqwest fails with the dialed URL attached without racing parallel tests.
+		let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+		socket.bind("127.0.0.1:0".parse().expect("address")).expect("bind");
+		let address = socket.local_addr().expect("local address");
 
 		// reqwest reads rustls's process default, as the importer installs it.
 		moq_crypto::provider::install_default();
@@ -304,6 +306,7 @@ mod tests {
 				.await
 				.expect_err("dial a closed port"),
 		);
+		drop(socket);
 
 		let printed = format!("{err} {err:?}");
 		for secret in ["jwt", "secret", "user:pass"] {

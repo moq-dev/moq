@@ -1,6 +1,7 @@
 //! What a session presents to its peer, and what the peer lets it do.
 
 use std::ffi::c_void;
+use std::task::Poll;
 
 use tokio::sync::oneshot;
 
@@ -13,14 +14,8 @@ use crate::{Error, Id, NonZeroSlab, State, moq_string};
 pub struct Auth {
 	grant: NonZeroSlab<GrantRecord>,
 	grants: NonZeroSlab<Task>,
-	credentials: NonZeroSlab<CredentialRecord>,
-}
-
-/// A [moq_session_credential] handle: the credential it holds, and a signal that ends every
-/// [moq_credential_answered] wait once the handle is freed, so no wait keeps it presented.
-struct CredentialRecord {
-	credential: moq_net::auth::Credential,
-	freed: tokio::sync::watch::Sender<()>,
+	// Verdict tasks only borrow the token during a poll. Free takes it even if a task is parked.
+	credentials: NonZeroSlab<kio::Producer<Option<moq_net::auth::Credential>>>,
 }
 
 /// One grant delivered to a [moq_session_grants] callback, owning the strings it lends.
@@ -91,7 +86,10 @@ pub struct moq_grant {
 impl Auth {
 	/// The credential behind a [moq_session_credential] handle.
 	pub fn credential(&self, id: Id) -> Result<moq_net::auth::Credential, Error> {
-		Ok(self.credentials.get(id).ok_or(Error::NotFound)?.credential.clone())
+		self.credentials
+			.get(id)
+			.and_then(|record| record.read().clone())
+			.ok_or(Error::NotFound)
 	}
 
 	fn grants(&mut self, handle: moq_net::auth::Handle, callback: OnStatus) -> Result<Id, Error> {
@@ -175,6 +173,9 @@ pub unsafe extern "C" fn moq_session_tokens_set(session: u32, tokens: *const moq
 
 /// Wait for the peer's first verdict on the tokens the last [moq_session_tokens_set] newly
 /// presented, or on the dialed ones before any set.
+///
+/// On moq-transport a request can use the old grant, so a replacement primary may
+/// wait until the next dial.
 ///
 /// `on_answer` fires exactly once: `0` once each token is granted, in band or as a later
 /// dial's connection credential, or a negative code. A refusal carries the peer's code
@@ -299,8 +300,7 @@ pub unsafe extern "C" fn moq_session_credential(session: u32, token: *const u8, 
 		}
 		let mut state = State::lock();
 		let credential = state.session.auth(session)?.add(token)?;
-		let (freed, _) = tokio::sync::watch::channel(());
-		state.auth.credentials.insert(CredentialRecord { credential, freed })
+		state.auth.credentials.insert(kio::Producer::new(Some(credential)))
 	})
 }
 
@@ -327,24 +327,33 @@ pub unsafe extern "C" fn moq_credential_answered(
 	ffi::enter(move || {
 		let credential = ffi::parse_id(credential)?;
 		let callback = unsafe { OnStatus::new(user_data, on_answer)? };
-		let (credential, mut freed) = {
-			let state = State::lock();
-			let record = state.auth.credentials.get(credential).ok_or(Error::NotFound)?;
-			(record.credential.clone(), record.freed.subscribe())
-		};
-		tokio::spawn(async move {
-			let res = ffi::run(async move {
-				tokio::select! {
-					biased;
-					// Only an error, once the handle's sender drops.
-					_ = freed.changed() => Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
-					answered = credential.answered() => answered.map_err(Error::from),
-				}
-			})
-			.await;
-			callback.call(res);
-		});
+		tokio::spawn(answer_task(credential, callback)?);
 		Ok(())
+	})
+}
+
+pub(crate) fn answer_task(credential: Id, callback: OnStatus) -> Result<impl Future<Output = ()>, Error> {
+	let record = State::lock()
+		.auth
+		.credentials
+		.get(credential)
+		.ok_or(Error::NotFound)?
+		.consume();
+	Ok(async move {
+		let res = ffi::run(kio::wait(|waiter| {
+			record
+				.poll(waiter, |slot| match slot.as_ref() {
+					Some(credential) => credential.poll_answered(waiter),
+					None => Poll::Pending,
+				})
+				.map(|answer| {
+					answer
+						.unwrap_or(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+						.map_err(Error::from)
+				})
+		}))
+		.await;
+		callback.call(res);
 	})
 }
 
@@ -363,7 +372,8 @@ pub extern "C" fn moq_credential_free(credential: u32) -> i32 {
 			.remove(credential)
 			.ok_or(Error::NotFound)?;
 		// Outside the lock: withdrawing the token takes the auth handle's own.
-		drop(record);
+		let credential = record.write().map_err(|_| Error::NotFound)?.take();
+		drop(credential);
 		Ok(())
 	})
 }

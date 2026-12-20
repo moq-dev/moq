@@ -22,7 +22,8 @@ export class Decoder {
 			this.#total += chunk.length;
 			// Throw inside push, so a bomb stops doing work at its declaration plus one
 			// scratch chunk rather than merely discarding the rest of its output.
-			if (this.#total > this.#size) throw malformed("inflated frame exceeds its declared size");
+			if (this.#total > this.#size)
+				throw new StreamError(StreamCode.WrongSize, { message: "inflated frame exceeds its declared size" });
 			if (this.#keep) this.#chunks.push(chunk);
 		};
 	}
@@ -60,7 +61,10 @@ export class Decoder {
 				this.#inflate.push(SYNC_FLUSH_TAIL, Z_SYNC_FLUSH);
 				if (this.#inflate.err || this.#inflate.ended) throw malformed("malformed DEFLATE slice");
 			}
-			if (this.#total !== size) throw malformed("inflated frame differs from its declared size");
+			if (this.#total !== size)
+				throw new StreamError(StreamCode.WrongSize, {
+					message: "inflated frame differs from its declared size",
+				});
 		} catch (error) {
 			this.#failed = true;
 			this.#chunks = [];

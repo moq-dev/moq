@@ -1,9 +1,9 @@
 {
 	"extends": "../tsconfig.json",
 	"compilerOptions": {
-		// The minted-identity tests borrow `@moq/net`'s session-only minting by relative path, so
-		// the type-check spans the workspace. The build pins `rootDir` to src and skips tests.
-		"rootDir": "..",
+		// Tests borrow identity minting from @moq/net and the video reducer from test/audio-quality
+		// by relative path. The build pins `rootDir` to src and skips tests.
+		"rootDir": "../..",
 		"outDir": "dist",
 		"emitDeclarationOnly": true,
 		"types": ["audioworklet", "bun"]

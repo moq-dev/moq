@@ -84,6 +84,19 @@ pub struct Config {
 }
 
 impl Config {
+	/// Parse the process arguments, rendering failures through [`moq_tokio::cli::answer`]
+	/// so a rejected `--connect` URL is never echoed.
+	fn parse_args() -> Self {
+		let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+		let argv: Vec<&std::ffi::OsStr> = args.iter().skip(1).map(std::ffi::OsString::as_os_str).collect();
+		if let Some(reply) = Self::completion_request(args.get(1..).unwrap_or_default()) {
+			print!("{reply}");
+			std::process::exit(0);
+		}
+		Self::parse_from(&argv)
+			.unwrap_or_else(|err| moq_tokio::cli::answer(Self::spec(), Self::command(), &argv, err).exit())
+	}
+
 	/// Refuse a config parsed from released spellings, naming what replaced each.
 	///
 	/// Checked before anything reads the config: those spellings land on hidden
@@ -360,6 +373,7 @@ fn run_emulator(
 	let mut game_stats = stats::Stats::new();
 	let mut status = status::Status {
 		buttons: Vec::new(),
+		inputs: BTreeMap::new(),
 		latency: BTreeMap::new(),
 		stats: game_stats.report(),
 		location: session.location.clone(),
@@ -396,7 +410,9 @@ fn run_emulator(
 			let elapsed = start.elapsed();
 			let encode_ms = u32::try_from(session.video_encoder.encode_duration().as_millis()).unwrap_or(u32::MAX);
 
+			let mut changed = false;
 			while let Ok(cmd) = cmd_rx.try_recv() {
+				changed = true;
 				match cmd {
 					input::Command::Buttons {
 						buttons,
@@ -442,6 +458,11 @@ fn run_emulator(
 					}
 				}
 			}
+			// Rebuild both views once per batch, without copying held inputs on idle frames.
+			if changed {
+				status.inputs = emu.viewer_buttons();
+				status.buttons = emu.pressed_buttons().into_iter().collect();
+			}
 		}
 
 		// Wait for next frame.
@@ -472,7 +493,6 @@ fn run_emulator(
 
 		// Publish status (only if changed). It is updated in place, so a frame copies none of the
 		// viewers' latency breakdowns just to serialize them.
-		status.buttons = emu.pressed_buttons().iter().copied().collect();
 		status.stats = game_stats.report();
 		status_publisher.publish(&status);
 
@@ -506,7 +526,7 @@ fn run_emulator(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-	let config = Config::parse();
+	let config = Config::parse_args();
 	config.log.init()?;
 	config.check_deprecated()?;
 

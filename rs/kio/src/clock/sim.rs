@@ -19,8 +19,13 @@
 //! keeps a [`Deadlines`] queue in step.
 //!
 //! Each run seeds [`rng`](crate::clock::rng) and [`seed`](crate::clock::seed) from `KIO_SIM_SEED`,
-//! or at random when it is unset, and a run that panics prints its seed and schedule settings,
-//! so setting all of them as printed replays the run bit-exact.
+//! or at random when it is unset, and a run that panics prints its seed and schedule settings.
+//! Setting all of them as printed replays the simulator's own choices (its schedule, clock,
+//! and `rng`), but not the code under test's other randomness: std's `HashMap` and `HashSet`
+//! iteration order, tokio's `select!` branch order, and process-wide counters that earlier
+//! runs in the process advanced. With the default `unsafe` feature, `Replay` covers those too,
+//! running each case in fresh processes of a test binary that invokes `replayable!`, so a
+//! failing case replays exactly, poll for poll.
 //!
 //! Experimental: `KIO_SIM_SCHEDULE` picks the order ready tasks run in (wake order by
 //! default, or `random` or `pct`, drawn from the seed; a [`Tasks`](crate::Tasks) set keeps
@@ -32,9 +37,11 @@
 //! from another thread lands at a moment no seed replays, so it fails the run.
 
 use std::{
-	cell::{Cell, RefCell},
+	cell::{Cell, OnceCell, RefCell},
 	collections::{BTreeMap, BTreeSet, VecDeque},
+	fs::File,
 	future::{Future, IntoFuture},
+	io::{BufWriter, Write},
 	panic::Location,
 	pin::{Pin, pin},
 	rc::Rc,
@@ -49,8 +56,14 @@ use std::{
 use futures::FutureExt;
 use rand::SeedableRng;
 
+mod assertions;
+#[cfg(feature = "unsafe")]
+mod replay;
 mod schedule;
 
+pub use assertions::{Assertions, fail, hit};
+#[cfg(feature = "unsafe")]
+pub use replay::{Replay, getrandom, replayable};
 use schedule::{Config, Priority, Scheduler};
 
 use crate::clock::{
@@ -58,6 +71,27 @@ use crate::clock::{
 	deadline::WeakDeadlines,
 	manual::{Key, Timers},
 };
+
+/// A replica's schedule: each poll, wake, spawn, and time step, and the case's own notes.
+struct Trace(Mutex<BufWriter<File>>);
+
+impl Trace {
+	#[cfg(feature = "unsafe")]
+	fn create(path: &std::path::Path) -> Self {
+		let file = File::create(path).unwrap_or_else(|err| panic!("create {}: {err}", path.display()));
+		Self(Mutex::new(BufWriter::new(file)))
+	}
+
+	fn line(&self, line: std::fmt::Arguments<'_>) {
+		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		writeln!(out, "{line}").expect("write a kio::clock::sim replay trace");
+	}
+
+	fn flush(&self) {
+		let mut out = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		out.flush().expect("flush a kio::clock::sim replay trace");
+	}
+}
 
 thread_local! {
 	static CURRENT: RefCell<Option<Rc<Runtime>>> = const { RefCell::new(None) };
@@ -114,6 +148,8 @@ struct Runtime {
 	next: Cell<usize>,
 	/// The tasks woken since they last ran, in wake order.
 	ready: Arc<Ready>,
+	/// The first invariant violation, even if its task catches the panic.
+	failure: OnceCell<String>,
 	schedule: RefCell<Scheduler>,
 	/// Each live task's priority, under `pct`.
 	priorities: RefCell<BTreeMap<usize, Priority>>,
@@ -128,7 +164,7 @@ struct Runtime {
 }
 
 impl Runtime {
-	fn enter(seed: u64, config: Config) -> Rc<Self> {
+	fn enter(seed: u64, config: Config, trace: Option<Arc<Trace>>) -> Rc<Self> {
 		static RUNS: AtomicU64 = AtomicU64::new(0);
 		let runtime = Rc::new(Runtime {
 			id: RUNS.fetch_add(1, Ordering::Relaxed),
@@ -138,7 +174,9 @@ impl Runtime {
 				queue: Mutex::default(),
 				thread: config.probe.then(|| std::thread::current().id()),
 				foreign: AtomicBool::new(false),
+				trace,
 			}),
+			failure: OnceCell::new(),
 			schedule: RefCell::new(Scheduler::new(config.policy, seed)),
 			priorities: RefCell::default(),
 			probe: config.probe,
@@ -156,7 +194,15 @@ impl Runtime {
 		runtime
 	}
 
+	fn check(&self) {
+		if let Some(failure) = self.failure.get() {
+			panic!("{failure}");
+		}
+		self.ready.check();
+	}
+
 	fn exit(&self, enter: Enter) {
+		self.check();
 		drop(enter);
 		// Timers and idle waiters may hold wakers into the dropped tasks.
 		self.queues.borrow_mut().clear();
@@ -173,6 +219,10 @@ impl Runtime {
 		let due = {
 			let mut time = self.time.borrow_mut();
 			let passed = at.saturating_duration_since(time.clock.now());
+			if !passed.is_zero() {
+				self.ready
+					.trace(format_args!("time {:?}", at.saturating_duration_since(Instant::ZERO)));
+			}
 			time.advance(passed)
 		};
 		due.into_iter().for_each(Waker::wake);
@@ -316,9 +366,17 @@ struct Ready {
 	thread: Option<std::thread::ThreadId>,
 	/// Set by a wake from another thread while probing, for the run's thread to fail on.
 	foreign: AtomicBool,
+	/// Where a `Replay` case records its schedule.
+	trace: Option<Arc<Trace>>,
 }
 
 impl Ready {
+	fn trace(&self, line: std::fmt::Arguments<'_>) {
+		if let Some(trace) = &self.trace {
+			trace.line(line);
+		}
+	}
+
 	fn is_empty(&self) -> bool {
 		self.queue.lock().unwrap().is_empty()
 	}
@@ -374,6 +432,7 @@ impl Wake for TaskWaker {
 			self.ready.foreign.store(true, Ordering::Release);
 		}
 		if !self.queued.swap(true, Ordering::AcqRel) {
+			self.ready.trace(format_args!("wake {}", self.id));
 			self.ready.queue.lock().unwrap().push_back(self.id);
 		}
 	}
@@ -383,11 +442,16 @@ impl Wake for TaskWaker {
 /// that replay an unwinding run when [`run`] seeded it.
 struct Enter {
 	replay: Option<String>,
+	/// Flushed here, since a panicking run may leave wakers holding it.
+	trace: Option<Arc<Trace>>,
 }
 
 impl Drop for Enter {
 	fn drop(&mut self) {
 		CURRENT.with(|current| current.borrow_mut().take());
+		if let Some(trace) = &self.trace {
+			trace.flush();
+		}
 		if let Some(replay) = &self.replay
 			&& std::thread::panicking()
 		{
@@ -406,11 +470,13 @@ impl Drop for Enter {
 /// armed and none awaits [`idle`], which is a deadlock. Also when one root poll
 /// exceeds the ready kio poll limit, a detached task panics, `KIO_SIM_SEED` is
 /// not a `u64`, or `KIO_SIM_SCHEDULE` or `KIO_SIM_PROBE` is malformed, and on a lost
-/// wakeup while probing.
+/// wakeup while probing or a failed [`sim_always!`](crate::sim_always) even if caught.
 #[track_caller]
 pub fn run<F: IntoFuture>(future: F) -> F::Output {
 	let seed = seed_from_env();
-	enter(seed, Some(seed), Config::from_env(), future)
+	let config = Config::from_env();
+	let replay = format!("KIO_SIM_SEED={seed}{config}");
+	enter(seed, Some(replay), config, None, future)
 }
 
 /// [`run`] with [`rng`](crate::clock::rng) and [`seed`](crate::clock::seed) drawn from
@@ -422,22 +488,29 @@ pub fn run<F: IntoFuture>(future: F) -> F::Output {
 /// As [`run`] does, except on `KIO_SIM_SEED`.
 #[track_caller]
 pub fn run_seeded<F: IntoFuture>(seed: u64, future: F) -> F::Output {
-	enter(seed, None, Config::from_env(), future)
+	enter(seed, None, Config::from_env(), None, future)
 }
 
 /// [`run_seeded`] scheduled by `config` rather than the environment.
 #[cfg(test)]
 #[track_caller]
 fn run_with<F: IntoFuture>(seed: u64, config: Config, future: F) -> F::Output {
-	enter(seed, None, config, future)
+	enter(seed, None, config, None, future)
 }
 
+/// Run `future` from `seed`, printing `replay` if it panics and recording its schedule
+/// to `trace`.
 #[track_caller]
-fn enter<F: IntoFuture>(seed: u64, replay: Option<u64>, config: Config, future: F) -> F::Output {
+fn enter<F: IntoFuture>(
+	seed: u64,
+	replay: Option<String>,
+	config: Config,
+	trace: Option<Arc<Trace>>,
+	future: F,
+) -> F::Output {
 	let location = Location::caller();
-	let replay = replay.map(|seed| format!("KIO_SIM_SEED={seed}{config}"));
-	let runtime = Runtime::enter(seed, config);
-	let enter = Enter { replay };
+	let runtime = Runtime::enter(seed, config, trace.clone());
+	let enter = Enter { replay, trace };
 
 	let mut future = pin!(future.into_future());
 	let mut output = None;
@@ -524,7 +597,7 @@ fn run_inner(runtime: &Runtime, future: Pin<&mut dyn Future<Output = ()>>, locat
 		// Already queued: a spawn wakes its task where it happens in the spawner's poll.
 		spawned.extend(runtime.spawned.take());
 
-		runtime.ready.check();
+		runtime.check();
 		let picked = {
 			let mut ready = runtime.ready.queue.lock().unwrap();
 			loop {
@@ -558,12 +631,12 @@ fn run_inner(runtime: &Runtime, future: Pin<&mut dyn Future<Output = ()>>, locat
 			}
 		};
 		if let Some(id) = picked {
+			runtime.ready.trace(format_args!("poll {id}"));
 			YIELDED.set(false);
 			let (done, woke) = root.poll(&mut spawned, id);
 			let yields = woke && YIELDED.take();
 			if done && id == ROOT {
-				// The root may have joined a thread that woke a task on its way out.
-				runtime.ready.check();
+				// Runtime::exit checks the final poll and the drop of pending tasks.
 				break;
 			}
 			if done {
@@ -643,8 +716,9 @@ fn probe(runtime: &Runtime, root: &mut Root<'_>, spawned: &mut BTreeMap<usize, S
 	for id in ids {
 		let before = events();
 		BLAMED.set(None);
+		runtime.ready.trace(format_args!("probe {id}"));
 		let (done, _) = root.poll(spawned, id);
-		runtime.ready.check();
+		runtime.check();
 		if !done && events() == before && BLAMED.get().is_none() {
 			continue;
 		}
@@ -680,6 +754,16 @@ pub fn attach(deadlines: &Deadlines) {
 		event();
 	}
 	queues.push(WeakDeadlines::new(deadlines));
+}
+
+/// Add `note` to the schedule trace of the `Replay` case being run, so two replicas of
+/// it must agree on it too. Does nothing elsewhere.
+///
+/// # Panics
+///
+/// Outside [`run`].
+pub fn trace(note: impl std::fmt::Display) {
+	expect_current().ready.trace(format_args!("note {note}"));
 }
 
 /// Let `duration` of simulated time pass, moving both the instant and the wall
@@ -967,7 +1051,10 @@ where
 				return;
 			}
 			join.output = Some(output);
-			if let Some(joiner) = join.joiner.take() {
+			// A joiner may poll or drop its handle inline.
+			let joiner = join.joiner.take();
+			drop(join);
+			if let Some(joiner) = joiner {
 				joiner.wake();
 			}
 		};
@@ -995,11 +1082,13 @@ where
 		runtime.priorities.borrow_mut().insert(id, priority);
 	}
 	let queue = TaskWaker::new(id, &runtime.ready);
+	let location = Location::caller();
+	runtime.ready.trace(format_args!("spawn {id} {location}"));
 	let task = Spawned {
 		task: Box::pin(task),
 		waker: Waker::from(queue.clone()),
 		queue,
-		location: Location::caller(),
+		location,
 	};
 	// Queued here, so it runs ahead of whatever the spawner wakes next.
 	task.waker.wake_by_ref();
@@ -1027,6 +1116,9 @@ impl<T> Drop for Cancel<T> {
 		}
 	}
 }
+
+#[cfg(test)]
+mod invariants;
 
 #[cfg(test)]
 mod tests {
@@ -2053,6 +2145,25 @@ mod tests {
 			assert_eq!(err, "done");
 			assert_eq!(polls, [at(0), at(1), at(4)], "the dropped timer still fired at 2");
 			writer.await.unwrap();
+		});
+	}
+
+	/// A deadline another task moves later wakes nobody, as [`Deadlines`] leaves a postponed
+	/// alarm: the machine's earlier timer still fires and it re-polls then. Probed at the
+	/// stall, `drive` keeps that earlier timer rather than re-arm it later, which the probe
+	/// would count as progress a missed wake held back.
+	#[test]
+	fn the_probe_ignores_a_drive_deadline_moved_later() {
+		run_with(0, probing(), async {
+			let deadline = Rc::new(Cell::new(at(1)));
+			let postpone = deadline.clone();
+			drop(spawn(async move { postpone.set(at(3)) }));
+			let err = crate::clock::drive(|now, _waiter| match now >= at(3) {
+				true => Err(now),
+				false => Ok(Some(deadline.get())),
+			})
+			.await;
+			assert_eq!(err, at(3));
 		});
 	}
 

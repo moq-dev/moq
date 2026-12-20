@@ -10,7 +10,7 @@ and WebRTC media and SRT reaching their tokio stacks from the same socket.
 
 Decided 2026-10-05: the uring workers host the demux. Rejected: keeping
 non-QUIC traffic on a separate tokio socket or port on uring nodes, which
-reverses the [one-port line](/quest/m3/one-port/README.md)'s point.
+reverses the [one-port line](/quest/0.22.x/one-port/README.md)'s point.
 
 Decided 2026-10-05: it ranks in m2 below the bitrate caps, not right after
 one-port. The uring rollout is a performance change and the caps are a
@@ -32,7 +32,7 @@ of the other classes (`moq-webrtc`, `moq-srt`) run on
 tokio, so non-QUIC datagrams cross to them on a `Send` channel, and their
 replies come back through a remote-send path into the owning worker's ring,
 which is what a fed `moq-webrtc` takes as its `Transmit`
-([WebRTC on the shared socket](/quest/m3/one-port/rtc-feed.md)). A flow
+([WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md)). A flow
 pinned on one shard keeps landing there because reuseport steers only QUIC by
 connection ID.
 
@@ -50,8 +50,8 @@ off on the ring, from shard steering.
 
 ## Required
 
-- [WebRTC on the shared socket](/quest/m3/one-port/rtc-feed.md) - the fed RTC socket and transmit contract the ring integrates
-- [SRT on the shared socket](/quest/m3/one-port/srt-demux.md) - the SRT state machines fed through the shared demux
+- [WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md) - the fed RTC socket and transmit contract the ring integrates
+- [Serve SRT on the shared QUIC demux and abort silent SRT peers](/quest/0.22.x/one-port/srt-demux.md) - the SRT state machines fed through the shared demux
 
 ## Related
 

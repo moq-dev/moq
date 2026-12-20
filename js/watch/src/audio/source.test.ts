@@ -1,20 +1,31 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { Duration } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import { Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast.ts";
 import { waitFor } from "../wait-for.test-util.ts";
 import { stubSupport } from "../webcodecs.test-util.ts";
-import { Source } from "./source.ts";
+import { Source, type Target } from "./source.ts";
 
 // What the stubbed WebCodecs decoder says about each config the source probes: every rendition plays
 // unless a test says otherwise.
 let answer: (config: AudioDecoderConfig) => boolean | Promise<boolean>;
 let decoder: Disposable;
+let languages: string[];
+let navigatorLanguages: PropertyDescriptor | undefined;
 beforeEach(() => {
 	answer = () => true;
 	decoder = stubSupport({ audio: (config) => answer(config) });
+	languages = [];
+	navigatorLanguages = Object.getOwnPropertyDescriptor(navigator, "languages");
+	Object.defineProperty(navigator, "languages", { configurable: true, get: () => languages });
 });
-afterEach(() => decoder[Symbol.dispose]());
+afterEach(() => {
+	decoder[Symbol.dispose]();
+	if (navigatorLanguages) Object.defineProperty(navigator, "languages", navigatorLanguages);
+	else Reflect.deleteProperty(navigator, "languages");
+});
 
 function config(codec: string, fields: Record<string, unknown> = {}): Catalog.AudioConfig {
 	return Catalog.AudioConfigSchema.parse({
@@ -28,7 +39,14 @@ function config(codec: string, fields: Record<string, unknown> = {}): Catalog.Au
 
 function broadcast(renditions: Record<string, Catalog.AudioConfig>) {
 	const catalog = new Signal<Catalog.Root>({ audio: { renditions } });
-	return { catalog, broadcast: { out: { catalog } } as unknown as Broadcast };
+	return {
+		catalog,
+		broadcast: {
+			out: { catalog },
+			origin: new Signal(undefined),
+			snapshot: new Signal(undefined),
+		} as unknown as Broadcast,
+	};
 }
 
 // Wait for the stubbed decoder to be asked. `pending` turns true before that: the probe first
@@ -89,6 +107,64 @@ test("prefers a timestamped container, falling back to raw and then cts", async 
 		state.catalog.set({ audio: { renditions: { cts: container("cts"), raw: container("raw") } } });
 		await waitFor(source.out.track, (value) => value === "raw");
 		expect(source.out.track.peek()).toBe("raw");
+	} finally {
+		source.close();
+	}
+});
+
+test("selects a browser language before applying container preference", async () => {
+	languages = ["zh-Hant-TW", "en"];
+	const state = broadcast({
+		english: config("opus", { lang: "en", bitrate: 128_000 }),
+		mandarin: config("opus", { lang: "zh" }),
+		disabled: config("opus", { lang: "zh-Hant-TW", enabled: false }),
+		unsupported: config("unsupported", { lang: "zh-Hant-TW" }),
+		raw: config("opus", { lang: "zh-Hant", container: { kind: "raw" } }),
+		loc: config("opus", { lang: "zh-hant", container: { kind: "loc" } }),
+	});
+	answer = (c) => c.codec !== "unsupported";
+	const source = new Source({ broadcast: state.broadcast });
+	try {
+		await waitFor(source.out.available, (value) => Object.hasOwn(value, "loc"));
+		await waitFor(source.out.track, (value) => value !== undefined);
+		expect(source.out.track.peek()).toBe("loc");
+	} finally {
+		source.close();
+	}
+});
+
+test.each(["es", "es-MX"])("matches a regional rendition before the next browser language (%s)", async (language) => {
+	languages = [language, "en"];
+	const state = broadcast({ english: config("opus", { lang: "en" }), spanish: config("opus", { lang: "es-419" }) });
+	const source = new Source({ broadcast: state.broadcast });
+	try {
+		await waitFor(source.out.track, (value) => value !== undefined);
+		expect(source.out.track.peek()).toBe("spanish");
+	} finally {
+		source.close();
+	}
+});
+
+test("an available name overrides the language target, which overrides automatic selection", async () => {
+	const state = broadcast({
+		original: config("opus"),
+		spanish: config("opus", { lang: "es-419" }),
+		disabled: config("opus", { lang: "es-419", enabled: false }),
+	});
+	const target = new Signal<Target | undefined>({ lang: "ES-419" });
+	const source = new Source({ broadcast: state.broadcast, target });
+	try {
+		await waitFor(source.out.track, (value) => value !== undefined);
+		expect(source.out.track.peek()).toBe("spanish");
+
+		for (const [preferred, selected] of [
+			[{ name: "original", lang: "es-419" }, "original"],
+			[{ name: "disabled", lang: "es-419" }, "spanish"],
+			[{ lang: "fr" }, "original"],
+		] as const) {
+			target.set(preferred);
+			await waitFor(source.out.track, (value) => value === selected);
+		}
 	} finally {
 		source.close();
 	}
@@ -283,5 +359,88 @@ test("a disable and re-enable reuse the decoder support verdict and publish the 
 		expect(probes).toBe(2);
 	} finally {
 		source.close();
+	}
+});
+
+test("probes the requested language first and starts audio without waiting for alternatives", async () => {
+	const backup = Promise.withResolvers<boolean>();
+	const probes: string[] = [];
+	answer = ({ codec }) => {
+		probes.push(codec);
+		return codec === "opus" || backup.promise;
+	};
+	const state = broadcast({ english: config("mp4a.40.2", { lang: "en" }), spanish: config("opus", { lang: "es" }) });
+	const source = new Source({ broadcast: state.broadcast, target: { lang: "es" } });
+	try {
+		await waitFor(source.out.track, (track) => track === "spanish");
+		expect(source.pending.peek()).toBe(false);
+		backup.resolve(true);
+		await waitFor(source.out.available, (value) => Object.hasOwn(value, "english"));
+		expect(probes).toEqual(["opus", "mp4a.40.2"]);
+		expect(source.out.track.peek()).toBe("spanish");
+	} finally {
+		source.close();
+	}
+});
+
+test("a channel change stays on the selected language even when its first choice is unsupported", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	answer = ({ codec }) => codec !== "unsupported";
+	const other = config("mp4a.40.2", { lang: "en" });
+	const preferred = config("unsupported", { lang: "es" });
+	const state = broadcast({ preferred, other, main: config("opus", { lang: "es" }) });
+	const source = new Source({ broadcast: state.broadcast, target: { lang: "es" } });
+	const tracks: (string | undefined)[] = [];
+	const unsubscribe = source.out.track.subscribe((track) => tracks.push(track));
+	try {
+		await waitFor(source.out.available, (available) => Object.keys(available).length === 2);
+		await waitFor(source.out.track, (track) => track === "main");
+		await clock.advance(Duration.millis(301));
+		state.catalog.set({
+			audio: { renditions: { preferred, other, main: config("opus", { lang: "es", numberOfChannels: 1 }) } },
+		});
+		await waitFor(source.out.config, (value) => value?.numberOfChannels === 1);
+		expect(tracks).toEqual(["main"]);
+	} finally {
+		unsubscribe();
+		source.close();
+		installed.close();
+	}
+});
+
+test("an unsupported Spanish AAC track gives way directly to Spanish Opus", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const opus = Promise.withResolvers<boolean>();
+	const calls: string[] = [];
+	answer = ({ codec }) => {
+		calls.push(codec);
+		if (codec === "opus") return opus.promise;
+		return codec !== "mp4a.40.2";
+	};
+	const state = broadcast({
+		english: config("flac", { lang: "en" }),
+		"es-aac": config("mp4a.40.2", { lang: "es" }),
+		"es-opus": config("opus", { lang: "es" }),
+	});
+	const source = new Source({ broadcast: state.broadcast, target: { lang: "es" } });
+	const tracks: (string | undefined)[] = [];
+	const unsubscribe = source.out.track.subscribe((track) => tracks.push(track));
+	try {
+		await waitFor(
+			() => calls.length,
+			(count) => count === 3,
+		);
+		await clock.advance(Duration.millis(100));
+		expect(tracks).toEqual([]);
+		expect(calls).toEqual(["mp4a.40.2", "opus", "flac"]);
+		opus.resolve(true);
+		await clock.advance(Duration.ZERO);
+		expect(tracks).toEqual(["es-opus"]);
+	} finally {
+		unsubscribe();
+		source.close();
+		installed.close();
 	}
 });

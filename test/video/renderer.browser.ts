@@ -23,18 +23,14 @@ declare global {
 	}
 }
 
-// SwiftShader stands in for a GPU, so this runs the same with or without one. The fake camera
-// feeds `<moq-publish source="camera">` without a prompt.
+// The fake camera feeds `<moq-publish source="camera">` without a prompt.
+const ARGS = ["--enable-unsafe-webgpu", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"];
 
-const ARGS = [
-	"--enable-unsafe-webgpu",
-	"--enable-features=Vulkan",
-	"--use-vulkan=swiftshader",
-	"--use-gl=angle",
-	"--use-angle=swiftshader",
-	"--use-fake-device-for-media-stream",
-	"--use-fake-ui-for-media-stream",
-];
+// SwiftShader lets GPU-less CI run WebGPU. On macOS, forcing ANGLE to use SwiftShader
+// breaks WebGPU texture imports from the fake camera, so leave Chromium on Metal.
+if (process.platform !== "darwin") {
+	ARGS.push("--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-gl=angle", "--use-angle=swiftshader");
+}
 
 let dist: string;
 let server: ReturnType<typeof Bun.serve>;
@@ -317,14 +313,14 @@ test("buffered audio keeps its opening while video fills, with a running audio c
 	}
 }, 30_000);
 
-test("disconnect releases capture, preview, audio context, and the watch GPU, and reconnect resumes", async () => {
+test("disconnect releases capture, preview, audio context, and the watch canvas, and reconnect reuses the shared GPU device", async () => {
 	const page = await open();
 	try {
 		await page.evaluate(() => window.startLifecycle());
 		await page.locator("body").click();
 		await page.waitForFunction(() => {
 			const state = window.lifecycle.state();
-			return state.tracks.length === 2 && state.context && state.devices === 1;
+			return state.tracks.length === 2 && state.context && state.devices === 1 && state.surfaces === 1;
 		});
 		await page.evaluate(() => window.lifecycle.move());
 		expect(await page.evaluate(() => window.lifecycle.state())).toMatchObject({
@@ -337,7 +333,8 @@ test("disconnect releases capture, preview, audio context, and the watch GPU, an
 			return (
 				state.tracks.every((track) => track === "ended") &&
 				state.context === "closed" &&
-				state.devices === 0 &&
+				state.surfaces === 0 &&
+				state.devices === 1 &&
 				!state.preview &&
 				state.retained
 			);
@@ -349,6 +346,7 @@ test("disconnect releases capture, preview, audio context, and the watch GPU, an
 				state.tracks.length === 2 &&
 				state.tracks.every((track) => track === "live") &&
 				state.devices === 1 &&
+				state.surfaces === 1 &&
 				state.retained
 			);
 		});
@@ -371,6 +369,24 @@ test("a paused decoder holds its picture until its broadcast is disabled", async
 		await page.waitForFunction(
 			() => !window.poster.state().decoded && window.poster.state().timestamp === undefined,
 		);
+	} finally {
+		await page.evaluate(() => window.poster?.close());
+		await page.close();
+	}
+}, 30_000);
+
+test("a player starting paused paints its poster before buffering and stops downloading", async () => {
+	const page = await open();
+	try {
+		await page.evaluate(() => window.startPoster(false, true, true));
+		await page.evaluate(() => window.poster.push(0));
+		await page.waitForFunction(() => window.poster.state().color === "red" && !window.poster.state().downloading);
+		expect(await page.evaluate(() => window.poster.state())).toMatchObject({
+			timestamp: 0,
+			color: "red",
+			paused: true,
+			downloading: false,
+		});
 	} finally {
 		await page.evaluate(() => window.poster?.close());
 		await page.close();

@@ -9,6 +9,7 @@ type CidData = (ConnectionId, Option<ResetToken>);
 ///
 /// May contain gaps due to packet loss or reordering
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq, Hash))]
 pub(crate) struct CidQueue {
 	/// Ring buffer indexed by `self.cursor`
 	buffer: [Option<CidData>; Self::LEN],
@@ -28,6 +29,19 @@ impl CidQueue {
 			buffer,
 			cursor: 0,
 			offset: 0,
+		}
+	}
+
+	/// A queue for a path other than 0, starting from the first of the peer's CIDs to arrive for it
+	///
+	/// Any lower sequence number arriving later is already retired, as [`Inserted::Stale`].
+	pub(crate) fn new_path(cid: &NewConnectionId) -> Self {
+		let mut buffer = [None; Self::LEN];
+		buffer[0] = Some((cid.id, Some(cid.reset_token)));
+		Self {
+			buffer,
+			cursor: 0,
+			offset: cid.sequence,
 		}
 	}
 
@@ -124,6 +138,12 @@ impl CidQueue {
 	/// Return active remote CID itself
 	pub(crate) fn active(&self) -> ConnectionId {
 		self.buffer[self.cursor].unwrap().0
+	}
+
+	/// The stateless reset token of the active remote CID, which the transport parameters carried
+	/// instead for path 0's first
+	pub(crate) fn active_reset_token(&self) -> Option<ResetToken> {
+		self.buffer[self.cursor].unwrap().1
 	}
 
 	/// Return the sequence number of active remote CID
@@ -343,3 +363,6 @@ mod tests {
 		assert_eq!(q.active_seq(), 0);
 	}
 }
+
+#[cfg(test)]
+mod model;

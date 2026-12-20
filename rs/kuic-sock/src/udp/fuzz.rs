@@ -1,4 +1,4 @@
-//! Test support, enabled by the `fuzz` feature: the `sock_cmsg` fuzz target body for the
+//! Test support, enabled by the `_fuzz` feature: the `sock_cmsg` fuzz target body for the
 //! receive control-message walk, its seeds, and the control-buffer builder that moq-uring's
 //! `uring_cmsg` target shares.
 //!
@@ -7,7 +7,7 @@
 //! An input describes well-formed control messages, laid out as the kernel lays them, optionally
 //! followed by a malformed header and arbitrary bytes. The walk must read exactly what a byte-level
 //! reference model reads from the well-formed messages, whether or not the malformed tail follows.
-//! The body lives here rather than in `fuzz/fuzz_targets/` because the walk is private, and so the
+//! The body lives here rather than in the root `fuzz/` package's shims because the walk is private, and so the
 //! tests below replay it on stable and under Miri.
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the
@@ -15,7 +15,7 @@
 
 use std::{
 	ffi::c_int,
-	mem::{self, MaybeUninit},
+	mem,
 	net::{IpAddr, Ipv4Addr, Ipv6Addr},
 	ptr,
 	time::Duration,
@@ -26,7 +26,7 @@ use super::{EcnCodepoint, RecvMeta, imp::decode_recv};
 /// One fuzz target body.
 pub type Target = fn(&[u8]);
 
-/// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
+/// Every target, keyed by the name of its `fuzz/fuzz_targets/kuic-sock/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[("sock_cmsg", sock_cmsg)];
 
 /// The control messages an input names by index; anything else is spelled out in full.
@@ -354,10 +354,11 @@ impl Expected {
 		hdr.msg_control = buffer.as_mut_ptr().cast();
 		hdr.msg_controllen = control.len() as _;
 
-		let mut name = MaybeUninit::<libc::sockaddr_storage>::zeroed();
+		// SAFETY: an all-zero `sockaddr_storage` is a valid value.
+		let mut name: libc::sockaddr_storage = unsafe { mem::zeroed() };
 		// SAFETY: `sockaddr_in` fits in `sockaddr_storage`.
 		unsafe {
-			name.as_mut_ptr().cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
+			(&raw mut name).cast::<libc::sockaddr_in>().write(libc::sockaddr_in {
 				sin_family: libc::AF_INET as libc::sa_family_t,
 				sin_port: 4443u16.to_be(),
 				sin_addr: libc::in_addr { s_addr: 0 },

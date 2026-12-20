@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-use super::Backend;
+use super::{Backend, Rejected, Submitted};
 use crate::decode::Decoded;
 use crate::{Error, Layout, opus};
 
@@ -31,16 +31,15 @@ pub(super) struct Libopus {
 	ready: VecDeque<Decoded>,
 }
 
+pub(super) struct Configuration {
+	head: moq_mux::codec::opus::Config,
+	mapping: kodecs_opus::Mapping,
+	layout: Layout,
+	reorder: Option<&'static [usize]>,
+}
+
 impl Libopus {
-	/// Decodes at 48 kHz with the pre-skip and output gain the OpusHead
-	/// `description` declares; its input rate is metadata. A missing description
-	/// falls back to the catalog's channel count, which must then be mono or
-	/// stereo. A description that does not parse is refused: guessing family 0
-	/// would decode those packets with the wrong stream layout.
-	///
-	/// Channel mapping family 1 decodes up to 7.1 in the canonical [`Layout`]
-	/// order; every other family is refused, since none declares speakers.
-	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+	pub(super) fn configuration(catalog: &hang::catalog::AudioConfig) -> Result<Configuration, Error> {
 		let head = opus::head(catalog)?;
 		let channel_count = head.channel_count;
 
@@ -66,7 +65,29 @@ impl Libopus {
 				)));
 			}
 		};
+		Ok(Configuration {
+			head,
+			mapping,
+			layout,
+			reorder,
+		})
+	}
 
+	/// Decodes at 48 kHz with the pre-skip and output gain the OpusHead
+	/// `description` declares; its input rate is metadata. A missing description
+	/// falls back to the catalog's channel count, which must then be mono or
+	/// stereo. A description that does not parse is refused: guessing family 0
+	/// would decode those packets with the wrong stream layout.
+	///
+	/// Channel mapping family 1 decodes up to 7.1 in the canonical [`Layout`]
+	/// order; every other family is refused, since none declares speakers.
+	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+		let Configuration {
+			head,
+			mapping,
+			layout,
+			reorder,
+		} = Self::configuration(catalog)?;
 		let mut inner =
 			kodecs_opus::Decoder::new(opus::DECODE_RATE, &mapping).map_err(|err| opus::error(err, "create"))?;
 		// Same Q7.8 dB units as OpusHead, and it survives a reset.
@@ -123,20 +144,25 @@ impl Backend for Libopus {
 	/// held, in whichever mode (SILK, hybrid, or CELT) that packet used, and is
 	/// refused before any has. Loss during DTX remains classified as DTX, while
 	/// loss during active audio remains active.
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
 		let channels = self.layout.channels() as usize;
 		// libopus conceals exactly `frame_size` samples for a lost packet, and
 		// the decoder can't know how long it was, so assume the last one's length.
 		// A real packet decodes into the most it can hold.
-		let frame_size = if packet.is_empty() {
-			self.last_frame_size.ok_or_else(|| {
-				Error::Decode("opus packet lost before any packet decoded, so no length to conceal".into())
-			})?
-		} else {
-			self.max_frame_size
+		let frame_size = match (packet.is_empty(), self.last_frame_size) {
+			(false, _) => self.max_frame_size,
+			(true, Some(last)) => last,
+			(true, None) => {
+				return Ok(Err(Rejected::decode(
+					"opus packet lost before any packet decoded, so no length to conceal",
+				)));
+			}
 		};
 		let mut out = vec![0.0f32; frame_size * channels];
-		let samples = self.inner.decode_float(packet, &mut out).map_err(opus::decode_error)?;
+		let samples = match self.inner.decode_float(packet, &mut out) {
+			Ok(samples) => samples,
+			Err(err) => return Ok(Err(opus::decode_error(err)?)),
+		};
 		if !packet.is_empty() {
 			self.last_frame_size = Some(samples);
 		}
@@ -155,7 +181,7 @@ impl Backend for Libopus {
 		let activity = opus::multistream_activity(packet, self.streams, self.in_dtx);
 		self.in_dtx = activity.is_dtx();
 		self.ready.push_back(Decoded { samples: out, activity });
-		Ok(())
+		Ok(Ok(()))
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {
@@ -417,9 +443,9 @@ mod tests {
 			head[18] = family;
 			head.extend_from_slice(table);
 
-			let err = Decoder::new(&catalog(head.into(), channels.into()), &Config::default())
-				.err()
-				.expect("refused");
+			let catalog = catalog(head.into(), channels.into());
+			assert!(Decoder::candidates(&catalog).is_empty());
+			let err = Decoder::new(&catalog, &Config::default()).err().expect("refused");
 			assert!(
 				matches!(&err, Error::Unsupported(message) if message.contains("no speaker positions")),
 				"family {family}: {err}"

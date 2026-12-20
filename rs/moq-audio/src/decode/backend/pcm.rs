@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use super::Backend;
+use super::{Backend, Rejected, Submitted};
 use crate::decode::Decoded;
 use crate::{Activity, Error, Layout, pcm};
 
@@ -17,8 +17,7 @@ pub(super) struct Pcm {
 }
 
 impl Pcm {
-	/// Uses the catalog's rate and channel count, and requires an absent `description`.
-	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+	pub(super) fn configuration(catalog: &hang::catalog::AudioConfig) -> Result<(), Error> {
 		if catalog.sample_rate == 0 {
 			return Err(Error::Unsupported("pcm sample rate must be greater than zero".into()));
 		}
@@ -34,7 +33,12 @@ impl Pcm {
 				"pcm catalog bitrate must be {bitrate} bits per second"
 			)));
 		}
+		Ok(())
+	}
 
+	/// Uses the catalog's rate and channel count, and requires an absent `description`.
+	pub(super) fn open(catalog: &hang::catalog::AudioConfig) -> Result<Box<dyn Backend>, Error> {
+		Self::configuration(catalog)?;
 		Ok(Box::new(Self {
 			sample_rate: catalog.sample_rate,
 			layout: Layout::from_channels(catalog.channel_count)?,
@@ -45,12 +49,12 @@ impl Pcm {
 }
 
 impl Backend for Pcm {
-	fn decode(&mut self, packet: &[u8]) -> Result<(), Error> {
+	fn decode(&mut self, packet: &[u8]) -> Result<Submitted, Error> {
 		if packet.is_empty() || !packet.len().is_multiple_of(self.bytes_per_frame) {
-			return Err(Error::Misaligned {
+			return Ok(Err(Rejected(Error::Misaligned {
 				got: packet.len(),
 				expected: packet.len().max(1).next_multiple_of(self.bytes_per_frame),
-			});
+			})));
 		}
 
 		let samples = packet
@@ -63,7 +67,7 @@ impl Backend for Pcm {
 			samples,
 			activity: Activity::Active,
 		});
-		Ok(())
+		Ok(Ok(()))
 	}
 
 	fn receive(&mut self) -> Result<Option<Decoded>, Error> {

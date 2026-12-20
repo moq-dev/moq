@@ -17,7 +17,8 @@ COMPONENTS=miri,rust-src source sh/rs/nightly.sh
 kio_tests=(
     channel::tests::racing_publishes_and_closes_wake_every_waiter
     clock::captured::tests::a_paused_runtime_reads_the_same_everywhere
-    clock::deadline::tests::entering_nests
+    clock::deadline::test::a_queue_keeps_its_own_wall
+    clock::deadline::test::entering_nests
     clock::installed::tests::advance_wakes_a_parked_timer
     clock::installed::tests::an_entered_queue_keeps_the_installed_clock
     clock::random::tests::the_host_seed_holds_while_draws_move
@@ -63,5 +64,5 @@ MIRIFLAGS="$miri_seeds" run moq-net async "${net_tests[@]}"
 
 # Tree Borrows and no leak check for the global collector, as in sh/rs/miri.sh.
 epoch_flags="$miri_seeds -Zmiri-tree-borrows -Zmiri-ignore-leaks"
-MIRIFLAGS="$epoch_flags" run kio '' log::test::concurrent_readers_see_every_entry
+MIRIFLAGS="$epoch_flags" run kio '' log::trace::concurrent_readers_see_every_entry
 MIRIFLAGS="$epoch_flags" run moq-net async ietf::publisher::range_tests::subscribe_ok_reports_a_staged_replay

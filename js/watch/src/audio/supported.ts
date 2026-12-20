@@ -4,13 +4,13 @@ import { hosted } from "../assets.ts";
 import { base64ToBytes } from "../base64.ts";
 import { decoderDescription } from "./config.ts";
 
-/** Whether the WebCodecs audio decoder can play this config. */
-export async function supported(config: Catalog.AudioConfig): Promise<boolean> {
+/** The codec accepted by the audio decoder, or undefined when unsupported. */
+export async function accepted(config: Catalog.AudioConfig): Promise<string | undefined> {
 	if (!Catalog.containerSupported(config.container)) {
 		// `kind` is the literal "unknown" tag; the container the publisher actually named is in `raw`.
 		const kind = config.container.kind === "unknown" ? config.container.raw.kind : config.container.kind;
 		console.warn(`audio: ignoring rendition with unknown container: ${kind}`);
-		return false;
+		return undefined;
 	}
 
 	// Opus only runs at its native rates, so a catalog advertising anything else is wrong and Safari
@@ -34,7 +34,7 @@ export async function supported(config: Catalog.AudioConfig): Promise<boolean> {
 			// track rather than letting isConfigSupported pass on a
 			// description-less config and then having decode() fail later.
 			console.warn(`audio: malformed CMAF init segment for codec ${config.codec}`, err);
-			return false;
+			return undefined;
 		}
 	}
 	// Install the WebCodecs polyfill before probing, since playback would decode through it where
@@ -44,5 +44,5 @@ export async function supported(config: Catalog.AudioConfig): Promise<boolean> {
 		...config,
 		description: decoderDescription(config.codec, description),
 	});
-	return res.supported ?? false;
+	return res.supported ? config.codec : undefined;
 }

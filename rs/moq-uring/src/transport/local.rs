@@ -114,6 +114,10 @@ impl<S: poll::Session> poll::Session for Local<S> {
 		self.0.receive_window()
 	}
 
+	fn peer_acks(&self) -> bool {
+		self.0.peer_acks()
+	}
+
 	fn reliable_reset(&self) -> bool {
 		self.0.reliable_reset()
 	}
@@ -148,12 +152,24 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 		self.0.poll_acked(waiter, offset)
 	}
 
+	fn observe_acks(&self, offset: &Self::Offset, report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
+		self.0.observe_acks(offset, report)
+	}
+
+	fn unsent(&self, offset: &Self::Offset) -> u64 {
+		self.0.unsent(offset)
+	}
+
 	fn poll_write(&mut self, waiter: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
 		self.0.poll_write(waiter, buf)
 	}
 
 	fn poll_write_buf<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
 		self.0.poll_write_buf(waiter, buf)
+	}
+
+	fn poll_write_buf_fin<B: Buf>(&mut self, waiter: &kio::Waiter, buf: &mut B) -> Poll<Result<usize, Self::Error>> {
+		self.0.poll_write_buf_fin(waiter, buf)
 	}
 
 	fn set_priority(&mut self, priority: i64) {

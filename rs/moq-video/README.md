@@ -22,6 +22,17 @@ Per-platform, picked at compile time:
 - **macOS**: AVFoundation (camera) and ScreenCaptureKit (display, window, or
   application), yielding zero-copy `CVPixelBuffer` surfaces straight to
   VideoToolbox.
+- **iOS**: AVFoundation (camera) and ReplayKit (this app's own screen, the
+  default `capture::Source::Display`), the same zero-copy surfaces. Capture
+  pauses while the app is in the background and resumes on return, but a call
+  or lock that stops ReplayKit ends the screen capture with its error; start it
+  again to resume. A camera
+  reports the turn that shows it upright as the phone rotates (iOS 17 and
+  later), which `encode::publish_capture` writes to the catalog's `rotation`.
+  A requested size picks the nearest camera session preset; the screen keeps
+  its own size. The app's Info.plist needs `NSCameraUsageDescription` to open
+  a camera. The whole device's screen, through a broadcast upload extension,
+  is not covered.
 - **Linux**: native V4L2 (camera; YUYV resampled, MJPEG via `zune-jpeg`) and
   native X11 monitor/window selection and capture, plus xdg-desktop-portal +
   PipeWire for a picker-chosen screen or window (`capture::Source::Portal`,
@@ -104,8 +115,8 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
-| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
 H.265), so the matching `moq_mux::codec` importer handles framing and catalog
@@ -116,8 +127,11 @@ holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
 carrying the timestamp of the picture it was encoded from and whether it is a
 keyframe, forced by `cut()` or on the join cadence. The timestamp matters for a
 backend that buffers, which hands back an earlier frame's access unit while a
-later one goes in, and for the tail `finish()` drains. Bring your own pixels with
-`Surface::rgba(...)`, or feed a frame straight from capture or `decode`.
+later one goes in, and for the tail `finish()` drains. Feed frames from capture or `decode`, or use
+`Surface::rgba` for tightly packed RGBA. For padded rows or explicit color,
+wrap the result of `I420::from_rgb`, `I420::from_rgba`, or `I420::from_bgra` in
+`Surface::I420`. Set `Config::color` to `Some(color)` before opening the encoder
+if the chosen color differs from `Color::infer` for the encoder size.
 
 Group boundaries are automatic: `Config::join` is the time between join points
 (a keyframe every two seconds by default, rounded to whole frames, and a join of
@@ -150,8 +164,9 @@ Public entry points:
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
-The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`, so a default
-build has no software encoder. `openh264` adds the software H.264 fallback, the
+The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`.
+Enable `vulkan-video` for Vulkan Video encoding of external images on Linux.
+`openh264` adds the software H.264 fallback, the
 only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
 enable it wherever that fallback is expected. `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
@@ -164,18 +179,21 @@ consumers do not compile wgpu.
 ### External Vulkan producers
 
 External Linux Vulkan producers construct `frame::vulkan::Slot` from exported
-memory and timeline FDs, an `Image` describing the format, allocation, and
-memory handle type, and a guard retaining the producer's allocation. Device
-and driver UUIDs identify the exporter; opaque memory also carries its original
-memory type index, while DMA-BUF memory carries its DRM modifier and explicit
-plane offsets and row pitches, including producer padding.
+memory and timeline FDs, an `Image` describing the exact Vulkan allocation,
+and a guard retaining the producer's allocation. The constructor
+requires the original allocation size, memory type for opaque FDs, and
+matching image creation parameters. Before signalling ready, release ownership
+to `VK_QUEUE_FAMILY_EXTERNAL` in `GENERAL` layout. Acquire it back in the same
+layout after completion and before reusing the image. The wgpu exporter handles
+this for its own slots.
 
 Set `encode::Config::input` to the image's device before opening or probing the
 encoder. `Backend::Auto` selects an importing backend on that device and refuses
 unsupported devices without a CPU fallback. Feed each published image through
-`Surface::Vulkan`; NVENC privately imports it into CUDA, shares one full-size
-NV12 conversion per capture and color space, and scales each rendition on the
-GPU. Pin `Config::color` when renditions cross the SD/HD color-inference boundary.
+`Surface::Vulkan`. NVENC imports it into CUDA and shares one full-size NV12
+conversion per capture and color space. With `vulkan-video`, Vulkan Video imports opaque FDs on
+RADV and converts and scales on the GPU for H.264 and H.265. Pin `Config::color`
+when renditions cross the SD/HD color-inference boundary.
 
 `Slot::publish` consumes the producer slot and `Completion::wait` returns it
 only after the last reader finishes its GPU work. Publish only what you will
@@ -184,13 +202,10 @@ good, since nothing signalled its timeline, so drop excess captures before
 publishing. Non-exportable application images need a GPU copy into an exportable
 slot. External Vulkan images have no CPU mapping or download fallback.
 
-Run `just rs gpu` for the opt-in native hardware exercise. It creates a
-Vulkan image independently of Unreal, imports it once into CUDA, checks repeated
-slot reuse and held-reader ordering, and tears down through cancellation; a
-second test converts RGBA and BGRA uploads to NV12, scales them, fills the pool,
-and encodes both renditions through NVENC. A third runs the target workload,
-three 1280x720 views at 30 fps, and prints per-stage latency and CPU time
-instead of asserting a threshold.
+Run `just rs gpu` for the opt-in hardware tests. On NVIDIA, they check CUDA
+imports, slot reuse, and NVENC renditions. On AMD with both Vulkan Video encode
+extensions, they decode two renditions of each codec and check that wgpu
+selects Vulkan Video.
 
 ## Decode
 
@@ -230,8 +245,10 @@ Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
 H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames; AV1 is decode-only and is useful
-for AV1 source to H.264/H.265 transcode rungs. VAAPI decodes H.264 and H.265
-Main to DMA-BUF surfaces the renderer imports without a download. libvpx decodes VP8 and VP9
+for AV1 source to H.264/H.265 transcode rungs. VA-API decodes H.264 and H.265
+to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
+Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
+libvpx decodes VP8 and VP9
 profile 0 to CPU I420 on every platform; other VP9 profiles (4:4:4, 10-bit) are
 refused rather than narrowed to 8-bit 4:2:0. Any other rendition yields
 `Error::UnsupportedCodec`.
@@ -248,9 +265,12 @@ backend, or Linux without DMA-BUF import). `capture::Config::output` makes the s
 for captured frames. `decode::Config::scale_hint` asks a decoder with a hardware scaler
 (NVDEC) to emit that size; it is a hint, so check `Frame::size` and use
 `Frame::resize` for the exact size. `decode::Consumer` takes `decode::Options`,
-which pairs that config with the subscription's `start` and `delay`: a
-`decode::Delay` whose `min` is your playout delay, where a cold join starts, and
-whose `max` is how far behind the live edge a stalled group may fall. Its
+which pairs that config with the subscription's `start` and `delay`: the
+`min` floors the playout target and `max` limits how far behind live a stalled
+group may fall. A `Start::Latest` join reaches back by the target, initially
+100 ms or the floor if higher. Read the target with `Consumer::delay()`, or
+set `estimate = false` to hold `min` exactly (zero if omitted). A minimum
+above the track's maximum age is refused. The subscription's
 `priority` (hang's video priority by default) orders the track against others on
 the session under congestion, and `decode::Consumer::set_priority` moves it in place.
 `decode::Consumer::arrival` reports when the access unit behind the latest picture

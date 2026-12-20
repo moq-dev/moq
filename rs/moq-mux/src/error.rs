@@ -44,9 +44,9 @@ pub enum Error {
 	#[error("a locally published track can't reference another broadcast")]
 	ForeignBroadcast,
 
-	/// Error parsing or building CMAF moof+mdat fragments.
+	/// Error reading, importing, or writing fragmented or regular MP4, or CMAF fragments.
 	#[error("cmaf: {0}")]
-	Cmaf(#[from] crate::container::fmp4::Error),
+	Cmaf(#[from] crate::container::isobmff::Error),
 
 	/// Error importing or exporting MPEG-TS.
 	#[error("ts: {0}")]
@@ -154,14 +154,22 @@ pub enum Error {
 	#[error("{0}")]
 	Reorder(#[from] crate::container::ReorderError),
 
-	/// An export's source clock runs further off the output's than the output may follow.
-	#[error("the source's clock runs {ppm:+.1} ppm off ours, past the {limit:.0} ppm the output's may follow")]
+	/// An export's source media runs further off the output's clock than the output may follow:
+	/// a source clock out of tolerance, or a feed far off real time that keeps falling behind or
+	/// runs ahead.
+	#[error("the source's media runs {ppm:+.1} ppm off our clock, past the {limit:.0} ppm the output may follow")]
 	Drift {
-		/// How far off the source's clock runs, in parts per million.
+		/// How far off the source's media runs, in parts per million.
 		ppm: f64,
 		/// The most the output's clock follows, in parts per million.
 		limit: f64,
 	},
+
+	/// An export's source fell a delay behind in a way re-anchoring the clock cannot fix: again
+	/// before the clock re-anchored on its last lag had steered, on some tracks while the others
+	/// kept sending, or further with every frame.
+	#[error("the source fell behind the delay in a way re-anchoring the clock cannot fix")]
+	Lag,
 
 	/// A publisher an export handed off from queued media after its handoff deadline.
 	#[error("a retired publisher queued after its handoff deadline")]
@@ -258,6 +266,7 @@ impl From<crate::jitter::Error> for Error {
 	fn from(err: crate::jitter::Error) -> Self {
 		match err {
 			crate::jitter::Error::Drift { ppm, limit } => Self::Drift { ppm, limit },
+			crate::jitter::Error::Lag => Self::Lag,
 			crate::jitter::Error::Retired => Self::Retired,
 		}
 	}

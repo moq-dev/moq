@@ -95,7 +95,7 @@ impl Imported {
 	/// Import all of `data`.
 	fn all(data: &[u8]) -> Self {
 		let mut imported = Self::new();
-		imported.import.decode(data).unwrap();
+		imported.import.decode_at(data, None).unwrap();
 		imported.import.finish_in_place().unwrap();
 		imported
 	}
@@ -429,7 +429,7 @@ async fn an_mpts_counts_strays_once_both_pmts_are_in() {
 		moq_net::Path::from_static("event.hang"),
 		crate::catalog::Config::default(),
 	);
-	programs.decode(&data).unwrap();
+	programs.decode_at(&data, None).unwrap();
 	let stats = programs.stats();
 	assert_eq!(
 		stats.streams[&UNLISTED],
@@ -451,7 +451,7 @@ async fn an_mpts_counts_strays_once_both_pmts_are_in() {
 	)
 	.unwrap();
 	let mut one = Import::new(broadcast, catalog.reserve()).with_program(1);
-	one.decode(&data).unwrap();
+	one.decode_at(&data, None).unwrap();
 	let rows: Vec<u16> = one.stats().streams.keys().copied().collect();
 	assert_eq!(rows, [DATA], "only program 1's own PIDs");
 }
@@ -477,7 +477,7 @@ async fn a_pmt_on_another_programs_pid_claims_nothing() {
 		moq_net::Path::from_static("event.hang"),
 		crate::catalog::Config::default(),
 	);
-	programs.decode(&mux.bytes()).unwrap();
+	programs.decode_at(&mux.bytes(), None).unwrap();
 	assert_eq!(programs.stats().streams[&UNLISTED].refused, 5);
 }
 
@@ -520,8 +520,8 @@ async fn a_pid_keeps_one_row_through_its_lifecycle() {
 	);
 	let mut at = 0;
 	for (end, (track, units, refused)) in steps.into_iter().zip(expected) {
-		one.import.decode(&data[at..end]).unwrap();
-		programs.decode(&data[at..end]).unwrap();
+		one.import.decode_at(&data[at..end], None).unwrap();
+		programs.decode_at(&data[at..end], None).unwrap();
 		at = end;
 		for (owner, row) in [
 			("import", one.row(UNLISTED)),
