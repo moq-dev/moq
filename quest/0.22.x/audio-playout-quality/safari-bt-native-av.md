@@ -41,7 +41,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Fix browser audio playout correctness, clicks, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - browser fixes verified on Safari
 - [Complete native Rust audio playout backlog, transitions, and click fixtures](/quest/0.22.0/audio-playout-fixes/native-playout.md) - native fixes verified here
 
 ## Related

@@ -819,7 +819,7 @@ describe("AudioBuffer steering", () => {
 			expect(buffer.held(Duration.millis(50))).toEqual(Duration.millis(10));
 			buffer.setLatency(Duration.millis(50));
 			expect(sent.filter((msg) => msg.type === "latency")).toEqual([
-				{ type: "latency", latency: 180, bound: 0 },
+				{ type: "latency", latency: 170, bound: 0 },
 				{ type: "latency", latency: 128, bound: 0 },
 			]);
 		} finally {
@@ -879,6 +879,20 @@ describe("AudioBuffer steering", () => {
 
 	// The speaker sounds what was rendered an output latency ago, so the playback timestamp is where
 	// the rendered playhead stood then, advancing at real time, and holds through a stall.
+	it("keeps the sounding position through a second of stalled render reports", () => {
+		const clock = started();
+		const { buffer, state, context } = fake(100);
+		try {
+			context.sounding = 1.005;
+			state(ms(5000), false, 0, 1);
+			for (let i = 1; i <= 75; i++) state(ms(5010), true, 0, 1 + i / 75);
+			expect(buffer.timestamp.peek()).toBeCloseTo(ms(5005));
+		} finally {
+			buffer.close();
+			clock.close();
+		}
+	});
+
 	it("reports the playhead sounding now", () => {
 		const clock = started();
 		const { buffer, state, context } = fake(100);

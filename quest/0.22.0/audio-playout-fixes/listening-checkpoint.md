@@ -24,7 +24,6 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Fix browser audio deadlines, decoder timestamps, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - land browser playout fixes before post-fix listening capture
 - [Complete native playout backlog, transitions, and click fixtures](/quest/0.22.0/audio-playout-fixes/native-playout.md) - land native playout fixes before post-fix listening capture
 
 ## Closes

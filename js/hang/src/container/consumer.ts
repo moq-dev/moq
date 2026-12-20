@@ -1,4 +1,4 @@
-import { Duration, Instant, now } from "@moq/clock";
+import { Duration, Instant, now, sleepUntil } from "@moq/clock";
 import type * as Moq from "@moq/net";
 import { Time } from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Once, race, Signal } from "@moq/signals";
@@ -300,7 +300,7 @@ export class Consumer {
 	#ordered: Moq.Track.Ordered;
 	// The estimate learns from ordered delivery, an owned arrival subscription,
 	// or the caller's live observer, which may be disabled between updates.
-	#observation: "delivery" | "owned" | "external";
+	#observation: "delivery" | "owned" | "external" | "paused";
 	// The ordered read gave up on groups since the last one it returned.
 	#gap = false;
 	// When each gap given up before the join's boundary was known landed, by the key it ends at: told to
@@ -395,7 +395,7 @@ export class Consumer {
 	/** Start consuming the given track, decoding frames with `props.format`. */
 	constructor(track: Moq.Track.Subscriber, props: ConsumerProps) {
 		this.#track = track;
-		this.#observation = props.ordered ? "owned" : props.observer ? "external" : "delivery";
+		this.#observation = props.ordered ? "owned" : props.observer ? "paused" : "delivery";
 		const ordered = props.ordered ?? track.ordered();
 		this.#ordered = ordered;
 		this.#format = props.format;
@@ -426,6 +426,10 @@ export class Consumer {
 			this.#signals.run((effect) => {
 				const sub = effect.get(observer);
 				if (!sub) return;
+				this.#observation = "external";
+				effect.cleanup(() => {
+					this.#observation = "paused";
+				});
 				// A fixed-delay interval says nothing about the path. As on a same-path
 				// resume, carry the learned histogram into a fresh arrival window.
 				if (observed) {
@@ -521,7 +525,7 @@ export class Consumer {
 	// One produced since, such as an outage's, is no backlog, and a gap reaching past the join may
 	// land as one, so it folds nothing. The estimate observes every arrival itself when `#track` feeds it.
 	#backlog(end: bigint, landed: Instant): void {
-		if (this.#observation !== "delivery") return;
+		if (this.#observation === "owned" || this.#observation === "external") return;
 		if (this.#joined === undefined) {
 			// Only gaps ahead of the first group wait for it, which bounds the list a peer can grow.
 			if (this.#active === undefined) this.#unjoined?.push({ end, landed });
@@ -1025,14 +1029,9 @@ export class Consumer {
 		return true;
 	}
 
-	// Move on from the stalled head once the max buffer is full, since it can hold no more of what it
-	// waits behind, to the next group even with nothing of it read yet: that one reads as the head, and
-	// each such skip refunds what the group left behind held. Only fires when the head is fully consumed
-	// and still open, so we
-	// never drop frames the consumer hasn't seen: #look already read what the transport holds for it.
-	// Returns true if it skipped a group.
-	#tryPressureSkip(): boolean {
-		if (this.#active === undefined || !this.#full()) return false;
+	// A stalled head can no longer recover once its successor is due or the buffer is full.
+	#skipStalled(): boolean {
+		if (this.#active === undefined) return false;
 
 		const head = this.#groups[0];
 		if (!head || head.consumer.start !== this.#active) return false;
@@ -1042,9 +1041,6 @@ export class Consumer {
 		if (!next) return false;
 
 		this.#groups.shift();
-		console.warn(
-			`skipping a stalled group past the max buffer: track=${this.#track.name} ${head.consumer.start} -> ${next.consumer.start}`,
-		);
 		// Still open, so its tail is lost unless the next group picks up where it ended, which nothing
 		// proves before its start is read. A marker group stops the timeline, so moving past one loses it.
 		const nextStart = next.frames.at(0)?.timestamp.asMicros();
@@ -1178,6 +1174,7 @@ export class Consumer {
 			// nothing and reports none: without a gap, the step waits for the group's first frame or its
 			// end to show where it starts. A finished group leaves the cursor just past its start, below
 			// the next buffered group, which this step then reaches.
+			let deadline: Instant | undefined;
 			if (this.#active !== undefined && this.#groups.length > 0) {
 				const head = this.#groups[0];
 				if (head.consumer.start > this.#active) {
@@ -1298,7 +1295,16 @@ export class Consumer {
 				// has already been reached by this group's duration, skip ahead now
 				// rather than waiting for the stalled group to resume.
 				if (this.#tryDurationSkip()) continue;
-				if (this.#tryPressureSkip()) continue;
+				// The successor can go quiet too. Its arrival starts one bounded wait for late
+				// audio, even if neither group ever supplies another frame or closes.
+				const successor = this.#groups[1]?.frames.at(0);
+				if (this.#format.kind === "audio" && successor && Number.isFinite(this.#ageBudget())) {
+					deadline = successor.arrival.saturatingAdd(Duration.micros(this.#ageBudget()));
+				}
+				if (this.#full() || deadline?.le(now())) {
+					if (this.#skipStalled()) continue;
+					deadline = undefined;
+				}
 			}
 
 			if (this.#notify) {
@@ -1309,6 +1315,7 @@ export class Consumer {
 
 			const abort = this.#signals.abort;
 			if (abort.aborted) return undefined;
+			const timer = deadline && new AbortController();
 			const aborted = await new Promise<boolean>((resolve) => {
 				const onAbort = () => resolve(true);
 				abort.addEventListener("abort", onAbort, { once: true });
@@ -1316,7 +1323,13 @@ export class Consumer {
 					abort.removeEventListener("abort", onAbort);
 					resolve(false);
 				};
+				if (deadline && timer) {
+					const dispose = this.#delay.changed(this.#notify);
+					timer.signal.addEventListener("abort", dispose, { once: true });
+					void sleepUntil(deadline, { signal: timer.signal }).then(this.#notify, () => {});
+				}
 			});
+			timer?.abort();
 			this.#notify = undefined;
 			if (aborted) return undefined;
 		}
