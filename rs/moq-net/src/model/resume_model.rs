@@ -57,9 +57,9 @@ const GIVE_UP: StreamError = StreamError::DeliveryTimeout;
 
 /// The staleness budget of a reader with no range. Only a live join has one: a reader with a
 /// range asks for history and reads all of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Budget {
+pub(super) enum Budget {
 	/// Nothing in a case outlives it, so the reader takes every group from the oldest, as
 	/// history.
 	Hour,
@@ -67,17 +67,17 @@ enum Budget {
 	Short,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Spec {
+pub(super) struct Spec {
 	/// Key order through [`track::Ordered`] rather than arrival order.
-	ordered: bool,
-	budget: Budget,
+	pub(super) ordered: bool,
+	pub(super) budget: Budget,
 	/// The subscription's one group range, or the default.
 	#[serde(skip_serializing_if = "Option::is_none")]
-	range: Option<(u64, u64)>,
+	pub(super) range: Option<(u64, u64)>,
 	/// Polls drops from the start, as a publisher forwarding them does.
-	drops: bool,
+	pub(super) drops: bool,
 }
 
 impl Spec {
@@ -87,9 +87,9 @@ impl Spec {
 	}
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-enum Op {
+pub(super) enum Op {
 	/// The route announces itself to the origin.
 	Up {
 		identity: usize,
@@ -163,12 +163,12 @@ enum Op {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Case {
-	ops: Vec<Op>,
+pub(super) struct Case {
+	pub(super) ops: Vec<Op>,
 	/// Every live route declares the end once it has caught up.
-	finish: bool,
+	pub(super) finish: bool,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	local: bool,
+	pub(super) local: bool,
 }
 
 fn range() -> impl Strategy<Value = Option<(u64, u64)>> {
@@ -1186,7 +1186,7 @@ impl Model {
 	}
 }
 
-fn run(case: &Case) -> Result<(), TestCaseError> {
+pub(super) fn run(case: &Case) -> Result<(), TestCaseError> {
 	kio::clock::sim::run(async {
 		let mut model = Model::new(case.local);
 		model.up(0, 0);

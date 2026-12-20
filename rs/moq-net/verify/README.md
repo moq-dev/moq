@@ -1,8 +1,8 @@
 # Model checks
 
-What the `verify-*` skills in `.claude/skills/` share. Each skill names its own model, configs, and replay helpers.
-
-Each `.tla` header states its model and scope, each rule and `.cfg` comment says what it checks, and an `\* Open finding:` line marks a config expected to fail: nightly runs every config and fails if one of those passes.
+The model checks for `moq-net` run as Rust tests with `kla`. Each machine replays the
+implementation it covers, so a proof cannot drift from the state transitions used by the
+protocol.
 
 ## Subscription and session checks
 
@@ -11,6 +11,10 @@ Run the Rust `kla` searches with the session driver enabled.
 ```sh
 quest gate just rs test -p moq-net --lib --features async -E 'test(accounting_model) | test(pressure_model) | test(fold_model) | test(shed_model) | test(relay_model) | test(tail_model) | test(announce_model) | test(lifecycle_model)'
 ```
+
+Resume, front failover, and track recovery are checked by
+`formal_model::resume_front_and_track_are_exhaustively_checked` and
+`formal_model::failover_liveness_reaches_a_terminal_action` in the same command.
 
 - [Publisher accounting](../src/lite/publisher/accounting_model.rs) checks the wire, replays retained bytes through the group reader, and once the track ends requires every owed start, gaps included, to be covered by a header, a delivered `GROUP_END` span, or a verdict. Overlapping live joins check the policy and `Max Age` the publisher actually picks as a group ages. [Record pressure](../src/model/record/pressure_model.rs) checks compaction. [Subscriber tails](../src/lite/subscriber/tests/tail_model.rs) race verdicts against a stalled real group stream, unsubscribe, and abort, checking that its writer and receive credit are released.
 - [Demand folding](../src/model/track/demand/tests/fold_model.rs) compares each group's budget and scheduling policy with the original ranges. [Held verdicts](../src/lite/publisher/serve_group_test/shed_model.rs) check retunes before START. [Relay recovery](../src/lite/subscriber/tests/relay_model.rs) assumes an opened request eventually gets a reply, and lets readers join after a recovery is answered, to check cache reuse, asking again after a refusal, and at most one delivery per reader.
@@ -36,13 +40,10 @@ then check the cache before retrying. The model supplies the peer and cache. The
 tests cover the boundary, including wake delivery, registration, cancellation, listing
 streams under the lock and returning displaced groups unread.
 
-## Reading a failure
-
-A counterexample is a path through the model, not yet a bug. Replay it on the code with the skill's helpers. If the code does not follow the path, decide which side is wrong: fix a model that misdescribes the code, and keep a model that states the intended behavior, reporting the gap in the code. If it does, report the path and the rule in the code's words. Do not weaken a rule, add a constraint, or shrink the bounds until the check passes.
-
 ## Coverage
 
-After a change to a covered function, mirror it in the model, rerun every config, and move the sync commit forward only once the model describes the code at the new commit. `just check` fails when a function or type the table names no longer exists in its file (`sh/coverage-tables.py`), so each Code cell starts with a repo-relative path, then the symbols in it.
+After a change to a covered function, rerun the Rust machine and its focused integration
+tests. The machine is intentionally in `src/model` beside the implementation it exercises.
 
 ## Reconnect handover
 

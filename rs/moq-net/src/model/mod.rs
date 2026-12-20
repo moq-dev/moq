@@ -53,6 +53,9 @@ mod rival;
 // Resume checked against a model of one logical track.
 #[cfg(all(test, feature = "async"))]
 mod resume_model;
+// Exhaustive safety and liveness checks for the resume, front, and track state machines.
+#[cfg(all(test, feature = "async"))]
+mod formal_model;
 // A hash map in insertion order, in place of `hashlink`.
 mod ordered;
 // Values under never-reused keys, in place of `slab`.
