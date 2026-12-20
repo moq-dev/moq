@@ -154,6 +154,13 @@ fn hidden(window: HWND) -> bool {
 	unsafe { IsIconic(window).as_bool() || !IsWindowVisible(window).as_bool() }
 }
 
+// WGC can deliver a minimized frame after restore and then go quiet. At the
+// deadline, let the live item cancel, restart or confirm the pending resize.
+fn window_resized(settle: &mut Settle<Size>, item: windows::Graphics::SizeInt32, now: Instant) -> bool {
+	let size = Size::new(item.Width.cast_unsigned(), item.Height.cast_unsigned());
+	settle.observe(&size, now) == Settled::Changed
+}
+
 fn run(config: &Config, chan: &Arc<FrameChannel>, signal: &Arc<Signal>) -> Result<(), Error> {
 	join_mta()?;
 	if !ApiInformation::IsPropertyPresent(
@@ -385,18 +392,25 @@ impl Capture {
 				}
 				match settle.as_mut().unwrap().observe(&size, now) {
 					Settled::Open => {}
-					Settled::Waiting => {
+					Settled::Waiting | Settled::Changed => {
 						pending = None;
 						chan.forget();
 					}
-					Settled::Changed => return Ok(()),
 				}
 			}
-			if settle
-				.as_ref()
-				.and_then(Settle::deadline)
-				.is_some_and(|deadline| now >= deadline)
+			if let Some(settle) = &mut settle
+				&& settle.deadline().is_some_and(|deadline| now >= deadline)
 			{
+				if self.window.is_some() {
+					let item = self.item.Size().map_err(|e| error("get WGC item size", e))?;
+					if item.Width < 2 || item.Height < 2 {
+						*settle = Settle::new(opened.unwrap());
+						continue;
+					}
+					if !window_resized(settle, item, now) {
+						continue;
+					}
+				}
 				tracing::info!(source = %config.source.label(), "WGC source resized; ending capture for reopen");
 				return Ok(());
 			}
