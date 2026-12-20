@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Debug builds of `moq-relay` no longer overflow the default 1 MiB Windows main stack when a publisher connects.
 - A cluster link the relay dialed, draining with no accepted session left, holds again for a session counted after the last one left, until it leaves too. A session counted in the same wakeup the link goes idle now holds it too, instead of the close starting under it.
+- The io_uring runtime refuses a shared TLS policy next to any `listen.tls` setting, including `require` and `resolver`, instead of silently ignoring them.
+- `Config::merge` with a config file keeps `listen.tls.identity`, `listen.tls.require`, `listen.tls.resolver`, `connect.tls.identity`, and `web.https.resolver`, which the file's TOML round trip used to reset.
+- LAN discovery pins no certificate fingerprint next to `listen.tls.resolver`, which may serve the dialed name with another certificate. Peers verify by name, so `--cluster-lan` then needs `--cluster-node`.
 
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.2...moq-relay-v0.22.3) - 2026-12-13
 
