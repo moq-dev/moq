@@ -2045,7 +2045,9 @@ impl Bbr3 {
             self.state,
             BbrState::Startup | BbrState::ProbeBw(ProbeBwSubstate::Up)
         );
-        if probing && !rs.is_app_limited && rs.delivery_rate > self.bw_delay {
+        // Like max_bw, a higher delivery sample proves the path carried the rate even
+        // when sparse frames leave every new probe flight marked application-limited.
+        if probing && rs.delivery_rate > self.bw_delay {
             self.bw_delay = rs.delivery_rate;
             self.bound_bw_for_model();
         }

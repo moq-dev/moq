@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// Whether `controller` paces its own probe cluster, which only a `lab` candidate (GoogCC) does
-fn paces_probe(controller: &dyn congestion::Controller) -> bool {
+pub(super) fn paces_probe(controller: &dyn congestion::Controller) -> bool {
 	#[cfg(feature = "lab")]
 	return controller.paces_probe();
 	#[cfg(not(feature = "lab"))]

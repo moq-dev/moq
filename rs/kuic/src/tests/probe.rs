@@ -92,6 +92,8 @@ fn frame_size(scenario: &Scenario, media: u64, index: u64) -> u64 {
 enum Media {
 	/// A constant bitrate, in bytes per second
 	Constant(u64),
+	/// The shaped viewer, switching from HD to SD during congestion.
+	Watch,
 	/// A simulcast sender picking a [`LADDER`] rung from the estimate, each switch starting a group
 	Ladder,
 }
@@ -380,7 +382,11 @@ fn run(scenario: &Scenario) -> Outcome {
 	});
 
 	let (_, first) = scenario.rates[0];
-	pair.to_server.bottleneck = Some(Bottleneck::new(first, scenario.buffer, false));
+	pair.to_server.bottleneck = Some(if matches!(scenario.media, Media::Watch) {
+		Bottleneck::timed(first, Duration::from_millis(500))
+	} else {
+		Bottleneck::new(first, scenario.buffer, false)
+	});
 	pair.client_conn_mut(client_ch).set_probe_target(scenario.target);
 
 	if scenario.warmup > 0 {
@@ -429,6 +435,8 @@ fn run(scenario: &Scenario) -> Outcome {
 		}
 		let media = match scenario.media {
 			Media::Constant(rate) => rate,
+			Media::Watch if now - start < Duration::from_secs(14) => 125_000,
+			Media::Watch => 31_250,
 			Media::Ladder => LADDER[rung],
 		};
 
@@ -534,7 +542,7 @@ fn run(scenario: &Scenario) -> Outcome {
 }
 
 /// Write frame `n` of the trace at `media` bytes per second, returning its size. A group's stream
-/// opens on a keyframe every [`GOP`] frames, or as the bitrate switches rendition.
+/// opens on a keyframe at the group boundary or when the bitrate switches rendition.
 fn write_frame(
 	pair: &mut Pair,
 	ch: ConnectionHandle,
@@ -544,7 +552,12 @@ fn write_frame(
 	n: u64,
 	now: Instant,
 ) -> u64 {
-	if groups.last().is_none_or(|g| n - g.first >= GOP || g.media != media) {
+	let gop = if matches!(scenario.media, Media::Watch) {
+		FPS
+	} else {
+		GOP
+	};
+	if groups.last().is_none_or(|g| n - g.first >= gop || g.media != media) {
 		if let Some(group) = groups.last_mut() {
 			group.ended.get_or_insert(now);
 		}
@@ -880,6 +893,38 @@ fn opening() -> Scenario {
 		rates: vec![(Duration::ZERO, 375_000), (Duration::from_secs(5), 1_500_000)],
 		duration: Duration::from_secs(15),
 		..Scenario::default()
+	}
+}
+
+/// The shaped watch downlink reopens while the viewer plays SD at 30 fps. Its keyframes
+/// carry the same payload as delta frames. Split the 20 ms downlink delay over both legs.
+/// Switch to SD four seconds into the cut to exercise recovery after HD built a queue.
+#[test]
+fn sparse_reopens_above_target() {
+	let wide = Duration::from_secs(30);
+	for seed in SEEDS {
+		let scenario = Scenario {
+			seed,
+			media: Media::Watch,
+			target: 156_250,
+			keyframe: 0,
+			latency: Duration::from_millis(10),
+			rates: vec![
+				(Duration::ZERO, 500_000),
+				(Duration::from_secs(10), 50_000),
+				(wide, 500_000),
+			],
+			duration: wide + RISE,
+			..Scenario::default()
+		};
+		let outcome = run(&scenario);
+		let before = outcome.at(wide).estimate;
+		assert!(before < scenario.target, "seed {seed} never stepped down: {before}");
+		let rise = outcome.rise(wide, scenario.target);
+		assert!(
+			rise.is_some_and(|d| d <= RISE),
+			"seed {seed} from {before} B/s reached target after {rise:?}"
+		);
 	}
 }
 

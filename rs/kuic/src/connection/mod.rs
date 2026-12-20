@@ -1060,6 +1060,15 @@ impl<R: Route> Conn<R> {
 					// `Ready::Blocked` does, not by the window or the pacer: only data it has to
 					// send counts for those.
 					let bytes_to_send = segment_size as u64 + untracked_bytes;
+					// A sparse frame can be ACKed before a full segment earns credit. Let a
+					// target-paced duplicate use positive credit, charging its actual size
+					// on transmit. The pacer repays the overshoot before the next packet.
+					let pace_bytes =
+						if bandwidth_probe && !bandwidth_probe::paces_probe(&*self.paths[path].data.congestion) {
+							untracked_bytes + 1
+						} else {
+							bytes_to_send
+						};
 					if self.paths[path].data.in_flight.bytes + bytes_to_send > self.paths[path].data.congestion.window()
 					{
 						send_blocked = true;
@@ -1075,8 +1084,7 @@ impl<R: Route> Conn<R> {
 					}
 					// Check whether the next datagram is blocked by pacing
 					else if ack_eliciting
-						&& !challenge && let Some(delay) =
-						self.paths[path].data.congestion.pace(now, bytes_to_send)
+						&& !challenge && let Some(delay) = self.paths[path].data.congestion.pace(now, pace_bytes)
 					{
 						R::set_pacing(self, path, Some(delay));
 						send_blocked = true;
