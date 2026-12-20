@@ -560,12 +560,13 @@ fn non_square_cropped() {
 	check(&NON_SQUARE);
 }
 
-/// A Jetson's decoder is reached only through `libnvv4l2`, so a host that has its node opens it,
-/// rather than the suite here passing without it.
+/// A Jetson's decoder is reached only through `libnvv4l2`: where its nodes and NVIDIA's libraries
+/// are both present, it opens. The nodes alone are stand-ins for `/dev/null` and offer no decoder,
+/// as in a shell whose library path leaves the libraries out.
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 #[test]
 fn a_jetson_opens_its_decoder() {
-	if std::path::Path::new("/dev/v4l2-nvdec").exists() {
+	if crate::v4l2::jetson_codecs() {
 		open("v4l2").expect("the Jetson decoder would not open");
 	}
 }
