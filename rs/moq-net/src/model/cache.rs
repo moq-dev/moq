@@ -1490,6 +1490,9 @@ pub(super) struct Track {
 	// Gross bytes charged by this track's groups (payload plus overhead), never
 	// decremented here: the track swaps it out as it accrues debt.
 	written: AtomicU64,
+	// Advisory only: demoted bytes in the access mean and whether eviction reached flights.
+	cold: AtomicU64,
+	flight_pressure: AtomicBool,
 
 	// Earliest coarse tick when a frame write may run another expiry scan.
 	next_expiry: AtomicU64,
@@ -1784,6 +1787,8 @@ impl Track {
 			taken: AtomicBool::new(false),
 			listed: Mutex::default(),
 			written: AtomicU64::new(0),
+			cold: AtomicU64::new(0),
+			flight_pressure: AtomicBool::new(false),
 			next_expiry: AtomicU64::new(0),
 			expiry_cursor: AtomicUsize::new(0),
 			state: None,
@@ -1835,6 +1840,22 @@ impl Track {
 	/// over a wire that asks for part of one.
 	pub(super) fn reflyable(&self) -> bool {
 		self.refly.load(Ordering::Relaxed)
+	}
+
+	/// Leave room for one unsettled batch of writes and the double debt a stale track
+	/// accrues. Cold history can pay first, unless recent payments had to skip it.
+	pub(super) fn flight_window(&self, window: u64) -> u64 {
+		let spare = self.pool.target().saturating_sub(self.pool.used());
+		if spare >= window || self.flight_pressure.load(Ordering::Relaxed) {
+			return window.min(spare);
+		}
+		let cold = self.cold.load(Ordering::Relaxed);
+		window.min(spare.saturating_add((cold / 2).saturating_sub(WRITE_CHARGE_THRESHOLD)))
+	}
+
+	/// A hint for read-ahead only. Eviction always judges the actual candidates again.
+	pub(super) fn flight_pressure(&self, reached: bool) {
+		self.flight_pressure.store(reached, Ordering::Relaxed);
 	}
 
 	/// The pool this track caches into.
@@ -2907,6 +2928,9 @@ impl Charge {
 			if self.footprint.add(track, n) {
 				track.edge_grew();
 			}
+			if self.counted {
+				track.cold.fetch_add(n, Ordering::Relaxed);
+			}
 			self.bytes += n;
 			self.content += n;
 		}
@@ -2922,6 +2946,9 @@ impl Charge {
 			self.footprint.sub(track, content);
 			self.footprint.sub_fixed(track, n - content);
 			self.content -= content;
+			if self.counted {
+				track.cold.fetch_sub(n, Ordering::Relaxed);
+			}
 			self.bytes -= n;
 		}
 	}
@@ -2933,13 +2960,16 @@ impl Charge {
 
 	/// Move already-accounted payload to a shared content owner without recording a write.
 	pub(super) fn transfer(&mut self, bytes: u64) -> Extra {
-		if self.track.is_none() {
+		let Some(track) = &self.track else {
 			return Extra::default();
-		}
+		};
 		self.bytes = self
 			.bytes
 			.checked_sub(bytes)
 			.expect("transferred payload must already be charged");
+		if self.counted {
+			track.cold.fetch_sub(bytes, Ordering::Relaxed);
+		}
 		// Still in the footprint, now through the extra.
 		self.content = self.content.saturating_sub(bytes);
 		Extra {
@@ -2992,8 +3022,14 @@ impl Charge {
 		let kept = marks & Mark::Pinned.bit() != 0 || (marks & Mark::Floor.bit() != 0 && track.edges.bounded());
 		let counted = self.demoted && !kept;
 		match (self.counted, counted) {
-			(false, true) => track.pool.access_insert(self.accessed()),
-			(true, false) => track.pool.access_remove(self.accessed()),
+			(false, true) => {
+				track.cold.fetch_add(self.bytes, Ordering::Relaxed);
+				track.pool.access_insert(self.accessed());
+			}
+			(true, false) => {
+				track.cold.fetch_sub(self.bytes, Ordering::Relaxed);
+				track.pool.access_remove(self.accessed());
+			}
 			_ => {}
 		}
 		self.counted = counted;
@@ -3148,6 +3184,7 @@ impl Charge {
 		self.leave_edge();
 		// Out of the evictable population first, so clearing the marks samples nothing back.
 		self.demoted = false;
+		self.resample();
 		for mark in Mark::ALL {
 			self.mark(mark, false);
 		}

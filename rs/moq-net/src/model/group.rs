@@ -2407,7 +2407,14 @@ pub struct Producer {
 	/// The track's timeline at ingest, which a live group's frames sample.
 	timing: stats::Timing,
 	/// Only the live feed contributes to the lag edge shared by the track's viewers.
-	live: bool,
+	source: Feed,
+}
+
+#[derive(PartialEq, Eq)]
+enum Feed {
+	Live,
+	History,
+	Flight,
 }
 
 /// Shared group state without permission to write frames or finish the group.
@@ -2528,6 +2535,13 @@ pub(super) struct Fresh(Option<Producer>);
 impl Fresh {
 	pub(super) fn new(producer: Producer) -> Self {
 		Self(Some(producer))
+	}
+
+	/// Publish a replay whose writer shares spare pool space with other flights.
+	pub(super) fn flight(self) -> Producer {
+		let mut writer = self.publish();
+		writer.source = Feed::Flight;
+		writer
 	}
 
 	/// Hand out the producer, once the track holds the group.
@@ -2680,7 +2694,7 @@ impl Producer {
 			},
 			stats: stats::Meter::default(),
 			timing: stats::Timing::default(),
-			live: false,
+			source: Feed::History,
 		}
 	}
 
@@ -2703,14 +2717,14 @@ impl Producer {
 	/// Sample the track's ingress `timing` with this group's frames: only a live group
 	/// does, since a fetched one arrives behind the track's clock by design.
 	pub(super) fn live(&mut self, timing: stats::Timing) {
-		self.live = true;
+		self.source = Feed::Live;
 		self.timing = timing;
 	}
 
 	/// A recovery shares the feed's cache but its frames are history.
 	#[cfg(feature = "async")]
 	pub(crate) fn historical(&mut self) {
-		self.live = false;
+		self.source = Feed::History;
 		self.timing = stats::Timing::default();
 	}
 
@@ -3065,7 +3079,7 @@ impl Producer {
 			self.handle.cache.wakes().presented(latest);
 		}
 		self.stats.frames(count as u64);
-		if self.live {
+		if self.source == Feed::Live {
 			self.handle
 				.cache
 				.produced
@@ -3117,7 +3131,7 @@ impl Producer {
 	/// More bytes of a frame whose first chunk already recorded its timestamp.
 	pub(super) fn chunk(&self, bytes: u64) {
 		self.stats.bytes(bytes);
-		if self.live && self.timescale().is_some() {
+		if self.source == Feed::Live && self.timescale().is_some() {
 			self.handle.cache.produced.chunk(bytes);
 		}
 	}
@@ -3125,7 +3139,7 @@ impl Producer {
 	/// Stored payload, in the track's scale. A batch commits in timestamp order.
 	pub(super) fn produced(&self, timestamp: Timestamp, bytes: u64) {
 		self.stats.bytes(bytes);
-		if self.live {
+		if self.source == Feed::Live {
 			self.handle
 				.cache
 				.produced
@@ -3506,6 +3520,18 @@ impl Producer {
 		self.handle.state.poll_wanted_changed(waiter, false).map(|_| ())
 	}
 
+	/// A flight pays for writes out of its own front once the pool fills. Limit speculative
+	/// reads to what spare capacity and cold history can absorb. At zero, a caught-up rider can
+	/// still take one frame, the newest frame that shedding already leaves on an open copy.
+	fn pace_window(&self, window: u64) -> u64 {
+		// Admission must leave room for the full window when pressure eases.
+		self.handle.alive.pace.pace_at(window);
+		match self.source {
+			Feed::Flight => self.handle.cache.flight_window(window),
+			Feed::Live | Feed::History => window,
+		}
+	}
+
 	/// Poll until the writer may take more from upstream, `partial` bytes into a frame
 	/// it has not committed: until it is at most `window` bytes past the end of the last
 	/// frame its fastest reader took. Ingest passes its stream's receive credit (see
@@ -3520,6 +3546,7 @@ impl Producer {
 	///
 	/// A session's ingest waits on this; a local writer waits on [`Self::poll_ready`].
 	pub(crate) fn poll_paced(&self, waiter: &kio::Waiter, partial: u64, window: u64) -> Poll<()> {
+		let window = self.pace_window(window);
 		let pace = &self.handle.alive.pace;
 		if !pace.ahead(partial, window) {
 			return Poll::Ready(());
@@ -3546,7 +3573,11 @@ impl Producer {
 		if self.handle.state.is_closed() {
 			return None;
 		}
-		let room = self.handle.alive.pace.room(partial, window, || self.handle.owed());
+		let room = self
+			.handle
+			.alive
+			.pace
+			.room(partial, self.pace_window(window), || self.handle.owed());
 		if room.is_none() {
 			self.unpaced.store(true, Ordering::Relaxed);
 		}

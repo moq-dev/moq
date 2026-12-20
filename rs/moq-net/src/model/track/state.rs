@@ -3588,7 +3588,10 @@ impl TrackState {
 			}
 			// Within its target there is nothing to work off, and stale debt would
 			// cause a spurious eviction burst at the next pressure spike.
-			None => self.data.eviction.debt = 0,
+			None => {
+				self.data.eviction.debt = 0;
+				self.cache.flight_pressure(false);
+			}
 		}
 	}
 
@@ -3738,6 +3741,9 @@ impl TrackState {
 			let freed = size.saturating_sub(self.data.eviction.lost_bill.size().saturating_sub(billed));
 			self.data.eviction.debt -= freed.min(self.data.eviction.debt);
 			paid = paid.saturating_add(size);
+			if payment == Payment::Write && tally.cold == 0 {
+				self.cache.flight_pressure(false);
+			}
 			tally.cold += size;
 		}
 		if payment == Payment::Shrink {
@@ -3808,6 +3814,11 @@ impl TrackState {
 			let warm = self.drop_edge_warm(cap - paid.min(cap), false);
 			tally.warm += warm;
 			paid = paid.saturating_add(warm);
+		}
+		// Earlier tiers may pay transiently even when all cold history is protected.
+		// Trust it again only after a cold eviction or after the pool recovers.
+		if self.data.eviction.debt > 0 && paid < cap {
+			self.cache.flight_pressure(true);
 		}
 		// Then the flights, which readers ride for the same reason, cached group or not.
 		let c = &mut self.data;
@@ -5296,7 +5307,7 @@ impl TrackState {
 			.entry(key)
 			.or_default()
 			.push(group.handle().detach());
-		Ok(group.publish())
+		Ok(group.flight())
 	}
 
 	/// The copy of its group `reader` rides at its frame, furthest along of those that admit

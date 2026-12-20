@@ -360,14 +360,12 @@ impl Pace {
 		read < written && read >= self.front.load(Ordering::SeqCst) && written.saturating_add(partial) - read > window
 	}
 
-	/// Whether the writer is paced, as [`Self::paced`] judges it now, recording `window` as
-	/// the one it paces at.
+	/// Whether the writer is paced, as [`Self::paced`] judges it now.
 	pub fn ahead(&self, partial: u64, window: u64) -> bool {
-		self.pace_at(window);
 		self.paced(self.read.load(Ordering::SeqCst), partial, window)
 	}
 
-	fn pace_at(&self, window: u64) {
+	pub fn pace_at(&self, window: u64) {
 		if self.window.load(Ordering::Relaxed) != window {
 			self.window.store(window, Ordering::Relaxed);
 		}
@@ -387,7 +385,6 @@ impl Pace {
 	/// Measured from where readers got even before one holds the group, since the first to
 	/// arrive starts there.
 	pub fn room(&self, partial: u64, window: u64, owed: impl FnOnce() -> bool) -> Option<u64> {
-		self.pace_at(window);
 		let read = self.read.load(Ordering::SeqCst);
 		if read < self.front.load(Ordering::SeqCst) {
 			return None;

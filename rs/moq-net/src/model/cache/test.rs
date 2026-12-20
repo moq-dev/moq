@@ -10,6 +10,32 @@ fn bounded(capacity: u64) -> Pool {
 	Pool::new(config)
 }
 
+/// Only evictable bytes still owned by the group can fund a flight, even when
+/// other pins already exceed the pool capacity.
+#[test]
+fn flight_room_follows_cold_ownership() {
+	let pool = bounded(1);
+	let mut group = charge(&pool);
+	let track = group.account().unwrap().clone();
+	let mut pin = track.charge();
+	pin.mark(Mark::Pinned, true);
+	assert!(pool.pinned() > 1);
+	let batch = WRITE_CHARGE_THRESHOLD;
+	group.demote();
+	group.add(4 * batch);
+	assert_eq!(track.flight_window(batch), batch);
+	group.mark(Mark::Pinned, true);
+	assert_eq!(track.flight_window(batch), 0);
+	group.mark(Mark::Pinned, false);
+	let _shared = group.transfer(2 * batch);
+	group.sub(batch);
+	assert_eq!(track.flight_window(batch), 0);
+	group.add(4 * batch);
+	assert_eq!(track.flight_window(batch), batch);
+	group.clear();
+	assert_eq!(track.flight_window(batch), 0);
+}
+
 /// Reuse transfers existing heap, concurrent users allocate separately, and a finished
 /// encoder parks in the pool, not its track, so another track's group reuses it.
 #[test]

@@ -28713,6 +28713,99 @@ fn a_refused_flight_falls_back_to_refresh() {
 	);
 }
 
+/// A full pool can still pay from cold history without throttling a replay.
+#[test]
+#[cfg(feature = "async")]
+fn a_flight_keeps_reading_ahead_with_cold_history() {
+	let (pool, producer) = pooled(4 * 1024 * 1024);
+	let mut cold = producer.append_next().unwrap();
+	write_numbered(&mut cold, 0..128, None);
+	cold.finish().unwrap();
+	let live = producer.append_next().unwrap();
+	let mut flight = producer
+		.modify()
+		.unwrap()
+		.insert_flight(live.start, group::Bounds::default(), None)
+		.unwrap();
+	let _rider = flight.consume();
+	write_numbered(&mut flight, 0..1, None);
+	pool.resize(pool.used());
+	let frame = frame_info(&numbered(1));
+	assert!(flight.poll_ready(&kio::Waiter::noop(), &frame).is_ready());
+	assert!(flight.room(0, crate::model::pace::LOCAL).unwrap() >= frame.size);
+}
+
+/// Fresh history is skipped for whole-group eviction. Once a payment reaches flights,
+/// stop counting that history toward the next burst.
+#[test]
+#[cfg(feature = "async")]
+fn a_flight_slows_when_debt_skips_fresh_history() {
+	let (pool, producer) = pooled(4 * 1024 * 1024);
+	let mut cold = producer.append_next().unwrap();
+	write_numbered(&mut cold, 0..128, None);
+	cold.finish().unwrap();
+	let live = producer.append_next().unwrap();
+	let mut state = producer.modify().unwrap();
+	let flight = state.insert_flight(live.start, group::Bounds::default(), None).unwrap();
+	drop(state);
+	let _rider = flight.consume();
+	pool.resize(pool.used());
+	// An older sample elsewhere in the pool leaves this track above the mean.
+	pool.access_insert(0);
+	assert!(flight.room(0, crate::model::pace::LOCAL).unwrap() > 0);
+	let mut state = producer.modify().unwrap();
+	state.data.eviction.debt = 1;
+	state.pay_debt(&pool, 1, Payment::Write);
+	drop(state);
+	pool.access_remove(0);
+	assert_eq!(flight.room(0, crate::model::pace::LOCAL), Some(0));
+}
+
+/// A burst from upstream must not evict the very frames its rider is catching up on.
+#[test]
+#[cfg(feature = "async")]
+fn a_flight_paces_under_pool_debt() {
+	let (pool, producer) = pooled(4 * 1024 * 1024);
+	let requests = producer.requests().partial_groups();
+	let mut live = producer.append_next().unwrap();
+	let mut fast = live.consume();
+	write_numbered(&mut live, 0..1_000, Some(&mut fast));
+	let mut rider = live.consume();
+	let warm = read_front(&mut rider);
+	let fill = asked(&requests).unwrap();
+	let mut flight = fill.accept(0, None).unwrap().unwrap();
+	assert_eq!(read_numbered(&mut rider), None);
+	let mut next = warm;
+	let waiter = kio::Waiter::noop();
+	for index in warm..warm + 200 {
+		let payload = numbered(index);
+		while flight
+			.poll_paced(&waiter, payload.len() as u64, crate::model::pace::AHEAD)
+			.is_pending()
+		{
+			assert_eq!(read_numbered(&mut rider), Some(next));
+			next += 1;
+		}
+		flight
+			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), payload))
+			.unwrap();
+	}
+	for index in next..warm + 200 {
+		assert_eq!(read_numbered(&mut rider), Some(index));
+	}
+	// The same flight can read ahead again once the pool has space.
+	pool.resize(None);
+	assert_eq!(
+		flight.room(0, crate::model::pace::AHEAD),
+		Some(crate::model::pace::AHEAD)
+	);
+	write_numbered(&mut flight, warm + 200..1_000, Some(&mut rider));
+	flight.finish().unwrap();
+	live.finish().unwrap();
+	assert!(matches!(rider.poll_finished(&waiter), Poll::Ready(Ok(1_000))));
+	assert!(asked(&requests).is_none());
+}
+
 /// A rider that falls off its flight's tail never holds the flight's writer back, and
 /// boards a flight of its own from the frame it fell off at.
 #[test]
