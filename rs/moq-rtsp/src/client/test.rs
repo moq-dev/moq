@@ -1700,6 +1700,7 @@ async fn on_demand_changed_codec_ends_before_play() {
 	let snapshot = catalog_with(&catalog, 1, 0).await;
 	within("probe TEARDOWN", probe.teardown).await.unwrap();
 	server.media = vec![Media::H264 { sprop: true }];
+	server.describe = fake::describe(&server.media);
 	let reader = live(&broadcast, video_track(&snapshot)).await;
 	assert!(within("DESCRIBE only", server.negotiate(0)).await.is_none());
 	assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Jumped);

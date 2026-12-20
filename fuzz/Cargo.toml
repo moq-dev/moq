@@ -156,6 +156,10 @@ name = "rtsp"
 path = "fuzz_targets/moq-rtsp/rtsp.rs"
 
 [[bin]]
+name = "rtsp_describe"
+path = "fuzz_targets/moq-rtsp/rtsp_describe.rs"
+
+[[bin]]
 name = "lite"
 path = "fuzz_targets/moq-net/lite.rs"
 
