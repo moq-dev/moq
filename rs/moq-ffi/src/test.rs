@@ -10722,9 +10722,9 @@ async fn token_watch_follows_individual_verdicts() {
 	let idle = tokens.watch("idle".into()).unwrap();
 	let cancelled = tokens.watch("first".into()).unwrap();
 	cancelled.cancel();
-	assert!(matches!(cancelled.next().await, Err(MoqError::Cancelled)));
+	assert!(matches!(cancelled.changed().await, Err(MoqError::Cancelled)));
 	for watch in [&first, &refused, &idle] {
-		assert!(matches!(watch.next().await.unwrap().verdict, MoqTokenVerdict::Pending));
+		assert!(matches!(watch.status().verdict, MoqTokenVerdict::Pending));
 	}
 	assert_eq!(first.status().grant, None);
 
@@ -10741,18 +10741,18 @@ async fn token_watch_follows_individual_verdicts() {
 	let issued = issue("first").await.accept(limited);
 	answered(&session).await.unwrap();
 	assert_eq!(first.status().grant, Some(grant(&["one"], &[])));
-	let granted = kio::clock::timeout(TIMEOUT, first.next()).await.unwrap().unwrap();
+	let granted = kio::clock::timeout(TIMEOUT, first.changed()).await.unwrap().unwrap();
 	assert!(matches!(granted.verdict, MoqTokenVerdict::Granted));
 	assert_eq!(granted.grant, Some(grant(&["one"], &[])));
 	let _other = issue("second").await.accept(moq_net::auth::Grant::all());
 	answered(&session).await.unwrap();
 	// Start after the answer. The next call below must park instead of replaying the grant.
 	assert_eq!(second.status().grant, Some(grant(&[""], &[""])));
-	let granted = kio::clock::timeout(TIMEOUT, second.next()).await.unwrap().unwrap();
+	let granted = kio::clock::timeout(TIMEOUT, second.changed()).await.unwrap().unwrap();
 	assert!(matches!(granted.verdict, MoqTokenVerdict::Granted));
 
 	issue("refused").await.reject(moq_net::SessionError::Unauthorized, "no");
-	let denied = kio::clock::timeout(TIMEOUT, refused.next()).await.unwrap().unwrap();
+	let denied = kio::clock::timeout(TIMEOUT, refused.changed()).await.unwrap().unwrap();
 	let MoqTokenVerdict::Refused { error } = denied.verdict else {
 		panic!("expected refusal: {denied:?}");
 	};
@@ -10766,10 +10766,10 @@ async fn token_watch_follows_individual_verdicts() {
 
 	issued.revoke(moq_net::SessionError::Expired, "expired");
 	// AUTH_ERROR removes the grant before the stream driver records its terminal verdict.
-	let mut revoked = kio::clock::timeout(TIMEOUT, first.next()).await.unwrap().unwrap();
+	let mut revoked = kio::clock::timeout(TIMEOUT, first.changed()).await.unwrap().unwrap();
 	if matches!(revoked.verdict, MoqTokenVerdict::Granted) {
 		assert_eq!(revoked.grant, None);
-		revoked = kio::clock::timeout(TIMEOUT, first.next()).await.unwrap().unwrap();
+		revoked = kio::clock::timeout(TIMEOUT, first.changed()).await.unwrap().unwrap();
 	}
 	let MoqTokenVerdict::Refused { error } = revoked.verdict else {
 		panic!("expected revocation: {revoked:?}");
@@ -10780,7 +10780,7 @@ async fn token_watch_follows_individual_verdicts() {
 
 	let parked = spawn_parked({
 		let second = second.clone();
-		async move { second.next().await }
+		async move { second.changed().await }
 	})
 	.await;
 	second.cancel();
@@ -10788,12 +10788,12 @@ async fn token_watch_follows_individual_verdicts() {
 		kio::clock::timeout(TIMEOUT, parked).await.unwrap().unwrap(),
 		Err(MoqError::Cancelled)
 	));
-	assert!(matches!(second.next().await, Err(MoqError::Cancelled)));
+	assert!(matches!(second.changed().await, Err(MoqError::Cancelled)));
 	assert_eq!(second.status().grant, Some(grant(&[""], &[""])));
 
 	session.cancel(0);
 	assert!(matches!(
-		kio::clock::timeout(TIMEOUT, idle.next()).await.unwrap(),
+		kio::clock::timeout(TIMEOUT, idle.changed()).await.unwrap(),
 		Err(MoqError::Closed)
 	));
 	kio::clock::timeout(TIMEOUT, serving).await.unwrap().unwrap();

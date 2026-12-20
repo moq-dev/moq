@@ -300,7 +300,7 @@ final class SmokeTests: XCTestCase {
         let extra = try tokens.watch("extra")
         let late = try tokens.watch("extra")
         var updates = extra.makeAsyncIterator()
-        guard case .pending = try await updates.next()?.verdict else { return XCTFail("expected pending") }
+        guard case .pending = extra.status().verdict else { return XCTFail("expected pending") }
         XCTAssertNil(extra.status().grant)
         try tokens.set(["setup", "extra"])
         do {
@@ -313,30 +313,33 @@ final class SmokeTests: XCTestCase {
             return XCTFail("expected unsupported")
         }
         XCTAssertNil(denied.grant)
-        var delayed = late.makeAsyncIterator()
-        guard case .refused(.Unsupported) = try await delayed.next()?.verdict else {
+        guard case .refused(.Unsupported) = late.status().verdict else {
             return XCTFail("expected the current refusal")
         }
         guard case .granted = setup.status().verdict else { return XCTFail("expected granted") }
         XCTAssertEqual(setup.status().grant, everything)
         setup.cancel()
         do {
-            _ = try await setup.next()
+            _ = try await setup.changed()
             XCTFail("expected cancellation")
         } catch MoqError.Cancelled {}
         XCTAssertEqual(setup.status().grant, everything)
 
         let idle = try tokens.watch("idle")
-        guard case .pending = try await idle.next().verdict else { return XCTFail("expected pending") }
+        guard case .pending = idle.status().verdict else { return XCTFail("expected pending") }
+        var delayed = late.makeAsyncIterator()
+        guard case .refused(.Unsupported) = try await delayed.next()?.verdict else {
+            return XCTFail("expected refusal")
+        }
         session.cancel(code: 0)
         do {
-            _ = try await idle.next()
+            _ = try await idle.changed()
             XCTFail("expected shutdown")
         } catch MoqError.Closed {}
         let end = try await updates.next()
         XCTAssertNil(end)
-        let lateEnd = try await delayed.next()
-        XCTAssertNil(lateEnd, "the initial refusal must not be replayed")
+        let delayedEnd = try await delayed.next()
+        XCTAssertNil(delayedEnd)
         peer.cancel(code: 0)
     }
 

@@ -217,20 +217,9 @@ pub(crate) struct AudioEncoder {
 
 type AudioProducer = Shared<AudioEncoder>;
 
-/// Resolved PCM output for a delivered audio read.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct moq_audio_read_format {
-	/// Samples per second per channel, after resampling.
-	pub sample_rate: u32,
-	/// Channel count after remixing. Native layouts can share a count.
-	pub channels: u32,
-}
-
 struct AudioRead {
 	read: Read<moq_audio::Frame>,
 	delay: std::time::Duration,
-	format: moq_audio_read_format,
 }
 
 #[derive(Default)]
@@ -377,10 +366,6 @@ impl Audio {
 		mut consumer: moq_audio::decode::Consumer,
 		mut close: oneshot::Receiver<()>,
 	) -> Result<(), Error> {
-		let format = moq_audio_read_format {
-			sample_rate: consumer.sample_rate(),
-			channels: consumer.layout().channels(),
-		};
 		loop {
 			// `biased` so a pending close always wins over a ready read.
 			let read = tokio::select! {
@@ -401,7 +386,6 @@ impl Audio {
 			let read_id = State::lock().audio.reads.insert(AudioRead {
 				read,
 				delay: consumer.delay(),
-				format,
 			})?;
 			callback.call(Ok(read_id));
 		}
@@ -840,22 +824,6 @@ pub unsafe extern "C" fn moq_decode_audio_read(id: u32, dst: *mut moq_audio_read
 		let id = ffi::parse_id(id)?;
 		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
 		State::lock().audio.read_info(id, dst)
-	})
-}
-
-/// Copy the resolved PCM rate and channel count into `dst`, even after the terminal
-/// callback. The read id stays valid until [`moq_decode_audio_read_free`].
-///
-/// # Safety
-/// - `dst` must point to a writable [`moq_audio_read_format`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_decode_audio_read_format(id: u32, dst: *mut moq_audio_read_format) -> i32 {
-	ffi::enter(move || {
-		let id = ffi::parse_id(id)?;
-		// SAFETY: The caller provides writable storage, and as_mut checks for null.
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		*dst = State::lock().audio.reads.get(id).ok_or(Error::FrameNotFound)?.format;
-		Ok(())
 	})
 }
 
