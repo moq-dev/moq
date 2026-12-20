@@ -9,7 +9,7 @@
 //! [`open`] picks the best backend for a [`Codec`] and [`Config`], trying
 //! hardware candidates (platform-gated: VideoToolbox on macOS and iOS, Media Foundation
 //! / DXVA on Windows, MediaCodec on Android, NVDEC, VAAPI, then V4L2 on Linux) before
-//! the software decoders this build enables (OpenH264 for H.264, libvpx for VP8
+//! the software decoders this build enables (OpenH264 then kodecs-h264 for H.264, libvpx for VP8
 //! and VP9), exactly like the encode side. Only backends that support the
 //! requested codec are considered: there is no software H.265 or AV1 decoder, so
 //! those tracks have no fallback below the hardware path. VP8 / VP9 backends
@@ -28,6 +28,7 @@ use super::decoder::{Backend as Choice, Config};
 use crate::device::Drives;
 use crate::{Error, Frame, Size};
 
+mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
 
@@ -50,10 +51,6 @@ mod mediafoundation;
 #[cfg(all(target_os = "android", feature = "mediacodec"))]
 mod mediacodec;
 
-#[cfg(any(
-	all(target_os = "android", feature = "mediacodec"),
-	all(target_os = "linux", any(feature = "nvidia", feature = "v4l2", feature = "vaapi")),
-))]
 mod submitted;
 
 #[cfg(all(target_os = "linux", feature = "nvidia"))]
@@ -241,6 +238,7 @@ pub const NAMES: &[&str] = &[
 	"vaapi",
 	"v4l2",
 	"openh264",
+	"kodecs-h264",
 	"vpx",
 ];
 
@@ -322,6 +320,13 @@ const SOFTWARE: &[Candidate] = &[
 		supports: |c| matches!(c, Codec::H264),
 		configured: |stream| openh264::Openh264::configuration(stream).is_ok(),
 		open: openh264::Openh264::open,
+		drives: Drives::Own,
+	},
+	Candidate {
+		name: kodecs_h264::NAME,
+		supports: |c| matches!(c, Codec::H264),
+		configured: |stream| kodecs_h264::KodecsH264::configuration(stream).is_ok(),
+		open: kodecs_h264::KodecsH264::open,
 		drives: Drives::Own,
 	},
 	#[cfg(feature = "vpx")]
@@ -806,13 +811,10 @@ mod tests {
 
 	#[cfg(not(feature = "openh264"))]
 	#[test]
-	fn disabled_software_backend_is_not_selected() {
+	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = Config::new();
 		config.backend = Choice::Software;
-		assert!(matches!(
-			open(&Codec::H264.into(), &config),
-			Err(Error::UnsupportedCodec(_))
-		));
+		assert_eq!(open(&Codec::H264.into(), &config).unwrap().name(), "kodecs-h264");
 
 		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(

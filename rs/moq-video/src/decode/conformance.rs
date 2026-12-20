@@ -1,8 +1,3 @@
-#![cfg_attr(
-	not(feature = "openh264"),
-	allow(dead_code, reason = "only the `openh264` feature uses it")
-)]
-
 //! H.264 conformance decode: bitstreams nothing in this crate produced.
 //!
 //! Every other decode test here encodes its own input first, so an encoder and a
@@ -67,7 +62,7 @@ use moq_mux::codec::annexb;
 use moq_net::Timestamp;
 
 use super::backend::{self, Backend, Codec};
-use super::{Backend as Choice, Config};
+use super::{Backend as Choice, Config, Decoder};
 use crate::Frame;
 use crate::frame::I420;
 
@@ -142,6 +137,7 @@ const VECTORS: &[&Vector] = &[&IDR_BLUE, &SEQ_PATTERN, &MAIN_YELLOW, &NON_SQUARE
 /// one is actually usable is settled at runtime by [`decoders`].
 const CANDIDATES: &[&str] = &[
 	"openh264",
+	"kodecs-h264",
 	#[cfg(apple)]
 	"videotoolbox",
 	#[cfg(target_os = "windows")]
@@ -170,7 +166,12 @@ fn open(name: &str) -> Result<Box<dyn Backend>, crate::Error> {
 /// per backend from quietly self-skipping altogether.
 fn decoders() -> Vec<&'static str> {
 	let open: Vec<&'static str> = CANDIDATES.iter().copied().filter(|name| open(name).is_ok()).collect();
-	assert!(open.contains(&"openh264"), "the software H.264 decoder would not open");
+	assert!(
+		open.contains(&"kodecs-h264"),
+		"the software H.264 decoder would not open"
+	);
+	#[cfg(feature = "openh264")]
+	assert!(open.contains(&"openh264"), "the OpenH264 decoder would not open");
 	open
 }
 
@@ -395,16 +396,151 @@ fn check_pictures(name: &str, vector: &Vector) {
 /// Intra-only decode: two IDR pictures, each with its own parameter sets, and a
 /// saturated color that fixes both chroma planes.
 #[test]
-#[cfg(feature = "openh264")]
 fn idr_only_baseline() {
 	check(&IDR_BLUE);
+}
+
+// libx264 black 32x32 at 30 fps, slices=2:bframes=1:b-adapt=0, SEI removed.
+// The IDR is held for reordering. The P picture ends after its first slice.
+const BUFFERED_IDR: &[u8] = b"\
+	\x00\x00\x00\x01\x67\x64\x00\x0a\xac\xe4\x25\xb0\x11\x00\x00\x03\
+	\x00\x01\x00\x00\x03\x00\x3c\x0f\x12\x25\x12\x00\x00\x00\x01\x68\
+	\xeb\xe3\xcb\x22\xc0\x00\x00\x01\x65\x88\x84\x00\xbf\xfe\xf6\xae\
+	\xfc\xcb\x2b\x74\x7e\x95\x2f\x81\x00\x00\x01\x65\x62\x21\x00\x2f\
+	\xff\xfe\xf6\xae\xfc\xcb\x2b\x74\x7e\x95\x2f\x81";
+const PARTIAL_P: &[u8] = b"\x00\x00\x00\x01\x41\x9a\x29\xb1\x09\xff\xfe\x70";
+
+#[test]
+fn kodecs_h264_retains_timestamp_after_a_bad_trailing_nal() {
+	let mut decoder = open("kodecs-h264").unwrap();
+	let stamp = Timestamp::from_scale(123, 90_000).unwrap();
+	let payload = [BUFFERED_IDR, &[0, 0, 1, 0xff]].concat();
+	assert!(decoder.decode_all(payload.into(), stamp, true).unwrap().is_empty());
+	let frames = decoder.flush_all().unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, stamp);
+}
+
+#[test]
+fn kodecs_h264_releases_complete_picture_on_incomplete_flush() {
+	let mut decoder = open("kodecs-h264").unwrap();
+	let stamp = Timestamp::from_millis(1).unwrap();
+	decoder.decode(Bytes::from_static(BUFFERED_IDR), stamp, true).unwrap();
+	decoder
+		.decode(Bytes::from_static(PARTIAL_P), Timestamp::from_millis(3).unwrap(), false)
+		.unwrap();
+	assert!(decoder.receive().unwrap().is_none());
+	assert!(decoder.flush().is_err());
+	let frames = decoder.receive_all().unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, stamp);
+}
+
+#[test]
+fn kodecs_h264_recovers_picture_and_timestamp_after_truncated_input() {
+	let mut decoder = open("kodecs-h264").expect("kodecs-h264 decoder");
+	let units = access_units(&IDR_BLUE);
+	let truncated = units[0].payload.slice(..units[0].payload.len() - 1);
+	let refused = decoder.decode_all(truncated, Timestamp::from_micros(0).unwrap(), true);
+	assert!(refused.is_err(), "the truncated slice must report the codec refusal");
+	let mut recovered = decoder
+		.decode_all(units[1].payload.clone(), Timestamp::from_micros(33_333).unwrap(), true)
+		.unwrap();
+	recovered.extend(decoder.flush_all().unwrap());
+	assert_eq!(recovered.len(), 1);
+	assert_eq!(recovered[0].timestamp.as_micros().unwrap(), 33_333);
+	let picture = recovered[0].surface.to_i420().unwrap();
+	assert_eq!((picture.width(), picture.height()), (64, 64));
+	assert!(picture.y().iter().all(|&sample| sample == 41));
+	assert!(picture.u().iter().all(|&sample| sample == 240));
+	assert!(picture.v().iter().all(|&sample| sample == 110));
+}
+
+#[test]
+fn kodecs_h264_invalid_header() {
+	check_refusal(b"\0\0\0\x01\xff");
+}
+
+#[test]
+fn kodecs_h264_idr_header_only() {
+	check_refusal(b"\0\0\0\x01\x65");
+}
+
+#[test]
+fn kodecs_h264_invalid_slice_body() {
+	check_refusal(b"\0\0\0\x01\x65\x80\x80");
+}
+
+fn check_refusal(corrupt: &'static [u8]) {
+	let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		in_band: true,
+		profile: 0x42,
+		constraints: 0,
+		level: 30,
+	});
+	let config = Config {
+		backend: Choice::Named("kodecs-h264".into()),
+		..Config::new()
+	};
+	let sequence = access_units(&SEQ_PATTERN);
+	let [idr, delta, _, _, recovery] = sequence.as_slice() else {
+		panic!("fixture split")
+	};
+	assert!(idr.keyframe && !delta.keyframe && recovery.keyframe);
+	let primed = || {
+		let mut decoder = Decoder::new(&catalog, &config).unwrap();
+		let first = decoder.decode_all(&idr.payload, idr.timestamp, true).unwrap();
+		assert_eq!(first.len(), 1);
+		decoder
+	};
+	let control = primed().decode_all(&delta.payload, delta.timestamp, false).unwrap();
+	assert_eq!(control.len(), 1);
+	assert_eq!(control[0].timestamp, delta.timestamp);
+
+	let mut decoder = primed();
+	assert!(
+		decoder
+			.decode(&Bytes::from_static(corrupt), Timestamp::from_micros(1).unwrap(), true)
+			.is_err()
+	);
+	assert!(
+		decoder
+			.decode_all(&delta.payload, delta.timestamp, false)
+			.unwrap()
+			.is_empty()
+	);
+	let frames = decoder.decode_all(&recovery.payload, recovery.timestamp, true).unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, recovery.timestamp);
+}
+
+#[test]
+fn kodecs_h264_keeps_picture_completed_before_slice_error() {
+	let units = access_units(&IDR_BLUE);
+	let payload = [units[0].payload.as_ref(), &[0xff]].concat();
+	let mut raw = kodecs_h264::Decoder::new();
+	let mut input = payload.as_slice();
+	while let Some(nal) = kodecs_h264::split_annex_b(&mut input, usize::MAX).unwrap() {
+		let result = raw.unit(0).finish_with(nal);
+		if input.is_empty() {
+			assert!(result.is_err());
+		} else {
+			result.unwrap();
+		}
+	}
+	assert!(raw.next_picture().is_some());
+	let mut decoder = open("kodecs-h264").unwrap();
+	let stamp = Timestamp::from_scale(123, 90_000).unwrap();
+	let frames = decoder.decode_all(payload.into(), stamp, true).unwrap();
+	assert_eq!(frames.len(), 1);
+	assert_eq!(frames[0].timestamp, stamp);
+	assert!(decoder.flush_all().unwrap().is_empty());
 }
 
 /// Inter prediction: three P pictures between the opening and closing IDR, each
 /// moving the content, so a decoder that stops applying residuals after the
 /// keyframe diverges from the reference.
 #[test]
-#[cfg(feature = "openh264")]
 fn multi_frame_baseline() {
 	check(&SEQ_PATTERN);
 }
@@ -412,7 +548,6 @@ fn multi_frame_baseline() {
 /// Main profile, which is CABAC rather than the Baseline fixtures' CAVLC: a
 /// different entropy decoder reaching the same pixels.
 #[test]
-#[cfg(feature = "openh264")]
 fn main_profile_cabac() {
 	check(&MAIN_YELLOW);
 }
@@ -421,7 +556,6 @@ fn main_profile_cabac() {
 /// A decoder that hands back the coded size, or crops from the wrong edge, fails
 /// on the size or on the pixels.
 #[test]
-#[cfg(feature = "openh264")]
 fn non_square_cropped() {
 	check(&NON_SQUARE);
 }
@@ -435,7 +569,6 @@ fn non_square_cropped() {
 /// Self-skips on a host with one usable decoder, which is every CI runner today
 /// and any box without a GPU.
 #[test]
-#[cfg(feature = "openh264")]
 fn backends_agree() {
 	let backends = decoders();
 	if backends.len() < 2 {
@@ -507,7 +640,6 @@ pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
 /// Every backend returns the pictures of a stream with B-frames in presentation
 /// order, which is what [`Decoder`](super::Decoder) and its callers rely on.
 #[test]
-#[cfg(feature = "openh264")]
 fn b_frames_come_out_in_presentation_order() {
 	for name in decoders() {
 		let mut decoder = open(name).unwrap_or_else(|e| panic!("open {name}: {e}"));
@@ -520,7 +652,6 @@ fn b_frames_come_out_in_presentation_order() {
 /// microseconds has to give back the instant it was handed, not a truncation of
 /// it, or a frame on a 90 kHz or nanosecond track lands below its group's start.
 #[test]
-#[cfg(feature = "openh264")]
 fn timestamps_keep_their_scale() {
 	for name in decoders() {
 		check_timestamps(name);

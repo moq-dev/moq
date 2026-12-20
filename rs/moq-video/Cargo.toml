@@ -135,7 +135,7 @@ jpeg-encoder = "0.7.1"
 kio = { workspace = true, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
 # whose backend does not, and the SPS openh264's output order relabels.
-kodecs-h264 = { workspace = true }
+kodecs-h264 = { workspace = true, features = ["decode", "encode"] }
 kodecs-h265 = { workspace = true }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.

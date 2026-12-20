@@ -15635,9 +15635,9 @@ rec {
       };
       "kodecs-h264" = rec {
         crateName = "kodecs-h264";
-        version = "0.5.0";
+        version = "0.5.1";
         edition = "2024";
-        sha256 = "0896xivzjf0h718ky4laz6hxy2zwbrhpii5j9736yfa1gjcddhm3";
+        sha256 = "0as541xky2pgfvwdmvb7157pvhi15qpl3k94v07b5wv8150c33wj";
         libName = "kodecs_h264";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -22439,6 +22439,10 @@ rec {
           {
             name = "kodecs-h264";
             packageId = "kodecs-h264";
+            features = [
+              "decode"
+              "encode"
+            ];
           }
           {
             name = "kodecs-h265";

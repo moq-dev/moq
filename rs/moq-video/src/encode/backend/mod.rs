@@ -22,6 +22,7 @@ use crate::device::Drives;
 use crate::encode::Encoded;
 use crate::{Error, Frame};
 
+mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
 
@@ -155,12 +156,6 @@ pub(crate) trait Backend {
 
 /// Whether one NAL unit (header first, no start code) is a keyframe slice: an
 /// H.264 IDR (type 5), or an H.265 IRAP picture (BLA/IDR/CRA, types 16..=23).
-#[cfg(any(
-	apple,
-	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
-	test
-))]
 fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	let Some(&header) = nal.first() else {
 		return false;
@@ -174,11 +169,6 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 /// Whether an Annex-B access unit is a keyframe, for a backend whose codec API
 /// hands back only the bytes. Decided by the first slice, since every slice of a
 /// picture shares its type; the parameter sets and SEI ahead of it are skipped.
-#[cfg(any(
-	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
-	test
-))]
 fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 	while let Some((at, len)) = moq_mux::codec::annexb::find_start_code(annexb) {
 		annexb = &annexb[at + len..];
@@ -214,6 +204,7 @@ pub const NAMES: &[&str] = &[
 	"vaapi",
 	"v4l2",
 	"openh264",
+	"kodecs-h264",
 ];
 
 /// Whether the backend called `name` reads, in place, the GPU surface this
@@ -335,6 +326,15 @@ const SOFTWARE: &[Candidate] = &[
 		name: openh264::NAME,
 		codecs: &[Codec::H264],
 		open: openh264::Openh264::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	Candidate {
+		name: kodecs_h264::NAME,
+		codecs: &[Codec::H264],
+		open: kodecs_h264::KodecsH264::open,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
@@ -1177,10 +1177,10 @@ mod tests {
 
 	#[cfg(not(feature = "openh264"))]
 	#[test]
-	fn disabled_software_backend_is_not_selected() {
+	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = config();
 		config.backend = Choice::Software;
-		assert!(matches!(open(&config), Err(Error::NoEncoder(_))));
+		assert_eq!(open(&config).unwrap().name(), "kodecs-h264");
 
 		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));

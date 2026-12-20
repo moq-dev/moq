@@ -116,7 +116,7 @@ kixel-net = { version = "0.1.0", path = "rs/kixel-net", default-features = false
 # An exhaustive model checker for pure state machines, published from kixel-ai/klaw.
 klaw = "0.6.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
-kodecs-h264 = "0.5.0"
+kodecs-h264 = "0.5.1"
 # H.265 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h265 = "0.3.0"
 # NVENC and NVDEC bindings from moq-dev/kodecs (formerly moq-nvenc), dlopening

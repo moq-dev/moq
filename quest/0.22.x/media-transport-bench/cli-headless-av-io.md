@@ -42,9 +42,8 @@ Decided 2026-12-17 (maintainer, `/quest-plan` on
   `moq-shaper` → Chrome `@moq/watch`) runs a genuine single adaptive encoder
   (rejected: leaving listening publishers fixed-rate; forcing an ABR ladder on
   the direct row).
-- ✅ Rely on `kodecs-h264` (from
-  [kodecs-h264-backend](/quest/0.22.x/media-transport-bench/kodecs-h264-backend.md))
-  rather than enabling `openh264` in `nix/overlay.nix`.
+- ✅ Rely on the built-in `kodecs-h264` software backend rather than enabling
+  `openh264` in `nix/overlay.nix`.
 
 Implementation steps:
 
@@ -105,7 +104,6 @@ inbound `--listen` allocator wiring. Wire: none.
 ## Required
 
 - [Extract reusable rs/moq-watch synced player crate](/quest/0.22.x/media-transport-bench/watch-crate.md) - provides the handle-based `Player` API that headless A/V playout pulls frames and PCM from
-- [Add kodecs-h264 software H.264 encode and decode backend to moq-video](/quest/0.22.x/media-transport-bench/kodecs-h264-backend.md) - provides default pure-Rust software H.264 for the packaged Nix `moq` binary without `openh264`
 
 ## Related
 
