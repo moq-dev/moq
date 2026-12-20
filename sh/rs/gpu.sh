@@ -74,7 +74,7 @@ for vendor in "${!vendors[@]}"; do
                 tests+=' | test(radv_encodes_a_native_bgra_slot_at_two_sizes) | test(radv_exporter_prefers_vulkan_to_vaapi)'
             fi
             LD_LIBRARY_PATH="$loader/lib" VK_DRIVER_FILES="${icd[0]}" \
-                just rs test -p moq-video --features render,openh264 --lib --run-ignored only -E "$tests"
+                just rs test -p moq-video --features render,openh264,vulkan-video --lib --run-ignored only -E "$tests"
             # The Vulkan probes run once per vendor. Exercise every VA-API node,
             # including multiple cards using the same driver.
             va=$(nix build --inputs-from . --no-link --print-out-paths nixpkgs#libva.out)

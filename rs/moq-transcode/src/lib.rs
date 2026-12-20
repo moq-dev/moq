@@ -55,7 +55,7 @@ mod testing;
 use moq_mux::catalog::Stream as _;
 
 pub use config::{AudioRung, Config, Decoder, Encoder, Sessions};
-pub use ladder::{Ladder, Rung};
+pub use ladder::{Ladder, ResolveOptions, Rung};
 pub use moq_video::Deinterlace;
 
 pub use error::Error;

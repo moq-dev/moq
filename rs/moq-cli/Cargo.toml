@@ -51,32 +51,30 @@ azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-sto
 # vendored software fallback (no system ffmpeg/libav either way). Enable with
 # `cargo build -p moq-cli --features capture,openh264`, adding `pipewire` for
 # display, system audio and application audio capture on Linux.
-capture = ["moq-video/capture", "moq-audio/capture"]
+capture = ["dep:moq-video", "dep:moq-audio", "moq-video/capture", "moq-audio/capture"]
 # Just-in-time transcoding (moq ... transcode).
-transcode = ["dep:moq-transcode"]
+transcode = ["dep:moq-transcode", "dep:moq-video", "dep:moq-audio"]
 # Native playback (`moq ... play`): decode into a wgpu window or the terminal, and a cpal
 # speaker. Off by default because it pulls both graphics and audio device stacks
 # into a binary that may only be routing containers or serving gateways.
-play = ["moq-video/render", "moq-audio/playback", "dep:pollster", "dep:wgpu", "dep:winit", "dep:windows"]
-# Preflight asks the native decoder tables which backends could open a
-# rendition. Only play needs device output and rendering. Forward the same
-# features to the decoders in both builds.
-nvidia = ["moq-video/nvidia", "moq-transcode?/nvidia"]
-openh264 = ["moq-video/openh264", "moq-transcode?/openh264"]
-vaapi = ["moq-video/vaapi", "moq-transcode?/vaapi"]
-v4l2 = ["moq-video/v4l2", "moq-transcode?/v4l2"]
-vpx = ["moq-video/vpx"]
+play = ["dep:moq-video", "moq-video/render", "dep:moq-audio", "moq-audio/playback", "dep:pollster", "dep:wgpu", "dep:winit", "dep:windows"]
+# Forward codec choices only when capture, playback or transcoding needs them.
+nvidia = ["moq-video?/nvidia", "moq-transcode?/nvidia"]
+openh264 = ["moq-video?/openh264", "moq-transcode?/openh264"]
+vaapi = ["moq-video?/vaapi", "moq-transcode?/vaapi"]
+v4l2 = ["moq-video?/v4l2", "moq-transcode?/v4l2"]
+vpx = ["moq-video?/vpx"]
 # Screen capture for `capture --display` on Linux (xdg-desktop-portal + PipeWire)
 # and PipeWire cameras for `capture --camera pipewire:<node>`, opt-in like moq-video's own `pipewire` because it links libpipewire-0.3 at
-# build time. Only bites when `capture` pulls in moq-video and moq-audio.
+# build time.
 # Also reaches audio, so `devices`, microphone capture and playback go through
 # the sound server rather than its ALSA plugin on a machine running one, and
 # `--system-audio` and `--app-audio` work on Linux.
-pipewire = ["moq-video/pipewire", "moq-audio/pipewire"]
+pipewire = ["moq-video?/pipewire", "moq-audio?/pipewire"]
 # The other Linux sound server. Off by default, unlike `pipewire`: PulseAudio is
 # what a machine runs when it is not running PipeWire, so enabling both by
 # default would link a client library most builds never reach for.
-pulseaudio = ["moq-audio/pulseaudio"]
+pulseaudio = ["moq-audio?/pulseaudio"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
@@ -89,7 +87,7 @@ hang = { workspace = true, features = ["async"] }
 humantime = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-archive = { workspace = true }
-moq-audio = { workspace = true }
+moq-audio = { workspace = true, optional = true }
 moq-auth = { workspace = true, features = ["serve"] }
 # `server` enables the HTTP egress server for `moq export hls`; the importer is always available.
 moq-hls = { workspace = true, features = ["server"] }
@@ -104,7 +102,7 @@ moq-rtsp = { workspace = true }
 moq-srt = { workspace = true }
 moq-tokio = { workspace = true, features = ["env-filter", "toml", "watch"] }
 moq-transcode = { workspace = true, optional = true }
-moq-video = { workspace = true }
+moq-video = { workspace = true, optional = true }
 moq-webrtc = { workspace = true }
 object_store = { workspace = true, features = ["fs"] }
 percent-encoding = { workspace = true }
@@ -139,6 +137,8 @@ sd-notify = { workspace = true }
 [dev-dependencies]
 # Runs the test binary as `moq` when a process test spawns it (`src/integration`).
 ctor = "1.0.14"
+# Check the CLI's stretch default against the player even without device playback.
+moq-audio = { path = "../moq-audio", default-features = false }
 # Publishes an MSF-only catalog for `export hls --catalog-format msf`.
 moq-msf = { path = "../moq-msf" }
 # `test_relay` stands up a real relay for the `fetch` and `announced` tests to read through.

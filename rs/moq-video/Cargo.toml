@@ -13,8 +13,7 @@ keywords = ["quic", "http3", "webtransport", "media", "video"]
 categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 
 [features]
-# On by default: everything that costs the build nothing beyond cargo. Off by
-# default: every feature that needs libclang or a system library on the build
+# Keep expensive builds opt-in, along with features that need libclang or a system library on the build
 # host, however cheap it is on other platforms, since a default is one setting
 # for every host. `pipewire` links libpipewire; a consumer whose build host has
 # it turns it on. `capture` no longer costs anything on Linux (kodecs-v4l checks its
@@ -28,7 +27,7 @@ categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 # explicitly. Workspace consumers opt out at the root manifest
 # (`default-features = false`) and pick per crate, so the relay and the language
 # bindings never build device or rendering stacks.
-default = ["mediacodec", "nvidia", "v4l2", "vaapi", "vulkan-video"]
+default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
 # Native camera and screen capture. Costs the build nothing on any platform:
 # Linux goes through kodecs-v4l (bindings checked in), macOS, iOS, and Windows
 # use OS frameworks (Windows display/window capture requires Windows 10 2004+
@@ -60,8 +59,8 @@ mediacodec = ["dep:ndk"]
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
 nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
-# Vulkan Video encoding of external images on Linux. The driver is loaded at
-# runtime and the compute shader compiles with pure Rust.
+# Vulkan Video encoding of external images on Linux. Opt in to compile the
+# compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
 # Vendored, statically linked software H.264 encode/decode. Off by default:
 # release builds and CI's test jobs enable it; hardware-only builds leave it off.

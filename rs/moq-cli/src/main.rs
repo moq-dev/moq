@@ -1069,17 +1069,6 @@ fn spawn_export(
 			ExportSink::Report => {
 				tasks.spawn(report::print_report(origin.consume(), name, stop));
 			}
-			ExportSink::Preflight(args) => {
-				let mut config = moq_mux::preflight::Config::new(
-					moq_video::decode::Decoder::candidates,
-					moq_audio::decode::Decoder::candidates,
-				);
-				config.window = args.window.into();
-				config.max_skew = args.max_skew.into();
-				config.max_jump = args.max_jump.into();
-				config.catalog = export.catalog_format.map(Into::into);
-				tasks.spawn(report::preflight(origin.consume(), name, config, stop));
-			}
 			ExportSink::Health => {
 				tasks.spawn(report::print_health(origin.consume(), name, stop));
 			}

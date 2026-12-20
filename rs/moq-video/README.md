@@ -164,8 +164,8 @@ Public entry points:
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
-The default features are `nvidia`, `v4l2`, `vaapi`, `mediacodec`, and
-`vulkan-video`, so a default build has no software encoder.
+The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`.
+Enable `vulkan-video` for Vulkan Video encoding of external images on Linux.
 `openh264` adds the software H.264 fallback, the
 only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
 enable it wherever that fallback is expected. `nvidia` and `vaapi` are
@@ -191,7 +191,7 @@ Set `encode::Config::input` to the image's device before opening or probing the
 encoder. `Backend::Auto` selects an importing backend on that device and refuses
 unsupported devices without a CPU fallback. Feed each published image through
 `Surface::Vulkan`. NVENC imports it into CUDA and shares one full-size NV12
-conversion per capture and color space. Vulkan Video imports opaque FDs on
+conversion per capture and color space. With `vulkan-video`, Vulkan Video imports opaque FDs on
 RADV and converts and scales on the GPU for H.264 and H.265. Pin `Config::color`
 when renditions cross the SD/HD color-inference boundary.
 

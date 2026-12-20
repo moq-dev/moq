@@ -116,9 +116,16 @@ source's rate changes out from under it. Rungs
 are named past the IDs the derivative passes the source through under: a source
 rendition called `video/720p` puts the 720p rung at `video/720p.2`.
 
-Use `config.ladder.resolve_with(&catalog.video, config.codec_fallback)` to preview a fresh
-transcode without subscribing or opening codecs. The plan names the source rendition and lists
-each rung's bitrate and even coded dimensions. Use `rung.size.pixels()` for
+Preview a fresh transcode without subscribing or opening codecs.
+
+```rust
+let mut options = moq_transcode::ResolveOptions::default();
+options.codec_fallback = config.codec_fallback;
+let plan = config.ladder.resolve(&catalog.video, &options);
+```
+
+The plan names the source rendition and lists each rung's bitrate and even
+coded dimensions. Use `rung.size.pixels()` for
 the pixel count per frame. Actual outputs depend on the codecs available on
 the host.
 

@@ -56,6 +56,13 @@ for crate in openh264 openh264-sys2 wgpu cpal; do
 done
 run cargo nextest run --locked -p moq-video --no-default-features
 
+# The Vulkan Video shader compiler stays out of default builds.
+defaults=$(tree -p moq-video)
+forbid_crate "$defaults" naga "moq-video defaults"
+if [[ $(uname -s) == Linux ]]; then
+    run cargo nextest run --locked -p moq-video --no-default-features --features vulkan-video -E 'test(/::vulkan::codec::/)'
+fi
+
 if ((all)); then check -p moq-video --no-default-features --features openh264; fi
 software=$(tree -p moq-video --no-default-features --features openh264)
 require_crate "$software" openh264 "moq-video software-only"

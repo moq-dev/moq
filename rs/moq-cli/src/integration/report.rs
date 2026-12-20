@@ -285,21 +285,3 @@ async fn export_health_grades_each_report_against_the_last() {
 	sink.kill().await.unwrap();
 	import.kill().await.unwrap();
 }
-
-/// The CLI bounds discovery too and delivers a single diagnostic even on failure.
-#[tokio::test]
-async fn preflight_without_a_publisher() {
-	let relay = relay().await;
-	let output = kio::clock::timeout(
-		TIMEOUT,
-		moq(&relay, "absent", &["export", "preflight", "--window", "100ms"]).output(),
-	)
-	.await
-	.expect("preflight did not exit")
-	.unwrap();
-	assert!(!output.status.success());
-	let report: serde_json::Value = serde_json::from_slice(&output.stdout)
-		.unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&output.stderr)));
-	assert!(!report["failures"].as_array().unwrap().is_empty());
-	assert_eq!(report["unannounce"], "not_observed");
-}

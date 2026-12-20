@@ -337,26 +337,6 @@ async fn snapshot(
 	}
 }
 
-/// Print the evidence before returning a failed check to the shell.
-pub async fn preflight(
-	origin: moq_net::origin::Consumer,
-	path: String,
-	config: moq_mux::preflight::Config,
-	stop: CancellationToken,
-) -> anyhow::Result<()> {
-	let report = tokio::select! {
-		() = stop.cancelled() => return Ok(()),
-		report = config.discover(origin, moq_net::Path::new(&path)?) => report,
-	};
-	let mut stdout = tokio::io::stdout();
-	let mut line = serde_json::to_vec(&report)?;
-	line.push(b'\n');
-	stdout.write_all(&line).await?;
-	stdout.flush().await?;
-	anyhow::ensure!(report.failures.is_empty(), "media preflight failed");
-	Ok(())
-}
-
 /// `export report`: write the broadcast's media reports to stdout as JSON lines, following the
 /// track its catalog's `stats` section names, until the catalog and that track have both ended.
 pub async fn print_report(

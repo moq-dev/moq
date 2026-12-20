@@ -1,7 +1,7 @@
 use hang::catalog::H264;
 
 use super::*;
-use crate::Rung;
+use crate::{ResolveOptions, Rung};
 use moq_net::bandwidth::Rate;
 use moq_video::Size;
 
@@ -47,7 +47,7 @@ fn resolve_uses_the_ranked_source_and_its_coded_aspect() {
 	portrait.coded_height = Some(1279);
 	catalog.insert("portrait", portrait).unwrap();
 
-	let plan = ladder.resolve(&catalog).unwrap();
+	let plan = ladder.resolve(&catalog, &ResolveOptions::default()).unwrap();
 	assert_eq!(plan.source, "portrait");
 	// The long side rounds to the nearest pixel, then down to even.
 	let outputs: Vec<_> = plan
@@ -59,7 +59,7 @@ fn resolve_uses_the_ranked_source_and_its_coded_aspect() {
 	assert_eq!(ladder.yields(&catalog), [low, high]);
 
 	catalog.renditions.get_mut("portrait").unwrap().enabled = false;
-	let plan = ladder.resolve(&catalog).unwrap();
+	let plan = ladder.resolve(&catalog, &ResolveOptions::default()).unwrap();
 	assert_eq!(plan.source, "off");
 	assert_eq!(plan.rungs[1].size, Size::new(640, 360));
 }
@@ -69,18 +69,19 @@ fn resolve_distinguishes_a_filtered_ladder_from_an_unusable_source() {
 	let rung = Rung::new(1080, Rate::from_bps(4_000_000));
 	let ladder = Ladder::new([rung]).unwrap();
 	let mut catalog = Video::default();
-	assert!(ladder.resolve(&catalog).is_none());
+	let options = ResolveOptions::default();
+	assert!(ladder.resolve(&catalog, &options).is_none());
 	for bitrate in [None, Some(rung.bitrate.as_bps())] {
 		let mut input = video(false);
 		input.bitrate = bitrate;
 		catalog.renditions.insert("video".into(), input);
-		let plan = ladder.resolve(&catalog).unwrap();
+		let plan = ladder.resolve(&catalog, &options).unwrap();
 		assert_eq!(plan.source, "video");
 		assert!(plan.rungs.is_empty());
 		assert!(ladder.yields(&catalog).is_empty());
 	}
 	catalog.renditions.get_mut("video").unwrap().framerate = Some(f64::NAN);
-	assert!(ladder.resolve(&catalog).is_none());
+	assert!(ladder.resolve(&catalog, &options).is_none());
 	assert!(ladder.yields(&catalog).is_empty());
 }
 
@@ -91,7 +92,7 @@ fn deinterlace_changes_the_stream_and_makes_an_equal_size_rung_useful() {
 	let ladder = Ladder::new([rung]).unwrap();
 	let mut catalog = Video::default();
 	catalog.insert("video", video(true)).unwrap();
-	let plan = ladder.resolve(&catalog).unwrap();
+	let plan = ladder.resolve(&catalog, &ResolveOptions::default()).unwrap();
 	assert_eq!(plan.rungs[0].size, Size::new(1920, 1080));
 	assert_eq!(ladder.yields(&catalog), [rung]);
 }
@@ -1223,6 +1224,18 @@ fn an_implicit_ladder_is_never_a_fallback() {
 		.map(|rung| (rung.name.as_str(), rung.fallback))
 		.collect();
 	assert_eq!(shapes, [("video/720p-h265", false), ("video/1080p", true)]);
+
+	let mut catalog = Video::default();
+	catalog.insert("video", input).unwrap();
+	let mut options = ResolveOptions::default();
+	let plan = ladder.resolve(&catalog, &options).unwrap();
+	assert_eq!(plan.rungs.len(), 1);
+	assert_eq!(plan.rungs[0].short_side, 720);
+	options.codec_fallback = true;
+	let plan = ladder.resolve(&catalog, &options).unwrap();
+	assert_eq!(plan.rungs.len(), 2);
+	assert_eq!(plan.rungs[1].short_side, 1080);
+	assert_eq!(plan.rungs[1].codec, moq_video::encode::Codec::H264);
 }
 
 /// Two rungs alike but for their codec are different renditions: neither carries the other's
