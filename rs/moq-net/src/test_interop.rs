@@ -6,14 +6,26 @@ use crate::{ietf, lite};
 
 // Runs `test/interop/<script>.ts` with a JSON argument, returning its stdout.
 pub(crate) fn bun(script: &str, input: serde_json::Value) -> Vec<u8> {
-	let output = std::process::Command::new("bun")
+	bun_with_bytes(script, input, &[])
+}
+
+// Group streams can exceed the OS argument limit. Pass them unchanged over stdin.
+pub(crate) fn bun_with_bytes(script: &str, input: serde_json::Value, bytes: &[u8]) -> Vec<u8> {
+	use std::io::Write;
+	use std::process::Stdio;
+	let mut child = std::process::Command::new("bun")
 		.arg(
 			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
 				.join(format!("../../test/interop/{script}.ts")),
 		)
 		.arg(input.to_string())
-		.output()
+		.stdin(Stdio::piped())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped())
+		.spawn()
 		.expect("Bun must be installed for the interop tests");
+	child.stdin.take().unwrap().write_all(bytes).unwrap();
+	let output = child.wait_with_output().unwrap();
 	assert!(
 		output.status.success(),
 		"{script} failed: {}",

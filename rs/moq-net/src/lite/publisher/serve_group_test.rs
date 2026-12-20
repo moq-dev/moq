@@ -8126,3 +8126,37 @@ async fn lite07_a_placed_join_reranks_a_group_waiting_for_credit() {
 	);
 	drop(newer);
 }
+
+/// A JS reader loses a Rust Group Stream during its first frame, then finishes on a route or flight.
+#[kio::test]
+#[ignore = "requires Bun; run by just test interop"]
+async fn lite07_frame_resume_interop() {
+	let log = Log::default();
+	let subscription = lite07_subscription(SinkSession::new(log.clone()));
+	let track = track::Producer::new(
+		Arc::new(broadcast::Info::default()),
+		"test",
+		crate::track::Info::timed(),
+	);
+	let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+	let payload = crate::frame::pattern(0, crate::frame::SEGMENT + 17);
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), payload.clone()))
+		.unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"tail".as_slice()))
+		.unwrap();
+	group.finish_at(2).unwrap();
+	let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+	subscription
+		.serve_group(0, 0, handle, track.consume().peek_group(0).unwrap())
+		.await
+		.unwrap();
+	let (bytes, fin) = first_stream(&log);
+	assert!(fin);
+	let read = crate::test_interop::bun_with_bytes("frame-resume", serde_json::json!(payload.len()), &bytes);
+	assert_eq!(read.len(), payload.len() * 2);
+	for frame in read.chunks_exact(payload.len()) {
+		assert!(frame == payload);
+	}
+}

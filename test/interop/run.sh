@@ -68,6 +68,7 @@ if [[ "$wire" -eq 1 ]]; then
             ietf_range_updates_interop \
             tracks_interop \
             meta_interop \
+            frame_resume_interop \
             varint_interop \
             --run-ignored all
     )

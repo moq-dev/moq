@@ -451,3 +451,58 @@ test.each([1, 2, 3, 4, 5, 6])("flights: every rider reads the whole group in ord
 	track.close();
 	await serving;
 });
+
+test.each([true, false])("flights: reclaim during an open frame (stream %p)", async (stream) => {
+	const clock = new Manual();
+	const installed = clock.install();
+	try {
+		const { track, group } = live({}, 1);
+		const requests = track.requests();
+		const reader = history(track);
+		const held = defined(await reader.recvGroup());
+		expect(await readIndex(held)).toBe(0);
+		const timestamp = Timestamp.unscaled(0n);
+		const open = group.createFrame({ size: 4, timestamp });
+		open.write(new Uint8Array([1, 2]));
+		const frame = stream ? defined(await held.nextFrame()) : undefined;
+		if (frame) expect(await frame.readChunk()).toEqual(new Uint8Array([1, 2]));
+		const read = frame ? frame.readChunk() : held.readFrame().then((f) => f?.payload);
+		track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(1n) });
+		clock.jump(DEFAULT_EXPIRY.saturatingAdd(Duration.millis(200)));
+		track.appendGroup({ payload: numbered(0), timestamp: Timestamp.unscaled(2n) });
+		const fill = await nextFill(requests);
+		expect(fill.frameStart(0n)).toBe(1);
+		const flight = defined(fill.accept(0n));
+		fill.close();
+		const payload = new Uint8Array([1, 2, 3, 4]);
+		flight.writeFrame({ payload, timestamp });
+		write(flight, 2);
+		flight.finish();
+		expect(await read).toEqual(stream ? payload.subarray(2) : payload);
+		expect(await readIndex(held)).toBe(2);
+		expect(await held.readFrame()).toBeUndefined();
+		reader.close();
+		requests.close();
+		track.close();
+	} finally {
+		installed.close();
+	}
+});
+
+test("a reader without a fill handler loses only the frame it fell behind in", async () => {
+	const { track, group } = live({}, 1);
+	const sub = history(track);
+	const reader = defined(await sub.recvGroup());
+	await reader.readFrame();
+	const open = group.createFrame({ size: FRAMES * MIB, timestamp: Timestamp.unscaled(0n) });
+	const frame = defined(await reader.nextFrame());
+	for (let i = 0; i < FRAMES; i++) open.write(numbered(i));
+	await expect(frame.readChunk()).rejects.toMatchObject({ code: StreamCode.Evicted });
+	open.finish();
+	write(group, 2);
+	expect(number(defined(await reader.readFrame()).payload)).toBe(2);
+	group.finish();
+	reader.close();
+	sub.close();
+	track.close();
+});

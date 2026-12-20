@@ -772,6 +772,8 @@ export type RecoverCause = { kind: "failed"; error: Error } | { kind: "stalled" 
  * `resume::Recover`.
  */
 export interface GroupRecover {
+	/** Local eviction can still use the current route's flights. */
+	servesCopy?(): boolean;
 	/** Release the route held by this group when its consumer closes. */
 	close?(): void;
 	/**
@@ -818,6 +820,8 @@ export interface Flights {
 
 /** A candidate copy of a group, committed only once the read can use it. */
 export interface Replacement {
+	/** Another route took over while this copy was still waiting for its frame header. */
+	superseded?(): boolean;
 	readonly group: GroupConsumer;
 	/** The drift policy of the copy it came from. */
 	readonly expiry: Expiry;

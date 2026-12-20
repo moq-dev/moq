@@ -3553,7 +3553,9 @@ export class Producer {
 		if ((sink.timeline.at(-1)?.start ?? -1n) >= dst.start) lose(sink, dst.start);
 		sortedInsert(sink.timeline, dst);
 		sink.arrived++;
-		void dst.readable().then(() => {
+		// Observe the first header without starting a payload read that could board a flight.
+		const started = hooks.groupStarted(dst) ? Promise.resolve() : hooks.readerChanged(dst);
+		void started.then(() => {
 			// Starting, or ending empty, below the newest moves the reach of the keys below it.
 			if ((sink.timeline.at(-1)?.start ?? -1n) > dst.start) lose(sink, dst.start);
 			sink.timelineChanged.update((revision) => revision + 1);

@@ -25,8 +25,10 @@
  *
  * A group carries on across the switch through its {@link Recover}: once its copy stalls while a
  * newer route serves, it continues from the serving route's copy of the same group at the same
- * frame, found in that copy's cache or fetched from it. Once its copy fails, any other copy still
- * holding the group continues it first, since a group's name fixes its content.
+ * frame, found in that copy's cache or fetched from it. An open frame asks from its own
+ * index, since the group cursor has already advanced and only the reader knows the byte offset.
+ * Once its copy fails, any other copy still holding the group continues it first, since a
+ * group's name fixes its content.
  *
  * A group is handed out once however many copies deliver it: the reader skips any key its
  * subscriber already handed out, the same record that keeps a direct reader from taking a
@@ -3793,6 +3795,16 @@ class Recover implements GroupRecover {
 		return this.#reader.route.changed;
 	}
 
+	servesCopy(): boolean {
+		const route = this.#reader.route;
+		return (
+			!!this.#copy &&
+			!copyFailed(this.#copy) &&
+			!route.refusal &&
+			(route.generation === this.#generation || route.concluded)
+		);
+	}
+
 	wants(cause: RecoverCause): boolean {
 		const copy = this.#copy;
 		if (!copy) return false;
@@ -4020,7 +4032,9 @@ class Recover implements GroupRecover {
 		// Capture the route generation at selection time: `Reader.sync` may rewrite
 		// `copy.generation` in place on a switch-back before `adopt` runs.
 		const generation = copy.generation;
+		const selected = this.#reader.route.generation;
 		return {
+			superseded: () => this.#reader.route.generation !== selected,
 			group,
 			expiry: hooks.staleAt(copy.sub, this.key, undefined, this.#reader.within),
 			adopt: () => {
@@ -5241,6 +5255,7 @@ export class Front {
 				// The fetch's hold on its route passes to the group on adoption, or goes with the discard.
 				return {
 					group: next.group,
+					superseded: () => this.#source !== next.source,
 					expiry: expiry(next.group),
 					adopt: () => {
 						current.release();
