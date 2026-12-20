@@ -2787,31 +2787,26 @@ test.each([
 		await answerTrackInfo(streams[0], version, 1000);
 		await (await opened(1)).reading;
 
-		// Each frame 0 at its group's start, the higher group's first.
-		for (const [key, delta] of [
-			[2000n, undefined],
-			[1000n, end],
-		] as const) {
-			const stream = handStream(version);
-			stream.write(await liteFrame(new Uint8Array([1])));
-			if (delta !== undefined) {
-				stream.write(
-					await Writer.collect(version, async (w) => {
-						await w.u53(0);
-						await w.u62(delta);
-					}),
-				);
-			}
-			stream.finish();
-			await subscriber.runGroup(new Group({ subscribe: 0n, key }), stream.reader);
-		}
-		const groups = new Map<bigint, Awaited<ReturnType<typeof track.recvGroup>>>();
-		for (let i = 0; i < 2; i++) {
-			const group = await track.recvGroup();
-			if (group) groups.set(group.start, group);
-		}
-		const lower = groups.get(1000n);
+		const higher = handStream(version);
+		higher.write(await liteFrame(new Uint8Array([1])));
+		higher.finish();
+		await subscriber.runGroup(new Group({ subscribe: 0n, key: 2000n }), higher.reader);
+		expect((await track.recvGroup())?.start).toBe(2000n);
+
+		// Take the lower group before its invalid end would withhold it.
+		const stream = handStream(version);
+		stream.write(await liteFrame(new Uint8Array([1])));
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 1000n }), stream.reader);
+		const lower = await track.recvGroup();
 		expect((await lower?.readFrame())?.timestamp?.value).toBe(1000);
+		stream.write(
+			await Writer.collect(version, async (w) => {
+				await w.u53(0);
+				await w.u62(end);
+			}),
+		);
+		stream.finish();
+		await running;
 		if (taken) expect(lower?.end).toBe(2000n);
 		else expect(await lower?.closed).toBeInstanceOf(TimestampMismatch);
 	} finally {

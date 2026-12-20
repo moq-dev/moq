@@ -2291,8 +2291,8 @@ export class Subscriber {
 				if (producer) hooks.abortGroup(producer, e);
 				hooks.abortTrack(track, e);
 			} else {
-				// A stream that fails before its first object still names a group, which the
-				// reader sees fail rather than silently go missing.
+				// Even before its first object, the stream names a failed live slot that
+				// a front may be able to recover from another route.
 				try {
 					hooks.abortGroup(open(), e);
 				} catch {

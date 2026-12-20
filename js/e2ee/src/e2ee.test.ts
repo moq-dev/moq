@@ -826,11 +826,8 @@ test("aborting a group rejects its pending writes", async () => {
 	const next = await p.producer.appendGroup({ timestamp: ms(4), payload: text("next") });
 	next.finish();
 	const received = await recvGroup(p.consumer);
-	expect(received.start).toBe(1n);
-	expect(await readText(received)).toBe("zero");
-	// A reader sees the net group's retryable abort.
-	expect(await received.readFrame().catch((err) => err)).toMatchObject({ code: StreamCode.Cancel });
-	expect(await readText(await recvGroup(p.consumer))).toBe("next");
+	expect(received.start).toBe(4n);
+	expect(await readText(received)).toBe("next");
 });
 
 test("closing an unfinished track rejects pending writes on it and its groups", async () => {

@@ -1086,10 +1086,10 @@ export class Producer {
 	}
 
 	/**
-	 * Gives the group up for now. Readers can drain buffered frames before they end with
-	 * `StreamCode.Cancel`. The track releases the group so a reader can request it again. A declared
-	 * end above it settles cleanly only once the group is recreated whole, skipped, or dropped. A no-op
-	 * once the group finished, aborted, or skipped. Mirrors the Rust `group::Producer::abort`.
+	 * Gives the group up for now. The track withholds it from readers that haven't taken it yet.
+	 * Readers already holding it can drain buffered frames before they end with `StreamCode.Cancel`.
+	 * A declared end above it settles cleanly only once the group is recreated whole, skipped, or
+	 * dropped. A no-op once the group finished, aborted, or skipped. Mirrors Rust's `group::Producer::abort`.
 	 */
 	abort(): void {
 		this.#end(new StreamError(StreamCode.Cancel, { message: "group aborted" }));

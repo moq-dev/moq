@@ -349,8 +349,8 @@ test("an ordered owed hole wakes when its ledger gap folds", async () => {
 		expect(resolved).toBe(false);
 		await clock.advanceTo(50);
 		expect(resolved).toBe(true);
-		expect((await pending)?.start).toBe(2n);
-		expect(drainOrdered(reader)).toEqual([3n]);
+		expect((await pending)?.start).toBe(3n);
+		expect(drainOrdered(reader)).toEqual([]);
 	} finally {
 		reader.close();
 		producer.finish();
@@ -3904,7 +3904,7 @@ test("a lowered range re-offers the unread cached groups", () => {
 	track.close();
 });
 
-test("a lowered range re-offers a cached cut with its error", async () => {
+test("a lowered range withholds a cached cut until recreated", () => {
 	const producer = hooks.pendingTrack("test");
 	const track = producer.subscribe({ ranges: [{}] }).withRange({ start: { included: 1n } });
 	const cut = hooks.createEmpty(producer, 0n);
@@ -3914,9 +3914,9 @@ test("a lowered range re-offers a cached cut with its error", async () => {
 	expect(track.tryRecvGroup()?.start).toBe(1n);
 
 	track.withRange({});
-	const group = track.tryRecvGroup();
-	expect(group?.start).toBe(0n);
-	await expect(group?.readFrame().then(frameText)).rejects.toBe(error);
+	expect(track.tryRecvGroup()).toBeUndefined();
+	hooks.createEmpty(producer, 0n).finish();
+	expect(track.tryRecvGroup()?.start).toBe(0n);
 	track.close();
 	producer.finish();
 	producer.close();
@@ -4628,6 +4628,28 @@ test("a scale-less single-frame write lands at its key", () => {
 	expect(() => hooks.createEmpty(producer, 4n)).toThrow(Skipped);
 });
 
+test.each([StreamCode.Cancel, StreamCode.DeliveryTimeout])(
+	"recvGroup withholds a live group aborted before the read (%p)",
+	async (code) => {
+		const producer = new TrackProducer("video", { maxAge: null });
+		const reader = producer.subscribe({ ranges: [{ start: 0n, order: "ascending" }] });
+		const held = reader.fork();
+		const group = hooks.createEmpty(producer, 0n);
+		group.writeFrame(textFrame("prefix", Timestamp.unscaled(0n)));
+		const taken = await held.recvGroup();
+		if (code === StreamCode.Cancel) group.abort();
+		else hooks.abortGroup(group, new StreamError(code));
+		const next = reader.recvGroup();
+		hooks.createEmpty(producer, 1n).finish();
+		expect((await next)?.start).toBe(1n);
+		expect(await taken?.readFrame().then(frameText)).toBe("prefix");
+		await expect(taken?.readFrame()).rejects.toMatchObject({ code });
+		reader.close();
+		held.close();
+		producer.close();
+	},
+);
+
 test("an explicit drop survives outside the group cache, an aborted group records none", async () => {
 	const producer = new TrackProducer("video", {});
 	const reader = producer.subscribe({ ranges: [{}] });
@@ -4637,14 +4659,14 @@ test("an explicit drop survives outside the group cache, an aborted group record
 	const group = hooks.createEmpty(producer, 4n);
 	group.abort();
 	await settle();
-	// The reader sees its copy fail, but the track holds no verdict on the key.
+	// The reader reports its own miss for group 4. Only group 3 has a track verdict.
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({
 		kind: "drop",
 		start: 4n,
 		end: 5n,
 		reason: "drop",
-		failed: true,
 	});
+	expect(hooks.holeEnd(reader, 4n, true)).toBeUndefined();
 
 	reader.close();
 	producer.finish();
