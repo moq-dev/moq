@@ -1217,10 +1217,29 @@ test("the catalog bitrate only rises", async () => {
 	expect(encoder.out.catalog.peek()?.bitrate as number | undefined).toBe(96_000);
 });
 
+test("a short encoder stall keeps every admitted Opus frame contiguous", async () => {
+	using _webcodecs = installFakeWebCodecs();
+	using _clock = manualAt(0);
+	using env = await setup();
+	const codec = FakeAudioEncoder.instances[0];
+	FakeAudioEncoder.LAG = Infinity;
+	for (let i = 0; i < 12; i++) {
+		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
+	}
+	await env.feed.drain();
+
+	expect(codec.outstanding).toBe(12);
+	expect(env.written).toEqual([]);
+
+	await codec.flush();
+	expect(env.written.map(([timestamp]) => timestamp)).toEqual(Array.from({ length: 12 }, (_, i) => i * 20_000));
+});
+
 test("a stalled live encoder bounds outstanding work and resumes after one precise break", async () => {
 	using _webcodecs = installFakeWebCodecs();
 	using _clock = manualAt(0);
 	using env = await setup();
+	using warn = spyOn(console, "warn").mockImplementation(() => {});
 	const codec = FakeAudioEncoder.instances[0];
 	FakeAudioEncoder.LAG = Infinity;
 	for (let i = 0; i < 200; i++) {
@@ -1228,7 +1247,8 @@ test("a stalled live encoder bounds outstanding work and resumes after one preci
 	}
 	await env.feed.drain();
 	const held = codec.outstanding;
-	expect(held).toBeLessThanOrEqual(8);
+	expect(held).toBeLessThanOrEqual(32);
+	expect(warn).toHaveBeenCalledWith("moq-publish: audio encoder overloaded, dropping captured frames", { limit: 32 });
 	expect(env.written).toEqual([]);
 
 	await codec.flush();
@@ -1287,9 +1307,17 @@ test("live callbacks released in late batches do not become permanent catalog de
 		sibling.write(i * 20_000 + (i >= 400 ? 100_000 : 0), order, true);
 		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
 		await env.feed.drain();
-		if (i >= 200 && i < 400 && i % 25 === 24) codec.release(25);
+		if (i >= 200 && i < 400 && i % 25 === 24) codec.release(codec.outstanding);
 	}
-	expect(env.written.at(-1)).toEqual([9_380_000, 1]);
+	// Continue long enough after the held callback batches drain for the estimator to gather a
+	// complete steady-state window again.
+	for (let i = 470; i < 520; i++) {
+		clock.set(i * 20);
+		sibling.write(i * 20_000 + 100_000, order, true);
+		await env.feed.push({ timestamp: Duration.millis(i * 20), channels: [new Float32Array(960)] });
+		await env.feed.drain();
+	}
+	expect(env.written.at(-1)).toEqual([10_380_000, 1]);
 	expect(env.encoder.out.catalog.peek()).toMatchObject({ delay: 100 });
 });
 
