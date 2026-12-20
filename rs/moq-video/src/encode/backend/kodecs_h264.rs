@@ -18,6 +18,47 @@ pub(crate) struct KodecsH264 {
 	applied: Applied,
 }
 
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::frame::{I420, Surface};
+
+	fn config() -> Config {
+		Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+	}
+
+	fn frame(index: u64) -> Frame {
+		let size = crate::Size::new(320, 240);
+		let image = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
+		Frame::new(
+			moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+			Surface::I420(image),
+		)
+	}
+
+	#[test]
+	fn bitrate_drop_and_recovery_keep_the_encoder_and_gop() {
+		let mut encoder = KodecsH264::open(&config()).unwrap();
+		let encode = |encoder: &mut dyn Backend, frame: &Frame, cut| {
+			encoder.encode(frame, cut).unwrap();
+			encoder.receive_all().unwrap()
+		};
+		let first = encode(encoder.as_mut(), &frame(0), true);
+		assert_eq!(first.len(), 1);
+		assert!(first[0].keyframe);
+
+		encoder.set_bitrate(config().resolved_bitrate().as_bps() / 4).unwrap();
+		let lowered = encode(encoder.as_mut(), &frame(1), false);
+		assert_eq!(lowered.len(), 1);
+		assert!(!lowered[0].keyframe);
+
+		encoder.set_bitrate(config().resolved_bitrate().as_bps()).unwrap();
+		let recovered = encode(encoder.as_mut(), &frame(2), false);
+		assert_eq!(recovered.len(), 1);
+		assert!(!recovered[0].keyframe);
+	}
+}
+
 impl KodecsH264 {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 		if config.codec != super::super::encoder::Codec::H264 {

@@ -53,14 +53,18 @@ impl KodecsH264 {
 				.unwrap_or(fallback);
 			let planes = [picture.plane(0), picture.plane(1), picture.plane(2)];
 			let size = Size::new(planes[0].width as u32, planes[0].height as u32);
-			let image = I420::from_planes(
-				planes[0].data,
-				planes[1].data,
-				planes[2].data,
-				planes[0].stride,
-				planes[1].stride,
-				size,
-			)?;
+			let packed = |plane: kodecs_h264::PlaneRef<'_>| {
+				let mut packed = Vec::with_capacity(plane.width * plane.height);
+				for row in 0..plane.height {
+					let start = row * plane.stride;
+					packed.extend_from_slice(&plane.data[start..start + plane.width]);
+				}
+				packed
+			};
+			let mut data = packed(planes[0]);
+			data.extend(packed(planes[1]));
+			data.extend(packed(planes[2]));
+			let image = I420::new(size, data)?;
 			self.ready.push_back(Frame::new(timestamp, Surface::I420(image)));
 			if let Some(index) = self.pending.iter().position(|(tag, _)| *tag == picture_tag) {
 				self.pending.remove(index);

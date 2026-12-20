@@ -683,6 +683,14 @@ mod tests {
 		.expect("openh264 encoder")
 	}
 
+	fn kodecs_h264_encoder(size: crate::Size) -> Encoder {
+		Encoder::new(&EncodeConfig {
+			backend: EncodeBackend::Named("kodecs-h264".into()),
+			..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
+		})
+		.expect("kodecs-h264 encoder")
+	}
+
 	/// The size the gray test stream is encoded at.
 	fn gray_size() -> crate::Size {
 		crate::Size::new(320, 240)
@@ -694,6 +702,16 @@ mod tests {
 		let decoder =
 			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
+	}
+
+	#[test]
+	fn kodecs_h264_round_trip() {
+		let decoder = backend::open(
+			&Codec::H264.into(),
+			&decode_config(super::Backend::Named("kodecs-h264".into())),
+		)
+		.expect("kodecs-h264 decoder");
+		round_trip(kodecs_h264_encoder(gray_size()), decoder, "kodecs-h264");
 	}
 
 	/// A description-less avc1 track from WebCodecs carries Annex-B payloads with

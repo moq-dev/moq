@@ -1,8 +1,3 @@
-#![cfg_attr(
-	not(feature = "openh264"),
-	allow(dead_code, reason = "only the `openh264` feature uses it")
-)]
-
 //! H.264 conformance decode: bitstreams nothing in this crate produced.
 //!
 //! Every other decode test here encodes its own input first, so an encoder and a
@@ -142,6 +137,7 @@ const VECTORS: &[&Vector] = &[&IDR_BLUE, &SEQ_PATTERN, &MAIN_YELLOW, &NON_SQUARE
 /// one is actually usable is settled at runtime by [`decoders`].
 const CANDIDATES: &[&str] = &[
 	"openh264",
+	"kodecs-h264",
 	#[cfg(apple)]
 	"videotoolbox",
 	#[cfg(target_os = "windows")]
@@ -170,7 +166,12 @@ fn open(name: &str) -> Result<Box<dyn Backend>, crate::Error> {
 /// per backend from quietly self-skipping altogether.
 fn decoders() -> Vec<&'static str> {
 	let open: Vec<&'static str> = CANDIDATES.iter().copied().filter(|name| open(name).is_ok()).collect();
-	assert!(open.contains(&"openh264"), "the software H.264 decoder would not open");
+	assert!(
+		open.contains(&"kodecs-h264"),
+		"the software H.264 decoder would not open"
+	);
+	#[cfg(feature = "openh264")]
+	assert!(open.contains(&"openh264"), "the OpenH264 decoder would not open");
 	open
 }
 
@@ -395,7 +396,6 @@ fn check_pictures(name: &str, vector: &Vector) {
 /// Intra-only decode: two IDR pictures, each with its own parameter sets, and a
 /// saturated color that fixes both chroma planes.
 #[test]
-#[cfg(feature = "openh264")]
 fn idr_only_baseline() {
 	check(&IDR_BLUE);
 }
@@ -404,7 +404,6 @@ fn idr_only_baseline() {
 /// moving the content, so a decoder that stops applying residuals after the
 /// keyframe diverges from the reference.
 #[test]
-#[cfg(feature = "openh264")]
 fn multi_frame_baseline() {
 	check(&SEQ_PATTERN);
 }
@@ -412,7 +411,6 @@ fn multi_frame_baseline() {
 /// Main profile, which is CABAC rather than the Baseline fixtures' CAVLC: a
 /// different entropy decoder reaching the same pixels.
 #[test]
-#[cfg(feature = "openh264")]
 fn main_profile_cabac() {
 	check(&MAIN_YELLOW);
 }
@@ -421,7 +419,6 @@ fn main_profile_cabac() {
 /// A decoder that hands back the coded size, or crops from the wrong edge, fails
 /// on the size or on the pixels.
 #[test]
-#[cfg(feature = "openh264")]
 fn non_square_cropped() {
 	check(&NON_SQUARE);
 }
@@ -435,7 +432,6 @@ fn non_square_cropped() {
 /// Self-skips on a host with one usable decoder, which is every CI runner today
 /// and any box without a GPU.
 #[test]
-#[cfg(feature = "openh264")]
 fn backends_agree() {
 	let backends = decoders();
 	if backends.len() < 2 {
@@ -507,7 +503,6 @@ pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
 /// Every backend returns the pictures of a stream with B-frames in presentation
 /// order, which is what [`Decoder`](super::Decoder) and its callers rely on.
 #[test]
-#[cfg(feature = "openh264")]
 fn b_frames_come_out_in_presentation_order() {
 	for name in decoders() {
 		let mut decoder = open(name).unwrap_or_else(|e| panic!("open {name}: {e}"));
@@ -520,7 +515,6 @@ fn b_frames_come_out_in_presentation_order() {
 /// microseconds has to give back the instant it was handed, not a truncation of
 /// it, or a frame on a 90 kHz or nanosecond track lands below its group's start.
 #[test]
-#[cfg(feature = "openh264")]
 fn timestamps_keep_their_scale() {
 	for name in decoders() {
 		check_timestamps(name);
