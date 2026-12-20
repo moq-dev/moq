@@ -318,19 +318,19 @@ const HARDWARE: &[Candidate] = &[
 ];
 
 const SOFTWARE: &[Candidate] = &[
-	Candidate {
-		name: kodecs_h264::NAME,
-		supports: |c| matches!(c, Codec::H264),
-		configured: |stream| kodecs_h264::KodecsH264::configuration(stream).is_ok(),
-		open: kodecs_h264::KodecsH264::open,
-		drives: Drives::Own,
-	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,
 		supports: |c| matches!(c, Codec::H264),
 		configured: |stream| openh264::Openh264::configuration(stream).is_ok(),
 		open: openh264::Openh264::open,
+		drives: Drives::Own,
+	},
+	Candidate {
+		name: kodecs_h264::NAME,
+		supports: |c| matches!(c, Codec::H264),
+		configured: |stream| kodecs_h264::KodecsH264::configuration(stream).is_ok(),
+		open: kodecs_h264::KodecsH264::open,
 		drives: Drives::Own,
 	},
 	#[cfg(feature = "vpx")]

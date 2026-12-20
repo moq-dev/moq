@@ -24,6 +24,13 @@ impl KodecsH264 {
 		if stream.codec != Codec::H264 || stream.interlaced {
 			return Err(Error::UnsupportedCodec(format!("{NAME} requires progressive H.264")));
 		}
+		if let Some(profile) = stream.h264_profile
+			&& !matches!(profile, 66 | 77 | 88 | 100)
+		{
+			return Err(Error::UnsupportedCodec(format!(
+				"{NAME} supports 8-bit 4:2:0 H.264 through High profile"
+			)));
+		}
 		Ok(())
 	}
 	pub(crate) fn open(stream: &Stream, _config: &Config) -> Result<Box<dyn Backend>, Error> {
@@ -46,24 +53,15 @@ impl KodecsH264 {
 				.unwrap_or(fallback);
 			let planes = [picture.plane(0), picture.plane(1), picture.plane(2)];
 			let size = Size::new(planes[0].width as u32, planes[0].height as u32);
-			let mut data = vec![0u8; I420::len(size)?];
-			for (index, plane) in planes.iter().enumerate() {
-				let shift = usize::from(index > 0);
-				let width = size.width as usize >> shift;
-				let height = size.height as usize >> shift;
-				let offset = if index == 0 {
-					0
-				} else {
-					size.width as usize * size.height as usize * if index == 1 { 5 } else { 6 } / 4
-				};
-				for row in 0..height {
-					let dst = offset + row * width;
-					let src = row * plane.stride;
-					data[dst..dst + width].copy_from_slice(&plane.data[src..src + width]);
-				}
-			}
-			self.ready
-				.push_back(Frame::new(timestamp, Surface::I420(I420::new(size, data)?)));
+			let image = I420::from_planes(
+				planes[0].data,
+				planes[1].data,
+				planes[2].data,
+				planes[0].stride,
+				planes[1].stride,
+				size,
+			)?;
+			self.ready.push_back(Frame::new(timestamp, Surface::I420(image)));
 			if let Some(index) = self.pending.iter().position(|(tag, _)| *tag == picture_tag) {
 				self.pending.remove(index);
 			}
@@ -77,8 +75,11 @@ impl Backend for KodecsH264 {
 		let tag = self.tag;
 		self.tag = self.tag.wrapping_add(1);
 		self.pending.push_back((tag, timestamp));
+		if self.pending.len() > 32 {
+			self.pending.pop_front();
+		}
 		let mut input = access_unit.as_ref();
-		while let Some(nal) = kodecs_h264::split_annex_b(&mut input, 1 << 20)
+		while let Some(nal) = kodecs_h264::split_annex_b(&mut input, usize::MAX)
 			.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 split: {e}")))?
 		{
 			self.decoder
@@ -95,6 +96,7 @@ impl Backend for KodecsH264 {
 		self.decoder
 			.flush()
 			.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 flush: {e}")))?;
+		self.pending.clear();
 		let fallback = self
 			.pending
 			.back()

@@ -23,6 +23,12 @@ impl KodecsH264 {
 		if config.codec != super::super::encoder::Codec::H264 {
 			return Err(Error::UnsupportedCodec("kodecs-h264 only supports H.264".into()));
 		}
+		config.qp.validate()?;
+		if config.qp.min.is_some() || config.qp.max.is_some() {
+			return Err(Error::UnsupportedConfig(
+				"kodecs-h264 does not support explicit QP bounds".into(),
+			));
+		}
 		let rate = NonZeroU32::new(config.resolved_bitrate().as_bps().min(u32::MAX as u64) as u32)
 			.ok_or_else(|| Error::UnsupportedConfig("H.264 bitrate must be non-zero".into()))?;
 		let fps = (config.framerate.numerator(), config.framerate.denominator());
@@ -36,7 +42,8 @@ impl KodecsH264 {
 		Ok(Box::new(Self {
 			encoder,
 			ready: VecDeque::new(),
-			applied: Applied::new(preset, "Constrained Baseline, variable bitrate"),
+			applied: Applied::new(preset, "Constrained Baseline, variable bitrate")
+				.with_frame_drops(config.frame_drops),
 		}))
 	}
 }

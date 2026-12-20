@@ -332,20 +332,20 @@ const HARDWARE: &[Candidate] = &[
 /// H.265 is hardware-only. A slice so a build can omit it entirely and future
 /// software codecs can slot in.
 const SOFTWARE: &[Candidate] = &[
-	Candidate {
-		name: kodecs_h264::NAME,
-		codecs: &[Codec::H264],
-		open: kodecs_h264::KodecsH264::open,
-		cuts: true,
-		drives: Drives::Own,
-		#[cfg(target_os = "linux")]
-		vulkan: false,
-	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,
 		codecs: &[Codec::H264],
 		open: openh264::Openh264::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	Candidate {
+		name: kodecs_h264::NAME,
+		codecs: &[Codec::H264],
+		open: kodecs_h264::KodecsH264::open,
 		cuts: true,
 		drives: Drives::Own,
 		#[cfg(target_os = "linux")]
