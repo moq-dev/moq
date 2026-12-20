@@ -309,7 +309,7 @@ impl Invocation {
 				_ => continue,
 			};
 			endpoint
-				.resolve_passphrase()
+				.resolve_encryption()
 				.map_err(|err| ParseError::new(ParseErrorKind::ValueValidation, format!("error: {err}\n")))?;
 		}
 

@@ -23,10 +23,6 @@ Public API: additive listener enforcement on `Encryption` and `moq-cli --listen 
 
 - moq-dev/kodecs: [moq-dev/kodecs#359](https://github.com/moq-dev/kodecs/issues/359) lands and publishes a `kodecs-srt` release enforcing a listener minimum AES key length during the handshake.
 
-## Required
-
-- [Caller-selectable AES-128/192/256 key length](/quest/0.22.x/srt-encryption-key-size/caller-key-size.md) - introduces `Encryption`, `KeySize`, and `--pbkeylen` / `MOQ_SRT_PBKEYLEN`
-
 ## Closes
 
 - [#12395](https://github.com/moq-dev/moq/issues/12395)

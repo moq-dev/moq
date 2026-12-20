@@ -1361,6 +1361,81 @@ async fn an_encrypted_caller_is_refused_and_the_listener_keeps_serving() {
 	caller.expect("a plaintext caller connects");
 }
 
+/// Listener handshakes and accepts reject non-default AES key sizes until minimum key-length
+/// enforcement lands, rather than silently admitting weaker callers.
+#[tokio::test]
+async fn listener_rejects_non_default_key_sizes() {
+	let mut server = loopback().await;
+	let addr = server.local_addr();
+	let (origin, _driver) = origin::Producer::new(origin::Config::default());
+	let consumer = origin.consume();
+
+	for key_size in [crate::KeySize::Aes192, crate::KeySize::Aes256] {
+		let mut encryption = Encryption::new(PASSPHRASE.parse().unwrap());
+		encryption.key_size = key_size;
+
+		// Publish::handshake_encryption
+		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
+		caller.encryption.direction = MediaDirection::Send;
+		let (accepted, _) = tokio::join!(
+			async {
+				let Some(Request::Publish(publish)) = server.accept().await else {
+					panic!("expected publish");
+				};
+				publish.handshake_encryption(Some(&encryption)).await
+			},
+			crate::srt::call(addr, Some("#!::r=live,m=publish".parse().unwrap()), caller),
+		);
+		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
+
+		// Play::handshake_encryption
+		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
+		caller.encryption.direction = MediaDirection::Receive;
+		let (accepted, _) = tokio::join!(
+			async {
+				let Some(Request::Play(play)) = server.accept().await else {
+					panic!("expected play");
+				};
+				play.handshake_encryption(Some(&encryption)).await
+			},
+			crate::srt::call(addr, Some("#!::r=live,m=request".parse().unwrap()), caller),
+		);
+		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
+
+		// Publish::accept
+		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
+		caller.encryption.direction = MediaDirection::Send;
+		let (accepted, _) = tokio::join!(
+			async {
+				let Some(Request::Publish(publish)) = server.accept().await else {
+					panic!("expected publish");
+				};
+				let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+				import.encryption = Some(encryption.clone());
+				publish.accept(import).await
+			},
+			crate::srt::call(addr, Some("#!::r=live,m=publish".parse().unwrap()), caller),
+		);
+		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
+
+		// Play::accept
+		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
+		caller.encryption.direction = MediaDirection::Receive;
+		let (accepted, _) = tokio::join!(
+			async {
+				let Some(Request::Play(play)) = server.accept().await else {
+					panic!("expected play");
+				};
+				let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
+				export.encryption = Some(encryption.clone());
+				play.accept(export).await
+			},
+			crate::srt::call(addr, Some("#!::r=live,m=request".parse().unwrap()), caller),
+		);
+		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
+	}
+}
+
 /// A caller asking for a feature the listener lacks, in a handshake extension srt-protocol
 /// panicked parsing, is refused with libsrt's reason before access control, and the listener
 /// keeps serving the next caller.

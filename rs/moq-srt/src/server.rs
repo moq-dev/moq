@@ -339,8 +339,10 @@ impl Pending {
 	/// that carries media `direction` from here. kodecs-srt refuses a caller whose encryption does
 	/// not match with libsrt's reason, and this fails with [`Error::Refused`](crate::Error::Refused) naming it.
 	async fn accept(self, encryption: Option<&Encryption>, direction: MediaDirection) -> Result<Connection> {
-		if encryption.is_some_and(|encryption| encryption.key_size != KeySize::Aes128) {
-			return Err(crate::Error::UnsupportedKeySize(encryption.unwrap().key_size));
+		if let Some(encryption) = encryption
+			&& encryption.key_size != KeySize::Aes128
+		{
+			return Err(crate::Error::UnsupportedKeySize(encryption.key_size));
 		}
 		let keys = encryption.map(|encryption| encryption.key_settings(direction));
 		let reason = match self.request.accept(keys).await? {

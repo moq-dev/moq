@@ -77,12 +77,14 @@ accept loop can pick it from the stream id before the handshake completes. A
 caller with the wrong passphrase, or with none, is refused during the handshake,
 and so is an encrypted caller accepted without one, each with libsrt's reason
 and a typed `Error::Refused`; the listener keeps serving everyone else. `Client`
-encrypts its call with the same fields.
+encrypts its call with the same fields and honors `Encryption::key_size`
+(`KeySize::Aes128`, `KeySize::Aes192`, or `KeySize::Aes256`; default AES-128).
 
 For `moq import srt` and `moq export srt`, set `MOQ_SRT_PASSPHRASE` or pass
 `--passphrase`. A listener uses one passphrase for all callers. A dial can
-instead take `?passphrase=…` in its SRT `--connect` URL. Prefer the environment
-variable to keep the passphrase out of command arguments.
+instead take `?passphrase=…` in its SRT `--connect` URL, and can select the
+AES key length with `--pbkeylen`, `MOQ_SRT_PBKEYLEN`, or `?pbkeylen=16|24|32`.
+Prefer the environment variable to keep the passphrase out of command arguments.
 
 `accept` runs the handshake and the session in one future. To admit, meter, or
 log only sessions whose handshake succeeded, split it:

@@ -27,7 +27,7 @@ pub enum Error {
 	#[error("an SRT passphrase is 10 to 79 bytes, not {0}")]
 	InvalidPassphrase(usize),
 
-	/// The requested AES key size is not supported yet.
+	/// The requested AES key size is not supported by this endpoint yet.
 	#[error("SRT AES key size {0:?} is not supported")]
 	UnsupportedKeySize(crate::KeySize),
 

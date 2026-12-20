@@ -70,18 +70,28 @@ impl Passphrase {
 	}
 }
 
+impl KeySize {
+	pub(crate) fn as_str(self) -> &'static str {
+		match self {
+			Self::Aes128 => "aes-128",
+			Self::Aes192 => "aes-192",
+			Self::Aes256 => "aes-256",
+		}
+	}
+}
+
 impl Encryption {
 	pub(crate) fn key_settings(&self, direction: MediaDirection) -> KeySettings {
 		self.passphrase.key_settings(direction)
 	}
 
-	pub(crate) fn options(&self) -> Result<(options::Passphrase, SrtKeySize)> {
+	pub(crate) fn options(&self) -> (options::Passphrase, SrtKeySize) {
 		let key_size = match self.key_size {
 			KeySize::Aes128 => SrtKeySize::AES128,
-			KeySize::Aes192 => return Err(Error::UnsupportedKeySize(KeySize::Aes192)),
-			KeySize::Aes256 => return Err(Error::UnsupportedKeySize(KeySize::Aes256)),
+			KeySize::Aes192 => SrtKeySize::AES192,
+			KeySize::Aes256 => SrtKeySize::AES256,
 		};
-		Ok((self.passphrase.options(), key_size))
+		(self.passphrase.options(), key_size)
 	}
 }
 
