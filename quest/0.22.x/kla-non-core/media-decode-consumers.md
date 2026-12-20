@@ -24,7 +24,3 @@ Scope:
 4. Include `find` witnesses for terminal-`End` restart, flush resume, and PLC-vs-`End` boundary cases. Fix small non-breaking root causes inline; file reproducible fix quests for larger ones.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Check moq-net bounded histories once per candidate with klaw::History](/quest/0.22.x/net-klaw-history-models.md) - bumps workspace `klaw` to a `klaw` release shipping `History` and validates the pattern in `moq-net`

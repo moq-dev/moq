@@ -25,7 +25,3 @@ Scope:
 4. Use `find` to prove witness reachability for out-of-order delivery, mid-group cut recovery, warmup backlog skip, and `Read::End` transitions. Fix small non-breaking root causes inline; file reproducible fix quests for larger ones.
 
 Public API: none. Wire: none.
-
-## Required
-
-- [Check moq-net bounded histories once per candidate with klaw::History](/quest/0.22.x/net-klaw-history-models.md) - bumps workspace `klaw` to a `klaw` release shipping `History` and validates the pattern in `moq-net`

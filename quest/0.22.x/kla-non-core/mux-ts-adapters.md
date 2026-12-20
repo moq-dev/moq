@@ -26,7 +26,6 @@ Public API: none. Wire: none.
 ## Required
 
 - [Adopt kodecs-mpegts in moq-mux](/quest/0.22.x/kodecs-mpegts.md) - extracts the pure MPEG-TS engine first so these proofs cover only the retained MoQ adapters
-- [Check moq-net bounded histories once per candidate with klaw::History](/quest/0.22.x/net-klaw-history-models.md) - bumps workspace `klaw` to a `klaw` release shipping `History` and validates the pattern in `moq-net`
 
 ## Related
 
