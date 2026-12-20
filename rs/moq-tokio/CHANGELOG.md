@@ -37,11 +37,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Client::new` and `Server::new`; build them with `client::Config::init` and `server::Config::init`.
 - `tls::Serve::resolver` and `tls::Error::ConflictingResolver`: set `tls::Listen::resolver` and call `load()` instead, which layers the resolver over any other certificate source rather than refusing them.
 
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.2...moq-tokio-v0.22.3) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, kuic, qmux
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.1...moq-tokio-v0.22.2) - 2026-12-11
+
+### Fixed
+
+- *(net,tokio)* sample an idle session only while its send estimate is read ([#10122](https://github.com/moq-dev/moq/pull/10122))
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.0...moq-tokio-v0.22.1) - 2026-12-08
+
+### Other
+
+- head the shipped 0.22.0 changelog entries under their versions
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.38...moq-tokio-v0.22.0) - 2026-12-06
 
 ### Added
 
 - `server::Request::with_quic_limits` sets the QUIC limits `ok` applies before answering SETUP. A server QUIC connection holds only `moq_net::transport::SETUP_RECEIVE_WINDOW` until `ok` opens `[quic] receive_window`, so a client cannot bank credit before it is admitted.
+
 - `server::Request::poll_expired` and `expired` resolve once the handshake deadline passes, having closed the session with the timeout code, so a caller races admission against them.
 
 ## [0.19.38](https://github.com/moq-dev/moq/compare/moq-tokio-v0.19.37...moq-tokio-v0.19.38) - 2026-11-23

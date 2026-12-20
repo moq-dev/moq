@@ -23,6 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Debug builds of `moq-relay` no longer overflow the default 1 MiB Windows main stack when a publisher connects.
 - A cluster link the relay dialed, draining with no accepted session left, holds again for a session counted after the last one left, until it leaves too. A session counted in the same wakeup the link goes idle now holds it too, instead of the close starting under it.
 
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.2...moq-relay-v0.22.3) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, kuic, qmux, moq-tokio, moq-auth, moq-stats, moq-uring
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.1...moq-relay-v0.22.2) - 2026-12-11
+
+### Other
+
+- *(net)* bound a lite-07 peer's per-announcement cost at the announce cap ([#10998](https://github.com/moq-dev/moq/pull/10998))
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.0...moq-relay-v0.22.1) - 2026-12-08
+
+### Other
+
+- head the shipped 0.22.0 changelog entries under their versions
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.19...moq-relay-v0.22.0) - 2026-12-06
 
 ### Added
@@ -35,14 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] Auth token roles hold path patterns directly, matching release; a capped role is enforced or refused, never dropped.
 - [**breaking**] A grant with a field the relay does not know refuses the session, and one it cannot read or accept closes it for good as `Unauthorized`, logged as the auth server's fault. Requests carry `relay`. `auth::Token` holds an `Access` per role and a `link` in place of `peer` and `upstream`.
 - [**breaking**] `Cluster::new` returns `(Cluster, Driver)` instead of spawning the origin driver and cache governor, and `Started::run` polls every peer dial, the `--cluster-api-url` reconciler, and LAN discovery on its own task ([#7626](https://github.com/moq-dev/moq/pull/7626)).
+
 - Auth requests distinguish `webtransport` from native `quic`. Upgrade auth servers before relays: older servers reject the new value. Rust and JavaScript auth parsers now map future transport names to `unknown`.
 - `listen.timeout` bounds auth admission as part of the handshake, replacing the fixed ten-second admission timeout, so an auth server answering `connect` late is admitted within the deadline and `"0"` waits through admission too. HTTP reads bound admission by the web listener's timeout. `Auth::admit` and `Cluster::admit` no longer time out on their own; the caller owns the deadline. In-band token verification keeps its ten-second bound.
-
-### Fixed
-
-- The io_uring runtime refuses a shared TLS policy next to any `listen.tls` setting, including `require` and `resolver`, instead of silently ignoring them.
-- `Config::merge` with a config file keeps `listen.tls.identity`, `listen.tls.require`, `listen.tls.resolver`, `connect.tls.identity`, and `web.https.resolver`, which the file's TOML round trip used to reset.
-- LAN discovery pins no certificate fingerprint next to `listen.tls.resolver`, which may serve the dialed name with another certificate; peers verify by name, so `--cluster-lan` then needs `--cluster-node`.
 
 ## [0.17.19](https://github.com/moq-dev/moq/compare/moq-relay-v0.17.18...moq-relay-v0.17.19) - 2026-12-02
 

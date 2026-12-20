@@ -18,6 +18,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ladders validate bitrate and size order within each codec, so rungs in different codecs may share a bitrate or size.
 - Rungs are named past the IDs the derivative passes the source's video and audio through under, renaming a rung that a later source snapshot collides with, so a passthrough rendition is never left out of the derivative catalog.
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.3...moq-transcode-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-video
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.2...moq-transcode-v0.22.3) - 2026-12-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, moq-mux, hang, moq-video
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.1...moq-transcode-v0.22.2) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, kio, moq-json, moq-mux, moq-video
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.0...moq-transcode-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux, moq-video
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-transcode-v0.1.25...moq-transcode-v0.22.0) - 2026-12-06
 
 ### Changed

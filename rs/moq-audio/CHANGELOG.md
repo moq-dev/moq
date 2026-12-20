@@ -50,6 +50,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffer stamped with its capture time on the host clock, and needs no
   `capture` feature. `Samples`, the default, advances by the sample count.
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.3...moq-audio-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, hang, moq-mux
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.2...moq-audio-v0.22.3) - 2026-12-11
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, hang
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.1...moq-audio-v0.22.2) - 2026-12-08
+
+### Other
+
+- updated the following local packages: moq-net, hang, kio, moq-mux
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.0...moq-audio-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-audio-v0.1.24...moq-audio-v0.22.0) - 2026-12-06
 
 - `decode::Consumer::from_binding` subscribes to a rendition through a `moq_mux::Binding`, which follows a cold on-demand claim onto the job it started.
@@ -61,8 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `decode::Consumer` conceals lost SILK and hybrid Opus packets (speech, the
   `Voice` encoder kind, low bitrates) as it already did CELT ones, instead of
   reading the loss as a `Read::Gap`. Opus now encodes and decodes through
-  `kodecs-opus`, a safe-Rust port of libopus 1.6.1, replacing `unsafe-libopus`
-  0.2.0, whose SILK concealment saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
+  `kodecs-opus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
+  saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
   such as one forwarded from WebRTC with DTX on, from decoding to full-scale
   noise.
 - `encode::publish_capture` keeps captured audio on the host clock its video is
@@ -103,8 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are shared; slow readers lose only their own expired buffers. See `MIGRATE.md`.
 - Retained (on-demand) audio stays on the track after `encode::Control::stop`: a
   subscriber still encodes it on demand, and it expires on the track's `max_age`.
-  On source failure, the driver drops the unfinished track, discards retained
-  audio, and returns the error.
+  A source failure aborts the track at once, discarding retained audio, and the
+  driver returns the error.
 - The `pulseaudio` feature compiles on every platform and does nothing off
   Linux and the BSDs, so a dependent can enable the sound-server features
   unconditionally.
