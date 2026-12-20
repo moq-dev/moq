@@ -19,6 +19,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.3...moq-cli-v0.22.4) - 2026-12-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-json, hang, moq-mux, moq-tokio, moq-audio, moq-video, moq-hls, moq-archive, moq-auth, moq-relay, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
+
+## [0.22.3](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.2...moq-cli-v0.22.3) - 2026-12-11
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.22.2](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.1...moq-cli-v0.22.2) - 2026-12-08
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.22.1](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.0...moq-cli-v0.22.1) - 2026-12-07
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video, moq-hls, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
+
 ## [0.22.0](https://github.com/moq-dev/moq/compare/moq-cli-v0.14.20...moq-cli-v0.22.0) - 2026-12-06
 
 ### Changed
