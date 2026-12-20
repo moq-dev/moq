@@ -65,3 +65,21 @@ Live reports checked 2026-12-20T22:31Z (`relays/results.json`, [run 50687828000]
 - No registry entry or `test/smoke/relays.sh` configuration changed. The live registry already includes `oracle-relay` and `red5-moq-relay`; `WEBSOCKET_KEYS` correctly contains only `moq-dev-rs` and `stitcher-moq`.
 
 The current run is incomplete. The required latest-package rebuild and three external reports are blocked by the explicit AFK instruction not to post outside `moq-dev`, `kixel-ai`, or `kixelated`. The CDN Bun handshake remains unclassified. Keep this PR draft until those gates clear.
+
+## Waiting
+
+- moq-dev/moq: the runner client bump must publish `moq-tokio 0.22.4` and `@moq/net 0.22.2`, rebuild both GHCR images, and rerun the report before this audit can classify current-package cells.
+- Maintainer (action): external reports for `moqlivemock`, `xquic-relay`, and `imquic` remain ready to post once the task permits posts outside the approved organizations.
+
+## Required
+
+- [Runner client bump](/quest/0.22.0/release/runner-client-bump.md) - update the published runner clients and verify the rebuilt GHCR tags.
+
+## Unsupported or down
+
+Anything past the frozen moq-transport scope in `doc/concept/standard.md`, including PUBLISH and SUBSCRIBE_TRACKS cases, multi-group FETCH requests to our publishers, relays without namespace discovery, peers speaking only drafts 14 to 17, raw-QUIC-only relays from JS, quiche-moq, and xquic's docker relay remains unsupported or down unless its status changes.
+
+## Related
+
+- [Runner teardown](/quest/parked/interop-runner-approval.md) - the runner's moq.dev clients move to the withdrawing `close()` once it ships
+- [Cloudflare moq-rs #281](https://github.com/cloudflare/moq-rs/issues/281) and [#282](https://github.com/cloudflare/moq-rs/issues/282) remain open upstream reports from earlier runs.

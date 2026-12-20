@@ -38,3 +38,7 @@ with namespaces beneath it, never the shorter routing prefix the publisher
 claimed. 0.4.x asked for the origin's scoped prefix. Untested options: hold
 an `announced(prefix)` stream while requesting, or
 request blindly.
+
+## Waiting
+
+- External runner update is required. Open the standing-approval PR on `englishm/moq-interop-runner` for `moq-tokio 0.22.4` and `@moq/net 0.22.2`, rebuild both GHCR client images, and verify their tags before rerunning the interop audit.
