@@ -71,6 +71,19 @@ impl Comfort {
 		}
 	}
 
+	/// Carry the measured level across a rate or layout change, not a partial block.
+	pub(crate) fn background(&self) -> f64 {
+		if self.quietest.is_finite() {
+			self.quietest.sqrt().min(MAX_LEVEL)
+		} else {
+			self.level
+		}
+	}
+
+	pub(crate) fn restore(&mut self, level: f64) {
+		self.level = level;
+	}
+
 	/// Frames [`fill`](Self::fill) has filled, ever.
 	pub(crate) fn filled(&self) -> u64 {
 		self.filled
