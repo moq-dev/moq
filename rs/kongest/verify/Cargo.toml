@@ -10,7 +10,7 @@ verify = true
 [workspace]
 
 [lib]
-path = "../src/pacer/bucket.rs"
+path = "src/lib.rs"
 
 [dependencies]
 vstd = "=0.0.0-2026-11-22-0344"
