@@ -38,6 +38,24 @@ const PADDING: usize = 4;
 
 /// `NVBUF_COLOR_FORMAT_NV12`, limited-range BT.601 semi-planar 4:2:0.
 const COLOR_FORMAT_NV12: c_int = 6;
+/// `NVBUF_COLOR_FORMAT_NV12_ER`, the same in full ("extended") range.
+const COLOR_FORMAT_NV12_ER: c_int = 7;
+/// `NVBUF_COLOR_FORMAT_NV12_709`, limited-range BT.709.
+const COLOR_FORMAT_NV12_709: c_int = 33;
+/// `NVBUF_COLOR_FORMAT_NV12_709_ER`, full-range BT.709.
+const COLOR_FORMAT_NV12_709_ER: c_int = 34;
+/// `NVBUF_COLOR_FORMAT_NV12_2020`, BT.2020.
+const COLOR_FORMAT_NV12_2020: c_int = 36;
+/// The 8-bit semi-planar 4:2:0 formats a pooled surface takes. They share one layout and differ
+/// only in the colorimetry they declare, which `NvBufSurfTransform` converts between when a
+/// source and destination disagree.
+const NV12_FORMATS: [c_int; 5] = [
+	COLOR_FORMAT_NV12,
+	COLOR_FORMAT_NV12_ER,
+	COLOR_FORMAT_NV12_709,
+	COLOR_FORMAT_NV12_709_ER,
+	COLOR_FORMAT_NV12_2020,
+];
 /// `NVBUF_LAYOUT_PITCH`, rows the CPU can read.
 const LAYOUT_PITCH: c_int = 0;
 /// `NVBUF_MEM_SURFACE_ARRAY`, the Jetson's native memory, which `NvBufSurfaceMap` can map and
@@ -357,6 +375,24 @@ impl Lib {
 		}
 	}
 
+	/// The colour format a pooled surface copied out of the surface behind `fd` takes: the
+	/// source's own, so that the copy moves the samples unchanged.
+	///
+	/// `libnvv4l2` tags a decoder's buffers with the colorimetry it read from the stream, and
+	/// `00_video_decode` (`video_decode_main.cpp`, `query_and_set_capture`) allocates its
+	/// pitch-linear target in the matching format for the same reason. A source outside the 8-bit
+	/// NV12 family keeps the plain NV12 the pool always used, converted to on the way.
+	pub(crate) fn pooled_format(&self, fd: c_int) -> io::Result<c_int> {
+		let format = color_format(self.surface_of(fd)?);
+		Ok(match NV12_FORMATS.contains(&format) {
+			true => format,
+			false => {
+				tracing::debug!(format, "a Jetson surface outside the NV12 formats; pooling it as NV12");
+				COLOR_FORMAT_NV12
+			}
+		})
+	}
+
 	/// The surface the library registered behind `fd`.
 	fn surface_of(&self, fd: c_int) -> io::Result<*mut Surface> {
 		let mut surface = ptr::null_mut();
@@ -445,8 +481,9 @@ impl Lib {
 		})
 	}
 
-	/// Allocate one NV12 surface of `size` in `layout`, as `00_video_decode` does.
-	fn allocate(&self, size: Size, layout: c_int) -> io::Result<*mut Surface> {
+	/// Allocate one surface of `size` in `layout` and the NV12 colour `format`, as `00_video_decode`
+	/// does.
+	fn allocate(&self, size: Size, layout: c_int, format: c_int) -> io::Result<*mut Surface> {
 		let mut params = AllocateParams {
 			params: CreateParams {
 				gpu_id: 0,
@@ -454,7 +491,7 @@ impl Lib {
 				height: size.height,
 				size: 0,
 				is_contiguous: false,
-				color_format: COLOR_FORMAT_NV12,
+				color_format: format,
 				layout,
 				mem_type: MEM_SURFACE_ARRAY,
 				_reserved: [ptr::null_mut(); PADDING],
@@ -487,6 +524,12 @@ impl Lib {
 	}
 }
 
+/// The colour format of `surface`'s first buffer.
+fn color_format(surface: *mut Surface) -> c_int {
+	// SAFETY: a live surface the library allocated or registered, whose first buffer it filled in.
+	unsafe { (*(*surface).surface_list).color_format }
+}
+
 /// Turn a library status into a result naming the call that failed.
 fn check(call: &str, status: c_int) -> io::Result<()> {
 	match status {
@@ -515,22 +558,25 @@ unsafe impl Send for Owned {}
 /// in flight, beyond which a returned surface is freed instead.
 const IDLE_LIMIT: usize = 8;
 
-/// Pitch-linear NV12 surfaces of one size, which the VIC copies Jetson pictures into: decoded
-/// frames out of the decoder's block-linear buffers, and scaled frames out of other surfaces.
+/// Pitch-linear NV12 surfaces of one size and colour format, which the VIC copies Jetson pictures
+/// into: decoded frames out of the decoder's block-linear buffers, and scaled frames out of other
+/// surfaces. The format is the source's (see [`Lib::pooled_format`]), so neither copy converts.
 ///
 /// Each surface is mapped for reading once, when allocated, so a frame read back on the CPU pays
 /// a cache sync rather than a map.
 pub(crate) struct Pool {
 	lib: &'static Lib,
 	size: Size,
+	format: c_int,
 	idle: Mutex<Vec<Owned>>,
 }
 
 impl Pool {
-	pub(crate) fn new(lib: &'static Lib, size: Size) -> Arc<Self> {
+	pub(crate) fn new(lib: &'static Lib, size: Size, format: c_int) -> Arc<Self> {
 		Arc::new(Self {
 			lib,
 			size,
+			format,
 			idle: Mutex::new(Vec::new()),
 		})
 	}
@@ -538,6 +584,11 @@ impl Pool {
 	/// The size of every surface the pool hands out.
 	pub(crate) fn size(&self) -> Size {
 		self.size
+	}
+
+	/// The colour format of every surface the pool hands out.
+	pub(crate) fn format(&self) -> c_int {
+		self.format
 	}
 
 	/// A surface no frame holds, reused or newly allocated.
@@ -565,7 +616,7 @@ impl Pool {
 	}
 
 	fn allocate(&self) -> io::Result<*mut Surface> {
-		let surface = self.lib.allocate(self.size, LAYOUT_PITCH)?;
+		let surface = self.lib.allocate(self.size, LAYOUT_PITCH, self.format)?;
 		// SAFETY: a surface this library allocated, with one buffer; -1 maps every plane.
 		if let Err(err) = check("NvBufSurfaceMap", unsafe { (self.lib.map)(surface, 0, -1, MAP_READ) }) {
 			// SAFETY: the surface was allocated above, is unmapped, and nothing else holds it.
@@ -657,6 +708,11 @@ impl Nvmm {
 		self.pool.size
 	}
 
+	/// The surface's colour format, which is its pool's.
+	pub(crate) fn format(&self) -> c_int {
+		self.pool.format
+	}
+
 	/// The byte offset and row stride of the luma and then the chroma plane within the
 	/// surface's one DMA-BUF.
 	pub(crate) fn planes(&self) -> [(u32, u32); 2] {
@@ -714,11 +770,20 @@ impl Nvmm {
 	}
 
 	/// Copy the whole of this surface onto the top left of the surface behind `fd`, such as an
-	/// encoder buffer's `VIDIOC_EXPBUF` descriptor.
-	pub(crate) fn copy_to_fd(&self, fd: c_int) -> io::Result<()> {
+	/// encoder buffer's `VIDIOC_EXPBUF` descriptor, if that surface has this one's colour format.
+	///
+	/// Returns `false`, copying nothing, when it has another: the VIC would convert the samples
+	/// between the two colorimetries, while the frame's [`Color`](crate::Color) describes them as
+	/// they are. `libnvv4l2` formats an encoder's buffers from the colorspace it was configured
+	/// with, as `01_video_encode` (`video_encode_main.cpp`) chooses its own buffers' format.
+	pub(crate) fn copy_to_fd(&self, fd: c_int) -> io::Result<bool> {
 		let target = self.pool.lib.surface_of(fd)?;
+		if color_format(target) != self.format() {
+			return Ok(false);
+		}
 		let whole = super::Rect::whole(self.size());
-		self.pool.lib.transform(self.surface, whole, target, whole)
+		self.pool.lib.transform(self.surface, whole, target, whole)?;
+		Ok(true)
 	}
 
 	/// Run `read` on CPU views of the surface's planes, after the VIC's writes are visible.
@@ -781,10 +846,17 @@ mod tests {
 			return;
 		};
 		let size = Size::new(320, 240);
-		let source = lib.allocate(Size::new(320, 256), 1).expect("block-linear surface");
+		let source = lib
+			.allocate(Size::new(320, 256), 1, COLOR_FORMAT_NV12_709_ER)
+			.expect("block-linear surface");
 		// SAFETY: the surface just allocated, whose one buffer's descriptor the library registered.
 		let fd = unsafe { (*(*source).surface_list).buffer_desc } as c_int;
-		let pool = Pool::new(lib, size);
+		let format = lib.pooled_format(fd).expect("the source's format");
+		assert_eq!(
+			format, COLOR_FORMAT_NV12_709_ER,
+			"a pooled copy would convert the source"
+		);
+		let pool = Pool::new(lib, size, format);
 		let mut target = pool.take().expect("pooled surface");
 		target
 			.fill_from_fd(fd, super::super::Rect::whole(size))

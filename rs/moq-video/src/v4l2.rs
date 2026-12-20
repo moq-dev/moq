@@ -1434,9 +1434,15 @@ impl Planes {
 /// Under [`Output::Native`](crate::Output::Native) each picture is a surface of its own, handed
 /// out as a [`DmaBuf`] that the VIC can scale and the Jetson's encoder take without the CPU
 /// touching a pixel. Otherwise one surface is reused and read out into I420.
+///
+/// The surfaces take the colour format `libnvv4l2` gave the decoder's buffers, so the copy moves
+/// the stream's samples unchanged; the pool follows the format if a later sequence changes it.
 pub(crate) struct Linear {
-	pool: Arc<nvbuf::Pool>,
+	lib: &'static nvbuf::Lib,
 	visible: Rect,
+	native: bool,
+	/// Surfaces in the format of the pictures read so far, from the first picture on.
+	pool: Option<Arc<nvbuf::Pool>>,
 	/// The surface every picture is read out of, when pictures go out as I420.
 	scratch: Option<nvbuf::Nvmm>,
 }
@@ -1448,13 +1454,13 @@ impl Linear {
 		if !device.jetson() {
 			return Ok(None);
 		}
-		let lib = nvbuf_lib(device)?;
-		let pool = nvbuf::Pool::new(lib, visible.size);
-		let scratch = match native {
-			true => None,
-			false => Some(pool.take().map_err(|err| device.err("NvBufSurfaceAllocate", err))?),
-		};
-		Ok(Some(Self { pool, visible, scratch }))
+		Ok(Some(Self {
+			lib: nvbuf_lib(device)?,
+			visible,
+			native,
+			pool: None,
+			scratch: None,
+		}))
 	}
 
 	/// Copy the visible picture out of `buffer`.
@@ -1463,20 +1469,31 @@ impl Linear {
 			.dmabuf(buffer.index, 0)
 			.ok_or_else(|| Error::codec(anyhow::anyhow!("a Jetson picture with no DMA-BUF")))?;
 		let transform = |err| Error::codec(anyhow::anyhow!("NvBufSurfTransform: {err}"));
-		match &mut self.scratch {
-			Some(scratch) => {
-				scratch.fill_from_fd(fd, self.visible).map_err(transform)?;
-				Ok(Surface::I420(nvmm_i420(scratch)?))
+		let allocate = |err| Error::codec(anyhow::anyhow!("NvBufSurfaceAllocate: {err}"));
+		let format = self
+			.lib
+			.pooled_format(fd)
+			.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceFromFd: {err}")))?;
+		let pool = match &self.pool {
+			Some(pool) if pool.format() == format => pool.clone(),
+			_ => {
+				let pool = nvbuf::Pool::new(self.lib, self.visible.size, format);
+				self.scratch = None;
+				self.pool = Some(pool.clone());
+				pool
 			}
-			None => {
-				let mut picture = self
-					.pool
-					.take()
-					.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceAllocate: {err}")))?;
-				picture.fill_from_fd(fd, self.visible).map_err(transform)?;
-				Ok(Surface::DmaBuf(nvmm_dmabuf(picture)?))
-			}
+		};
+		if self.native {
+			let mut picture = pool.take().map_err(allocate)?;
+			picture.fill_from_fd(fd, self.visible).map_err(transform)?;
+			return Ok(Surface::DmaBuf(nvmm_dmabuf(picture)?));
 		}
+		let scratch = match &mut self.scratch {
+			Some(scratch) => scratch,
+			None => self.scratch.insert(pool.take().map_err(allocate)?),
+		};
+		scratch.fill_from_fd(fd, self.visible).map_err(transform)?;
+		Ok(Surface::I420(nvmm_i420(scratch)?))
 	}
 }
 
@@ -1555,8 +1572,9 @@ pub(crate) fn nvmm(buffer: &DmaBuf) -> Option<&nvbuf::Nvmm> {
 	buffer.producer()
 }
 
-/// Pools for scaled frames, one per size: few, since a stream scales to the handful of sizes
-/// its renditions use.
+/// Pools for scaled frames, one per size and colour format: few, since a stream scales to the
+/// handful of sizes its renditions use. A scaled surface keeps its source's format, so the VIC
+/// scales the samples without converting them.
 static SCALED: Mutex<Vec<Arc<nvbuf::Pool>>> = Mutex::new(Vec::new());
 
 /// Pools kept for scaled frames before the oldest is dropped.
@@ -1567,13 +1585,16 @@ pub(crate) fn resize(source: &nvbuf::Nvmm, size: Size) -> Result<DmaBuf, Error> 
 	let lib = nvbuf::lib().ok_or_else(|| Error::Unsupported("libnvbufsurftransform is not loaded".into()))?;
 	let pool = {
 		let mut pools = SCALED.lock().unwrap_or_else(|poison| poison.into_inner());
-		match pools.iter().position(|pool| pool.size() == size) {
+		match pools
+			.iter()
+			.position(|pool| pool.size() == size && pool.format() == source.format())
+		{
 			Some(at) => pools[at].clone(),
 			None => {
 				if pools.len() >= SCALED_POOLS {
 					pools.remove(0);
 				}
-				let pool = nvbuf::Pool::new(lib, size);
+				let pool = nvbuf::Pool::new(lib, size, source.format());
 				pools.push(pool.clone());
 				pool
 			}
@@ -1588,8 +1609,10 @@ pub(crate) fn resize(source: &nvbuf::Nvmm, size: Size) -> Result<DmaBuf, Error> 
 	nvmm_dmabuf(scaled)
 }
 
-/// Copy a Jetson surface into raw buffer `index` of an encoder's queue on the VIC.
-pub(crate) fn write_nvmm(queue: &Queue, index: u32, source: &nvbuf::Nvmm) -> Result<(), Error> {
+/// Copy a Jetson surface into raw buffer `index` of an encoder's queue on the VIC, when that
+/// buffer has the surface's colour format. Returns `false`, writing nothing, when it has another,
+/// which the VIC would convert the samples to: see [`nvbuf::Nvmm::copy_to_fd`].
+pub(crate) fn write_nvmm(queue: &Queue, index: u32, source: &nvbuf::Nvmm) -> Result<bool, Error> {
 	let fd = queue
 		.dmabuf(index, 0)
 		.ok_or_else(|| Error::codec(anyhow::anyhow!("a Jetson encoder buffer with no DMA-BUF")))?;

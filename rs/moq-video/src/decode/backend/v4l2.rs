@@ -115,7 +115,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const PICTURE_WAIT: Duration = Duration::from_millis(20);
 
 /// How long a Jetson waits for the first picture after negotiating, which also starts the
-/// decoder's engines and the VIC.
+/// decoder's engines and the VIC. Spent once per negotiation: a decoder holding its first
+/// pictures back for reordering would otherwise pay it again on every access unit until one
+/// comes out.
 const FIRST_PICTURE_WAIT: Duration = Duration::from_millis(250);
 
 /// How long each wait inside those loops parks for.
@@ -160,6 +162,8 @@ struct Pictures {
 	planes: Planes,
 	/// Whether a picture has come back since the queue was negotiated.
 	seen: bool,
+	/// Whether [`FIRST_PICTURE_WAIT`] has been spent on this queue.
+	started: bool,
 	/// Whether the sequence has ended since the queue was negotiated, restarted or resumed. A Jetson
 	/// marks the end once, with an empty picture, so a source change taken after it was
 	/// dequeued must not wait for it again.
@@ -347,6 +351,7 @@ impl V4l2 {
 			queue,
 			planes,
 			seen: false,
+			started: false,
 			ended: false,
 			linear,
 		});
@@ -463,8 +468,11 @@ impl V4l2 {
 	/// further behind with every call. Bounded, so a decoder holding pictures for reordering costs
 	/// at most [`PICTURE_WAIT`] a call.
 	fn await_picture(&mut self) -> Result<(), Error> {
-		let wait = match &self.phase {
-			Phase::Decoding(pictures) if !pictures.seen => FIRST_PICTURE_WAIT,
+		let wait = match &mut self.phase {
+			Phase::Decoding(pictures) if !pictures.seen && !pictures.started => {
+				pictures.started = true;
+				FIRST_PICTURE_WAIT
+			}
 			_ => PICTURE_WAIT,
 		};
 		let deadline = Instant::now().saturating_add(wait);
@@ -713,6 +721,11 @@ impl Backend for V4l2 {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<(), Error> {
 		if let Phase::Failed = self.phase {
 			return Err(failed());
+		}
+		// An empty buffer on OUTPUT is how a Jetson's decoder is told the stream ended (see
+		// `drain_jetson`), so an access unit with nothing in it is never queued as one.
+		if access_unit.is_empty() {
+			return Ok(());
 		}
 		self.submit(&access_unit, timestamp)?;
 

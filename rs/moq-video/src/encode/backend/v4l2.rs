@@ -155,6 +155,9 @@ pub(crate) struct V4l2 {
 	/// The quantizer bounds the driver took, as [`Applied`] names them; empty
 	/// when [`Config::qp`] sets none.
 	qp: String,
+	/// Whether a Jetson surface has had to cross on the CPU for its colour format, which is
+	/// logged once.
+	recolored: bool,
 }
 
 /// Whether the queues stream.
@@ -241,6 +244,7 @@ impl V4l2 {
 			cuts,
 			frame_drops,
 			qp,
+			recolored: false,
 		}))
 	}
 
@@ -559,7 +563,25 @@ impl Backend for V4l2 {
 		// the caller never asks for output.
 		let index = self.free_buffer()?;
 		let written = match &source {
-			Source::Nvmm(nvmm) => v4l2::write_nvmm(&self.raw, index, nvmm),
+			Source::Nvmm(nvmm) => match v4l2::write_nvmm(&self.raw, index, nvmm) {
+				Ok(true) => Ok(()),
+				// The encoder's buffers declare other colorimetry than the surface, which the VIC
+				// would convert the samples to. The frame's `Color` describes them as they are, so
+				// they cross unchanged on the CPU instead.
+				Ok(false) => {
+					if !std::mem::replace(&mut self.recolored, true) {
+						tracing::debug!(
+							encoder = NAME,
+							"NVMM frames differ from the encoder's colour format; writing them from the CPU"
+						);
+					}
+					frame
+						.surface
+						.to_i420()
+						.and_then(|i420| self.planes.write(&mut self.raw, index, &i420))
+				}
+				Err(err) => Err(err),
+			},
 			Source::Cpu(i420) => self.planes.write(&mut self.raw, index, i420),
 		};
 		if let Err(err) = written {

@@ -151,6 +151,12 @@ impl Source for VideoConfig {
 		cached: bool,
 		sender: &broadcast::Sender<Item<Self::Frame>>,
 	) -> Result<(), Error> {
+		// A video frame with no payload is a group endpoint or a discontinuity marker, never a
+		// picture, and the producer's contract is that no consumer submits it to a decoder: to
+		// a Jetson's, an empty access unit is an end of stream.
+		if frame.payload.is_empty() {
+			return Ok(());
+		}
 		decoder.cached += usize::from(cached);
 		decoder
 			.sink

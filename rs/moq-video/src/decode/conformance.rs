@@ -876,4 +876,95 @@ mod jetson {
 			include_bytes!("test_data/av1_160x144_pattern_5f.yuv"),
 		);
 	}
+
+	/// A full-range BT.709 stream keeps its samples through a Jetson: decoded into NVMM, which
+	/// `libnvv4l2` tags with the stream's colorimetry, and encoded from NVMM by an encoder whose
+	/// buffers declare BT.601, as an SD encoder's do. A copy between surfaces of two colour
+	/// formats is a conversion on the VIC. Made from the same source as the fixtures above:
+	///
+	/// ```text
+	/// ffmpeg -f lavfi -i "$src" -frames:v 5 -vf scale=out_range=full:out_color_matrix=bt709 \
+	///     -pix_fmt yuvj420p -c:v libx264 -x264-params keyint=4:min-keyint=4:bframes=0:scenecut=0 \
+	///     -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range pc \
+	///     -f h264 h264_bt709_full_160x144_5f.h264
+	/// ffmpeg -i h264_bt709_full_160x144_5f.h264 -f rawvideo -pix_fmt yuvj420p h264_bt709_full_160x144_5f.yuv
+	/// ```
+	#[test]
+	fn full_range_bt709_keeps_its_samples() {
+		let Some(mut decoder) = open(Codec::H264) else {
+			return;
+		};
+		let reference = include_bytes!("test_data/h264_bt709_full_160x144_5f.yuv");
+		let size = crate::Size::new(160, 144);
+		let len = I420::len(size).expect("reference size");
+		let want = |i: usize| I420::new(size, reference[i * len..(i + 1) * len].to_vec()).expect("reference picture");
+
+		let units = split(include_bytes!("test_data/h264_bt709_full_160x144_5f.h264"));
+		let mut pictures = Vec::new();
+		for unit in units {
+			pictures.extend(
+				decoder
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode"),
+			);
+		}
+		pictures.extend(decoder.flush_all().expect("flush"));
+		assert_eq!(pictures.len(), 5, "pictures went missing");
+
+		let mut config = crate::encode::Config::new(160, 144, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named("v4l2".into());
+		let mut encoder = crate::encode::Encoder::new(&config).expect("open the encoder");
+		encoder.cut().expect("cut");
+		let mut units = Vec::new();
+		for (i, picture) in pictures.iter().enumerate() {
+			assert!(
+				matches!(picture.surface, crate::Surface::DmaBuf(_)),
+				"picture {i} left NVMM"
+			);
+			let got = picture.surface.to_i420().expect("download").into_owned();
+			assert!(
+				got.data() == want(i).data(),
+				"picture {i} differs from the reference decode ({})",
+				describe(&got, &want(i))
+			);
+			encoder.encode(picture).expect("encode from NVMM");
+			while let Some(unit) = encoder.receive().expect("receive") {
+				units.push(unit);
+			}
+		}
+		encoder.flush().expect("flush the encoder");
+		while let Some(unit) = encoder.receive().expect("receive") {
+			units.push(unit);
+		}
+
+		// Lossy, so close rather than exact; a range or matrix conversion moves the average by ten
+		// or more.
+		let Some(mut decoder) = open(Codec::H264) else {
+			return;
+		};
+		let mut decoded = Vec::new();
+		for unit in units {
+			decoded.extend(
+				decoder
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode the encode"),
+			);
+		}
+		decoded.extend(decoder.flush_all().expect("flush"));
+		assert_eq!(decoded.len(), 5, "encoded pictures went missing");
+		for (i, picture) in decoded.iter().enumerate() {
+			let got = picture.surface.to_i420().expect("download").into_owned();
+			let want = want(i);
+			for (plane, (a, b)) in [(got.y(), want.y()), (got.u(), want.u()), (got.v(), want.v())]
+				.into_iter()
+				.enumerate()
+			{
+				let error = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum::<u64>() / a.len() as u64;
+				assert!(
+					error < 4,
+					"encoded picture {i} plane {plane} is off by {error} on average"
+				);
+			}
+		}
+	}
 }
