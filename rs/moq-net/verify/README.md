@@ -1,6 +1,6 @@
 # Model checks
 
-What the `verify-*` skills in `.claude/skills/` share. Each skill names its own model, configs, and replay helpers.
+Shared notes for the remaining model checks. The retired resume, failover, and recovery TLA+ specifications are covered by `src/model/formal_model.rs`.
 
 Each `.tla` header states its model and scope, each rule and `.cfg` comment says what it checks, and an `\* Open finding:` line marks a config expected to fail: nightly runs every config and fails if one of those passes.
 

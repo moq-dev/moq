@@ -1,6 +1,6 @@
 #![cfg(feature = "async")]
 
-//! Failover along a chain of relays, replaying what `rs/moq-net/verify/failover/FailoverChain.tla`
+//! Failover along a chain of relays, replaying the transitions checked by `model::formal_model`
 //! checks: a group the subscriber started continues on another route at the same frame
 //! while any path still holds it.
 //!
@@ -172,7 +172,7 @@ async fn a_half_read_group_continues_through_the_new_route() {
 
 /// `E`'s fetch of the rest of group 0 is in flight through `B` when the publisher ends the
 /// track. `B`'s copy, asked from group 1, completes, but its fetch from `P` lives on, so the
-/// rest of group 0 arrives (`NoSkipWhileHeld` in `verify/failover/FailoverChain.tla`).
+/// rest of group 0 arrives (`NoSkipWhileHeld` in `model::formal_model`).
 #[kio::test]
 async fn ending_the_track_keeps_a_fetch_in_flight() {
 	let mut chain = Chain::new().await;
@@ -186,7 +186,7 @@ async fn ending_the_track_keeps_a_fetch_in_flight() {
 
 /// The publisher ends the track before `E` reads on, so `E`'s copy from `B`, asked from
 /// group 1, completes and `E`'s track ends. Reading group 0 on still fetches the rest from
-/// `B`'s completed copy (`Settles` in `verify/failover/FailoverChain.tla`).
+/// `B`'s completed copy (`Settles` in `model::formal_model`).
 #[kio::test]
 async fn a_fetch_from_a_completed_copy_goes_on_the_wire() {
 	let mut chain = Chain::new().await;
@@ -213,7 +213,7 @@ async fn a_fetch_after_the_finished_copies_linger_goes_on_the_wire() {
 /// `E`'s fetch of the rest of group 0 goes through `B`, which serves it through `A`. The
 /// publisher ends the track, then `A` dies: `B`'s fetch fails, so `B`'s front, whose track
 /// ended, moves it to `P`, which `B` still reaches, and the rest arrives (`NoSkipWhileHeld`
-/// in `verify/failover/FailoverChain.tla` with `Mesh`).
+/// in `model::formal_model` with `Mesh`).
 #[kio::test]
 async fn a_fetch_moves_off_a_dying_route_after_the_end() {
 	let mut chain = Chain::mesh().await;

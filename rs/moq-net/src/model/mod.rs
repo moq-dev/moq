@@ -40,6 +40,8 @@ pub(crate) mod pace;
 mod flate;
 // A received lite-07 copy's proven gaps checked exhaustively.
 #[cfg(all(test, feature = "async"))]
+mod formal_model;
+#[cfg(all(test, feature = "async"))]
 mod gaps_model;
 pub(crate) mod object;
 mod request_queue;

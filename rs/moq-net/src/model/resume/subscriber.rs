@@ -21,6 +21,32 @@ pub(super) fn retry<T>(waiter: &kio::Waiter, mut poll: impl FnMut() -> Option<Po
 }
 
 impl Subscriber {
+	/// Poll and take one group through the production resume reader.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn poll_group_key(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<u64>>> {
+		let mut scan = track::Scan::next(false);
+		let mut record = Record::default();
+		match self.poll_peek_group(&mut scan, false, &mut record, waiter) {
+			Poll::Ready(Ok(Some(candidate))) => Poll::Ready(self.take(candidate).map(|group| Some(group.start))),
+			Poll::Ready(Ok(None)) => Poll::Ready(Ok(None)),
+			Poll::Ready(Err(err)) => Poll::Ready(Err(err.into())),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+
+	/// Apply the non-aborting cache release path to the production reader.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn let_go(&mut self) -> bool {
+		self.reader()
+			.let_go(&super::super::delivered::Delivered::default(), &kio::Waiter::noop())
+	}
+
+	/// Poll the end from the production reader.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn poll_end_key(&mut self, waiter: &kio::Waiter) -> Poll<Result<Position>> {
+		self.poll_finished(waiter)
+	}
+
 	pub(in super::super) fn follow(&self, frontier: Option<&Arc<stats::Frontier>>) {
 		let mut reader = self.reader();
 		reader.frontier = frontier.map(Arc::downgrade).unwrap_or_default();
