@@ -1186,6 +1186,7 @@ mod tests {
 		}
 	}
 
+	#[cfg(not(feature = "openh264"))]
 	#[test]
 	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = config();

@@ -96,13 +96,14 @@ impl Backend for KodecsH264 {
 		self.decoder
 			.flush()
 			.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 flush: {e}")))?;
-		self.pending.clear();
 		let fallback = self
 			.pending
 			.back()
 			.map(|(_, timestamp)| *timestamp)
 			.unwrap_or_else(|| Timestamp::from_micros(0).expect("zero timestamp is valid"));
-		self.collect(fallback)
+		self.collect(fallback)?;
+		self.pending.clear();
+		Ok(())
 	}
 	fn name(&self) -> &str {
 		NAME
