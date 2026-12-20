@@ -172,8 +172,11 @@ export default class MoqWatch extends HTMLElement {
 	readonly #internal: Moq.Connection;
 	// A page-owned connection lent via `connection`, which suspends the internal one.
 	readonly #borrowed = new Signal<Moq.Connection | undefined>(undefined);
-	/** @internal The connection in use, for the UI to follow a swap. */
-	readonly activeConnection: Getter<Moq.Connection>;
+	/** Read-only signals from the element. */
+	readonly out: {
+		/** The connection in use, including any connection lent by the page. */
+		readonly connection: Getter<Moq.Connection>;
+	};
 
 	readonly #player: Player;
 	readonly #mode = new Signal<Mode>("live");
@@ -253,7 +256,6 @@ export default class MoqWatch extends HTMLElement {
 	// Broadcast configuration owned here and wired into `broadcast` as inputs.
 	#name = new Signal<Moq.Path.Valid>(Moq.Path.empty());
 	#follow = new Signal(true);
-	#direct = new Signal(false);
 	#catalogFormat = new Signal<CatalogFormat | undefined>(undefined);
 	#catalog = new Signal<Catalog.Root | undefined>(undefined);
 	#echo = new Signal<string | undefined>(undefined);
@@ -297,7 +299,7 @@ export default class MoqWatch extends HTMLElement {
 		this.signals.cleanup(() => this.#gate.close());
 
 		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
-		this.activeConnection = active;
+		this.out = { connection: active };
 		const origin = follow(new Derived([active], (connection) => connection.origin));
 		const probe = follow(new Derived([active], (connection) => connection.probe));
 		const sample = follow(new Derived([active], (connection) => connection.sample));
@@ -308,7 +310,6 @@ export default class MoqWatch extends HTMLElement {
 			enabled: this.#enabled,
 			name: this.#name,
 			follow: this.#follow,
-			direct: new Derived([this.#direct, active], (direct, connection) => (direct ? connection : undefined)),
 			catalogFormat: this.#catalogFormat,
 			catalog: this.#catalog,
 			...this.controls,
@@ -557,7 +558,7 @@ export default class MoqWatch extends HTMLElement {
 	 * element never dials, configures, or closes; assigning undefined resumes the element's own.
 	 */
 	get connection(): Moq.Connection {
-		return this.#borrowed.peek() ?? this.#internal;
+		return this.out.connection.peek();
 	}
 
 	set connection(value: Moq.Connection | undefined) {
@@ -568,7 +569,7 @@ export default class MoqWatch extends HTMLElement {
 		this.#gate.borrow(borrowed?.enabled);
 	}
 
-	/** The relay URL of the element's own connection, mirrored by the `url` attribute. */
+	/** The `url` attribute configures only the element's own connection. Invalid markup still suspends the element. */
 	get url(): URL | undefined {
 		return this.#internal.url.peek();
 	}
@@ -578,7 +579,7 @@ export default class MoqWatch extends HTMLElement {
 		this.#accept("url");
 	}
 
-	/** The protocol versions the element's own connection offers, most preferred first, mirrored by the `versions` attribute; undefined offers the defaults. */
+	/** Versions for the element's own connection, most preferred first. Undefined offers the defaults. Invalid markup still suspends the element. */
 	get versions(): readonly string[] | undefined {
 		return this.#internal.versions.peek();
 	}
@@ -691,14 +692,6 @@ export default class MoqWatch extends HTMLElement {
 	set audioPriority(value: number) {
 		this.controls.audio.priority.set(parsePriority("audio", String(value)));
 		this.#accept("audio-priority");
-	}
-
-	/** Read a known unlisted path directly on this connection. Overrides `follow`. */
-	get direct(): boolean {
-		return this.#direct.peek();
-	}
-	set direct(value: boolean) {
-		this.#direct.set(value);
 	}
 
 	/** Whether to follow the broadcast's announcements, waiting for one before subscribing, mirrored by the `follow` attribute. */

@@ -32,5 +32,5 @@ export {
 	type RemoteProps,
 } from "./remote.ts";
 export { Room, type RoomInput, type RoomOutput, type RoomProps } from "./room.ts";
-export { Roster } from "./roster.ts";
+export { type Participant, Roster, type RosterInput, type RosterOutput, type RosterProps } from "./roster.ts";
 export { type Claims, claims } from "./token.ts";

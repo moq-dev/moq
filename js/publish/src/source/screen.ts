@@ -35,7 +35,7 @@ export class Screen {
 
 	/** The video constraints the next picker uses. Browsers require video, so false makes the picker fail. */
 	readonly video: Signal<Video.Constraints | boolean | undefined>;
-	/** The audio constraints the next picker uses, or false (or undefined) to capture video only. */
+	/** The audio constraints the next picker uses, or false to capture video only. */
 	readonly audio: Signal<Audio.Constraints | boolean | undefined>;
 
 	readonly #state = new Phase();
@@ -82,7 +82,7 @@ export class Screen {
 		const pending = (async () =>
 			navigator.mediaDevices.getDisplayMedia({
 				video: this.video.peek(),
-				audio: this.audio.peek(),
+				audio: this.audio.peek() ?? true,
 				// @ts-expect-error TypeScript's DOM lib lacks the Chrome-only `CaptureController`.
 				controller,
 				preferCurrentTab: false,

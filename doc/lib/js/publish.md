@@ -50,7 +50,8 @@ To share a connection the page owns, such as one whose `tokens` renew across
 redials, assign it: `el.connection = new Moq.Connection({ url, tokens })`. The
 element then publishes over it and suspends its own, never dialing, configuring,
 or closing the assigned one; `url` and `versions` keep configuring only the
-element's own. The assigned connection's `enabled` governs the element:
+element's own. Use `effect.get(el.out.connection)` to follow connection swaps.
+The assigned connection's `enabled` governs the element:
 disabling a shared connection suspends every element using it, releasing camera
 and microphone, and assigning an enabled one resumes the element, capture
 included. Assigning `undefined` resumes the element's own connection under its

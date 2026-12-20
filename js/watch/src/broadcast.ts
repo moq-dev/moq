@@ -6,7 +6,7 @@ import type * as Moq from "@moq/net";
 import { Errors as NetError, Path, Track } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { status } from "./flow.ts";
-import { historyWindow, ticksAt, watchDirect } from "./media.ts";
+import { historyWindow, ticksAt } from "./media.ts";
 import { toHang } from "./msf.ts";
 import type { Origin, Sync } from "./sync.ts";
 
@@ -16,7 +16,7 @@ type ReferencedRendition = {
 };
 
 // Whether a rendition's reference names something this consumer can play.
-type Usable = (rel: Path.Relative | undefined, track: string) => boolean;
+type Usable = (rel: Path.Relative | undefined) => boolean;
 
 // Either the catalog's own broadcast, or a sibling to consume by path.
 type RelativeTarget = { local: true } | { local: false; path: Moq.Path.Valid };
@@ -25,9 +25,7 @@ function filterRenditions<T extends ReferencedRendition>(
 	renditions: Record<string, T>,
 	usable: Usable,
 ): Record<string, T> {
-	return Object.fromEntries(
-		Object.entries(renditions).filter(([id, config]) => usable(config.broadcast, Catalog.track(config, id))),
-	);
+	return Object.fromEntries(Object.entries(renditions).filter(([, config]) => usable(config.broadcast)));
 }
 
 interface Coverage {
@@ -135,7 +133,7 @@ function mergeRenditions<T extends Rendition>(
 			if (seen.has(key)) continue;
 			const broadcast = target === base ? undefined : Path.relative(target, base);
 			if (target !== base && broadcast === undefined) continue;
-			if (!usable(broadcast, track)) continue;
+			if (!usable(broadcast)) continue;
 			const { broadcast: _broadcast, ...rest } = config;
 			const rebased = { ...rest, track } as T;
 			if (broadcast !== undefined) rebased.broadcast = broadcast;
@@ -243,8 +241,6 @@ export type BroadcastInput = {
 	 * (`Origin.request`), ranking routes after covering sessions deliver their initial announcements.
 	 */
 	follow: Getter<boolean>;
-	/** Read a known path on this connection without discovery. Overrides `follow` and `origin`. */
-	direct?: Getter<Pick<Moq.Connection, "status" | "consumeBroadcast"> | undefined>;
 
 	/**
 	 * Which catalog format to use. When `undefined` (the default), the format is
@@ -268,9 +264,6 @@ export type BroadcastInput = {
 	 * @internal Driven by the `Player`, which knows what its playout has left.
 	 */
 	tail: Getter<boolean>;
-
-	/** Whether the player can select media after a refusal, independent of playout. @internal */
-	playable: Getter<boolean | undefined>;
 
 	/**
 	 * The clock whose DVR origin the catalog is read at, then followed as playback advances.
@@ -335,7 +328,7 @@ export type BroadcastOutput = {
 
 // What the catalog run reports, where "absent" means no handle to read; `#runStatus` turns that
 // into "connecting" or "offline".
-type Progress = Exclude<Status, "connecting" | "offline"> | "absent" | "empty";
+type Progress = Exclude<Status, "connecting" | "offline"> | "absent";
 
 // A catalog read: the catalog, and the timeline origin it was read at when that matters.
 type Read = { catalog: Catalog.Root; origin?: Origin };
@@ -517,10 +510,8 @@ export class Broadcast {
 	// Whether the publisher finished the catalog, which it does only when it ends the broadcast.
 	readonly #finished = new Signal(false);
 
-	// A refused request ends the catalog read. A refused track leaves the catalog
-	// running so a replacement can restore playback, even if every track failed.
+	// A failed catalog request ends the read.
 	readonly #requestError = new Signal<Error | undefined>(undefined);
-	readonly #failedTracks = new Signal<ReadonlyMap<string, Error>>(new Map());
 
 	// Requests are shared by callers; each owns its restart watch in the origin.
 	readonly #references = new Map<
@@ -533,8 +524,7 @@ export class Broadcast {
 		}
 	>();
 	readonly #refusals = new Signal<
-		| { source: Moq.Origin.Reader | Moq.Broadcast.Consumer; follow: boolean; paths: ReadonlySet<Moq.Path.Valid> }
-		| undefined
+		{ source: Moq.Origin.Reader; follow: boolean; paths: ReadonlySet<Moq.Path.Valid> } | undefined
 	>(undefined);
 
 	// The catalog as published, before renditions this consumer cannot use are dropped. Kept
@@ -566,11 +556,9 @@ export class Broadcast {
 			name: getter(props?.name ?? Path.empty()),
 			enabled: getter(props?.enabled ?? true),
 			follow: getter(props?.follow ?? true),
-			direct: getter(props?.direct),
 			catalogFormat: getter<CatalogFormat | undefined>(props?.catalogFormat),
 			catalog: getter(props?.catalog),
 			tail: getter(props?.tail ?? true),
-			playable: getter(props?.playable),
 			sync: getter(props?.sync),
 			starved: getter(props?.starved ?? false),
 		};
@@ -588,30 +576,13 @@ export class Broadcast {
 	// A connection holds the origin's announcements unsynced while it is not established, and
 	// a bare origin has no session at all; either way nobody has answered yet.
 	#runStatus(effect: Effect): void {
-		let error = effect.get(this.#requestError);
-		const failures = effect.get(this.#failedTracks);
-		if (!error && failures.size) {
-			const catalog = effect.get(this.out.catalog);
-			if (catalog) {
-				// Standalone broadcasts have no player selection to narrow the alternatives.
-				const playable =
-					effect.get(this.in.playable) ??
-					[catalog.video, catalog.audio, catalog.text].some(
-						(section) => section && Object.keys(section.renditions).length,
-					);
-				if (!playable) error = failures.values().next().value;
-			}
-		}
+		const error = effect.get(this.#requestError);
 		this.#out.error.set(error);
 		if (error) {
 			this.#out.status.set("error");
 			return;
 		}
 		const progress = effect.get(this.#progress);
-		if (progress === "empty") {
-			this.#out.status.set("offline");
-			return;
-		}
 		if (progress !== "absent") {
 			const finished = progress === "live" && effect.get(this.#finished);
 			this.#out.status.set(status(progress, false, finished, finished && effect.get(this.in.tail)));
@@ -621,14 +592,6 @@ export class Broadcast {
 		// A disabled broadcast asks nobody, so there is no answer to wait for.
 		if (!effect.get(this.in.enabled)) {
 			this.#out.status.set("offline");
-			return;
-		}
-
-		const direct = this.in.direct && effect.get(this.in.direct);
-		if (direct) {
-			this.#out.status.set(
-				effect.get(direct.status) === "connected" && effect.get(this.out.active) ? "loading" : "connecting",
-			);
 			return;
 		}
 
@@ -667,35 +630,26 @@ export class Broadcast {
 			if (listed && catalog) included.push({ id, path: effect.get(child.in.name), catalog });
 		}
 
-		const direct = this.in.direct && effect.get(this.in.direct);
-		const source = direct ? effect.get(this.out.active) : effect.get(this.in.origin);
+		const source = effect.get(this.in.origin);
 		const applicable =
-			refusals && refusals.source === source && (direct || refusals.follow === effect.get(this.in.follow))
+			refusals && refusals.source === source && refusals.follow === effect.get(this.in.follow)
 				? refusals
 				: undefined;
 		const retained = new Set<Moq.Path.Valid>();
 		const base = effect.get(this.in.name);
-		const failures = direct && effect.get(this.#failedTracks);
-		const remaining = new Map<string, Error>();
-		const usable: Usable = (rel, track) => {
+		const usable: Usable = (rel) => {
 			const target = this.#relativeTarget(effect, rel);
 			if (!target) return false;
 			if (!target.local && applicable?.paths.has(target.path)) {
 				retained.add(target.path);
 				return false;
 			}
-			if (!failures?.size) return true;
-			const key = mediaKey(target.local ? base : target.path, track);
-			const error = failures.get(key);
-			if (!error) return true;
-			remaining.set(key, error);
-			return false;
+			return true;
 		};
 		const catalog = withIncludes(raw, filterCatalog(raw, usable), base, included, usable);
 		effect.set(this.#out.catalog, catalog);
 		effect.set(this.#origin, effect.get(this.#rawOrigin));
 		effect.set(this.#snapshot, effect.get(this.#rawSnapshot));
-		if (failures && remaining.size !== failures.size) this.#failedTracks.set(remaining);
 		// Only remember refusals for references the current catalog still lists.
 		if (applicable !== refusals || (applicable && retained.size !== applicable.paths.size)) {
 			this.#refusals.set(applicable && retained.size ? { ...applicable, paths: retained } : undefined);
@@ -793,49 +747,10 @@ export class Broadcast {
 		return effect.get(held.request.active);
 	}
 
-	#failTrack(key: string, error: Error): void {
-		const failed = this.#failedTracks.peek();
-		if (!failed.has(key)) this.#failedTracks.set(new Map(failed).set(key, error));
-	}
-
-	// The connection shares direct consumers by path. A GOAWAY may replace
-	// the session without changing status, so observe the consumer's end too.
-	#consumeDirect(
-		effect: Effect,
-		connection: Pick<Moq.Connection, "status" | "consumeBroadcast">,
-		path: Moq.Path.Valid,
-		refused?: (error: Error) => void,
-		child?: Broadcast,
-	): Moq.Broadcast.Consumer | undefined {
-		if (effect.get(connection.status) !== "connected") return;
-		try {
-			const consumer = connection.consumeBroadcast(path);
-			if (!consumer) return;
-			// Reacquiring the same sibling during a quality switch must keep its timeline.
-			effect.cleanup(() => queueMicrotask(() => consumer.close()));
-			watchDirect(effect, consumer, (track, error) => {
-				const key = mediaKey(path, track);
-				this.#failTrack(key, error);
-				if (child) child.#failTrack(key, error);
-			});
-			if (effect.get(consumer.closed) === undefined) return consumer;
-		} catch (error) {
-			refused?.(error instanceof Error ? error : new Error(String(error)));
-		}
-		return undefined;
-	}
-
 	// The origin owns restart following; mirror its current handle and terminal refusal.
 	#runBroadcast(effect: Effect): void {
 		const enabled = effect.get(this.in.enabled);
 		if (!enabled) return;
-
-		const direct = this.in.direct && effect.get(this.in.direct);
-		if (direct)
-			effect.cleanup(() => {
-				this.#requestError.set(undefined);
-				if (this.#failedTracks.peek().size) this.#failedTracks.set(new Map());
-			});
 
 		const resolve = effect.get(this.#resolve);
 		if (resolve) {
@@ -844,13 +759,6 @@ export class Broadcast {
 		}
 
 		const name = effect.get(this.in.name);
-		if (direct) {
-			effect.set(
-				this.#out.active,
-				this.#consumeDirect(effect, direct, name, (error) => this.#requestError.set(error)),
-			);
-			return;
-		}
 		const origin = effect.get(this.in.origin);
 		if (!origin) return;
 
@@ -899,7 +807,6 @@ export class Broadcast {
 		const sync = effect.get(this.in.sync);
 
 		if (format === "manual") {
-			if (this.in.direct && effect.get(this.in.direct) && !effect.get(this.out.active)) return;
 			// Parse the caller-supplied catalog into the effective output with the same schema and
 			// checks as a fetched one, minus the throw: this runs in the effect body, where an
 			// exception would surface as an unhandled error.
@@ -948,7 +855,7 @@ export class Broadcast {
 		const latest = (scope: Effect, origin?: Origin) =>
 			format === "hang" ? readLatest(scope, track, origin) : readMsf(scope, track, name, origin);
 		if (!sync) {
-			this.#readCatalog(effect, broadcast, name, format, latest(effect), false);
+			this.#readCatalog(effect, name, format, latest(effect), false);
 			return;
 		}
 		const timeline = format === "hang" ? hangTimeline : msfTimeline(name);
@@ -967,7 +874,7 @@ export class Broadcast {
 						latest: () => latest(scope, origin),
 					})
 				: latest(scope, origin);
-			this.#readCatalog(scope, broadcast, name, format, reads, true);
+			this.#readCatalog(scope, name, format, reads, true);
 		});
 	}
 
@@ -979,14 +886,7 @@ export class Broadcast {
 
 	// Apply each catalog `reads` yields until it ends or `scope` reruns. A read `replaced` by a read at
 	// another origin leaves its catalog to the next one.
-	#readCatalog(
-		scope: Effect,
-		broadcast: Moq.Broadcast.Consumer,
-		name: Path.Valid,
-		format: CatalogFormat,
-		reads: Reads,
-		replaced: boolean,
-	): void {
+	#readCatalog(scope: Effect, name: Path.Valid, format: CatalogFormat, reads: Reads, replaced: boolean): void {
 		scope.spawn(async () => {
 			let status: Progress = "absent";
 			let received = false;
@@ -1015,14 +915,6 @@ export class Broadcast {
 				}
 			} catch (err) {
 				if (err instanceof Catalog.UnsupportedVersion) status = "unsupported";
-				if (
-					this.in.direct?.peek() &&
-					status !== "unsupported" &&
-					!scope.abort.aborted &&
-					NetError.retry(err) !== NetError.Retry.Same
-				) {
-					this.#requestError.set(err instanceof Error ? err : new Error(String(err)));
-				}
 				if (err instanceof NetError.Stream)
 					console.debug("catalog subscription ended", this.in.name.peek(), err);
 				else console.error("error fetching catalog", this.in.name.peek(), err);
@@ -1030,16 +922,6 @@ export class Broadcast {
 				if (!finished && !(replaced && scope.abort.aborted)) {
 					this.#raw.set(undefined);
 					this.#place(undefined);
-					// An open direct handle can outlive its catalog reader. Do not confuse
-					// that terminal state with the gap before a new reader starts.
-					if (
-						status === "absent" &&
-						!scope.abort.aborted &&
-						this.in.direct?.peek() &&
-						broadcast.closed.peek() === undefined
-					) {
-						status = "empty";
-					}
 					this.#progress.set(status);
 				}
 			}
@@ -1070,7 +952,7 @@ export class Broadcast {
 		const origin = effect.get(this.in.origin);
 		// Nothing to ask yet. `relativeBroadcast` still bails on the missing origin, and this
 		// keeps a reconnect from briefly hiding every cross-broadcast rendition from selection.
-		if (!origin || (this.in.direct && effect.get(this.in.direct))) return { local: false, path: resolved };
+		if (!origin) return { local: false, path: resolved };
 
 		// Without an announcement gate (disabled, or no session supports discovery),
 		// resolve blind rather than waiting for an announcement that never comes. With the
@@ -1111,14 +993,13 @@ export class Broadcast {
 	): Moq.Broadcast.Consumer | undefined {
 		const target = this.#relativeTarget(effect, rel);
 		if (!target) return undefined;
-		const direct = this.in.direct && effect.get(this.in.direct);
-		if (target.local && !(direct && child)) return effect.get(this.out.active);
+		if (target.local) return effect.get(this.out.active);
 
 		if (!effect.get(this.in.enabled)) return undefined;
 
-		const source = direct ? effect.get(this.out.active) : effect.get(this.in.origin);
+		const source = effect.get(this.in.origin);
 		if (!source) return undefined;
-		const path = target.local ? effect.get(this.in.name) : target.path;
+		const path = target.path;
 		const reject = (error: Error) => {
 			if (child) {
 				effect.set(child.#requestError, error, undefined);
@@ -1126,15 +1007,12 @@ export class Broadcast {
 			}
 			const follow = this.in.follow.peek();
 			const previous = this.#refusals.peek();
-			const paths =
-				previous?.source === source && (direct || previous.follow === follow) ? previous.paths : undefined;
+			const paths = previous?.source === source && previous.follow === follow ? previous.paths : undefined;
 			if (paths?.has(path)) return;
 			this.#refusals.set({ source, follow, paths: new Set([...(paths ?? []), path]) });
 			console.warn("broadcast reference refused", path, error);
 		};
-		if (direct) return this.#consumeDirect(effect, direct, path, reject, child);
-		const origin = effect.get(this.in.origin);
-		return origin && this.#requestReference(effect, origin, path, reject);
+		return this.#requestReference(effect, source, path, reject);
 	}
 
 	/**
@@ -1176,7 +1054,6 @@ export class Broadcast {
 			name: new Derived([name], (name) => name ?? Path.empty()),
 			enabled: new Derived([enabled], (enabled) => enabled === true),
 			follow: this.in.follow,
-			direct: this.in.direct,
 		});
 		child.#resolve.set((run) => {
 			const selected = run.get(entry);

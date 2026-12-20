@@ -5,6 +5,7 @@ import { Audio } from "@moq/publish";
 import { Broadcast } from "@moq/publish";
 import { Connection } from "@moq/net";
 import { Effect } from "@moq/signals";
+import { Getter } from "@moq/signals";
 import { Path } from "@moq/net";
 import { Preview } from "@moq/publish";
 import { Readonlys } from "@moq/signals";
@@ -58,6 +59,9 @@ export default class extends HTMLElement {
 	get name(): Path.Valid;
 	set name(value: Path.Valid | string);
 	static observedAttributes: readonly ["url", "versions", "name", "muted", "visible", "invisible", "source", "preview", "backend", "announce", "stats", "echo-path", "idle"];
+	readonly out: {
+		readonly connection: Getter<Connection>;
+	};
 	get preview(): Preview.Mode;
 	set preview(value: Preview.Mode);
 	readonly signals: Effect;

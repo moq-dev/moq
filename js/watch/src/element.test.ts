@@ -62,6 +62,8 @@ test("a lent connection suspends the element's own and is followed, never config
 	const { default: MoqWatch } = await import("./element.ts");
 	const el = new MoqWatch();
 	const own = el.connection;
+	const { connection } = el.out;
+	expect(connection.peek()).toBe(own);
 	using first = new FakeConnection();
 	using second = new FakeConnection();
 	const probe = spyOn(first.probe, "subscribe");
@@ -73,6 +75,7 @@ test("a lent connection suspends the element's own and is followed, never config
 		el.connectedCallback();
 		await yieldNow();
 		expect(el.connection).toBe(first);
+		expect(connection.peek()).toBe(first);
 		expect(own.enabled.peek()).toBe(false);
 		expect(own.status.peek()).toBe("disconnected");
 		expect(el.broadcast.in.origin.peek()).toBe(first.origin.peek());
@@ -85,7 +88,9 @@ test("a lent connection suspends the element's own and is followed, never config
 		expect(probeChanged).not.toHaveBeenCalled();
 
 		// Swapped while mounted.
+		const changed = connection.changed();
 		el.connection = second;
+		expect(await changed).toBe(second);
 		await yieldNow();
 		expect(el.broadcast.in.origin.peek()).toBe(second.origin.peek());
 		expect(own.enabled.peek()).toBe(false);
@@ -95,6 +100,7 @@ test("a lent connection suspends the element's own and is followed, never config
 		el.connection = undefined;
 		await yieldNow();
 		expect(el.connection).toBe(own);
+		expect(connection.peek()).toBe(own);
 		expect(own.enabled.peek()).toBe(true);
 		expect(el.broadcast.in.origin.peek()).toBe(own.origin.peek());
 

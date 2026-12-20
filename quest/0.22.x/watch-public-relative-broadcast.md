@@ -12,7 +12,7 @@ Decided 2026-12-18 (maintainer, `/quest-import` of [#12516](https://github.com/m
 
 Steps:
 
-- Account for [moq-dev/moq#12572](https://github.com/moq-dev/moq/pull/12572) (`/quest/0.22.0/cleanup-js-unpublished-apis.md`), which removes `direct?` from `Broadcast` in `js/watch/src/broadcast.ts`.
+- Account for PR #12572, which removes `direct?` from `Broadcast` in `js/watch/src/broadcast.ts`.
 - Remove `@internal` from `Broadcast.relativeBroadcast(effect: Effect, rel: Path.Relative | undefined): Moq.Broadcast.Consumer | undefined` (`js/watch/src/broadcast.ts:1103`, or verify its final public name alongside `Broadcast.include(effect, id)`), confirming all parameter and return types are public exports and its TSDoc clearly distinguishes resolving a track entry's relative `broadcast` consumer from `Broadcast.include(effect, id)`'s child `Broadcast`.
 - Add a unit test in `js/watch` verifying an external track reader resolving a relative `broadcast` reference shares the parent's origin, announcement gate, and refusal handling.
 - Regenerate `js/watch/api/index.api.md`, document the public call in `doc/lib/js/watch.md`, and verify `just api-diff --deny --changed=origin/release js`.
@@ -25,4 +25,4 @@ Public API: additive `Broadcast.relativeBroadcast` export in `@moq/watch`. Wire:
 
 ## Related
 
-- [Clean up unpublished JS APIs (@moq/auth, @moq/room, @moq/publish, @moq/watch)](/quest/0.22.0/cleanup-js-unpublished-apis.md) - removes `direct?` from `js/watch/src/broadcast.ts` ahead of `0.22.x`
+- PR #12572 removes `direct?` from `js/watch/src/broadcast.ts` ahead of `0.22.x`.

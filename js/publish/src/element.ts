@@ -182,8 +182,11 @@ export default class MoqPublish extends HTMLElement {
 	readonly #internal: Moq.Connection;
 	// A page-owned connection lent via `connection`, which suspends the internal one.
 	readonly #borrowed = new Signal<Moq.Connection | undefined>(undefined);
-	/** @internal The connection in use, for the UI to follow a swap. */
-	readonly activeConnection: Getter<Moq.Connection>;
+	/** Read-only signals from the element. */
+	readonly out: {
+		/** The connection in use, including any connection lent by the page. */
+		readonly connection: Getter<Moq.Connection>;
+	};
 	#capture: Video.Capture;
 	/** The broadcast being published. */
 	readonly broadcast: Broadcast;
@@ -274,7 +277,7 @@ export default class MoqPublish extends HTMLElement {
 		this.signals.cleanup(() => this.#gate.close());
 
 		const active = new Derived([this.#borrowed], (borrowed) => borrowed ?? this.#internal);
-		this.activeConnection = active;
+		this.out = { connection: active };
 		const allocator = follow(new Derived([active], (connection) => connection.allocator));
 
 		this.signals.run((effect) => {
@@ -693,7 +696,7 @@ export default class MoqPublish extends HTMLElement {
 	 * the element never dials, configures, or closes; assigning undefined resumes the element's own.
 	 */
 	get connection(): Moq.Connection {
-		return this.#borrowed.peek() ?? this.#internal;
+		return this.out.connection.peek();
 	}
 
 	set connection(value: Moq.Connection | undefined) {
@@ -704,7 +707,7 @@ export default class MoqPublish extends HTMLElement {
 		this.#gate.borrow(borrowed?.enabled);
 	}
 
-	/** The relay URL of the element's own connection, mirrored by the `url` attribute. */
+	/** The `url` attribute configures only the element's own connection. Invalid markup still suspends the element. */
 	get url(): URL | undefined {
 		return this.#internal.url.peek();
 	}
@@ -714,7 +717,7 @@ export default class MoqPublish extends HTMLElement {
 		this.#accept("url");
 	}
 
-	/** The protocol versions the element's own connection offers, most preferred first; undefined offers the defaults. */
+	/** Versions for the element's own connection, most preferred first. Undefined offers the defaults. Invalid markup still suspends the element. */
 	get versions(): readonly string[] | undefined {
 		return this.#internal.versions.peek();
 	}

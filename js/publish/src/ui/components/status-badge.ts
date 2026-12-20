@@ -44,7 +44,7 @@ export function statusBadge(parent: Effect, publish: MoqPublish): HTMLElement {
 	wrapper.append(dot, text);
 
 	parent.run((effect) => {
-		const connection = effect.get(publish.activeConnection);
+		const connection = effect.get(publish.out.connection);
 		const url = effect.get(connection.url);
 		const status = effect.get(connection.status);
 		const audioCapture = effect.get(publish.audio.in.capture);

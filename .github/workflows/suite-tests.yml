@@ -91,8 +91,6 @@ jobs:
             shell: .#rs
           - recipe: rs render-sw
             shell: .#rs
-          - recipe: test unlisted
-            shell: .#default
           - recipe: test qmux
             shell: .#default
           - recipe: rs v4l2

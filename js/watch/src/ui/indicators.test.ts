@@ -27,7 +27,7 @@ test("indicators follow a swapped connection while the broadcast is unchanged", 
 		broadcast: player.broadcast,
 		controls: player.in,
 		connection: refusing,
-		activeConnection: active,
+		out: { connection: active },
 	};
 
 	const effect = new Effect();

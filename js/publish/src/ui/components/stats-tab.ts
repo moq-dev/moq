@@ -70,7 +70,7 @@ export function statsTab(parent: Effect, publish: MoqPublish): HTMLElement {
 	});
 
 	parent.run((effect) => {
-		const connection = effect.get(publish.activeConnection);
+		const connection = effect.get(publish.out.connection);
 		const url = effect.get(connection.url);
 		const status = effect.get(connection.status);
 		const name = effect.get(publish.broadcast.in.name);

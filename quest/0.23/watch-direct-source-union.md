@@ -6,7 +6,7 @@
 
 ## Plan
 
-Decided 2026-12-18 (maintainer, `/quest-plan` pre-`0.22.x` audit): ✅ drop the unpublished `direct?` overriding flag from `@moq/watch` in [cleanup-js-unpublished-apis](/quest/0.22.0/cleanup-js-unpublished-apis.md) (originally added in [moq-dev/moq#11130](https://github.com/moq-dev/moq/pull/11130)) and re-introduce direct watching here in `0.23` with a single unrepresentable-conflict shape (rejected: shipping parallel overriding `direct?` in `0.22.1`).
+Decided 2026-12-18 (maintainer, `/quest-plan` pre-`0.22.x` audit): ✅ drop the unpublished `direct?` overriding flag from `@moq/watch` in the 0.22.x cleanup (originally added in [moq-dev/moq#11130](https://github.com/moq-dev/moq/pull/11130)) and re-introduce direct watching here in `0.23` with a single unrepresentable-conflict shape (rejected: shipping parallel overriding `direct?` in `0.22.1`).
 
 Steps:
 - Model broadcast resolution on `BroadcastInput` / `PlayerInput` as a single discriminated source (or wrap `Connection.consumeBroadcast` as an `Origin.Reader` implementation so `Broadcast` and `Player` take one source field with no overriding `direct?` flag).
@@ -17,4 +17,4 @@ Public API: breaking in `@moq/watch` (if replacing `origin`/`follow` with a sing
 
 ## Related
 
-- [Clean up unpublished JS APIs (@moq/auth, @moq/room, @moq/publish, @moq/watch)](/quest/0.22.0/cleanup-js-unpublished-apis.md) - dropped the unpublished `direct?` flag ahead of `0.22.1`
+- The 0.22.x cleanup dropped the unpublished `direct?` flag ahead of `0.22.1`.

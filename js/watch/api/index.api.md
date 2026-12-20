@@ -5,7 +5,6 @@ import { AudioConfig } from "@moq/hang/catalog";
 import { Bandwidth } from "@moq/net";
 import { BufferedRanges } from "@moq/hang/container";
 import { Catalog } from "@moq/msf";
-import { Connection } from "@moq/net";
 import { Duration } from "@moq/clock";
 import { Echo } from "@moq/hang";
 import { Effect } from "@moq/signals";
@@ -118,7 +117,6 @@ export class Broadcast {
 export type BroadcastInput = {
 	catalog: Getter<Root | undefined>;
 	catalogFormat: Getter<CatalogFormat | undefined>;
-	direct?: Getter<Pick<Connection, "consumeBroadcast" | "status"> | undefined>;
 	enabled: Getter<boolean>;
 	follow: Getter<boolean>;
 	name: Getter<Path.Valid>;
@@ -186,7 +184,6 @@ export type PlayerInput = {
 	catalog: Getter<Root | undefined>;
 	catalogFormat: Getter<CatalogFormat | undefined>;
 	delay: Getter<Delay>;
-	direct?: Getter<Pick<Connection, "consumeBroadcast" | "status"> | undefined>;
 	enabled: Getter<boolean>;
 	follow: Getter<boolean>;
 	lookahead: Getter<Duration>;
@@ -229,6 +226,7 @@ export class Sync {
 	now(): Duration | undefined;
 	readonly out: Readonlys<SyncOutput>;
 	reset(): void;
+	seek(timestamp: Duration): void;
 }
 
 export type SyncInput = {
