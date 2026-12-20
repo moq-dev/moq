@@ -1,5 +1,6 @@
 #[cfg(test)]
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+use std::net::SocketAddr;
 
 use kuic::connection::Error as ConnectionError;
 
@@ -49,8 +50,7 @@ impl Incoming {
 	}
 
 	/// The peer's UDP address
-	#[cfg(test)]
-	pub(super) fn remote_address(&self) -> SocketAddr {
+	pub(crate) fn remote_address(&self) -> SocketAddr {
 		self.0.as_ref().unwrap().inner.remote_address()
 	}
 }

@@ -93,6 +93,12 @@ pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = moq_net::server::DEFAULT
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct Config {
+	/// Declarative admission policy applied before a QUIC TLS handshake, for `moq-relay`'s
+	/// cluster listener via the private `_relay` feature.
+	#[cfg(any(feature = "_relay", test))]
+	#[usage(skip)]
+	#[serde(skip)]
+	pub pre_handshake: Option<PreHandshake>,
 	/// Listen for QUIC (UDP) on the given address. Defaults to `[::]:443`.
 	///
 	/// Text configuration accepts socket addresses and `host:port` names. Hostnames
@@ -244,6 +250,17 @@ pub struct Config {
 	#[usage(skip)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) quic: Option<crate::quic::Config>,
+}
+
+/// Bounds work that an untrusted QUIC source can hold before TLS completes.
+///
+/// Exposed via the private `_relay` feature for `moq-relay`'s cluster listener.
+#[cfg(any(feature = "_relay", test))]
+#[derive(Clone, Copy, Debug)]
+pub struct PreHandshake {
+	/// Maximum number of simultaneous pre-handshake connections from one source IPv4 address or
+	/// IPv6 /64 prefix.
+	pub max_per_source: std::num::NonZeroUsize,
 }
 
 /// QUIC stateless reset settings (`[listen.reset]`, `--listen-reset-*`).
@@ -611,6 +628,8 @@ impl Config {
 			listen: _,
 			legacy: _,
 			quic: _,
+			#[cfg(any(feature = "_relay", test))]
+				pre_handshake: _,
 		} = self;
 
 		Ok(Resolved {
