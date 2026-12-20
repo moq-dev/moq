@@ -1148,51 +1148,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clack-common"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ca905d78f46117492bce49e64a765f8b3f5c71794486a1369242721860e2640"
-dependencies = [
- "bitflags 2.13.2",
- "clap-sys",
-]
-
-[[package]]
-name = "clack-extensions"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "733d43b7ebd76a65931e8de2aa077200add4902514f4bda941c99326c14937dd"
-dependencies = [
- "bitflags 2.13.2",
- "clack-common",
- "clack-host",
- "clack-plugin",
- "clap-sys",
-]
-
-[[package]]
-name = "clack-host"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "103a00f784a6477d82dc4580ea125e875074729c2703ccb29e5e9fb40bea5308"
-dependencies = [
- "clack-common",
- "clap-sys",
- "libloading 0.8.9",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
-name = "clack-plugin"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d36954ed91d485b42f8329b12618e6ec398cc806a8e1f5ae8a50ccaba1d9b94f"
-dependencies = [
- "clack-common",
- "clap-sys",
-]
-
-[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1212,12 +1167,6 @@ dependencies = [
  "clap_builder",
  "clap_derive",
 ]
-
-[[package]]
-name = "clap-sys"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a76abbdb2907f6fd97fb6bc0b7be96b77d328f2dd9669d1075cc03369ed22154"
 
 [[package]]
 name = "clap_builder"
@@ -1289,12 +1238,6 @@ checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "com-scrape-types"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ce183b975b8fc736a20919c4002717255fbd867df575c792aeefa9a56a73ad0"
 
 [[package]]
 name = "combine"
@@ -4253,22 +4196,17 @@ version = "0.22.0"
 dependencies = [
  "block2 0.6.2",
  "bytes",
- "clack-extensions",
- "clack-host",
- "clack-plugin",
  "cpal",
  "dispatch2",
  "hang",
  "kio",
  "kodecs-opus",
  "libc",
- "libloading 0.9.1",
  "moq-hls",
  "moq-mux",
  "moq-net",
  "nnnoiseless",
  "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
  "objc2-audio-toolbox",
  "objc2-av-foundation",
  "objc2-core-audio-types",
@@ -4292,11 +4230,9 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-test",
- "vst3",
  "windows 0.101.0",
  "windows-core 0.101.0",
  "workspace-hack",
- "x11rb 0.14.0",
 ]
 
 [[package]]
@@ -5552,17 +5488,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-app-kit"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
-dependencies = [
- "bitflags 2.13.2",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
 name = "objc2-audio-toolbox"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5846,7 +5771,7 @@ checksum = "a1a1ae721c5e35be65f01a03b6d2ac13a54cb4fa70d8a5da293d7b0020261398"
 dependencies = [
  "block2 0.5.1",
  "objc2 0.5.2",
- "objc2-app-kit 0.2.2",
+ "objc2-app-kit",
  "objc2-foundation 0.2.2",
 ]
 
@@ -9578,15 +9503,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
-name = "vst3"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31e3fe7a6f028ded8c5a9984cf283319e6dc63572c9b71da1d4ee9d71d3b6bf"
-dependencies = [
- "com-scrape-types",
-]
-
-[[package]]
 name = "vt100"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10504,7 +10420,7 @@ dependencies = [
  "memmap2",
  "ndk",
  "objc2 0.5.2",
- "objc2-app-kit 0.2.2",
+ "objc2-app-kit",
  "objc2-foundation 0.2.2",
  "objc2-ui-kit 0.2.2",
  "orbclient",
@@ -10593,8 +10509,6 @@ dependencies = [
  "camino",
  "cc",
  "chrono",
- "clack-extensions",
- "clack-host",
  "clap",
  "clap_builder",
  "const-oid",
@@ -10721,8 +10635,6 @@ dependencies = [
  "windows-sys 0.61.2",
  "winnow 0.7.15",
  "winnow 1.0.4",
- "x11rb 0.14.0",
- "x11rb-protocol 0.14.0",
  "xxhash-rust",
  "zerocopy",
  "zeroize",

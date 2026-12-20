@@ -39,9 +39,9 @@
 //! - [`playout`] places a decoded track on a shared presentation clock, as a
 //!   native player plays it beside video, writing to a [`bus`] or any
 //!   [`playout::Output`]. Only its `playback` output needs the `playback` feature.
-//! - [`filter`] runs a per-source chain of noise suppression, gate,
-//!   compressor, limiter, ducking, and out-of-process CLAP and VST3 plugins on a
-//!   capture before it fans out, configured live through `capture::Config::filters`.
+//! - `filter` runs a per-source chain of noise suppression, gate,
+//!   compressor, limiter, and ducking on a capture before it fans out. Enable the
+//!   `filter` feature to use it with `capture::Config::filters`.
 //! - `bus` mixes any number of PCM sources, each with its own gain, mute, pan,
 //!   sync delay, and meter, into several mixes advanced on the caller's own
 //!   clock: a studio's program audio and its return feeds.
@@ -97,12 +97,7 @@ pub mod bus;
 pub mod capture;
 pub mod decode;
 pub mod encode;
-// Only a capture source runs a chain; without `capture` the types still build
-// so a configuration can be written once for every build.
-#[cfg_attr(
-	not(any(test, feature = "capture")),
-	allow(dead_code, reason = "only capture runs a filter chain")
-)]
+#[cfg(feature = "filter")]
 pub mod filter;
 
 #[cfg(feature = "playback")]

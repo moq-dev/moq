@@ -6,7 +6,7 @@ use nnnoiseless::DenoiseState;
 use sonora::config::{MaxProcessingRate, NoiseSuppression, NoiseSuppressionLevel, Pipeline};
 use sonora::{AudioProcessing, StreamConfig};
 
-use super::{Filter, Reporter, Stage};
+use super::{Filter, Stage, Suppress};
 use crate::Error;
 use crate::resample::Resampler;
 
@@ -23,19 +23,6 @@ const SCALE: f32 = 32_768.0;
 /// about 10 ms each: RNNoise's overlapping windows, and WebRTC's band split and
 /// overlap-add. Measured by cross-correlation in `delay_matches_its_latency`.
 const DELAY: usize = 963;
-
-/// Removes background noise, such as fans, hum, hiss, and traffic.
-///
-/// Runs WebRTC's statistical suppressor, which takes steady noise like a
-/// preamp's hiss down by about 21 dB, then RNNoise's neural network, which
-/// takes the rumble of a fan or a road down by 40 and cleans what is left from
-/// under speech. Both run at 48 kHz: a source at another rate is resampled on
-/// the way in and back on the way out. Delays the source by 20 ms; a source
-/// whose blocks are not 10 ms at 48 kHz waits up to another block and 20 ms
-/// more while its first blocks arrive. Clips at full scale.
-#[derive(Clone, Debug, Default, PartialEq)]
-#[non_exhaustive]
-pub struct Suppress {}
 
 impl Suppress {
 	pub(super) fn build(&self, sample_rate: u32, channels: usize) -> Result<Box<dyn Stage>, Error> {
@@ -186,7 +173,7 @@ impl Stage for SuppressStage {
 		self.algorithmic + self.held
 	}
 
-	fn update(&mut self, filter: &Filter, _reporter: &Reporter, _kept: bool) -> bool {
+	fn update(&mut self, filter: &Filter) -> bool {
 		matches!(filter, Filter::Suppress(_))
 	}
 }

@@ -390,7 +390,7 @@ case "$action" in
         # CI keeps Cargo's per-crate build timings, which queue-build.yml uploads.
         timings=()
         [[ "${GITHUB_ACTIONS:-}" != true ]] || timings=(--timings)
-        features=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-cli/play moq-cli/openh264 moq-relay/test-support)
+        features=(moq-video/capture moq-video/openh264 moq-audio/capture moq-audio/playback moq-audio/filter moq-cli/play moq-cli/openh264 moq-relay/test-support)
         # moq-net's own dev-dependency leaves `async` off so `just rs no-async`
         # still builds without it, yet most of its integration tests open with
         # `#![cfg(feature = "async")]`, so a test-only diff would compile them away.
@@ -426,8 +426,6 @@ case "$action" in
             # that; the whole workspace finding none really is wrong.
             run=(--no-tests=pass -E "$filter")
         fi
-        # The plugin host's tests load an example library, which nextest never builds.
-        if wants moq-audio; then just rs test-plugins; fi
         just rs test "${build[@]}" ${run[@]+"${run[@]}"} ${timings[@]+"${timings[@]}"}
         # kuic's suite again on the many-path route, from the same build.
         if [[ "$packages" == ALL || " $names" == *" kuic "* ]]; then

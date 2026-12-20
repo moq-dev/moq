@@ -71,5 +71,5 @@ if [[ $suite == media || $suite == all ]]; then
     fi
     "${nextest[@]}" "${common[@]}" -p moq-ffi -p moq-transcode --lib
     # Exercise device code without sound servers or a separately built plugin.
-    "${nextest[@]}" "${common[@]}" -p moq-audio --features capture,playback --lib --tests
+    "${nextest[@]}" "${common[@]}" -p moq-audio --features capture,playback,filter --lib --tests
 fi

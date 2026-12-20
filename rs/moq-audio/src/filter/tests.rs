@@ -1,5 +1,7 @@
 use super::*;
 use crate::Layout;
+use crate::encode::Input;
+use moq_net::clock::Instant;
 
 const RATE: u32 = 48_000;
 /// 10 ms, the common capture callback size.
@@ -55,33 +57,13 @@ fn square(amplitude: f32, frames: usize, channels: usize) -> Vec<f32> {
 }
 
 #[test]
-fn status_follows_the_source_lifecycle() {
+fn only_one_source_can_attach_at_a_time() {
 	let chain = chain(vec![Filter::Gate(Gate::default()), Filter::Limiter(Limiter::default())]);
-	assert_eq!(chain.status(), vec![Status::Idle, Status::Idle]);
 	let runner = chain.attach(&input(1)).unwrap();
-	assert_eq!(chain.status(), vec![Status::Running, Status::Running]);
 	assert!(matches!(chain.attach(&input(1)), Err(Error::Busy(_))));
 	drop(runner);
-	assert_eq!(chain.status(), vec![Status::Idle, Status::Idle]);
 	// The attachment was released.
 	drop(chain.attach(&input(1)).unwrap());
-}
-
-#[tokio::test(start_paused = true)]
-async fn observers_wake_on_status_changes() {
-	let mut observer = chain(vec![Filter::Gate(Gate::default())]);
-	assert_eq!(observer.changed().await, vec![Status::Idle]);
-	let mut runner = observer.attach(&input(1)).unwrap();
-	assert_eq!(observer.changed().await, vec![Status::Running]);
-	observer
-		.set(vec![
-			Filter::Gate(Gate::default()),
-			Filter::Suppress(Suppress::default()),
-		])
-		.unwrap();
-	assert_eq!(observer.changed().await, vec![Status::Loading, Status::Loading]);
-	run(&mut runner, &[0.0; BLOCK], 1);
-	assert_eq!(observer.changed().await, vec![Status::Running, Status::Running]);
 }
 
 #[test]
@@ -323,7 +305,6 @@ fn rumble(seed: u32, frames: usize, level: f32) -> Vec<f32> {
 fn suppressed(noise: &[f32], rate: u32) -> f32 {
 	let chain = chain(vec![Filter::Suppress(Suppress::default())]);
 	let mut runner = chain.attach(&Input::new(rate, Layout::Mono)).unwrap();
-	assert_eq!(chain.status(), vec![Status::Running]);
 	let block = rate as usize / 100;
 	let mut out = Vec::with_capacity(noise.len());
 	for samples in noise.chunks(block) {
