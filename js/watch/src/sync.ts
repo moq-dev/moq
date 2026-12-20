@@ -2,6 +2,7 @@ import { Duration, Instant, now, sleep } from "@moq/clock";
 import { Container } from "@moq/hang";
 import type { Path } from "@moq/net";
 import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
+import { bound } from "./audio/latency.ts";
 import { CAP } from "./audio/stretch.ts";
 
 /**
@@ -17,6 +18,20 @@ import { CAP } from "./audio/stretch.ts";
  * off: a ring with no depth underruns, so the audio decoder unsubscribes and flushes its ring.
  */
 export type Delay = "instant" | "auto" | Duration;
+
+/** A track's automatic target split into network and presentation latency. */
+export type TrackDelay = {
+	network: Duration;
+	extra: Duration;
+	/** The part of extra already compensated by the speaker clock. */
+	output?: Duration;
+};
+
+type TrackTarget = Duration | TrackDelay;
+
+function targetParts(target: TrackTarget): TrackDelay {
+	return Duration.is(target) ? { network: target, extra: Duration.ZERO } : target;
+}
 
 /** The default {@link SyncInput.stretch}: how far live audio may trail the clock before it skips onto it. @internal */
 export const STRETCH = Duration.millis(200);
@@ -77,7 +92,7 @@ export type SyncInput = {
 	 *
 	 * Zero turns the time stretch off: received audio plays unaltered, late audio is skipped, an
 	 * underrun is silence, and drift against the publisher's clock is corrected by a small skip or
-	 * pad. Video is unaffected either way: it stays on the clock.
+	 * pad. Video follows a rise immediately when established audio cannot stretch onto it.
 	 */
 	stretch: Getter<Duration>;
 };
@@ -142,7 +157,9 @@ export type Span = { start: Duration; end: Duration; lead?: Duration; complete?:
 /** What a track holds in the shared clock. @internal */
 export type TrackProps = {
 	/** The track's "auto" playout target, unset until it has one. */
-	target: Getter<Duration | undefined>;
+	target: Getter<TrackTarget | undefined>;
+	/** Whether this track is audio and currently has an established output. @internal */
+	sounding?: () => boolean;
 	/** For buffered startup: undefined is inactive, null is selected but has no playable span yet. */
 	startup?: Getter<Span | null | undefined>;
 	/** Read on demand so pending renditions never replace the active path's estimate. */
@@ -247,7 +264,7 @@ export class Clock {
 
 		// The arrival that closes a window counts in it and opens the next.
 		part.window = { start: at, least: ref };
-		if (part.anchor === undefined || window.least - part.anchor <= this.out.delay.peek().asMillis() / 2) {
+		if (part.anchor === undefined || window.least - part.anchor <= this.#network.asMillis() / 2) {
 			return false;
 		}
 		part.anchor = window.least;
@@ -387,25 +404,42 @@ export class Clock {
 
 	// Only presentation eases into a higher target. Audio needs the full output lead from
 	// its first read, and subscriptions and buffer sizes must follow the target immediately.
-	#pacing: "manual" | "steady" | { at: number; from: number } = "manual";
+	#pacing: "manual" | "steady" | { at: number; from: number; sounding: boolean } = "manual";
+	#network = Duration.ZERO;
+	#output = Duration.ZERO;
 
-	setDelay(delay: Duration, auto: boolean): void {
+	setDelay(delay: Duration, network: Duration, output: Duration, auto: boolean): void {
 		const previous = this.out.delay.peek();
-		if (auto && this.#pacing !== "manual" && previous.eq(delay)) return;
+		const deviceRise = output.saturatingSub(this.#output).asMillis();
+		this.#network = network;
+		this.#output = output;
+		const pacing = this.#pacing;
+		if (auto && pacing !== "manual" && previous.eq(delay)) return;
 		const at = wall();
-		const from = this.#presentation(at);
-		// A smaller target can still be a rise from where video is now, e.g. when an
-		// opening packet refines the codec duration. Bound the whole outstanding rise.
+		const current = this.#presentation(at);
+		// An opening packet can refine a cold join after the first audio has sounded.
+		const sounding =
+			typeof pacing !== "string" && current < previous.asMillis()
+				? pacing.sounding
+				: this.parts.peek().some(({ props }) => props.sounding?.());
+		// The ring renders further ahead when the device gets slower. Only the remaining
+		// rise slows established audio, so video must take the device step immediately.
+		const from = current + (sounding ? deviceRise : 0);
 		const gap = delay.asMillis() - from;
+		const cap = sounding
+			? bound({ delay, maxDelay: delay.add(this.in.lookahead.peek()), stretch: this.in.stretch.peek() }).min(
+					MAX_RISE,
+				)
+			: MAX_RISE;
 		this.#pacing =
 			auto &&
-			this.#pacing !== "manual" &&
+			pacing !== "manual" &&
 			this.phase.peek() === "playing" &&
 			this.out.reference.peek() !== undefined &&
-			from > 0 &&
+			current > 0 &&
 			gap > 0 &&
-			gap <= MAX_RISE.asMillis()
-				? { at, from }
+			gap <= cap.asMillis()
+				? { at, from, sounding }
 				: auto
 					? "steady"
 					: "manual";
@@ -710,18 +744,26 @@ export class Sync {
 		if (dvr && effect.get(this.#clock.phase) === "playing") return;
 
 		let delay = Duration.ZERO;
+		let network = Duration.ZERO;
+		let output = Duration.ZERO;
 		if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
 			for (const { props } of effect.get(this.#clock.parts)) {
-				delay = delay.max(effect.get(props.target) ?? Duration.ZERO);
+				const target = effect.get(props.target);
+				if (!target) continue;
+				const parts = targetParts(target);
+				delay = delay.max(parts.network.add(parts.extra));
+				network = network.max(parts.network).min(DELAY_MAX);
+				if (parts.output) output = output.max(parts.output);
 			}
 			// Capped once, on the resolved delay, so audio and video stay on one clock. The
 			// subscription's live join max follows it.
 			delay = delay.min(DELAY_MAX);
 		}
 
-		this.#clock.setDelay(delay, !dvr && mode === "auto");
+		if (mode !== "auto") network = delay;
+		this.#clock.setDelay(delay, network, output, !dvr && mode === "auto");
 	}
 
 	/** Wait for the playhead to need more history, even before startup. @internal */

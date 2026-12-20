@@ -469,7 +469,10 @@ async fn first_sound(min: Duration, max: Duration, catalog: Option<Duration>, vi
 	// Held for the whole test: a dropped track stops asking for its delay.
 	let _video = video.map(|video| {
 		let track = presentation.track(moq_mux::container::Kind::Video);
-		track.set_target(video);
+		track.set_delay(moq_mux::sync::Delay {
+			network: video,
+			extra: Duration::ZERO,
+		});
 		track
 	});
 	let recorder = Recorder::default();

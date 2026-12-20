@@ -309,7 +309,7 @@ impl<O: Output> Playout<O> {
 		// retain media without bound.
 		let audible = |delay: Duration, device: Option<Duration>| {
 			if estimate {
-				delay + device.unwrap_or_default()
+				delay.saturating_add(device.unwrap_or_default())
 			} else {
 				delay.max(device.unwrap_or(MIN_LATENCY))
 			}
@@ -370,17 +370,23 @@ impl<O: Output> Playout<O> {
 			}
 		};
 
-		// The jitter target the last write held, so a rise in the stated delay applies
-		// at once rather than waiting on the next write.
+		// The network target and output latency from the last write, so a rise in the
+		// stated delay applies at once rather than waiting on the next write.
 		let jitter = Mutex::new(None);
 		// The jitter target and the catalog delay are each capped, and so is their sum,
 		// so one ceiling bounds the clock however the publisher splits its advertisement.
-		let capped = |jitter: Duration, delay: Option<Duration>| {
-			(jitter + delay.unwrap_or_default()).min(moq_mux::container::DELAY_MAX)
+		let capped = |network: Duration, extra: Duration| {
+			let network = network.min(moq_mux::container::DELAY_MAX);
+			sync::Delay {
+				network,
+				extra: extra.min(moq_mux::container::DELAY_MAX.saturating_sub(network)),
+			}
 		};
 		let retarget = |delay: Option<Duration>| {
-			let Some(jitter) = *jitter.lock().unwrap() else { return };
-			role.set_target(capped(jitter, delay));
+			let Some((network, output)) = *jitter.lock().unwrap() else {
+				return;
+			};
+			role.set_delay(capped(network, delay.unwrap_or_default().saturating_add(output)));
 		};
 		let receive = async {
 			let mut stated = control.delay();
@@ -681,10 +687,10 @@ impl<O: Output> Playout<O> {
 				let device = peak.observe(sink.output_latency(), Instant::now());
 				let end = start + Duration::from_secs_f64(length as f64 / sample_rate as f64);
 				let ends = moq_net::Timestamp::try_from(end).ok();
-				let held = audible(delay, device);
-				*jitter.lock().unwrap() = Some(held);
+				let output = audible(delay, device).saturating_sub(delay);
+				*jitter.lock().unwrap() = Some((delay, output));
 				stated = control.delay();
-				role.set_target(capped(held, stated));
+				role.set_delay(capped(delay, stated.unwrap_or_default().saturating_add(output)));
 				// The consumer releases media due further out than the sink holds only
 				// when its timeline ends before the media behind it covers the hold, so
 				// that little waits here instead of overflowing the sink: until the frame

@@ -446,6 +446,10 @@ impl Stretch {
 		let head = self.head * channels;
 		let energy = &self.energy;
 		let power = energy[natural + hop] - energy[natural];
+		// A backward splice into a silent hop can replay the end of the preceding speech.
+		if direction < 0 && power == 0.0 {
+			return 0;
+		}
 		let similarity = |shift: i64| {
 			let at = (natural as i64 + shift) as usize;
 			let shifted = (head as i64 + shift * channels as i64) as usize;

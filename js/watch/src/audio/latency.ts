@@ -1,4 +1,5 @@
 import { Duration, type Instant } from "@moq/clock";
+import type { TrackDelay } from "../sync.ts";
 
 /** The terms of the audio playout target. */
 export interface Target {
@@ -24,11 +25,18 @@ export interface Target {
  * doc/concept/audio-jitter.md.
  */
 export function target(props: Target): Duration {
+	const delay = playoutDelay(props);
+	return delay.network.add(delay.extra);
+}
+
+/** Compute an automatic playout target without combining network and presentation latency. */
+export function playoutDelay(props: Target): TrackDelay {
 	const floored = props.measured.max(props.advertised ?? Duration.ZERO);
-	return floored
-		.add(props.frame ?? Duration.ZERO)
-		.add(props.delay ?? Duration.ZERO)
-		.add(props.output ?? Duration.ZERO);
+	return {
+		network: floored.add(props.frame ?? Duration.ZERO),
+		output: props.output,
+		extra: (props.delay ?? Duration.ZERO).add(props.output ?? Duration.ZERO),
+	};
 }
 
 // How long the highest reported output latency holds. A browser's report moves with where each read

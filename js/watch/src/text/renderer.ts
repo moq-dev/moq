@@ -262,7 +262,7 @@ export class Renderer {
 			const config = effect.get(this.source.out.config);
 			if (!config || !renderable(config)) return undefined;
 			const delay = config.delay;
-			return delay !== undefined ? Duration.millis(delay) : undefined;
+			return delay !== undefined ? { network: Duration.ZERO, extra: Duration.millis(delay) } : undefined;
 		});
 		this.#clock = this.sync.track({ target });
 		this.#signals.cleanup(() => this.#clock.close());

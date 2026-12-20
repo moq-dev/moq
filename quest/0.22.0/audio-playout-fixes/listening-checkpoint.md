@@ -26,7 +26,6 @@ Public API: none. Wire: none.
 
 - [Fix browser audio deadlines, decoder timestamps, and clock lifecycle](/quest/0.22.0/audio-playout-fixes/browser-playout.md) - land browser playout fixes before post-fix listening capture
 - [Complete native playout backlog, transitions, and click fixtures](/quest/0.22.0/audio-playout-fixes/native-playout.md) - land native playout fixes before post-fix listening capture
-- [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - land shared sync clock fixes before post-fix listening capture
 
 ## Closes
 

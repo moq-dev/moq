@@ -318,6 +318,8 @@ export class Stretch {
 		const head = this.#head;
 		const natural = head - from;
 		const power = energy[natural + hop] - energy[natural];
+		// A backward splice into a silent hop can replay the end of the preceding speech.
+		if (direction < 0 && power === 0) return 0;
 		const similarity = (shift: number) => {
 			const at = natural + shift;
 			let dot = 0;

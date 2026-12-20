@@ -520,7 +520,7 @@ The shared playout is the largest requirement among the renditions actually
 subscribed:
 
 ```
-playout = max over subscribed renditions of (delay + target)
+playout = max over subscribed renditions of (network + extra)
 ```
 
 A receiver **must not** subtract one rendition's `delay` from another's. Each is
@@ -551,12 +551,13 @@ So each track's anchor follows its arrivals later on sustained evidence. A
 track's arrivals fall into back-to-back windows of `WINDOW` of arrival time, the
 arrival that closes one counting in it and opening the next. When a window
 closes and every arrival in it trailed the track's anchor by more than **half
-the delay**, the anchor moves later to the window's earliest arrival. The
+the network delay**, the anchor moves later to the window's earliest arrival. The
 reference is still the earliest anchor, so it moves fully once every arriving
 track has followed; a track that stops arriving keeps its anchor and holds the
 reference where it was.
 
-Half the delay is the deadband because a smaller trail is not worth a move: it
+Half the **network** delay is the deadband because presentation latency is already
+known and does not describe path jitter. A smaller network trail is not worth a move: it
 spends at most half the buffer, and a noisy path's fastest frame per window
 wanders by far less than the target that same spread sizes. Replayed through the
 Nightly's captured arrivals, a 10 or 20 ms deadband moved the reference two to
@@ -571,9 +572,12 @@ pads past it, and video holds a frame. No latency is added to absorb a step
 before it is evidence, so the frames between the step and the move are late.
 
 The `clock/corpus.json` cases hold `js/watch` `Sync` and `moq_mux::sync` to the
-same reference series. Each case fixes the delay and plays runs of arrivals,
+same reference series. Each case fixes the total delay and plays runs of arrivals,
 `frames` of them `every` milliseconds from `start`, cycling through `tracks` and
 the arrival-minus-media `offsets`, and gives the `reference` offset after each run.
+A fixed target uses half the configured delay. In auto mode, each track supplies
+`network` and `extra`. The largest sum sets presentation delay, while half the
+largest network term sets the deadband, even when different tracks supply them.
 
 A track that replaces another in the same slot and on the same broadcast path,
 such as the new name a codec change publishes under, continues the outgoing
@@ -630,7 +634,11 @@ sizes and the speaker clock use it immediately. A newly unmuted output needs
 its full lead even when video has been playing closer to live.
 
 During automatic browser playback, video absorbs a rise of up to 500 ms by
-playing at 90% speed until it reaches the target. Each change counts from
+playing at 90% speed until it reaches the target while audio is still cold.
+Once audio is established, video takes any increase in device latency immediately
+because the ring renders further ahead. The remaining rise can ease only within
+the ring's stretch bound (including lookahead unless stretch is zero), up to
+500 ms. Each change counts from
 the delay already reached, even if the previous target was higher. This trades
 a brief lead over newly joined audio for continuous motion. Larger rises,
 decreases below the current delay, startup, a new timeline
@@ -1018,7 +1026,9 @@ score(s) = sum(x[c][p+k] * x[c][p+s+k]) / sqrt(sum(x[c][p+k]^2) * sum(x[c][p+s+k
            summed over k in [0, hop) and every channel c
 ```
 
-or zero when either energy is zero. It first scores every shift from the near
+or zero when either energy is zero. When slowing down, a silent natural hop
+plays unchanged so the splice cannot repeat the preceding speech.
+The search first scores every shift from the near
 end of the range toward the far end, the near end being `low` when speeding up
 and `high` when slowing down, in steps of `max(1, floor(R / 8000))`; then every
 single shift within one step less a frame of the best, in the same direction.

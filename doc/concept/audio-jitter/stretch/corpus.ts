@@ -441,6 +441,18 @@ export const cases: Case[] = [
 		voiced(16000, ms(16000, 220), 160, 240, 29),
 		[behind(16000)],
 	),
+	stretch(
+		"silence-slowdown",
+		"A silent tail must not reuse the preceding speech when slowing down.",
+		8000,
+		1,
+		(() => {
+			const input = new Float32Array(ms(8000, 150));
+			input.set(voiced(8000, ms(8000, 90), 120, 180, 37));
+			return input;
+		})(),
+		[ahead(8000)],
+	),
 ];
 
 if (import.meta.main) {

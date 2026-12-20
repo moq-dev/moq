@@ -160,6 +160,7 @@ export function play(
 	// every eighth of a millisecond, then each shift within that stride of the best.
 	function search(low: number, high: number, sign: number): number {
 		if (low > high) return 0;
+		if (sign < 0 && input.subarray(playhead * channels, (playhead + h) * channels).every((x) => x === 0)) return 0;
 		const step = Math.max(1, Math.floor(rate / 8000));
 		const near = sign > 0 ? low : high;
 		const nearer = (a: number, b: number) => Math.abs(a - near) < Math.abs(b - near);

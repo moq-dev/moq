@@ -29,7 +29,7 @@ import {
 	playbackIdentity,
 } from "./config.ts";
 import { Handover } from "./handover.ts";
-import { bound, maxDelay, ringHold, target } from "./latency.ts";
+import { bound, maxDelay, playoutDelay, ringHold } from "./latency.ts";
 import { Order } from "./order.ts";
 // A blob: URL, or a hosted file when assets() is set; see vite-plugin-worklet.
 import RenderWorklet from "./render-worklet.ts?worklet";
@@ -298,7 +298,7 @@ export class Decoder {
 			if (measured === undefined) return undefined;
 			const delay = effect.get(this.source.out.config)?.delay;
 			const ring = effect.get(this.#ring);
-			return target({
+			return playoutDelay({
 				measured,
 				advertised: effect.get(this.source.out.jitter),
 				frame: effect.get(this.#frame),
@@ -338,6 +338,7 @@ export class Decoder {
 		});
 		this.#track = this.sync.track({
 			target: playout,
+			sounding: () => this.#ring.peek()?.stalled.peek() === false,
 			startup,
 			active: () => {
 				const phase = this.#phase.peek();

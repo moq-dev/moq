@@ -11,7 +11,7 @@
 //! [`due`](Producer::due) time rather than owning it.
 //!
 //! Playback trails the reference by the largest target a live track holds
-//! ([`Track::set_target`]), or by the delay passed to [`Producer::new`] while
+//! ([`Track::set_delay`]), or by the delay passed to [`Producer::new`] while
 //! none holds one. Give a [`Consumer`] to a presenter: [`Consumer::present`]
 //! selects the newest due picture without waiting, so a canvas can repeat its
 //! previous picture. A presenter that sleeps until its next picture is due
@@ -36,6 +36,21 @@ use std::{
 };
 
 use crate::container::Kind;
+
+/// The playout delay split into network buffering and presentation latency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Delay {
+	/// Buffer needed for network jitter and late arrivals.
+	pub network: Duration,
+	/// Catalog, decoder, and output latency added to the network buffer.
+	pub extra: Duration,
+}
+
+impl Delay {
+	fn total(self) -> Duration {
+		self.network.saturating_add(self.extra)
+	}
+}
 
 /// Which [`Track`] a [`Part`] belongs to, unique for its clock's life.
 type Id = u64;
@@ -104,15 +119,6 @@ struct Anchor {
 }
 
 impl Anchor {
-	/// When `media` lands on this schedule, before any delay. A time before the
-	/// platform clock can express lands on the anchor, which is already past.
-	fn at(&self, media: Duration) -> Option<Instant> {
-		match media.checked_sub(self.media) {
-			Some(ahead) => self.at.checked_add(ahead),
-			None => Some(self.at.checked_sub(self.media - media).unwrap_or(self.at)),
-		}
-	}
-
 	/// Whether this schedule runs ahead of `other`, so its media lands earlier.
 	fn earlier(&self, other: &Self) -> bool {
 		match other.media.checked_sub(self.media) {
@@ -140,7 +146,7 @@ struct Part {
 	/// of the last window once a whole window trailed it.
 	anchor: Option<Anchor>,
 	/// The delay this track asks playback to hold.
-	target: Option<Duration>,
+	delay: Option<Delay>,
 	/// The window of arrivals that decides whether the anchor follows a lasting step later.
 	window: Option<Window>,
 }
@@ -159,7 +165,7 @@ struct Window {
 /// arriving earlier than the reference predicted re-pins it, while a late
 /// frame only reports that it is late. A lasting step later in the path's
 /// delay moves a track's anchor later once a whole window of its arrivals
-/// trailed it by more than half the delay. A track that resets or goes away
+/// trailed it by more than half the network delay. A track that resets or goes away
 /// gives up its arrivals, so the reference falls back to the earliest track left.
 struct State {
 	/// How far behind the reference playback runs while no track holds a target.
@@ -196,7 +202,15 @@ impl State {
 	fn delay(&self) -> Duration {
 		self.parts
 			.values()
-			.filter_map(|part| part.target)
+			.filter_map(|part| part.delay.map(Delay::total))
+			.max()
+			.unwrap_or(self.delay)
+	}
+
+	fn network(&self) -> Duration {
+		self.parts
+			.values()
+			.filter_map(|part| part.delay.map(|delay| delay.network))
 			.max()
 			.unwrap_or(self.delay)
 	}
@@ -217,7 +231,7 @@ impl State {
 		};
 		let arrival = Anchor { at: now, media };
 		let before = self.reference();
-		let half = self.delay() / 2;
+		let half = self.network() / 2;
 		let part = self.parts.entry(id).or_default();
 		if part.anchor.is_none_or(|anchor| arrival.earlier(&anchor)) {
 			part.anchor = Some(arrival);
@@ -244,22 +258,23 @@ impl State {
 		}
 	}
 
-	/// Hold `target` for track `id`, reporting whether that moved the schedule.
-	fn set_target(&mut self, id: Id, target: Duration) -> bool {
+	/// Hold `delay` for track `id`, reporting whether that moved the schedule.
+	fn set_delay(&mut self, id: Id, delay: Delay) -> bool {
 		let before = self.delay();
-		self.parts.entry(id).or_default().target = Some(target);
+		self.parts.entry(id).or_default().delay = Some(delay);
 		before != self.delay()
 	}
 
 	/// The media position the clock will reach at `at`.
 	fn position(&self, at: Instant) -> Option<Duration> {
 		let reference = self.reference()?;
-		let at = at.checked_sub(self.delay()).unwrap_or(Instant::ZERO);
-		Some(if at >= reference.at {
-			reference.media.saturating_add(at.duration_since(reference.at))
-		} else {
-			reference.media.saturating_sub(reference.at.duration_since(at))
-		})
+		Some(
+			reference
+				.media
+				.saturating_add(at.duration_since(Instant::ZERO))
+				.saturating_sub(reference.at.duration_since(Instant::ZERO))
+				.saturating_sub(self.delay()),
+		)
 	}
 
 	/// When `timestamp` should be presented, or `None` before any frame has
@@ -298,8 +313,16 @@ impl Schedule {
 	/// When `timestamp` is due on this schedule, or `None` before the first anchor or for an
 	/// unscaled timestamp, which has no media time.
 	pub fn due(&self, timestamp: Timestamp) -> Option<Instant> {
-		let at = self.reference?.at(Duration::try_from(timestamp).ok()?)?;
-		Some(at.checked_add(self.delay).unwrap_or(at))
+		let reference = self.reference?;
+		let media = Duration::try_from(timestamp).ok()?;
+		// The arrival may predate the clock origin while the delayed deadline is representable.
+		let elapsed = reference
+			.at
+			.duration_since(Instant::ZERO)
+			.saturating_add(media)
+			.saturating_add(self.delay)
+			.saturating_sub(reference.media);
+		Some(Instant::ZERO.saturating_add(elapsed))
 	}
 }
 
@@ -343,15 +366,24 @@ impl Track {
 		}
 	}
 
-	/// Ask playback to trail the reference by at least `target`, reporting
+	/// Ask playback to trail the reference by at least `delay`, reporting
 	/// whether that moved the schedule. Playback holds the largest target any
 	/// live track asks for.
-	pub fn set_target(&self, target: Duration) -> bool {
-		let moved = self.clock.state.lock().unwrap().set_target(self.id, target);
+	pub fn set_delay(&self, delay: Delay) -> bool {
+		let moved = self.clock.state.lock().unwrap().set_delay(self.id, delay);
 		if moved {
 			self.clock.wake();
 		}
 		moved
+	}
+
+	/// Ask playback to trail the reference by `target` with no presentation latency.
+	#[deprecated(note = "use set_delay(Delay { network, extra })")]
+	pub fn set_target(&self, target: Duration) -> bool {
+		self.set_delay(Delay {
+			network: target,
+			extra: Duration::ZERO,
+		})
 	}
 
 	/// Wait until playback trails the reference by something other than `seen`, returning the new delay.
@@ -531,7 +563,15 @@ mod tests {
 	struct Case {
 		name: String,
 		delay: u64,
+		audio: Option<Target>,
+		video: Option<Target>,
 		runs: Vec<Run>,
+	}
+
+	#[derive(serde::Deserialize)]
+	struct Target {
+		network: u64,
+		extra: u64,
 	}
 
 	#[derive(serde::Deserialize)]
@@ -557,6 +597,14 @@ mod tests {
 			let clock = Producer::new(delay);
 			let audio = clock.track(Kind::Audio);
 			let video = clock.track(Kind::Video);
+			for (track, target) in [(&audio, case.audio), (&video, case.video)] {
+				if let Some(target) = target {
+					track.set_delay(Delay {
+						network: Duration::from_millis(target.network),
+						extra: Duration::from_millis(target.extra),
+					});
+				}
+			}
 			for (index, run) in case.runs.iter().enumerate() {
 				for i in 0..run.frames {
 					let arrival = run.start + i * run.every;
@@ -606,6 +654,20 @@ mod tests {
 		let late = now.saturating_add(Duration::from_millis(70));
 		assert!(!video.received(ms(80), late), "a late arrival moved the schedule");
 		assert_eq!(clock.due(ms(80)), Some(now.saturating_add(Duration::from_millis(140))));
+	}
+
+	#[test]
+	fn due_before_the_clock_origin_saturates_after_delay() {
+		let clock = Producer::new(Duration::from_millis(250));
+		let video = clock.track(Kind::Video);
+		video.received(ms(300), Instant::ZERO);
+		assert_eq!(
+			clock.due(ms(200)),
+			Some(Instant::ZERO.saturating_add(Duration::from_millis(150)))
+		);
+		assert_eq!(clock.due(ms(0)), Some(Instant::ZERO));
+		let due = clock.due(ms(200)).unwrap();
+		assert_eq!(clock.consume().position(due), Some(Duration::from_millis(200)));
 	}
 
 	/// The required decoupling: audio stalled by congestion arrives late, which
@@ -699,12 +761,21 @@ mod tests {
 		video.received(ms(0), start);
 		assert_eq!(reader.delay(), DELAY);
 
-		assert!(audio.set_target(Duration::from_millis(60)));
+		assert!(audio.set_delay(Delay {
+			network: Duration::from_millis(60),
+			extra: Duration::ZERO
+		}));
 		assert_eq!(reader.delay(), Duration::from_millis(60));
 		assert_eq!(clock.due(ms(0)), Some(start.saturating_add(Duration::from_millis(60))));
-		assert!(video.set_target(Duration::from_millis(80)));
+		assert!(video.set_delay(Delay {
+			network: Duration::from_millis(80),
+			extra: Duration::ZERO
+		}));
 		assert!(
-			!audio.set_target(Duration::from_millis(70)),
+			!audio.set_delay(Delay {
+				network: Duration::from_millis(70),
+				extra: Duration::ZERO
+			}),
 			"a shallower target moved the delay"
 		);
 		assert_eq!(reader.delay(), Duration::from_millis(80));
@@ -757,10 +828,16 @@ mod tests {
 		let reader = clock.consume();
 		let first = clock.track(Kind::Audio);
 		first.received(ms(0), now);
-		first.set_target(Duration::from_millis(500));
+		first.set_delay(Delay {
+			network: Duration::from_millis(500),
+			extra: Duration::ZERO,
+		});
 
 		let second = clock.track(Kind::Audio);
-		second.set_target(Duration::from_millis(100));
+		second.set_delay(Delay {
+			network: Duration::from_millis(100),
+			extra: Duration::ZERO,
+		});
 		assert_eq!(reader.delay(), Duration::from_millis(500), "the larger target holds");
 		second.reset();
 		assert_eq!(
@@ -848,7 +925,12 @@ mod tests {
 			Some(start.saturating_add(Duration::from_millis(20) + DELAY))
 		);
 
-		let deeper = wakes_on(&reader, || assert!(video.set_target(Duration::from_millis(300))));
+		let deeper = wakes_on(&reader, || {
+			assert!(video.set_delay(Delay {
+				network: Duration::from_millis(300),
+				extra: Duration::ZERO
+			}))
+		});
 		assert_eq!(deeper.delay(), Duration::from_millis(300));
 
 		// Releasing the deepest target falls back to the default delay.
@@ -874,7 +956,10 @@ mod tests {
 		let audio = clock.track(Kind::Audio);
 		let video = clock.track(Kind::Video);
 		video.received(ms(0), start);
-		assert!(audio.set_target(Duration::from_millis(200)));
+		assert!(audio.set_delay(Delay {
+			network: Duration::from_millis(200),
+			extra: Duration::ZERO
+		}));
 
 		let seen = reader.schedule();
 		let (wakes, waiter) = Wakes::waiter();
@@ -882,12 +967,21 @@ mod tests {
 
 		// A late arrival and a shallower target raise no signal at all.
 		assert!(!video.received(ms(40), start.saturating_add(Duration::from_millis(60))));
-		assert!(!video.set_target(Duration::from_millis(150)));
+		assert!(!video.set_delay(Delay {
+			network: Duration::from_millis(150),
+			extra: Duration::ZERO
+		}));
 		assert_eq!(wakes.count(), 0, "an unmoved schedule woke the waiter");
 
 		// A target that moves and moves back before the reader looks is no change.
-		assert!(audio.set_target(Duration::from_millis(400)));
-		assert!(audio.set_target(Duration::from_millis(200)));
+		assert!(audio.set_delay(Delay {
+			network: Duration::from_millis(400),
+			extra: Duration::ZERO
+		}));
+		assert!(audio.set_delay(Delay {
+			network: Duration::from_millis(200),
+			extra: Duration::ZERO
+		}));
 		assert!(reader.poll_changed(&waiter, seen).is_pending());
 
 		// The reference passing to another anchor on the same line, as the track
@@ -983,7 +1077,10 @@ mod tests {
 			assert!(futures::poll!(wait.as_mut()).is_pending());
 		}
 
-		assert!(video.set_target(Duration::from_millis(300)));
+		assert!(video.set_delay(Delay {
+			network: Duration::from_millis(300),
+			extra: Duration::ZERO
+		}));
 		let moved = reader.changed(seen).await;
 		assert_eq!(moved.delay(), Duration::from_millis(300));
 		assert_eq!(moved, reader.schedule());
@@ -1015,7 +1112,10 @@ mod tests {
 		};
 		let lower = async {
 			kio::clock::sleep(Duration::from_millis(100)).await;
-			assert!(video.set_target(Duration::from_millis(200)));
+			assert!(video.set_delay(Delay {
+				network: Duration::from_millis(200),
+				extra: Duration::ZERO
+			}));
 		};
 		let (presented, ()) = futures::join!(present, lower);
 		assert_eq!(presented, start.saturating_add(Duration::from_millis(200)));

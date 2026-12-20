@@ -17,9 +17,9 @@ import {
 	subscribeDvr,
 	subscribeMedia,
 } from "../media.ts";
-import type { Sync, Track } from "../sync.ts";
+import type { Sync, Track, TrackDelay } from "../sync.ts";
 import { type DecoderConfig, displayAspect, hardwareAcceleration } from "./config.ts";
-import { caughtUp, renditionJitter, switchJitter } from "./playhead.ts";
+import { caughtUp, renditionDelay, switchDelay } from "./playhead.ts";
 import { Recovery } from "./recovery.ts";
 import type { Source } from "./source.ts";
 
@@ -190,14 +190,13 @@ export class Decoder {
 		jitter: new Signal<Duration | undefined>(undefined),
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
+	readonly #delay = new Signal<TrackDelay | undefined>(undefined);
 	/** The derived outputs, read-only. */
 	readonly out: Readonlys<DecoderOutput> = this.#out;
 
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
 	#selection = new Signal<Selection>({ kind: "none" });
-	// The active track's arrival estimate from its container consumer.
-	#spread = new Signal<Duration | undefined>(undefined);
 	// The path of the media the last rendition read, and its identity. Every handle to one identity
 	// shares `closed`, so it identifies the identity where the handle itself does not.
 	#stream?: { origin?: number; path: Moq.Path.Valid; closed: unknown };
@@ -243,18 +242,6 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
-		// "auto" holds the arrival estimate plus the active rendition's catalog `delay`, floored at the
-		// catalog requirement. The estimate cancels any offset between tracks, so the delay is added
-		// back. The audio frame term has no video counterpart: the rendition jitter already covers a
-		// frame interval.
-		const target = this.#signals.computed((effect) => {
-			const jitter = effect.get(this.out.jitter);
-			const spread = effect.get(this.#spread);
-			if (spread === undefined) return jitter;
-			const active = effect.get(this.#active);
-			const delay = active && effect.get(active.catalog)?.video?.renditions?.[active.track]?.delay;
-			return spread.add(Duration.millis(delay ?? 0)).max(jitter ?? Duration.ZERO);
-		});
 		const startup = this.#signals.computed((effect) => {
 			if (!effect.get(this.in.enabled)) return undefined;
 			if (effect.get(this.source.pending)) return null;
@@ -271,7 +258,7 @@ export class Decoder {
 			return { ...startupSpan(ranges, timestamp), complete };
 		});
 		this.#clock = this.sync.track({
-			target,
+			target: this.#delay,
 			startup,
 			active: () => {
 				const active = this.#active.peek();
@@ -325,13 +312,23 @@ export class Decoder {
 		const floor = (track: string | undefined, catalog: Getter<Catalog.Root | undefined> | undefined) => {
 			if (track === undefined || catalog === undefined) return undefined;
 			const config = effect.get(catalog)?.video?.renditions?.[track];
-			return config && renditionJitter(config);
+			return config && renditionDelay(config);
 		};
 		const activeTrack = effect.get(this.#active);
 		const active = floor(activeTrack?.track, activeTrack?.catalog);
 		const pendingTrack = this.#pending(effect.get(this.#selection), activeTrack);
 		const pending = floor(pendingTrack?.track, pendingTrack?.catalog);
-		effect.set(this.#out.jitter, switchJitter({ active, pending }));
+		const delay = switchDelay({ active, pending });
+		effect.set(this.#out.jitter, delay?.network.add(delay.extra));
+		// Only the active rendition owns the measured spread and its catalog offset.
+		const spread = activeTrack && effect.get(activeTrack.spread);
+		const measured = spread
+			? {
+					network: spread.max(active?.network ?? Duration.ZERO),
+					extra: active?.extra ?? Duration.ZERO,
+				}
+			: active;
+		effect.set(this.#delay, switchDelay({ active: measured, pending }));
 	}
 
 	// The selected rendition still preparing to replace `active`.
@@ -522,7 +519,6 @@ export class Decoder {
 		if (!active) {
 			// Clear stale data when disabled (e.g. paused or not visible).
 			this.#out.buffered.set([]);
-			this.#spread.set(undefined);
 			return;
 		}
 
@@ -559,7 +555,6 @@ export class Decoder {
 			});
 		});
 		effect.proxy(this.#out.buffered, active.buffered);
-		effect.proxy(this.#spread, active.spread);
 	}
 
 	// Only the selected rendition's failure stops its source. An outgoing one's shows until the
