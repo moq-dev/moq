@@ -64,7 +64,7 @@ async fn a_goaway_does_not_cancel_a_pending_request() {
 async fn a_session_close_wins_over_a_request_stream_fin() {
 	use crate::lite::test_transport::ScriptedSession;
 
-	let session = ScriptedSession::new(Vec::new());
+	let session = ScriptedSession::eof(Vec::new());
 	let transport = crate::driver::Transport::new(session.clone());
 	let mut stream = Stream::open(&transport, Version::Draft22).await.unwrap();
 	let mut messages = Messages::new(transport);
