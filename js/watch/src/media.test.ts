@@ -129,6 +129,7 @@ for (const end of [
 	new Moq.Errors.Stream(Moq.StreamCode.Cancel),
 	new Moq.Errors.Stream(Moq.StreamCode.Internal),
 	new Moq.Errors.Stream(Moq.StreamCode.app(1170)),
+	new Moq.Errors.Dropped(),
 	new Moq.Errors.Session(Moq.SessionCode.Internal),
 	new Error("decoder failed"),
 ]) {
@@ -138,7 +139,8 @@ for (const end of [
 		try {
 			const pending = nextMedia(consumer, new AbortController().signal);
 			hooks.abortTrack(track, end);
-			if (end instanceof Moq.Errors.Stream) expect(await pending).toBeUndefined();
+			if (end instanceof Moq.Errors.Stream || end instanceof Moq.Errors.Dropped)
+				expect(await pending).toBeUndefined();
 			else await expect(pending).rejects.toBe(end);
 		} finally {
 			consumer.close();

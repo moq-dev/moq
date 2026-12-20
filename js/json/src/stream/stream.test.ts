@@ -1,5 +1,5 @@
 import { beforeEach, expect, spyOn, test } from "bun:test";
-import { StreamCode, Time, Track } from "@moq/net";
+import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";
@@ -295,7 +295,7 @@ test("closing a producer ends readers short, and a later finish changes nothing"
 	producer.close();
 	producer.close();
 	producer.finish();
-	await expect(consumer.next()).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(consumer.next()).rejects.toBeInstanceOf(NetError.Dropped);
 });
 
 // Mirrors the Rust `a_rejected_record_does_not_open_a_group`: a record that can't be encoded ends the
@@ -308,7 +308,7 @@ test("a record that fails to encode ends the log and reports its cause", async (
 	const next = consumer.next();
 
 	expect(() => producer.append({ n: 1n }, key())).toThrow(TypeError);
-	await expect(next).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await expect(next).rejects.toBeInstanceOf(NetError.Dropped);
 	expect(() => producer.append({ n: 2 }, key())).toThrow(TypeError);
 	expect(() => producer.finish()).toThrow(TypeError);
 });

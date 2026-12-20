@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { StreamCode, Track } from "@moq/net";
+import { Errors as NetError, Track } from "@moq/net";
 import fc from "fast-check";
 import { key, resetKeys } from "./key.test-util.ts";
 import { parse, stringify } from "./parse.ts";
@@ -180,8 +180,8 @@ test("producers publish only records their consumers read", async () => {
 		stream.append(0, key());
 		expect((await records.next())?.value, name).toBe(0);
 		expect(() => stream.append(value, key()), name).toThrow(TypeError);
-		await expect(records.next(), name).rejects.toMatchObject({ code: StreamCode.Cancel });
+		await expect(records.next(), name).rejects.toBeInstanceOf(NetError.Dropped);
 		const late = new Stream.Consumer<unknown>({ track: streamTrack.subscribe() });
-		await expect(late.next(), name).rejects.toMatchObject({ code: StreamCode.Cancel });
+		await expect(late.next(), name).rejects.toBeInstanceOf(NetError.Dropped);
 	}
 });

@@ -915,7 +915,7 @@ export class Broadcast {
 				}
 			} catch (err) {
 				if (err instanceof Catalog.UnsupportedVersion) status = "unsupported";
-				if (err instanceof NetError.Stream)
+				if (err instanceof NetError.Stream || err instanceof NetError.Dropped)
 					console.debug("catalog subscription ended", this.in.name.peek(), err);
 				else console.error("error fetching catalog", this.in.name.peek(), err);
 			} finally {

@@ -198,7 +198,7 @@ export async function nextMedia(consumer: Container.Consumer, signal: AbortSigna
 		if (read || signal.aborted) return read;
 		return { kind: "finish" };
 	} catch (err) {
-		if (!(err instanceof NetError.Stream)) throw err;
+		if (!(err instanceof NetError.Stream || err instanceof NetError.Dropped)) throw err;
 		// The subscription is over, even when other tracks on the session are still live.
 		console.debug("media subscription ended", err);
 		return undefined;

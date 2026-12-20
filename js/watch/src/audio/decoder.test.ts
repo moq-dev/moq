@@ -423,6 +423,7 @@ async function play(initial: Delay, buffered = false, cmaf = false, maxAge = Con
 		sync,
 		push,
 		caughtUp,
+		reading,
 		// Finish the track the decoder reads, still serving its cache, and publish a fresh one for the
 		// next subscription.
 		finish: () => {
@@ -536,6 +537,28 @@ for (const description of [undefined, "1190"]) {
 		}
 	});
 }
+
+it("flushes held audio when an unfinished track closes", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const playback = await play(Duration.millis(100), true);
+	try {
+		await playback.play(1);
+		expect(audioInputs).toHaveLength(0);
+		const ring = worklets.at(-1);
+		if (!ring?.ring) throw new Error("expected audio ring");
+		ring.ring.read([new Float32Array(960), new Float32Array(960)]);
+		await waitFor(playback.reading, Boolean);
+		playback.push(new Moq.Errors.Dropped());
+		await clock.advance(Duration.ZERO);
+		await waitFor(playback.inserted, (value) => value.length > 0);
+		expect(playback.error.peek()).toBeUndefined();
+		expect(playback.inserted()).toHaveLength(1);
+	} finally {
+		playback.close();
+		installed.close();
+	}
+});
 
 for (const cmaf of [false, true]) {
 	it(`a ${cmaf ? "CMAF" : "legacy"} gap lands the codec outputs still pending before restarting it`, async () => {

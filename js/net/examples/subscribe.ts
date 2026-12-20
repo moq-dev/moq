@@ -28,6 +28,10 @@ async function main() {
 					console.warn("group reset with code", err.code);
 					break;
 				}
+				if (err instanceof Moq.Errors.Dropped) {
+					console.warn("track dropped");
+					break;
+				}
 				throw err;
 			}
 

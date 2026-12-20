@@ -4426,13 +4426,13 @@ test("closed reports an abort before the end settles", () => {
 	expect(producer.closed.peek()).toBe(abort);
 });
 
-test("close without finish aborts with a cancel", () => {
+test("close without finish drops the track", () => {
 	const producer = new TrackProducer("test", { timescale: Timescale.MILLI });
 	producer.writeFrame(textFrame("only"));
 	producer.close();
 	const closed = producer.closed.peek();
-	expect(closed).toBeInstanceOf(StreamError);
-	expect((closed as StreamError).code).toBe(StreamCode.Cancel);
+	expect(closed).toBeInstanceOf(Error);
+	expect(closed?.name).toBe("Dropped");
 });
 
 test("an ended track's buffered groups age out for a stale subscriber", async () => {

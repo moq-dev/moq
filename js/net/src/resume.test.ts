@@ -5,7 +5,7 @@ import { race, Signal } from "@moq/signals";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import { Dropped, NotFound, SessionCode, SessionError, StreamCode, StreamError, toStreamCode } from "./error.ts";
 import type { FillGroups } from "./fill.ts";
 import { type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
@@ -4220,14 +4220,46 @@ test("a lost minted claim settles closed while unread groups still drain", async
 	b.close();
 });
 
+test("a resumed non-carried copy dropped after delivery settles completion without a cursor read", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const first = copy(a);
+	front.serve(a.consume(), false, true, {}, false);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ order: "ascending" }] });
+	first.write(0n);
+	expect((await sub.recvGroup())?.start).toBe(0n);
+
+	const second = copy(b);
+	front.serve(b.consume(), false, true, {}, false);
+	second.write(1n);
+	expect((await sub.recvGroup())?.start).toBe(1n);
+	expect(await sub.largest()).toEqual({ group: 1n, frame: 0 });
+	const finished = sub.finished();
+	const largest = sub.largest();
+	second.producer.close();
+
+	await expect(finished).rejects.toBeInstanceOf(Dropped);
+	expect(await largest).toBeUndefined();
+	expect(sub.closed.peek()).toBeInstanceOf(Dropped);
+
+	sub.close();
+	front.consumer.close();
+	a.close();
+	b.close();
+});
+
 // A copy failing for good after it delivered ends the track for every reader of it, not only the
 // track cursor: a group still read and a completion wait settle with the failure too. That is any
-// loss under a minted claim's identity, and an unroutable one from the local broadcast. A carried
-// identity's loss resubscribes instead.
-for (const [kind, local, carried, code] of [
-	["minted claim", false, false, StreamCode.Cancel],
-	["local broadcast", true, true, StreamCode.Unroutable],
-	["carried claim", false, true, StreamCode.Cancel],
+// loss under a minted claim's identity, and an unroutable or local Dropped one from the local
+// broadcast. A carried identity's loss resubscribes instead.
+for (const [kind, local, carried, makeFailure] of [
+	["minted claim", false, false, () => new StreamError(StreamCode.Cancel)],
+	["minted claim (Dropped)", false, false, () => new Dropped()],
+	["local broadcast", true, true, () => new StreamError(StreamCode.Unroutable)],
+	["local broadcast (Dropped)", true, true, () => new Dropped()],
+	["carried claim", false, true, () => new StreamError(StreamCode.Cancel)],
+	["carried claim (Dropped)", false, true, () => new Dropped()],
 ] as const) {
 	for (const groupFirst of [true, false]) {
 		test(`a ${kind}'s copy failing after delivery (${groupFirst ? "group" : "track"} first) ${carried && !local ? "resubscribes" : "ends every read"}`, async () => {
@@ -4245,7 +4277,7 @@ for (const [kind, local, carried, code] of [
 			const finished = sub.finished();
 			// Handled before they settle; each is asserted below.
 			for (const read of [next, finished]) read.catch(() => {});
-			const failure = new StreamError(code);
+			const failure = makeFailure();
 			const fail = [() => hooks.abortGroup(open, failure), () => hooks.abortTrack(first.producer, failure)];
 			for (const step of groupFirst ? fail : fail.reverse()) {
 				step();
@@ -8696,6 +8728,8 @@ test("only delivery codes are a route failing", () => {
 	}
 	// The session the copy came through closed: the route went with it.
 	expect(routeFailed(new SessionError(SessionCode.Internal))).toBe(true);
+	// A dropped producer matches Rust Error::retry() == Retry::Same.
+	expect(routeFailed(new Dropped())).toBe(true);
 	// Content that failed to parse is the group's under its name.
 	expect(routeFailed(new Error("malformed"))).toBe(false);
 });
