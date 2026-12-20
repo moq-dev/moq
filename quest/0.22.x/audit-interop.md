@@ -51,9 +51,9 @@ Previous runs: [moq-dev/moq#6538](https://github.com/moq-dev/moq/pull/6538),
 
 ### Check first
 
-Live reports checked 2026-12-20T22:31Z (`relays/results.json`, [run 50687828000](https://github.com/moq-dev/moq/actions/runs/50687828000)) and 2026-12-20T22:36Z (runner nightly, target draft-18).
+Live reports checked 2026-12-20T22:31Z (`relays/results.json`, [run 50687828000](https://github.com/moq-dev/moq/actions/runs/50687828000)) and 2026-12-20T22:36Z (runner nightly, target draft-18). The runner freshness check found `moq-tokio = 0.19.28` and `@moq/net = 0.4.7`, while the current registries expose `moq-tokio = 0.22.4` and `@moq/net = 0.22.2`. The published GHCR tags therefore do not satisfy this quest's latest-package requirement.
 
-- Relays page: all moq-dev relay endpoints are green except `https://cdn.moq.dev/anon`, where Rust → Bun and JS-Web → Bun fail during the WebTransport handshake. Raw QUIC and WebSocket remain green. This does not reproduce through the relay's other transports, so no moq.dev fix is justified.
+- Relays page: all moq-dev relay endpoints are green except `https://cdn.moq.dev/anon`, where Rust → Bun and JS-Web → Bun fail during the WebTransport handshake. Raw QUIC and WebSocket remain green. Raw QUIC and WebSocket passing does not explain a Bun WebTransport failure. The cell remains unresolved until reproduced with current packages and classified as ours, upstream, or down.
 - Runner cells with a moq.dev side are green for the moq-dev clients against `moq-dev-rs`, and for `moq-go`, `moq-net-media-ts`, `moq-playa`, `moq-wasm`, `moqx`, and `moxygen` against our relay. The remaining failures classify as follows.
   - `moq-dev-js → moq-wasm` raw QUIC fails at H3 CONNECT while WebTransport passes. The moq-wasm remote relay is marked inactive and needs an auth token. Unsupported/inactive.
   - `moq-dev-js → moqlivemock` fails in `subscribe-error`, with no moq.dev-side error in the log. Upstream report needed.
@@ -64,4 +64,4 @@ Live reports checked 2026-12-20T22:31Z (`relays/results.json`, [run 50687828000]
 - Other relay failures are outside this audit's actionable scope. `oracle-relay` returns SUBSCRIBE `not_supported` for `catalog.json`, `moqtail` drops headless groups for JS-Web, `moqt-nokiaresearch` returns HTTP 500 or QUIC protocol errors, `red5-moq-relay` is down/refusing connections, `quiche-moq` is down or times out, and `moq-wasm` is unauthorized. Keep these classified as upstream, down, or unsupported without changing moq.dev.
 - No registry entry or `test/smoke/relays.sh` configuration changed. The live registry already includes `oracle-relay` and `red5-moq-relay`; `WEBSOCKET_KEYS` correctly contains only `moq-dev-rs` and `stitcher-moq`.
 
-The current run found no reproducible moq.dev implementation defect to fix. Runner-side failures needing external reports are recorded in this PR's `## Waiting` section rather than filed while the maintainer is AFK.
+The current run is incomplete. The required latest-package rebuild and three external reports are blocked by the explicit AFK instruction not to post outside `moq-dev`, `kixel-ai`, or `kixelated`. The CDN Bun handshake remains unclassified. Keep this PR draft until those gates clear.
