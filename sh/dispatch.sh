@@ -251,6 +251,8 @@ module relay_free_smoke '^(demo/justfile$|demo/relay-free/)' \
 # rs/ alternative in each demo selector with those dependency roots.
 demo_scope() {
     local pattern=$1 manifest=$2 crates
+    # shellcheck source-path=SCRIPTDIR source=jq.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/jq.sh"
     crates=$(
         {
             cargo metadata --no-deps --format-version 1 --manifest-path "$manifest"

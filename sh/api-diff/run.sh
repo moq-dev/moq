@@ -24,6 +24,8 @@
 # and references (sorted by export location), can still move on a compatible change, which then reads as a break and fails --deny
 # until rendered; that fails closed. See sortUnion in js/common/api.ts.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 usage="usage: sh/api-diff/run.sh [--since-minor | [--deny] [--changed=BASE]] [rust|js|ffi]..."
 minor=

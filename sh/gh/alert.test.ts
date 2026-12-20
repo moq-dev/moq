@@ -72,6 +72,7 @@ test("alert coverage excludes CI-only workflows and retains release and nightly 
 		mkdirSync(join(root, "sh/gh"), { recursive: true });
 		mkdirSync(join(root, ".github/workflows"), { recursive: true });
 		copyFileSync("sh/gh/alert.sh", join(root, "sh/gh/alert.sh"));
+		copyFileSync("sh/jq.sh", join(root, "sh/jq.sh"));
 		const configs = {
 			alert: { name: "Alert", on: { workflow_run: { workflows: ["Release", "Nightly"] } } },
 			check: { name: "Check", on: { pull_request: null } },

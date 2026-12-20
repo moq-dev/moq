@@ -910,6 +910,7 @@ class MetadataTest(unittest.TestCase):
             'count_file="$TEST_METADATA.count"\nlock_dir="$TEST_METADATA.lock"\n'
             # Pipeline stages (e.g. reads.sh | jq) invoke this wrapper concurrently;
             # serialize counter updates with an atomic mkdir lock before exec.
+            f'if [[ "$*" == "--binary -n null" ]]; then exec "{shutil.which("jq")}" "$@"; fi\n'
             'while ! mkdir "$lock_dir" 2>/dev/null; do sleep 0.005; done\n'
             "count=0\n"
             'if [[ -f "$count_file" ]]; then read -r count <"$count_file"; fi\n'

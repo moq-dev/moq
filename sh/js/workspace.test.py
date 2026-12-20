@@ -53,6 +53,7 @@ class SelectionTest(unittest.TestCase):
     def test_dispatcher_passes_only_js_impact_paths(self):
         sh = self.root / "sh"
         shutil.copy(selector.ROOT / "sh/dispatch.sh", sh / "dispatch.sh")
+        shutil.copy(selector.ROOT / "sh/jq.sh", sh / "jq.sh")
         shutil.copy(selector.ROOT / "sh/quest.sh", sh / "quest.sh")
         (sh / "js").mkdir()
         (sh / "js/install.py").write_text("# Dependency setup is outside this selector fixture.\n")

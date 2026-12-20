@@ -120,9 +120,8 @@ fn reads(split: u8, mut input: &[u8]) -> impl Iterator<Item = &[u8]> {
 ///
 /// An even selector feeds the bytes as an FLV stream, in reads its upper bits size. An odd one
 /// reads them as messages (a tag type, a big-endian `u32` timestamp, a big-endian `u16` length,
-/// and the body), frames each with [`flv::tag`](crate::flv::tag) after
-/// [`flv::file_header`](crate::flv::file_header), and checks that the reader gives back exactly
-/// those messages, whatever the read sizes.
+/// and the body), frames each with `flv::tag` after `flv::file_header`, and checks that the reader
+/// gives back exactly those messages, whatever the read sizes.
 pub fn rtmp_tags(data: &[u8]) -> bool {
 	use crate::flv::{TagReader, file_header, tag};
 
@@ -180,8 +179,7 @@ pub fn rtmp_tags(data: &[u8]) -> bool {
 	true
 }
 
-/// The ingest rate limiter's token bucket driven by operations: see
-/// [`receive::fuzz`](crate::receive::fuzz).
+/// The ingest rate limiter's token bucket driven by operations: see `receive::fuzz`.
 pub fn rtmp_receive(data: &[u8]) -> bool {
 	crate::receive::fuzz(data)
 }

@@ -64,7 +64,7 @@ class QueryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"
         (self.repo / "sh").mkdir(parents=True)
-        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py"):
+        for script in ("dispatch.sh", "changed.sh", "local.sh", "quest.sh", "ls-files.sh", "flake-inputs.py", "jq.sh"):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         shutil.copy(ROOT / "quest.toml", self.repo / "quest.toml")
         # The stubs belong in the base so they do not widen every test's diff.

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-
 # Sourced by run.sh, which owns these process and output paths.
 # shellcheck disable=SC2153,SC2154
 

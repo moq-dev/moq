@@ -13,6 +13,8 @@
 # The preprocessor strips comments from both, so a doc edit is not a change.
 # <out>/surfaces.tsv lists each surface, its baseline version, and its file.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../jq.sh"
 
 out=${1:?usage: sh/api-diff/ffi.sh <out> [--since-minor MINOR]}
 minor=

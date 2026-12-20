@@ -22,6 +22,8 @@
 # WebTransport. The bun polyfill has no raw-QUIC mode. A client that does not
 # belong is left out of the results, not recorded as a skip.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 SMOKE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CLIENTS="$SMOKE_DIR/clients"

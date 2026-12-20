@@ -150,7 +150,7 @@ fn tracks(catalog: &[u8]) -> Vec<String> {
 }
 
 /// A publisher's broadcast read back out through an exporter: a selector byte (see
-/// [`Export::new`]), a big-endian `u16` catalog length, the hang catalog, then [`Record`]s.
+/// `Export::new`), a big-endian `u16` catalog length, the hang catalog, then `Record`s.
 ///
 /// The exporter starts before the first record and is polled after each, as a viewer reads a
 /// live broadcast. Once the records run out every track and the broadcast end, and the clock

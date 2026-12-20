@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../sh/jq.sh"
 
 # Copy every version of moq.dev/moq-ffi that proxy.golang.org lists, and the
 # bucket lacks, into the go-moq-dev bucket, then build any tag of the
@@ -19,7 +21,7 @@ set -euo pipefail
 MODULE=moq.dev/moq-ffi
 MIRROR=https://github.com/moq-dev/moq-go-ffi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=infra/go/r2.sh
+# shellcheck source-path=SCRIPTDIR source=r2.sh
 source "$HERE/r2.sh"
 
 WORK=$(mktemp -d)

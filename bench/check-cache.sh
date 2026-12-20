@@ -24,6 +24,7 @@ scratch=.tmp/check-cache
 mkdir -p "$scratch"
 git show "$ref:sh/dispatch.sh" >"$scratch/before.sh"
 cp sh/dispatch.sh "$scratch/after.sh"
+cp sh/jq.sh "$scratch/jq.sh"
 
 declare -A edits=(
     [script]="sh/text.sh"

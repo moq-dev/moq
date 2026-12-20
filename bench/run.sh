@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR source=../sh/jq.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../sh/jq.sh"
 
 # Runs the local relay workloads: video over QUIC, and chat and fanout over each of
 # BENCH_TRANSPORTS. With a base commit, the relay summary prints the base/current delta.

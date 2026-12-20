@@ -291,6 +291,7 @@ run_workload() {
 """)
         # The fixture Cargo only builds worker binaries. Use the host helper for certificates.
         (checkout / "sh").mkdir()
+        (checkout / "sh/jq.sh").write_text((root / "sh/jq.sh").read_text())
         xtask = subprocess.check_output([root / "sh/xtask"], text=True).strip()
         (checkout / "sh/xtask").symlink_to(xtask)
         commands = Path(directory) / "bin"

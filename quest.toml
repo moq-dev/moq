@@ -316,6 +316,7 @@ paths = [
     "bench/runtime.py",
     "bench/instructions.py",
     "bench/run.sh",
+    "sh/jq.sh",
     "bench/metadata.py",
     "bench/lock.sh",
     "bench/relay.sh",
@@ -434,6 +435,7 @@ paths = [
     "sh/dispatch-query.test.py",
     "quest.toml",
     "sh/dispatch.sh",
+    "sh/jq.sh",
     "sh/changed.sh",
     "sh/ls-files.sh",
     "sh/flake-inputs.py",
@@ -623,6 +625,7 @@ paths = [
     "sh/rs/select.sh",
     "sh/rs/",
     "sh/dispatch.sh",
+    "sh/jq.sh",
     "sh/parallel_tests.py",
     "sh/changed.sh",
     "rs/",
@@ -637,7 +640,7 @@ run = "python3 sh/rs/select.test.py"
 [tests.tooling-sort]
 tier = "pr"
 tags = ["tooling"]
-paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh"]
+paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh", "sh/jq.sh"]
 run = "python3 sh/rs/sort.test.py"
 
 [tests.tooling-standalone-locks]
@@ -714,6 +717,7 @@ paths = [
     "sh/js/workspace.py",
     "sh/test_env.py",
     "sh/dispatch.sh",
+    "sh/jq.sh",
     "js/",
     "test/",
     "doc/",

@@ -29,7 +29,13 @@ class SortTest(unittest.TestCase):
             self.scratch / "jq",
             "set -eo pipefail\n"
             f'real="{Path(shutil.which("jq")).as_posix()}"\n'
-            'for arg; do if [[ $arg == --binary || $arg == -b ]]; then exec "$real" "$@"; fi; done\n'
+            "for arg; do\n"
+            "    if [[ $arg == --binary || $arg == -b ]]; then\n"
+            '        [[ $POSIX_JQ != 1 ]] || { echo "jq: Unknown option --binary" >&2; exit 2; }\n'
+            '        exec "$real" "$@"\n'
+            "    fi\n"
+            "done\n"
+            '[[ $POSIX_JQ == 1 ]] && exec "$real" "$@"\n'
             '"$real" "$@" | awk \'{printf "%s\\r\\n", $0}\'\n',
         )
         write_script(
@@ -37,13 +43,14 @@ class SortTest(unittest.TestCase):
             'if [[ $1 == metadata ]]; then cat "$TEST_METADATA"; else printf "<%s>\\n" "$@"; fi\n',
         )
 
-    def sort(self, *args, manifests):
+    def sort(self, *args, manifests, posix_jq=False):
         packages = [{"name": name, "manifest_path": path} for name, path in manifests]
         self.metadata.write_text(json.dumps({"packages": packages}))
         env = dict(
             os.environ,
             BASH_ENV=os.devnull,
             TEST_METADATA=self.metadata.as_posix(),
+            POSIX_JQ="1" if posix_jq else "",
             PATH=f"{self.scratch}{os.pathsep}{os.environ['PATH']}",
         )
         result = subprocess.run(["bash", "sh/rs/sort.sh", *args], cwd=ROOT, env=env, capture_output=True, check=True)
@@ -72,6 +79,10 @@ class SortTest(unittest.TestCase):
 
     def test_unix_paths_keep_their_directories(self):
         args = self.sort(manifests=[("moq-net", "/work/moq/rs/moq-net/Cargo.toml")])
+        self.assertEqual(args, ["<sort>", "<--no-format>", "<.>", "</work/moq/rs/moq-net>"])
+
+    def test_posix_jq_rejecting_binary_option_still_sorts(self):
+        args = self.sort(manifests=[("moq-net", "/work/moq/rs/moq-net/Cargo.toml")], posix_jq=True)
         self.assertEqual(args, ["<sort>", "<--no-format>", "<.>", "</work/moq/rs/moq-net>"])
 
 
