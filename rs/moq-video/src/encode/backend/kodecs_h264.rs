@@ -75,8 +75,7 @@ impl Backend for KodecsH264 {
 		self.encoder
 			.encode(planes, cut, &mut output)
 			.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 encode: {e}")))?;
-		let keyframe = output.windows(4).any(|w| w[0..3] == [0, 0, 1] && w[3] & 0x1f == 5)
-			|| output.windows(5).any(|w| w[0..4] == [0, 0, 0, 1] && w[4] & 0x1f == 5);
+		let keyframe = super::keyframe_annexb(super::super::encoder::Codec::H264, &output);
 		if !output.is_empty() {
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(output), keyframe));

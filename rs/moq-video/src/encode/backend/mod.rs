@@ -156,12 +156,6 @@ pub(crate) trait Backend {
 
 /// Whether one NAL unit (header first, no start code) is a keyframe slice: an
 /// H.264 IDR (type 5), or an H.265 IRAP picture (BLA/IDR/CRA, types 16..=23).
-#[cfg(any(
-	apple,
-	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
-	test
-))]
 fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	let Some(&header) = nal.first() else {
 		return false;
@@ -175,11 +169,6 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 /// Whether an Annex-B access unit is a keyframe, for a backend whose codec API
 /// hands back only the bytes. Decided by the first slice, since every slice of a
 /// picture shares its type; the parameter sets and SEI ahead of it are skipped.
-#[cfg(any(
-	target_os = "windows",
-	all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2")),
-	test
-))]
 fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 	while let Some((at, len)) = moq_mux::codec::annexb::find_start_code(annexb) {
 		annexb = &annexb[at + len..];
