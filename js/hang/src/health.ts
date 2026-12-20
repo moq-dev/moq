@@ -148,7 +148,7 @@ export interface Evidence {
 	verdict: Verdict;
 }
 
-/** The reporting connection's grade and its loss over the interval. */
+/** The reporting connection's grade and measurements. A stale current sample keeps its values. */
 export interface Connection {
 	/** The worst graded evidence, or unknown when none was graded. */
 	verdict: Verdict;
@@ -160,6 +160,10 @@ export interface Connection {
 	lostBytes?: number;
 	/** Packets lost over the interval. */
 	lostPackets?: number;
+	/** Sent bitrate over the age-adjusted span, in bits per second (publishers only, absent past u64). */
+	bitrate?: number;
+	/** Publisher's age-adjusted sampling span, absent without a fresh previous sample and sent delta. */
+	span?: Duration;
 }
 
 /** One rendition's grade and its delivery over the interval. */
@@ -196,7 +200,7 @@ export interface Health {
 	renditions: Record<string, Rendition>;
 }
 
-/** `health` as Rust serializes it, ready for `JSON.stringify`: `interval` in whole milliseconds. */
+/** `health` as Rust serializes it, ready for `JSON.stringify`: `interval` and `span` in whole milliseconds. */
 export function toJSON(health: Health): unknown {
 	return toWire(health);
 }
@@ -385,6 +389,7 @@ function connection(link: Link, role: Role, thresholds: Thresholds): Connection 
 
 	const rtt = { degraded: limits.rtt.degraded.asMillis(), unhealthy: limits.rtt.unhealthy.asMillis() };
 	const evidence = [above("rtt", link.current.rtt?.asMillis(), rtt)];
+	const result: Connection = { verdict: "unknown", evidence };
 	if (role === "publisher") {
 		const loss = lostBytes === undefined || sent === undefined ? undefined : ratio(lostBytes, sent);
 		// The counters were sampled `age` before each report, so they span the interval between the
@@ -395,14 +400,17 @@ function connection(link: Link, role: Role, thresholds: Thresholds): Connection 
 						.saturatingAdd(fresh.age ?? Duration.ZERO)
 						.saturatingSub(link.current.age ?? Duration.ZERO)
 				: undefined;
-		const media = sent === undefined || !span || span.isZero() ? undefined : bitrate(sent, span);
+		if (sent !== undefined && span && !span.isZero()) {
+			result.span = span;
+			const measured = bitrate(sent, span);
+			if (measured !== undefined) result.bitrate = measured;
+		}
 		const rate = link.current.rate;
-		const headroom = rate !== undefined && media ? rate / media : undefined;
+		const headroom = rate !== undefined && result.bitrate ? rate / result.bitrate : undefined;
 		evidence.push(above("loss", loss, limits.loss));
 		evidence.push(below("headroom", headroom, limits.headroom));
 	}
 
-	const result: Connection = { verdict: "unknown", evidence };
 	if (link.current.age?.saturatingAdd(link.age).gt(thresholds.stale)) {
 		result.stale = true;
 		for (const e of evidence) e.verdict = "unknown";

@@ -151,7 +151,9 @@
 				],
 				"lostBytes": 0,
 				"lostPackets": 0,
-				"verdict": "healthy"
+				"verdict": "healthy",
+				"bitrate": 9077642,
+				"span": 4998
 			},
 			"verdict": "healthy"
 		}
@@ -289,7 +291,9 @@
 				],
 				"lostBytes": 0,
 				"lostPackets": 0,
-				"verdict": "degraded"
+				"verdict": "degraded",
+				"bitrate": 10019349,
+				"span": 4521
 			},
 			"verdict": "degraded"
 		}
@@ -429,7 +433,9 @@
 				],
 				"lostBytes": 0,
 				"lostPackets": 0,
-				"verdict": "degraded"
+				"verdict": "degraded",
+				"bitrate": 11048165,
+				"span": 4100
 			},
 			"verdict": "degraded"
 		}
@@ -567,7 +573,9 @@
 				],
 				"lostBytes": 339731,
 				"lostPackets": 250,
-				"verdict": "unhealthy"
+				"verdict": "unhealthy",
+				"bitrate": 20038699,
+				"span": 4521
 			},
 			"verdict": "unhealthy"
 		}
@@ -584,7 +592,8 @@
 				"transport": {
 					"lostBytes": 0,
 					"lostPackets": 0,
-					"rtt": 92
+					"rtt": 92,
+					"sentBytes": 100
 				},
 				"renditions": {
 					"0.avc3": {
@@ -623,7 +632,8 @@
 				"transport": {
 					"lostBytes": 0,
 					"lostPackets": 0,
-					"rtt": 89
+					"rtt": 89,
+					"sentBytes": 500
 				},
 				"renditions": {
 					"0.avc3": {
@@ -1246,7 +1256,9 @@
 				],
 				"lostBytes": 0,
 				"lostPackets": 0,
-				"verdict": "unknown"
+				"verdict": "unknown",
+				"bitrate": 9077642,
+				"span": 4998
 			},
 			"verdict": "unknown"
 		}
@@ -1750,6 +1762,315 @@
 				"verdict": "healthy"
 			},
 			"verdict": "healthy"
+		}
+	},
+	{
+		"name": "first publisher report",
+		"role": "publisher",
+		"current": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100
+				}
+			}
+		},
+		"interval": 1000,
+		"age": 600,
+		"health": {
+			"observer": {
+				"path": "room/live"
+			},
+			"renditions": {},
+			"role": "publisher",
+			"transport": {
+				"evidence": [
+					{
+						"input": "rtt",
+						"verdict": "unknown"
+					},
+					{
+						"input": "loss",
+						"verdict": "unknown"
+					},
+					{
+						"input": "headroom",
+						"verdict": "unknown"
+					}
+				],
+				"verdict": "unknown"
+			},
+			"verdict": "unknown"
+		}
+	},
+	{
+		"name": "publisher missing the previous transport",
+		"role": "publisher",
+		"previous": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {}
+		},
+		"current": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100
+				}
+			}
+		},
+		"interval": 1000,
+		"age": 600,
+		"health": {
+			"observer": {
+				"path": "room/live"
+			},
+			"renditions": {},
+			"role": "publisher",
+			"transport": {
+				"evidence": [
+					{
+						"input": "rtt",
+						"verdict": "unknown"
+					},
+					{
+						"input": "loss",
+						"verdict": "unknown"
+					},
+					{
+						"input": "headroom",
+						"verdict": "unknown"
+					}
+				],
+				"verdict": "unknown"
+			},
+			"verdict": "unknown",
+			"interval": 1000
+		}
+	},
+	{
+		"name": "publisher sent counter decreased",
+		"role": "publisher",
+		"previous": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 200
+				}
+			}
+		},
+		"current": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100
+				}
+			}
+		},
+		"interval": 1000,
+		"age": 600,
+		"health": {
+			"observer": {
+				"path": "room/live"
+			},
+			"renditions": {},
+			"role": "publisher",
+			"transport": {
+				"evidence": [
+					{
+						"input": "rtt",
+						"verdict": "unknown"
+					},
+					{
+						"input": "loss",
+						"verdict": "unknown"
+					},
+					{
+						"input": "headroom",
+						"verdict": "unknown"
+					}
+				],
+				"verdict": "unknown"
+			},
+			"verdict": "unknown",
+			"reset": "decrease"
+		}
+	},
+	{
+		"name": "publisher sampled the same instant twice",
+		"role": "publisher",
+		"previous": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100
+				}
+			}
+		},
+		"current": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100,
+					"age": 1000
+				}
+			}
+		},
+		"interval": 1000,
+		"age": 600,
+		"health": {
+			"observer": {
+				"path": "room/live"
+			},
+			"renditions": {},
+			"role": "publisher",
+			"transport": {
+				"evidence": [
+					{
+						"input": "rtt",
+						"verdict": "unknown"
+					},
+					{
+						"input": "loss",
+						"verdict": "unknown"
+					},
+					{
+						"input": "headroom",
+						"verdict": "unknown"
+					}
+				],
+				"verdict": "unknown"
+			},
+			"verdict": "unknown",
+			"interval": 1000
+		}
+	},
+	{
+		"name": "publisher with stale current transport",
+		"role": "publisher",
+		"previous": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100,
+					"age": 4000
+				}
+			}
+		},
+		"current": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 200,
+					"age": 4500,
+					"rate": 3200
+				}
+			}
+		},
+		"interval": 1000,
+		"age": 600,
+		"health": {
+			"observer": {
+				"path": "room/live"
+			},
+			"renditions": {},
+			"role": "publisher",
+			"transport": {
+				"evidence": [
+					{
+						"input": "rtt",
+						"verdict": "unknown"
+					},
+					{
+						"input": "loss",
+						"verdict": "unknown"
+					},
+					{
+						"input": "headroom",
+						"verdict": "unknown",
+						"value": 2
+					}
+				],
+				"verdict": "unknown",
+				"stale": true,
+				"bitrate": 1600,
+				"span": 500
+			},
+			"verdict": "unknown",
+			"interval": 1000
+		}
+	},
+	{
+		"name": "idle publisher without a rate estimate",
+		"role": "publisher",
+		"previous": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100,
+					"age": 300
+				}
+			}
+		},
+		"current": {
+			"observer": {
+				"path": "room/live"
+			},
+			"snapshot": {
+				"transport": {
+					"sentBytes": 100,
+					"age": 100
+				}
+			}
+		},
+		"interval": 1000,
+		"age": 600,
+		"health": {
+			"observer": {
+				"path": "room/live"
+			},
+			"renditions": {},
+			"role": "publisher",
+			"transport": {
+				"evidence": [
+					{
+						"input": "rtt",
+						"verdict": "unknown"
+					},
+					{
+						"input": "loss",
+						"verdict": "unknown"
+					},
+					{
+						"input": "headroom",
+						"verdict": "unknown"
+					}
+				],
+				"verdict": "unknown",
+				"bitrate": 0,
+				"span": 1200
+			},
+			"verdict": "unknown",
+			"interval": 1000
 		}
 	}
 ]

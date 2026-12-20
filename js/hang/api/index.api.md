@@ -91,9 +91,11 @@ export namespace Echo {
 
 export namespace Health {
 	export interface Connection {
+		bitrate?: number;
 		evidence: Health.Evidence[];
 		lostBytes?: number;
 		lostPackets?: number;
+		span?: Duration;
 		stale?: true;
 		verdict: Health.Verdict;
 	}

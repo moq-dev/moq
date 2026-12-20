@@ -141,12 +141,14 @@ interval between the two and how long ago the newer one arrived, as a `Duration`
 in both languages. `Sample::with_uptime` and `withUptime` take the interval from the
 two reports' `transport.uptime`s instead, which the time between arrivals cannot
 replace: a congested report arrives late and in a burst. A report without an
-uptime, or one that did not advance, has nothing to diff against. Both languages compute the same result from the shared
-fixtures in `rs/hang/fixtures/health.json`.
+uptime, or one that did not advance, has nothing to diff against.
 
-The result holds the deltas over the interval (frames, bytes, and bitrate per
-rendition; lost bytes and packets for the connection) and a verdict for the
-connection and each rendition: `unknown`, `healthy`, `degraded`, or
+Health reports frames, bytes, and bitrate per rendition and lost bytes and packets
+for the connection. Publishers also get the connection's sent bitrate and the
+age-adjusted sampling span used for headroom. A stale previous sample rules out
+both measurements. A stale current sample keeps them but grades `unknown`.
+
+The connection and each rendition grade `unknown`, `healthy`, `degraded`, or
 `unhealthy`. Each verdict carries its evidence, every input with its value and
 grade, and is the worst graded input. An input the report cannot show is
 listed as `unknown`, and a verdict with nothing graded is `unknown`: a browser
