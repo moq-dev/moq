@@ -1,6 +1,6 @@
 import { Duration } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
-import { Legacy } from "@moq/hang/container";
+import { Legacy, MAX_AGE } from "@moq/hang/container";
 import { Origin, Path, Time } from "@moq/net";
 import { Signal } from "@moq/signals";
 import { Player } from "@moq/watch";
@@ -13,7 +13,7 @@ async function poster(audio: boolean, buffered: boolean, initiallyPaused = false
 	const producer = producerRoute.broadcast;
 	const track = producer.createTrack("video");
 	if (!track) throw new Error("the track already exists");
-	const audioTrack = audio ? producer.createTrack("audio") : undefined;
+	const audioTrack = audio ? producer.createTrack("audio", { maxAge: MAX_AGE }) : undefined;
 	// Each track's one group, opened with its first frame. Scale-less, so every frame names key 0.
 	type Group = ReturnType<typeof track.appendGroup>;
 	let group: Group | undefined;
