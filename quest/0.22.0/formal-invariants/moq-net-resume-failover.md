@@ -32,11 +32,9 @@ Decided 2026-12-07 (maintainer, `/quest-import` of [#11099](https://github.com/m
 
 Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification): ✅ gate this quest on the four open `0.22.0` `resume.rs` bug-fix quests so the `kla` proofs target clean state machines and those fixes can still run `/verify-resume` and `/verify-failover` before retirement; assert a witness trace/reachability check for each `kla` invariant and liveness property so checks cannot pass vacuously (rejected: proving `resume.rs` while known audit/owed-gap/bounce-back/header-stall bugs remain open).
 
-Public API: none. Wire: none.
-
-## Decisions
-
 - Advisor: Keep PR 12660 as a draft with the TLA+ models, configs, skills, and nightly matrix intact. Delete the vacuous `formal_model.rs` stub and stray model/comment edits, then rebuild the KLA proofs around `resume::Reader`, `front::Front`, and stale-copy provenance before retiring the specifications.
+
+Public API: none. Wire: none.
 
 ## Closes
 
