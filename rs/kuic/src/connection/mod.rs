@@ -2948,6 +2948,13 @@ impl<R: Route> Conn<R> {
 				since = since.max(fired);
 			}
 			let pto = since.saturating_add(duration(space));
+			// A PTO fired at the current instant must re-arm in the future. This is limited to
+			// the re-arm path, rather than every loss-detection timer update.
+			let pto = if p.pto_fired.is_some() {
+				pto.max(now.saturating_add(TIMER_GRANULARITY))
+			} else {
+				pto
+			};
 			if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
 				result = Some((pto, space));
 			}

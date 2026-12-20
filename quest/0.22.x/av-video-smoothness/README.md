@@ -13,7 +13,7 @@ in https://github.com/moq-dev/moq/pull/12623.
 Non-goals:
 - Breaking public APIs or wire formats (additive `0.22.x` only).
 - Native Rust video-only presentation easing (deferred by
-  [sync-clock.md](/quest/0.22.0/audio-playout-fixes/sync-clock.md) until
+  sync-clock.md until
   [safari-bt-native-av.md](/quest/0.22.x/audio-playout-quality/safari-bt-native-av.md)
   measurements confirm a need).
 - Native `moq-video` `Sync` binding (owned by

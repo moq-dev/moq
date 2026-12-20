@@ -154,6 +154,11 @@ pub(super) fn path_addr(local: path::Local) -> SocketAddr {
 	SocketAddr::new(Ipv6Addr::LOCALHOST.into(), FIRST_PORT + local.0 as u16)
 }
 
+/// Every client address an extra path can leave from
+pub(super) fn path_addrs() -> impl Iterator<Item = SocketAddr> {
+	(1..=u32::from(MAX_LOCALS)).map(|local| path_addr(path::Local(local)))
+}
+
 /// Whether `addr` is one an extra path of the client leaves from
 pub(super) fn is_path_addr(addr: SocketAddr) -> bool {
 	(FIRST_PORT + 1..=FIRST_PORT + MAX_LOCALS).contains(&addr.port())

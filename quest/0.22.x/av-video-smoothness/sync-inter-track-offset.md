@@ -52,10 +52,6 @@ Changes:
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - builds on `Delay { network, extra }` and `follow()`
-
 ## Related
 
 - [Static Hang catalogs and eager hinted sync.interval](/quest/0.22.x/static-hang-catalog-interval.md) - removes runtime catalog `delay` republishes, making unadvertised video pipeline offsets common

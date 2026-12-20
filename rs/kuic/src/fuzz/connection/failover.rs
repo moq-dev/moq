@@ -1,15 +1,19 @@
 //! The run whose links go down and come back while the client opens and abandons paths and both
 //! ends set path statuses, behind a prefix of its own so no checked-in regression decodes to
 //! different ops. It keeps to what correct peers and a network whose links fail do, with some path
-//! live at both ends on a link that is up throughout, and neither end times out idle, so data
-//! must fail over from every link that goes down: the run ends connected with every byte written
-//! read, but on a stream the reader evicted, whichever links are still down.
+//! live at both ends on a link that is up outside outages, which take every link down for one to
+//! eight timers, and neither end times out idle, so data must fail over from every link that goes
+//! down and resume after an outage: the run ends connected with every byte written read, but on a
+//! stream the reader evicted, whichever links are still down.
 
 use super::*;
 use crate::path;
 
 /// Gives the failover ops their own corpus without reinterpreting checked-in regressions.
 pub(in crate::fuzz) const PREFIX: &[u8] = b"kuic-failover";
+
+/// Prefix for regressions written before `Outage` was added to the operation enum.
+pub(in crate::fuzz) const LEGACY_PREFIX: &[u8] = b"kuic-failover-legacy";
 
 /// The path limits the mode byte picks from: at two, a replacement opens only once an abandoned
 /// path is freed
@@ -36,11 +40,49 @@ enum Op {
 	Tick,
 	/// Deliver what is in flight both ways
 	Flush,
+	/// Every link goes down while time runs through one to eight timers, then those it took down
+	/// come back
+	Outage { ticks: u8 },
+}
+
+#[derive(Arbitrary, Debug)]
+enum LegacyOp {
+	Plain(super::Op),
+	Open { local: u8 },
+	Abandon { path: u8 },
+	Status { who: Who, path: u8, backup: bool },
+	Cut { path: u8 },
+	Heal { link: u8 },
+	Tick,
+	Flush,
+}
+
+impl From<LegacyOp> for Op {
+	fn from(op: LegacyOp) -> Self {
+		match op {
+			LegacyOp::Plain(op) => Self::Plain(op),
+			LegacyOp::Open { local } => Self::Open { local },
+			LegacyOp::Abandon { path } => Self::Abandon { path },
+			LegacyOp::Status { who, path, backup } => Self::Status { who, path, backup },
+			LegacyOp::Cut { path } => Self::Cut { path },
+			LegacyOp::Heal { link } => Self::Heal { link },
+			LegacyOp::Tick => Self::Tick,
+			LegacyOp::Flush => Self::Flush,
+		}
+	}
 }
 
 /// Handshake, apply every op the input decodes to, checking both sides after each, then drain
 /// until every byte arrived, the links down left down
 pub(super) fn run(data: &[u8]) -> bool {
+	drive::<Op>(data)
+}
+
+/// Replay an operation stream with the selected wire-compatible decoder.
+fn drive<'a, O>(data: &'a [u8]) -> bool
+where
+	O: Arbitrary<'a> + Into<Op>,
+{
 	let mut u = Unstructured::new(data);
 	let mode = u.arbitrary::<u8>().unwrap_or_default();
 	let mut pair = Pair::with_variant(Variant {
@@ -52,10 +94,10 @@ pub(super) fn run(data: &[u8]) -> bool {
 	});
 	assert!(pair.handshake(), "an honest handshake did not connect");
 	while !u.is_empty() {
-		let Ok(op) = Op::arbitrary(&mut u) else {
+		let Ok(op) = O::arbitrary(&mut u) else {
 			break;
 		};
-		apply(&mut pair, op);
+		apply(&mut pair, op.into());
 		pair.check_leases();
 		paths::check(&mut pair);
 		pair.check_timers();
@@ -66,6 +108,11 @@ pub(super) fn run(data: &[u8]) -> bool {
 	pair.check_timers();
 	check_frame_counts(&pair);
 	true
+}
+
+/// Replay the pre-Outage corpus with its original eight-operation encoding.
+pub(super) fn legacy_run(data: &[u8]) -> bool {
+	drive::<LegacyOp>(data)
 }
 
 /// Check neither end received more of any RFC 10069 frame than the other sent, as an honest run
@@ -138,6 +185,22 @@ fn apply(pair: &mut Pair, op: Op) {
 		}
 		Op::Tick => pair.tick(),
 		Op::Flush => pair.flush(),
+		Op::Outage { ticks } => {
+			let before = pair.wire.cut.clone();
+			let mut links: Vec<SocketAddr> = std::iter::once(pair.client.addr).chain(paths::path_addrs()).collect();
+			if let Some((_, server)) = &pair.server.conn {
+				links.extend(server.paths().into_iter().filter_map(|id| server.path_remote(id)));
+			}
+			for link in links {
+				if !pair.wire.cut.contains(&link) {
+					pair.wire.cut.push(link);
+				}
+			}
+			for _ in 0..ticks % 8 + 1 {
+				pair.tick();
+			}
+			pair.wire.cut = before;
+		}
 	}
 	pair.poll(Side::Client);
 	pair.poll(Side::Server);

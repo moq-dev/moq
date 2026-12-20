@@ -11,7 +11,7 @@ Non-goals:
 - Delaying audio deadlines (`Sync.position()`), subscription budgets, or buffer
   sizing (those continue to follow the target immediately).
 - Native Rust video-only easing in `moq_mux::sync` (explicitly deferred by
-  [sync-clock.md](/quest/0.22.0/audio-playout-fixes/sync-clock.md) until
+  sync-clock.md until
   [safari-bt-native-av.md](/quest/0.22.x/audio-playout-quality/safari-bt-native-av.md)
   measurements show a need, and requires splitting audio vs video `due` APIs).
 - Changing fixed-delay or `"instant"` mode, or breaking public APIs / wire
@@ -45,10 +45,6 @@ Public API: none. Wire: none.
 ## Waiting
 
 - moq-dev/moq: [moq-dev/moq#12623](https://github.com/moq-dev/moq/pull/12623) merges (`video_cadence_ms`, `video_bursts`, and `av-wifi` verification harness); check `gh pr view 12623 --repo moq-dev/moq --json state`
-
-## Required
-
-- [Fix shared sync clock deadband, underflow clamping, and active-audio rise easing](/quest/0.22.0/audio-playout-fixes/sync-clock.md) - builds on `Delay { network, extra }` and active-audio rise easing
 
 ## Related
 

@@ -260,7 +260,8 @@ pub(crate) struct ManyPath {
 ///
 /// A later packet's acknowledgement is no such proof, as the peer still validates a path whose
 /// PATH_RESPONSE was lost; were the path it leaves abandoned meanwhile, a lost challenge would
-/// leave the peer no path and close the connection with `NO_VIABLE_PATH`.
+/// leave the peer no path and close the connection with `NO_VIABLE_PATH`. A path abandoned because
+/// validation failed never sends a PATH_ACK, so it cannot falsely become validated here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PeerValidation {
 	/// Not yet: the 1-RTT packets that carried a PATH_RESPONSE on it, in order, any of which the
@@ -381,6 +382,18 @@ impl PathState for ManyPath {
 }
 
 impl Path<Many> {
+	/// Whether this path keeps no acknowledgement state after validation failed.
+	#[inline]
+	fn skips_abandoned_acks(&self) -> bool {
+		matches!(
+			self.route.lifecycle,
+			Lifecycle::Abandoned {
+				reason: Reason::ValidationFailed,
+				..
+			}
+		)
+	}
+
 	/// Whether it answers: no probe timeout of its was silence since the peer last acknowledged a
 	/// packet on it, which a path with nothing in flight never has. A first one the peer was heard
 	/// through, or that only an MTU probe was out for, is excused, so data it carries fails over one
@@ -1122,7 +1135,9 @@ impl Conn<Many> {
 		// Only its acknowledgements still run
 		let max_ack_delay = p.timers.get(PathTimer::MaxAckDelay);
 		p.stop_timers();
-		if let Some(at) = max_ack_delay {
+		if reason != Reason::ValidationFailed
+			&& let Some(at) = max_ack_delay
+		{
 			p.timers.set(PathTimer::MaxAckDelay, at);
 		}
 		// The peer's PATH_ABANDON, when it came first, starts the wait for its late packets now
@@ -1468,14 +1483,45 @@ impl Conn<Many> {
 			let err = TransportError::NO_VIABLE_PATH("no path validated");
 			self.lose(err.clone().into());
 			self.close_inner(now, Close::Connection(err.into()));
-		} else {
+		} else if self.can_leave_after_validation(now, path) {
 			self.abandon(
 				now,
 				path,
 				Reason::ValidationFailed,
 				TransportErrorCode::PATH_UNSTABLE_OR_POOR,
 			);
+		} else {
+			// Keep probing until another path has recently heard the peer and can carry the
+			// PATH_ABANDON. Sending it through a path that cannot answer strands both it and
+			// retransmitted stream data during an outage.
+			let deadline = now.saturating_add(self.validation_window(path));
+			if let Some(challenge) = self.paths[path].data.challenge.as_mut() {
+				challenge.pending = true;
+			}
+			self.paths[path].timers.set(PathTimer::PathValidation, deadline);
+			let paths = self.paths.ids().filter(|&id| id != path).collect::<Vec<_>>();
+			for id in paths {
+				if self.sends_on(id) {
+					self.paths[id].spaces[SpaceId::Data].ping_pending = true;
+					self.may_owe(id);
+				}
+			}
+			self.streams.waits.wake_transmit();
 		}
+	}
+
+	/// Whether another path can carry the abandon and recently heard the peer during validation.
+	fn can_leave_after_validation(&self, now: Instant, path: PathId) -> bool {
+		let window = self.validation_window(path);
+		self.paths.ids().any(|id| {
+			let p = &self.paths[id];
+			id != path
+				&& p.state() == State::Live
+				&& p.route.peer == PeerValidation::Validated
+				&& p.is_answering()
+				&& self.cids.get(id).is_some_and(|cids| cids.remote.is_some())
+				&& now.saturating_duration_since(p.route.heard) <= window
+		})
 	}
 
 	/// Handle the peer's PATH_ABANDON of `path` with `code`
@@ -1653,7 +1699,7 @@ impl Conn<Many> {
 	#[inline(never)]
 	fn abandoned_acks_due_now(&self) -> bool {
 		self.paths.fold(false, |due, p| {
-			due || (!p.is_open() && p.spaces[SpaceId::Data].pending_acks.can_send())
+			due || (!p.is_open() && !p.skips_abandoned_acks() && p.spaces[SpaceId::Data].pending_acks.can_send())
 		})
 	}
 
@@ -1666,7 +1712,7 @@ impl Conn<Many> {
 	#[inline(never)]
 	pub(super) fn populate_abandoned_acks(&mut self, now: Instant, buf: &mut Vec<u8>, max_size: usize, due: bool) {
 		for (id, abandoned) in self.paths.iter_mut() {
-			if abandoned.is_open() {
+			if abandoned.is_open() || abandoned.skips_abandoned_acks() {
 				continue;
 			}
 			let numbers = &mut abandoned.spaces[SpaceId::Data];
@@ -1708,7 +1754,7 @@ impl Conn<Many> {
 		self.paths.ids().any(|id| {
 			let p = &self.paths[id];
 			let numbers = &p.spaces[SpaceId::Data];
-			if p.is_open() || !numbers.pending_acks.can_send() {
+			if p.is_open() || p.skips_abandoned_acks() || !numbers.pending_acks.can_send() {
 				return false;
 			}
 			let Some(newest) = numbers.pending_acks.ranges().iter().next_back() else {
