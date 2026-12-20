@@ -16,7 +16,7 @@
 
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { type Getter, Once, Signal } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { RouteTable } from "../advertisements.ts";
 import type { Grant } from "../auth.ts";
 import { GrantView, Tally } from "../auth_tally.ts";

@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { Duration, Instant, Wall, yieldNow } from "@moq/clock";
 import { race } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
 import { Delivered } from "./delivered.ts";
@@ -8033,9 +8033,9 @@ test("a range added behind a caught-up relay read hands out what arrives later",
 // up: from the lower of the source's start and the lowest held group it serves, the first group
 // neither given up nor held unservable, and never past the first group out. Mirrors the Rust
 // `delivery_starts_at_the_first_group_it_can_serve`.
-test("delivery starts at the first group it can serve", () => {
+test("delivery starts at the first group it can serve", async () => {
 	const key = (max: bigint) => fc.bigInt({ min: 0n, max });
-	fc.assert(
+	await fc.assert(
 		fc.property(
 			fc.uniqueArray(fc.record({ key: key(15n), whole: fc.boolean() }), {
 				selector: (held) => held.key,

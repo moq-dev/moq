@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Duration } from "@moq/clock";
 import { Time } from "@moq/net";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import * as Aac from "./catalog/aac.ts";
 import { AudioConfigSchema } from "./catalog/audio.ts";
 import * as Opus from "./catalog/opus.ts";
@@ -159,8 +159,8 @@ test("the unmodified init fixtures carry avcC, esds, and hvcC descriptions", () 
 
 test(
 	"CMAF init segments parse or fail cleanly",
-	() => {
-		fc.assert(
+	async () => {
+		await fc.assert(
 			fc.property(input(INITS), (init) => {
 				const parsed = structured(() => decodeInitSegment(init));
 				if (parsed) expect(parsed.timescale).toBeGreaterThan(0);
@@ -173,9 +173,9 @@ test(
 
 test(
 	"CMAF data segments parse or fail cleanly",
-	() => {
+	async () => {
 		const inits: InitSegment[] = INITS.map((init) => decodeInitSegment(init));
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.constantFrom(...inits), input(FRAGMENTS), timestamp, (init, fragment, at) => {
 				const samples = structured(() => decodeDataSegment(fragment, init, at)) ?? [];
 				// Every sample is a slice of the mdat, so together they never outgrow the fragment.
@@ -190,13 +190,13 @@ test(
 
 test(
 	"AAC AudioSpecificConfigs parse or report nothing",
-	() => {
+	async () => {
 		const configs = [
 			Aac.audioSpecificConfig(48_000, 2),
 			Aac.audioSpecificConfig(44_100, 1),
 			Uint8Array.of(0x2b, 0x92, 0x08, 0x00),
 		];
-		fc.assert(
+		await fc.assert(
 			fc.property(input(configs), (asc) => {
 				const config = Aac.parseConfig(asc);
 				if (!config) return;
@@ -212,7 +212,7 @@ test(
 
 test(
 	"Opus descriptions and packets parse or fail cleanly",
-	() => {
+	async () => {
 		const head = Uint8Array.from([
 			...new TextEncoder().encode("OpusHead"),
 			1,
@@ -227,7 +227,7 @@ test(
 			0,
 			0,
 		]);
-		fc.assert(
+		await fc.assert(
 			fc.property(input([head, head.subarray(8)]), (description) => {
 				structured(() => Opus.preSkip(description));
 				const channels = structured(() => Opus.channelCount(description));
@@ -251,7 +251,7 @@ test(
 
 test(
 	"Legacy, CTS, and raw frames decode or fail cleanly",
-	() => {
+	async () => {
 		// Audio formats read each packet's duration from its codec: Opus from the packet's TOC,
 		// AAC from its AudioSpecificConfig.
 		const opus = AudioConfigSchema.parse({ codec: "opus", sampleRate: 48_000, numberOfChannels: 2 });
@@ -270,7 +270,7 @@ test(
 			new Raw.Format(opus),
 		];
 		const frames = [Legacy.encodeFrame(Uint8Array.of(0xfc, 0xff, 0xfe), Duration.micros(33_333))];
-		fc.assert(
+		await fc.assert(
 			fc.property(fc.constantFrom(...formats), input(frames), timestamp, (format, frame, at) => {
 				const decoded = structured(() => format.decode(frame, at)) ?? [];
 				for (const out of decoded) expect(out.payload.byteLength).toBeLessThanOrEqual(frame.byteLength);
@@ -283,7 +283,7 @@ test(
 
 test(
 	"LOC frames decode or fail cleanly, and round-trip",
-	() => {
+	async () => {
 		const frames = [
 			Loc.encode({ timestamp: 0, payload: Uint8Array.of(1, 2, 3) }),
 			Loc.encode({ timestamp: 12_345, timescale: Time.Timescale(90_000), payload: Uint8Array.of(4) }),
@@ -291,7 +291,7 @@ test(
 			Uint8Array.of(2, 0x06, 7, 0x78),
 			Uint8Array.of(6, 0x0d, 2, 0xaa, 0xbb, 3, 1, 0x78),
 		];
-		fc.assert(
+		await fc.assert(
 			fc.property(input(frames), (frame) => {
 				const decoded = structured(() => Loc.decode(frame));
 				if (!decoded) return;

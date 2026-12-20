@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { type Cost, WireRoute } from "./hop.ts";
 import * as Identity from "./identity.ts";
 import { bestOfTier, coveringPrefixes, type Filed } from "./internal.ts";
@@ -141,8 +141,8 @@ function oracle(held: Map<number, Filing>): number | undefined {
 	})?.candidate;
 }
 
-test("picks what a full bestOfTier pick does, and keeps identities in filing order, through arrivals, re-prices, restarts, drains, and ends", () => {
-	fc.assert(
+test("picks what a full bestOfTier pick does, and keeps identities in filing order, through arrivals, re-prices, restarts, drains, and ends", async () => {
+	await fc.assert(
 		fc.property(fc.array(op, { minLength: 20, maxLength: 80 }), (ops) => {
 			// Replay enumerates the live indexes after every edit. Leave the other ranking
 			// unenumerated so its first competing key can arrive after any number of edits.
@@ -247,7 +247,7 @@ test("picks what a full bestOfTier pick does, and keeps identities in filing ord
 	);
 });
 
-test("a bounded front refills from every covering filing as winners leave", () => {
+test("a bounded front refills from every covering filing as winners leave", async () => {
 	const filed = new Map(prefixes.map((at) => [at, new Ranking<number>(at)]));
 	const held = new Map<number, Filing>();
 	const front = new Front(path, filed);
@@ -293,7 +293,7 @@ test("a bounded front refills from every covering filing as winners leave", () =
 
 // Several copies of one identity, the first limited to exact paths: the ranking says so while that
 // copy is first, and stops once it is not.
-test("a ranking tells while an identity's first copy is limited to exact paths", () => {
+test("a ranking tells while an identity's first copy is limited to exact paths", async () => {
 	const at = Path.from("room");
 	const ranking = new Ranking<number>(at);
 	const id = Identity.random();

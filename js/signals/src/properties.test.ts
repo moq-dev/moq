@@ -1,6 +1,6 @@
 import { expect, onTestFinished, test } from "bun:test";
 import { Manual } from "@moq/clock/test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { Computed, Derived, Effect, Once, race, Signal } from "./index.ts";
 
 const settings = { seed: Number(process.env.MOQ_SIGNALS_SEED ?? 0x7369676e), numRuns: 256 };

@@ -2,7 +2,7 @@ import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { getter, Once, race, Signal } from "@moq/signals";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { announcedView } from "./announced.test-util";
 import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { askedFirst } from "./claim.test-util.ts";

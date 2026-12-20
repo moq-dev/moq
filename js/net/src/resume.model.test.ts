@@ -14,7 +14,7 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import * as cache from "./cache.ts";
 import { defined } from "./defined.test-util.ts";
@@ -1106,12 +1106,11 @@ test(
 	async () => {
 		const seed = setting("MOQ_RESUME_SEED", 0x6d6f71, 0);
 		const numRuns = setting("MOQ_RESUME_CASES", 64, 1);
-		const result = await fc.check(fc.asyncProperty(cases, run), { seed, numRuns });
-		if (result.failed) {
-			if (result.counterexample) {
-				console.error(JSON.stringify({ name: `fast-check-${seed}`, case: result.counterexample[0] }));
-			}
-			throw new Error(fc.defaultReportMessage(result), { cause: result.errorInstance });
+		try {
+			await fc.assert(fc.asyncProperty(cases, run), { seed, numRuns });
+		} catch (error) {
+			console.error(`fast-check-${seed} failed`);
+			throw error;
 		}
 	},
 	{ timeout: 3_600_000 },
