@@ -860,7 +860,6 @@ esac
             ("packaging/moq-cli/nfpm.yaml", True),
             ("package.json", True),
             ("bun.lock", True),
-            ("rs/kixel-net/verify/warm/WarmSettle.tla", True),
             ("js/net/bench/fills.ts", True),
             ("js/justfile", True),
             ("flake.lock", True),
