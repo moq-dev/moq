@@ -68,6 +68,12 @@ impl KodecsH264 {
 		}
 		Ok(())
 	}
+
+	fn discard(&mut self, tag: u64) {
+		if let Some(index) = self.pending.iter().position(|(pending, _)| *pending == tag) {
+			self.pending.remove(index);
+		}
+	}
 }
 
 impl Backend for KodecsH264 {
@@ -79,13 +85,24 @@ impl Backend for KodecsH264 {
 			self.pending.pop_front();
 		}
 		let mut input = access_unit.as_ref();
-		while let Some(nal) = kodecs_h264::split_annex_b(&mut input, usize::MAX)
-			.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 split: {e}")))?
-		{
-			self.decoder
-				.unit(tag)
-				.finish_with(nal)
-				.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 decode: {e}")))?;
+		let mut fed = false;
+		while let Some(nal) = match kodecs_h264::split_annex_b(&mut input, usize::MAX) {
+			Ok(nal) => nal,
+			Err(error) => {
+				self.discard(tag);
+				tracing::warn!(decoder = NAME, %error, "discarding malformed H.264 access unit");
+				return self.collect(timestamp);
+			}
+		} {
+			fed = true;
+			if let Err(error) = self.decoder.unit(tag).finish_with(nal) {
+				self.discard(tag);
+				tracing::warn!(decoder = NAME, %error, "discarding malformed H.264 access unit");
+				break;
+			}
+		}
+		if !fed {
+			self.discard(tag);
 		}
 		self.collect(timestamp)
 	}
@@ -107,5 +124,27 @@ impl Backend for KodecsH264 {
 	}
 	fn name(&self) -> &str {
 		NAME
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn malformed_access_unit_is_dropped_without_leaking_timestamp() {
+		let mut backend = KodecsH264 {
+			decoder: Decoder::new(),
+			ready: VecDeque::new(),
+			tag: 0,
+			pending: VecDeque::new(),
+		};
+		let timestamp = Timestamp::from_micros(1_000).unwrap();
+
+		backend
+			.decode(Bytes::from_static(&[0, 0, 1, 0xff]), timestamp, true)
+			.unwrap();
+		assert!(backend.pending.is_empty());
+		assert!(backend.receive().unwrap().is_none());
 	}
 }

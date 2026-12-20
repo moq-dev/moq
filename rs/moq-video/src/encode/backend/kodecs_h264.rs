@@ -42,8 +42,15 @@ impl KodecsH264 {
 		Ok(Box::new(Self {
 			encoder,
 			ready: VecDeque::new(),
-			applied: Applied::new(preset, "Constrained Baseline, variable bitrate")
-				.with_frame_drops(config.frame_drops),
+			// kodecs-h264 has no preset control, and its synchronous encoder emits
+			// one access unit for every submitted frame. Report those facts rather
+			// than claiming a requested preset or a policy-dependent drop mode.
+			applied: Applied {
+				preset: None,
+				controls: format!("Constrained Baseline, variable bitrate, {preset:?} requested"),
+				cut: false,
+				frame_drops: super::super::encoder::FrameDrops::Never,
+			},
 		}))
 	}
 }
