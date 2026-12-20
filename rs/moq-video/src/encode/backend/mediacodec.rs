@@ -37,6 +37,7 @@ use std::mem::MaybeUninit;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use kio::clock::Instant;
 use moq_net::Timestamp;
 use ndk::media::media_codec::{
 	self, BufferInfo, DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodecDirection, OutputBuffer,
@@ -109,15 +110,11 @@ const FLAG_KEY_FRAME: u32 = 1;
 const FLAG_CODEC_CONFIG: u32 = 2;
 const FLAG_END_OF_STREAM: u32 = 4;
 
-/// How long to wait for a free input buffer, with frames in flight, before
-/// dropping the frame. A codec that has not freed one within about a third of a
-/// frame interval at 30 fps is backed up behind its own output, and a live
-/// encoder that blocks instead builds latency it can never give back.
-const INPUT_TIMEOUT: Duration = Duration::from_millis(10);
-
-/// How long to wait for an input buffer with nothing in flight before calling
-/// the codec wedged: the same second a tail drain gives it.
-const IDLE_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Wait briefly between output drains. A live capture skips to the newest
+/// frame after this encode returns, but this frame and any output drained
+/// while waiting can be delayed by up to INPUT_TIMEOUT.
+const INPUT_POLL: Duration = Duration::from_millis(10);
+const INPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Poll for finished output without waiting. [`MediaCodec::encode`] drains on
 /// both sides of every submission, so output that isn't ready yet is collected
@@ -156,12 +153,43 @@ pub(crate) struct MediaCodec {
 	/// kinder to a consumer than the jump to zero the alternative would produce.
 	last_timestamp: Option<Timestamp>,
 	frame_index: i64,
-	/// Set while an IDR the caller asked for is owed, until a picture is accepted.
-	keyframe_pending: bool,
+	keyframe: Keyframe,
 	/// Access units the codec handed back and `receive` has not popped yet.
 	ready: VecDeque<Encoded>,
 	/// The quantizer bounds requested in `format`, for [`Applied`].
 	qp: Qp,
+}
+
+/// Track cuts by codec sample time: two frames may share a source timestamp.
+/// A retry targets a later input, but any IDR from the original cut on counts.
+enum Keyframe {
+	Idle,
+	Waiting { cut: i64, requested: i64 },
+	Retry { cut: i64 },
+}
+
+impl Keyframe {
+	/// A new cut supersedes the last one. While its picture is still in flight,
+	/// repeating the request on each input can force a whole burst of IDRs.
+	fn request(&self, cut: bool, sample_time: i64) -> Option<Self> {
+		let target = match *self {
+			_ if cut => sample_time,
+			Self::Retry { cut } => cut,
+			_ => return None,
+		};
+		Some(Self::Waiting {
+			cut: target,
+			requested: sample_time,
+		})
+	}
+
+	fn observe(&mut self, sample_time: i64, keyframe: bool) {
+		match *self {
+			Self::Waiting { cut, .. } | Self::Retry { cut } if keyframe && sample_time >= cut => *self = Self::Idle,
+			Self::Waiting { cut, requested } if sample_time >= requested => *self = Self::Retry { cut },
+			_ => {}
+		}
+	}
 }
 
 /// Where the encoder is between opening and the end of its stream.
@@ -229,7 +257,7 @@ impl MediaCodec {
 			pending: VecDeque::new(),
 			last_timestamp: None,
 			frame_index: 0,
-			keyframe_pending: false,
+			keyframe: Keyframe::Idle,
 			ready: VecDeque::new(),
 			qp: config.qp,
 		}))
@@ -246,47 +274,44 @@ impl MediaCodec {
 	}
 
 	/// Ask the codec to make the next picture an IDR.
-	fn request_keyframe(&self) -> Result<(), Error> {
+	fn request_keyframe(codec: &media_codec::MediaCodec) -> Result<(), Error> {
 		let mut params = MediaFormat::new();
 		params.set_i32(KEY_REQUEST_SYNC_FRAME, 0);
-		self.session
-			.codec()?
+		codec
 			.set_parameters(params)
 			.map_err(|e| codec_err("request a sync frame", e))
 	}
 
-	/// Write one frame into a free input buffer, dropping it if the codec is
-	/// backed up behind frames already in flight.
+	/// Collect output to free an input buffer rather than silently losing a frame.
 	fn submit(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-		if cut {
-			// Keep the request pending until a frame is actually accepted. A full
-			// codec queue drops this input, but the next submitted picture still has
-			// to open the group with an IDR.
-			self.keyframe_pending = true;
-			self.request_keyframe()?;
-		}
-
 		let i420 = frame.surface.to_i420()?;
 		let size = I420::len(crate::Size::new(self.width as u32, self.height as u32))?;
 		let sample_time = self.sample_time();
+		let start = Instant::now();
+		loop {
+			let remaining = INPUT_TIMEOUT.saturating_sub(start.elapsed());
+			if remaining.is_zero() {
+				return Err(Error::codec(anyhow::anyhow!(
+					"MediaCodec wedged: no input buffer within {INPUT_TIMEOUT:?} with {} frames in flight",
+					self.pending.len()
+				)));
+			}
 
-		// With nothing in flight the codec owes no output, so a missing input buffer
-		// is not backpressure but a codec that has just started or flushed and not
-		// handed its buffers out yet, which can take longer than `INPUT_TIMEOUT` on a
-		// loaded device. Dropping the frame there would relieve nothing, and a lone
-		// frame followed by a flush would encode to nothing at all.
-		let idle = self.pending.is_empty();
-		let timeout = if idle { IDLE_INPUT_TIMEOUT } else { INPUT_TIMEOUT };
-
-		let codec = self.session.codec()?;
-		let submitted = match codec
-			.dequeue_input_buffer(timeout)
-			.map_err(|e| codec_err("dequeue an input buffer", e))?
-		{
-			DequeuedInputBufferResult::Buffer(mut buffer) => {
-				if let Err(err) = fill_nv12(buffer.buffer_mut(), &i420, self.width, self.height) {
-					// Handed back empty: a dequeued buffer the codec never gets back is
-					// one fewer for the rest of the stream.
+			let codec = self.session.codec()?;
+			if let DequeuedInputBufferResult::Buffer(mut buffer) = codec
+				.dequeue_input_buffer(INPUT_POLL.min(remaining))
+				.map_err(|e| codec_err("dequeue an input buffer", e))?
+			{
+				// Draining while waiting for this slot may have satisfied the cut.
+				let request = self.keyframe.request(cut, sample_time);
+				let filled = fill_nv12(buffer.buffer_mut(), &i420, self.width, self.height);
+				let prepared = if request.is_some() {
+					filled.and_then(|()| Self::request_keyframe(codec))
+				} else {
+					filled
+				};
+				if let Err(err) = prepared {
+					// Return the slot empty even if the sync request failed.
 					codec
 						.queue_input_buffer(buffer, 0, 0, sample_time as u64, 0)
 						.map_err(|e| codec_err("return an unused input buffer", e))?;
@@ -295,27 +320,16 @@ impl MediaCodec {
 				codec
 					.queue_input_buffer(buffer, 0, size, sample_time as u64, 0)
 					.map_err(|e| codec_err("queue an input buffer", e))?;
-				true
+				if let Some(request) = request {
+					self.keyframe = request;
+				}
+				break;
 			}
-			DequeuedInputBufferResult::TryAgainLater if idle => {
-				return Err(Error::codec(anyhow::anyhow!(
-					"MediaCodec handed out no input buffer within {IDLE_INPUT_TIMEOUT:?} with nothing in flight"
-				)));
-			}
-			// Every input buffer is still with the codec, which means it is behind
-			// on encoding rather than on anything we can hand it. Drop the frame:
-			// the drain around this call is what frees a buffer for the next one.
-			DequeuedInputBufferResult::TryAgainLater => false,
-		};
-
-		if !submitted {
-			tracing::debug!(encoder = NAME, "no input buffer available, dropping a frame");
-			return Ok(());
+			self.drain(OUTPUT_TIMEOUT)?;
 		}
 
 		self.pending.push_back((sample_time, frame.timestamp));
 		self.frame_index += 1;
-		self.keyframe_pending = false;
 		Ok(())
 	}
 
@@ -352,9 +366,10 @@ impl MediaCodec {
 			if flags & FLAG_CODEC_CONFIG != 0 {
 				self.parameter_sets = Some(unit);
 			} else if !unit.is_empty() {
-				let timestamp =
-					take_timestamp(&mut self.pending, &mut self.last_timestamp, info.presentation_time_us());
+				let sample_time = info.presentation_time_us();
+				let timestamp = take_timestamp(&mut self.pending, &mut self.last_timestamp, sample_time);
 				let keyframe = flags & FLAG_KEY_FRAME != 0;
+				self.keyframe.observe(sample_time, keyframe);
 				let payload = if keyframe {
 					with_parameter_sets(self.parameter_sets.as_ref(), self.kind, unit)
 				} else {
@@ -404,7 +419,7 @@ impl MediaCodec {
 		for _ in 0..DRAIN_ROUNDS {
 			let codec = self.session.codec()?;
 			let queued = match codec
-				.dequeue_input_buffer(INPUT_TIMEOUT)
+				.dequeue_input_buffer(INPUT_POLL)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				DequeuedInputBufferResult::Buffer(buffer) => {
@@ -444,7 +459,7 @@ impl Backend for MediaCodec {
 		// the input buffer asked for below isn't stuck behind an output nobody
 		// picked up.
 		self.drain(OUTPUT_TIMEOUT)?;
-		self.submit(frame, cut || self.keyframe_pending)?;
+		self.submit(frame, cut)?;
 		self.drain(OUTPUT_TIMEOUT)?;
 		Ok(())
 	}
@@ -469,6 +484,7 @@ impl Backend for MediaCodec {
 		// Whatever the codec still held goes with it, so none of it will be paired
 		// with an output.
 		self.pending.clear();
+		self.keyframe = Keyframe::Idle;
 		// Released either way, since end of input leaves it refusing more, a drain
 		// cut short included. A codec whose drain failed gets no successor.
 		self.session = match tail {
@@ -762,6 +778,39 @@ mod tests {
 
 	fn timestamp(micros: u64) -> Timestamp {
 		Timestamp::from_micros(micros).unwrap()
+	}
+
+	#[test]
+	fn a_cut_requests_only_one_sync_frame_while_its_picture_is_in_flight() {
+		let mut key = Keyframe::Idle.request(true, 4).unwrap();
+		key.observe(3, true);
+		for sample in 5..9 {
+			assert!(key.request(false, sample).is_none());
+		}
+		key.observe(4, true);
+		assert!(matches!(key, Keyframe::Idle));
+	}
+
+	#[test]
+	fn a_missed_cut_retries_once_and_a_delayed_keyframe_still_counts() {
+		let mut key = Keyframe::Idle.request(true, 4).unwrap();
+		key.observe(4, false);
+		key = key.request(false, 8).unwrap();
+		key.observe(5, false);
+		assert!(key.request(false, 9).is_none());
+		key.observe(6, true);
+		assert!(matches!(key, Keyframe::Idle));
+	}
+
+	#[test]
+	fn a_new_cut_supersedes_an_outstanding_request() {
+		let key = Keyframe::Idle.request(true, 4).unwrap();
+		let mut key = key.request(true, 6).unwrap();
+		key.observe(4, true);
+		key.observe(6, false);
+		assert!(key.request(false, 7).is_some());
+		key.observe(7, true);
+		assert!(key.request(false, 8).is_none());
 	}
 
 	#[test]
