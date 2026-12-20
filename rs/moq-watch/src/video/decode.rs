@@ -10,20 +10,19 @@ use moq_mux::container::{Frame, Read};
 use moq_mux::estimate::Mode;
 use moq_mux::estimate::Target;
 
-use super::buffer::Buffer;
-use super::output::Event;
-use super::output::Output;
+use crate::buffer::Buffer;
+use crate::output::{Event, Output};
 use moq_mux::sync::Producer as Presentation;
 
 /// A few surfaces, independent of the requested playout delay. A codec batch
 /// that overflows it waits beside the queue rather than pushing out pictures
 /// the window has yet to show.
-pub(super) const MAX_FRAMES: usize = 3;
+pub(crate) const MAX_FRAMES: usize = 3;
 /// How long before the earliest owed picture is due to feed the codec.
 const DECODE_AHEAD: Duration = Duration::from_millis(100);
 
 /// The display keeps the poster texture. Its queue entry still follows the shared clock.
-pub(super) enum Picture {
+pub(crate) enum Picture {
 	First(moq_video::Frame),
 	Next(moq_video::Frame),
 	Poster(moq_net::Timestamp),
@@ -73,7 +72,7 @@ fn vacancy(queue: &VecDeque<Picture>, presentation: &Presentation) -> Option<Ins
 type Track = moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>;
 
 /// The window's shared state and the subscription's encoded retention budget.
-pub(super) struct Video<O> {
+pub(crate) struct Video<O> {
 	pub report: Option<Arc<moq_mux::report::Received>>,
 	pub presentation: Presentation,
 	pub frames: Arc<Mutex<VecDeque<Picture>>>,
@@ -86,14 +85,18 @@ pub(super) struct Video<O> {
 	pub delay: tokio::sync::watch::Receiver<Option<Duration>>,
 }
 
-/// The production sink and the deterministic buffered decoder used by tests.
-pub(super) trait Decoder {
+/// The production sink and the deterministic decoders used by tests.
+pub(crate) trait Decoder: Send {
 	/// Submit one frame, whose pictures `receive` returns.
-	async fn decode(&mut self, frame: Frame) -> anyhow::Result<()>;
+	fn decode(&mut self, frame: Frame) -> impl Future<Output = anyhow::Result<()>> + Send;
 	/// Mark the end of input, so `receive` returns every picture the codec holds.
-	async fn flush(&mut self) -> anyhow::Result<()>;
+	fn flush(&mut self) -> impl Future<Output = anyhow::Result<()>> + Send;
 	/// Pop the next ready picture, in display order.
 	fn receive(&mut self) -> anyhow::Result<Option<moq_video::Frame>>;
+	/// The backend decoding, for logs.
+	fn name(&self) -> &str {
+		std::any::type_name::<Self>()
+	}
 }
 
 impl Decoder for moq_video::decode::Sink {
@@ -107,6 +110,10 @@ impl Decoder for moq_video::decode::Sink {
 
 	fn receive(&mut self) -> anyhow::Result<Option<moq_video::Frame>> {
 		Ok(self.receive()?)
+	}
+
+	fn name(&self) -> &str {
+		moq_video::decode::Sink::name(self)
 	}
 }
 
@@ -566,13 +573,10 @@ impl<O: Output> Video<O> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-	use super::super::{
-		args::{Args, Delay},
-		fake::Recorder,
-		media::Media,
-	};
+pub(crate) mod tests {
 	use super::*;
+	use crate::fake::Recorder;
+	use crate::media::Media;
 	use moq_mux::container::Container as _;
 
 	/// A codec whose reorder buffer holds `depth` pictures and bumps the
@@ -632,29 +636,7 @@ pub(super) mod tests {
 	}
 
 	fn media(delay: Duration) -> Media<Recorder> {
-		Media {
-			echo: None,
-			origin: moq_tokio::origin::spawn().consume(),
-			broadcast: "room".into(),
-			args: Args {
-				echo: None,
-				delay: Delay::Fixed(delay),
-				stretch: Duration::ZERO.into(),
-				catalog_format: None,
-				metrics: None,
-				render: Default::default(),
-				vaapi_device: None,
-				v4l2_decoder: None,
-				select: Default::default(),
-			},
-			video: Default::default(),
-			presentation: Presentation::new(delay),
-			playhead: Default::default(),
-			drained: Default::default(),
-			output: Recorder::default(),
-			viewport: tokio::sync::watch::channel(None).1,
-			stop: Default::default(),
-		}
+		Media::test(&moq_tokio::origin::spawn(), delay, Recorder::default())
 	}
 
 	fn playback(media: &Media<Recorder>, max_delay: Duration) -> Video<Recorder> {
@@ -728,7 +710,7 @@ pub(super) mod tests {
 	}
 
 	/// A burst through a codec that needs two inputs for its first picture.
-	pub(in crate::play) async fn poster_burst(
+	pub(crate) async fn poster_burst(
 		delay: Duration,
 	) -> (Media<Recorder>, tokio::task::JoinHandle<anyhow::Result<()>>) {
 		let media = media(delay);
@@ -1034,7 +1016,7 @@ pub(super) mod tests {
 		}
 		.encode(&mut buf)
 		.unwrap();
-		super::super::fake::create_after_loss(&raw, moq_net::frame::Frame::new(next.timestamp, buf.freeze()))
+		crate::fake::create_after_loss(&raw, moq_net::frame::Frame::new(next.timestamp, buf.freeze()))
 			.finish()
 			.unwrap();
 		let _finished = producer.finish().unwrap();
@@ -1094,7 +1076,7 @@ pub(super) mod tests {
 			let mut buf = bytes::BytesMut::new();
 			first.encode(&mut buf).unwrap();
 			let mut group = match hole {
-				true => super::super::fake::create_after_loss(
+				true => crate::fake::create_after_loss(
 					&published,
 					moq_net::frame::Frame::new(first.timestamp, buf.freeze()),
 				),

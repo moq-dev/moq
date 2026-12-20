@@ -10,12 +10,33 @@ use kio::clock::Instant;
 use moq_audio::Error;
 use moq_audio::playout::{Sink, Stream};
 
-use super::output::Event;
-use super::output::Output;
+use crate::output::{Event, Output};
+
+/// A codec that pictures each frame at once as a grey square, whatever it carries.
+#[derive(Default)]
+pub(crate) struct Passthrough(Option<moq_video::Frame>);
+
+impl crate::video::Decoder for Passthrough {
+	async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
+		self.0 = Some(moq_video::Frame::new(
+			frame.timestamp,
+			moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
+		));
+		Ok(())
+	}
+
+	async fn flush(&mut self) -> anyhow::Result<()> {
+		Ok(())
+	}
+
+	fn receive(&mut self) -> anyhow::Result<Option<moq_video::Frame>> {
+		Ok(self.0.take())
+	}
+}
 
 /// One write, as the speaker plays it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Played {
+pub(crate) struct Played {
 	/// Which sink it went through, in the order they were opened.
 	pub sink: usize,
 	/// Its first sample, which tells a test's renditions apart.
@@ -29,7 +50,7 @@ pub(super) struct Played {
 
 /// The window and speaker in one, recording instead of presenting.
 #[derive(Clone, Default)]
-pub(super) struct Recorder {
+pub(crate) struct Recorder {
 	state: Arc<Mutex<State>>,
 	/// Signalled on every event, as the window wakes.
 	woken: Arc<tokio::sync::Notify>,
@@ -51,12 +72,12 @@ impl Recorder {
 	}
 
 	/// Present the newest due frame, just as the window does on a redraw.
-	pub fn present(&self, media: &super::media::Media<Self>) -> Option<moq_net::Timestamp> {
+	pub fn present(&self, media: &crate::media::Media<Self>) -> Option<moq_net::Timestamp> {
 		self.present_at(media, kio::clock::now())
 	}
 
 	/// Present the newest frame due by `now`, independent of the ambient clock.
-	pub fn present_at(&self, media: &super::media::Media<Self>, now: Instant) -> Option<moq_net::Timestamp> {
+	pub fn present_at(&self, media: &crate::media::Media<Self>, now: Instant) -> Option<moq_net::Timestamp> {
 		let mut video = media.video.lock().unwrap();
 		let presentation = media.presentation.consume();
 		let mut shown = None;
@@ -80,6 +101,7 @@ impl Recorder {
 		self.state.lock().unwrap().latencies.clone()
 	}
 
+	#[cfg(feature = "openh264")]
 	/// Wait for the next event the window is sent.
 	pub async fn woken(&self) {
 		self.woken.notified().await;
@@ -93,6 +115,7 @@ impl Recorder {
 
 impl Output for Recorder {
 	type Speaker = Self;
+	type Decoder = Passthrough;
 
 	async fn speaker(&self) -> anyhow::Result<Self> {
 		self.state.lock().unwrap().speakers += 1;
@@ -104,8 +127,8 @@ impl Output for Recorder {
 		self.woken.notify_one();
 	}
 
-	async fn render(&self) -> moq_video::Output {
-		moq_video::Output::Cpu
+	async fn decoder(&self, _: &hang::catalog::VideoConfig) -> anyhow::Result<Passthrough> {
+		Ok(Passthrough::default())
 	}
 }
 
@@ -154,7 +177,7 @@ const RING_WINDOW: Duration = Duration::from_millis(30);
 const CUSHION: Duration = Duration::from_millis(40);
 
 /// A speaker draining in real time from the moment the sink opens.
-pub(super) struct FakeSink {
+pub(crate) struct FakeSink {
 	state: Arc<Mutex<State>>,
 	id: usize,
 	stride: usize,
@@ -175,7 +198,7 @@ pub(super) struct FakeSink {
 	/// When everything written so far has played.
 	end: Instant,
 	/// What [`Sink::underruns`] reports, which a test sets.
-	pub(super) underruns: u64,
+	pub(crate) underruns: u64,
 }
 
 impl Sink for FakeSink {
@@ -328,7 +351,7 @@ impl Drop for FakeSink {
 /// Create `frame`'s group on `track` after a group the source lost just before it: the
 /// starts below it read as lost to a reader, where a created group alone would leave them to
 /// the next append to skip.
-pub(super) fn create_after_loss(
+pub(crate) fn create_after_loss(
 	track: &moq_net::track::Producer,
 	frame: moq_net::frame::Frame,
 ) -> moq_net::group::Producer {

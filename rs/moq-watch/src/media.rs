@@ -1,5 +1,5 @@
-//! The media task: subscribe, pick renditions, and decode into the window and
-//! the speaker.
+//! The media task: follow the path, pick renditions, and decode them into the picture
+//! queue and the speaker.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -10,56 +10,77 @@ use anyhow::Context;
 use hang::catalog::Orientation;
 use moq_audio::playout::Tail;
 use moq_mux::catalog::{self, Stream};
-
-use super::args::Args;
-use super::output::Event;
-use super::output::{Output, Sink};
-use super::playback::{Half, Kind, Playback, Running, Switch, Track, joined};
-use super::timeline::Playhead;
-use super::video::{Picture, Video};
 use moq_mux::estimate::{Mode, Target};
 use moq_mux::sync::Producer as Presentation;
+
+use crate::Config;
+use crate::output::{Event, Output, Sink};
+use crate::playback::{Half, Kind, Playback, Running, Switch, Track};
+use crate::select::{Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
+use crate::timeline::Playhead;
+use crate::video::{Decoder, Picture, Video};
 
 /// How much longer than the speaker holds to wait for it to drain. A device that
 /// never opens reports its queue as full forever, and a truncated tail beats
 /// hanging on the way out.
 const AUDIO_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
-/// Everything the media task needs to fill the window and the speaker.
+/// What the player's handles ask of playback, beside the viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Controls {
+	/// Neither half plays.
+	pub(crate) paused: bool,
+	/// The audio half plays nothing.
+	pub(crate) muted: bool,
+}
+
+impl Controls {
+	fn video(self) -> bool {
+		!self.paused
+	}
+
+	fn audio(self) -> bool {
+		!self.paused && !self.muted
+	}
+}
+
+/// Everything the media task needs to fill the picture queue and the speaker.
 #[derive(Clone)]
-pub(super) struct Media<O: Output> {
-	pub(super) echo: Option<crate::report::EchoTarget>,
-	pub(super) origin: moq_net::origin::Consumer,
-	pub(super) broadcast: String,
-	pub(super) args: Args,
-	pub(super) video: Arc<Mutex<VecDeque<Picture>>>,
-	pub(super) presentation: Presentation,
-	/// What the speaker is sounding, for `--metrics`.
-	pub(super) playhead: Playhead,
-	pub(super) drained: Arc<tokio::sync::Notify>,
-	pub(super) output: O,
-	/// The window's orientation, `None` while square or without a window.
-	pub(super) viewport: tokio::sync::watch::Receiver<Option<Orientation>>,
-	/// Cancelled before the origin closes, ending the wait for the broadcast.
-	pub(super) stop: tokio_util::sync::CancellationToken,
+pub(crate) struct Media<O: Output> {
+	pub(crate) origin: moq_net::origin::Consumer,
+	pub(crate) path: moq_net::Path,
+	pub(crate) config: Config,
+	pub(crate) video: Arc<Mutex<VecDeque<Picture>>>,
+	pub(crate) presentation: Presentation,
+	/// What the speaker is sounding.
+	pub(crate) playhead: Playhead,
+	pub(crate) drained: Arc<tokio::sync::Notify>,
+	pub(crate) output: O,
+	/// The viewport's orientation, `None` while square or without one.
+	pub(crate) viewport: tokio::sync::watch::Receiver<Option<Orientation>>,
+	pub(crate) controls: tokio::sync::watch::Receiver<Controls>,
+	/// Cancelled once the player is dropped, ending the wait for the broadcast.
+	pub(crate) stop: tokio_util::sync::CancellationToken,
 }
 
 impl<O: Output> Media<O> {
-	pub(super) async fn run(self) {
+	pub(crate) async fn run(self, following: moq_net::origin::Following) {
 		let output = self.output.clone();
-		let event = match self.play().await {
+		let event = match self.play(following).await {
 			Ok(()) => Event::Ended,
-			Err(err) => Event::Failed(format!("{err:#}")),
+			Err(err) => Event::Failed(err),
 		};
 		output.send(event);
 	}
 
-	/// Follow the path until `stop` is cancelled: each identity that comes online replaces
-	/// what is playing, and going offline lets what is playing finish while waiting for the
-	/// next one.
-	async fn play(mut self) -> anyhow::Result<()> {
-		let path = moq_net::Path::new(&self.broadcast)?;
-		let mut follow = crate::follow::Follower::new(&self.origin, path, self.stop.clone().cancelled_owned())?;
+	/// Follow the path until `stop` is cancelled or the origin closes: each identity that comes
+	/// online replaces what is playing, and going offline lets what is playing finish while
+	/// waiting for the next one.
+	async fn play(mut self, following: moq_net::origin::Following) -> Result<(), crate::Error> {
+		let mut follow = Follow {
+			following,
+			refused: false,
+		};
 		// The device belongs to the player, so replacing a broadcast never waits
 		// for it to close and reopen. Each sink adapts its own rate and layout.
 		let device = tokio::sync::OnceCell::new();
@@ -67,19 +88,26 @@ impl<O: Output> Media<O> {
 
 		loop {
 			tokio::select! {
-				event = follow.next() => {
-					let Some(broadcast) = event else {
+				biased;
+				() = self.stop.cancelled() => return Ok(()),
+				change = kio::wait(|waiter| follow.poll_next(waiter, &self.path)) => {
+					let Some(change) = change else {
+						tracing::info!(path = %self.path, "the origin closed");
 						return Ok(());
 					};
+					let Some(broadcast) = change else {
+						tracing::info!(path = %self.path, "offline, waiting for it to return");
+						continue;
+					};
 					tracing::info!(
-						broadcast = %self.broadcast,
+						path = %self.path,
 						identity = ?broadcast.info().identity,
 						"online"
 					);
 
 					// Another identity's timeline is its own, so nothing of the old one carries over.
 					drop(playing.take());
-					self.presentation = self.presentation.reset(self.args.fixed_delay().unwrap_or_default());
+					self.presentation = self.presentation.reset(self.config.fixed_delay().unwrap_or_default());
 					self.playhead = self.playhead.clone().reset();
 					self.video.lock().unwrap().clear();
 					self.drained.notify_one();
@@ -90,10 +118,11 @@ impl<O: Output> Media<O> {
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
+					self.output.send(Event::Offline);
 					match result {
-						Ok(()) => tracing::info!(broadcast = %self.broadcast, "broadcast ended"),
-						Err(err) if err.is::<Unplayable>() => return Err(err),
-						Err(err) => tracing::warn!(broadcast = %self.broadcast, err = format!("{err:#}"), "broadcast ended"),
+						Ok(()) => tracing::info!(path = %self.path, "broadcast ended"),
+						Err(err) if err.is::<Unplayable>() => return Err(crate::Error::Unplayable(format!("{err:#}"))),
+						Err(err) => tracing::warn!(path = %self.path, err = format!("{err:#}"), "broadcast ended"),
 					}
 				}
 			}
@@ -109,19 +138,15 @@ impl<O: Output> Media<O> {
 		// The follower hands out each identity, so the source never moves off this one. The
 		// siblings its catalog names follow a cold claim onto its job.
 		let source = moq_mux::Source::pinned(self.origin.clone(), broadcast.clone());
-		let format = self.args.catalog_format(&self.broadcast);
-		let mut echo = self
-			.echo
-			.clone()
-			.map(|target| crate::report::Echo::new(target, source.clone(), format));
-		let mut interval = self.echo.as_ref().map(|_| kio::clock::interval(Duration::from_secs(1)));
-		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.args.catalog_format(&self.broadcast))
+		self.output.send(Event::Online(Arc::new(source.clone())));
+		let mut catalogs = catalog::Consumer::<()>::new(&broadcast, self.config.catalog_format(&self.path))
 			.await
 			.context("failed to subscribe to the catalog")?;
 		// Applied by hand rather than with `select`, which drops disabled renditions: a disabled
 		// rendition stops now, while one that leaves the catalog plays out its tail.
-		let selection = self.args.select.selection(None);
-		let mut tasks = tokio::task::JoinSet::new();
+		let selection = &self.config.select;
+		// Each rendition's playout, polled beside the loop.
+		let mut tasks = Children::new();
 		let mut playback = Playback::default();
 		// Each half's lifecycle: what plays, what replaces it, and what is opening. A rendition
 		// being opened is raced against everything else here, so neither half waits on the
@@ -129,7 +154,7 @@ impl<O: Output> Media<O> {
 		// replaces plays on, which stops only once the replacement's track answers, so one that
 		// never does (a broadcast nothing announces, a subscription left unanswered) leaves the
 		// picture playing rather than frozen.
-		let mut video: Half<Showing, Opening<'_, VideoReady>> = Half::default();
+		let mut video: Half<Showing, Opening<'_, VideoReady<O::Decoder>>> = Half::default();
 		let mut audio: Half<Listening, Opening<'_, AudioReady>> = Half::default();
 		// Numbers each task, so the end of one a replacement stopped re-arms nothing.
 		let mut spawned = 0u64;
@@ -145,14 +170,30 @@ impl<O: Output> Media<O> {
 		// player keeps the device.
 		let mut speaker = None;
 		// Retired audio sinks still playing out what they hold.
-		let mut tails = tokio::task::JoinSet::new();
+		let mut tails = Children::new();
 		// The last audio rendition's track and where its media ended, which a replacement on the
 		// same broadcast's timeline resumes at: a join
 		// reaches back by the playout delay, which that rendition already played.
 		let mut resume: Option<(Track, Duration)> = None;
 		let mut viewport = self.viewport.clone();
-		// Cleared once the window is gone, or there never was one, which leaves the viewport as is.
+		// Cleared once the player is gone, which leaves the viewport as is.
 		let mut viewing = true;
+		let mut controls = self.controls.clone();
+		let mut controlled = true;
+		{
+			let held = *controls.borrow_and_update();
+			video.set_enabled(held.video());
+			audio.set_enabled(held.audio());
+		}
+		// The claim on the connection's receive estimate, and the video budget it funds.
+		let mut bandwidth = Bandwidth::new(self.config.viewers.clone());
+		let mut budget = None;
+		// The best rendition the budget funded when it last switched video, so a switch that found
+		// nothing to open is not tried again until the budget funds another. Forgotten once a
+		// rendition starts or the budget takes the switch back.
+		let mut steered: Option<Track> = None;
+		// The renditions last reported playing.
+		let mut reported: (Option<String>, Option<String>) = (None, None);
 		// Why nothing started, so a catalog this build can't play reports the
 		// reason instead of leaving a blank window up forever. The decoders are
 		// gated by platform and cargo feature (no AV1 without `nvidia`, say), so
@@ -162,13 +203,12 @@ impl<O: Output> Media<O> {
 		loop {
 			// A rendition still opening can play yet, even after the catalog ended.
 			if playback.done(&video, &audio) {
-				if !playback.played {
+				// A broadcast paused, or muted with no video to show, plays nothing for want of
+				// trying.
+				if !playback.played && (!playback.offered || (video.enabled() && audio.enabled())) {
 					return Err(Unplayable("the catalog contains no playable audio or video renditions".into()).into());
 				}
-				tails.join_all().await;
-				if let Some(echo) = echo.take() {
-					echo.finish();
-				}
+				kio::wait(|waiter| tails.poll_all(waiter)).await;
 				return Ok(());
 			}
 
@@ -177,6 +217,7 @@ impl<O: Output> Media<O> {
 				rejected.clear();
 			}
 
+			let granted = bandwidth.grant();
 			// Only wait when there is nothing on hand to act on. The snapshot that
 			// retires a rendition arrives while that rendition is still playing, so
 			// the half it stops reads it after the fact, by which time the catalog
@@ -193,67 +234,65 @@ impl<O: Output> Media<O> {
 					.running()
 					.filter(|_| audio.settled())
 					.and_then(|running| running.data.outranked.clone());
+				// The children first, so each plays what reached it before the loop acts on what it
+				// learned at the same time, as tasks of their own would: a fallback hears every
+				// packet sent before its replacement answers.
 				tokio::select! {
-					_ = async { interval.as_mut().expect("guarded").tick().await }, if interval.is_some() => {
-						if let Some(echo) = &mut echo {
-							echo.write();
-						}
-					}
-					result = tasks.join_next(), if !tasks.is_empty() => {
-						if let Some((kind, task, result)) = joined(result.expect("guarded by is_empty"))? {
-							let current = match kind {
-								Kind::Video => video.is_current(task),
-								Kind::Audio => audio.is_current(task),
-							};
-							let finished = if current {
-								let (finished, tail) = result?;
-								if kind == Kind::Audio {
-									// The track released its target, which can lower the delay that
-									// video's decoder and window are asleep on.
-									self.drained.notify_one();
-									self.output.send(Event::Wake);
-									resume = None;
+					biased;
+					(kind, task, result) = kio::wait(|waiter| tasks.poll_next(waiter)), if !tasks.is_empty() => {
+						let current = match kind {
+							Kind::Video => video.is_current(task),
+							Kind::Audio => audio.is_current(task),
+						};
+						let finished = if current {
+							let (finished, tail) = result?;
+							if kind == Kind::Audio {
+								// The track released its target, which can lower the delay that
+								// video's decoder and window are asleep on.
+								self.drained.notify_one();
+								self.output.send(Event::Wake);
+								resume = None;
+							}
+							// The retired sink still holds a delay of audio, and a replacement
+							// holds its own before its first sample sounds. Played one after
+							// the other, a rendition switch costs that delay in silence, so the
+							// tail plays out while the replacement fills.
+							if let Some((Tail { sink, end, .. }, track)) = tail {
+								resume = end.map(|end| (track, end));
+								tails.spawn(drain(sink));
+							}
+							finished
+						} else {
+							// Its replacement already holds the half, so how it ended changes
+							// nothing but whether its own track finished first.
+							match result {
+								Ok((finished, _)) => finished,
+								Err(err) => {
+									tracing::debug!(err = format!("{err:#}"), "replaced rendition failed");
+									false
 								}
-								// The retired sink still holds a delay of audio, and a replacement
-								// holds its own before its first sample sounds. Played one after
-								// the other, a rendition switch costs that delay in silence, so the
-								// tail plays out while the replacement fills.
-								if let Some((Tail { sink, end, .. }, track)) = tail {
-									resume = end.map(|end| (track, end));
-									tails.spawn(drain(sink));
+							}
+						};
+						// A better rendition still pending was never tried, so a half left with
+						// nothing reads its snapshot again and waits on it rather than staying blank.
+						match kind {
+							Kind::Video => {
+								let outranked = video.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
+								playback.ended(&mut video, task, finished);
+								if outranked && !video.busy() {
+									video.repick();
 								}
-								finished
-							} else {
-								// Its replacement already holds the half, so how it ended changes
-								// nothing but whether its own track finished first.
-								match result {
-									Ok((finished, _)) => finished,
-									Err(err) => {
-										tracing::debug!(err = format!("{err:#}"), "replaced rendition failed");
-										false
-									}
-								}
-							};
-							// A better rendition still pending was never tried, so a half left with
-							// nothing reads its snapshot again and waits on it rather than staying blank.
-							match kind {
-								Kind::Video => {
-									let outranked = video.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
-									playback.ended(&mut video, task, finished);
-									if outranked && !video.busy() {
-										video.repick();
-									}
-								}
-								Kind::Audio => {
-									let outranked = audio.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
-									playback.ended(&mut audio, task, finished);
-									if outranked && !audio.busy() {
-										audio.repick();
-									}
+							}
+							Kind::Audio => {
+								let outranked = audio.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
+								playback.ended(&mut audio, task, finished);
+								if outranked && !audio.busy() {
+									audio.repick();
 								}
 							}
 						}
 					}
+					() = kio::wait(|waiter| tails.poll_next(waiter)), if !tails.is_empty() => {}
 					opened = async { video.opening_mut().expect("guarded").future.as_mut().await }, if video.opening().is_some() => {
 						rejected.extend(opened.rejected);
 						let outranked = opened.outranked;
@@ -270,13 +309,13 @@ impl<O: Output> Media<O> {
 								tracing::info!(track = ready.name, decoder = ready.decoder.name(), "playing video rendition");
 								let (delay, held) = tokio::sync::watch::channel(None);
 								let player = Video {
-									report: self.echo.as_ref().map(|_| source.received(&ready.name)),
+									report: Some(source.received(&ready.name)),
 									presentation: self.presentation.clone(),
 									frames: self.video.clone(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
-									max_delay: self.args.fixed_delay().unwrap_or_default(),
-									min_delay: self.args.fixed_delay().unwrap_or_default(),
+									max_delay: self.config.fixed_delay().unwrap_or_default(),
+									min_delay: self.config.fixed_delay().unwrap_or_default(),
 									delay: held,
 								};
 								let (stop, mut stopped) = tokio::sync::oneshot::channel();
@@ -287,9 +326,9 @@ impl<O: Output> Media<O> {
 									_stop: stop,
 									delay,
 								};
-								demand.hold(&self.args, ready.delay);
+								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
-								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.video.renditions.get(&demand.name)).and_then(|config| config.delay));
+								demand.hold(&self.config, playback.latest().and_then(|snapshot| snapshot.video.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let (first, track, decoder) = (ready.first, ready.track, ready.decoder);
 								let clock = video_clock.clone();
 								let target = kio::Lock::new(ready.target);
@@ -309,6 +348,7 @@ impl<O: Output> Media<O> {
 								// Stops the rendition it replaces, which played until now.
 								let showing = Showing { demand, shape: ready.shape, outranked };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
+								steered = None;
 							}
 							// Nothing to switch to, so what plays keeps playing.
 							None => video.give_up(),
@@ -362,11 +402,17 @@ impl<O: Output> Media<O> {
 								if speaker.is_none() {
 									// The device belongs to the player. Another broadcast
 									// identity cannot fix a failed local speaker.
-									let opened = device.get_or_try_init(|| self.output.speaker()).await
-										.with_context(|| Unplayable(match self.args.select.video {
+									// Opening a device can take a while, which the renditions playing play through.
+									let open = std::pin::pin!(device.get_or_try_init(|| self.output.speaker()));
+									let opened = beside(open, |waiter| {
+										tasks.drive(waiter);
+										tails.drive(waiter);
+									})
+									.await
+										.with_context(|| Unplayable(match self.config.select.has_video() {
+											true => "cannot open the speaker (leave audio out of the selection to play video alone)".into(),
 											// Audio-only playback has no video to fall back on.
-											Some(crate::subscribe::Mode::Off) => "cannot open the speaker".into(),
-											_ => "cannot open the speaker (use --audio off for video only)".into(),
+											false => "cannot open the speaker".into(),
 										}))?;
 									speaker = Some(opened.clone());
 								}
@@ -374,15 +420,15 @@ impl<O: Output> Media<O> {
 								let task = spawned;
 								let (delay, held) = tokio::sync::watch::channel(None);
 								let player = AudioPlayback {
-									report: self.echo.as_ref().map(|_| source.received(&ready.name)),
+									report: Some(source.received(&ready.name)),
 									delay: held,
 									speaker: speaker.clone().expect("opened above"),
 									presentation: self.presentation.clone(),
 									playhead: self.playhead.clone(),
-									latency: self.args.fixed_delay().unwrap_or_default(),
+									latency: self.config.fixed_delay().unwrap_or_default(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
-									stretch: self.args.stretch(),
+									stretch: self.config.stretch,
 									resume: resume
 										.take()
 										.filter(|(track, _)| track.same_broadcast(&ready.reference))
@@ -394,9 +440,9 @@ impl<O: Output> Media<O> {
 									_stop: stop,
 									delay,
 								};
-								demand.hold(&self.args, ready.delay);
+								demand.hold(&self.config, ready.delay);
 								// A snapshot that arrived while it opened kept the opening but may have raised its delay.
-								demand.hold(&self.args, playback.latest().and_then(|snapshot| snapshot.audio.renditions.get(&demand.name)).and_then(|config| config.delay));
+								demand.hold(&self.config, playback.latest().and_then(|snapshot| snapshot.audio.renditions.get(&demand.name)).and_then(|config| config.delay));
 								let playing = player.open(ready.consumer)?;
 								let control = playing.control();
 								// The tail carries its own track, which the half may no longer hold
@@ -428,7 +474,24 @@ impl<O: Output> Media<O> {
 						}
 						audio.upgrade();
 					}
-					_ = tails.join_next(), if !tails.is_empty() => {}
+					changed = controls.changed(), if controlled => {
+						if changed.is_err() {
+							controlled = false;
+							continue;
+						}
+						let held = *controls.borrow_and_update();
+						// A half disabled stops at once, with no tail to play out.
+						if video.set_enabled(held.video()) && !held.video() {
+							playback.stop(&mut video);
+							video.cancel_opening();
+						}
+						if audio.set_enabled(held.audio()) && !held.audio() {
+							playback.stop(&mut audio);
+							audio.cancel_opening();
+							audio.drop_next();
+						}
+					}
+					() = kio::wait(|waiter| bandwidth.poll_changed(waiter)), if bandwidth.watching() => {}
 					changed = viewport.changed(), if viewing => {
 						if changed.is_err() {
 							viewing = false;
@@ -465,9 +528,7 @@ impl<O: Output> Media<O> {
 					snapshot = catalogs.next(), if playback.following() => {
 						match snapshot.context("failed to read the catalog")?.map(|timed| timed.value) {
 							Some(mut snapshot) => {
-								if let Some(echo) = &mut echo {
-									echo.reconcile(snapshot.echo.as_ref());
-								}
+								self.output.send(Event::Catalog(Box::new(snapshot.clone())));
 								// A disabled rendition stops now.
 								if video.running().is_some_and(|running| {
 									snapshot.video.renditions.get(&running.data.demand.name).is_some_and(|config| !config.enabled)
@@ -549,11 +610,11 @@ impl<O: Output> Media<O> {
 								}
 								if let Some(running) = video.running() {
 									let demand = &running.data.demand;
-									demand.hold(&self.args, snapshot.video.renditions.get(&demand.name).and_then(|config| config.delay));
+									demand.hold(&self.config, snapshot.video.renditions.get(&demand.name).and_then(|config| config.delay));
 								}
 								if let Some(running) = audio.running() {
 									let demand = &running.data.demand;
-									demand.hold(&self.args, snapshot.audio.renditions.get(&demand.name).and_then(|config| config.delay));
+									demand.hold(&self.config, snapshot.audio.renditions.get(&demand.name).and_then(|config| config.delay));
 								}
 								playback.received(snapshot);
 							},
@@ -561,6 +622,84 @@ impl<O: Output> Media<O> {
 							// decided once nothing more can start.
 							None => playback.catalog_ended = true,
 						}
+					}
+				}
+			}
+
+			let playing = (
+				video.running().map(|running| running.data.demand.name.clone()),
+				audio.running().map(|running| running.data.demand.name.clone()),
+			);
+			if playing.0 != reported.0 {
+				self.output.send(Event::Rendition {
+					kind: Kind::Video,
+					name: playing.0.clone(),
+				});
+			}
+			if playing.1 != reported.1 {
+				self.output.send(Event::Rendition {
+					kind: Kind::Audio,
+					name: playing.1.clone(),
+				});
+			}
+			reported = playing;
+
+			// Claim only for the media downloading: the best rendition video would switch to, and
+			// the audio it covers.
+			if let Some(snapshot) = playback.latest() {
+				let audio_rate = audio_bitrate(snapshot, &audio);
+				let ceiling = (video.enabled() || audio.enabled()).then(|| {
+					let arranged = match video.enabled() {
+						true => arrange(
+							&snapshot.video,
+							available(&snapshot.video, &source, &playback),
+							*viewport.borrow(),
+							false,
+							None,
+							None,
+						),
+						false => Vec::new(),
+					};
+					crate::select::ceiling(&arranged, video.enabled(), audio_rate)
+				});
+				bandwidth.claim(ceiling);
+				if bandwidth.grant() != granted {
+					self.output.send(Event::Grant(bandwidth.grant()));
+				}
+				// A resized claim or a change in audio cost can move the video budget
+				// without another notification from the connection.
+				let previous = budget;
+				budget = bandwidth.budget(audio_rate);
+				if budget != previous && video.enabled() {
+					let available = available(&snapshot.video, &source, &playback);
+					let running = video.running().map(|running| running.track.clone());
+					let best = arrange(
+						&snapshot.video,
+						available,
+						*viewport.borrow(),
+						false,
+						budget,
+						running.as_ref(),
+					)
+					.into_iter()
+					.next()
+					.map(|(.., track)| track);
+					match video.switching() {
+						// Back within what the rendition playing needs before its replacement was ready.
+						Some(Switch::Bandwidth) if best == running => {
+							video.give_up();
+							steered = None;
+						}
+						// Picked again under the new budget: a pick that tries the same renditions in
+						// the same order keeps the opening it has.
+						Some(Switch::Bandwidth | Switch::Move | Switch::Upgrade) => video.repick(),
+						// The first pick ranks by the budget too.
+						None if running.is_none() && video.opening().is_some() => video.repick(),
+						None if video.settled() && best.is_some() && best != running && best != steered => {
+							steered.clone_from(&best);
+							video.outbid();
+						}
+						_ => {}
 					}
 				}
 			}
@@ -587,8 +726,9 @@ impl<O: Output> Media<O> {
 				// A turn switches only to a rendition shaped like the window: the rest are no
 				// better than the one playing.
 				let turning = video.switching() == Some(Switch::Turn);
-				// An upgrade switches only to a rendition ranked above the one playing.
-				let upgrading = video.switching() == Some(Switch::Upgrade);
+				// An upgrade, or a switch for the budget, switches only to a rendition ranked above the
+				// one playing.
+				let upgrading = matches!(video.switching(), Some(Switch::Upgrade | Switch::Bandwidth));
 				// This read may have taken a viewport change before its branch saw it, such as
 				// the window turning back or going square under the turn, so the turn is checked
 				// against the viewport read here.
@@ -608,19 +748,13 @@ impl<O: Output> Media<O> {
 					video.give_up();
 				} else {
 					playback.read(&mut video, turning || upgrading);
-					let mut available: Vec<VideoCandidate> = snapshot
-						.video
-						.enabled()
-						.map(|(name, config)| (name.clone(), config.clone(), Track::of(&source, config, name)))
-						// A finished track has only its newest group left, which already played.
-						.filter(|(_, _, reference)| !playback.finished(reference))
-						.collect();
-					let mut candidates = arrange(&snapshot.video, available.clone(), orientation, turning);
+					let available = available(&snapshot.video, &source, &playback);
+					let playing = video.running().map(|running| &running.track);
+					let mut candidates = arrange(&snapshot.video, available, orientation, turning, budget, playing);
 					if upgrading && let Some(running) = video.running() {
 						// One the catalog dropped has no rank left to beat, so nothing is an upgrade.
 						let rank = candidates.iter().position(|(_, _, track)| *track == running.track);
 						candidates.truncate(rank.unwrap_or(0));
-						available.clone_from(&candidates);
 					}
 					if candidates.is_empty() {
 						video.give_up();
@@ -629,17 +763,14 @@ impl<O: Output> Media<O> {
 						.is_none_or(|opening| !same_renditions(&opening.candidates.lock().unwrap(), &candidates))
 					{
 						// Replaces one still opening, which the newer snapshot or viewport overrides.
-						let candidates = Arc::new(Mutex::new(candidates));
 						let future = self.open_video(
 							&source,
 							snapshot.video.clone(),
-							available,
-							turning,
 							candidates.clone(),
 							previous_video.clone(),
 						);
 						video.open(Opening {
-							candidates,
+							candidates: Arc::new(Mutex::new(candidates)),
 							future: Box::pin(future),
 						});
 					}
@@ -683,24 +814,14 @@ impl<O: Output> Media<O> {
 		}
 	}
 
-	/// Open the first of `available` that resolves, subscribes, decodes, and answers, once the
-	/// window's renderer is up, trying those shaped like the window first. The window reports its
-	/// shape before its renderer comes up, so the order is read only then, and the first pick is
-	/// already shaped like it rather than switching straight away. The order it tries goes into
-	/// `order`, which a later pick compares with its own.
+	/// Open the first of `arranged` that resolves, subscribes, decodes, and answers.
 	async fn open_video(
 		&self,
 		source: &moq_mux::Source,
 		video: hang::catalog::Video,
-		available: Vec<VideoCandidate>,
-		turning: bool,
-		order: Order<hang::catalog::VideoConfig>,
+		arranged: Vec<VideoCandidate>,
 		previous: Option<(Track, kio::Lock<Target>)>,
-	) -> Opened<VideoReady> {
-		let render = self.output.render().await;
-		let orientation = *self.viewport.borrow();
-		let arranged = arrange(&video, available, orientation, turning);
-		order.lock().unwrap().clone_from(&arranged);
+	) -> Opened<VideoReady<O::Decoder>> {
 		let video = &video;
 		let previous = previous.as_ref();
 		open_first(
@@ -708,16 +829,10 @@ impl<O: Output> Media<O> {
 			"video",
 			arranged,
 			|binding, name, config, reference| async move {
-				// The window's renderer refuses a GPU surface it cannot import, so
-				// the decoder downloads those instead, all of them on a device
-				// that imports none.
-				let mut decode = moq_video::decode::Config::new();
-				decode.output = render;
-				decode.device = crate::device(&self.args.vaapi_device, &self.args.v4l2_decoder);
-				let decoder = moq_video::decode::Sink::open(&config, &decode).await?;
+				let decoder = self.output.decoder(&config).await?;
 				// Nothing older than the playhead is worth presenting, so the delay
 				// doubles as the staleness budget on the wire.
-				let fixed = self.args.fixed_delay();
+				let fixed = self.config.fixed_delay();
 				let mut target = Target::video(fixed.map_or(Mode::Auto(Duration::ZERO), Mode::Fixed), &config);
 				if let Some((path, outgoing)) = previous
 					&& path.same_broadcast(&reference)
@@ -791,13 +906,20 @@ impl<O: Output> Media<O> {
 				// still have reached, and would size the hole fill below to a playhead
 				// that does not exist.
 				decode.delay = moq_audio::decode::Delay {
-					min: Some(self.args.fixed_delay().unwrap_or_default()),
-					max: Some(self.args.max_delay().max(moq_audio::playout::MIN_LATENCY)),
+					min: Some(self.config.fixed_delay().unwrap_or_default()),
+					max: Some(self.config.max_delay().max(moq_audio::playout::MIN_LATENCY)),
 				};
-				decode.estimate = self.args.fixed_delay().is_none();
+				decode.estimate = self.config.fixed_delay().is_none();
 				// The sink and the frame-duration math below both assume f32,
 				// so ask for it rather than inheriting the decoder default.
 				decode.output.format = moq_audio::Format::F32;
+				// The pulled mix positions audio at its own rate, so decode to it. A speaker
+				// resamples to its device itself.
+				match &self.config.audio {
+					crate::audio::Output::Pcm(format) => decode.output.sample_rate = Some(format.sample_rate),
+					#[cfg(feature = "speaker")]
+					crate::audio::Output::Speaker(_) => {}
+				}
 				// Through the binding, which follows a cold claim onto its job.
 				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &config, &name, decode).await?;
 				Ok(AudioReady {
@@ -951,9 +1073,6 @@ impl Outranked {
 	}
 }
 
-/// A video rendition to try: its name, its config, and the track it plays from.
-type VideoCandidate = (String, hang::catalog::VideoConfig, Track);
-
 /// An audio rendition to try: its name, its config, and the track it plays from.
 type AudioCandidate = (String, hang::catalog::AudioConfig, Track);
 
@@ -974,7 +1093,6 @@ type Order<C> = Arc<Mutex<Vec<(String, C, Track)>>>;
 /// A rendition being opened, and the candidates it tries in order, so a pick that would try the
 /// same keeps it rather than starting over.
 struct Opening<'a, T: Ready> {
-	/// Shared with the opening, which rearranges video once the window's renderer is up.
 	candidates: Order<T::Config>,
 	future: std::pin::Pin<Box<dyn Future<Output = Opened<T>> + Send + 'a>>,
 }
@@ -985,7 +1103,7 @@ trait Ready {
 	type Config;
 }
 
-impl Ready for VideoReady {
+impl<D> Ready for VideoReady<D> {
 	type Config = hang::catalog::VideoConfig;
 }
 
@@ -1004,7 +1122,7 @@ struct Opened<T> {
 }
 
 /// A video rendition subscribed, answering, and with its decoder open, ready to play.
-struct VideoReady {
+struct VideoReady<D> {
 	target: Target,
 	name: String,
 	/// How it is shown.
@@ -1015,7 +1133,7 @@ struct VideoReady {
 	/// What the track answered with, which the rendition plays first.
 	first: moq_mux::container::Read,
 	track: moq_mux::container::Consumer<catalog::hang::Wire>,
-	decoder: moq_video::decode::Sink,
+	decoder: D,
 }
 
 /// An audio rendition with its decoder open, ready to play.
@@ -1061,11 +1179,11 @@ struct Demand {
 impl Demand {
 	/// Hold the rendition's newest catalog `delay`, unless the delay is fixed.
 	/// It only grows, so a stale snapshot never lowers it.
-	fn hold(&self, args: &Args, delay: Option<Duration>) {
+	fn hold(&self, config: &Config, delay: Option<Duration>) {
 		// Capped at the deepest delay a sink holds, so a hostile catalog cannot make
 		// playback retain media without bound.
 		let delay = delay
-			.filter(|_| args.fixed_delay().is_none())
+			.filter(|_| config.fixed_delay().is_none())
 			.map(|delay| delay.min(moq_mux::container::DELAY_MAX));
 		self.delay.send_if_modified(|held| {
 			let raised = delay > *held;
@@ -1096,47 +1214,66 @@ struct Showing {
 	outranked: Option<Outranked>,
 }
 
-/// Whether `config` is shown in the orientation opposite the viewport's. A square or unsized
-/// rendition suits either, and every one suits a square viewport or none.
-fn opposed(video: &hang::catalog::Video, config: &hang::catalog::VideoConfig, viewport: Option<Orientation>) -> bool {
-	viewport.is_some_and(|viewport| video.orientation(config).is_some_and(|shown| shown != viewport))
+/// The enabled video renditions in rank order, with their tracks. A finished track has only
+/// its newest group left, which already played.
+fn available(video: &hang::catalog::Video, source: &moq_mux::Source, playback: &Playback) -> Vec<VideoCandidate> {
+	video
+		.enabled()
+		.map(|(name, config)| (name.clone(), config.clone(), Track::of(source, config, name)))
+		.filter(|(_, _, reference)| !playback.finished(reference))
+		.collect()
 }
 
-/// The renditions to try, given in rank order, those shaped like the viewport first, then the
-/// rest as a decode fallback, so `preference` ranks within an orientation. A `turning` pick keeps
-/// only those shaped like it.
-fn arrange(
-	video: &hang::catalog::Video,
-	mut candidates: Vec<VideoCandidate>,
-	viewport: Option<Orientation>,
-	turning: bool,
-) -> Vec<VideoCandidate> {
-	if turning {
-		candidates.retain(|(_, config, _)| !opposed(video, config, viewport));
+/// The audio bitrate a claim covers: the rendition playing's, else the best enabled one's, or
+/// none while the half is disabled.
+fn audio_bitrate<O>(snapshot: &catalog::hang::Catalog, audio: &Half<Listening, O>) -> u64 {
+	if !audio.enabled() {
+		return 0;
 	}
-	// Stable, so rank order holds within each side.
-	candidates.sort_by_key(|(_, config, _)| opposed(video, config, viewport));
-	candidates
+	audio
+		.running()
+		.and_then(|running| snapshot.audio.renditions.get(&running.data.demand.name))
+		.or_else(|| snapshot.audio.enabled().next().map(|(_, config)| config))
+		.and_then(|config| config.bitrate)
+		.unwrap_or(0)
 }
 
-/// Whether the viewport turned away from the `playing` rendition while one shaped like it, and
-/// `available`, is on offer, which now ranks first. `shown` is how the rendition was shown when
-/// it started, for a snapshot that no longer lists it.
-fn turned_away(
-	video: &hang::catalog::Video,
-	playing: &str,
-	shown: Option<Orientation>,
-	viewport: Option<Orientation>,
-	available: impl Fn(&str, &hang::catalog::VideoConfig) -> bool,
-) -> bool {
-	let shown = video
-		.renditions
-		.get(playing)
-		.map_or(shown, |config| video.orientation(config));
-	viewport.is_some_and(|viewport| shown.is_some_and(|shown| shown != viewport))
-		&& video
-			.enabled()
-			.any(|(name, config)| !opposed(video, config, viewport) && available(name, config))
+/// Each identity serving the path, until the origin closes.
+struct Follow {
+	following: moq_net::origin::Following,
+	/// The last call ended in a refusal, after which the next one waits for a route change.
+	refused: bool,
+}
+
+impl Follow {
+	/// The next identity to serve the path, `Some(None)` once it goes offline, or `None` once the
+	/// origin closed. A refusal, such as a relay's route refusing a path without a publisher, is
+	/// logged and waited out.
+	fn poll_next(
+		&mut self,
+		waiter: &kio::Waiter,
+		path: &moq_net::Path,
+	) -> Poll<Option<Option<moq_net::broadcast::Consumer>>> {
+		loop {
+			match self.following.poll_available(waiter) {
+				Poll::Pending => {
+					self.refused = false;
+					return Poll::Pending;
+				}
+				Poll::Ready(Ok(change)) => {
+					self.refused = false;
+					return Poll::Ready(Some(change));
+				}
+				// After a refusal the next call waits for a route change, so only a closed origin
+				// fails twice running.
+				Poll::Ready(Err(_)) if self.refused => return Poll::Ready(None),
+				Poll::Ready(Err(err)) => {
+					tracing::info!(%err, %path, "not served yet, waiting for a route change");
+					self.refused = true;
+				}
+			}
+		}
+	}
 }
 
 /// A broadcast this build cannot play, which ends the player. A broadcast that
@@ -1270,10 +1407,106 @@ impl<O: Output> AudioPlay<O> {
 
 /// Play out what a retired sink still holds, instead of cutting the tail off
 /// by dropping it.
+/// The media loop's children, each rendition's playout or a retired sink draining, polled by
+/// the loop beside its own work. Dropping them stops them.
+struct Children<T> {
+	tasks: kio::Tasks<Child<T>>,
+	/// What the children that finished returned, not yet taken.
+	finished: VecDeque<T>,
+}
+
+type Child<T> = Box<dyn FnMut(&kio::Waiter) -> Poll<T> + Send>;
+
+impl<T> Children<T> {
+	fn new() -> Self {
+		Self {
+			tasks: kio::Tasks::new(),
+			finished: VecDeque::new(),
+		}
+	}
+
+	fn spawn(&mut self, child: impl Future<Output = T> + Send + 'static) {
+		let mut child = Box::pin(child);
+		self.tasks
+			.push(Box::new(move |waiter: &kio::Waiter| waiter.poll_future(child.as_mut())));
+	}
+
+	/// Whether none is left, counting those that finished but were not taken.
+	fn is_empty(&self) -> bool {
+		self.tasks.is_empty() && self.finished.is_empty()
+	}
+
+	/// Poll the children, keeping what those that finish return.
+	fn drive(&mut self, waiter: &kio::Waiter) {
+		let finished = &mut self.finished;
+		let _ = self.tasks.poll_each(waiter, |_, output| finished.push_back(output));
+	}
+
+	/// What the next child to finish returned.
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<T> {
+		if self.finished.is_empty() {
+			self.drive(waiter);
+		}
+		self.finished.pop_front().map_or(Poll::Pending, Poll::Ready)
+	}
+
+	/// Resolves once every child finished, discarding what they returned.
+	fn poll_all(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+		self.drive(waiter);
+		self.finished.clear();
+		if self.tasks.is_empty() {
+			Poll::Ready(())
+		} else {
+			Poll::Pending
+		}
+	}
+}
+
+/// `future`, with `drive` polled beside it until it resolves.
+async fn beside<F: Future + Unpin>(mut future: F, mut drive: impl FnMut(&kio::Waiter)) -> F::Output {
+	kio::wait(|waiter| {
+		drive(waiter);
+		waiter.poll_future(std::pin::Pin::new(&mut future))
+	})
+	.await
+}
+
 async fn drain(sink: impl moq_audio::playout::Sink) {
 	// The estimated target moves, so the depth the sink was opened with says
 	// nothing about what it holds now: read it at retirement instead.
 	let _ = kio::clock::timeout(sink.buffered() + AUDIO_DRAIN_GRACE, sink.finish()).await;
+}
+
+#[cfg(test)]
+impl Media<crate::fake::Recorder> {
+	/// A player of `room` on `origin` holding a fixed `delay` with no stretch, recording what it
+	/// plays.
+	pub(crate) fn test(origin: &moq_net::origin::Producer, delay: Duration, output: crate::fake::Recorder) -> Self {
+		let config = Config {
+			delay: crate::Delay::Fixed(delay),
+			stretch: Duration::ZERO,
+			..Config::new(crate::audio::Output::Pcm(Default::default()))
+		};
+		Media {
+			origin: origin.consume(),
+			path: moq_net::Path::new("room").unwrap(),
+			config,
+			video: Default::default(),
+			presentation: Presentation::new(delay),
+			playhead: Default::default(),
+			drained: Default::default(),
+			output,
+			viewport: tokio::sync::watch::channel(None).1,
+			controls: tokio::sync::watch::channel(Controls::default()).1,
+			stop: Default::default(),
+		}
+	}
+
+	/// Follow the path on its origin, as the player does.
+	pub(crate) async fn follow(self) {
+		let following = self.origin.follow(&self.path, None).unwrap();
+		self.run(following).await
+	}
 }
 
 #[cfg(test)]
@@ -1288,84 +1521,7 @@ mod tests {
 	// playout clock itself.
 	use kio::clock::Instant;
 
-	/// A landscape program ranked first, beside a lower-ranked portrait one and a square one.
-	fn oriented() -> hang::catalog::Video {
-		let mut video = hang::catalog::Video::default();
-		for (name, width, height, preference) in [
-			("wide", 1920, 1080, 0),
-			("wide/360p", 640, 360, 0),
-			("tall", 1080, 1920, -1),
-			("square", 720, 720, -2),
-		] {
-			let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
-			config.coded_width = Some(width);
-			config.coded_height = Some(height);
-			config.preference = preference;
-			video.insert(name, config).unwrap();
-		}
-		video
-	}
-
-	#[test]
-	fn renditions_shaped_like_the_viewport_come_first() {
-		let video = oriented();
-		let ranked = |video: &hang::catalog::Video| {
-			video
-				.enabled()
-				.map(|(name, config)| (name.clone(), config.clone(), Track::named(name)))
-				.collect::<Vec<_>>()
-		};
-		let arranged = |viewport, turning| {
-			arrange(&video, ranked(&video), viewport, turning)
-				.into_iter()
-				.map(|(name, _, _)| name)
-				.collect::<Vec<_>>()
-		};
-		let names = |viewport| arranged(viewport, false);
-		assert_eq!(names(None), ["wide", "wide/360p", "tall", "square"]);
-		// A square rendition suits either way, so it passes the opposite one.
-		assert_eq!(
-			names(Some(Orientation::Landscape)),
-			["wide", "wide/360p", "square", "tall"]
-		);
-		assert_eq!(
-			names(Some(Orientation::Portrait)),
-			["tall", "square", "wide", "wide/360p"]
-		);
-		// A turn tries only those shaped like the window.
-		assert_eq!(arranged(Some(Orientation::Portrait), true), ["tall", "square"]);
-	}
-
-	#[test]
-	fn turning_away_picks_again_only_with_a_rendition_to_turn_to() {
-		let mut video = oriented();
-		let all = |_: &str, _: &hang::catalog::VideoConfig| true;
-		let wide = Some(Orientation::Landscape);
-		assert!(turned_away(&video, "wide", None, Some(Orientation::Portrait), all));
-		assert!(!turned_away(&video, "wide", None, Some(Orientation::Landscape), all));
-		assert!(!turned_away(&video, "wide", None, None, all));
-		// A square rendition suits either way.
-		assert!(!turned_away(&video, "square", None, Some(Orientation::Landscape), all));
-		// The catalog's entry outranks the shape it started with.
-		assert!(!turned_away(&video, "square", wide, Some(Orientation::Portrait), all));
-		// One the snapshot no longer lists keeps the shape it started with.
-		assert!(turned_away(&video, "gone", wide, Some(Orientation::Portrait), all));
-		assert!(!turned_away(&video, "gone", None, Some(Orientation::Portrait), all));
-
-		// Nothing to turn to once the portrait-friendly ones are disabled or unavailable, such as
-		// finished or on a broadcast not yet in hand.
-		let available = |name: &str, _: &hang::catalog::VideoConfig| name != "square";
-		video.renditions.get_mut("tall").unwrap().enabled = false;
-		assert!(!turned_away(
-			&video,
-			"wide",
-			None,
-			Some(Orientation::Portrait),
-			available
-		));
-	}
-	use crate::play::args::Delay;
-	use crate::play::fake::Recorder;
+	use crate::fake::Recorder;
 
 	const SAMPLE_RATE: u32 = 48_000;
 	/// Samples per packet.
@@ -1407,7 +1563,7 @@ mod tests {
 
 	async fn stalled_audio(extra: Duration) -> usize {
 		struct Passthrough(Option<moq_video::Frame>);
-		impl super::super::video::Decoder for Passthrough {
+		impl crate::video::Decoder for Passthrough {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
 				self.0 = Some(moq_video::Frame::new(
 					frame.timestamp,
@@ -1546,7 +1702,7 @@ mod tests {
 
 	async fn quick_resumes(audio_end: bool, video_end: bool, audio_latency: Duration) {
 		struct Buffered(Vec<moq_video::Frame>, std::collections::VecDeque<moq_video::Frame>);
-		impl super::super::video::Decoder for Buffered {
+		impl crate::video::Decoder for Buffered {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
 				self.0.push(moq_video::Frame::new(
 					frame.timestamp,
@@ -1752,7 +1908,7 @@ mod tests {
 	#[tokio::test]
 	async fn an_evicted_replacement_gop_gives_way_to_the_next_replacement() {
 		struct Passthrough(Option<moq_video::Frame>);
-		impl super::super::video::Decoder for Passthrough {
+		impl crate::video::Decoder for Passthrough {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
 				self.0 = Some(moq_video::Frame::new(
 					frame.timestamp,
@@ -1879,29 +2035,7 @@ mod tests {
 	}
 
 	fn media(origin: &moq_net::origin::Producer, delay: Duration, output: Recorder) -> Media<Recorder> {
-		Media {
-			echo: None,
-			origin: origin.consume(),
-			broadcast: "room".to_string(),
-			args: Args {
-				echo: None,
-				catalog_format: None,
-				metrics: None,
-				render: Default::default(),
-				vaapi_device: None,
-				v4l2_decoder: None,
-				delay: Delay::Fixed(delay),
-				stretch: Duration::ZERO.into(),
-				select: Default::default(),
-			},
-			video: Default::default(),
-			presentation: Presentation::new(delay),
-			playhead: Default::default(),
-			drained: Default::default(),
-			output,
-			viewport: tokio::sync::watch::channel(None).1,
-			stop: Default::default(),
-		}
+		Media::test(origin, delay, output)
 	}
 
 	#[tokio::test]
@@ -1912,7 +2046,7 @@ mod tests {
 		let mut catalog = catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 		let mut high = rendition(broadcast.broadcast(), &catalog, "high");
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		write(&mut high, 10, 0.25).await;
 		let mut low = rendition(broadcast.broadcast(), &catalog, "low");
 		catalog
@@ -1963,7 +2097,7 @@ mod tests {
 			.unwrap();
 		let mut audio = rendition(broadcast.broadcast(), &catalog, "audio");
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		write(&mut audio, 40, 0.25).await;
 		settle(player, &recorder).await;
 		assert!(
@@ -2000,7 +2134,7 @@ mod tests {
 			.unwrap();
 
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(500), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(500), recorder.clone()).follow());
 		for index in 0..40 {
 			low.write(packet(index, LOW)).unwrap();
 			kio::clock::sleep(PACKET_DURATION).await;
@@ -2148,7 +2282,7 @@ mod tests {
 		let mut catalog = catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, delay, recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, delay, recorder.clone()).follow());
 
 		// A second of the old rendition, published in real time.
 		// Paced against absolute deadlines: tokio rounds each sleep up to the next
@@ -2232,7 +2366,7 @@ mod tests {
 		point(&mut catalog, "a");
 
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, delay, recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, delay, recorder.clone()).follow());
 
 		// Paced against absolute deadlines, as in the switch test above. Each move
 		// lands with only the new track's packet out, so the player takes it before
@@ -2351,8 +2485,16 @@ mod tests {
 		for event in recorder.events() {
 			match event {
 				Event::Failed(err) => panic!("playback failed: {err}"),
-				Event::Ended | Event::Finished => panic!("the player stopped following the path"),
-				Event::Wake | Event::VideoReport(_) | Event::Utterance(_) | Event::Trimmed { .. } => {}
+				Event::Ended => panic!("the player stopped following the path"),
+				Event::Wake
+				| Event::VideoReport(_)
+				| Event::Utterance(_)
+				| Event::Trimmed { .. }
+				| Event::Online(_)
+				| Event::Offline
+				| Event::Catalog(_)
+				| Event::Rendition { .. }
+				| Event::Grant(_) => {}
 			}
 		}
 		assert!(!player.is_finished(), "the player stopped following the path");
@@ -2371,7 +2513,7 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let (_old_broadcast, _old_catalog, mut old) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		write(&mut old, 10, OLD).await;
 
 		let (_new_broadcast, _new_catalog, mut new) = publish(&origin);
@@ -2398,7 +2540,7 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let handler = origin.claim("", moq_net::origin::RouteOptions::default()).unwrap();
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		let request = handler.requested().await.unwrap();
 		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		// Idle until the player took the refusal and waits for a route change.
@@ -2426,7 +2568,7 @@ mod tests {
 
 		let (_old_broadcast, _old_catalog, mut old) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		write(&mut old, 10, OLD).await;
 
 		let (_new_broadcast, _new_catalog, mut new) = publish(&origin);
@@ -2457,7 +2599,7 @@ mod tests {
 
 		let (old_broadcast, mut old_catalog, mut old) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		write(&mut old, 10, OLD).await;
 		let old = old.finish().unwrap();
 		old_catalog.finish().unwrap();
@@ -2494,7 +2636,7 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let (_broadcast, mut catalog, mut audio) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		write(&mut audio, 10, 0.25).await;
 		catalog
 			.mutate(
@@ -2544,7 +2686,7 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let (exact, mut exact_catalog, mut old) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		write(&mut old, 10, OLD).await;
 		let old = old.finish().unwrap();
 		exact_catalog.finish().unwrap();
@@ -2579,7 +2721,7 @@ mod tests {
 		// One identity, served by the exact route and then answered again behind a covering one.
 		let (exact, exact_catalog, mut old) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(500), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(500), recorder.clone()).follow());
 		for index in 0..50 {
 			old.write(packet(index, OLD)).unwrap();
 			kio::clock::sleep(PACKET_DURATION).await;
@@ -2611,7 +2753,7 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let (broadcast, _catalog, mut audio) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		for index in 0..20 {
 			if index == 10 {
 				broadcast.set_cost(5).unwrap();
@@ -2635,7 +2777,7 @@ mod tests {
 		let broadcast = origin.route("room", moq_net::origin::RouteOptions::default()).unwrap();
 		let mut catalog = catalog::Producer::new(&mut broadcast.broadcast().clone(), Default::default()).unwrap();
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		let mut audio = rendition(broadcast.broadcast(), &catalog, "audio");
 		audio.write(packet(0, 0.25)).unwrap();
 		kio::clock::sleep(PACKET_DURATION).await;
@@ -2658,7 +2800,7 @@ mod tests {
 		let origin = moq_tokio::origin::spawn();
 		let (_broadcast, _catalog, mut audio) = publish(&origin);
 		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).run());
+		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
 		let start = Instant::now();
 		for index in 0..COUNT {
 			let ready = ((index + 1) * PACKET).div_ceil(BLOCK) * BLOCK;

@@ -83,7 +83,7 @@ Two primary implementations (Rust and TypeScript) plus 6 native bindings, all sp
 | --- | --- | --- |
 | Live pub/sub | [`moq-net`](rs/moq-net), [`moq-tokio`](rs/moq-tokio) | [`@moq/net`](js/net) |
 | Media catalog & containers | [`hang`](rs/hang), [`moq-mux`](rs/moq-mux) | [`@moq/hang`](js/hang) |
-| Capture, codecs & playback | [`moq-video`](rs/moq-video), [`moq-audio`](rs/moq-audio), [`moq-transcode`](rs/moq-transcode) | [`@moq/publish`](js/publish), [`@moq/watch`](js/watch) |
+| Capture, codecs & playback | [`moq-video`](rs/moq-video), [`moq-audio`](rs/moq-audio), [`moq-transcode`](rs/moq-transcode), [`moq-watch`](rs/moq-watch) | [`@moq/publish`](js/publish), [`@moq/watch`](js/watch) |
 | Rooms, JSON state & archives | [`moq-json`](rs/moq-json), [`moq-archive`](rs/moq-archive) | [`@moq/room`](js/room), [`@moq/json`](js/json) |
 | Authorization | [`moq-auth`](rs/moq-auth) | [`@moq/auth`](js/auth) |
 

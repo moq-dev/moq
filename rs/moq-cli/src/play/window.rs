@@ -1,10 +1,7 @@
-//! The winit event loop: one window, one wgpu surface, and the presentation
-//! schedule that decides when a decoded frame reaches it.
+//! The winit event loop: one window and one wgpu surface around a [`moq_watch::Player`],
+//! whose pictures reach the surface as they fall due.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-
-use kio::clock::Instant;
+use std::sync::Arc;
 
 use anyhow::Context;
 use winit::application::ApplicationHandler;
@@ -15,71 +12,47 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use hang::catalog::Orientation;
+use kio::clock::Instant;
 
-use super::args::Args;
 use super::layout::fit;
-use super::media::Media;
-use super::output::{Event, Output, Pictures};
-use moq_mux::sync::Producer as Presentation;
+use super::{Feedback, Start, over};
 
 /// Consecutive surface rebuilds before a frame is written off. A display change
 /// or a resume costs one; without a ceiling, a surface that can never present
 /// would redraw forever, since each retry is what schedules the next.
 const MAX_PRESENT_RETRIES: u32 = 8;
 
+/// What wakes the event loop.
+#[derive(Debug)]
+enum Wake {
+	/// The player changed: a picture queued, the clock moved, or its status.
+	Player,
+	/// Stop now: Ctrl-C, or the transport is gone and there is nothing more coming.
+	Finished,
+	Failed(String),
+}
+
 /// Run native playback on the calling thread until the window closes.
 ///
 /// Blocking is deliberate: winit only builds an event loop on the process main
 /// thread, so this has to stay on the `#[tokio::main]` future rather than being
-/// spawned. Media and transport run on tasks and talk to it through the proxy.
-pub fn run(
-	origin: moq_net::origin::Consumer,
+/// spawned. The player and transport run on tasks and wake it through the proxy.
+pub(super) fn run(
+	start: Start,
 	broadcast: String,
-	args: Args,
-	echo: Option<crate::report::EchoTarget>,
+	feedback: &mut Feedback,
 	network: tokio::task::JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-	let event_loop = EventLoop::<Event>::with_user_event()
+	let event_loop = EventLoop::<Wake>::with_user_event()
 		.build()
 		.context("failed to create the playback event loop")?;
 	let proxy = event_loop.create_proxy();
-	let video = Arc::new(Mutex::new(VecDeque::new()));
-	let presentation = Presentation::new(args.fixed_delay().unwrap_or_default());
-	// Signals the decoder that the presenter took a frame, so it can hand over
-	// the next one instead of dropping it.
-	let drained = Arc::new(tokio::sync::Notify::new());
-	// Set once the window's device opens. The media task starts now anyway, so
-	// the broadcast resolves while the window does, and waits for it only to
-	// pick and open a video rendition.
-	let render = Arc::new(tokio::sync::SetOnce::new());
-	let (viewport, viewed) = tokio::sync::watch::channel(None);
-	let stop = tokio_util::sync::CancellationToken::new();
-
-	let media = tokio::spawn(
-		Media {
-			echo,
-			origin,
-			broadcast: broadcast.clone(),
-			args,
-			video: video.clone(),
-			presentation: presentation.clone(),
-			playhead: Default::default(),
-			drained: drained.clone(),
-			output: Remote {
-				proxy: proxy.clone(),
-				render: render.clone(),
-			},
-			viewport: viewed,
-			stop: stop.clone(),
-		}
-		.run(),
-	);
-	let network = tokio::spawn(watch_network(network, proxy.clone(), stop));
+	let network = tokio::spawn(watch_network(network, proxy.clone()));
 	let signal = tokio::spawn({
 		let proxy = proxy.clone();
 		async move {
 			if tokio::signal::ctrl_c().await.is_ok() {
-				let _ = proxy.send_event(Event::Finished);
+				let _ = proxy.send_event(Wake::Finished);
 			}
 		}
 	});
@@ -91,17 +64,18 @@ pub fn run(
 	};
 	let mut app = App {
 		title,
-		pictures: Pictures::new(video, presentation.consume(), drained),
-		render,
-		viewport,
+		start: Some(start),
+		proxy,
+		feedback,
+		playing: None,
 		display: None,
 		retries: 0,
 		error: None,
 	};
 	let result = event_loop.run_app(&mut app).context("playback event loop failed");
-	media.abort();
 	network.abort();
 	signal.abort();
+	drop(app.playing.take());
 	result?;
 
 	match app.error {
@@ -110,67 +84,53 @@ pub fn run(
 	}
 }
 
-/// The window as the media task reaches it.
-#[derive(Clone)]
-struct Remote {
-	proxy: EventLoopProxy<Event>,
-	/// What the window's device draws, once it is open.
-	render: Arc<tokio::sync::SetOnce<moq_video::Output>>,
-}
-
-impl Output for Remote {
-	type Speaker = moq_audio::playback::Engine;
-
-	async fn speaker(&self) -> anyhow::Result<Self::Speaker> {
-		Ok(moq_audio::playback::Engine::open(Default::default()).await?)
-	}
-
-	fn send(&self, event: Event) {
-		let _ = self.proxy.send_event(event);
-	}
-
-	async fn render(&self) -> moq_video::Output {
-		*self.render.wait().await
-	}
-}
-
-/// Report the first network task to end, cancelling `stop` before the rest drop with the origin.
-async fn watch_network(
-	mut tasks: tokio::task::JoinSet<anyhow::Result<()>>,
-	proxy: EventLoopProxy<Event>,
-	stop: tokio_util::sync::CancellationToken,
-) {
+/// Report the first network task to end.
+async fn watch_network(mut tasks: tokio::task::JoinSet<anyhow::Result<()>>, proxy: EventLoopProxy<Wake>) {
 	while let Some(result) = tasks.join_next().await {
 		let event = match result {
-			Ok(Ok(())) => Event::Finished,
-			Ok(Err(err)) => Event::Failed(format!("MoQ transport failed: {err:#}")),
+			Ok(Ok(())) => Wake::Finished,
+			Ok(Err(err)) => Wake::Failed(format!("MoQ transport failed: {err:#}")),
 			Err(err) if err.is_cancelled() => continue,
-			Err(err) => Event::Failed(format!("MoQ transport task failed: {err}")),
+			Err(err) => Wake::Failed(format!("MoQ transport task failed: {err}")),
 		};
 		let _ = proxy.send_event(event);
-		stop.cancel();
 		return;
 	}
 }
 
-struct App {
+/// The player, once the window's device decided what video decodes to.
+struct Playing {
+	player: moq_watch::Player,
+	frames: moq_watch::video::Frames,
+	/// Forwards the player's changes to the event loop.
+	waker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Playing {
+	fn drop(&mut self) {
+		self.waker.abort();
+	}
+}
+
+struct App<'a> {
 	title: String,
-	pictures: Pictures,
-	render: Arc<tokio::sync::SetOnce<moq_video::Output>>,
-	/// Tells the media task which way the window is longer, so it picks renditions shaped like it.
-	viewport: tokio::sync::watch::Sender<Option<Orientation>>,
+	/// Taken once the window's device opens: the decoder hands the renderer surfaces it imports.
+	start: Option<Start>,
+	proxy: EventLoopProxy<Wake>,
+	feedback: &'a mut Feedback,
+	playing: Option<Playing>,
 	display: Option<Display>,
 	/// Consecutive presents that rebuilt the surface instead of showing a frame.
 	retries: u32,
 	error: Option<String>,
 }
 
-impl App {
+impl App<'_> {
 	fn redraw(&mut self) -> anyhow::Result<()> {
-		let Some(display) = self.display.as_mut() else {
+		let (Some(display), Some(playing)) = (self.display.as_mut(), self.playing.as_mut()) else {
 			return Ok(());
 		};
-		if let Some(frame) = self.pictures.select() {
+		if let Some(frame) = playing.frames.select() {
 			display.render(&frame)?;
 		}
 		let presented = display.present()?;
@@ -181,7 +141,7 @@ impl App {
 		// never present fails instead of looping.
 		match presented {
 			Presented::Shown => {
-				self.pictures.shown();
+				playing.frames.shown();
 				self.retries = 0;
 			}
 			// Giving up is a dropped frame, not a failure: the next one redraws.
@@ -190,7 +150,7 @@ impl App {
 			Presented::Retry if self.retries >= MAX_PRESENT_RETRIES => {
 				tracing::warn!("gave up re-presenting after rebuilding the graphics surface");
 				self.retries = 0;
-				self.pictures.discard();
+				playing.frames.discard();
 			}
 			Presented::Retry => {
 				self.retries += 1;
@@ -200,15 +160,37 @@ impl App {
 		Ok(())
 	}
 
-	/// Report the window's new size to the media task, once it crosses square.
+	/// Tell the player which way the window is longer, so it picks renditions shaped like it.
 	fn reshape(&self, width: u32, height: u32) {
 		// A minimized window is zero-sized, which says nothing about its shape.
 		if width == 0 || height == 0 {
 			return;
 		}
-		let orientation = Orientation::of(width, height);
-		self.viewport
-			.send_if_modified(|held| std::mem::replace(held, orientation) != orientation);
+		if let Some(playing) = &self.playing {
+			playing
+				.player
+				.set_video_target(moq_watch::video::Target::new(Orientation::of(width, height)));
+		}
+	}
+
+	/// Start the player, decoding to what `display` imports.
+	fn play(&mut self, display: &Display) -> anyhow::Result<()> {
+		let Some(start) = self.start.take() else {
+			return Ok(());
+		};
+		let (player, _speaker) = start.player(moq_video::render::output(&display.device))?;
+		let frames = player.frames();
+		let mut wake = frames.wake();
+		let proxy = self.proxy.clone();
+		let waker = tokio::spawn(async move {
+			while wake.changed().await {
+				if proxy.send_event(Wake::Player).is_err() {
+					return;
+				}
+			}
+		});
+		self.playing = Some(Playing { player, frames, waker });
+		Ok(())
 	}
 
 	fn fail(&mut self, event_loop: &ActiveEventLoop, err: impl ToString) {
@@ -217,38 +199,43 @@ impl App {
 	}
 }
 
-impl ApplicationHandler<Event> for App {
+impl ApplicationHandler<Wake> for App<'_> {
 	fn resumed(&mut self, event_loop: &ActiveEventLoop) {
 		if self.display.is_some() {
 			return;
 		}
-		match Display::new(event_loop, &self.title) {
-			// Draw once up front so the window is black while the broadcast is
-			// still resolving, rather than showing whatever was in the surface.
-			Ok(display) => {
-				display.window.request_redraw();
-				// Before the renderer, which the media task waits on to pick its first rendition.
-				let size = display.window.inner_size();
-				self.reshape(size.width, size.height);
-				self.render
-					.set(moq_video::render::output(&display.device))
-					.expect("the display opens once");
-				self.display = Some(display);
-			}
-			Err(err) => self.fail(event_loop, err),
+		let display = match Display::new(event_loop, &self.title) {
+			Ok(display) => display,
+			Err(err) => return self.fail(event_loop, err),
+		};
+		if let Err(err) = self.play(&display) {
+			return self.fail(event_loop, format!("{err:#}"));
 		}
+		// Draw once up front so the window is black while the broadcast is still
+		// resolving, rather than showing whatever was in the surface.
+		display.window.request_redraw();
+		let size = display.window.inner_size();
+		self.reshape(size.width, size.height);
+		self.display = Some(display);
 	}
 
-	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
-		let redraw = matches!(event, Event::Wake | Event::Ended);
-		match self.pictures.event(event) {
-			Ok(false) => event_loop.exit(),
-			Ok(true) => {
-				if redraw && let Some(display) = &self.display {
+	fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
+		match event {
+			Wake::Player => {
+				let Some(playing) = &self.playing else {
+					return;
+				};
+				let status = playing.player.status();
+				self.feedback.follow(&status);
+				if let Some(Err(err)) = over(&status) {
+					return self.fail(event_loop, format!("{err:#}"));
+				}
+				if let Some(display) = &self.display {
 					display.window.request_redraw();
 				}
 			}
-			Err(err) => self.fail(event_loop, err),
+			Wake::Finished => event_loop.exit(),
+			Wake::Failed(err) => self.fail(event_loop, err),
 		}
 	}
 
@@ -288,14 +275,20 @@ impl ApplicationHandler<Event> for App {
 	}
 
 	fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-		// Nothing left to decode and nothing left to show. No window means nothing
-		// can drain the queue, so don't wait on it.
-		if self.retries == 0 && self.pictures.ended(self.display.is_some()) {
-			event_loop.exit();
+		let Some(playing) = &mut self.playing else {
+			event_loop.set_control_flow(ControlFlow::Wait);
+			return;
+		};
+		// Nothing left to decode and nothing left to show.
+		if self.retries == 0 && playing.frames.ended() {
+			match over(&playing.player.status()) {
+				Some(Err(err)) => self.fail(event_loop, format!("{err:#}")),
+				_ => event_loop.exit(),
+			}
 			return;
 		}
 		let now = Instant::now();
-		match self.pictures.deadline(now) {
+		match playing.frames.deadline() {
 			Some(deadline) if deadline <= now => {
 				// A hidden window can defer this redraw. Stop waiting on the
 				// expired deadline until the redraw computes the next one.

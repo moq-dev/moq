@@ -52,6 +52,7 @@ missing required CPU feature before starting transport cryptography.
 | [kodecs-v4l](https://docs.rs/kodecs-v4l) | Safe Video4Linux 2 bindings, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
 | [kodecs-vaapi](https://docs.rs/kodecs-vaapi) | VA-API H.264 and H.265 hardware encode and decode, loading libva at runtime, from [moq-dev/kodecs](https://github.com/moq-dev/kodecs). |
 | [moq-audio](/lib/rs/moq-audio) | Microphone and speaker, Opus/PCM/AAC codecs, echo cancellation. |
+| [moq-watch](https://docs.rs/moq-watch) | A native `@moq/watch`: follows a broadcast, picks renditions within the receive estimate, and hands out synced pictures and PCM (or plays a speaker) through handles. `moq play` is a shell around it. |
 | [moq-transcode](https://docs.rs/moq-transcode) | Just-in-time rendition ladders, GPU-resident on NVIDIA. |
 | [moq-auth](/lib/rs/moq-auth) | Relay authorization: JWT signing and verification, and the auth server contract. |
 | [moq-json](/lib/rs/moq-json) | JSON over tracks: snapshots with merge-patch deltas, or append logs. |

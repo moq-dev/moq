@@ -6,7 +6,7 @@ Hang audio, video, and text renditions carry optional media-clock presentation
 bounds (`start`, `end`, and `timescale` defaulting to `1000` milliseconds) in
 `catalog.json`, specified in `moq-hang-05`
 ([the hang draft](/drafts/draft-lcurley-moq-hang.md)) and implemented across
-`rs/hang`, `js/hang`, Watch (`js/watch`), and native playback (`rs/moq-cli`).
+`rs/hang`, `js/hang`, Watch (`js/watch`), and native playback (`rs/moq-watch`).
 Setting `end` on a rendition lets a publisher cut faster-than-real-time queued
 speech on barge-in, splice cleanly across format changes, or retain a
 declarative edit list until retired renditions pass a broadcast-level retention
@@ -77,9 +77,9 @@ Guidance:
   - Check `rs/moq-mux` MSF conversion behavior so rendition windows are either
     mapped or handled consistently with existing Hang-only fields.
 - **Playhead-aware rendition selection (`rs/hang`, `js/hang`, `js/watch`,
-  `rs/moq-cli`):**
+  `rs/moq-watch`):**
   - Update rendition selection (including `Audio::ranked` / video selection and
-    Watch / `moq-cli` selectors) to be playhead-aware: select among enabled
+    Watch / `moq-watch` selectors) to be playhead-aware: select among enabled
     renditions whose `[start, end)` window covers the target playhead (treating
     absent `start` as `-infinity` and absent `end` as `+infinity`), preferring
     open or newer renditions once the playhead reaches an ended rendition's
@@ -91,12 +91,12 @@ Guidance:
     never clears samples placed by its successor, and support gapless handoff
     when `old.end == new.start` (including across sample-rate or channel-count
     format changes).
-  - Native playback (`rs/moq-cli`): clamp/flush the active rendition's sink at
+  - Native playback (`rs/moq-watch`): clamp/flush the active rendition's sink at
     `end` on catalog update without changing `moq_audio::decode::Consumer::read`
     error semantics or adding lifecycle query methods, and switch cleanly to
     the next rendition covering `>= end`. Also propagate a newly arriving or
     tightened `end` to any retired rendition already draining in `tails`
-    (`rs/moq-cli/src/play/media.rs`), so a coalesced catalog update that both
+    (`rs/moq-watch/src/media.rs`), so a coalesced catalog update that both
     adds `audio-2` and sets `end` on `audio-1` truncates `audio-1`'s draining
     tail at `end`.
 - **Verification:**
@@ -111,7 +111,7 @@ Guidance:
     unfinished track drop without `end` continuing to drain smoothly, gapless
     splice with `old.end == new.start` across a format change, and DVR seek
     into a retained ended rendition.
-  - `just rs test -p moq-cli --features play` (including a test for a coalesced
+  - `just rs test -p moq-watch` (including a test for a coalesced
     catalog update setting `end` on a rendition already draining in `tails`),
     Chromium media tests, `just drafts check`, `bun run --cwd doc check`, and
     `just check`.

@@ -201,7 +201,7 @@ case "$1" in
     # unified build and audio-capture, and rust-standalone's targets that each need a
     # build of their own.
     rust-extra)
-        swole extra -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
+        swole extra -p moq-e2ee -p moq-json -p moq-archive -p moq-watch -p moq-mux -p moq-audio \
             -p kuic -p kuic-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
             --features moq-json/bench,kuic/_fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \

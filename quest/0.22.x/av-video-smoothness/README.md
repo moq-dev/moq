@@ -16,8 +16,8 @@ Non-goals:
   sync-clock.md until
   [safari-bt-native-av.md](/quest/0.22.x/audio-playout-quality/safari-bt-native-av.md)
   measurements confirm a need).
-- Native `moq-video` `Sync` binding (owned by
-  [watch-crate.md](/quest/0.22.x/media-transport-bench/watch-crate.md)).
+- Native `moq-video` `Sync` binding (`rs/moq-watch` plays native video on
+  the shared clock).
 - Deprioritizing NetEQ's 2 s audio observation tail below video without
   evidence it delays video (doing so risks starving NetEQ under congestion).
 

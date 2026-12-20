@@ -23,10 +23,6 @@ Implementation steps:
 
 Public API: additive `lookahead` config fields in `moq-mux`, `moq-audio`, and `moq-watch` (plus optional `--lookahead` on `moq play`). Wire: none.
 
-## Required
-
-- [Extract reusable rs/moq-watch synced player crate](/quest/0.22.x/media-transport-bench/watch-crate.md) - wires `lookahead` through `moq_watch::Config` and headless PCM pull
-
 ## Related
 
 - [Implement the moq-agent Rust crate](/quest/0.23/agent/rust.md) - consumes bounded lookahead playout for native conversational agents

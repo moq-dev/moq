@@ -4348,6 +4348,7 @@ dependencies = [
  "moq-tokio",
  "moq-transcode",
  "moq-video",
+ "moq-watch",
  "moq-webrtc",
  "mp4-atom",
  "mpeg2ts",
@@ -4361,7 +4362,6 @@ dependencies = [
  "sd-notify",
  "serde",
  "serde_json",
- "swole",
  "tempfile",
  "terminal_size",
  "test-env",
@@ -5020,6 +5020,31 @@ dependencies = [
  "x11rb 0.14.0",
  "yuv",
  "zune-jpeg",
+]
+
+[[package]]
+name = "moq-watch"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures",
+ "hang",
+ "kio",
+ "moq-audio",
+ "moq-mux",
+ "moq-net",
+ "moq-shaper",
+ "moq-tokio",
+ "moq-video",
+ "rind-rustls",
+ "swole",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "workspace-hack",
 ]
 
 [[package]]

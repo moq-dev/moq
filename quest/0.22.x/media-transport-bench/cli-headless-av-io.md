@@ -101,10 +101,6 @@ Public API: additive CLI flags on `moq` (`import capture --video-file`,
 `--audio-file`, `--loop`; `play --output-video`, `--output-audio`) and
 inbound `--listen` allocator wiring. Wire: none.
 
-## Required
-
-- [Extract reusable rs/moq-watch synced player crate](/quest/0.22.x/media-transport-bench/watch-crate.md) - provides the handle-based `Player` API that headless A/V playout pulls frames and PCM from
-
 ## Related
 
 - [moq-dev/bench#4](https://github.com/moq-dev/bench/issues/4) - MoQ native and JS adapters consuming these CLI flags

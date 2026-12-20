@@ -400,6 +400,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-watch" = rec {
+      packageId = "moq-watch";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-watch";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-webrtc" = rec {
       packageId = "moq-webrtc";
       build = internal.buildRustCrateWithFeatures {
@@ -18800,6 +18810,12 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "moq-watch";
+            packageId = "moq-watch";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "moq-webrtc";
             packageId = "moq-webrtc";
           }
@@ -18954,10 +18970,6 @@ rec {
             packageId = "mpeg2ts";
           }
           {
-            name = "swole";
-            packageId = "swole";
-          }
-          {
             name = "tempfile";
             packageId = "tempfile";
           }
@@ -19008,10 +19020,12 @@ rec {
           "nvidia" = [
             "moq-video?/nvidia"
             "moq-transcode?/nvidia"
+            "moq-watch?/nvidia"
           ];
           "openh264" = [
             "moq-video?/openh264"
             "moq-transcode?/openh264"
+            "moq-watch?/openh264"
           ];
           "pipewire" = [
             "moq-video?/pipewire"
@@ -19022,6 +19036,8 @@ rec {
             "moq-video/render"
             "dep:moq-audio"
             "moq-audio/playback"
+            "dep:moq-watch"
+            "moq-watch/speaker"
             "dep:pollster"
             "dep:wgpu"
             "dep:winit"
@@ -19041,12 +19057,17 @@ rec {
           "v4l2" = [
             "moq-video?/v4l2"
             "moq-transcode?/v4l2"
+            "moq-watch?/v4l2"
           ];
           "vaapi" = [
             "moq-video?/vaapi"
             "moq-transcode?/vaapi"
+            "moq-watch?/vaapi"
           ];
-          "vpx" = [ "moq-video?/vpx" ];
+          "vpx" = [
+            "moq-video?/vpx"
+            "moq-watch?/vpx"
+          ];
         };
         resolvedDefaultFeatures = [
           "azure"
@@ -22840,6 +22861,145 @@ rec {
           "vaapi"
           "vpx"
           "vulkan-video"
+        ];
+      };
+      "moq-watch" = rec {
+        crateName = "moq-watch";
+        version = "0.0.1";
+        edition = "2024";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ./moq-watch;
+        };
+        libName = "moq_watch";
+        authors = [
+          "Luke Curley <kixelated@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
+            name = "hang";
+            packageId = "hang";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            usesDefaultFeatures = false;
+            features = [
+              "async"
+              "runtime"
+            ];
+          }
+          {
+            name = "moq-audio";
+            packageId = "moq-audio";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+          }
+          {
+            name = "moq-video";
+            packageId = "moq-video";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "macros"
+              "sync"
+            ];
+          }
+          {
+            name = "tokio-util";
+            packageId = "tokio-util";
+          }
+          {
+            name = "tracing";
+            packageId = "tracing";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "moq-shaper";
+            packageId = "moq-shaper";
+          }
+          {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+          }
+          {
+            name = "rind-rustls";
+            packageId = "rind-rustls";
+          }
+          {
+            name = "swole";
+            packageId = "swole";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [
+              "rt-multi-thread"
+              "test-util"
+              "time"
+            ];
+          }
+          {
+            name = "url";
+            packageId = "url";
+          }
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+        features = {
+          "default" = [
+            "mediacodec"
+            "nvidia"
+            "v4l2"
+            "vaapi"
+          ];
+          "mediacodec" = [ "moq-video/mediacodec" ];
+          "nvidia" = [ "moq-video/nvidia" ];
+          "openh264" = [ "moq-video/openh264" ];
+          "speaker" = [ "moq-audio/playback" ];
+          "v4l2" = [ "moq-video/v4l2" ];
+          "vaapi" = [ "moq-video/vaapi" ];
+          "vpx" = [ "moq-video/vpx" ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "mediacodec"
+          "nvidia"
+          "openh264"
+          "speaker"
+          "v4l2"
+          "vaapi"
+          "vpx"
         ];
       };
       "moq-webrtc" = rec {

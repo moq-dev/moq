@@ -1,12 +1,12 @@
 //! Encoded retention cost of a fresh playback buffer, swept over delay and bitrate.
 //!
-//! Run with `cargo bench -p moq-cli --bench play_buffer`.
+//! Run with `cargo bench -p moq-watch --bench play_buffer`.
 
 #[allow(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]
-#[path = "../src/play/buffer.rs"]
+#[path = "../src/buffer.rs"]
 mod buffer;
 
 use std::fmt;

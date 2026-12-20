@@ -116,6 +116,20 @@ for crate in openh264 openh264-sys2 wgpu; do
     forbid_crate "$transcode_native" "$crate" "moq-transcode native-only"
 done
 
+check -p moq-watch --no-default-features
+watch_minimal=$(tree -p moq-watch --no-default-features)
+for crate in openh264 openh264-sys2 wgpu cpal kodecs-nvenc; do
+    forbid_crate "$watch_minimal" "$crate" "moq-watch minimal"
+done
+
+# The player decodes on the host's hardware out of the box, and links no software
+# codec, renderer, or audio device unless asked.
+watch_defaults=$(tree -p moq-watch)
+require_crate "$watch_defaults" kodecs-nvenc "moq-watch defaults"
+for crate in openh264 openh264-sys2 wgpu cpal; do
+    forbid_crate "$watch_defaults" "$crate" "moq-watch defaults"
+done
+
 check -p moq-audio --no-default-features --features pipewire
 audio_host=$(tree -p moq-audio --no-default-features --features pipewire)
 forbid_crate "$audio_host" cpal "moq-audio host-only"

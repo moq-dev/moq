@@ -1,0 +1,66 @@
+//! Where the media task's output goes: the [`Player`](crate::Player)'s handles, or a
+//! recorder in tests.
+//!
+//! This seam is what lets the task logic in `media.rs` run without a device or a codec.
+
+use std::sync::Arc;
+
+/// What the media task tells whoever presents it.
+#[derive(Clone)]
+pub(crate) enum Event {
+	/// The rendition whose pictures are reaching the screen.
+	VideoReport(Option<Arc<moq_mux::report::Received>>),
+	/// New media is queued; redraw.
+	Wake,
+	/// A publisher identity serves the path, read through this source.
+	Online(Arc<moq_mux::Source>),
+	/// The identity playing went away; the player waits for the next one.
+	Offline,
+	/// The newest catalog snapshot of the identity playing.
+	Catalog(Box<moq_mux::catalog::hang::Catalog>),
+	/// The rendition a half plays, or `None` once it plays none.
+	Rendition {
+		kind: crate::playback::Kind,
+		name: Option<String>,
+	},
+	/// This player's slice of the connection's receive estimate changed.
+	Grant(Option<moq_net::bandwidth::Rate>),
+	/// The origin closed, so the broadcast can never come back. Present what is
+	/// still queued, then stop.
+	Ended,
+	Failed(crate::Error),
+	/// Audio resumed after a declared silence.
+	Utterance(moq_audio::playout::Utterance),
+	/// Received audio the player discarded rather than played to bound its
+	/// delay: skipped at the fast threshold, or refused by a full sink. `skips`
+	/// counts the spells it started, each one jump however many frames it spans.
+	Trimmed {
+		audio: std::time::Duration,
+		skips: u64,
+	},
+}
+
+/// The presenter the media task wakes, the speaker it opens, and the decoders it opens.
+pub(crate) trait Output: Clone + Send + Sync + 'static {
+	/// An open speaker, closed once it and every sink from it are dropped. Every
+	/// sink opened from one mixes on the same device stream.
+	type Speaker: moq_audio::playout::Output + Clone;
+
+	/// A video decoder.
+	type Decoder: crate::video::Decoder + Send + 'static;
+
+	/// Open the speaker.
+	fn speaker(&self) -> impl Future<Output = anyhow::Result<Self::Speaker>> + Send;
+
+	/// Wake the presenter if it is still running.
+	fn send(&self, event: Event);
+
+	/// Open a decoder for `config`, decoding what the presenter draws.
+	fn decoder(
+		&self,
+		config: &hang::catalog::VideoConfig,
+	) -> impl Future<Output = anyhow::Result<Self::Decoder>> + Send;
+}
+
+/// One stream of PCM on its way to the speaker.
+pub(crate) type Sink<O> = <<O as Output>::Speaker as moq_audio::playout::Output>::Sink;

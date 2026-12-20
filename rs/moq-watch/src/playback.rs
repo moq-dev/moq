@@ -58,6 +58,9 @@ pub(super) enum Switch {
 	/// A rendition ranked above the one playing had a broadcast still pending when that one was
 	/// picked, and it has landed, so only one ranked above the rendition playing is better.
 	Upgrade,
+	/// The receive estimate moved so that another rendition is the best it funds, so only one
+	/// ranked above the rendition playing under the new budget is better.
+	Bandwidth,
 }
 
 impl Switch {
@@ -127,10 +130,13 @@ enum Phase<D, O> {
 	Stopping { task: u64, opening: Option<O> },
 }
 
-/// One half of the player: its phase, and the snapshot it last read, which every phase keeps.
+/// One half of the player: its phase, the snapshot it last read, and whether it may play,
+/// which every phase keeps.
 pub(super) struct Half<D, O> {
 	phase: Phase<D, O>,
 	read: Read,
+	/// Cleared while the player is paused, or muted for audio: the half picks nothing.
+	enabled: bool,
 }
 
 impl<D, O> Default for Half<D, O> {
@@ -138,6 +144,7 @@ impl<D, O> Default for Half<D, O> {
 		Self {
 			phase: Phase::Idle { opening: None },
 			read: Read::Unread,
+			enabled: true,
 		}
 	}
 }
@@ -145,6 +152,23 @@ impl<D, O> Default for Half<D, O> {
 impl<D, O> Half<D, O> {
 	fn take(&mut self) -> Phase<D, O> {
 		std::mem::replace(&mut self.phase, Phase::Idle { opening: None })
+	}
+
+	/// Allow the half to play or not, returning whether that changed. A disabled half picks
+	/// nothing, and one enabled again picks from the snapshot on hand. Stopping what it plays
+	/// is the caller's.
+	pub(super) fn set_enabled(&mut self, enabled: bool) -> bool {
+		if self.enabled == enabled {
+			return false;
+		}
+		self.enabled = enabled;
+		self.read = Read::Unread;
+		true
+	}
+
+	/// Whether the half may play.
+	pub(super) fn enabled(&self) -> bool {
+		self.enabled
 	}
 
 	/// Whether a task is driving this half.
@@ -306,6 +330,23 @@ impl<D, O> Half<D, O> {
 		};
 	}
 
+	/// The receive estimate now funds another rendition best, so pick a replacement ranked above
+	/// the rendition playing under the new budget while it plays on. A switch already under way
+	/// is the caller's to pick again or give up.
+	pub(super) fn outbid(&mut self) {
+		self.phase = match self.take() {
+			Phase::Playing { running } => {
+				self.read = Read::Unread;
+				Phase::Switching {
+					running,
+					switch: Switch::Bandwidth,
+					opening: None,
+				}
+			}
+			phase => phase,
+		};
+	}
+
 	/// The catalog moved the rendition playing to another track, so pick any replacement from
 	/// the snapshot on hand while it plays on.
 	pub(super) fn move_off(&mut self) {
@@ -425,6 +466,9 @@ pub(super) struct Playback {
 	/// Whether anything ever played, so a catalog with nothing playable in it
 	/// reports why rather than exiting as a success.
 	pub(super) played: bool,
+	/// Whether any snapshot listed a rendition, so a muted or paused half that nothing else
+	/// could stand in for is told apart from a catalog with nothing in it.
+	pub(super) offered: bool,
 	/// Set once the catalog track ends, which disarms its branch (a stream that
 	/// has returned `None` returns it forever, so polling it again spins) and
 	/// means no replacement rendition can arrive.
@@ -443,6 +487,7 @@ impl Playback {
 	/// Hold onto a snapshot, which may not be read until a track ends.
 	pub(super) fn received(&mut self, snapshot: catalog::hang::Catalog) {
 		self.snapshots += 1;
+		self.offered |= snapshot.video.enabled().next().is_some() || snapshot.audio.enabled().next().is_some();
 		self.latest = Some(snapshot);
 	}
 
@@ -459,7 +504,9 @@ impl Playback {
 	/// Whether `half` needs a rendition, or a replacement for the one it plays, and hasn't
 	/// already looked for one in the snapshot on hand.
 	pub(super) fn wants<D, O>(&self, half: &Half<D, O>) -> bool {
-		matches!(half.phase, Phase::Idle { .. } | Phase::Switching { .. }) && !half.read.covers(self.snapshots)
+		half.enabled
+			&& matches!(half.phase, Phase::Idle { .. } | Phase::Switching { .. })
+			&& !half.read.covers(self.snapshots)
 	}
 
 	/// Record that `half` read the snapshot on hand, whether or not it found anything playable
@@ -562,17 +609,6 @@ impl Playback {
 	/// before it ends may be the rendition that replaces the one just retired.
 	pub(super) fn done<V, VO, A, AO>(&self, video: &Half<V, VO>, audio: &Half<A, AO>) -> bool {
 		self.catalog_ended && !video.busy() && !audio.busy() && self.pending(video, audio).is_none()
-	}
-}
-
-/// What a finished task returned, or `None` if it was cancelled (on the way out, where which
-/// half it was no longer matters). Its own result is left to the caller, which ignores a task a
-/// replacement already stopped.
-pub(super) fn joined<T>(result: Result<T, tokio::task::JoinError>) -> anyhow::Result<Option<T>> {
-	match result {
-		Ok(ended) => Ok(Some(ended)),
-		Err(err) if err.is_cancelled() => Ok(None),
-		Err(err) => Err(err.into()),
 	}
 }
 
@@ -1015,6 +1051,43 @@ mod tests {
 	/// The catalog track ending is what ends playback, since it is the only thing
 	/// that rules out a replacement rendition. Tracks ending before it just stop
 	/// their own half.
+	#[test]
+	fn a_disabled_half_picks_nothing_until_enabled_again() {
+		let (mut playback, mut video, _) = playing("video");
+		assert!(video.set_enabled(false));
+		assert!(!video.set_enabled(false));
+		playback.stop(&mut video);
+		playback.ended(&mut video, 1, false);
+		playback.received(Default::default());
+		assert!(!playback.wants(&video), "a disabled half picks nothing");
+		assert!(video.set_enabled(true));
+		assert!(
+			playback.wants(&video),
+			"enabled again, it picks from the snapshot on hand"
+		);
+	}
+
+	#[test]
+	fn an_outbid_rendition_plays_until_its_replacement_starts() {
+		let (mut playback, mut video, _) = playing("high");
+		video.outbid();
+		assert_eq!(video.switching(), Some(Switch::Bandwidth));
+		assert!(playback.wants(&video));
+		playback.read(&mut video, true);
+		// Nothing better funded opened, so what plays keeps playing.
+		video.give_up();
+		assert!(video.settled());
+		video.outbid();
+		playback.started(&mut video, running(2, "low"));
+		assert!(video.settled());
+		// The rendition it replaced was stopped, not finished, so it can play again.
+		playback.ended(&mut video, 1, true);
+		assert!(
+			playback.finished(&track("high")),
+			"it reached its end before it was stopped"
+		);
+	}
+
 	#[test]
 	fn playback_ends_with_the_catalog() {
 		let mut playback = Playback::default();

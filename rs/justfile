@@ -484,8 +484,8 @@ nvidia-affected base:
     sh/changed.sh "$CHANGED_BASE" > "$changed"
     sh/rs/select.sh nvidia "$changed"
 
-# The media tasks run against a recorder rather than a device (see
-# `rs/moq-cli/src/play/fake.rs`), so this needs no speaker or display. Only the
+# The shells' tests end before any audio plays, so the speaker never opens, and open
+# no window or terminal, so this needs no speaker or display. Only the
 # binary's own tests: the `integration::` process tests spawn verbs `play`
 # leaves alone, and the default pass already runs them.
 
@@ -593,6 +593,10 @@ quic-sim:
 # Prove the FFI simulcast publisher disables and resumes over a shaped BBR3 uplink.
 rung-disable:
     just rs test -p moq-ffi --lib --run-ignored only --no-capture -E 'test(/^test::rung::/)'
+
+# Prove `moq-watch` switches a two-rung ladder down and back up over a bufferbloated receiver leg.
+watch-shaped:
+    just rs test -p moq-watch --lib --run-ignored only --no-capture -E 'test(/^player::test::shaped::/)'
 
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
 # flake's pinned nightly. `just ci` (CI_STRICT) runs it when sh/rs/select.sh selects it; Nightly runs it too.
