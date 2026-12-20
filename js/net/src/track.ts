@@ -5429,6 +5429,34 @@ export class Subscriber {
 		return this.#driftedAt(key, drift, wake, held, walked) ? "budget" : undefined;
 	}
 
+	// An earlier successor landing from an outstanding fill can shorten this group's reach.
+	// Only keys this reader still awaits within its own presentation edge can change the verdict.
+	#recoveryUnaccounted(group: GroupConsumer, drift: Drift): boolean {
+		const { producer, asker } = this.#state;
+		if (!producer || !asker || !wireFed(producer) || this.#fetch || group.end !== undefined) return false;
+		const key = group.start;
+		if (drift.named.at(key) === NO_MAX_DELAY || !drift.presentation || drift.presentation.key <= key + 1n)
+			return false;
+		// A header accounts for the fill before its first frame bounds the preceding group.
+		// An empty group supplies no bound, so look through it to the next possible stamp.
+		const next = this.#after(
+			key,
+			drift.presentation.key,
+			(candidate) =>
+				hooks.groupMinimum(candidate) !== undefined || hooks.groupFinished(candidate).peek() === undefined,
+			drift.scope,
+		);
+		const until = next?.start ?? drift.presentation.key;
+		const pending = next && hooks.groupMinimum(next) === undefined;
+		return (
+			pending ||
+			(until > key + 1n &&
+				!fillsOf(producer)
+					.covered(key + 1n, until, asker)
+					.next().done)
+		);
+	}
+
 	// {@link #stale} for keys judged lowest first, along one walk under `drift` and another over the
 	// whole track for its max age, so a run of groups costs one search, not one per key. Mirrors the
 	// Rust `Judge`.
@@ -6574,6 +6602,10 @@ export class Subscriber {
 			wants: (start, end) => this.#wants(start, end),
 			priority: () => this.#state.update.policy().priority,
 			order: () => this.#state.update.policy().order,
+			maxAge: () => {
+				const budget = this.#window.budget().widest();
+				return budget < NO_MAX_DELAY ? budget : undefined;
+			},
 			refuse: (start, end, error) => {
 				this.#state.refused.update((runs) =>
 					insertDrop(runs, start, end, {
@@ -8485,11 +8517,19 @@ export class Subscriber {
 				group.close();
 				continue;
 			}
-			const stale = this.#stale(group.start, drift) ?? (this.#superseded?.(group.start) ? "budget" : undefined);
+			// A stalled header cannot outlive the wall budget.
+			const waiting = this.#recoveryUnaccounted(group, drift);
+			const stale =
+				this.#stale(group.start, drift, waiting) ?? (this.#superseded?.(group.start) ? "budget" : undefined);
 			if (stale) {
 				const dropped = this.#writeOff(group, drift, stale, dispositions);
 				if (dropped) return dropped;
 				continue;
+			}
+			if (waiting) {
+				this.#fillWait = true;
+				groups.splice(ascending ? index : index + 1, 0, group);
+				return { kind: "idle" };
 			}
 			// A group missing its head comes from the fill asked for it, in its turn.
 			if (this.#lacksHead(group)) {

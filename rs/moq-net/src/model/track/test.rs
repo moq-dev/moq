@@ -25271,6 +25271,26 @@ fn a_queued_drop_poll_keeps_the_last_drift() {
 	assert!(subscriber.poll_queued_drop(&waiter).is_pending());
 }
 
+#[test]
+fn recovery_waits_for_a_successors_first_frame() {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	let _requests = producer.requests();
+	let mut reader = producer.subscribe(within(Duration::from_millis(6500), None));
+	write_group(&producer, 9000);
+	assert_eq!(drain_groups(&mut reader), [9000]);
+	let mut next = producer.create_empty(group::Info { start: 2000 }).unwrap();
+	assert_eq!(drain_groups(&mut reader), [2000]);
+	write_group(&producer, 1000);
+	assert!(drain_groups(&mut reader).is_empty());
+	next.write_frame(Frame::new(Timestamp::from_millis(2000).unwrap(), &b"x"[..]))
+		.unwrap();
+	next.finish().unwrap();
+	assert!(drain_groups(&mut reader).is_empty());
+	reader.update(within(Duration::from_secs(10), None)).unwrap();
+	assert_eq!(drain_groups(&mut reader), [1000]);
+}
+
 /// A stale run that settled a reader is no verdict once the reader's budget widens past
 /// the one it was judged under: the wider reader asks a fill for it, as one that was
 /// always that wide does.

@@ -156,6 +156,7 @@ pub(super) fn asking(subscription: &Preferences, ordered: bool) -> miss::Asking 
 			true => Order::Ascending,
 			false => subscription.policy().order,
 		},
+		max_age: subscription.widest(),
 	}
 }
 
@@ -3562,6 +3563,17 @@ impl Cursor {
 				}
 			};
 
+			// An unanswered fill or a stalled header cannot outlive the wall budget.
+			let stale = if stale.is_none() && self.recovery_unaccounted(consumer.start, &drift, waiter) {
+				let state = self.state.read();
+				let budget = drift.budget.at(consumer.start);
+				let Some(reason) = state.poll_stale(consumer.start, &drift.edge.servable, budget, None, waiter) else {
+					return Poll::Pending;
+				};
+				Some(reason)
+			} else {
+				stale
+			};
 			// Drop a group the drift budget has given up on and keep scanning, so one
 			// poll walks a whole backlog off rather than handing it out group by group.
 			if let Some(stale) = stale {
@@ -3621,6 +3633,42 @@ impl Cursor {
 			Taken::Head => head?,
 		};
 		Some((consumer, taken, stale))
+	}
+
+	/// A recovery can land oldest first. The next cached group bounds this group's reach
+	/// only until a closer successor lands. The probe watches the reader's own outstanding
+	/// fills, including their refusals, so a shared fill beyond its window never parks it.
+	fn recovery_unaccounted(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> bool {
+		let Some(misses) = self.misses.as_ref() else {
+			return false;
+		};
+		if self.key_order || self.filter.fetch || drift.named(key) == Duration::MAX {
+			return false;
+		}
+		let state = self.state.read();
+		if !state.data.upstream.anchors.received() || state.own_end(key).is_some() {
+			return false;
+		}
+		let Some(edge) = drift.edge.presentation(&state) else {
+			return false;
+		};
+		if edge.key <= key.saturating_add(1) {
+			return false;
+		}
+		// A header answers the fill before its first frame bounds the preceding group.
+		// Look through finished empty groups to the next possible timestamp.
+		let next = state.find_servable(&drift.edge.servable, key + 1, false, |slot| {
+			if slot.group.start >= edge.key {
+				return Some((edge.key, false));
+			}
+			if !slot.succeeds() {
+				return None;
+			}
+			let pending = slot.group.poll_started(waiter).is_pending();
+			(pending || slot.group.timestamp().is_some()).then_some((slot.group.start, pending))
+		});
+		let (until, pending) = next.unwrap_or((edge.key, false));
+		pending || misses.wants(&(key + 1..until))
 	}
 
 	/// Owe the [`Filter::arrived`] groups this cursor reads, for [`Self::pick_arrival`] to pick

@@ -4410,7 +4410,7 @@ async fn a_recovery_prefers_old_to_its_start_only_for_the_named_groups() {
 			"video",
 			track::Info::default(),
 		);
-		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0, std::time::Duration::MAX);
 		let waiter = kio::Waiter::noop();
 		let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
 			panic!("the publisher finished the recovery");
@@ -4419,6 +4419,104 @@ async fn a_recovery_prefers_old_to_its_start_only_for_the_named_groups() {
 			let expected = if key == 3 { StreamError::Old } else { fallback.clone() };
 			assert!(matches!(refused.get(&key).unwrap().error(), Error::Stream(err) if err == expected));
 		}
+	}
+}
+
+/// The first reader asks for the prefix and the second extends it into an adjacent fill.
+/// A single recovery must serve both, even when only one has a finite budget.
+#[kio::test]
+async fn a_shared_recovery_keeps_the_widest_budget_including_history() {
+	let version = Version::Lite07;
+	let waiter = kio::Waiter::noop();
+	let wide = Duration::from_secs(6);
+	let narrow = Some(Duration::from_secs(2));
+	for (max, shared) in [(narrow, false), (Some(wide), true), (narrow, true), (None, true)] {
+		let session = crate::lite::test_transport::ScriptedSession::new(encode_responses(
+			version,
+			[
+				lite::SubscribeResponse::Start(lite::SubscribeStart {
+					id: 0,
+					start: None,
+					largest: lite::Edge::Unknown,
+				}),
+				lite::SubscribeResponse::Old(lite::SubscribeOld {
+					groups: if shared { 0..1 } else { 0..4 },
+					max_age: Duration::from_secs(2),
+				}),
+			],
+		));
+		session.close(crate::lite::test_transport::Close::Fin);
+		let serve = serve_over(session.clone(), version);
+		let copy = track::Producer::new(Default::default(), "video", track::Info::default().with_max_age(None));
+		let requests = copy.requests();
+		for key in 0..5 {
+			copy.create_empty(group::Info { start: key }).unwrap().finish().unwrap();
+		}
+		for key in 0..4 {
+			copy.evict_expired_group(key);
+		}
+		let mut fills = fills::RangeFills::per_run();
+		let mut readers = Vec::new();
+		for (last, budget) in [(1, max), (3, narrow)].into_iter().skip(usize::from(!shared)) {
+			let mut reader = copy
+				.subscribe(
+					track::Subscription::default()
+						.with_ranges([track::Range::ALL.with_end(last)])
+						.with_max(budget),
+				)
+				.ordered();
+			assert!(reader.poll_next_group(&waiter).is_pending());
+			let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
+				panic!("expected a fill")
+			};
+			fills.push(fill);
+			readers.push(reader);
+		}
+		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+		let (subscribe, _) = sent_subscribe(&sent(&session.log, 0), version);
+		let at = Position::group(0);
+		let start = if max.is_some() {
+			lite::Anchor::Joined { at, max }
+		} else {
+			lite::Anchor::Absolute(at)
+		};
+		assert_eq!(subscribe.ranges[0].start, Some(start));
+		assert_eq!(
+			subscribe.ranges[0].end,
+			Some(lite::Anchor::Absolute(Position::group(4)))
+		);
+		// OLD for key 0 and START alone for key 1 cannot settle the shorter reader.
+		if !shared {
+			// The sole reader covers the verdict's entire range at the same budget.
+			let _ = readers[0].poll_next_group(&waiter);
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			assert!(sent(&session.log, 1).is_empty());
+		} else if max.is_some() {
+			fills.poll(&serve, &copy, None, true, &waiter).unwrap();
+			let (retry, _) = sent_subscribe(&sent(&session.log, 1), version);
+			assert_eq!(retry.ranges[0].start, Some(lite::Anchor::Absolute(at)));
+			assert_eq!(retry.ranges[0].end, subscribe.ranges[0].end);
+		}
+	}
+}
+
+#[kio::test]
+async fn a_legacy_recovery_uses_an_absolute_start_for_a_finite_max_age() {
+	for version in [Version::Lite05, Version::Lite06] {
+		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
+		let serve = serve_over(session.clone(), version);
+		let copy = track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"video",
+			track::Info::default().with_timescale(crate::Timescale::MILLI),
+		);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..5, 0, Duration::from_secs(1));
+		assert!(recovery.poll(&kio::Waiter::noop()).is_pending());
+		let (subscribe, _) = sent_subscribe(&sent(&session.log, 0), version);
+		assert_eq!(
+			subscribe.ranges[0].start,
+			Some(lite::Anchor::Absolute(Position::group(2)))
+		);
 	}
 }
 
@@ -4458,7 +4556,7 @@ async fn viewer_lag_excludes_recovery_and_fill_ranges_on_a_live_copy() {
 	write(&mut live, 1);
 	// A separate recovery can overlap demand and still supplies only history.
 	copy.set_fed(track::Fed::All);
-	let _recovery = fills::Recovery::new(&serve, &copy, 2..4, 0);
+	let _recovery = fills::Recovery::new(&serve, &copy, 2..4, 0, std::time::Duration::MAX);
 	write(serve.subscriber.subscribes.lock().values_mut().next().unwrap(), 2);
 	let mut report = crate::stats::Report::default();
 	registry.report(&mut report, kio::clock::now());
@@ -4485,7 +4583,7 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 		"video",
 		crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
 	);
-	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0, std::time::Duration::MAX);
 	let waiter = kio::Waiter::noop();
 	assert!(
 		recovery.poll(&waiter).is_pending(),
@@ -4551,7 +4649,7 @@ async fn a_recovery_refuses_the_start_an_evicted_span_named() {
 		"video",
 		crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
 	);
-	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0, std::time::Duration::MAX);
 	let waiter = kio::Waiter::noop();
 	assert!(
 		recovery.poll(&waiter).is_pending(),

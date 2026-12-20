@@ -7525,6 +7525,30 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 	}
 });
 
+test("recovery waits for a successor's first frame", () => {
+	manualTime(0);
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	const requests = producer.requests();
+	const reader = producer.subscribe(within(1));
+	try {
+		putGroup(producer, 3n, 3);
+		expect(drainGroups(reader)).toEqual([3n]);
+		const next = hooks.createEmpty(producer, 2n);
+		expect(drainGroups(reader)).toEqual([2n]);
+		putGroup(producer, 1n, 1);
+		expect(drainGroups(reader)).toEqual([]);
+		next.writeFrame(textFrame("x", Timestamp.fromMillis(2)));
+		next.finish();
+		expect(drainGroups(reader)).toEqual([]);
+		reader.update(within(10));
+		expect(drainGroups(reader)).toEqual([1n]);
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+	}
+});
+
 test("a lite-07 fill refusal below the old start waits for the widened feed", async () => {
 	const producer = receivedTrack({ timescale: Timescale.MILLI });
 	hooks.proveTrack(producer);

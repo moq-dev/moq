@@ -4,6 +4,7 @@ fn asking() -> Asking {
 	Asking {
 		priority: 0,
 		order: Order::Ascending,
+		max_age: std::time::Duration::MAX,
 	}
 }
 

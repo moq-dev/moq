@@ -169,6 +169,8 @@ impl Pending {
 pub(in crate::model) struct Asking {
 	pub priority: i8,
 	pub order: Order,
+	/// The widest live staleness budget covering this fill. `Duration::MAX` means history or unlimited.
+	pub max_age: Duration,
 }
 
 /// What a fill's joins ask with, counted so a join arriving, leaving, or changing its mind
@@ -176,12 +178,14 @@ pub(in crate::model) struct Asking {
 #[derive(Default)]
 struct Asks {
 	priorities: BTreeMap<i8, usize>,
+	max_ages: BTreeMap<Duration, usize>,
 	descending: usize,
 }
 
 impl Asks {
 	fn add(&mut self, asking: &Asking) {
 		demand::add(&mut self.priorities, asking.priority);
+		demand::add(&mut self.max_ages, asking.max_age);
 		if asking.order == Order::Descending {
 			self.descending += 1;
 		}
@@ -189,6 +193,7 @@ impl Asks {
 
 	fn remove(&mut self, asking: &Asking) {
 		demand::remove(&mut self.priorities, asking.priority);
+		demand::remove(&mut self.max_ages, asking.max_age);
 		if asking.order == Order::Descending {
 			self.descending -= 1;
 		}
@@ -206,6 +211,13 @@ impl Asks {
 			0 => Order::Ascending,
 			_ => Order::Descending,
 		}
+	}
+
+	#[cfg(feature = "async")]
+	fn max_age(&self) -> Duration {
+		self.max_ages
+			.last_key_value()
+			.map_or(Duration::MAX, |(max_age, _)| *max_age)
 	}
 }
 
@@ -1476,6 +1488,12 @@ impl FillGroups {
 	/// Which end to fill first now: [`Order::Descending`] is newest first.
 	pub fn order(&self) -> Order {
 		self.inner.asks.read().order()
+	}
+
+	/// The widest live max age covering this fill, or unlimited for history.
+	#[cfg(feature = "async")]
+	pub(crate) fn max_age(&self) -> Option<Duration> {
+		super::super::subscription::max_of(self.inner.asks.read().max_age())
 	}
 
 	/// Insert group `key` into the track's cache, handing it to the readers waiting on

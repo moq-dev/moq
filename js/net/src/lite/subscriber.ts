@@ -2577,8 +2577,8 @@ export class Subscriber {
 	// own per run, as the Rust serve loop's `range_fills` does.
 	async #runFills(broadcast: Path.Valid, consumed: Consumed, entry: SubscribeEntry): Promise<void> {
 		const requests = entry.track.requests();
-		const fills = new RangeFills(entry.track, this.version, (groups, priority) =>
-			this.#recover(broadcast, consumed, entry, groups, priority),
+		const fills = new RangeFills(entry.track, this.version, (groups, priority, maxAge) =>
+			this.#recover(broadcast, consumed, entry, groups, priority, maxAge),
 		);
 		entry.fills = fills;
 		const driving = this.#driveFills(entry, fills);
@@ -2635,7 +2635,7 @@ export class Subscriber {
 		entry.fillsChanged.update((revision) => revision + 1);
 	}
 
-	// Ask `asked` of `copy` on a SUBSCRIBE of their own with no max delay, as the Rust `Recovery`
+	// Ask `asked` of `copy` on a SUBSCRIBE of their own, as the Rust `Recovery`
 	// does: on lite-07 `copy`'s subscription dropped them as stale, or delivered them before and they
 	// were since evicted, so it never sends them again, and before lite-07 every run is asked this
 	// way. Its groups land in the copy as a subscription's do. It FINs once every group is accounted
@@ -2646,6 +2646,7 @@ export class Subscriber {
 		copy: SubscribeEntry,
 		asked: Run | { time: bigint; start: TimeProbe["start"] },
 		priority: number,
+		maxAge: number | null = null,
 	): TimeProbe["recovery"] {
 		const producer = copy.track;
 		const id = this.#subscribeNext++;
@@ -2669,7 +2670,10 @@ export class Subscriber {
 					"time" in asked
 						? probe(asked.time)
 						: {
-								start: { absolute: groups.start, frame: 0 },
+								start:
+									maxAge === null
+										? { absolute: groups.start, frame: 0 }
+										: { joined: { absolute: groups.start, frame: 0, max: maxAge } },
 								end: { absolute: groups.end, frame: 0 },
 							},
 					msg,
@@ -2812,6 +2816,7 @@ export class Subscriber {
 					giveUp,
 					unanswered,
 					() => fin,
+					maxAge !== null,
 				).finally(() => this.#endVerdicts(entry));
 				// FIN once every group is accounted for and read, as a subscriber does once its tail
 				// settles, and the publisher FINs in reply.
@@ -2935,6 +2940,7 @@ export class Subscriber {
 		giveUp: (start: bigint, end: bigint, refusal: Refusal) => void,
 		unanswered: (end: bigint) => Run[],
 		fin: () => boolean,
+		joined: boolean,
 	): Promise<void> {
 		let started = false;
 		let finished = false;
@@ -2947,7 +2953,13 @@ export class Subscriber {
 				if (fin() || finished) {
 					if (hasSkip(this.version) && groups.start < prefixEnd) {
 						for (const gap of unanswered(prefixEnd))
-							giveUp(gap.start, gap.end, passing(new NotFound(`group ${gap.start}`)));
+							giveUp(
+								gap.start,
+								gap.end,
+								joined
+									? stale(new StreamError(StreamCode.Old))
+									: passing(new NotFound(`group ${gap.start}`)),
+							);
 					}
 					return;
 				}
@@ -2969,8 +2981,8 @@ export class Subscriber {
 			} else if ("drop" in resp || "old" in resp) {
 				const { start, end } = "drop" in resp ? resp.drop : resp.old;
 				// Before lite-07 a drop only ever named staleness.
-				const stale = "old" in resp || !hasSkip(this.version);
-				const cause = stale ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
+				const expired = "old" in resp || !hasSkip(this.version);
+				const cause = expired ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
 				this.#dropped(entry, start, end, cause);
 				if ("old" in resp) {
 					const from = max(start, groups.start);
@@ -2978,7 +2990,11 @@ export class Subscriber {
 					if (from < to)
 						hooks.dropTrackGroups(entry.track, from, to, staleHole(resp.old.maxAge, entry.staleCap));
 				}
-				giveUp(hasSkip(this.version) ? start : max(start, prefixEnd), end, passing(cause));
+				giveUp(
+					hasSkip(this.version) ? start : max(start, prefixEnd),
+					end,
+					joined && "old" in resp ? stale(cause) : passing(cause),
+				);
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;

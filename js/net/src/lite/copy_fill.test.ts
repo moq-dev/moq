@@ -303,9 +303,14 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	},
 );
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
-	"copy fill: %s fills what the copy evicted from the publisher's archive",
-	async (alpn) => {
+for (const [alpn, finite] of [
+	[Lite.ALPN_05, false],
+	[Lite.ALPN_06, false],
+	[Lite.ALPN_07, false],
+	[Lite.ALPN_05, true],
+	[Lite.ALPN_06, true],
+] as const) {
+	test(`copy fill: ${alpn} fills what the copy evicted from the publisher's archive, finite max=${finite}`, async () => {
 		const clock = manual();
 		const peer = await peers(alpn);
 		try {
@@ -325,9 +330,14 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 			expect((await first.recvGroup())?.start).toBe(4n);
 			const before = peer.fetches();
 
-			// The same ranges, so nothing changes upstream: only a fill brings what the copy lost, one
-			// SUBSCRIBE for the run, its groups and its miss.
-			const again = peer.remote.track("video").subscribe(history);
+			// A finite reader sharing the history feed also recovers with a legacy absolute start.
+			const again = peer.remote
+				.track("video")
+				.subscribe(
+					finite
+						? withMax({ delay: { max: DEFAULT_EXPIRY.add(Duration.millis(20_000)) }, order: "ascending" })
+						: history,
+				);
 			const got = await take(again, 4);
 			expect(sorted(got)).toEqual([
 				[0n, "old 0"],
@@ -341,8 +351,8 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07])(
 		} finally {
 			peer.close();
 		}
-	},
-);
+	});
+}
 
 // A finished lite-07 copy asks upstream for a time start a reader waits on that the copy can't place,
 // on its own subscription while a different recovery is still out. Mirrors the Rust

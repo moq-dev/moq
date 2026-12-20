@@ -1530,6 +1530,7 @@ pub(super) fn queue(fills: &kio::Shared<FillState>, key: u64, request: &FetchOpt
 			priority: options.priority,
 			// One group either way, so it never turns a wider fill it joins newest first.
 			order: Order::Ascending,
+			max_age: std::time::Duration::MAX,
 		},
 	};
 	// The handler gate is atomic with a handler dropping (no fill stranded on a queue

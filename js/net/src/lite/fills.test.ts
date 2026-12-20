@@ -8,7 +8,7 @@ import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { useManualClock } from "../clock.test-util.ts";
 import { defined } from "../defined.test-util.ts";
 import { NotFound, StreamCode, StreamError } from "../error.ts";
-import { hooks, type Run } from "../internal.ts";
+import { hooks, type Run, staleHole } from "../internal.ts";
 import { GRACE, MAX_RUNS } from "../ledger.ts";
 import { withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
@@ -122,6 +122,58 @@ function recoveries() {
 	};
 	return { opened, recover };
 }
+
+test("a shared recovery keeps the widest budget including history", async () => {
+	using clock = manual();
+	for (const max of [Duration.millis(6000), Duration.millis(2000), null]) {
+		const broadcast = new BroadcastProducer();
+		const track = defined(broadcast.createTrack("video", { maxAge: null }));
+		hooks.createEmpty(track, 4n).finish();
+		const requests = track.requests();
+		const { opened, recover } = recoveries();
+		const ages: (number | null)[] = [];
+		const fills = new RangeFills(track, Version.DRAFT_07, (groups, priority, age) => {
+			ages.push(age);
+			return recover(groups, priority);
+		});
+		fills.finishFeed();
+		const readers = [];
+		for (const [end, budget] of [
+			[1n, max],
+			[3n, Duration.millis(2000)],
+		] as const) {
+			const reader = track.subscribe(withMax({ ranges: [{ end }], delay: { max: budget }, order: "ascending" }));
+			readers.push(reader);
+			void reader
+				.ordered()
+				.nextGroup()
+				.catch(() => undefined);
+			await clock.advance(Duration.ZERO);
+			fills.push(defined(await requests.requestedFill()));
+		}
+		fills.poll(new Tail(), true);
+		expect(ages).toEqual([max?.asMillis() ?? null]);
+		if (max !== null) {
+			// Only the early reader still needs the prefix after the other adopts OLD.
+			hooks.dropTrackGroups(track, 0n, 4n, staleHole(2000, 4n));
+			opened[0].refuse({ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) });
+			fills.poll(new Tail(), true);
+			expect(ages).toEqual([max.asMillis()]);
+			await clock.advance(Duration.ZERO);
+			fills.poll(new Tail(), true);
+			expect(ages).toEqual([max.asMillis(), null]);
+			expect(opened[1].groups).toEqual({ start: 0n, end: 2n });
+			opened[0].finish([{ start: 0n, end: 4n, refusal: stale(new StreamError(StreamCode.Old)) }]);
+			await clock.advance(Duration.ZERO);
+			fills.poll(new Tail(), true);
+			expect(opened).toHaveLength(2);
+		}
+		for (const reader of readers) reader.close();
+		fills.close();
+		requests.close();
+		broadcast.close();
+	}
+});
 
 test("range fills: a fill of more than one group joins the subscription's ranges", async () => {
 	const peer = await missing();
