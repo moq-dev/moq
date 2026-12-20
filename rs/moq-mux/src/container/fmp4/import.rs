@@ -1914,6 +1914,32 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			return Err(crate::Error::mp4(mp4_atom::Error::UnexpectedEof));
 		}
+		self.finish_tracks()
+	}
+
+	/// Finish at the last complete media while cooperatively stopping an import.
+	///
+	/// Complete groups are finished and every track ends cleanly. A group with a frame currently
+	/// streaming in `mdat` is aborted because a frame already opened on a live group stream cannot
+	/// be retracted, and any text cue still waiting for the next fragment's `tfdt` is discarded so
+	/// subtitle tracks finish cleanly. Unlike [`finish`](Self::finish), this intentionally accepts
+	/// an incomplete box or unread indexed samples.
+	pub fn finish_partial(mut self) -> Result<Finished<E>> {
+		self.input.check()?;
+		if let Some(Body::Media(mdat)) = &mut self.body {
+			mdat.abort(&mut self.tracks);
+		}
+		self.body = None;
+		self.buffer.clear();
+		self.moof = None;
+		self.moof_span = 0;
+		for track in self.text.values_mut() {
+			track.rejoin();
+		}
+		self.finish_tracks()
+	}
+
+	fn finish_tracks(mut self) -> Result<Finished<E>> {
 		self.buffer = BytesMut::new();
 		self.body = None;
 		self.deferred = Deferred::default();
@@ -2944,6 +2970,37 @@ mod tests {
 			assert_eq!(groups(&mut consumer), [(0, Some(2))], "passthrough: {passthrough}");
 			use futures::FutureExt;
 			assert!(matches!(consumer.recv_group().now_or_never(), Some(Err(_))));
+		}
+	}
+
+	#[test]
+	fn a_partial_finish_aborts_only_the_open_fragment_and_ends_the_track() {
+		const SIZE: usize = 64;
+		for passthrough in [false, true] {
+			let (mut import, id, _) = initialized(passthrough);
+			let mut consumer = replay(&import.tracks[&id].output);
+			import
+				.decode(&media_header(id, 0, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE]).unwrap();
+			import
+				.decode(&media_header(id, 4_410, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE]).unwrap();
+			import
+				.decode(&media_header(id, 5_512, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE / 2]).unwrap();
+			let _finished = import.finish_partial().unwrap();
+			use futures::FutureExt;
+			loop {
+				match consumer.recv_group().now_or_never() {
+					Some(Ok(Some(group))) => assert!(group.end().is_some()),
+					Some(Ok(None)) => break,
+					Some(Err(err)) => panic!("partial finish left an unfinished group: {err:?}"),
+					None => break,
+				}
+			}
 		}
 	}
 

@@ -1934,10 +1934,30 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		Ok(Finished { import: self })
 	}
 
+	/// Finish at the last complete media while cooperatively stopping an import.
+	///
+	/// Complete access units and frames stay published and every track ends cleanly. Unfinished
+	/// PES packets, partial headers, unclosed video access units, unconfirmed audio tails, and
+	/// input held while judging a source step are discarded instead of flushed as final frames.
+	pub fn finish_partial(mut self) -> Result<Finished<E>> {
+		self.finish_partial_in_place()?;
+		Ok(Finished { import: self })
+	}
+
 	/// [`finish`](Self::finish) for an owner that keeps the importer, as
 	/// [`Programs`](super::Programs) keeps each program's. A finish that fails returns the cause to
 	/// every later call; one that succeeded does nothing when called again.
 	pub(super) fn finish_in_place(&mut self) -> Result<()> {
+		self.complete_in_place(false)
+	}
+
+	/// [`finish_partial`](Self::finish_partial) for an owner that keeps the importer, as
+	/// [`Programs`](super::Programs) keeps each program's.
+	pub(super) fn finish_partial_in_place(&mut self) -> Result<()> {
+		self.complete_in_place(true)
+	}
+
+	fn complete_in_place(&mut self, partial: bool) -> Result<()> {
 		match &self.input {
 			crate::container::Input::Open => {}
 			crate::container::Input::Finished => return Ok(()),
@@ -1945,12 +1965,34 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				return Err(err.clone().into());
 			}
 		}
-		let result = self.end();
+		let result = if partial { self.end_partial() } else { self.end() };
 		match &result {
 			Ok(()) => self.input = crate::container::Input::Finished,
 			Err(err) => self.fail(err.clone().into()),
 		}
 		result
+	}
+
+	/// Discard unfinished input and finish every track at the last complete unit.
+	fn end_partial(&mut self) -> Result<()> {
+		self.demux.finish();
+		self.headers.clear();
+		self.pending.clear();
+		self.partial.clear();
+		for stream in self.streams.values_mut() {
+			stream.end();
+		}
+		self.settle_placement()?;
+		self.initial_reservation = None;
+		for stream in self.streams.values_mut() {
+			stream.finish_partial()?;
+		}
+		for section in self.sections.values_mut() {
+			section.held.clear();
+			section.finish()?;
+		}
+		self.si.finish(self.last_pts.unwrap_or(Timestamp::ZERO))?;
+		Ok(())
 	}
 
 	/// Flush the input and finish every track, stopping at the first failure.
@@ -3548,6 +3590,43 @@ impl<E: crate::catalog::hang::CatalogExt> Stream<E> {
 		Ok(0)
 	}
 
+	/// Finish the track at the last complete unit, discarding any unclosed tail.
+	fn finish_partial(&mut self) -> Result<()> {
+		match self {
+			Stream::Aac(stream) => stream.finish_partial()?,
+			Stream::Legacy(stream) => stream.finish_partial()?,
+			Stream::H264 {
+				split,
+				assembly,
+				import,
+				captions,
+			} => {
+				*split = Default::default();
+				assembly.finish();
+				captions.end();
+				import.finish_in_place()?;
+			}
+			Stream::H265 {
+				split,
+				assembly,
+				import,
+				captions,
+			} => {
+				*split = Default::default();
+				assembly.finish();
+				captions.end();
+				import.finish_in_place()?;
+			}
+			Stream::Opus(stream) => stream.finish()?,
+			Stream::PesPacket(stream) => {
+				stream.held.clear();
+				stream.finish()?;
+			}
+			Stream::Clock | Stream::Ignored => {}
+		}
+		Ok(())
+	}
+
 	/// Whether the stream's PTS keeps a cadence `PTS_error` grades. Verbatim streams with none
 	/// (SCTE-35, DVB subtitles) are left ungraded rather than watched against an invented one.
 	fn cadenced(&self) -> bool {
@@ -4626,6 +4705,21 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 			import.finish_in_place()?;
 		}
 		Ok(drained)
+	}
+
+	/// Finish the track without draining any unconfirmed tail bytes.
+	fn finish_partial(&mut self) -> Result<()> {
+		self.tail.clear();
+		self.tail_pts = None;
+		self.tail_pes = PesStarts::default();
+		if self.import.is_none() {
+			self.reserved.take();
+		}
+		self.close_group()?;
+		if let Some(import) = &mut self.import {
+			import.finish_in_place()?;
+		}
+		Ok(())
 	}
 }
 

@@ -20,7 +20,8 @@ async fn ignored_events_trace_only_the_kind() {
 	};
 	let origin = moq_tokio::origin::spawn();
 	let mut publisher = Publisher::new(&origin, "trace", Default::default()).unwrap();
-	client.pull_results([command()], &mut publisher).await.unwrap();
+	let stop = moq_mux::Stop::default();
+	client.pull_results([command()], &mut publisher, &stop).await.unwrap();
 
 	let video = ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived {
 		timestamp: RtmpTimestamp::new(0),

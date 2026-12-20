@@ -5314,3 +5314,37 @@ async fn av1_a_truncated_keyframe_lead_closes_the_group_before_it() {
 	let frames = av1_published(reader).await;
 	assert_eq!(frames, [(true, keyed.into()), (false, delta.into())]);
 }
+
+/// A cooperative stop between subtitle fragments discards a durationless TTML cue still waiting
+/// for the next fragment's `tfdt`, finishing the track cleanly with already-published cues intact.
+#[tokio::test(start_paused = true)]
+async fn partial_finish_discards_held_ttml_cue_and_ends_text_track_cleanly() {
+	let doc = || TTML.as_bytes().to_vec();
+	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
+	// Fragment 1 holds a durationless cue; fragment 2 ends cue 1 at 101_500 and holds cue 2.
+	input.extend(webvtt_fragment(100_000, &[doc()], 0));
+	input.extend(webvtt_fragment(101_500, &[doc()], 0));
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let finished = importer.finish_partial().unwrap();
+	assert!(
+		finished.failed().is_empty(),
+		"partial finish must not fail text tracks: {:?}",
+		finished.failed()
+	);
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.text.renditions.keys().next().unwrap();
+	let track = consumer.track(name).unwrap().subscribe(replay()).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut frames = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		frames.push(frame.timestamp.as_millis().unwrap());
+	}
+	assert_eq!(frames, [100_000]);
+}

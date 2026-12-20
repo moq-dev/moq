@@ -1007,3 +1007,89 @@ fn import_reports_every_elementary_stream() {
 		}
 	}
 }
+
+/// Stopping mid-stream while an unbounded video PES holds a cut trailing access unit must not
+/// flush that partial frame into a cleanly finished track.
+#[tokio::test(start_paused = true)]
+async fn partial_finish_drops_cut_unbounded_video_pes() {
+	let data = include_bytes!("test_data/scte35/bbb5s.ts");
+	// Find a prefix that ends inside a multi-packet video PES after at least one complete video
+	// frame has already been emitted (so `finish()` flushes an extra cut frame while
+	// `finish_partial()` drops it).
+	async fn read_video_frames(input: &[u8], partial: bool) -> Vec<bytes::Bytes> {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+		let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+		import.decode_at(input, None).unwrap();
+		let _finished = if partial {
+			import.finish_partial().unwrap()
+		} else {
+			import.finish().unwrap()
+		};
+		let snapshot = catalog.snapshot();
+		let name = snapshot.video.renditions.keys().next().unwrap().clone();
+		let track = consumer
+			.track(&name)
+			.unwrap()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(RECORDING_MAX_AGE),
+						max: Some(RECORDING_MAX_AGE),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+		let mut frames = Vec::new();
+		while let Some(frame) = reader.read_frame().await.unwrap() {
+			frames.push(frame.payload);
+		}
+		frames
+	}
+
+	let full = read_video_frames(data, false).await;
+	assert!(full.len() >= 3, "fixture must contain multiple video frames");
+
+	// Pick a packet boundary mid-stream after the initial keyframe where the trailing video PES is
+	// cut mid-frame (so `finish()` flushes a truncated frame that differs from the full decode).
+	let cut = (30..data.len() / 188)
+		.map(|pkts| pkts * 188)
+		.find(|&end| {
+			let pkt = &data[end - 188..end];
+			let pid = u16::from_be_bytes([pkt[1] & 0x1f, pkt[2]]);
+			let pusi = pkt[1] & 0x40 != 0;
+			let next = &data[end..end + 188];
+			let next_pid = u16::from_be_bytes([next[1] & 0x1f, next[2]]);
+			let next_pusi = next[1] & 0x40 != 0;
+			pid == 0x100 && pusi && next_pid == 0x100 && !next_pusi
+		})
+		.expect("bbb5s.ts must contain a multi-packet video PES after the first keyframe");
+
+	let prefix = &data[..cut];
+	let flushed = read_video_frames(prefix, false).await;
+	let partial = read_video_frames(prefix, true).await;
+	assert!(
+		!partial.is_empty(),
+		"partial finish must preserve already-completed video frames"
+	);
+	assert!(
+		flushed.len() > partial.len(),
+		"EOF finish flushes the cut trailing AU ({} vs {})",
+		flushed.len(),
+		partial.len()
+	);
+	assert_eq!(
+		partial,
+		full[..partial.len()],
+		"partial finish must emit only intact frames matching the full decode"
+	);
+	assert_ne!(
+		flushed[partial.len()],
+		full[partial.len()],
+		"the flushed trailing frame was cut mid-PES"
+	);
+}

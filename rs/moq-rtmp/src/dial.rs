@@ -505,7 +505,8 @@ impl<S: Stream> Client<S> {
 	/// A remote that completes the play (`NetStream.Play.Complete` or `NetStream.Play.Stop`, at a
 	/// non-error level) ends cleanly: the finished broadcast stays up for the ingest's
 	/// [linger](moq_mux::Ingest::linger), and the future resolves after that. Dropping the
-	/// future ends the linger early. A connection that drops first closes the broadcast at once.
+	/// future ends the linger early. A connection that drops first, or the ingest's
+	/// [stop](moq_mux::Ingest::stop), finishes the broadcast and closes it at once.
 	pub async fn pull(mut self, pull: Pull<'_>) -> Result<()> {
 		let Pull {
 			stream_key,
@@ -519,7 +520,11 @@ impl<S: Stream> Client<S> {
 			.map_err(|e| crate::Error::Session(format!("rtmp request play: {e:?}")))?;
 		self.work.push_back(request);
 		self.metadata = crate::metadata::Dropped::new(path.as_str());
-		self.await_event(Direction::Play).await?;
+		tokio::select! {
+			biased;
+			() = ingest.stop.stopped() => return Ok(()),
+			result = self.await_event(Direction::Play) => result?,
+		}
 
 		let mut publisher = Publisher::new(origin, path.as_str(), ingest.catalog())?;
 
@@ -527,7 +532,7 @@ impl<S: Stream> Client<S> {
 		// app and broadcast path stand in for it.
 		tracing::info!(app = %self.app, %path, identity = %publisher.route.identity(), "rtmp play accepted by remote");
 
-		let result = self.pull_media(&mut publisher).await;
+		let result = self.pull_media(&mut publisher, &ingest.stop).await;
 		match result {
 			// A clean end: serve the finished broadcast for the linger, so a subscriber that
 			// arrives after the end still gets the tail. The remote is done, so hang up first.
@@ -537,12 +542,16 @@ impl<S: Stream> Client<S> {
 				match publisher.finish(linger) {
 					Ok(publisher) => {
 						tracing::info!(%path, ?linger, "rtmp play completed, serving the finished broadcast");
-						publisher.wait().await;
+						tokio::select! {
+							() = publisher.wait() => {}
+							() = ingest.stop.stopped() => {}
+						}
 					}
 					Err(err) => tracing::debug!(%err, "error finishing RTMP pull"),
 				}
 			}
-			// The connection dropped without completing the play: flush, then close at once.
+			// The connection dropped without completing the play, or the ingest stopped: flush,
+			// then close at once.
 			Ok(false) => {
 				if let Err(err) = publisher.close() {
 					tracing::debug!(%err, "error closing RTMP pull");
@@ -556,21 +565,22 @@ impl<S: Stream> Client<S> {
 	}
 
 	/// Read FLV tags from the remote and feed them to `publisher` until the remote
-	/// completes the play (`true`) or the connection closes (`false`).
+	/// completes the play (`true`), or the connection closes or `stop` fires (`false`).
 	///
 	/// Split out from [`Self::pull`] so a read/demux error propagates to the caller, which
 	/// drops the publisher unfinished rather than finishing it.
-	async fn pull_media(&mut self, publisher: &mut Publisher) -> anyhow::Result<bool> {
+	async fn pull_media(&mut self, publisher: &mut Publisher, stop: &moq_mux::Stop) -> anyhow::Result<bool> {
 		let mut buffer = [0u8; READ_BUFFER];
 
 		// Drain anything queued alongside the play-accepted event (the server can bundle
 		// the first media messages in the same read), then keep reading.
 		let queued = std::mem::take(&mut self.work);
-		if self.pull_results(queued, publisher).await? {
+		if self.pull_results(queued, publisher, stop).await? {
 			return Ok(true);
 		}
 		loop {
 			let n = tokio::select! {
+				() = stop.stopped() => return Ok(false),
 				result = self.stream.read(&mut buffer) => result?,
 				_ = kio::clock::sleep_until(publisher.media_deadline) => anyhow::bail!("remote sent no RTMP media before timeout"),
 			};
@@ -581,7 +591,7 @@ impl<S: Stream> Client<S> {
 				.session
 				.handle_input(&buffer[..n])
 				.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
-			if self.pull_results(results, publisher).await? {
+			if self.pull_results(results, publisher, stop).await? {
 				return Ok(true);
 			}
 		}
@@ -594,15 +604,18 @@ impl<S: Stream> Client<S> {
 		&mut self,
 		results: impl IntoIterator<Item = ClientSessionResult>,
 		publisher: &mut Publisher,
+		stop: &moq_mux::Stop,
 	) -> Result<bool> {
 		for result in results {
 			match result {
 				ClientSessionResult::OutboundResponse(packet) => {
-					kio::clock::timeout_at(publisher.media_deadline, self.stream.write_all(&packet.bytes))
-						.await
-						.map_err(|_| {
-							crate::Error::Session("remote blocked RTMP control output before the media deadline".into())
-						})??;
+					tokio::select! {
+						() = stop.stopped() => return Ok(false),
+						result = kio::clock::timeout_at(publisher.media_deadline, self.stream.write_all(&packet.bytes)) => {
+							result
+								.map_err(|_| crate::Error::Session("remote blocked RTMP control output before the media deadline".into()))??;
+						}
+					}
 				}
 				ClientSessionResult::RaisedEvent(event) => match event {
 					// A timestamp restart ends this publisher; isolated malformed tags are skipped.
@@ -1131,7 +1144,8 @@ mod tests {
 				client.work.push_back(ClientSessionResult::OutboundResponse(packet));
 			}
 			let start = kio::clock::Instant::now();
-			let mut pull = Box::pin(client.pull_media(&mut publisher));
+			let stop = moq_mux::Stop::default();
+			let mut pull = Box::pin(client.pull_media(&mut publisher, &stop));
 			assert!(futures::poll!(pull.as_mut()).is_pending());
 			tokio::time::advance(crate::server::PUBLISH_IDLE_TIMEOUT).await;
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
@@ -1140,6 +1154,56 @@ mod tests {
 			drop(publisher);
 		}
 	}
+	/// A stop ends a pull's media as a closed connection does, which finishes and closes the
+	/// broadcast at once rather than lingering.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_ends_the_pull_at_once() {
+		let (stream, _peer) = tokio::io::duplex(1024);
+		let mut client = Client {
+			capabilities: Capabilities::default(),
+			stream,
+			session: ClientSession::new(ClientSessionConfig::new()),
+			work: VecDeque::new(),
+			app: "live".into(),
+			metadata: Default::default(),
+		};
+		let origin = moq_tokio::origin::spawn();
+		let mut publisher = Publisher::new(&origin, "stopped", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
+		let mut pull = Box::pin(client.pull_media(&mut publisher, &stop));
+		assert!(futures::poll!(pull.as_mut()).is_pending());
+		stop.stop();
+		assert!(matches!(
+			futures::poll!(pull.as_mut()),
+			std::task::Poll::Ready(Ok(false))
+		));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_interrupts_a_blocked_pull_control_write() {
+		let (stream, _peer) = tokio::io::duplex(1);
+		let mut session = ClientSession::new(ClientSessionConfig::new());
+		let (packet, _) = session.send_ping_request().unwrap();
+		let mut client = Client {
+			capabilities: Capabilities::default(),
+			stream,
+			session,
+			work: VecDeque::from([ClientSessionResult::OutboundResponse(packet)]),
+			app: "live".into(),
+			metadata: Default::default(),
+		};
+		let origin = moq_tokio::origin::spawn();
+		let mut publisher = Publisher::new(&origin, "blocked", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
+		let mut pull = Box::pin(client.pull_media(&mut publisher, &stop));
+		assert!(futures::poll!(pull.as_mut()).is_pending());
+		stop.stop();
+		assert!(matches!(
+			futures::poll!(pull.as_mut()),
+			std::task::Poll::Ready(Ok(false))
+		));
+	}
+
 	#[tokio::test(start_paused = true)]
 	#[tracing_test::traced_test]
 	async fn pull_metadata_drops_warn_once() {
@@ -1166,9 +1230,10 @@ mod tests {
 		};
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
 		client.await_event(Direction::Play).await.unwrap();
 		let queued = std::mem::take(&mut client.work);
-		client.pull_results(queued, &mut publisher).await.unwrap();
+		client.pull_results(queued, &mut publisher, &stop).await.unwrap();
 		assert_eq!(client.metadata.count, 2);
 		drop(publisher.finish(Duration::ZERO).unwrap());
 		drop(client);
@@ -1206,11 +1271,12 @@ mod tests {
 			};
 			let origin = moq_tokio::origin::spawn();
 			let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+			let stop_signal = moq_mux::Stop::default();
 			let stop = ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode {
 				code: "NetStream.Play.Stop".into(),
 				error,
 			});
-			let result = client.pull_results([stop], &mut publisher).await;
+			let result = client.pull_results([stop], &mut publisher, &stop_signal).await;
 			assert_eq!(result.ok(), clean.then_some(true));
 			drop(publisher);
 		}
@@ -1231,8 +1297,9 @@ mod tests {
 		};
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "status", Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
 		let finished = ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackFinished);
-		let result = client.pull_results([finished], &mut publisher).await;
+		let result = client.pull_results([finished], &mut publisher, &stop).await;
 		assert_eq!(result.ok(), Some(true));
 		drop(publisher);
 	}

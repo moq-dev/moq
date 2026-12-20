@@ -744,6 +744,7 @@ impl<S: Stream> Publish<S> {
 			forward.as_mut(),
 			&early,
 			self.peer,
+			&ingest.stop,
 		)
 		.await;
 
@@ -758,7 +759,7 @@ impl<S: Stream> Publish<S> {
 					Ok(linger) => linger,
 					Err(err) => {
 						if let Some(forward) = forward {
-							unpublish(forward, peer).await;
+							unpublish(forward, peer, &ingest.stop).await;
 						}
 						return Err(err);
 					}
@@ -767,10 +768,23 @@ impl<S: Stream> Publish<S> {
 				// The local broadcast finishes first, so a slow remote cannot delay its end.
 				let remote = async {
 					if let Some(forward) = forward {
-						unpublish(forward, peer).await;
+						unpublish(forward, peer, &ingest.stop).await;
 					}
 				};
-				tokio::join!(linger.wait(), remote);
+				let linger = async {
+					tokio::select! {
+						() = linger.wait() => {}
+						() = ingest.stop.stopped() => {}
+					}
+				};
+				tokio::join!(linger, remote);
+			}
+			// Stopped locally: end the content where it got to, without the linger.
+			Ok(End::Stopped) => {
+				drop(self.stream);
+				tracing::info!(%peer, %path, "rtmp publish stopped");
+				let closed = publisher.close();
+				closed?;
 			}
 			// The connection dropped without unpublishing: flush, then close at once. Dropping
 			// the forward drops the remote's connection the same way.
@@ -1727,10 +1741,16 @@ enum End {
 	Unpublished,
 	/// The connection closed without unpublishing first.
 	Disconnected,
+	/// The ingest's [`Stop`](moq_mux::Stop) fired.
+	Stopped,
 }
 
 /// Pump RTMP media into the publisher, and every message to the forward if any, until
-/// the client disconnects or finishes.
+/// the client disconnects or finishes, or `stop` fires.
+#[expect(
+	clippy::too_many_arguments,
+	reason = "each borrow is a separate part of the connection"
+)]
 async fn pump<S: Stream, R: Stream>(
 	stream: &mut S,
 	session: &mut ServerSession,
@@ -1739,6 +1759,7 @@ async fn pump<S: Stream, R: Stream>(
 	mut forward: Option<&mut Forward<R>>,
 	early: &[u8],
 	peer: SocketAddr,
+	stop: &moq_mux::Stop,
 ) -> anyhow::Result<End> {
 	// What the client sent before its publish was accepted, handled as if read just now.
 	if !early.is_empty() {
@@ -1757,9 +1778,13 @@ async fn pump<S: Stream, R: Stream>(
 			// past it by not reading.
 			let relayed = match result {
 				ServerSessionResult::OutboundResponse(packet) => {
-					kio::clock::timeout_at(media_deadline, stream.write_all(&packet.bytes))
-						.await
-						.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+					tokio::select! {
+						() = stop.stopped() => return Ok(End::Stopped),
+						result = kio::clock::timeout_at(media_deadline, stream.write_all(&packet.bytes)) => {
+							result
+								.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+						}
+					}
 					replied = true;
 					None
 				}
@@ -1803,22 +1828,34 @@ async fn pump<S: Stream, R: Stream>(
 				}
 			};
 			if let (Some(forward), Some(message)) = (forward.as_deref_mut(), relayed) {
-				kio::clock::timeout_at(media_deadline, forward.send(&message))
-					.await
-					.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+				tokio::select! {
+					() = stop.stopped() => return Ok(End::Stopped),
+					result = kio::clock::timeout_at(media_deadline, forward.send(&message)) => {
+						result
+							.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+					}
+				}
 			}
 		}
 		// A buffering transport such as TLS can hold a reply the client waits on until flushed.
 		if replied {
-			kio::clock::timeout_at(media_deadline, stream.flush())
-				.await
-				.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+			tokio::select! {
+				() = stop.stopped() => return Ok(End::Stopped),
+				result = kio::clock::timeout_at(media_deadline, stream.flush()) => {
+					result
+						.map_err(|_| anyhow::anyhow!("peer blocked RTMP control output before the media deadline"))??;
+				}
+			}
 		}
 		// One flush per batch, so a TLS forward coalesces the batch's messages.
 		if let Some(forward) = forward.as_deref_mut() {
-			kio::clock::timeout_at(media_deadline, forward.flush())
-				.await
-				.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+			tokio::select! {
+				() = stop.stopped() => return Ok(End::Stopped),
+				result = kio::clock::timeout_at(media_deadline, forward.flush()) => {
+					result
+						.map_err(|_| anyhow::anyhow!("remote blocked the RTMP forward before the media deadline"))??;
+				}
+			}
 		}
 		if finished {
 			tracing::debug!(%peer, "rtmp publish unpublished");
@@ -1828,6 +1865,7 @@ async fn pump<S: Stream, R: Stream>(
 		// Only the reads race, since they are cancel-safe; a write cut short would corrupt
 		// its peer's chunk stream.
 		let n = tokio::select! {
+			() = stop.stopped() => return Ok(End::Stopped),
 			res = stream.read(&mut buffer) => Some(res?),
 			res = remote_read(forward.as_deref_mut()) => {
 				res?;
@@ -1852,8 +1890,15 @@ async fn pump<S: Stream, R: Stream>(
 
 /// Unpublish at the remote after the client did, so its ingest ends cleanly too. Best
 /// effort: the client ended whatever the remote makes of it.
-async fn unpublish<R: Stream>(forward: Forward<R>, peer: SocketAddr) {
-	match kio::clock::timeout(HANDSHAKE_TIMEOUT, forward.finish()).await {
+async fn unpublish<R: Stream>(forward: Forward<R>, peer: SocketAddr, stop: &moq_mux::Stop) {
+	match kio::clock::timeout(HANDSHAKE_TIMEOUT, async {
+		tokio::select! {
+			() = stop.stopped() => Ok(()),
+			result = forward.finish() => result,
+		}
+	})
+	.await
+	{
 		Ok(Ok(())) => {}
 		Ok(Err(err)) => tracing::debug!(%peer, %err, "failed to unpublish the RTMP forward"),
 		Err(_) => tracing::debug!(%peer, "timed out unpublishing the RTMP forward"),
@@ -2191,13 +2236,45 @@ mod tests {
 				&mut publisher,
 				None::<&mut Forward<Conn>>,
 				&[],
-				"127.0.0.1:1935".parse().unwrap()
+				"127.0.0.1:1935".parse().unwrap(),
+				&moq_mux::Stop::default(),
 			)
 			.await
 			.is_err()
 		);
 		assert_eq!(start.elapsed(), PUBLISH_IDLE_TIMEOUT);
 		drop(publisher);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_interrupts_a_blocked_publish_control_write() {
+		let (stream, _peer) = tokio::io::duplex(1);
+		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
+		let (packet, _) = session.send_ping_request().unwrap();
+		let work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
+		let origin = moq_tokio::origin::spawn();
+		let publisher = Publisher::new(&origin, "stop", Default::default(), Default::default()).unwrap();
+		let stop = moq_mux::Stop::default();
+		let signal = stop.clone();
+		let task = tokio::spawn(async move {
+			let mut stream = stream;
+			let mut publisher = publisher;
+			let mut work = work;
+			pump(
+				&mut stream,
+				&mut session,
+				&mut work,
+				&mut publisher,
+				None::<&mut Forward<Conn>>,
+				&[],
+				"127.0.0.1:1935".parse().unwrap(),
+				&stop,
+			)
+			.await
+		});
+		tokio::task::yield_now().await;
+		signal.stop();
+		assert_eq!(task.await.unwrap().unwrap(), End::Stopped);
 	}
 
 	/// A viewer waiting for its broadcast that floods input owing replies, without reading
@@ -2322,6 +2399,7 @@ mod tests {
 			None::<&mut Forward<Conn>>,
 			&[],
 			"127.0.0.1:1935".parse().unwrap(),
+			&moq_mux::Stop::default(),
 		)
 		.await;
 		drop(publisher);
@@ -2357,6 +2435,7 @@ mod tests {
 			None::<&mut Forward<Conn>>,
 			&[],
 			"127.0.0.1:1935".parse().unwrap(),
+			&moq_mux::Stop::default(),
 		)
 		.await
 		.unwrap();
@@ -2682,6 +2761,67 @@ mod tests {
 			assert_eq!(start.elapsed(), linger);
 			assert!(broadcast.is_closed());
 		}
+	}
+
+	/// A fired stop ends a live publish cleanly without the linger: the media and catalog
+	/// finish where they got to, and the broadcast closes at once.
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_finishes_the_publish_without_lingering() {
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let mut ingest = moq_mux::Ingest::default();
+		ingest.linger = Duration::from_secs(3600);
+		let stop = ingest.stop.clone();
+		let accept = tokio::spawn(async move {
+			let peer = "127.0.0.1:1935".parse().unwrap();
+			let Some(Request::Publish(publish)) = Request::handshake(server, peer).await.unwrap() else {
+				panic!("expected a publish request");
+			};
+			let broadcast = moq_net::Path::from_static("live/cam0");
+			publish
+				.accept(Import {
+					publisher: &origin,
+					broadcast,
+					ingest,
+				})
+				.await
+		});
+		let publishing = tokio::spawn(publish_one_keyframe(client, Leave::Stay));
+
+		let broadcast = consumer
+			.follow("live/cam0", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalogs = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang)
+			.await
+			.unwrap();
+		let name = loop {
+			let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
+			if let Some(name) = catalog.video.renditions.keys().next() {
+				break name.clone();
+			}
+		};
+		let mut media = broadcast.track(&name).unwrap().subscribe(None).await.unwrap();
+		let mut listing = broadcast
+			.track(hang::Catalog::DEFAULT_NAME)
+			.unwrap()
+			.subscribe(None)
+			.await
+			.unwrap();
+		assert!(media.recv_group().await.unwrap().is_some(), "the keyframe is published");
+
+		let start = kio::clock::now();
+		stop.stop();
+		accept.await.unwrap().unwrap();
+		assert_eq!(start.elapsed(), Duration::ZERO, "the stop waited through the linger");
+		for track in [&mut media, &mut listing] {
+			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+		publishing.await.unwrap();
 	}
 
 	/// A hangup ends the catalog too, so a reader sees the publisher go rather than a

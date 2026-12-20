@@ -214,8 +214,9 @@ mod clock {
 					..Capture::default()
 				};
 				let state = starting();
+				let finish = moq_mux::Stop::default();
 				tokio::select! {
-					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state) => res?,
+					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state, &finish) => res?,
 					_ = stopped => {}
 				}
 				producer.finish().await.map(drop)
@@ -1068,6 +1069,55 @@ mod publish {
 		.await
 	}
 
+	/// Finishing a live capture ends its track cleanly after what it already encoded, and
+	/// repeating the request changes nothing.
+	#[tokio::test(start_paused = true)]
+	async fn a_finished_capture_ends_its_track_cleanly() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				..Capture::default()
+			};
+			let (camera, stream) = camera();
+			let (publication, driver) = publish_capture(broadcast.clone(), catalog, options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([stream])));
+
+			let name = rendition_name(&consumer).await;
+			let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+			camera.push_native(surface(), us(0));
+			assert!(subscriber.recv_group().await.unwrap().is_some());
+
+			publication.finish();
+			publication.finish();
+			run.await.unwrap().unwrap();
+			while subscriber.recv_group().await.expect("finished cleanly").is_some() {}
+		})
+		.await
+	}
+
+	/// Finishing a capture whose camera never opens ends it at once rather than waiting on
+	/// the open.
+	#[tokio::test(start_paused = true)]
+	async fn finishing_a_stalled_open_ends_the_capture() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				..Capture::default()
+			};
+			let (publication, driver) = publish_capture(broadcast, catalog, options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([])));
+			tokio::task::yield_now().await;
+			publication.finish();
+			run.await.unwrap().unwrap();
+		})
+		.await
+	}
+
 	/// On demand, the probe's camera closes at once, and only a viewer opens it again.
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_a_viewer() {
@@ -1122,6 +1172,40 @@ mod publish {
 			}
 			assert!(matches!(last.as_ref().map(State::status), Some(Status::Cancelled)));
 			assert!(publication.is_finished());
+		})
+		.await
+	}
+
+	/// Finishing an on-demand capture while it is live ends directly, without returning to waiting.
+	#[tokio::test(start_paused = true)]
+	async fn finishing_an_on_demand_capture_ends_without_waiting() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				..Capture::default()
+			};
+			let (probed, probe) = camera();
+			let (camera, stream) = camera();
+			let source = Streams::new([probe, stream]);
+			let (mut publication, driver) = publish_capture(broadcast, catalog, options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+
+			let name = rendition_name(&consumer).await;
+			until(|| probed.released()).await;
+			let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+			camera.push_native(surface(), us(0));
+			subscriber.recv_group().await.unwrap().expect("a group");
+			status(&mut publication, |status| matches!(status, Status::Live)).await;
+
+			publication.finish();
+			assert!(run.await.unwrap().is_ok());
+			let ended = publication.changed().await.expect("ended state");
+			assert!(matches!(ended.status(), Status::Ended));
+			assert!(publication.changed().await.is_none());
 		})
 		.await
 	}
@@ -1228,12 +1312,14 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			&finish
 		));
 		let mut micros = 0;
 
@@ -1615,12 +1701,14 @@ mod publish {
 		let mut source = Streams::new([stream]);
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			&mut producers,
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			&finish
 		));
 		let mut micros = 0;
 		let mut accepted = Vec::new();
@@ -1684,12 +1772,14 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let mut run = std::pin::pin!(capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
-			&state
+			&state,
+			&finish
 		));
 
 		// The probe holds its first frame back, so this one reaches the codec but not the track.
@@ -1745,12 +1835,14 @@ mod publish {
 		};
 		let mut capturing = catalog.clone();
 		let state = starting();
+		let finish = moq_mux::Stop::default();
 		let run = capture_loop(
 			std::slice::from_mut(&mut producer),
 			&mut source,
 			&options,
 			&mut capturing,
 			&state,
+			&finish,
 		);
 
 		// Held back by one, the only frame reaches the track through the drain alone.

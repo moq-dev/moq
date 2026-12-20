@@ -728,9 +728,22 @@ impl<E: CatalogExt> Import<E> {
 	/// Input that ends before the `moov`, inside it or a `moof`, or before a sample they list is
 	/// refused. On truncation or a refused [`decode`](Self::decode), this returns the error
 	/// and drops the tracks unfinished so readers can distinguish an incomplete file.
-	pub fn finish(mut self) -> Result<Finished<E>> {
+	pub fn finish(self) -> Result<Finished<E>> {
 		self.input.check()?;
 		self.complete()?;
+		self.finish_tracks()
+	}
+
+	/// Finish at the last decoded sample while cooperatively stopping an import.
+	///
+	/// This skips full-file validation, so unread indexed samples and an incomplete box are
+	/// accepted. Every track already declared by the `moov` ends cleanly, and no group is aborted.
+	pub fn finish_partial(self) -> Result<Finished<E>> {
+		self.input.check()?;
+		self.finish_tracks()
+	}
+
+	fn finish_tracks(mut self) -> Result<Finished<E>> {
 		self.initial_reservation = None;
 		for track in self.file.tracks.iter_mut().flatten() {
 			track.media.end()?;
@@ -1279,6 +1292,30 @@ mod tests {
 
 		let (import, ..) = self::import();
 		assert!(matches!(import.finish(), Err(crate::Error::Cmaf(Error::NoMoov))));
+	}
+
+	/// A cooperative stop keeps the samples decoded from a fast-start file and ends its tracks.
+	#[tokio::test(start_paused = true)]
+	async fn a_partial_finish_accepts_unread_faststart_samples() {
+		let data = include_bytes!("test_data/faststart.mp4");
+		let (mut import, catalog, consumer) = import();
+		import.decode(&data[..data.len() - 100]).unwrap();
+		let snapshot = catalog.snapshot();
+		let names = snapshot
+			.video
+			.renditions
+			.keys()
+			.chain(snapshot.audio.renditions.keys())
+			.cloned()
+			.collect::<Vec<_>>();
+		assert!(!names.is_empty());
+		let _finished = import.finish_partial().unwrap();
+		for name in names {
+			let mut track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+			while let Some(mut group) = track.recv_group().await.unwrap() {
+				while group.read_frame().await.unwrap().is_some() {}
+			}
+		}
 	}
 
 	/// The most samples a small `moov` may declare, each a byte of audio lasting two seconds,

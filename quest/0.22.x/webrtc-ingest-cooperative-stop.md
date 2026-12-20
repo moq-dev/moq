@@ -25,10 +25,6 @@ Steps:
 
 Public API: additive `Ingest`-taking WHEP pull method and WHIP ingest drain/wait handle in `moq-webrtc`; `#[deprecated]` on `Client::pull` (building on `moq_mux::Ingest::stop` landed by [moq-dev/moq#12496](https://github.com/moq-dev/moq/pull/12496)). Wire: none.
 
-## Required
-
-- [Cooperatively stop moq import on Ctrl-C/SIGTERM and finish active tracks](/quest/0.22.0/cli-import-cooperative-stop.md) - [moq-dev/moq#12496](https://github.com/moq-dev/moq/pull/12496) lands `moq_mux::Stop` on `moq_mux::Ingest` and awaited `spawn_import` teardown in `moq-cli`, deferring WebRTC to this quest
-
 ## Closes
 
 - [#12561](https://github.com/moq-dev/moq/issues/12561)

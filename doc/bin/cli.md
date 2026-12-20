@@ -629,6 +629,14 @@ the path while the old broadcast finishes its linger. `import rtsp` redials
 after every session, so it closes each run at once and refuses `--linger`, as
 do `import archive`, `import capture`, and a WHEP pull (`import webrtc --connect`).
 
+The first Ctrl-C (or SIGTERM) ends `import` the same clean way without the
+linger: stdin, capture, HLS, RTSP, and every RTMP or SRT session stop reading,
+finish their media and catalog tracks where they got to, and the process exits
+once they have, so a reader sees the broadcast end rather than fail. A second
+signal exits at once and leaves them unfinished. `import webrtc` and
+`import archive` end with the session instead, which readers see as a lost
+route.
+
 `export ts`, `export flv`, `export rtmp`, and `export mkv` take `--delay` instead, like an SRT
 receiver's latency, all tracks in decode order, so two exporters of one broadcast
 emit the same order. FLV and MKV mux each frame that long after its decode time

@@ -95,7 +95,9 @@ enum Importer {
 }
 
 /// What a finished [`Publisher`] holds to keep serving its broadcasts.
-enum Ended {
+pub(crate) struct Ended(#[expect(dead_code, reason = "held so finished tracks stay servable")] EndedKind);
+
+enum EndedKind {
 	Passthrough {
 		_finished: Box<ts::passthrough::Finished>,
 		_mux: Box<Multiplex>,
@@ -209,43 +211,67 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalogs included, keeping each
 	/// finished broadcast up for `linger`.
-	pub fn finish(self, linger: Duration) -> Result<moq_mux::Linger<impl Sized + Send>> {
+	pub fn finish(self, linger: Duration) -> Result<moq_mux::Linger<Ended>> {
+		self.complete(linger, false)
+	}
+
+	/// Finish already-decoded media on cooperative stop without flushing cut trailing PES or
+	/// failing if no track was declared yet.
+	pub fn finish_partial(self, linger: Duration) -> Result<moq_mux::Linger<Ended>> {
+		self.complete(linger, true)
+	}
+
+	fn complete(self, linger: Duration, partial: bool) -> Result<moq_mux::Linger<Ended>> {
 		let Self {
 			importer, log, span, ..
 		} = self;
 		let (ended, broadcasts, stats) = match importer {
 			Importer::Passthrough(import, mut mux) => {
-				let finished = import.finish()?;
-				if !mux.announce()? {
+				let finished = if partial {
+					import.finish_partial()?
+				} else {
+					import.finish()?
+				};
+				if !partial && !mux.announce()? {
 					return Err(moq_mux::Error::from(ts::Error::Empty("the first passthrough group")).into());
 				}
 				mux.catalog.finish()?;
 				let broadcasts = vec![mux.route.broadcast().clone()];
-				let ended = Ended::Passthrough {
+				let ended = Ended(EndedKind::Passthrough {
 					_finished: Box::new(finished),
 					_mux: mux,
-				};
+				});
 				return Ok(moq_mux::Linger::new(broadcasts, ended, linger));
 			}
 			Importer::One(republish) => {
-				let finished = republish.finish().map_err(moq_mux::Error::from)?;
+				let finished = if partial {
+					republish.finish_partial()
+				} else {
+					republish.finish()
+				}
+				.map_err(moq_mux::Error::from)?;
 				let broadcasts = vec![finished.broadcast().clone()];
 				let stats = finished.stats();
 				(
-					Ended::One {
+					Ended(EndedKind::One {
 						_finished: Box::new(finished),
-					},
+					}),
 					broadcasts,
 					stats,
 				)
 			}
 			Importer::All(programs) => {
-				let finished = programs.finish().map_err(moq_mux::Error::from)?;
+				let finished = if partial {
+					programs.finish_partial()
+				} else {
+					programs.finish()
+				}
+				.map_err(moq_mux::Error::from)?;
 				let (broadcasts, stats) = (finished.broadcasts(), finished.stats());
 				(
-					Ended::All {
+					Ended(EndedKind::All {
 						_finished: Box::new(finished),
-					},
+					}),
 					broadcasts,
 					stats,
 				)

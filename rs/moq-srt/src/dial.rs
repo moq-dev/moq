@@ -81,7 +81,11 @@ impl Client {
 	pub async fn pull(&self, import: Import<'_>) -> Result<()> {
 		import.selection()?;
 		let encryption = import.encryption()?;
-		let socket = self.call(Mode::Request, encryption.as_ref()).await?;
+		let socket = tokio::select! {
+			biased;
+			() = import.ingest.stop.stopped() => return Ok(()),
+			result = self.call(Mode::Request, encryption.as_ref()) => result?,
+		};
 		serve_publish(socket, import).await
 	}
 
