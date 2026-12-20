@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-relay-v0.22.3...moq-relay-v0.22.4) - 2026-12-20
+
 ### Added
 
 - `PeerLink::run` manages backoff, GOAWAY handover and relay shutdown for a peer dialed over an embedder’s transport.

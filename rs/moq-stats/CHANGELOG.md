@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-stats-v0.22.3...moq-stats-v0.22.4) - 2026-12-20
+
+### Added
+
+- Report publisher timeliness at relay ingest, viewer lag and dropped frames from peer acknowledgments, and distinct subscribing sessions.
+- Publish relay session outcomes and count payload bytes separately from total bytes sent.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-stats-v0.22.2...moq-stats-v0.22.3) - 2026-12-13
 
 ### Other

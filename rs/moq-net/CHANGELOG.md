@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-net-v0.22.3...moq-net-v0.22.4) - 2026-12-20
+
 ### Added
 
 - `auth::Watch::read` reads a grant snapshot and establishes the change baseline.

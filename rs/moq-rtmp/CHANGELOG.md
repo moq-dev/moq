@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.4...moq-rtmp-v0.22.5) - 2026-12-20
+
+### Added
+
+- Applications can forward a publication or drive raw publish and import operations.
+
+### Fixed
+
+- Stop pulling on `PlaybackFinished` and keep stream keys out of ignored-event logs.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-rtmp-v0.22.3...moq-rtmp-v0.22.4) - 2026-12-13
 
 ### Other

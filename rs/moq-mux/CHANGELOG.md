@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.4...moq-mux-v0.22.5) - 2026-12-20
+
 ### Added
 
 - `container::mp4::Export::with_window(start..end)` limits playback of a finished or repaired recording to a range of broadcast timestamps. The file retains decoder references outside the range. Set the window before recording starts. An empty or late window returns `isobmff::Error::InvalidWindow`.

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-video-v0.22.4...moq-video-v0.22.5) - 2026-12-20
+
 ### Fixed
 
 - The VideoToolbox decoder returns pictures in presentation order. It used to return them in decode order, so a stream with B-frames played out of order on macOS and iOS. VideoToolbox hands each picture back as it decodes, so the backend now holds pictures as deep as the SPS lets the stream reorder (none for a stream that cannot), releases them by timestamp, and returns the rest at a flush. A catalog `reorder` bounds that depth, which keeps VideoToolbox's own H.264 (whose SPS declares no depth, inferring the whole buffer) from being held back. It refuses an unscaled timestamp, which has no time to order by.

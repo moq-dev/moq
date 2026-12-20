@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-transcode-v0.22.4...moq-transcode-v0.22.5) - 2026-12-20
+
 ### Added
 
 - `Rung::codec` encodes a rung in H.265 or H.264 regardless of the source, and a rung not in H.264 is named with a codec suffix (`video/720p-h265`). With `Config::codec_fallback` enabled, every rung in a codec other than the source's is a fallback, including rungs with no codec for H.264: fallbacks may exceed the source bitrate while staying within its size, and share one `preference` tier below the source. A ladder that sets no codec keeps its rungs in the source's tier and under its bitrate, as before.

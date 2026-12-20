@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.4](https://github.com/moq-dev/moq/compare/moq-auth-v0.22.3...moq-auth-v0.22.4) - 2026-12-20
+
 ### Added
 
 - `moq_auth::path::normalize` and `path.normalize` in `@moq/auth` let hosts rewrite grant roots with the same slash and escape rules as the auth packages.

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.5...moq-rtsp-v0.0.6) - 2026-12-20
+
+### Added
+
+- Pull camera media on demand and resume on the catalog clock.
+
+### Fixed
+
+- Bound replay clocks and preserve shared capture offsets across tracks.
+
 ## [0.0.5](https://github.com/moq-dev/moq/compare/moq-rtsp-v0.0.4...moq-rtsp-v0.0.5) - 2026-12-13
 
 ### Other

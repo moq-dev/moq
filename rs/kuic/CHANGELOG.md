@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/moq-dev/moq/compare/kuic-v0.1.3...kuic-v0.1.4) - 2026-12-20
+
+### Added
+
+- Connections can open, validate and abandon additional paths when both peers negotiate multipath.
+- Applications can set the maximum ACK delay and select congestion control per connection.
+
+### Changed
+
+- KBR is the default congestion controller. ACK frequency adapts to the congestion window.
+
+### Fixed
+
+- Move traffic off silent paths and keep outages out of the RTT estimate.
+- Keep pending ACKs from displacing full datagrams.
+
 ## [0.1.3](https://github.com/moq-dev/moq/compare/kuic-v0.1.2...kuic-v0.1.3) - 2026-12-13
 
 ### Fixed

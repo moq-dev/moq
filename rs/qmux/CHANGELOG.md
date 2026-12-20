@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.4](https://github.com/moq-dev/moq/compare/qmux-v0.8.3...qmux-v0.8.4) - 2026-12-20
+
+### Fixed
+
+- Send FIN on macOS after a TCP peer closes its sending side.
+- Reject subprotocols that end in a dot.
+
 ## [0.8.3](https://github.com/moq-dev/moq/compare/qmux-v0.8.2...qmux-v0.8.3) - 2026-12-13
 
 ### Other

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-ffi-v0.22.4...moq-ffi-v0.22.5) - 2026-12-20
+
 ### Added
 
 - `MoqTokens::watch` and `MoqTokenWatch` expose a snapshot and change wait ([#11911](https://github.com/moq-dev/moq/pull/11911)).

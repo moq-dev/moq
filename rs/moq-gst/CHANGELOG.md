@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.5](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.4...moq-gst-v0.22.5) - 2026-12-20
+
+### Fixed
+
+- Resume `moqsrc` after a redial without replaying groups.
+- Create the catalog before announcing a new publication and report initial dial failures when notifications close.
+
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-gst-v0.22.3...moq-gst-v0.22.4) - 2026-12-13
 
 ### Other
