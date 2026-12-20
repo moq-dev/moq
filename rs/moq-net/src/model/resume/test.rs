@@ -2483,7 +2483,7 @@ fn drain_items(sub: &mut track::Ordered) -> Vec<String> {
 
 /// A copy the front serves after the clean end only continues group reads and fetches: a
 /// reader still draining the copy the track ended on stays there, rather than losing what
-/// only that copy holds.
+/// only that copy holds (`ResumeReader.tla`'s `CleanEndIsComplete`).
 #[test]
 fn a_reader_stays_on_the_copy_its_track_finished_on() {
 	let routes = Producer::new();

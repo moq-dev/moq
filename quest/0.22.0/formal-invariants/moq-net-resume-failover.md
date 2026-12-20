@@ -34,6 +34,10 @@ Decided 2026-12-12 (maintainer, `/quest-plan` on prioritizing verification): ✅
 
 Public API: none. Wire: none.
 
+## Decisions
+
+- Advisor: Keep PR 12660 as a draft with the TLA+ models, configs, skills, and nightly matrix intact. Delete the vacuous `formal_model.rs` stub and stray model/comment edits, then rebuild the KLA proofs around `resume::Reader`, `front::Front`, and stale-copy provenance before retiring the specifications.
+
 ## Closes
 
 - [#10493](https://github.com/moq-dev/moq/issues/10493)
