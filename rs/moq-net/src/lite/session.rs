@@ -316,7 +316,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let announces =
 		crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 	let announce_bytes = crate::session::Slots::new(limits.announce_bytes);
-	let tracks = crate::session::Slots::new(limits.tracks);
+	let tracks = crate::session::Slots::new(limits.tracks).with_stats(subscribe.stats(), crate::stats::Cap::Tracks);
 
 	// Publisher and Subscriber each derive their identity from their own
 	// attached origin (publish.info / subscribe.info). This is what gets

@@ -311,11 +311,15 @@ async fn a_listing_past_the_tracks_cap_is_reset() {
 
 	let mut limits = Limits::default();
 	limits.tracks = CAP;
+	let registry = moq_net::stats::Registry::new(Default::default());
 	let subscriber = produce_origin(2);
 	let mut options = MockConnectOptions::new(lite07());
 	options.client_publish = Some(publisher.consume());
 	options.server_subscribe = Some(subscriber.clone());
 	options.server_limits = Some(limits);
+	options.server_stats = registry
+		.tier(Default::default())
+		.session(moq_net::stats::SessionInfo::new(moq_net::Path::from_static("")));
 	let pair = connect_mock(options).await;
 
 	let remote = resolve(&subscriber).await;
@@ -329,6 +333,7 @@ async fn a_listing_past_the_tracks_cap_is_reset() {
 			event => break event,
 		}
 	};
+	assert_eq!(registry.snapshot().sessions()[0].1.tracks_peak, CAP as u64);
 	assert!(added <= CAP, "listed {added} tracks under a cap of {CAP}");
 	assert_eq!(end, format!("error: {}", moq_net::Error::TooManyRequests));
 

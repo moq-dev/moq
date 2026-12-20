@@ -459,12 +459,14 @@ fn sessions_report_their_peaks_against_the_caps() {
 	);
 	let announces = Slots::new(10).with_stats(&s1, Cap::Announces);
 	let subscriptions = Slots::new(10).with_stats(&s2, Cap::Subscriptions);
+	let tracks = Slots::new(10).with_stats(&s2, Cap::Tracks);
 	let other = Slots::new(10).with_stats(&s2, Cap::Announces);
 
 	let held: Vec<_> = (0..3).map(|_| announces.acquire().unwrap()).collect();
 	drop(held);
 	let _one = announces.acquire().unwrap();
 	let _subs: Vec<_> = (0..5).map(|_| subscriptions.acquire().unwrap()).collect();
+	let _tracks: Vec<_> = (0..7).map(|_| tracks.acquire().unwrap()).collect();
 	let _two: Vec<_> = (0..2).map(|_| other.acquire().unwrap()).collect();
 
 	let (_, presence) = stats
@@ -475,6 +477,13 @@ fn sessions_report_their_peaks_against_the_caps() {
 		.expect("sessions row");
 	assert_eq!(presence.announces_peak, 3, "the peak of one session, not the sum");
 	assert_eq!(presence.subscriptions_peak, 5);
+	assert_eq!(presence.tracks_peak, 7);
+
+	let mut older: Presence = serde_json::from_str(r#"{"announces_peak":3}"#).unwrap();
+	assert_eq!(older.tracks_peak, 0);
+	older.tracks_peak = 4;
+	older.add(presence);
+	assert_eq!(older.tracks_peak, 7);
 
 	let json = serde_json::to_string(&presence).unwrap();
 	assert_eq!(serde_json::from_str::<Presence>(&json).unwrap(), presence);

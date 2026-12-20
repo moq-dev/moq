@@ -511,7 +511,7 @@ absent until it has data.
     "sent_bytes": 1048576, "received_bytes": 524288, "transmitted_bytes": 1064960,
     "sessions_refused": { "refused": 0, "unavailable": 0, "request": 0, "forbidden": 0, "membership": 0, "expired": 0 },
     "sessions_failed": { "idle_timeout": 1, "transport": 0, "application": 0, "expired": 0 },
-    "announces_peak": 40, "subscriptions_peak": 900,
+    "announces_peak": 40, "subscriptions_peak": 900, "tracks_peak": 120,
     "wire_tx": 2048, "wire_rx": 1024, "credit_stalls": 2, "credit_stalled_us": 350000,
     "credit_held_readers_us": 120000, "pacing_blocked_us": 40000,
     "routes": {
@@ -647,11 +647,10 @@ using `Transport::Http`. An older reader ignores `requests`; a newer reader
 reads it as zero when absent. A request moved to another tier stays counted where
 it was admitted; later traffic follows the new tier.
 
-`announces_peak` and `subscriptions_peak` are the most broadcasts announced to
-the relay, and subscriptions held on it, by any one session. Compare announces
-with the relay's [client or peer session limits](/bin/relay/config#session-and-peer),
-past which a session is closed with `TOO_MANY_REQUESTS`, and subscriptions with
-its QUIC `max_streams`, which bounds them. In a bucket's `labels` a peak never
+Compare `announces_peak` and `tracks_peak` with the relay's
+[client or peer session limits](/bin/relay/config#session-and-peer) for
+announced broadcasts and listed tracks. Compare `subscriptions_peak` with QUIC
+`max_streams`. Each peak measures the most one session held at once. In a bucket's `labels` a peak never
 goes down while the label has a session; in the totals and presence tracks it
 never goes down while the track lives. Summing
 nodes or labels takes the largest.

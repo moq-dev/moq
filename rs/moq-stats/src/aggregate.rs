@@ -395,6 +395,7 @@ impl Mergeable for Presence {
 			|| matches!((self.transmitted_bytes, prev.transmitted_bytes), (Some(now), Some(before)) if now < before)
 			|| self.announces_peak < prev.announces_peak
 			|| self.subscriptions_peak < prev.subscriptions_peak
+			|| self.tracks_peak < prev.tracks_peak
 			|| self.routes.regressed(&prev.routes)
 	}
 }

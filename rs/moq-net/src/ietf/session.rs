@@ -368,7 +368,7 @@ impl Launch {
 		let announces =
 			crate::session::Slots::new(limits.announces).with_stats(subscribe.stats(), crate::stats::Cap::Announces);
 
-		let tracks = crate::session::Slots::new(limits.tracks);
+		let tracks = crate::session::Slots::new(limits.tracks).with_stats(subscribe.stats(), crate::stats::Cap::Tracks);
 
 		let control = Control::new(client);
 		// Send SETUP and retain its writer for the session's lifetime. Only a failure

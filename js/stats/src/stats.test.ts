@@ -141,9 +141,11 @@ test("a frame names each counter once and a missing counter reads zero", () => {
 	expect(PresenceSchema.parse({ sessions_started: 4, sessions_ended: 2 })).toMatchObject({
 		sessions_started: 4,
 		sessions_ended: 2,
+		tracks_peak: 0,
 		// A label that never routed sends no `routes`.
 		routes: { changed: 0, closed: { other: 0 } },
 	});
+	expect(PresenceSchema.parse({ tracks_peak: 7 }).tracks_peak).toBe(7);
 	// A node that predates a reading leaves it absent, distinct from a measured zero.
 	expect(PresenceSchema.parse({}).subscribers).toBeUndefined();
 	expect(PresenceSchema.parse({ subscribers: 0 }).subscribers).toBe(0);

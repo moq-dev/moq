@@ -114,6 +114,7 @@ export const PresenceSchema = zeros({
 	transmitted_bytes: z.optional(count),
 	announces_peak: counter,
 	subscriptions_peak: counter,
+	tracks_peak: counter,
 	wire_tx: counter,
 	wire_rx: counter,
 	wire_lost: counter,

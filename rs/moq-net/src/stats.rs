@@ -130,8 +130,8 @@
 //!   the route layer: route changes their peers caused and the broadcasts each
 //!   rewrote into the origin, DEAD and DRAIN withdrawals sent and received, refusals
 //!   by reason, and sessions closed for their route layer by kind.
-//! * `announces_peak` / `subscriptions_peak` ([`Presence`]): the most
-//!   announcements, or subscriptions, any one session under the label held
+//! * `announces_peak` / `subscriptions_peak` / `tracks_peak` ([`Presence`]): the most
+//!   announcements, subscriptions, or listed tracks any one session under the label held
 //!   at once, to compare against what bounds them. A peak never
 //!   goes down; a rollup takes the largest rather than the sum.
 //!
@@ -416,6 +416,7 @@ struct SessionCounters {
 	sessions_ended: AtomicU64,
 	announces_peak: AtomicU64,
 	subscriptions_peak: AtomicU64,
+	tracks_peak: AtomicU64,
 	routes: RouteCounters,
 	/// Payload bytes of the sessions recording here. One lock covers the folded totals
 	/// and the live sessions, so a readout never goes down when a session leaves.
@@ -431,6 +432,7 @@ impl SessionCounters {
 		match cap {
 			Cap::Announces => &self.announces_peak,
 			Cap::Subscriptions => &self.subscriptions_peak,
+			Cap::Tracks => &self.tracks_peak,
 		}
 	}
 
@@ -461,6 +463,7 @@ impl SessionCounters {
 			transmitted_bytes: Some(payload.transmitted),
 			announces_peak: self.announces_peak.load(Ordering::Relaxed),
 			subscriptions_peak: self.subscriptions_peak.load(Ordering::Relaxed),
+			tracks_peak: self.tracks_peak.load(Ordering::Relaxed),
 			routes,
 			..Presence::default()
 		};
@@ -771,6 +774,8 @@ pub struct Presence {
 	pub announces_peak: u64,
 	/// The most subscriptions any one session has held on our broadcasts at once.
 	pub subscriptions_peak: u64,
+	/// The most tracks listed concurrently across all broadcasts from any one peer session.
+	pub tracks_peak: u64,
 	/// Cumulative transport bytes sent, including transport framing and retransmits.
 	pub wire_tx: u64,
 	/// Cumulative transport bytes received, including transport framing.
@@ -824,6 +829,7 @@ impl Default for Presence {
 			transmitted_bytes: Some(0),
 			announces_peak: 0,
 			subscriptions_peak: 0,
+			tracks_peak: 0,
 			wire_tx: 0,
 			wire_rx: 0,
 			wire_lost: 0,
@@ -894,6 +900,7 @@ impl Presence {
 			.map(|(a, b)| a.saturating_add(b));
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
+		self.tracks_peak = self.tracks_peak.max(other.tracks_peak);
 		self.routes.add(other.routes);
 	}
 
@@ -2167,11 +2174,11 @@ impl Reader {
 
 /// Which peak a [`Session::hold`] raises.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) enum Cap {
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	Announces,
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	Subscriptions,
+	Tracks,
 }
 
 /// The shared traffic context; its last clone closes presence only for a session.
