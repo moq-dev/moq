@@ -514,6 +514,12 @@ impl Backend for MediaCodec {
 			self.input = Input::Failed;
 			return Err(err);
 		}
+		// Disconnect the old surface producer before configuring its replacement.
+		// Android rejects a second codec while the previous one is still started.
+		if let Err(err) = self.codec.stop() {
+			self.input = Input::Failed;
+			return Err(codec_err("stop decoder", err));
+		}
 		let surface = self
 			.reader
 			.window()
