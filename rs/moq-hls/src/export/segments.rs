@@ -1132,6 +1132,9 @@ impl Consumer {
 		if let Err(err) = self.rendition.authorize() {
 			return Poll::Ready(Err(err));
 		}
+		if self.rendition.is_minted() {
+			return Poll::Ready(Err(crate::Error::IncompleteRecording));
+		}
 		let found = match ready!(self.state.poll(waiter, |state| -> Poll<Result<Option<Row>>> {
 			match self.cursor.row(state)? {
 				Next::Ready(row) => Poll::Ready(Ok(Some(row))),
@@ -1495,7 +1498,7 @@ mod tests {
 		assert_ne!(tag("video.hls", b"x"), tag("video.hlsx", b""));
 		assert_eq!(tag("video.hls", b"").len(), 11);
 		// Edges on other releases derive the same URLs: the first 4 bytes of SHA-256("video.hls\0a").
-		assert_eq!(tag("video.hls", b"a"), "r6-93317179");
+		assert_eq!(tag("video.hls", b"a"), "r7-93317179");
 		assert!(tag("a.b/c", b"")[3..].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 

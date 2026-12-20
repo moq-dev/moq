@@ -374,7 +374,8 @@ impl Broadcaster {
 			.identity
 			.as_ref()
 			.map_or_else(|| token(&moq_net::Identity::random()), token);
-		let renditions = renditions::Producer::new(config.window, spawner.clone());
+		let named = includes.as_ref().is_some_and(|sources| sources.named);
+		let renditions = renditions::Producer::new(config.window, spawner.clone(), named);
 		let grid = Grid::new(config.fallback_interval);
 		let include = includes.map(|sources| {
 			include::Producer::new(
@@ -659,7 +660,7 @@ impl Broadcaster {
 			if availability_start.is_none() {
 				availability_start = rendition.wall_clock(moq_net::Timestamp::ZERO);
 			}
-			if !rendition.is_enabled() {
+			if !rendition.is_enabled() || rendition.is_minted() {
 				continue;
 			}
 			// Without its init there is nothing to name in `initialization`, so it is left out
@@ -4123,14 +4124,20 @@ mod tests {
 		until_finished(&current).await;
 		let (body, sources) = current.media_playlist_with_sources(None).unwrap().unwrap();
 		assert_eq!(sources.0, [first.clone(), second.clone()].into());
+		assert_ne!(
+			previous.resolved_tag(),
+			current.resolved_tag(),
+			"sibling and local publishers get distinct segment tags"
+		);
 		for (owner, number, source, payload) in [
 			(&previous, 0, first, b"old publisher"),
 			(&current, 3, second, b"new publisher"),
 		] {
-			assert!(body.contains(&format!("seg/{}.{number}.m4s", owner.tag())), "{body}");
+			let tag = owner.resolved_tag();
+			assert!(body.contains(&format!("seg/{tag}.{number}.m4s")), "{body}");
 			let id = segments::Id {
 				generation: None,
-				tag: owner.tag().into(),
+				tag: tag.to_string(),
 				at: segments::At::Sequence(number),
 			};
 			let (bytes, sources) = current.segment_with_sources(&id).await.unwrap().unwrap();

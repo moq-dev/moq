@@ -105,20 +105,49 @@ pub(super) enum Reader {
 	Payload(track::Ordered),
 }
 
+/// The next item from the ordered index, retaining a gap instead of silently passing it.
+pub(super) enum Item {
+	Group(Group),
+	Gap { range: std::ops::Range<u64>, skipped: bool },
+}
+
 impl Reader {
-	pub(super) fn is_skipped(&self, starts: std::ops::Range<u64>) -> bool {
+	pub(super) fn is_skipped(&self, range: std::ops::Range<u64>) -> bool {
 		match self {
-			Self::Headers(reader, ..) => reader.is_skipped(starts),
-			Self::Payload(reader) => reader.is_skipped(starts),
+			Self::Headers(reader, ..) => reader.is_skipped(range),
+			Self::Payload(reader) => reader.is_skipped(range),
 		}
 	}
 
-	pub(super) fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<Group>>> {
+	pub(super) fn poll_next_skip(&mut self, waiter: &kio::Waiter) -> Poll<Option<std::ops::Range<u64>>> {
 		match self {
-			Self::Headers(reader, _, format) => reader
-				.poll_next_group(waiter)
-				.map_ok(|group| group.map(|group| Group::Headers(group, *format))),
-			Self::Payload(reader) => reader.poll_next_group(waiter).map_ok(|group| group.map(Group::Payload)),
+			Self::Headers(reader, ..) => reader.poll_next_skip(waiter),
+			Self::Payload(reader) => reader.poll_next_skip(waiter),
+		}
+	}
+
+	pub(super) fn poll_next_item(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<Item>>> {
+		match self {
+			Self::Headers(reader, _, format) => reader.poll_next_item(waiter).map_ok(|item| {
+				item.map(|item| match item {
+					moq_net::meta::Item::Group(group) => Item::Group(Group::Headers(group, *format)),
+					moq_net::meta::Item::Gap { range, .. } => Item::Gap {
+						range: range.clone(),
+						skipped: reader.is_skipped(range.clone()),
+					},
+					_ => unreachable!("meta ordered items are groups or gaps"),
+				})
+			}),
+			Self::Payload(reader) => reader.poll_next_item(waiter).map_ok(|item| {
+				item.map(|item| match item {
+					moq_net::track::Item::Group(group) => Item::Group(Group::Payload(group)),
+					moq_net::track::Item::Gap { range, .. } => Item::Gap {
+						range: range.clone(),
+						skipped: reader.is_skipped(range.clone()),
+					},
+					_ => unreachable!("track ordered items are groups or gaps"),
+				})
+			}),
 		}
 	}
 }

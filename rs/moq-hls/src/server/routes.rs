@@ -190,6 +190,7 @@ async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 		// connection, which drops the demand with it.
 		let response = match rendition.playlist_with_sources(query).await {
 			Ok(Some(playlist)) => m3u8(playlist),
+			Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
 			Ok(None) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 			Err(err) => server_error(err),
 		};
@@ -197,6 +198,7 @@ async fn media_of(rendition: &Arc<Rendition>, query: Option<&str>) -> Response {
 	}
 	match kio::clock::timeout(READY_TIMEOUT, rendition.playlist_with_sources(query)).await {
 		Ok(Ok(Some(playlist))) => m3u8(playlist),
+		Ok(Ok(None)) if rendition.is_minted() => refuse(Unserved::Minted),
 		Ok(Ok(None)) | Err(_) => refused(StatusCode::NOT_FOUND, NOT_PLAYABLE),
 		Ok(Err(err)) => server_error(err),
 	}
@@ -209,11 +211,10 @@ async fn init(server: &Server, at: At<'_>, hash: &str) -> Response {
 		Err(refusal) => return refusal.response(),
 	};
 	let demand = rendition.demand();
-	let response = media_result(
-		rendition.init_with_sources(hash).await,
-		server,
-		"init segment not available",
-	);
+	let response = match rendition.init_with_sources(hash).await {
+		Ok(None) if rendition.is_minted() => refuse(Unserved::Minted),
+		result => media_result(result, server, "init segment not available"),
+	};
 	let response = visit.answer(response);
 	if rendition.is_lazy() {
 		demanded(response, demand)
@@ -268,7 +269,10 @@ enum Served {
 
 /// The whole segment `id` names: its bytes once listed, else streamed part by part while open.
 async fn whole(server: &Server, rendition: &Arc<Rendition>, id: &segments::Id) -> Result<Served, Response> {
-	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	let missing = || match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+	};
 	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
 		return Err(missing());
 	};
@@ -302,7 +306,10 @@ async fn ranged(
 	id: &segments::Id,
 	range: super::Range,
 ) -> Result<Served, Response> {
-	let missing = || refused(StatusCode::NOT_FOUND, SEGMENT_MISSING);
+	let missing = || match rendition.is_minted() {
+		true => refuse(Unserved::Minted),
+		false => refused(StatusCode::NOT_FOUND, SEGMENT_MISSING),
+	};
 	let Some((mut parts, sources)) = rendition.parts_with_sources(id).map_err(server_error)? else {
 		return Err(missing());
 	};
@@ -640,6 +647,7 @@ fn server_error(err: crate::Error) -> Response {
 #[cfg(test)]
 mod tests {
 	mod cold_master;
+	mod continuity;
 	mod parts;
 
 	use super::*;
@@ -1263,7 +1271,7 @@ mod tests {
 		let server = Server::new(restricted, Default::default());
 		let broadcaster = server.broadcaster("room/live").await.unwrap();
 		broadcaster.ready().await;
-		let tag = |name| broadcaster.rendition(Kind::Video, name).unwrap().tag().to_string();
+		let tag = |name| broadcaster.rendition(Kind::Video, name).unwrap().resolved_tag();
 		let allowed_uri = &format!("/room/live/@{AT}/video/video0/seg/{}.0.m4s", tag("video0"));
 		let denied_uri = &format!("/room/live/@{AT}/video/video1/seg/{}.0.m4s", tag("video1"));
 		let app = server.router();
@@ -1297,7 +1305,7 @@ mod tests {
 		assert!(!master.contains("video/video1/"));
 		let first = |rendition: &Rendition| segments::Id {
 			generation: rendition.generation().map(|generation| generation.to_string()),
-			tag: rendition.tag().into(),
+			tag: rendition.resolved_tag().to_string(),
 			at: segments::At::Sequence(0),
 		};
 		let rendition = broadcaster.rendition(Kind::Video, "video1").unwrap();

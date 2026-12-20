@@ -45,8 +45,9 @@ pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 /// different media on edges running different rules. Every segment tag leads with it (see
 /// [`segments::tag`](super::segments::tag)), so an edge refuses another rules' URL at once.
 ///
-/// 6 cut each segment into parts (see [`part_step`]).
-pub(crate) const RULES: u32 = 6;
+/// 7 cut each segment into parts, cutting audio on group boundaries (bounded by [`part_step`])
+/// while other renditions use the fewest equal steps no longer than [`MAX_PART`].
+pub(crate) const RULES: u32 = 7;
 
 /// The longest part a segment is cut into: Low-Latency HLS plays a part behind the live edge, so
 /// this bounds the latency parts add (maintainer, 2026-12-07).
@@ -231,6 +232,17 @@ struct Open {
 	stop: Option<Timestamp>,
 }
 
+/// What preceded the current open segment, if anything since the last reset.
+#[derive(Clone, Copy)]
+enum Closed {
+	/// Segment `u64` completed cleanly via `GROUP_END` (reached `line(segment + 1)`).
+	Clean(u64),
+	/// Continuity broke (optionally after emitting segment `last` as a gap). Remaining groups
+	/// landing in `last` are discarded, and once one lands there `continuous` becomes true so the
+	/// following segment starts continuously unless another break occurs.
+	Broken { last: Option<u64>, continuous: bool },
+}
+
 /// Places one rendition's groups, fed in start order, into segments on a grid of one length.
 pub(crate) struct Grid {
 	/// The segment length in nanoseconds, at least one.
@@ -240,9 +252,9 @@ pub(crate) struct Grid {
 	/// The newest group, until its end places it.
 	pending: Option<Group>,
 	open: Option<Open>,
-	/// The segment completed by its newest group's end while no later group has started yet: the
-	/// gaps up to the next group's follow it.
-	closed: Option<u64>,
+	/// The segment completed by its newest group's end, or the continuity-break state after a
+	/// delivery gap, while no later segment has opened yet.
+	closed: Option<Closed>,
 	/// The newest group's pts, which the next must not precede.
 	last: Option<Timestamp>,
 	/// The most gaps listed for one skip: older ones would slide out of every playlist window.
@@ -314,6 +326,34 @@ impl Grid {
 	/// Whether a segment waits to be completed: one is open, or a group waits for its end.
 	pub fn waiting(&self) -> bool {
 		self.open.is_some() || self.pending.is_some()
+	}
+
+	/// Drop the open and pending groups after a continuity break, returning any open segment as a
+	/// gap so no bytes from the unproven state remain servable while keeping `closed` aligned so
+	/// later segments still list intermediate gaps and remaining groups of the broken slot are
+	/// discarded without resetting the playlist window.
+	pub fn break_continuity(&mut self) -> Vec<Slot> {
+		let mut slots = Vec::new();
+		let last = if let Some(open) = self.open.take() {
+			slots.push(Slot::Gap {
+				segment: open.segment,
+				pts: self.start(open.segment, open.pts),
+				end: self.line(open.segment + 1),
+			});
+			Some(open.segment)
+		} else {
+			match self.closed {
+				Some(Closed::Clean(segment)) => Some(segment),
+				Some(Closed::Broken { last, .. }) => last,
+				None => None,
+			}
+		};
+		self.pending = None;
+		self.closed = Some(Closed::Broken {
+			last,
+			continuous: false,
+		});
+		slots
 	}
 
 	/// Where segment `segment`, whose first group starts at `pts`, starts its `EXTINF`: that group,
@@ -403,7 +443,7 @@ impl Grid {
 			let segment = open.segment;
 			let end = self.line(segment + 1);
 			out.push(self.media(open, end, ContentEnd::Declared(at)));
-			self.closed = Some(segment);
+			self.closed = Some(Closed::Clean(segment));
 		}
 		out
 	}
@@ -490,8 +530,8 @@ impl Grid {
 	/// Place `group` in `segment`, completing the open segment and the gaps before it when it is a
 	/// later one.
 	fn place(&mut self, group: Group, segment: u64, out: &mut Vec<Slot>) {
-		// The newest segment before this group's, if the grid saw one since it last reset.
-		let before = match self.open.take() {
+		// The newest segment before this group's, and whether no delivery break separated them.
+		let (before, continuous) = match self.open.take() {
 			Some(mut open) if segment == open.segment => {
 				open.groups.push(group.start);
 				// The content resumed within the segment, so it runs to whatever ends this group.
@@ -506,18 +546,34 @@ impl Grid {
 					.map_or(ContentEnd::Inferred(group.media), ContentEnd::Declared);
 				let end = self.boundary(previous + 1, segment, group.pts);
 				out.push(self.media(open, end, content));
-				Some(previous)
+				(Some(previous), true)
 			}
 			Some(_) => {
 				out.push(Slot::Reset);
-				None
+				(None, false)
 			}
 			None => match self.closed.take() {
-				Some(closed) if segment <= closed => {
+				Some(Closed::Clean(closed)) if segment <= closed => {
 					out.push(Slot::Reset);
-					None
+					(None, false)
 				}
-				closed => closed,
+				Some(Closed::Clean(closed)) => (Some(closed), true),
+				Some(Closed::Broken { last: Some(closed), .. }) if segment == closed => {
+					// This segment was already emitted as a gap when continuity broke. Discard
+					// remaining groups of the broken slot without resetting the window, and note
+					// that continuity resumes before the next segment unless another break occurs.
+					self.closed = Some(Closed::Broken {
+						last: Some(closed),
+						continuous: true,
+					});
+					return;
+				}
+				Some(Closed::Broken { last: Some(closed), .. }) if segment < closed => {
+					out.push(Slot::Reset);
+					(None, false)
+				}
+				Some(Closed::Broken { last, continuous }) => (last, continuous),
+				None => (None, false),
 			},
 		};
 		if let Some(before) = before {
@@ -530,9 +586,10 @@ impl Grid {
 				});
 			}
 		}
-		// Seen first, it starts its segment only if it starts at or before the line, since a group
-		// starting after the line may follow earlier ones of the same segment.
-		let whole = before.is_some() || super::nanos(group.pts) <= super::nanos(self.line(segment));
+		// Seen first (or right after a continuity break), it starts its segment only if it starts
+		// at or before the line, since a group starting after the line may follow earlier ones of
+		// the same segment.
+		let whole = continuous || super::nanos(group.pts) <= super::nanos(self.line(segment));
 		self.open = Some(Open {
 			segment,
 			groups: Groups::one(group.start),
@@ -739,6 +796,40 @@ mod test {
 			);
 		}
 		assert_eq!(part_step(Duration::from_millis(400)), Duration::from_millis(400));
+	}
+
+	/// A delivery break discards open and pending state without duplicating slots, refuses
+	/// post-break segments that start past their grid line, preserves intermediate gap numbering,
+	/// and resumes whole segments once a group starts on or before its grid line.
+	#[test]
+	fn continuity_break_invalidates_open_state_until_a_boundary() {
+		let mut grid = Grid::new(Duration::from_secs(2), 16);
+		assert!(grid.group(0, ms(0), ms(0)).is_empty());
+		assert_eq!(grid.group(2_000, ms(2_000), ms(2_000)).len(), 1);
+		// Open segment 1 holds 2.0 s; 3.5 s is pending in the same slot.
+		assert!(grid.group(3_500, ms(3_500), ms(3_500)).is_empty());
+		let gaps = grid.break_continuity();
+		assert!(matches!(gaps.as_slice(), [Slot::Gap { segment: 1, .. }]));
+		// 4.1 s is within slack past line 2 (4.0 s), so after a break segment 2 is not whole.
+		assert!(grid.group(4_100, ms(4_100), ms(4_100)).is_empty());
+		assert!(matches!(grid.opened(), Some((2, _, false))));
+		// 6.0 s closes unwhole segment 2 and opens whole segment 3.
+		let slots = grid.group(6_000, ms(6_000), ms(6_000));
+		assert!(matches!(
+			slots.as_slice(),
+			[Slot::Media {
+				segment: 2,
+				whole: false,
+				..
+			}]
+		));
+		assert!(matches!(grid.opened(), Some((3, _, true))));
+		// Another break followed by a skip to 10.0 s emits gap 3 on break and gap 4 on resume.
+		let gaps = grid.break_continuity();
+		assert!(matches!(gaps.as_slice(), [Slot::Gap { segment: 3, .. }]));
+		let slots = grid.group(10_000, ms(10_000), ms(10_000));
+		assert!(matches!(slots.as_slice(), [Slot::Gap { segment: 4, .. }]));
+		assert!(matches!(grid.opened(), Some((5, _, true))));
 	}
 
 	/// Segments are whole intervals at least a second long: 20 ms audio groups pack into 1 s

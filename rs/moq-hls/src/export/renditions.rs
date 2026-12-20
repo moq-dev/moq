@@ -226,17 +226,19 @@ impl kio::Task for Unmetered {
 #[derive(Clone)]
 pub(crate) struct Fanout {
 	pub(super) lazy: bool,
+	pub(super) named: bool,
 	feed: kio::Producer<Feed>,
 	/// Starts each rendition's background work on the broadcaster's driver.
 	spawner: Spawner,
 }
 
 impl Producer {
-	pub fn new(window: Duration, spawner: Spawner) -> Self {
+	pub fn new(window: Duration, spawner: Spawner, named: bool) -> Self {
 		Self {
 			state: kio::Producer::new(State::default()),
 			fanout: Fanout {
 				lazy: false,
+				named,
 				feed: kio::Producer::new(Feed {
 					targets: Vec::new(),
 					discontinuities: Discontinuities::default(),
@@ -252,8 +254,8 @@ impl Producer {
 		}
 	}
 
-	pub fn lazy(window: Duration, spawner: Spawner) -> Self {
-		let mut producer = Self::new(window, spawner);
+	pub fn lazy(window: Duration, spawner: Spawner, named: bool) -> Self {
+		let mut producer = Self::new(window, spawner, named);
 		producer.fanout.lazy = true;
 		producer
 	}
@@ -263,7 +265,7 @@ impl Producer {
 	pub(super) fn spawned(window: Duration) -> Self {
 		let (spawner, driver) = Spawner::new();
 		tokio::spawn(driver.run());
-		Self::new(window, spawner)
+		Self::new(window, spawner, false)
 	}
 
 	/// How many renditions the fanout still reaches, dropped ones not yet pruned included.
@@ -759,10 +761,21 @@ impl Producer {
 			let Ok(binding) = source.bind(broadcast.as_ref()) else {
 				continue;
 			};
+			let sibling = source.resolve_reference(broadcast.as_ref()) != source.resolve_reference(None);
+			let enforce_named = self.fanout.named && sibling;
 			let track_name = track.clone();
 			let owner = self.fanout.spawn(Hold::Opening(
 				binding
 					.open(move |broadcast| {
+						if enforce_named
+							&& !broadcast
+								.info()
+								.identity
+								.as_ref()
+								.is_some_and(|identity| !identity.is_minted())
+						{
+							return Err(moq_net::Error::Stream(moq_net::StreamError::NotFound).into());
+						}
 						let track = broadcast.meta(&track_name)?.unmetered();
 						let subscribing = track.subscribe(moq_net::track::Subscription::default()).into_inner();
 						Ok(Unmetered { track, subscribing })
@@ -1021,7 +1034,7 @@ mod tests {
 	#[test]
 	fn a_set_closed_before_its_catalog_answers_a_lookup() {
 		let (spawner, _driver) = Spawner::new();
-		let renditions = Producer::lazy(Duration::from_secs(16), spawner);
+		let renditions = Producer::lazy(Duration::from_secs(16), spawner, false);
 		renditions.close();
 		assert!(matches!(
 			renditions.poll_get(&kio::Waiter::noop(), Kind::Video, "v"),

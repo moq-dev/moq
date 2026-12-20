@@ -260,8 +260,13 @@ impl Muxer {
 						if reading.newest_last {
 							reading.presented = Some(frame.timestamp);
 						}
-						// A group opens on a keyframe by convention.
-						frame.keyframe |= reading.decoded == 0;
+						// A group opens on a keyframe by convention; on audio, only a group's first
+						// frame starts a new group (CMAF marks every audio sample sync).
+						if matches!(self.kind, Kind::Audio(_)) {
+							frame.keyframe = reading.decoded == 0;
+						} else {
+							frame.keyframe |= reading.decoded == 0;
+						}
 						reading.decoded += 1;
 						cut.extend(parts.push(frame)?);
 					}
