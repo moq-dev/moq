@@ -351,7 +351,7 @@ class ReportTest(unittest.TestCase):
             report.rust(self.root)
         for data in (
             {"schema_version": 1, "mode": "bench"},
-            {"schema_version": 4, "mode": "bench"},
+            {"schema_version": 5, "mode": "bench"},
             {"schema_version": 2, "mode": "sim"},
             {"schema_version": 3, "mode": "sim"},
         ):
@@ -404,6 +404,29 @@ class ReportTest(unittest.TestCase):
         (self.root / "paired.json").unlink()
         with self.assertRaises(ValueError):
             report.gate(self.root)
+
+    def test_v4_unresolved_is_visible_and_never_fails_gate(self):
+        self.swole(
+            "kio",
+            {"lock": (100, 120, (1.2, 0.9, 1.3))},
+            base="c1",
+            schema_version=4,
+        )
+        path = self.root / "swole" / "kio.json"
+        data = json.loads(path.read_text())
+        data["clock_resolution_ns"] = 100
+        data["benchmarks"]["lock"]["change"].update(verdict="unresolved", reason="mixed_window")
+        path.write_text(json.dumps(data))
+        combined = report.paired(self.root, "c2")
+        self.assertEqual(combined["cases"][0]["verdict"], "unresolved")
+        self.assertEqual(combined["cases"][0]["reason"], "mixed_window")
+        (self.root / "paired.json").write_text(json.dumps(combined))
+        self.assertEqual(report.gate(self.root), 0)
+        page = self.root / "paired-page.json"
+        page.write_text(json.dumps({"sources": {"rust": combined}}))
+        html = report.paired_section(page)
+        self.assertIn('<details open class="flagged"><summary>Unresolved', html)
+        self.assertIn("mixed_window", html)
 
     def test_paired_reports_must_share_one_base(self):
         self.swole("kio", {"lock": (None, 1, None)}, base="c1")
