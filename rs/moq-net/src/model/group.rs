@@ -3394,7 +3394,12 @@ impl Producer {
 				return Err(err);
 			}
 		};
-		self.end(Some((end, spans, bind)))
+		let changed = (self.handle.cache.clone(), self.start);
+		let result = self.end(Some((end, spans, bind)));
+		if result.is_ok() {
+			changed.0.record_change(changed.1);
+		}
+		result
 	}
 
 	/// End the group without saying where it ends, returning the [`Finished`] group: every
@@ -4116,6 +4121,7 @@ impl Handle {
 	pub(super) fn adopt_head(&self, head: &Head) {
 		if let Some(adopted) = self.take_head(head) {
 			self.settle_head(adopted);
+			self.cache.record_change(self.start);
 		}
 	}
 
@@ -4337,6 +4343,7 @@ impl Handle {
 		}
 		guard.release(salvage);
 		guard.close();
+		self.cache.record_change(self.start);
 	}
 
 	/// Whether the group has been aborted (including pool eviction). The track's
@@ -4409,6 +4416,8 @@ impl Handle {
 			&& state.range_end.is_none()
 		{
 			state.range_end = Some(state.next_index);
+			drop(state);
+			self.cache.record_change(self.start);
 		}
 	}
 

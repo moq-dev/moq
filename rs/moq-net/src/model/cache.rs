@@ -1482,6 +1482,7 @@ pub(super) struct Track {
 
 	// A failed successor can restart the clock below it without taking the track's write lock.
 	loosened: Mutex<Changes>,
+	expiry: Mutex<ExpiryChanges>,
 
 	// What the frames this track's groups are still receiving may allocate up front,
 	// shared with every track minted from the same origin handle.
@@ -1562,13 +1563,35 @@ impl Largest {
 	}
 }
 
-/// Recent changes that can undo a ranked verdict. Keep a small batch inline so a
-/// relay can receive several streams between picks without storing a log per reader.
+/// Recent changes that can undo a ranked verdict or a fill's expiry. Keep a small batch inline
+/// so a relay can receive several streams between picks without storing a log per reader.
 /// A reader further behind simply judges its backlog again.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Changes {
+#[derive(Clone, Copy)]
+pub(super) struct Changes<const N: usize = 8> {
 	pub(super) count: usize,
-	pub(super) keys: [u64; 8],
+	pub(super) keys: [u64; N],
+}
+
+impl<const N: usize> Default for Changes<N> {
+	fn default() -> Self {
+		Self { count: 0, keys: [0; N] }
+	}
+}
+
+impl<const N: usize> Changes<N> {
+	fn push(&mut self, key: u64) {
+		self.keys[self.count % N] = key;
+		self.count = self.count.wrapping_add(1);
+	}
+}
+
+// Expiry also depends on ends and departure records. Keep these out of ranked seeks.
+#[derive(Default)]
+struct ExpiryChanges {
+	recent: Changes<64>,
+	waiters: kio::WaiterList,
+	// Only coalesce writes that no reader has observed yet.
+	pending: Option<u64>,
 }
 
 impl Track {
@@ -1714,6 +1737,7 @@ impl Track {
 			edges,
 			moves: AtomicU64::new(0),
 			loosened: Mutex::default(),
+			expiry: Mutex::default(),
 			seq: AtomicU64::new(0),
 			subscriber: AtomicI8::new(i8::MIN),
 			publisher: AtomicI8::new(0),
@@ -1938,12 +1962,41 @@ impl Track {
 		self.moves.load(Ordering::Relaxed) == moves
 	}
 
-	/// Remember a key whose arrival, failure or removal can soften a ranked verdict.
+	/// Remember a key whose arrival, failure, end or removal can move a verdict judged on it or
+	/// below it.
+	pub(super) fn record_change(&self, key: u64) {
+		let mut expiry = self.expiry.lock().unwrap_or_else(PoisonError::into_inner);
+		if expiry.pending == Some(key) {
+			return;
+		}
+		expiry.pending = Some(key);
+		expiry.recent.push(key);
+		let mut wake = expiry.waiters.take();
+		drop(expiry);
+		wake.wake();
+	}
+
+	/// Invalidate all expiry stretches after replacing track metadata or tearing down.
+	pub(super) fn record_reset(&self) {
+		let mut expiry = self.expiry.lock().unwrap_or_else(PoisonError::into_inner);
+		expiry.pending = None;
+		expiry.recent.count = expiry.recent.count.wrapping_add(expiry.recent.keys.len() + 1);
+		let mut wake = expiry.waiters.take();
+		drop(expiry);
+		wake.wake();
+	}
+
+	/// Subscribe and snapshot atomically so no change slips between the two.
+	pub(super) fn watch_changes(&self, waiter: &kio::Waiter) -> Changes<64> {
+		let mut expiry = self.expiry.lock().unwrap_or_else(PoisonError::into_inner);
+		waiter.register(&mut expiry.waiters);
+		expiry.pending = None;
+		expiry.recent
+	}
+
+	/// A ranked verdict can become fresh again.
 	pub(super) fn group_loosened(&self, key: u64) {
-		let mut changes = self.loosened.lock().unwrap_or_else(PoisonError::into_inner);
-		let at = changes.count % changes.keys.len();
-		changes.keys[at] = key;
-		changes.count = changes.count.wrapping_add(1);
+		self.loosened.lock().unwrap_or_else(PoisonError::into_inner).push(key);
 	}
 
 	/// Snapshot before judging, never holding this lock while consulting a group.

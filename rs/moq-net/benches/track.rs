@@ -777,6 +777,48 @@ fn track_evict_fanout(evict: &mut EvictFanout) {
 	}
 }
 
+/// Park readers on missing odd keys in a full pool before a burst of live groups.
+struct SparseFanout {
+	readers: Fanout,
+	writer: track::Requests,
+	burst: usize,
+}
+
+impl SparseFanout {
+	fn new(case: Case<(usize, usize)>) -> Self {
+		let (count, burst) = case.params;
+		let readers = Fanout::new(count);
+		let writer = readers.track.requests();
+		let mut sparse = Self { readers, writer, burst };
+		while sparse.readers.broadcast.info().pool.charged() < 2 * CACHE_CAPACITY {
+			sparse.write();
+			for (sub, waiter) in sparse.readers.subscribers.iter_mut().zip(&sparse.readers.waiters) {
+				assert!(matches!(sub.poll_recv_group(waiter), Poll::Ready(Ok(Some(_)))));
+				assert!(sub.poll_recv_group(waiter).is_pending());
+			}
+		}
+		sparse
+	}
+
+	fn write(&mut self) {
+		let key = self.readers.next;
+		let group = self
+			.writer
+			.create_group(Frame::new(at(key), self.readers.payload.clone()))
+			.unwrap();
+		group.finish_at(key + 1).unwrap();
+		self.readers.next += 2;
+	}
+}
+
+#[bench(args = evict_fanout_cases(), setup = SparseFanout::new, items = |case: Case<(usize,usize)>| case.params.1)]
+fn track_sparse_fanout(mut sparse: SparseFanout) -> SparseFanout {
+	for _ in 0..sparse.burst {
+		sparse.write();
+	}
+	sparse
+}
+
 /// Frames written per group in `track_fanout_frame`, after which the group rolls and every
 /// subscriber takes the next one: enough that the roll's cost per frame stays small.
 const FRAMES_PER_GROUP: usize = 256;
@@ -1478,7 +1520,10 @@ impl Sparse {
 		// Fill beyond the cache queue's initial power-of-two capacity outside timing.
 		// Its amortized growth is independent of how many ledger gaps remain open.
 		if gaps != 0 {
-			sparse.advance();
+			// Leave the newest group live with a gap above it. The first-park setup
+			// must measure the transition into a pending expiry, not a clean memo.
+			sparse.hand_out(sparse.next);
+			sparse.next += 2;
 		}
 		sparse
 	}
@@ -1537,6 +1582,24 @@ mod track_sparse_read {
 	#[bench(args = GAPS, setup = timed_sparse, items = |_| 2)]
 	fn timed(sparse: &mut Sparse) {
 		sparse.read_pair();
+	}
+}
+
+mod track_sparse_first_park {
+	use swole::bench;
+
+	use super::{GAPS, Sparse, timed_sparse, untimed_sparse};
+
+	#[bench(args = GAPS, setup = untimed_sparse)]
+	fn untimed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
+	}
+
+	#[bench(args = GAPS, setup = timed_sparse)]
+	fn timed(mut sparse: Sparse) -> Sparse {
+		assert!(sparse.sub.poll_recv_group(&sparse.waiter).is_pending());
+		sparse
 	}
 }
 
