@@ -52,6 +52,10 @@ lite-07 without an unused task set and its polling; keep the route stream's
 teardown order, and measure idle savings and active-stream churn before
 changing `kio::Tasks` storage generally.
 
+The first cut landed in `lite::subscriber::SubscriberDriver` with a
+`DiscoveryTasks` enum. The required 2,000-connection idle heap profile remains for
+the next pass.
+
 Method notes: an `async fn` stores each argument twice (as a capture and a
 local), and an `async` block that awaits a captured future stores it twice too,
 so a long-lived future is built from combinators or an `async move` block over

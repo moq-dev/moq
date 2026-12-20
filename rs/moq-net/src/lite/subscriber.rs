@@ -1256,16 +1256,9 @@ pub(super) struct SubscriberDriver {
 	cleanup: SubscriptionCleanup,
 	/// Which prefixes to ask the peer about.
 	discovery: crate::discovery::Discovery,
-	/// One machine per prefix asked about, each woken on its own so a wake polls
-	/// only the prefixes it concerns. Only an error ends the session; a prefix
-	/// finishing cleanly (publisher FIN) just retires.
-	announces: kio::Tasks<AnnouncePrefix>,
-	/// Each open prefix's machine in `announces`.
-	prefixes: HashMap<Path, kio::TaskKey>,
-	/// Lite-07: the route layer, which asks the peer for what discovery wants on the
-	/// session's one Announce Stream in place of `announces`. Parked in its own task set so
-	/// idle group/frame polls skip the route stream's channel polls and flushes.
-	routes: Option<(kio::Tasks<route_stream::RouteStream>, kio::TaskKey)>,
+	/// The discovery implementation is exclusive by protocol version. Keeping the
+	/// two implementations in one enum avoids retaining the legacy task set on lite-07.
+	discovery_tasks: DiscoveryTasks,
 	/// Drop the sources after active subscription cleanup but before the group receivers:
 	/// each lingering copy must end its open groups before their receivers cancel them.
 	sources: kio::Tasks<SourceServe>,
@@ -1274,6 +1267,22 @@ pub(super) struct SubscriberDriver {
 	bandwidth: Option<RecvBandwidth>,
 	/// Datagram receive; inert on a version or transport without datagrams.
 	datagrams: Option<DatagramRecv>,
+}
+
+enum DiscoveryTasks {
+	/// One machine per prefix, each woken independently. A clean publisher FIN retires
+	/// its prefix, while only an error ends the session. Dropping a machine resets its
+	/// stream and retracts its routes.
+	Announces {
+		tasks: kio::Tasks<AnnouncePrefix>,
+		prefixes: HashMap<Path, kio::TaskKey>,
+	},
+	/// Lite-07's one Announce Stream, kept separate from idle group/frame polls so
+	/// they skip its channel polls and flushes.
+	Routes {
+		tasks: kio::Tasks<route_stream::RouteStream>,
+		key: kio::TaskKey,
+	},
 }
 
 impl SubscriberDriver {
@@ -1289,13 +1298,16 @@ impl SubscriberDriver {
 		let lazy = client && !matches!(subscriber.version, Version::Lite03 | Version::Lite04);
 		Self {
 			discovery: crate::discovery::Discovery::new(&subscriber.origin, lazy, subscriber.runtime.clone()),
-			announces: kio::Tasks::new(),
-			prefixes: HashMap::new(),
-			routes: (subscriber.version.has_routes()).then(|| {
+			discovery_tasks: if subscriber.version.has_routes() {
 				let mut tasks = kio::Tasks::new();
 				let key = tasks.insert(route_stream::RouteStream::new(subscriber.clone(), publish));
-				(tasks, key)
-			}),
+				DiscoveryTasks::Routes { tasks, key }
+			} else {
+				DiscoveryTasks::Announces {
+					tasks: kio::Tasks::new(),
+					prefixes: HashMap::new(),
+				}
+			},
 			cleanup: SubscriptionCleanup(subscriber.subscribes.clone(), subscriber.datagrams.clone()),
 			uni: UniAccept::new(subscriber.clone(), early, trailing),
 			bandwidth: Some(RecvBandwidth::new(subscriber.clone())),
@@ -1360,33 +1372,35 @@ impl SubscriberDriver {
 				Poll::Ready(change) => Some(change),
 				Poll::Pending => None,
 			});
-			if let Some((tasks, key)) = &mut self.routes {
-				// An edit occupies the stream until its answer. Fold everything
-				// already ready into it so siblings need no extra round trip.
-				if let Some(first) = changes.next()
-					&& let Some(mut routes) = tasks.remove(*key)
-				{
-					routes.update(std::iter::once(first).chain(changes));
-					*key = tasks.insert(routes);
+			match &mut self.discovery_tasks {
+				DiscoveryTasks::Routes { tasks, key } => {
+					// An edit occupies the stream until its answer. Fold ready changes into it
+					// so siblings need no extra round trip.
+					if let Some(first) = changes.next()
+						&& let Some(mut routes) = tasks.remove(*key)
+					{
+						routes.update(std::iter::once(first).chain(changes));
+						*key = tasks.insert(routes);
+					}
+					let mut failed = None;
+					let _ = tasks.poll_each(waiter, |_, err| {
+						failed.get_or_insert(err);
+					});
+					if let Some(err) = failed {
+						return Poll::Ready(Err(err));
+					}
 				}
-				let mut failed = None;
-				let _ = tasks.poll_each(waiter, |_, err| {
-					failed.get_or_insert(err);
-				});
-				if let Some(err) = failed {
-					return Poll::Ready(Err(err));
-				}
-			} else {
-				for change in changes {
-					match change {
-						crate::discovery::Change::Open(prefix, snapshot) => {
-							let machine = AnnouncePrefix::new(self.subscriber.clone(), prefix.clone(), snapshot);
-							self.prefixes.insert(prefix, self.announces.insert(machine));
-						}
-						// Dropping the machine resets its stream and retracts its routes.
-						crate::discovery::Change::Close(prefix) => {
-							if let Some(key) = self.prefixes.remove(&prefix) {
-								self.announces.remove(key);
+				DiscoveryTasks::Announces { tasks, prefixes } => {
+					for change in changes {
+						match change {
+							crate::discovery::Change::Open(prefix, snapshot) => {
+								let machine = AnnouncePrefix::new(self.subscriber.clone(), prefix.clone(), snapshot);
+								prefixes.insert(prefix, tasks.insert(machine));
+							}
+							crate::discovery::Change::Close(prefix) => {
+								if let Some(key) = prefixes.remove(&prefix) {
+									tasks.remove(key);
+								}
 							}
 						}
 					}
@@ -1394,21 +1408,25 @@ impl SubscriberDriver {
 			}
 			let mut ended = Vec::new();
 			let mut failed = None;
-			let _ = self.announces.poll_each(waiter, |machine, res| match res {
-				Ok(()) => ended.push(machine.prefix),
-				Err(err) => {
-					failed.get_or_insert(err);
-				}
-			});
+			if let DiscoveryTasks::Announces { tasks, .. } = &mut self.discovery_tasks {
+				let _ = tasks.poll_each(waiter, |machine, res| match res {
+					Ok(()) => ended.push(machine.prefix),
+					Err(err) => {
+						failed.get_or_insert(err);
+					}
+				});
+			}
 			if let Some(err) = failed {
 				return Poll::Ready(Err(err));
 			}
 			if ended.is_empty() {
 				break;
 			}
-			for prefix in ended {
-				self.prefixes.remove(&prefix);
-				self.discovery.ended(&prefix);
+			if let DiscoveryTasks::Announces { prefixes, .. } = &mut self.discovery_tasks {
+				for prefix in ended {
+					prefixes.remove(&prefix);
+					self.discovery.ended(&prefix);
+				}
 			}
 		}
 		if let Poll::Ready(res) = self.uni.poll(waiter) {
@@ -1488,7 +1506,9 @@ impl Drop for SubscriberDriver {
 		// The route stream disconnects before `cleanup` aborts what is still subscribed, so
 		// the routes through this session have left the route layer by the time a reader
 		// sees its copy fail, and a front fails over rather than ending.
-		self.routes = None;
+		if let DiscoveryTasks::Routes { tasks, key } = &mut self.discovery_tasks {
+			let _ = tasks.remove(*key);
+		}
 	}
 }
 
