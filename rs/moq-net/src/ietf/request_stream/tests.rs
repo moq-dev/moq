@@ -59,6 +59,21 @@ async fn a_goaway_does_not_cancel_a_pending_request() {
 	}
 }
 
+/// A session close racing a request stream FIN reports the session's terminal error.
+#[kio::test]
+async fn a_session_close_wins_over_a_request_stream_fin() {
+	use crate::lite::test_transport::ScriptedSession;
+
+	let session = ScriptedSession::new(Vec::new());
+	let transport = crate::driver::Transport::new(session.clone());
+	let mut stream = Stream::open(&transport, Version::Draft22).await.unwrap();
+	let mut messages = Messages::new(transport);
+	crate::transport::poll::Session::close(&session, 0x1, "closed");
+
+	let err = messages.message(&mut stream.reader).await.unwrap_err();
+	assert!(matches!(err, Error::Session(_)), "{err:?}");
+}
+
 #[test]
 fn delivery_timeouts_on_subscription_updates_are_accepted() {
 	for version in [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23] {

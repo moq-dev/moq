@@ -163,7 +163,16 @@ impl Messages {
 	) -> Poll<Result<Framed, Error>> {
 		match ready!(self.poll_next(reader, waiter))? {
 			Some(framed) => Poll::Ready(Ok(framed)),
-			None => Poll::Ready(Err(self.failed(Error::ProtocolViolation))),
+			None => {
+				// A session close can race the request stream's FIN. Preserve the
+				// terminal session error so a pending request is rejected for the
+				// cause that ended its connection, rather than being reported as a
+				// malformed peer message.
+				match self.session.poll_closed(waiter) {
+					Poll::Ready(err) => Poll::Ready(Err(Error::from_transport(err))),
+					Poll::Pending => Poll::Ready(Err(self.failed(Error::ProtocolViolation))),
+				}
+			}
 		}
 	}
 
