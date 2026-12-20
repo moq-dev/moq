@@ -27,4 +27,3 @@ This epic's own closing work, once all children merge:
 
 - Routing concept page (`doc/concept/routing.md`) - the shipped route layer that moves under `rs/kixel-net`, and the standing route-layer decisions it keeps
 - [Cache-aware routing](/quest/0.23/cache-routing/README.md) - multicast-only warm pulls layered on top of Kixel's cold route costs
-- [Route health](/quest/0.22.x/route-health/README.md) - metadata-only standby failover on MoQ tracks

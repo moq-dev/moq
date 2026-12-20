@@ -898,6 +898,17 @@ impl MockSession {
 		link.held_uni.lock().unwrap().as_ref().map_or(0, Vec::len)
 	}
 
+	/// Drop overflow from the tail of the stalled stream queue, keeping the oldest streams.
+	pub fn trim_unis(&self, capacity: usize) -> usize {
+		let link = &self.side.out;
+		link.settle();
+		let mut held = link.held_uni.lock().unwrap();
+		let queue = held.as_mut().expect("not holding");
+		let before = queue.len();
+		queue.truncate(capacity);
+		before - queue.len()
+	}
+
 	/// Deliver only the oldest held uni stream, and keep holding the rest.
 	pub fn release_oldest_uni(&self) {
 		let link = &self.side.out;

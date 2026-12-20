@@ -247,13 +247,24 @@ never has to move to an edge/core layout.
 
 ## Failure detection
 
-Failover is not instant: how fast a loss is noticed is separate from how fast
-routing recovers. A session that closes cleanly, or a peer that sends GOAWAY,
-takes effect at once. A peer that vanishes is noticed in two steps: once its
-link goes unheard for two PING intervals its routes rank as draining, so a
-healthy alternative wins while the session stays open, and hearing the peer
-again restores them; the session itself closes only at the QUIC idle timeout. See [Failure detection](/bin/relay/cluster#failure-detection) for the
-settings and the opt-in standby that watches a second route per track.
+A clean close or GOAWAY takes effect immediately. After two PING intervals
+without hearing from a peer, the relay ranks its routes as draining until it
+hears from the peer again. The QUIC idle timeout (10 s by default) closes the
+session. Shortening it can disconnect slow peers and cannot detect stalled
+video while audio or control traffic keeps the session alive.
+
+For that case, enable [`cluster.standby`](/bin/relay/cluster#failure-detection)
+on the relay that can choose another path. On moq-lite-07 it watches frame
+headers on one alternate route to the same publisher-supplied identity per
+track with payload demand. Readers share that extra subscription. If a
+reported frame is still missing after the readers' max age (2 s when unset),
+only that track moves. It resumes at the first missing frame and stays on
+the working route even after the cheaper one recovers.
+
+When both routes go quiet, the relay keeps reading the same route and tries
+other standbys with increasing waits. If several publishers share a path,
+the same option also lets an advancing publisher replace a silent one for
+unpinned readers after the relay checks the silent publisher's other routes.
 
 ## Checking a deployment
 
