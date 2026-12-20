@@ -22,14 +22,9 @@ fn addr(port: u16) -> SocketAddr {
 	([127, 0, 0, 1], port).into()
 }
 
-/// A session's route over `registry`, sending on a socket the model never uses.
+/// A session's route over `registry`.
 fn route(ufrag: &str, registry: Registry) -> Route {
-	static STATE: LazyLock<Arc<UdpSocketState>> = LazyLock::new(|| {
-		let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-		Arc::new(UdpSocketState::new((&socket).into()).unwrap())
-	});
 	Route {
-		state: STATE.clone(),
 		paths: VecDeque::new(),
 		ufrag: ufrag.into(),
 		registry: Arc::new(Mutex::new(registry)),
@@ -144,12 +139,7 @@ impl State {
 	// Keep the reverse index even for closed sessions. A later Registration
 	// drop may see stale entries after lazy promotion to a new holder.
 	fn registry(&self) -> (Registry, Vec<mpsc::Receiver<Packet>>) {
-		let mut r = Registry {
-			hmac: rind_str0m::default_provider().sha1_hmac_provider,
-			by_ufrag: HashMap::new(),
-			by_addr: HashMap::new(),
-			claims: HashMap::new(),
-		};
+		let mut r = Registry::new();
 		let mut receivers = Vec::new();
 		for (i, inbox) in self.inboxes.iter().enumerate() {
 			if *inbox == Inbox::Absent {

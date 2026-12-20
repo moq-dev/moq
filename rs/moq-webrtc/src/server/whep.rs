@@ -187,7 +187,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// with what the catalog actually has, instead of agreeing to a codec we can't
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
-	let (creds, inbound, registration) = mux.register();
+	let (creds, inbound, registration) = mux.register()?;
 	let raw_packets = rate.is_some();
 	let mut rtc = session::rtc_config_with_codecs(&codecs)
 		.enable_raw_packets(raw_packets)

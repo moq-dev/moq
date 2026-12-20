@@ -261,7 +261,7 @@ async fn view_frame(capped: bool, lose_second: bool, burst: Duration) {
 	if let Some(bytes) = before_loss {
 		// Both the lost primary and its repair crossed the sender's socket.
 		assert!(session.await.unwrap_err().is_cancelled());
-		peer.drain_loopback(&server.mux().socket()).await;
+		peer.drain_loopback(server.mux().socket().udp()).await;
 		assert_eq!(registry.snapshot().sessions()[0].1.wire_tx, bytes.load(Relaxed));
 	}
 }

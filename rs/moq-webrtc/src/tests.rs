@@ -1,5 +1,6 @@
 mod clean_end;
 mod ffmpeg;
+mod shared_port;
 mod wire;
 use std::time::Duration;
 
@@ -113,6 +114,14 @@ async fn serve_whep(origin: &moq_net::origin::Producer) -> (url::Url, tokio::tas
 	let server = Server::bind("127.0.0.1:0".parse().unwrap(), server::Config::default())
 		.await
 		.unwrap();
+	serve_whep_on(server, origin).await
+}
+
+/// [`serve_whep`] on `server`.
+async fn serve_whep_on(
+	server: Server,
+	origin: &moq_net::origin::Producer,
+) -> (url::Url, tokio::task::JoinHandle<()>, Sessions) {
 	let whep_origin = origin.consume();
 	let (sessions_tx, sessions) = tokio::sync::mpsc::channel(1);
 	let app = Router::new().route(

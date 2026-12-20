@@ -250,7 +250,7 @@ async fn a_shared_datagram_counts_once() {
 	let addr = peer.local_addr().unwrap();
 	let registry = stats::Registry::new(stats::Config::new());
 	let register = |label: &'static str| {
-		let (creds, inbound, registration) = mux.register();
+		let (creds, inbound, registration) = mux.register().unwrap();
 		let stats = registry
 			.tier(stats::Tier::new(moq_net::Path::from_static(label)))
 			.session(stats::SessionInfo::new(moq_net::Path::empty()));
@@ -307,7 +307,7 @@ async fn a_shared_datagram_counts_once() {
 		StunMessage::binding_request("peer:local", id, true, 0, 1, false),
 		"pass",
 	);
-	holder.socket.sender.udp.writable().await.unwrap();
+	holder.socket.sender.udp().writable().await.unwrap();
 	holder.send(&check, addr, None);
 	let mut buf = [0; 1024];
 	let len = peer.recv(&mut buf).await.unwrap();
@@ -359,7 +359,7 @@ async fn dial_policy_guards_immediate_and_queued_sends() {
 	let mut agent = unpolled(kuic_sock::DialPolicy::public());
 	agent.send(&[1], dst, None);
 	assert!(agent.driver.outbox.is_empty());
-	agent.socket.sender.udp.writable().await.unwrap();
+	agent.socket.sender.udp().writable().await.unwrap();
 	agent.send(&[2], dst, None);
 	assert_eq!(
 		peer.recv_from(&mut [0]).unwrap_err().kind(),

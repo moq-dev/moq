@@ -6,7 +6,7 @@
 
 ## Plan
 
-Updated 2026-12-18 (maintainer, `/quest-plan` pre-`0.22.x` audit): ✅ revert [moq-dev/moq#12269](https://github.com/moq-dev/moq/pull/12269) from `0.22.0` and re-land it here once upstream `kodecs-srt` fixes silent-peer aborts (rejected: keeping `#12269` on `main` with silent-peer aborts broken and an unconditional `moq-tokio` dep while `one-port/rtc-feed.md` is still open).
+Updated 2026-12-18 (maintainer, `/quest-plan` pre-`0.22.x` audit): ✅ revert [moq-dev/moq#12269](https://github.com/moq-dev/moq/pull/12269) from `0.22.0` and re-land it here once upstream `kodecs-srt` fixes silent-peer aborts (rejected: keeping `#12269` on `main` with silent-peer aborts broken and an unconditional `moq-tokio` dep while `one-port/rtc-feed.md` is still open; that quest has since landed as `moq_webrtc::Server::feed`).
 
 - **Re-land shared-socket SRT demux from `#12269`**: restore `kuic_sock::demux::{SrtOwner, Flows::srt_owner, Route::Srt}`, `moq_tokio::quic::demux::{Srt, Demux::srt}`, `moq_relay::Relay::srt`, and `moq_srt::Server::feed`, **gating `Server::feed` and `dep:moq-tokio` in `rs/moq-srt/Cargo.toml` behind an opt-in `demux` feature** (avoiding an unconditional `moq-tokio` dependency for standalone SRT callers).
 - **Abort silent SRT ingests**: decided 2026-11-28 (maintainer) to record the close cause in `kodecs-srt`'s state machine ([moq-dev/kodecs#354](https://github.com/moq-dev/kodecs/issues/354)). Once released, `moq-srt`'s `Connection` task (`rs/moq-srt/src/srt.rs`) reports the cause with the end of its stream, and `serve_publish` finishes the broadcast only on a valid peer Shutdown control packet (aborts on silence past the peer idle timeout).

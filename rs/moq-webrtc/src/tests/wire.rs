@@ -140,7 +140,7 @@ async fn whep_counts_the_viewers_datagrams() {
 	.await;
 	task.abort();
 	assert!(task.await.unwrap_err().is_cancelled());
-	peer.drain_loopback(&server.mux().socket()).await;
+	peer.drain_loopback(server.mux().socket().udp()).await;
 	let sent = presence(&registry, "gateway").wire_tx;
 	assert!(sent >= before + 3 * MIN_WIRE);
 	assert_eq!(sent, presence(&registry, "peer").wire_rx);

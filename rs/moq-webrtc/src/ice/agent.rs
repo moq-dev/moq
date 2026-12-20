@@ -10,7 +10,7 @@ use str0m::ice::{StunMessage, TransId};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, IceConnectionState, Input, Output, Rtc};
 
-use super::{Packet, Socket};
+use super::{Packet, Pin, Socket};
 
 /// Backstop deadline for reaching a connected ICE state, covering the one case
 /// str0m's agent deliberately never times out: a peer that provides no remote
@@ -111,6 +111,9 @@ pub struct Agent {
 	socket: Socket,
 	/// Whether the UDP socket needs IPv4 destinations mapped.
 	socket_v6: bool,
+	/// The remote str0m sends DTLS and media to, which only goes to the pair ICE selected,
+	/// kept routed to WebRTC on a shared port until ICE moves or the connection ends.
+	selected: Option<(SocketAddr, Pin)>,
 	driver: Driver<Event>,
 	/// The peer's ICE password, to complete its answers to checks that leave out
 	/// XOR-MAPPED-ADDRESS (see [`super::answer`]).
@@ -297,7 +300,7 @@ impl Agent {
 	}
 
 	pub fn with_raw_packets(rtc: Rtc, socket: Socket, raw_packets: bool) -> std::io::Result<Self> {
-		let socket_v6 = socket.sender.udp.local_addr()?.is_ipv6();
+		let socket_v6 = socket.sender.link.v6()?;
 		let now = Instant::now();
 		let mut agent = Self {
 			egress: None,
@@ -306,6 +309,7 @@ impl Agent {
 			driver: Driver::new(now, socket.sender.route.is_some()),
 			socket,
 			socket_v6,
+			selected: None,
 			peer_password: None,
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
@@ -385,15 +389,14 @@ impl Agent {
 				self.rtc.is_connected() && !self.egress.as_ref().is_some_and(|e| e.pending()),
 			) {
 				Action::Event(event) => return Ok(Some(event)),
-				Action::Failed(err) => return Err(err),
+				Action::Failed(err) => {
+					// Nothing reaches an ended connection, so the shared port may route its pair elsewhere.
+					self.selected = None;
+					return Err(err);
+				}
 				Action::Send((data, dst, ip)) => {
-					let result = match self.socket.sender.udp.writable().await {
-						Ok(()) => poll_send(&self.socket.sender, data, *dst, *ip),
-						Err(err) => Poll::Ready(Err(err)),
-					};
-					if let Poll::Ready(result) = result {
-						self.driver.complete_send(result);
-					}
+					let result = self.socket.sender.send(data, *dst, *ip).await;
+					self.driver.complete_send(result);
 					continue;
 				}
 				Action::Close => {
@@ -474,6 +477,10 @@ impl Agent {
 					return;
 				}
 				Output::Transmit(mut transmit) => {
+					// str0m sends only STUN (0..=3, RFC 7983) on pairs it has not selected.
+					if transmit.contents.first().is_some_and(|first| *first > 3) {
+						self.select(transmit.destination);
+					}
 					let ip = self
 						.socket
 						.sender
@@ -521,8 +528,26 @@ impl Agent {
 			return;
 		}
 		let dst = to_family(dst, self.socket_v6);
-		let result = poll_send(&self.socket.sender, data, dst, ip);
+		let result = self.socket.sender.try_send(data, dst, ip);
 		self.driver.transmit(data, dst, ip, result);
+	}
+
+	/// Pin `remote`, the pair ICE now sends on, releasing the pair it replaced.
+	fn select(&mut self, remote: SocketAddr) {
+		let remote = canonical(remote);
+		if self.selected.as_ref().is_some_and(|(selected, _)| *selected == remote) {
+			return;
+		}
+		self.selected = self.socket.sender.link.pin(remote).map(|pin| {
+			tracing::debug!(%remote, "pinned the selected pair");
+			(remote, pin)
+		});
+	}
+
+	/// The remote pinned to WebRTC on a shared port, if any.
+	#[cfg(test)]
+	pub(crate) fn pinned(&self) -> Option<SocketAddr> {
+		self.selected.as_ref().map(|(remote, _)| *remote)
 	}
 
 	fn receive(&mut self, packet: Packet) {
@@ -607,22 +632,6 @@ impl Agent {
 			.verify(password, hmac)
 			.then(|| answer.complete(local, password, hmac))
 	}
-}
-
-fn poll_send(
-	socket: &super::Sender,
-	data: &[u8],
-	dst: SocketAddr,
-	src_ip: Option<IpAddr>,
-) -> Poll<std::io::Result<()>> {
-	let result = socket.try_send(data, dst, src_ip);
-	if result
-		.as_ref()
-		.is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
-	{
-		return Poll::Pending;
-	}
-	Poll::Ready(result)
 }
 
 /// How to attribute a binding response and whether to remember its return path.

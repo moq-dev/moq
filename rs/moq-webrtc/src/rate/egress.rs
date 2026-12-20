@@ -3,6 +3,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::task::Poll;
 
 use kio::clock::Instant;
 use moq_net::bandwidth::{Limit, Rate};
@@ -239,7 +240,7 @@ impl Egress {
 		Ok(None)
 	}
 
-	fn repair(&mut self, bytes: u64, now: Instant, send: impl FnOnce() -> std::io::Result<()>) -> bool {
+	fn repair(&mut self, bytes: u64, now: Instant, send: impl FnOnce() -> Poll<std::io::Result<()>>) -> bool {
 		// A repair may interleave with packetization. Only the session or
 		// flush can retire the audio lane and resume polling its channel.
 		self.update_limit(now);
@@ -249,9 +250,16 @@ impl Egress {
 		{
 			return false;
 		}
-		if let Err(err) = send() {
-			tracing::debug!(%err, "could not send repair");
-			return false;
+		match send() {
+			Poll::Ready(Ok(())) => {}
+			Poll::Ready(Err(err)) => {
+				tracing::debug!(%err, "could not send repair");
+				return false;
+			}
+			Poll::Pending => {
+				tracing::debug!("could not send repair: the socket is full");
+				return false;
+			}
 		}
 		self.meter
 			.charge(bytes, now)
@@ -291,16 +299,27 @@ impl Egress {
 			AudioLane::Waiting(_) => return Ok(()),
 		};
 		let packet = queue.front().expect("checked the active head");
-		let sent = socket.try_send(&packet.data, packet.dst, packet.ip);
-		if matches!(&sent, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock) {
-			tokio::select! {
-				_ = self.limit.changed() => {},
-				_ = wait_until(expires) => {},
-				ready = socket.udp.writable() => ready?,
+		let mut now = now;
+		let sent = match socket.try_send(&packet.data, packet.dst, packet.ip) {
+			Poll::Ready(sent) => sent,
+			Poll::Pending => {
+				let sent = tokio::select! {
+					// A cap change or the head expiring picks the next packet afresh.
+					biased;
+					_ = self.limit.changed() => None,
+					_ = wait_until(expires) => None,
+					sent = socket.send(&packet.data, packet.dst, packet.ip) => Some(sent),
+				};
+				let Some(sent) = sent else {
+					self.update(Instant::now());
+					return Ok(());
+				};
+				// Charge at the send, so time spent blocked earns no credit twice. Nothing
+				// else charged meanwhile, and credit only grows with time.
+				now = Instant::now();
+				sent
 			}
-			self.update(Instant::now());
-			return Ok(());
-		}
+		};
 		let packet = queue.pop_front().expect("sent the active head");
 		let finished_audio = audio && queue.is_empty();
 		if finished_audio {

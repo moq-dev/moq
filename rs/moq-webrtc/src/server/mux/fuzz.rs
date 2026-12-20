@@ -89,12 +89,7 @@ fn signed(data: &[u8], pass: &str, hmac: &dyn str0m::crypto::Sha1HmacProvider) -
 /// signed reaches that session.
 pub(crate) fn stun(mut data: &[u8]) -> bool {
 	let hmac = rind_str0m::default_provider().sha1_hmac_provider;
-	let registry = Arc::new(Mutex::new(Registry {
-		hmac,
-		by_ufrag: HashMap::new(),
-		by_addr: HashMap::new(),
-		claims: HashMap::new(),
-	}));
+	let registry = Arc::new(Mutex::new(Registry::new()));
 	let mut sessions: Vec<_> = (0..SESSIONS)
 		.map(|index| {
 			let creds = IceCreds {
@@ -154,7 +149,6 @@ pub(crate) fn stun(mut data: &[u8]) -> bool {
 			Step::Confirm(index, src) => {
 				if sessions[index].2.is_some() {
 					let route = Route {
-						state: unused_state(),
 						paths: VecDeque::new(),
 						ufrag: sessions[index].0.ufrag.clone(),
 						registry: registry.clone(),
@@ -222,15 +216,6 @@ fn consistent(registry: &Registry) {
 			entry.ufrag
 		);
 	}
-}
-
-/// A socket state for a [`Route`] that never sends.
-fn unused_state() -> Arc<UdpSocketState> {
-	static STATE: std::sync::LazyLock<Arc<UdpSocketState>> = std::sync::LazyLock::new(|| {
-		let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a loopback socket binds");
-		Arc::new(UdpSocketState::new((&socket).into()).expect("a socket has state"))
-	});
-	STATE.clone()
 }
 
 /// Binding requests to each session, signed and not, from contending sources, with sessions ending

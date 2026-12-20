@@ -30,7 +30,7 @@ because it left `kuic-sock` and `moq-srt` half-wired, and re-lands cleanly in
 [fork](https://github.com/moq-dev/kodecs/tree/main/kodecs-srt) of srt-rs.
 
 Decided 2026-10-05, from moq.pro's audit: `moq-webrtc` taking a fed socket
-([rtc-feed](/quest/0.22.x/one-port/rtc-feed.md)) joins this line, and
+(landed as `moq_webrtc::Server::feed`) joins this line, and
 [the io_uring demux](/quest/m3/uring-demux.md) is planned beside it, all in
 m2 rather than m3, since moq.pro's edge cutover and its uring rollout wait on
 them.
@@ -81,9 +81,9 @@ One OS socket, or one shard of a reuseport group, is read by the QUIC
 endpoint's own socket, which keeps QUIC in place and copies every other
 class into that stack's bounded feed, shared by every shard. Sends go
 straight to the shared socket, so every stack answers from the same address
-and port. `moq-webrtc`'s `Mux` already demuxes STUN by ufrag
-internally and takes a fed socket in
-[WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md). `moq-srt`
+and port. `moq-webrtc`'s `Mux` demuxes STUN by ufrag internally, and
+`moq_webrtc::Server::feed` serves it from the `WebRtc` feed, pinning each
+session's selected remote. `moq-srt`
 feeds the SRT share's datagrams to `kodecs-srt`'s sans-io state machines.
 
 ### STUN

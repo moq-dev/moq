@@ -37,14 +37,22 @@
 //! A session holds or claims at most [`MAX_ADDRS`] addresses, least recently signed
 //! first out, so a peer signing requests from rotating spoofed sources grows only its
 //! own short list, and a session's end removes its entries without a sweep.
+//!
+//! The socket is either bound by the mux, or a port shared with other stacks that
+//! feeds the mux the WebRTC media path ([`Feed`]), such as a QUIC listener's
+//! [`moq_tokio::quic::demux::WebRtc`]. A feed that ends closes every session and
+//! refuses new ones, since nothing will reach them again.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::IoSliceMut;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
-use crate::ice::{Inbound, Packet};
+use crate::ice::{Inbound, Link, Packet, Transmit};
+use bytes::Bytes;
 use kuic_sock::udp::{RecvMeta, UdpSocketState};
+use moq_tokio::quic::demux::WebRtc;
 use socket2::{Domain, Protocol, Socket, Type};
 use str0m::ice::{IceCreds, StunMessage};
 use tokio::io::Interest;
@@ -72,6 +80,8 @@ struct Registry {
 	/// Source address -> the session a signed binding request claimed it for while
 	/// another session holds it, until [`Route::confirm`] or the holder's end.
 	claims: HashMap<SocketAddr, Arc<Entry>>,
+	/// The feed ended: every session was dropped, and no new one registers.
+	closed: bool,
 }
 
 /// A registered session and the addresses it holds or claims.
@@ -90,17 +100,17 @@ struct Entry {
 
 /// The shared media socket plus its demux routing table.
 ///
-/// One per [`Server`](crate::server::Server), bound when the server is.
+/// One per [`Server`](crate::server::Server), bound or fed when the server is.
 pub(crate) struct Mux {
-	socket: Arc<UdpSocket>,
-	state: Arc<UdpSocketState>,
-	/// The address `socket` is bound to.
+	/// Sends from the shared socket.
+	link: Link,
+	/// The address the shared socket is bound to.
 	local: SocketAddr,
 	registry: Arc<Mutex<Registry>>,
 	/// ICE host candidates to advertise: the configured addresses (or the
 	/// bound address if none).
 	candidates: Vec<SocketAddr>,
-	/// The task reading `socket`, which holds it open until aborted.
+	/// The task reading the socket or feed, which holds it open until aborted.
 	demux: tokio::task::JoinHandle<()>,
 }
 
@@ -133,7 +143,6 @@ impl Drop for Registration {
 
 /// A session's handle on its routing, which it confirms an address on.
 pub(crate) struct Route {
-	pub(crate) state: Arc<UdpSocketState>,
 	// The public candidate can be forwarded to a different local IP. Keep each
 	// peer's paths separate, even when it checks several candidates at once.
 	paths: VecDeque<((SocketAddr, SocketAddr), IpAddr)>,
@@ -173,6 +182,24 @@ impl Route {
 }
 
 impl Registry {
+	fn new() -> Self {
+		Self {
+			hmac: rind_str0m::default_provider().sha1_hmac_provider,
+			by_ufrag: HashMap::new(),
+			by_addr: HashMap::new(),
+			claims: HashMap::new(),
+			closed: false,
+		}
+	}
+
+	/// Drop every session, ending each one's inbound, and refuse new ones.
+	fn close(&mut self) {
+		self.closed = true;
+		self.by_ufrag.clear();
+		self.by_addr.clear();
+		self.claims.clear();
+	}
+
 	fn register(&mut self, creds: &IceCreds, sender: mpsc::Sender<Packet>) {
 		let entry = Arc::new(Entry {
 			ufrag: creds.ufrag.clone(),
@@ -322,24 +349,55 @@ impl Mux {
 		let state = Arc::new(UdpSocketState::new(socket.as_ref().into())?);
 		let candidates = advertised_candidates(ice_candidates, local)?;
 
-		let crypto = rind_str0m::default_provider();
-		let registry = Arc::new(Mutex::new(Registry {
-			hmac: crypto.sha1_hmac_provider,
-			by_ufrag: HashMap::new(),
-			by_addr: HashMap::new(),
-			claims: HashMap::new(),
-		}));
-		let demux = tokio::spawn(demux(socket.clone(), state.clone(), registry.clone()));
-
 		tracing::info!(?candidates, bound = %local, "webrtc media mux listening");
-		Ok(Self {
-			state,
-			socket,
+		let link = Link::Udp {
+			socket: socket.clone(),
+			state: Some(state.clone()),
+		};
+		Ok(Self::start(link, local, candidates, move |registry| {
+			demux(socket, state, registry)
+		}))
+	}
+
+	/// Serve the WebRTC media path a listener on a shared port diverts to `webrtc`,
+	/// answering through that port. Candidates are chosen as [`Self::bind`] does, against
+	/// the port's address.
+	pub(crate) fn feed(webrtc: WebRtc, ice_candidates: &[SocketAddr]) -> Result<Self> {
+		let local = webrtc
+			.local_addr()
+			.ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the webrtc feed has no listening socket"))?;
+		// ICE on a real socket races the network on the host clock.
+		kio::clock::host_time();
+		Self::fed(Arc::new(webrtc), local, ice_candidates)
+	}
+
+	/// Serve the datagrams `feed` delivers, sending through it, on a port bound at `local`.
+	fn fed<F: Feed>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
+		let candidates = advertised_candidates(ice_candidates, local)?;
+		tracing::info!(?candidates, shared = %local, "webrtc media mux fed from a shared port");
+		let link = Link::Shared(feed.clone());
+		Ok(Self::start(link, local, candidates, move |registry| {
+			follow(feed, registry)
+		}))
+	}
+
+	/// Run `reader`, which routes what reaches the shared socket into the registry, until
+	/// the mux drops.
+	fn start<R: Future<Output = ()> + Send + 'static>(
+		link: Link,
+		local: SocketAddr,
+		candidates: Vec<SocketAddr>,
+		reader: impl FnOnce(Arc<Mutex<Registry>>) -> R,
+	) -> Self {
+		let registry = Arc::new(Mutex::new(Registry::new()));
+		let demux = tokio::spawn(reader(registry.clone()));
+		Self {
+			link,
 			local,
 			registry,
 			candidates,
 			demux,
-		})
+		}
 	}
 
 	/// The address the shared socket is bound to.
@@ -350,17 +408,22 @@ impl Mux {
 	/// Mint ICE credentials for a new session and register its inbox. Returns
 	/// the credentials (set on the session's [`Rtc`](str0m::Rtc) so the demux's
 	/// ufrag lookup matches), the inbox receiver the session reads from, and a
-	/// [`Registration`] guard the session task must hold for its lifetime.
-	pub(crate) fn register(&self) -> (IceCreds, Inbound, Registration) {
+	/// [`Registration`] guard the session task must hold for its lifetime. Fails
+	/// once a feed ended.
+	pub(crate) fn register(&self) -> Result<(IceCreds, Inbound, Registration)> {
 		let creds = IceCreds::new();
 		let (tx, rx) = mpsc::channel(crate::ice::INBOX);
-		self.registry.lock().unwrap().register(&creds, tx);
+		let mut registry = self.registry.lock().unwrap();
+		if registry.closed {
+			return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the webrtc feed ended").into());
+		}
+		registry.register(&creds, tx);
+		drop(registry);
 		let registration = Registration {
 			ufrag: creds.ufrag.clone(),
 			registry: self.registry.clone(),
 		};
 		let route = Route {
-			state: self.state.clone(),
 			paths: VecDeque::new(),
 			ufrag: creds.ufrag.clone(),
 			registry: self.registry.clone(),
@@ -370,12 +433,12 @@ impl Mux {
 			route: Some(route),
 			failure: None,
 		};
-		(creds, inbound, registration)
+		Ok((creds, inbound, registration))
 	}
 
 	/// The shared socket, handed to each session for sending.
-	pub(crate) fn socket(&self) -> Arc<UdpSocket> {
-		self.socket.clone()
+	pub(crate) fn socket(&self) -> Link {
+		self.link.clone()
 	}
 
 	/// ICE host candidates to advertise in the SDP answer, defaulting to the bound address or loopback.
@@ -408,29 +471,80 @@ async fn demux(socket: Arc<UdpSocket>, state: Arc<UdpSocketState>, registry: Arc
 				continue;
 			}
 		};
-		// A dual-stack bind reports IPv4 peers as `::ffff:a.b.c.d`; unmap before
-		// this address becomes a registry key or reaches ICE (see `crate::ice::canonical`).
-		let src = crate::ice::canonical(meta.addr);
 		// GRO may deliver several datagrams in one read. An empty UDP packet has zero stride.
 		for data in buf[..meta.len].chunks(meta.stride.max(1)) {
-			let datagram = Datagram::parse(data);
-			let (targets, signed) = registry.lock().unwrap().route(src, &datagram);
-			// DTLS fanned out to a claimant counts once. A shared STUN answer counts
-			// only on the session whose check it answers.
-			let mut counted = false;
-			for entry in targets.into_iter().flatten() {
-				// A full inbox drops the packet, just like a UDP socket.
-				let sent = entry.sender.try_send(Packet {
-					data: data.to_vec(),
-					src,
-					dst_ip: meta.dst_ip,
-					signed,
-					copy: counted,
-				});
-				counted |= sent.is_ok() && matches!(datagram, Datagram::Dtls);
-			}
+			dispatch(&registry, meta.addr, meta.dst_ip, data);
 		}
 	}
+}
+
+/// Deliver a datagram from `src` that reached `dst_ip` to its sessions.
+fn dispatch(registry: &Mutex<Registry>, src: SocketAddr, dst_ip: Option<IpAddr>, data: &[u8]) {
+	// A dual-stack bind reports IPv4 peers as `::ffff:a.b.c.d`; unmap before
+	// this address becomes a registry key or reaches ICE (see `crate::ice::canonical`).
+	let src = crate::ice::canonical(src);
+	let datagram = Datagram::parse(data);
+	let (targets, signed) = registry.lock().unwrap().route(src, &datagram);
+	// DTLS fanned out to a claimant counts once. A shared STUN answer counts
+	// only on the session whose check it answers.
+	let mut counted = false;
+	for entry in targets.into_iter().flatten() {
+		// A full inbox drops the packet, just like a UDP socket.
+		let sent = entry.sender.try_send(Packet {
+			data: data.to_vec(),
+			src,
+			dst_ip,
+			signed,
+			copy: counted,
+		});
+		counted |= sent.is_ok() && matches!(datagram, Datagram::Dtls);
+	}
+}
+
+/// A datagram a [`Feed`] delivers: its contents, its source, and the local IP it reached.
+type Fed = (Bytes, SocketAddr, Option<IpAddr>);
+
+/// A port shared with other stacks, which delivers the WebRTC media path and sends
+/// replies from the same port.
+trait Feed: Transmit {
+	/// The next datagram, or `None` once nothing more will arrive.
+	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>>;
+}
+
+impl Feed for WebRtc {
+	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>> {
+		WebRtc::poll_recv(self, waiter).map(|datagram| datagram.map(|d| (d.data, d.remote, d.local)))
+	}
+}
+
+// The listener's socket wakes every sender blocked on it, so any number may wait.
+impl Transmit for WebRtc {
+	fn poll_send(&self, waiter: &kio::Waiter, transmit: &kuic_sock::udp::Transmit<'_>) -> Poll<io::Result<()>> {
+		WebRtc::poll_send(self, waiter, transmit)
+	}
+
+	fn pin(&self, remote: SocketAddr) -> crate::ice::Pin {
+		Box::new(WebRtc::pin(self, remote))
+	}
+}
+
+/// Route everything `feed` delivers until it ends, then close every session.
+async fn follow<F: Feed>(feed: Arc<F>, registry: Arc<Mutex<Registry>>) {
+	// Listeners on other threads can keep the feed ready forever, and tokio's budget cannot
+	// see a kio poll, so this yields on its own to let the sessions it feeds run.
+	let mut budget = kio::coop::Budget::new(64);
+	loop {
+		let next = kio::wait(|waiter| {
+			std::task::ready!(budget.poll_yield(waiter));
+			feed.poll_recv(waiter)
+		});
+		let Some((data, src, dst_ip)) = next.await else {
+			break;
+		};
+		dispatch(&registry, src, dst_ip, &data);
+	}
+	tracing::warn!("the webrtc feed ended: its shared port's listener is gone, so every session closes");
+	registry.lock().unwrap().close();
 }
 
 #[cfg(any(test, feature = "_fuzz"))]
@@ -479,8 +593,8 @@ mod tests {
 	#[tokio::test]
 	async fn routes_per_peer_until_unregistered() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (a, mut inbound_a, registration_a) = mux.register();
-		let (b, mut inbound_b, _registration_b) = mux.register();
+		let (a, mut inbound_a, registration_a) = mux.register().unwrap();
+		let (b, mut inbound_b, _registration_b) = mux.register().unwrap();
 		let unknown = IceCreds::new();
 		let (request_a, request_b, request_unknown) =
 			(binding_request(&a), binding_request(&b), binding_request(&unknown));
@@ -533,8 +647,8 @@ mod tests {
 		kio::clock::host_time();
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
 		let port = mux.local_addr().port();
-		let (old, mut old_inbound, _old_registration) = mux.register();
-		let (new, mut new_inbound, _new_registration) = mux.register();
+		let (old, mut old_inbound, _old_registration) = mux.register().unwrap();
+		let (new, mut new_inbound, _new_registration) = mux.register().unwrap();
 		let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
 		let send = async |data: &[u8]| peer.send_to(data, (Ipv4Addr::LOCALHOST, port)).await.unwrap();
 		let recv = async |inbound: &mut Inbound| {
@@ -646,7 +760,7 @@ mod tests {
 			_ => victim_socket.local_addr().unwrap(),
 		};
 
-		let (victim, _victim_inbound, _victim_registration) = mux.register();
+		let (victim, _victim_inbound, _victim_registration) = mux.register().unwrap();
 		let deliver = |data: &[u8], src: SocketAddr| {
 			let (targets, _) = mux.registry.lock().unwrap().route(src, &Datagram::parse(data));
 			for entry in targets.into_iter().flatten() {
@@ -656,7 +770,7 @@ mod tests {
 		deliver(&binding_request(&victim), held);
 
 		let now = Instant::now().into_std();
-		let (creds, inbound, _registration) = mux.register();
+		let (creds, inbound, _registration) = mux.register().unwrap();
 		let session = creds.clone();
 		let mut answerer = crate::session::rtc_config().set_local_ice_credentials(creds).build(now);
 		answerer.add_local_candidate(Candidate::host(local, "udp").unwrap());
@@ -775,8 +889,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_claim_survives_its_holder_refreshing() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (old, _old_inbound, _old_registration) = mux.register();
-		let (new, new_inbound, _new_registration) = mux.register();
+		let (old, _old_inbound, _old_registration) = mux.register().unwrap();
+		let (new, new_inbound, _new_registration) = mux.register().unwrap();
 		let (request_old, request_new) = (binding_request(&old), binding_request(&new));
 		let address = "127.0.0.1:10001".parse().unwrap();
 		let mut registry = mux.registry.lock().unwrap();
@@ -795,8 +909,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_session_holds_its_most_recent_addresses() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (spoofer, _spoofer_inbound, spoofer_registration) = mux.register();
-		let (other, _other_inbound, _other_registration) = mux.register();
+		let (spoofer, _spoofer_inbound, spoofer_registration) = mux.register().unwrap();
+		let (other, _other_inbound, _other_registration) = mux.register().unwrap();
 		let (request, request_other) = (binding_request(&spoofer), binding_request(&other));
 		let addr = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 		let held_by = |registry: &Registry, port: u16| registry.by_addr.get(&addr(port)).map(|e| e.ufrag.clone());
@@ -833,8 +947,8 @@ mod tests {
 	#[tokio::test]
 	async fn a_claim_outlives_its_holder() {
 		let mux = Mux::bind("127.0.0.1:0".parse().unwrap(), &[]).await.unwrap();
-		let (old, old_inbound, old_registration) = mux.register();
-		let (new, mut new_inbound, _new_registration) = mux.register();
+		let (old, old_inbound, old_registration) = mux.register().unwrap();
+		let (new, mut new_inbound, _new_registration) = mux.register().unwrap();
 		let (request_old, request_new) = (binding_request(&old), binding_request(&new));
 		let address = "127.0.0.1:10001".parse().unwrap();
 		let mut registry = mux.registry.lock().unwrap();
@@ -865,7 +979,7 @@ mod tests {
 		];
 		let mux = Mux::bind(bind, &advertise).await.expect("dual-stack bind");
 		let port = mux.local_addr().port();
-		let (creds, mut rx, registration) = mux.register();
+		let (creds, mut rx, registration) = mux.register().unwrap();
 
 		// Dial the mux over IPv4, which a dual-stack socket accepts as v4-mapped.
 		let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -885,6 +999,9 @@ mod tests {
 		drop(registration);
 	}
 }
+
+#[cfg(test)]
+mod feed;
 
 #[cfg(test)]
 mod model;
