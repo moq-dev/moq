@@ -189,10 +189,16 @@ other. Subscribe to the track it names off `broadcast.out.active`, the live
 broadcast consumer, and decode JSON with
 [`@moq/json`](https://www.npmjs.com/package/@moq/json).
 
+For a custom track entry with a relative `broadcast` field, call
+`broadcast.relativeBroadcast(effect, Net.Path.normalizeRelative(entry.broadcast))`.
+It shares the parent broadcast's origin request, announcement gate, and refusal
+handling. The returned consumer is undefined until the referenced broadcast is
+available or when the reference escapes the root.
+
 ```ts
 import * as Json from "@moq/json";
 import "@moq/watch/element";
-import { Hang } from "@moq/watch";
+import { Hang, Net } from "@moq/watch";
 
 // Run after the element module has loaded and the node has mounted.
 const el = document.querySelector("moq-watch");
