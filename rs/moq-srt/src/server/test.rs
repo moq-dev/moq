@@ -706,131 +706,54 @@ fn short_runs_leave_immediately_with_their_own_timestamp() {
 	assert_eq!(switched, [(next, Bytes::from_static(&[3; 188]))]);
 }
 
-/// End to end over a real SRT receiver: a publisher that declares a marker after
-/// ten minutes must keep the program flowing, with the new generation stamped at
-/// the wall clock it was muxed at rather than back at the connection's first packet.
-///
-/// The receiver's TSBPD releases each message at the origin instant the sender
-/// stamped, so what it observes is exactly the pacing decision under test: with a
-/// stale anchor the new generation carries the first packet's timestamp, which is
-/// already a latency in the past by the time it is sent, so it is released at once
-/// (or dropped as too late) instead of on the media clock.
-#[tokio::test]
+/// Check the origins handed to SRT on a paused clock. A stalled muxer can flag a
+/// skipped PCR interval with the same bit as a publisher marker, even while the
+/// old generation is still playing.
+#[tokio::test(start_paused = true)]
 async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
-	use moq_mux::catalog::hang::Wire as MuxContainer;
-	use moq_mux::container::{Producer, ts};
-	use moq_net::Timestamp;
-
-	kio::clock::host_time(); // real SRT sockets
-
-	// Short enough to keep the test quick, long enough that the release instants
-	// either side of the marker are separated by more than clock noise.
 	const LATENCY: Duration = Duration::from_millis(300);
-	// Ten minutes in, the span from the evidence on #2833.
-	const OFFSET: u64 = 600_000_000;
+	const OFFSET: u64 = 600_000_000; // Ten minutes into the program.
 
-	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let (origin, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::clock::run(driver));
-	let route = origin
-		.route("marker", moq_net::origin::RouteOptions::default())
-		.unwrap();
-	let broadcast = route.broadcast();
-	let mut catalog = moq_mux::catalog::Producer::new(
-		&mut broadcast.clone(),
-		moq_mux::catalog::Config::default().with_catalog(moq_mux::catalog::hang::Catalog::<ts::Ext>::default()),
-	)
-	.unwrap();
-	let track = broadcast
-		.create_track(
-			broadcast.unique_name(".aac"),
-			hang::container::track_info(hang::catalog::PRIORITY.audio),
-		)
-		.unwrap();
-	{
-		let mut guard = catalog.modify(None).unwrap();
-		let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
-		config.description = Some(Bytes::from_static(&[0x11, 0x90]));
-		config.container = hang::catalog::Container::Legacy;
-		guard.audio.renditions.insert(track.name().to_string(), config);
-	}
-	let mut producer = Producer::new(track, MuxContainer::legacy(moq_mux::container::Kind::Audio));
-
-	// 100ms audio frames in one-second groups.
-	fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
-		for i in 0..count {
-			producer
-				.write(
-					Frame::new(
-						Timestamp::from_micros(offset + i * 100_000).unwrap(),
-						Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
-					)
-					.with_keyframe(i % 10 == 0),
-				)
-				.unwrap();
-			if i % 10 == 9 {
-				producer.cut(None).unwrap();
-			}
-		}
-	}
-
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap();
-	let addr = server.local_addr();
-	let caller = tokio::spawn(call(addr, "#!::r=marker,m=request", LATENCY));
-
-	let Request::Play(play) = server.accept().await.expect("an SRT request") else {
-		panic!("m=request must create a play request");
-	};
+	let mut source = Identity::publish(&origin, "audio");
 	let consumer = origin.consume();
-	let egress = tokio::spawn(async move {
-		play.accept(Export::new(&consumer, moq_net::Path::from_static("marker")))
-			.await
-	});
-	let mut receiver = caller.await.unwrap();
+	let export = Export::new(&consumer, moq_net::Path::from_static("live"));
+	let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+	let delivery = forward(export, LATENCY, tx, std::future::pending());
 
-	// Three seconds of program, then wait until the receiver is actually playing it
-	// so the marker lands a real wall-clock distance after the first packet.
-	write(&mut producer, 30, OFFSET);
-	let mut received = Vec::new();
-	let first = kio::clock::timeout(Duration::from_secs(10), receiver.recv())
-		.await
-		.expect("the first payload never arrived")
-		.expect("the SRT egress closed early");
-	received.push(first);
+	let receive = async {
+		source.write(30, OFFSET);
+		let (first, payload) = rx.recv().await.unwrap();
+		assert!(!flags_a_break(&payload));
+		let mut previous = first;
+		// Drain on schedule until the first payload would have played out.
+		while previous < first.saturating_add(LATENCY) {
+			let (at, payload) = rx.recv().await.unwrap();
+			assert!(!flags_a_break(&payload));
+			previous = at;
+		}
 
-	// The publisher declares a break and continues forward, with half a second written at
-	// once: a longer burst would leave the marker's group stale before the egress reads it.
-	producer.discontinuity().unwrap();
-	write(&mut producer, 5, OFFSET + 3_000_000);
-
-	// Drain until the muxer flags the break, which it does exactly once, on the new
-	// generation's leading clock packet.
-	let boundary = loop {
-		let payload = kio::clock::timeout(Duration::from_secs(10), receiver.recv())
-			.await
-			.expect("the resumed generation never arrived")
-			.expect("the SRT egress closed before the marker");
-		received.push(payload);
-		if let Some(index) = received.iter().position(|(_, payload)| flags_a_break(payload)) {
-			break index;
+		source.audio.discontinuity().unwrap();
+		source.write(5, OFFSET + 3_000_000);
+		loop {
+			let (at, payload) = rx.recv().await.unwrap();
+			if flags_a_break(&payload) {
+				assert_eq!(at, Instant::now(), "the marker must re-anchor at mux time");
+				assert!(
+					at > first.saturating_add(LATENCY),
+					"the first payload must have played out"
+				);
+				assert!(at > previous, "the new generation must start after the old tail");
+				break;
+			}
+			previous = at;
 		}
 	};
-
-	assert!(boundary > 0, "the break cannot be in the connection's first payload");
-	assert!(
-		received[boundary].0 > received[0].0.saturating_add(Duration::from_millis(100)),
-		"the new generation must be stamped at the wall clock it was muxed at, \
-		 not back at the first packet ({:?} after it)",
-		received[boundary].0.saturating_duration_since(received[0].0),
-	);
-	assert!(
-		received[boundary].0 > received[boundary - 1].0,
-		"the new generation starts its own payload rather than joining the old tail's",
-	);
-
-	drop(receiver);
-	egress.abort();
+	tokio::select! {
+		result = delivery => panic!("egress ended before the marker: {result:?}"),
+		result = kio::clock::timeout(Duration::from_secs(10), receive) => result.expect("marker never arrived"),
+	}
 }
 
 /// One publisher identity of `live`: an announced broadcast under its own identity with one
@@ -1070,8 +993,7 @@ async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
 }
 
 /// Whether a payload carries a TS packet whose adaptation field sets
-/// `discontinuity_indicator`: the muxer flags the new generation's leading clock
-/// packet with it and nothing else.
+/// `discontinuity_indicator`.
 fn flags_a_break(payload: &[u8]) -> bool {
 	payload
 		.as_chunks::<188>()
