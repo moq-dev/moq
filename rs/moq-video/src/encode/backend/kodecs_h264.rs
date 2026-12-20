@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use bytes::Bytes;
 use kodecs_h264::{Encoder, PlaneRef, encode::Rate};
 
-use super::super::encoder::{Applied, Config, Preset};
+use super::super::encoder::{Applied, Config, FrameDrops, Preset};
 use super::{Backend, Encoded};
 use crate::{Error, Frame};
 
@@ -24,12 +24,24 @@ mod tests {
 	use crate::frame::{I420, Surface};
 
 	fn config() -> Config {
-		Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		Config {
+			bitrate: Some(moq_net::bandwidth::Rate::from_bps(3_000_000)),
+			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		}
 	}
 
 	fn frame(index: u64) -> Frame {
 		let size = crate::Size::new(320, 240);
-		let image = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
+		let luma = (0..(size.width * size.height) as usize)
+			.map(|pixel| (pixel as u64 / 17 + index * 29) as u8)
+			.collect::<Vec<_>>();
+		let chroma = (0..(size.width * size.height / 4) as usize)
+			.map(|pixel| (pixel as u64 * 3 + index * 47) as u8)
+			.collect::<Vec<_>>();
+		let mut data = luma;
+		data.extend(&chroma);
+		data.extend(&chroma);
+		let image = I420::new(size, data).unwrap();
 		Frame::new(
 			moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
 			Surface::I420(image),
@@ -39,23 +51,52 @@ mod tests {
 	#[test]
 	fn bitrate_drop_and_recovery_keep_the_encoder_and_gop() {
 		let mut encoder = KodecsH264::open(&config()).unwrap();
+		let mut control = KodecsH264::open(&config()).unwrap();
 		let encode = |encoder: &mut dyn Backend, frame: &Frame, cut| {
 			encoder.encode(frame, cut).unwrap();
 			encoder.receive_all().unwrap()
 		};
-		let first = encode(encoder.as_mut(), &frame(0), true);
-		assert_eq!(first.len(), 1);
-		assert!(first[0].keyframe);
-
-		encoder.set_bitrate(config().resolved_bitrate().as_bps() / 4).unwrap();
-		let lowered = encode(encoder.as_mut(), &frame(1), false);
-		assert_eq!(lowered.len(), 1);
-		assert!(!lowered[0].keyframe);
-
-		encoder.set_bitrate(config().resolved_bitrate().as_bps()).unwrap();
-		let recovered = encode(encoder.as_mut(), &frame(2), false);
-		assert_eq!(recovered.len(), 1);
-		assert!(!recovered[0].keyframe);
+		let rate = config().resolved_bitrate().as_bps();
+		let mut control_bytes = Vec::new();
+		let mut changed_bytes = Vec::new();
+		for index in 0..60 {
+			let picture = frame(index);
+			control_bytes.extend(
+				encode(control.as_mut(), &picture, index == 0)
+					.into_iter()
+					.map(|f| f.payload.len()),
+			);
+			if index == 5 {
+				encoder.set_bitrate(rate).unwrap();
+			}
+			if index == 15 {
+				encoder.set_bitrate(rate / 4).unwrap();
+			}
+			if index == 45 {
+				encoder.set_bitrate(rate).unwrap();
+			}
+			changed_bytes.extend(
+				encode(encoder.as_mut(), &picture, index == 0)
+					.into_iter()
+					.map(|f| f.payload.len()),
+			);
+		}
+		assert_eq!(
+			&changed_bytes[..5],
+			&control_bytes[..5],
+			"a no-op retune changed output"
+		);
+		let control_drop: usize = control_bytes[20..40].iter().sum();
+		let changed_drop: usize = changed_bytes[20..40].iter().sum();
+		assert!(
+			changed_drop < control_drop,
+			"bitrate drop had no effect: {changed_drop} >= {control_drop}"
+		);
+		let changed_recovery: usize = changed_bytes[45..60].iter().sum();
+		assert!(
+			changed_recovery * 20 > changed_drop * 15,
+			"bitrate recovery did not produce larger pictures on average"
+		);
 	}
 }
 
@@ -76,22 +117,18 @@ impl KodecsH264 {
 		let mut codec = kodecs_h264::encode::Config::new(config.width, config.height, fps);
 		codec.rate = Rate::Variable { bitrate: rate };
 		let encoder = Encoder::new(codec).map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 init: {e}")))?;
-		let preset = match config.preset {
-			Preset::LowLatency => Preset::LowLatency,
-			_ => Preset::Balanced,
-		};
+		let requested = config.preset;
 		Ok(Box::new(Self {
 			encoder,
 			ready: VecDeque::new(),
-			// kodecs-h264 has no preset control, and its synchronous encoder emits
-			// one access unit for every submitted frame. Report those facts rather
-			// than claiming a requested preset or a policy-dependent drop mode.
-			applied: Applied {
-				preset: None,
-				controls: format!("Constrained Baseline, variable bitrate, {preset:?} requested"),
-				cut: false,
-				frame_drops: super::super::encoder::FrameDrops::Never,
-			},
+			// kodecs-h264 is synchronous, IP-only, and emits one access unit per
+			// submitted frame. It has no effort control, so report the effective
+			// low-latency behavior while retaining the requested preset in controls.
+			applied: Applied::new(
+				Preset::LowLatency,
+				format!("Constrained Baseline, variable bitrate, {requested:?} requested"),
+			)
+			.with_frame_drops(FrameDrops::Never),
 		}))
 	}
 }

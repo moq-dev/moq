@@ -400,6 +400,30 @@ fn idr_only_baseline() {
 	check(&IDR_BLUE);
 }
 
+#[test]
+fn kodecs_h264_recovers_picture_and_timestamp_after_truncated_input() {
+	let mut decoder = open("kodecs-h264").expect("kodecs-h264 decoder");
+	let units = access_units(&IDR_BLUE);
+	let truncated = units[0].payload.slice(..units[0].payload.len() - 1);
+	assert!(
+		decoder
+			.decode_all(truncated, Timestamp::from_micros(0).unwrap(), true)
+			.unwrap()
+			.is_empty()
+	);
+	let mut recovered = decoder
+		.decode_all(units[1].payload.clone(), Timestamp::from_micros(33_333).unwrap(), true)
+		.unwrap();
+	recovered.extend(decoder.flush_all().unwrap());
+	assert_eq!(recovered.len(), 1);
+	assert_eq!(recovered[0].timestamp.as_micros().unwrap(), 33_333);
+	let picture = recovered[0].surface.to_i420().unwrap();
+	assert_eq!((picture.width(), picture.height()), (64, 64));
+	assert!(picture.y().iter().all(|&sample| sample == 41));
+	assert!(picture.u().iter().all(|&sample| sample == 240));
+	assert!(picture.v().iter().all(|&sample| sample == 110));
+}
+
 /// Inter prediction: three P pictures between the opening and closing IDR, each
 /// moving the content, so a decoder that stops applying residuals after the
 /// keyframe diverges from the reference.
