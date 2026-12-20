@@ -5942,8 +5942,9 @@ impl JudgeTask {
 		if let Some(rival) = &mut self.rival
 			&& let Some(still) = (table.routes).rival_at(&self.path, &self.horizons, &self.identity, rival.route)
 			&& still.identity == rival.identity
+			// A broader probe view can reveal a better route than the current rival.
+			&& still.horizons == rival.horizons
 		{
-			rival.horizons = still.horizons;
 			return;
 		}
 		let next = self.next_rival(&table.routes);
@@ -6150,21 +6151,15 @@ impl Judge<'_> {
 		now: Instant,
 		waiter: &kio::Waiter,
 	) -> Judged {
-		let mut progress = false;
-		for (_, probe, _) in active {
-			let seen = (self.heard.entry(probe.id)).or_insert_with(|| super::rival::Seen::new(probe.copy.as_ref()));
-			progress |= seen.heard(probe.copy.as_ref(), probe.owes);
-		}
-		if progress {
-			rival.silence.hear(now);
-			end_sweep(&mut self.sweep.0, active);
-		}
 		let widest = (active.iter())
 			.map(|(_, _, budget)| *budget)
 			.max()
 			.unwrap_or(super::standby::DEFAULT_BUDGET);
+		for (_, probe, _) in active {
+			(self.heard.entry(probe.id)).or_insert_with(|| super::rival::Seen::new(probe.copy.as_ref()));
+		}
+		let mut reported = false;
 		let mut ready = false;
-		let before = rival.silence.active();
 		match &rival.reach {
 			RivalReach::Attached(source) => {
 				let horizons = &rival.horizons;
@@ -6186,12 +6181,44 @@ impl Judge<'_> {
 							*budget,
 						)
 					});
-					ready |= (watch.poll(&mut rival.silence, *budget, now, waiter)).is_ready();
+					match watch.poll(&mut rival.silence, *budget, now, waiter) {
+						super::rival::Report::Ready => {
+							reported = true;
+							ready = true;
+						}
+						super::rival::Report::Reported => reported = true,
+						super::rival::Report::Pending => {}
+					}
 				}
 			}
 			_ => rival.watches.clear(),
 		}
-		if progress || rival.silence.active() != before {
+		let mut arrived = false;
+		if *self.doublings > 0 {
+			for (_, probe, _) in active {
+				if let Some(seen) = self.heard.get(&probe.id)
+					&& seen.poll_arrived(probe.copy.as_ref(), waiter).is_ready()
+				{
+					arrived = true;
+				}
+			}
+		}
+		let quiet = rival
+			.silence
+			.quiet(now, super::rival::patience(widest, *self.doublings));
+		let mut progress = false;
+		if reported || arrived || quiet {
+			for (_, probe, _) in active {
+				if let Some(seen) = self.heard.get_mut(&probe.id) {
+					progress |= seen.heard(probe.copy.as_ref(), probe.owes);
+				}
+			}
+			if progress {
+				rival.silence.hear(now);
+				end_sweep(&mut self.sweep.0, active);
+			}
+		}
+		if progress || reported {
 			*self.doublings = 0;
 		}
 		if ready && rival.silence.silent(now, widest) {
@@ -6217,16 +6244,8 @@ impl Judge<'_> {
 				}
 			}
 		}
-		// Backed off, the serving identity's return wakes the judge, so its patience comes back
-		// to one budget at once rather than once the doubled one runs out.
-		if *self.doublings > 0 {
-			for (_, probe, _) in active {
-				let returned = (self.heard.get(&probe.id))
-					.is_some_and(|seen| seen.poll_arrived(probe.copy.as_ref(), waiter).is_ready());
-				if returned {
-					return Judged::Again;
-				}
-			}
+		if arrived {
+			return Judged::Again;
 		}
 		let patience = super::rival::patience(widest, *self.doublings);
 		if rival.silence.quiet(now, patience) {

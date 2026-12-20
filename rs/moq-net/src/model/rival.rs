@@ -65,11 +65,6 @@ impl Silence {
 		self.active = now;
 	}
 
-	/// When either identity last showed progress, or the watching began.
-	pub(super) fn active(&self) -> Instant {
-		self.active
-	}
-
 	/// Whether the serving identity showed no progress for `widest` by `now`.
 	pub(super) fn silent(&self, now: Instant, widest: Duration) -> bool {
 		self.heard.saturating_add(widest) <= now
@@ -128,6 +123,17 @@ impl Seen {
 	}
 }
 
+/// What a probe's [`Watch`] saw from the rival on one poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Report {
+	/// The rival reported nothing new; the waiter is registered for its next report.
+	Pending,
+	/// The rival reported a frame before a full budget had elapsed since its feed began reporting.
+	Reported,
+	/// The rival reported a frame at least a full budget after its feed began reporting.
+	Ready,
+}
+
 /// One probe's watch on the rival's copy of its track.
 pub(super) struct Watch {
 	feed: Feed,
@@ -147,17 +153,17 @@ impl Watch {
 		}
 	}
 
-	/// Read what the rival reported under the readers' `budget` at `now`, after `silence` heard
-	/// what the serving identity showed. Resolves once the rival reported a frame a full budget
-	/// into a window in which `silence` heard nothing; registers `waiter` for the next report
-	/// otherwise.
+	/// Read what the rival reported under the readers' `budget` at `now`. Returns [`Report::Ready`]
+	/// once the rival reported a frame a full budget after its feed began reporting,
+	/// [`Report::Reported`] when it reported sooner, and [`Report::Pending`] otherwise after
+	/// registering `waiter` for the next report.
 	pub(super) fn poll(
 		&mut self,
 		silence: &mut Silence,
 		budget: Duration,
 		now: Instant,
 		waiter: &kio::Waiter,
-	) -> Poll<()> {
+	) -> Report {
 		if budget != self.budget {
 			self.budget = budget;
 			self.feed.update(budget);
@@ -171,9 +177,10 @@ impl Watch {
 		if !reading && self.feed.is_reading() {
 			self.since = Some(now);
 		}
-		match self.since {
-			Some(since) if reported && since.max(silence.heard).saturating_add(budget) <= now => Poll::Ready(()),
-			_ => Poll::Pending,
+		match (reported, self.since) {
+			(true, Some(since)) if since.saturating_add(budget) <= now => Report::Ready,
+			(true, _) => Report::Reported,
+			(false, _) => Report::Pending,
 		}
 	}
 }

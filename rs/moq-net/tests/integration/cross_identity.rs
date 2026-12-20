@@ -1812,3 +1812,42 @@ async fn a_slow_stalled_route_is_examined_on_its_first_visit() {
 	let moved = read[0].1.saturating_duration_since(stalled_at);
 	assert!(moved < Duration::from_secs(10), "moved {moved:?} after the stall");
 }
+
+/// A single-route primary delivering frames keeps its idle rival without churning onto the next
+/// rival or doubling backoff past multiple budgets, because the judge samples serving progress
+/// when the quiet deadline fires.
+#[kio::test]
+async fn a_single_route_primary_keeps_its_idle_rival_without_backoff() {
+	let e = relay(5, true);
+	let mut a = Publisher::at("A", &e, 1);
+	let b = Publisher::at("B", &e, 50);
+	let mut c = Publisher::at("C", &e, 100);
+	settle().await;
+	let mut follower = Follower::new(&e);
+	run(Duration::from_secs(1), &mut [&mut a]).await;
+	assert_eq!(
+		follower.read_since(Instant::ZERO).first().map(|(name, _)| *name),
+		Some("A")
+	);
+	assert!(b.asked(), "B is the initial rival");
+	assert!(!c.asked(), "C is not yet watched");
+
+	for second in 0..30 {
+		run(Duration::from_secs(1), &mut [&mut a]).await;
+		assert!(b.asked(), "B lost its turn at second {second}");
+		assert!(!c.asked(), "C took B's turn at second {second}");
+	}
+	assert_eq!(follower.handed(), (1, false), "stayed on A");
+
+	let stopped = kio::clock::now();
+	run(Duration::from_secs(20), &mut [&mut c]).await;
+	let read = follower.read_since(stopped);
+	let names: Vec<&str> = read.iter().map(|(name, _)| *name).collect();
+	assert_eq!(names, ["C"], "moved to C once A stopped");
+	let moved = read[0].1.saturating_duration_since(stopped);
+	assert!(
+		moved <= BUDGET * 3 + HANDOVER,
+		"moved {moved:?} after A stopped, past one quiet turn and one budget"
+	);
+	assert_eq!(follower.handed(), (2, false));
+}
