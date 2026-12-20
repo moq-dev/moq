@@ -1,7 +1,7 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, mock, onTestFinished, spyOn, test } from "bun:test";
 import { Duration, now, sleepUntil } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
-import { Legacy, MAX_AGE } from "@moq/hang/container";
+import { JOIN, Legacy, MAX_AGE } from "@moq/hang/container";
 import { Snapshot } from "@moq/json";
 import { Connection, Identity, Origin, Path, Time } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
@@ -40,7 +40,7 @@ const NAME = Path.from("live.hang");
 function publish(
 	server: Origin.Producer,
 	publisher: number,
-	{ timed = true, warmup }: { timed?: boolean; warmup?: number } = {},
+	{ timed = true, warmup, join }: { timed?: boolean; warmup?: number; join?: Duration } = {},
 ) {
 	const route = server.route(NAME, { identity: { id: Identity.parse(`feed-${publisher}`), epoch: 0n } });
 	const { broadcast } = route;
@@ -106,7 +106,7 @@ function publish(
 		},
 		write(timestamp: number, sound: boolean, picture: boolean) {
 			const pts = Duration.millis(timestamp);
-			if (sound) audio.encode(new Uint8Array([0xf8]), pts, true); // 20 ms Opus TOC
+			if (sound) audio.encode(new Uint8Array([0xf8]), pts, !join || timestamp % join.asMillis() === 0); // 20 ms Opus TOC
 			if (!picture) return;
 			const key = timestamp % GOP === 0;
 			for (const { track, height } of pictures)
@@ -375,7 +375,17 @@ async function replay({
 	fault,
 	animationHold,
 }: Scenario) {
-	using clock = manual();
+	// Bun can move to the next test while advance() is still suspended.
+	const scope = new DisposableStack();
+	const clock = manual();
+	let pending: Promise<PromiseSettledResult<void>[]> | undefined;
+	onTestFinished(async () => {
+		using _installed = clock;
+		scope.dispose();
+		// Let the in-flight advance finish before draining close notifications.
+		await pending;
+		await clock.advance(Duration.ZERO);
+	});
 	clock.jump(Duration.secs(1)); // A performanceTime of zero means the speaker has no position yet.
 	const start = now();
 	const elapsed = () => now().since(start).asMillis();
@@ -386,24 +396,41 @@ async function replay({
 	const failures: unknown[] = [];
 	const links: MockTransport[] = [];
 	const source = server.consume();
-	using device = browser(function Dial() {
-		const { server, client } = createMockTransportPair(ALPN_07, { latency, stats: { estimatedSendRate: 2 * TOP } });
-		if (fault === "drop" && links.length) server.hold();
-		links.push(server);
-		void Connection.accept({ transport: server, url, publish: source }).then(
-			(session) => sessions.push(session),
-			(error: unknown) => failures.push(error),
-		);
-		return client;
+	let publication: ReturnType<typeof publish> | undefined;
+	scope.defer(() => server.close());
+	scope.defer(() => origin.close());
+	scope.defer(() => publication?.close());
+	scope.defer(() => {
+		for (const session of sessions) session.abort();
+		for (const link of links) link.close();
 	});
+	const device = scope.use(
+		browser(function Dial() {
+			const { server, client } = createMockTransportPair(ALPN_07, {
+				latency,
+				stats: { estimatedSendRate: 2 * TOP },
+			});
+			if (fault === "drop" && links.length) server.hold();
+			links.push(server);
+			void Connection.accept({ transport: server, url, publish: source }).then(
+				(session) => {
+					if (scope.disposed) session.abort();
+					else sessions.push(session);
+				},
+				(error: unknown) => failures.push(error),
+			);
+			return client;
+		}),
+	);
 	const reload = new Reload({
 		url,
 		consume: origin,
 		websocket: { enabled: false },
 		backoff: { initial: Duration.ZERO },
 	});
+	scope.defer(() => reload.close());
 	// A second full-size viewer shares the PROBE bandwidth equally.
-	using neighbor = reload.viewers.watch(TOP);
+	const neighbor = scope.use(reload.viewers.watch(TOP));
 	const player = new Player({
 		origin,
 		name: NAME,
@@ -412,7 +439,9 @@ async function replay({
 		viewer: { viewers: reload.viewers },
 		video: { canvas: device.canvas, backend: "2d", visible: "always" },
 	});
+	scope.defer(() => player.close());
 	const signals = new Effect();
+	scope.defer(() => signals.close());
 	const indicators = observeIndicators(signals, {
 		video: player.video,
 		audio: player.audio,
@@ -439,7 +468,6 @@ async function replay({
 	signals.watch(player.video.out.jitter, (delay) => {
 		if (delay) jitter.push(delay.asMillis());
 	});
-	let publication: ReturnType<typeof publish> | undefined;
 	const to = START + duration;
 	// Give the worklet, screen and network independent deadlines. Manual drains all the
 	// work a deadline wakes before advancing to the next one, including deliveries at
@@ -474,7 +502,11 @@ async function replay({
 		await until(PACKET);
 		// Arrival traces are already timed at the subscriber. Exercise transport for
 		// startup, PROBE and failover, without sending a recording over a second link.
-		publication = publish(latency || fault || schedule.length ? server : origin, 0);
+		// Use the publisher's normal audio join interval on paced links. Opening
+		// a stream per packet adds group turnover to every 20 ms of audio.
+		publication = publish(latency || fault || schedule.length ? server : origin, 0, {
+			join: fault || schedule.length ? JOIN : undefined,
+		});
 		for (const { at, timestamp, sound, picture } of arrivals) {
 			await until(START + at);
 			const pts = fault === "restart" && START + at >= RESTART ? START + at - RESTART : timestamp;
@@ -499,75 +531,65 @@ async function replay({
 			publication?.close();
 			publication = undefined;
 			await until(RESTART);
-			publication = publish(server, 1);
+			publication = publish(server, 1, { join: JOIN });
 		}
 	};
-	try {
-		// Finish advancing before teardown even if an individual driver fails.
-		const results = await Promise.allSettled([
-			periodic(QUANTUM_MS, (at) => {
-				const output = device.quantum();
-				if (output) record(audible, samples(at), output);
-			}),
-			periodic(REFRESH, paint),
-			disrupt(),
-			send(),
-			...schedule.slice(1).map(async ({ at, bps }) => {
-				await until(at);
-				links[0].stats.estimatedSendRate = 2 * bps;
-			}),
-			clock.advance(Duration.millis(to)),
-		]);
-		for (const result of results) if (result.status === "rejected") throw result.reason;
-		expect(failures).toEqual([]);
-		expect(sessions.length).toBe(links.length);
-		if (fault === "goaway") expect(sessions[0].closed.peek()).toBeDefined();
-		if (schedule.length) expect(reload.viewers.target.peek()).toBe(2 * TOP);
-		expect(player.renderer.out.error.peek()).toBeUndefined();
-		expect(player.video.out.error.peek()).toBeUndefined();
-		expect(player.audio.out.error.peek()).toBeUndefined();
-		expect(device.readings).toBeGreaterThan(0);
-		// Repainting old frames in a loop must not count as progress. Only a new
-		// publisher can rewind this timeline.
-		for (const [index, frame] of frames.entries()) {
-			const previous = frames[index - 1];
-			if (previous?.publisher === frame.publisher && frame.timestamp <= previous.timestamp)
-				throw new Error(
-					`picture rewound from ${previous.timestamp} to ${frame.timestamp} ms at ${frame.at} ms`,
-				);
-		}
-		const stages = {
-			...stamps,
-			submitted: device.submitted?.since(start).asMillis(),
-			decoded: device.decoded?.since(start).asMillis(),
-			rendered: frames[0]?.at,
-		};
-		return {
-			frames,
-			display,
-			audible,
-			grants,
-			jitter,
-			stages,
-			sessions: sessions.length,
-			to,
-			schedule,
-			ladder: LADDER,
-			audioBitrate: AUDIO,
-		};
-	} finally {
-		signals.close();
-		player.close();
-		reload.close();
-		for (const session of sessions) session.abort();
-		publication?.close();
-		origin.close();
-		server.close();
-		await clock.advance(Duration.ZERO);
+	// Finish advancing before teardown even if an individual driver fails.
+	pending = Promise.allSettled([
+		periodic(QUANTUM_MS, (at) => {
+			const output = device.quantum();
+			if (output) record(audible, samples(at), output);
+		}),
+		periodic(REFRESH, paint),
+		disrupt(),
+		send(),
+		...schedule.slice(1).map(async ({ at, bps }) => {
+			await until(at);
+			links[0].stats.estimatedSendRate = 2 * bps;
+		}),
+		clock.advance(Duration.millis(to)),
+	]);
+	const results = await pending;
+	// A timed-out test has already failed. Never run its assertions in the next test.
+	if (scope.disposed) return;
+	for (const result of results) if (result.status === "rejected") throw result.reason;
+	expect(failures).toEqual([]);
+	expect(sessions.length).toBe(links.length);
+	if (fault === "goaway") expect(sessions[0].closed.peek()).toBeDefined();
+	if (schedule.length) expect(reload.viewers.target.peek()).toBe(2 * TOP);
+	expect(player.renderer.out.error.peek()).toBeUndefined();
+	expect(player.video.out.error.peek()).toBeUndefined();
+	expect(player.audio.out.error.peek()).toBeUndefined();
+	expect(device.readings).toBeGreaterThan(0);
+	// Repainting old frames in a loop must not count as progress. Only a new
+	// publisher can rewind this timeline.
+	for (const [index, frame] of frames.entries()) {
+		const previous = frames[index - 1];
+		if (previous?.publisher === frame.publisher && frame.timestamp <= previous.timestamp)
+			throw new Error(`picture rewound from ${previous.timestamp} to ${frame.timestamp} ms at ${frame.at} ms`);
 	}
+	const stages = {
+		...stamps,
+		submitted: device.submitted?.since(start).asMillis(),
+		decoded: device.decoded?.since(start).asMillis(),
+		rendered: frames[0]?.at,
+	};
+	return {
+		frames,
+		display,
+		audible,
+		grants,
+		jitter,
+		stages,
+		sessions: sessions.length,
+		to,
+		schedule,
+		ladder: LADDER,
+		audioBitrate: AUDIO,
+	};
 }
 
-type Row = Awaited<ReturnType<typeof replay>>;
+type Row = NonNullable<Awaited<ReturnType<typeof replay>>>;
 
 // The initial poster can stand for the playout delay plus a frame. Grade movement once
 // its successor is due, including any silence/freeze at the trailing edge of the window.
@@ -673,6 +695,7 @@ test("a cold viewer paints the first keyframe without waiting for audio", async 
 	const arrivals = paced(duration);
 	for (const frame of arrivals) frame.sound = frame.at >= STRETCH.asMillis();
 	const row = await replay({ duration, arrivals, latency: Duration.millis(LINK) });
+	if (!row) return;
 	startup(row);
 	expect(row.frames[0].at).toBeLessThan((row.audible[0].start * 1000) / RATE);
 	const from = START + STRETCH.asMillis() + DELAY + FRAME;
@@ -686,6 +709,7 @@ test("a cold viewer paints the first keyframe without waiting for audio", async 
 test("the canvas stays in sync while the browser withholds animation callbacks", async () => {
 	// Chromium can keep running media tasks and canvas reads between long animation frames.
 	const row = await replay({ duration: 3 * GOP, animationHold: { from: GOP, to: 2 * GOP } });
+	if (!row) return;
 	steady(row, PLAYING, row.to);
 });
 
@@ -702,6 +726,7 @@ function downgrade(metrics: ReturnType<typeof video>) {
 
 test("the shared PROBE grant takes the picture down and back up once per step", async () => {
 	const row = await replay({ duration: 5 * GOP, schedule: staircase });
+	if (!row) return;
 	expect(row.jitter).toEqual([FRAME, 2 * FRAME, FRAME]);
 	expect(row.grants).toEqual(staircase.map(({ bps }) => bps));
 	const metrics = video({ ...row, from: PLAYING });
@@ -716,17 +741,17 @@ test("the shared PROBE grant takes the picture down and back up once per step", 
 
 test("a selector change without a caught-up decoder fails the downgrade budget", async () => {
 	const handoff = spyOn(playhead, "caughtUp").mockReturnValue(false);
-	try {
-		const schedule = staircase.slice(0, 2);
-		const row = await replay({ duration: 3 * GOP, schedule });
-		expect(handoff).toHaveBeenCalled();
-		expect(row.grants).toEqual(schedule.map(({ bps }) => bps));
-		const metrics = video({ ...row, from: PLAYING });
-		expect(metrics.video_downgrade_ms_max).toBeGreaterThan(GOP);
-		expect(() => downgrade(metrics)).toThrow();
-	} finally {
+	onTestFinished(() => {
 		handoff.mockRestore();
-	}
+	});
+	const schedule = staircase.slice(0, 2);
+	const row = await replay({ duration: 3 * GOP, schedule });
+	if (!row) return;
+	expect(handoff).toHaveBeenCalled();
+	expect(row.grants).toEqual(schedule.map(({ bps }) => bps));
+	const metrics = video({ ...row, from: PLAYING });
+	expect(metrics.video_downgrade_ms_max).toBeGreaterThan(GOP);
+	expect(() => downgrade(metrics)).toThrow();
 });
 
 // The microphone recording has a 1.5 s outage at 15 s, then drains at twice real time
@@ -761,6 +786,7 @@ for (const [name, arrivals, outage, congestion] of [
 		const blocked = START + 2 * GOP;
 		const clear = blocked + congestion;
 		const row = await replay({ duration: defined(arrivals.at(-1)).at + PACKET, arrivals });
+		if (!row) return;
 		const metrics = video({
 			...row,
 			from: PLAYING,
@@ -786,6 +812,7 @@ for (const [name, arrivals, outage, congestion] of [
 
 test.each(["goaway", "drop", "restart"] as const)("%s recovers on the same player", async (fault) => {
 	const row = await replay({ duration: 4 * GOP, fault });
+	if (!row) return;
 	const metrics = video({ ...row, from: PLAYING });
 	expect(row.sessions).toBe(fault === "restart" ? 1 : 2);
 	steady(row, PLAYING, FAULT);
@@ -819,6 +846,7 @@ test("a video-only stall trips the freeze budget and a stuck live UI fails Never
 		if (frame.at >= GOP && frame.at < 2 * GOP) frame.picture = false;
 	}
 	const row = await replay({ duration, arrivals });
+	if (!row) return;
 	expect(video({ ...row, from: PLAYING }).video_freezes_total).toBe(1);
 	expect(() => steady(row, PLAYING, row.to)).toThrow();
 	const frozen = row.display.filter(
