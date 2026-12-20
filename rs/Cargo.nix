@@ -16281,10 +16281,6 @@ rec {
             packageId = "core_affinity";
           }
           {
-            name = "foldhash";
-            packageId = "foldhash";
-          }
-          {
             name = "kio";
             packageId = "kio";
             usesDefaultFeatures = false;
@@ -21398,11 +21394,6 @@ rec {
             features = [ "async" ];
           }
           {
-            name = "moq-tokio";
-            packageId = "moq-tokio";
-            usesDefaultFeatures = false;
-          }
-          {
             name = "rand";
             packageId = "rand 0.10.5";
           }
@@ -21438,10 +21429,6 @@ rec {
           {
             name = "tracing-test";
             packageId = "tracing-test";
-          }
-          {
-            name = "url";
-            packageId = "url";
           }
           {
             name = "workspace-hack";

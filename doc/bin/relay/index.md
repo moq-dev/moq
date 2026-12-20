@@ -140,11 +140,6 @@ relay.with_web(web).run().await?;
   picks the source address, which the peer may not accept. It is `None` once
   taken, and unless the tokio runtime serves QUIC: on a stream-only relay, and
   with `runtime.io_uring`, whose workers do not split the port yet.
-- To serve SRT on the QUIC port, take `relay.srt()` and pass it to
-  `moq_srt::Server::feed`: callers dial the QUIC port, and each caller's
-  address is pinned to SRT once its handshake completes. It is `None` while a
-  feed taken earlier is alive, and, like `relay.webrtc()`, unless the tokio
-  runtime serves QUIC.
 - To serve RTMP on the web ports, take `relay.rtmp()` (`None` once taken) and
   pass each accepted stream to `moq_rtmp::Request::handshake`. The HTTP and HTTPS
   listeners hand it plaintext RTMP, and RTMPS (TLS with no ALPN) already

@@ -51,6 +51,7 @@ off on the ring, from shard steering.
 ## Required
 
 - [WebRTC on the shared socket](/quest/0.22.x/one-port/rtc-feed.md) - the fed RTC socket and transmit contract the ring integrates
+- [Serve SRT on the shared QUIC demux and abort silent SRT peers](/quest/0.22.x/one-port/srt-demux.md) - the SRT state machines fed through the shared demux
 
 ## Related
 

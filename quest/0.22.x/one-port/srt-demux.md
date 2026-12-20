@@ -20,7 +20,3 @@ Public API: additive (`kuic_sock::demux::SrtOwner`, `moq_tokio::quic::demux::Srt
   ([moq-dev/kodecs#354](https://github.com/moq-dev/kodecs/issues/354)), in a
   published release. Check: crates.io lists a `kodecs-srt` whose `Connection`
   exposes the close cause.
-
-## Required
-
-- [Revert one-port SRT demux until kodecs#354 and rtc-feed land](/quest/0.22.0/revert-one-port-srt-demux.md) - reverts `#12269` ahead of the next patch cut

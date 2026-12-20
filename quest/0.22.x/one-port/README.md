@@ -22,7 +22,7 @@ a blocker for this line.
 
 Deferred to m2 in the 2026-09-30 audit: the consumer is moq.pro's edge. SRT
 originally landed in [moq-dev/moq#12269](https://github.com/moq-dev/moq/pull/12269),
-is reverted for `0.22.0` in [revert-one-port-srt-demux](/quest/0.22.0/revert-one-port-srt-demux.md)
+is reverted for `0.22.0`
 because it left `kuic-sock` and `moq-srt` half-wired, and re-lands cleanly in
 [srt-demux](/quest/0.22.x/one-port/srt-demux.md):
 `moq_tokio::quic::demux::Demux::srt` (or `moq_relay::Relay::srt`) feeds

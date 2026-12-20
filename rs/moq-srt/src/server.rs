@@ -253,21 +253,7 @@ impl Server {
 		Ok(Self { listener })
 	}
 
-	/// Serve SRT on its share of a UDP port demuxed beside QUIC, such as
-	/// `moq_relay::Relay::srt`'s, as `config` says, so callers dial the QUIC port.
-	///
-	/// Each caller's address is pinned to SRT once its handshake completes, and released when
-	/// its connection ends. [`accept`](Self::accept) returns `None` once the port's listening
-	/// sockets are released. Fails with [`Error::Io`](crate::Error::Io) outside a tokio runtime,
-	/// which runs the listener.
-	pub fn feed(srt: moq_tokio::quic::demux::Srt, config: Config) -> Result<Self> {
-		let Config { latency } = config;
-		let listener = Listener::feed(srt, options(latency))?;
-		Ok(Self { listener })
-	}
-
-	/// The address the listener is bound to, with any `:0` port resolved, or the demuxed port's
-	/// it was fed from.
+	/// The address the listener is bound to, with any `:0` port resolved.
 	pub fn local_addr(&self) -> SocketAddr {
 		self.listener.local_addr()
 	}
@@ -276,8 +262,8 @@ impl Server {
 	///
 	/// Connections whose stream id can't be routed (no usable resource name) are
 	/// rejected internally and skipped, so every [`Request`] returned is
-	/// actionable. Returns `None` only once a [fed](Self::feed) listener's port is gone; a
-	/// bound one never stops accepting.
+	/// actionable. Returns `None` only if the listener stops accepting (it
+	/// currently never does).
 	pub async fn accept(&mut self) -> Option<Request> {
 		self.incoming(None).await
 	}

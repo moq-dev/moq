@@ -39,8 +39,6 @@ origin: moq_net::origin::Producer
 @@ rs/moq-srt/README.md#1
 origin: moq_net::origin::Producer, consumer: moq_net::origin::Consumer
 @@ rs/moq-srt/README.md#2
-relay: moq_relay::Relay
-@@ rs/moq-srt/README.md#3
 publish: moq_srt::Publish, passphrase: Option<moq_srt::Passphrase>, origin: moq_net::origin::Producer, path: moq_net::Path
 use moq_srt::Result;
 @@ rs/moq-transcode/README.md#1

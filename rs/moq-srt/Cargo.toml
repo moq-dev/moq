@@ -32,8 +32,6 @@ kodecs-srt = { workspace = true }
 kongest = { workspace = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true, features = ["async"] }
-# The SRT share of a port demuxed beside QUIC, which `Server::feed` serves.
-moq-tokio = { workspace = true }
 # The OS-seeded RNG kodecs-srt draws socket ids, sequence numbers, and keys from.
 rand = { workspace = true }
 thiserror = { workspace = true }
@@ -47,8 +45,6 @@ hang = { path = "../hang", features = ["async"] }
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
-# A QUIC client beside an SRT caller on a demuxed port.
-url = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
 
 [[example]]
