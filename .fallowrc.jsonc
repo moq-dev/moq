@@ -6,6 +6,7 @@
 		"sh/**/*.{ts,mjs}",
 		"drafts/*.ts",
 		"demo/boy/src/worker.ts",
+		"demo/relay-free/smoke.ts",
 		"js/*/bench/**/*.ts",
 		"js/*/examples/*.ts",
 		"js/*/test-dts/*.ts",

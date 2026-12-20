@@ -153,6 +153,7 @@ paths = [
     "demo/boy/",
     "demo/web/",
     "demo/carla/web/",
+    "demo/relay-free/",
     "test/",
     "rs/**/*.json",
     "vectors/",

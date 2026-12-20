@@ -85,10 +85,10 @@ jobs:
         run: |
           git clean -ffdx \
             -e node_modules -e /js/libav/dist -e .fallow -e .venv -e /kt/.gradle \
-            -e /demo/carla/bridge/target -e /target
+            -e /demo/carla/bridge/target -e /demo/relay-free/target -e /target
           # Rustdoc bypasses mbx and rewrites shared trait.impl, type.impl,
           # and search-index JS in place. Cancellation can leave them truncated.
-          rm -rf target/doc demo/carla/bridge/target/doc
+          rm -rf target/doc demo/carla/bridge/target/doc demo/relay-free/target/doc
 
       # The group's or candidate's base: the diff `main`'s dispatcher selects
       # from, as the host gate passed its own BASE, and the JS API baseline on
