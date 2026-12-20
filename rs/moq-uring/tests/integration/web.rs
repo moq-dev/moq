@@ -79,25 +79,20 @@ fn webtransport_startup() {
 			let mut upstream = std::pin::pin!(forward(&front, &back, server.local_addr()));
 			let mut downstream = std::pin::pin!(forward(&back, &front, client.local_addr()));
 			let mut dial = std::pin::pin!(client.connect(&dial, front.local_addr().unwrap(), "localhost"));
-			// Forward the ClientHello until the first reply. Leave the client's
-			// Finished queued at the front until it has decoded SETTINGS.
-			let first = flight(&mut upstream, async {
-				let mut reply = std::pin::pin!(back.recv());
+			// A paced ClientHello can draw an ACK before its tail arrives. Forward
+			// until TLS has the whole hello, then hold Finished until SETTINGS.
+			let connecting = flight(&mut upstream, async {
+				let mut accepting = std::pin::pin!(server.accept_connecting());
 				std::future::poll_fn(|cx| {
 					assert!(dial.as_mut().poll(cx).is_pending());
-					reply.as_mut().poll(cx)
+					accepting.as_mut().poll(cx)
 				})
 				.await
 				.unwrap()
 			})
 			.await;
-			let mut buf = front.acquire().await.unwrap();
-			buf.extend_from_slice(first.payload());
-			buf.send(udp::Transmit::new(client.local_addr(), first.stride()))
-				.unwrap();
 			let peer = flight(&mut downstream, dial).await.unwrap();
 			assert!(server.poll_accept(&kio::Waiter::noop()).is_pending());
-			let connecting = server.accept_connecting().await.unwrap();
 			assert_eq!(connecting.server_name(), Some("localhost"));
 			assert_eq!(connecting.protocol(), Some("h3"));
 			let mut accept = std::pin::pin!(quic::web::Request::accept_connecting(connecting));

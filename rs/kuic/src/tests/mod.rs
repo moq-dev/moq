@@ -5204,30 +5204,29 @@ fn established_idles_out_at_negotiated_timeout() {
 	);
 }
 
-/// Ensures that the server can respond with 3 initial packets during the handshake
-/// before the anti-amplification limit kicks in when MTUs are similar.
+/// The server can send its full anti-amplification allowance across a shallow link.
 #[test]
-fn server_can_send_3_inital_packets() {
+fn server_can_send_three_initial_datagrams() {
 	let _guard = subscribe();
-	let transport = transport::Config {
-		// Assume a low-latency connection so pacing doesn't interfere with the test
-		initial_rtt: Duration::from_millis(10),
-		..transport::Config::default()
-	};
-
 	let (cert, key) = big_cert_and_key();
-	let mut server = server_config_with_cert(cert.clone(), key);
-	server.transport = transport;
+	let server = server_config_with_cert(cert.clone(), key);
 	let client = client_config_with_certs(vec![cert]);
 	let mut pair = Pair::new(Default::default(), server);
+	pair.latency = Duration::from_millis(50);
+	pair.to_client.bottleneck = Some(Bottleneck::timed(125_000, Duration::from_millis(5)));
 
 	let client_ch = pair.begin_connect(client);
-	// Client sends initial
 	pair.drive_client();
-	// Server sends first flight, gets blocked on anti-amplification
+	// The Initial and two Handshake datagrams should cross the shallow queue
+	// before the client can return any anti-amplification credit.
+	pair.time = pair.server.next_wakeup().unwrap();
 	pair.drive_server();
-	// Server should have queued 3 packets at this time
+	while pair.server.next_wakeup() < pair.client.next_wakeup() {
+		pair.time = pair.server.next_wakeup().unwrap();
+		pair.drive_server();
+	}
 	assert_eq!(pair.client.inbound.len(), 3);
+	assert_eq!(pair.to_client.bottleneck.as_ref().unwrap().stats.dropped, 0);
 
 	pair.drive();
 	assert!(has_handshake_data(pair.client_conn_mut(client_ch)));

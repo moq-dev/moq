@@ -63,3 +63,27 @@ fn a_path_slower_than_the_initial_rtt_still_connects() {
 	let stats = pair.client_conn_mut(client_ch).stats();
 	assert_eq!(stats.path.lost_packets, 0, "a duplicate Initial counted as loss");
 }
+
+/// A ClientHello split across Initials must survive a queue shorter than one datagram,
+/// including when a lost first flight makes the PTO send both pieces again.
+#[test]
+fn split_initial_survives_shallow_queue() {
+	let _guard = subscribe();
+	let alpn: Vec<Vec<u8>> = (0..4).map(|i| vec![b'a' + i; 255]).collect();
+	let server = server::Config::new(Arc::new(server_crypto_with_alpn(alpn.clone())));
+	let mut pair = Pair::new(Default::default(), server);
+	pair.to_server.bottleneck = Some(Bottleneck::timed(125_000, Duration::from_millis(5)));
+	let config = client::Config::new(Arc::new(client_crypto_with_alpn(alpn)));
+	let client = pair.begin_connect(config);
+
+	// Leave the server down through the first flight. Both datagrams must get
+	// through the queue on the original send and again on the first PTO.
+	for frames in [2, 4] {
+		while pair.client_conn_mut(client).stats().frame_tx.crypto < frames {
+			pair.drive_client();
+			pair.time = pair.client.next_wakeup().unwrap();
+		}
+		assert_eq!(pair.server.inbound.len(), 2);
+		pair.server.inbound.clear();
+	}
+}

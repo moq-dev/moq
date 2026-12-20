@@ -172,10 +172,11 @@ nix develop --command just bench -- -p moq-relay --features test-support --bench
 ```
 
 Each client publishes a broadcast over a 1 Mbit/s access link whose bottleneck queue
-is shallow (5 ms, so a handshake flight tail-drops) or deep (500 ms, so it queues
+is shallow (5 ms, so back-to-back full datagrams tail-drop) or deep (500 ms, so it queues
 whole). The fleet joins spread over one PING interval and serves past the healthy
 bar, then the relay crashes and a fresh one with the same identity takes its
-address a second later. `idle` crashes silently with the default per-process
+address a second later. Set `RECONNECT_BURST_OUTAGE_MS=0` for immediate return.
+`idle` crashes silently with the default per-process
 reset key, so clients wait out their idle timeout; `close` closes every connection
 on the way down, so the fleet learns at once and only redial jitter spreads the
 herd, while redials landing in the outage wait on QUIC's handshake retransmission.

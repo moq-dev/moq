@@ -1018,6 +1018,7 @@ struct HoldUntilRetry {
 
 #[derive(Debug, Default)]
 struct HoldState {
+	receiver: Option<Waker>,
 	sent: bool,
 	received: bool,
 	/// How many datagrams were held
@@ -1032,6 +1033,15 @@ impl AsyncUdpSocket for HoldUntilRetry {
 		bufs: &mut [IoSliceMut<'_>],
 		meta: &mut [RecvMeta],
 	) -> Poll<io::Result<usize>> {
+		// Loopback can return the Retry before pacing releases the second Initial.
+		// Deliver it only once there is a late datagram to send.
+		{
+			let mut state = self.state.lock().unwrap();
+			if state.held == 0 {
+				state.receiver = Some(cx.waker().clone());
+				return Poll::Pending;
+			}
+		}
 		let received = self.inner.poll_recv(cx, bufs, meta);
 		if let Poll::Ready(Ok(_)) = received {
 			let mut state = self.state.lock().unwrap();
@@ -1059,6 +1069,9 @@ impl AsyncUdpSocket for HoldUntilRetry {
 					.segment_size
 					.map_or(1, |size| transmit.contents.len().div_ceil(size));
 				state.held += segments;
+				if let Some(receiver) = state.receiver.take() {
+					receiver.wake();
+				}
 				state
 					.queue
 					.push((transmit.destination, transmit.contents.to_vec(), transmit.segment_size));

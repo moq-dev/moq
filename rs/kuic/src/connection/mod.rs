@@ -1039,6 +1039,30 @@ impl<R: Route> Conn<R> {
 					}
 				}
 
+				// A split hello or certificate needs every datagram. The controller's
+				// startup burst can lose the same tail on every PTO. Spread these datagrams
+				// over the initial window (RFC 9002 §§7.2, 7.7), including probes, while
+				// still coalescing packets. Keep later spaces behind the held CRYPTO
+				// so they cannot fill the queue ahead of the keys needed to read them.
+				if space_id != SpaceId::Data && !close && !self.spaces[space_id].pending.crypto.is_empty() {
+					// The builder has not recorded the previous datagram of a GSO batch yet.
+					if num_datagrams != 0 {
+						break;
+					}
+					let last = p.spaces[SpaceId::Initial]
+						.time_of_last_ack_eliciting_packet
+						.max(p.spaces[SpaceId::Handshake].time_of_last_ack_eliciting_packet);
+					if let Some(last) = last {
+						let until = last.saturating_add(p.data.rtt.get() / 10);
+						if now < until {
+							R::set_pacing(self, path, Some(until));
+							send_blocked = true;
+							pacing_until = Some(until);
+							break;
+						}
+					}
+				}
+
 				// Congestion control and pacing checks
 				// Tail loss probes must not be blocked by congestion, or a deadlock could arise.
 				// Close packets contain only ACKs and CONNECTION_CLOSE, neither of which is

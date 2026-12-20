@@ -108,9 +108,11 @@ fn handshake_reordered_server_flight() {
 	pair.to_client.reorder_delay = Duration::from_millis(5);
 	let start = pair.time;
 	let client = pair.begin_connect(client_config_with_certs(vec![cert]));
-	pair.drive_client();
-	pair.time = pair.server.next_wakeup().unwrap();
-	pair.drive_server();
+	// Pacing splits the flight across wakeups. Advance until the first arrival is due without
+	// processing it, since the reordering link can deliver the later Handshake first.
+	while pair.client.inbound.front().is_none_or(|(at, ..)| *at > pair.time) {
+		assert!(pair.step());
+	}
 	let (first, _, data) = &pair.client.inbound[0];
 	let (packet, _) = PartialDecode::new(data.clone(), &FixedLengthConnectionIdParser::new(0), true).unwrap();
 	let last = pair.client.inbound.back().unwrap().0;

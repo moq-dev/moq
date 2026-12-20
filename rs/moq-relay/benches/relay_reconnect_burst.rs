@@ -6,7 +6,7 @@
 //! Each client publishes its own broadcast through the relay over a 1 Mbit/s access link with a
 //! bufferbloated bottleneck queue each way. The fleet joins spread over a PING interval, as a
 //! long-lived fleet's PINGs are, and every client must be serving before the crash. The relay then
-//! goes silent mid-flight, releases its address, and a second later a fresh relay with the same
+//! goes silent mid-flight, releases its address, and after the outage a fresh relay with the same
 //! identity binds it.
 //! The call ends once the new relay serves every client's broadcast at once, so a client that never
 //! came back, or dropped again, fails the call rather than reading as a fast recovery.
@@ -42,6 +42,9 @@
 //! exactly; set `KIO_SIM_SEED` to run another. Fleets of 100, 1,000, and
 //! 10,000 clients run by default, a 10,000-client call taking about half a minute and 4 GiB;
 //! `RECONNECT_BURST_CLIENTS` replaces them with a comma-separated list, such as `100`.
+//!
+//! Set `RECONNECT_BURST_OUTAGE_MS=0` to restart immediately after shutdown instead of waiting
+//! one second from the crash.
 //!
 //! Run with `cargo bench -p moq-relay --features test-support --bench relay_reconnect_burst`.
 
@@ -80,7 +83,7 @@ const JOIN: Duration = Duration::from_secs(3);
 const SETTLE: Duration = Duration::from_secs(2);
 /// How long the relay is down, as a supervisor restarting the process takes: longer than the
 /// first redial waits, so early redials find no relay and retry their handshakes.
-const DOWNTIME: Duration = Duration::from_secs(1);
+const DEFAULT_OUTAGE: Duration = Duration::from_secs(1);
 /// The width of a handshake-rate window.
 const WINDOW: Duration = Duration::from_millis(10);
 /// How long a scenario may take, in simulated time, before it counts as stalled.
@@ -92,7 +95,7 @@ const CLIENTS: [usize; 3] = [100, 1_000, 10_000];
 /// How deep each access link's bottleneck queue is.
 #[derive(Clone, Copy)]
 enum Queue {
-	/// 5 ms, under one full datagram at [`RATE`]: a handshake flight tail-drops, and the dropped
+	/// 5 ms, under one full datagram at [`RATE`]: a burst of full datagrams tail-drops, and the dropped
 	/// datagrams wait for QUIC's loss recovery.
 	Shallow,
 	/// 500 ms: a handshake flight queues whole and nothing drops.
@@ -122,6 +125,7 @@ struct Case {
 	clients: usize,
 	queue: Queue,
 	detect: Detect,
+	outage: Duration,
 }
 
 impl fmt::Display for Case {
@@ -134,7 +138,11 @@ impl fmt::Display for Case {
 			Detect::Idle => "idle",
 			Detect::Close => "close",
 		};
-		write!(f, "{}-{queue}-{detect}", self.clients)
+		write!(f, "{}-{queue}-{detect}", self.clients)?;
+		if self.outage != DEFAULT_OUTAGE {
+			write!(f, "-{}ms", self.outage.as_millis())?;
+		}
+		Ok(())
 	}
 }
 
@@ -146,11 +154,21 @@ fn cases() -> Vec<Case> {
 			.collect(),
 		Err(_) => CLIENTS.to_vec(),
 	};
+	let outage = match std::env::var("RECONNECT_BURST_OUTAGE_MS") {
+		Ok(ms) => Duration::from_millis(ms.parse().expect("outage in milliseconds")),
+		Err(std::env::VarError::NotPresent) => DEFAULT_OUTAGE,
+		Err(err) => panic!("{err}"),
+	};
 	let mut cases = Vec::new();
 	for clients in clients {
 		for queue in [Queue::Shallow, Queue::Deep] {
 			for detect in [Detect::Idle, Detect::Close] {
-				cases.push(Case { clients, queue, detect });
+				cases.push(Case {
+					clients,
+					queue,
+					detect,
+					outage,
+				});
 			}
 		}
 	}
@@ -265,7 +283,7 @@ async fn scenario(fixture: &Fixture) -> Outcome {
 		"{case}: a client lost its session before the crash"
 	);
 
-	// The crash. The relay stays down for [`DOWNTIME`] however long its closing takes.
+	// The crash. Measure the outage from the crash, including shutdown.
 	let crashed = Instant::now();
 	#[expect(
 		clippy::disallowed_methods,
@@ -290,10 +308,12 @@ async fn scenario(fixture: &Fixture) -> Outcome {
 			}
 		}
 	};
-	kio::clock::timeout(DOWNTIME, stop)
-		.await
-		.unwrap_or_else(|_| panic!("{case}: the crashed relay outlived its downtime"));
-	kio::clock::sleep_until(crashed.saturating_add(DOWNTIME)).await;
+	stop.await;
+	if !case.outage.is_zero() {
+		let restart = crashed.saturating_add(case.outage);
+		assert!(Instant::now() <= restart, "{case}: shutdown outlived the outage");
+		kio::clock::sleep_until(restart).await;
+	}
 	let relay = Relay::start(&network, fixture, &auth).await;
 	let served = relay.served(case.clients).await;
 	#[expect(
