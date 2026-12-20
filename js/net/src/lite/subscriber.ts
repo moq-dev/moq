@@ -318,8 +318,11 @@ interface SubscribeEntry {
 	// Active subscription identity for D2 fetchGroup deduplication.
 	broadcast?: Path.Valid;
 	consumedId?: number;
-	// Standalone one-shot SUBSCRIBE fetch target (lite-07 fetchGroup with no active subscription).
-	fillGroup?: FetchTarget;
+}
+
+// A standalone lite-07 fetch delivers directly into a group, without a track subscription.
+interface FetchEntry extends Pick<SubscribeEntry, "compress" | "timescale" | "tail" | "stream"> {
+	fillGroup: FetchTarget;
 }
 
 type GroupRead =
@@ -448,7 +451,7 @@ export class Subscriber {
 
 	// Registered only after immutable TRACK_INFO or the older drafts' defaults resolve,
 	// so every incoming group and datagram already knows its timestamp framing.
-	#subscribes = new Map<bigint, SubscribeEntry>();
+	#subscribes = new Map<bigint, SubscribeEntry | FetchEntry>();
 	#datagrams = new Map<bigint, DatagramEntry>();
 	#legacyDatagrams = new Map<string, DatagramEntry>();
 	#legacyRequests = new Map<string, datagram.Request>();
@@ -464,7 +467,7 @@ export class Subscriber {
 	datagramsUnrouted = 0;
 	// A SUBSCRIBE sent alongside its TRACK, until its TRACK_INFO lands: settles with the
 	// entry, or `undefined` if it never does.
-	#pending = new Map<bigint, Promise<SubscribeEntry | undefined>>();
+	#pending = new Map<bigint, Promise<SubscribeEntry | FetchEntry | undefined>>();
 	#subscribeNext = 0n;
 
 	// Lite-07: the claims the peer sends, shared by every `wireRoutes()` reader.
@@ -2270,8 +2273,8 @@ export class Subscriber {
 	canDeduplicateFetch(broadcast: Path.Valid, consumed: Consumed, track: string, key: bigint): boolean {
 		for (const entry of this.#subscribes.values()) {
 			if (
+				!("fillGroup" in entry) &&
 				!entry.filling &&
-				!entry.fillGroup &&
 				// A metadata copy holds no payload a payload fetch could take.
 				!entry.meta &&
 				entry.broadcast === broadcast &&
@@ -2355,7 +2358,7 @@ export class Subscriber {
 	): Promise<void> {
 		const refused = unauthorized(broadcast);
 		const id = this.#subscribeNext++;
-		const pending = Promise.withResolvers<SubscribeEntry | undefined>();
+		const pending = Promise.withResolvers<FetchEntry | undefined>();
 		this.#pending.set(id, pending.promise);
 		const arrived = Promise.withResolvers<void>();
 		let registered = false;
@@ -2442,36 +2445,16 @@ export class Subscriber {
 			}
 
 			hooks.bindGroupCompression(group, info.compress);
-			const live = new LiveRanges(this.version, ranges);
 			const target: FetchTarget = {
 				producer: group,
 				taken: false,
 				arrived: () => arrived.resolve(),
 			};
-			const entry: SubscribeEntry = {
-				// Unused for fillGroup entries; satisfies the shared SubscribeEntry shape.
-				track: undefined as unknown as track.Producer,
-				meta: false,
-				staleCap: key + 1n,
+			const entry: FetchEntry = {
 				compress: info.compress,
 				timescale: wireTimescale(this.version, info.timescale) ?? 0,
 				tail: new Tail({ grace: () => undefined, proven: true }),
-				requested: key,
-				floor: key,
-				asked: [],
-				askedPlaced: new Map(),
-				live,
-				starts: new Map(),
-				startsChanged: new Signal(0),
-				joinTicks: new Map(),
-				joinBudgets: new Map(),
-				sent: 0,
 				stream: { kind: "setup" },
-				filling: "range",
-				fillIds: new Set(),
-				probeIds: new Set(),
-				fillGroups: [],
-				fillsChanged: new Signal(0),
 				fillGroup: target,
 			};
 			this.#subscribes.set(id, entry);
@@ -2479,7 +2462,7 @@ export class Subscriber {
 			pending.resolve(entry);
 			registered = true;
 
-			const responses = this.#readFetchSubscribe(stream, entry, key, target);
+			const responses = this.#readFetchSubscribe(stream, entry, key);
 			entry.stream = { kind: "fin", responses: responses.catch(() => {}) };
 			void responses.catch((err: unknown) => {
 				if (!target.taken) arrived.reject(error(err));
@@ -2507,7 +2490,8 @@ export class Subscriber {
 
 	// Read a standalone lite-07 one-shot SUBSCRIBE's responses until publisher FIN, waiting for any
 	// in-flight uni Group Stream before concluding the group was not delivered.
-	async #readFetchSubscribe(stream: Stream, entry: SubscribeEntry, key: bigint, target: FetchTarget): Promise<void> {
+	async #readFetchSubscribe(stream: Stream, entry: FetchEntry, key: bigint): Promise<void> {
+		const target = entry.fillGroup;
 		let started = false;
 		let ended = false;
 		let refused: Error | undefined;
@@ -3753,7 +3737,7 @@ export class Subscriber {
 			return;
 		}
 
-		if (entry.fillGroup) {
+		if ("fillGroup" in entry) {
 			const target = entry.fillGroup;
 			// The header names where the stream starts, which must be where the copy does.
 			const offset = hooks.groupOffset(target.producer);
@@ -4247,12 +4231,12 @@ export class Subscriber {
 		this.#routed?.close(err);
 
 		for (const entry of this.#subscribes.values()) {
-			const { track, stream, end, datagrams, fillGroup } = entry;
-			this.#endVerdicts(entry);
-			if (fillGroup) {
-				hooks.abortGroup(fillGroup.producer, err);
+			if ("fillGroup" in entry) {
+				hooks.abortGroup(entry.fillGroup.producer, err);
 				continue;
 			}
+			const { track, stream, end, datagrams } = entry;
+			this.#endVerdicts(entry);
 			if (stream.kind === "finished") track.finish();
 			hooks.abortTrack(track, err);
 			// Lite-05/06: the stream track's end is its datagrams' end. An abort after the declared

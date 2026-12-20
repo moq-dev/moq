@@ -631,10 +631,10 @@ const legacyWebTransportErrors = new WeakSet<object>();
  * @internal
  */
 export function toTransport(code: StreamCode, message: string): Error {
-	const Native = (globalThis as { WebTransportError?: typeof WebTransportError }).WebTransportError;
+	type Legacy = new (init: { message: string; streamErrorCode: number }) => Error;
+	const Native = globalThis.WebTransportError as (typeof WebTransportError & Legacy) | undefined;
 	if (Native) {
-		const Legacy = Native as unknown as new (init: { message: string; streamErrorCode: number }) => Error;
-		if (legacyWebTransportErrors.has(Native)) return new Legacy({ message, streamErrorCode: code });
+		if (legacyWebTransportErrors.has(Native)) return new Native({ message, streamErrorCode: code });
 
 		try {
 			return new Native(message, { source: "stream", streamErrorCode: code });
@@ -642,7 +642,7 @@ export function toTransport(code: StreamCode, message: string): Error {
 			// Chromium still implements the previous single-dictionary constructor.
 			if (!(err instanceof TypeError)) throw err;
 			legacyWebTransportErrors.add(Native);
-			return new Legacy({ message, streamErrorCode: code });
+			return new Native({ message, streamErrorCode: code });
 		}
 	}
 
