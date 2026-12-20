@@ -43,7 +43,7 @@ runs:
     # public mbx cache; `local` would blank MBX_REMOTE_URL. Other self-hosted
     # OSes (such as Windows, which only sets MBX_CACHE_DIR) stay on `local`.
     - name: Set up mbx (self-hosted)
-      uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+      uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
       id: mbx-self-hosted
       if: runner.environment == 'self-hosted'
       with:
@@ -79,7 +79,7 @@ runs:
     # load that one instead of history and miss everything a different build
     # compiled.
     - name: Set up mbx (hosted)
-      uses: kixel-ai/quest/.github/actions/setup-mbx@0f88dc008a135ac011bcf2f5a114b9e571113140 # main
+      uses: kixel-ai/quest/.github/actions/setup-mbx@fc4edb82c778ed8ca973d4398f542e490708ab27 # main
       if: runner.environment != 'self-hosted' && github.repository_owner == 'moq-dev'
       with:
         auth: oidc

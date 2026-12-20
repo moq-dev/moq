@@ -39,7 +39,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
       # The runner's Compose file names interfaces, which needs Docker Engine 28.1;
       # the hosted image ships an older one.
-      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
         with:
           # The engine the runner's own CI uses.
           version: version=v28.3.0
