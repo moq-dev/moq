@@ -256,6 +256,10 @@ impl<O: Output> Playout<O> {
 		let received = kio::Shared::new(Backlog::default());
 		let max_delay = consumer.max_delay();
 		let estimate = consumer.options().estimate;
+		// A fixed target still includes the device floor and explicit catalog delay.
+		// Hold it apart from arrivals so neither can acquire an inter-track offset.
+		let fixed = (!estimate).then(|| presentation.track(moq_mux::container::Kind::Audio));
+		let target_role = fixed.as_ref().unwrap_or(&role);
 		let live = consumer.options().start == decode::Start::Latest;
 		// The furthest this track's Latest join reaches back: its playout delay, which an estimate
 		// keeps within DELAY_MAX, plus a warmup capped at DELAY_MAX.
@@ -400,7 +404,7 @@ impl<O: Output> Playout<O> {
 			let Some((network, output)) = *jitter.lock().unwrap() else {
 				return;
 			};
-			role.set_delay(capped(network, delay.unwrap_or_default().saturating_add(output)));
+			target_role.set_delay(capped(network, delay.unwrap_or_default().saturating_add(output)));
 		};
 		let receive = async {
 			let mut stated = control.delay();
@@ -723,7 +727,7 @@ impl<O: Output> Playout<O> {
 				let output = audible(delay, device).saturating_sub(delay);
 				*jitter.lock().unwrap() = Some((delay, output));
 				stated = control.delay();
-				role.set_delay(capped(delay, stated.unwrap_or_default().saturating_add(output)));
+				target_role.set_delay(capped(delay, stated.unwrap_or_default().saturating_add(output)));
 				// The consumer releases media due further out than the sink holds only
 				// when its timeline ends before the media behind it covers the hold, so
 				// that little waits here instead of overflowing the sink: until the frame

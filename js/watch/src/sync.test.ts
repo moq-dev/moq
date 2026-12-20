@@ -1028,12 +1028,33 @@ describe("tracks", () => {
 });
 
 describe("clock corpus", () => {
+	for (const reset of ["audio", "video", "clock"] as const) {
+		it(`drops the offset when ${reset} resets`, async () => {
+			onTestFinished(new Manual().install().close);
+			const sync = new Sync();
+			const target = new Signal(Duration.millis(100));
+			const audio = sync.track({ target });
+			const video = sync.track({ target });
+			await waitFor(sync.out.delay, (delay) => delay.asMillis() === 100);
+			audio.received(Duration.ZERO, at(0));
+			video.received(Duration.ZERO, at(50));
+			video.received(Duration.millis(2000), at(2050));
+			await yieldNow();
+			expect(sync.out.delay.peek().asMillis()).toBe(150);
+			({ audio, video, clock: sync })[reset].reset();
+			await yieldNow();
+			expect(sync.out.delay.peek().asMillis()).toBe(100);
+			sync.close();
+		});
+	}
+
 	type Run = {
 		tracks: ("audio" | "video")[];
 		start: number;
 		every: number;
 		frames: number;
 		offsets: number[];
+		resolved?: number;
 		reference: number;
 	};
 	type Target = { network: number; extra: number };
@@ -1068,6 +1089,10 @@ describe("clock corpus", () => {
 				}
 				const reference = (sync.out.reference.peek() ?? Number.NaN) - ARRIVAL + MEDIA;
 				expect([index, reference]).toEqual([index, run.reference]);
+				if (run.resolved !== undefined) {
+					await yieldNow();
+					expect(sync.out.delay.peek().asMillis()).toBe(run.resolved);
+				}
 			}
 			sync.close();
 		});

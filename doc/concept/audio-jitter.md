@@ -495,8 +495,19 @@ constant offset between tracks cancels out of `measured`: a video encoder that
 flushes 200 ms behind the audio encoder produces the same video target as one
 that does not, and its frames would all arrive 200 ms late for the shared clock.
 
-The catalog `delay` field carries that offset. It is an addend, not a floor,
-because nothing on this page contains it, and it is never lowered.
+The catalog `delay` field adds that offset to the network target. Receivers
+also compare each non-owner track's earliest arrival relative to its timestamp
+with the current shared reference. Measurement starts after one two-second
+window. It uses the minimum across the last two completed windows and the
+open one, so a faster frame counts immediately and one slower window cannot
+raise an established estimate. Two slower windows can raise the shared delay
+up to `DELAY_MAX` (10 seconds), whether the encoder slowed down or congestion
+delayed just that track. See [A lasting step](#a-lasting-step).
+
+The larger of the declared and observed values supplies the track's `extra`
+delay. This covers an unadvertised video pipeline delay without counting
+advertised latency twice or widening the network deadband. Fixed delays and
+`instant` playback ignore this estimate.
 
 A publisher that knows the offset states it, and it is used as given. The
 receiver already adds a frame duration on top, so an encoder configured not to
@@ -573,6 +584,9 @@ The `clock/corpus.json` cases hold `js/watch` `Sync` and `moq_mux::sync` to the
 same reference series. Each case fixes the total delay and plays runs of arrivals,
 `frames` of them `every` milliseconds from `start`, cycling through `tracks` and
 the arrival-minus-media `offsets`, and gives the `reference` offset after each run.
+Cases with `resolved` also assert the total after measuring a steady inter-track
+offset, including unadvertised 50 ms and 100 ms video pipeline delays and a
+declared delay that must not be double-counted.
 A fixed target uses half the configured delay. In auto mode, each track supplies
 `network` and `extra`. The largest sum sets presentation delay, while half the
 largest network term sets the deadband, even when different tracks supply them.
@@ -764,7 +778,8 @@ In the browser this is the numeric `delay` setting; natively it is
 below that `min`. The two spell the same thing the same way on purpose. It is
 distinct from `delay.max`, which is the live-edge skip budget and not a buffer.
 The same `min` is where a cold join starts. When driving a native shared clock,
-use the same duration for its fallback and for every active track's target.
+use the fixed duration as its fallback. Hold any fixed target on a separate
+track handle that receives no arrivals, as native audio does.
 Leave the audio control's catalog offset unset for a fixed total.
 
 Fixed playback skips the extra 2 s observation budget. The browser uses one

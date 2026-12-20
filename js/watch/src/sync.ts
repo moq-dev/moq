@@ -173,6 +173,8 @@ export type Part = {
 	epoch: Signal<number>;
 	// The reference this track's own arrivals hold on its current timeline.
 	anchor?: number;
+	// Keep the completed minimum in schedule coordinates so a reference handoff rebases it.
+	minimum: Signal<number | undefined>;
 	// The furthest playhead this track's own skips jumped to, restored when it takes the reference.
 	floor?: number;
 	// The window of arrivals that decides whether the anchor follows a lasting step later.
@@ -180,7 +182,7 @@ export type Part = {
 };
 
 /** A window of one track's arrivals: when it opened and the earliest reference among them. @internal */
-type Window = { start: number; least: number };
+type Window = { start: number; least: number; last?: number };
 
 /**
  * Where the clock's current timeline stands. `idle` has not played and holds nothing back: it is
@@ -260,10 +262,16 @@ export class Clock {
 			return false;
 		}
 		window.least = Math.min(window.least, ref);
-		if (at - window.start < FOLLOW) return false;
+		if (at - window.start < FOLLOW) {
+			const minimum = part.minimum.peek();
+			if (minimum !== undefined && ref < minimum) part.minimum.set(ref);
+			return false;
+		}
 
 		// The arrival that closes a window counts in it and opens the next.
-		part.window = { start: at, least: ref };
+		// After bootstrap, require two full windows for a rise but follow faster arrivals immediately.
+		part.window = { start: at, least: ref, last: window.least };
+		part.minimum.set(Math.min(window.last ?? window.least, window.least));
 		if (part.anchor === undefined || window.least - part.anchor <= this.#network.asMillis() / 2) {
 			return false;
 		}
@@ -346,6 +354,7 @@ export class Clock {
 		part.anchor = undefined;
 		part.floor = undefined;
 		part.window = undefined;
+		part.minimum.set(undefined);
 		if (this.owner !== part) return;
 		if (this.in.mode.peek() === "dvr") {
 			this.owner = undefined;
@@ -376,7 +385,10 @@ export class Clock {
 	// Clear the reference so the next frame anchors a new timeline. Every parked frame belongs to
 	// the old one.
 	unanchor(): void {
-		for (const part of this.parts.peek()) part.window = undefined;
+		for (const part of this.parts.peek()) {
+			part.window = undefined;
+			part.minimum.set(undefined);
+		}
 		this.epoch.update((epoch) => epoch + 1);
 		this.floor = undefined;
 		this.owner = undefined;
@@ -567,7 +579,7 @@ export class Track {
 	/** @internal */
 	constructor(clock: Clock, props: TrackProps) {
 		this.#clock = clock;
-		this.#part = { props, epoch: new Signal(0) };
+		this.#part = { props, epoch: new Signal(0), minimum: new Signal<number | undefined>(undefined) };
 		clock.parts.update((parts) => [...parts, this.#part]);
 	}
 
@@ -759,11 +771,21 @@ export class Sync {
 		if (Duration.is(mode)) {
 			delay = mode;
 		} else if (mode === "auto") {
-			for (const { props } of effect.get(this.#clock.parts)) {
+			const reference = effect.get(this.out.reference);
+			for (const part of effect.get(this.#clock.parts)) {
+				const { props } = part;
 				const target = effect.get(props.target);
 				if (!target) continue;
 				const parts = targetParts(target);
-				delay = delay.max(parts.network.add(parts.extra));
+				const minimum = effect.get(part.minimum);
+				const offset =
+					reference !== undefined &&
+					minimum !== undefined &&
+					part.anchor !== undefined &&
+					part.anchor > reference
+						? Math.max(0, minimum - reference)
+						: 0;
+				delay = delay.max(parts.network.add(parts.extra.max(Duration.millis(offset))));
 				network = network.max(parts.network).min(DELAY_MAX);
 				if (parts.output) output = output.max(parts.output);
 			}

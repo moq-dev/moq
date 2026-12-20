@@ -507,6 +507,45 @@ async fn first_sound(min: Duration, max: Duration, catalog: Option<Duration>, vi
 	first.from - start
 }
 
+#[tokio::test(start_paused = true)]
+async fn fixed_audio_keeps_its_delay_when_video_arrives_first() {
+	let delay = Duration::from_millis(200);
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track.clone(), Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(delay),
+		max: Some(delay),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	let recorder = Recorder::default();
+	let clock = sync::Producer::new(delay);
+	let video = clock.track(moq_mux::container::Kind::Video);
+	video.received(moq_net::Timestamp::ZERO, Instant::now());
+	let playback = playout(consumer, &recorder, clock.clone(), delay, Duration::ZERO, None, None);
+	let task = tokio::spawn(async move { playback.run().await.unwrap().sink.finish().await });
+	kio::clock::sleep(Duration::from_millis(60)).await;
+	for index in 0..120 {
+		producer.write(packet(index, 0.25)).unwrap();
+		kio::clock::sleep(PACKET_DURATION).await;
+	}
+	assert_eq!(clock.consume().delay(), delay);
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+}
+
 /// A push-to-talk mute declares its silence and sends nothing until the next
 /// press. The sink carries on through it, so the native ring fills it with
 /// comfort noise, and the next press plays one delay after it arrives.

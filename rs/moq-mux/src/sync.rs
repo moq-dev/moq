@@ -5,9 +5,12 @@
 //! arrival any live track has seen, measured against its timestamp, so it sits
 //! on the wall clock and follows the live edge, moving later only after a lasting
 //! step in path delay (see `doc/concept/audio-jitter.md`). Every track presents against
-//! it, which holds them together in the steady state. One that falls behind,
-//! such as audio stalled by congestion, only arrives late: it never holds or
-//! moves the others. Audio converges on the clock by stretching toward its
+//! it, which holds them together in the steady state. A stalled track does
+//! not block the others. If even its fastest frames arrive later for two full
+//! windows (one at startup or after reset), the clock counts the difference
+//! as pipeline delay, even under congestion. This can raise the shared delay
+//! up to [`crate::container::DELAY_MAX`]. A faster frame lowers the estimate
+//! immediately. Audio converges on the clock by stretching toward its
 //! [`due`](Producer::due) time rather than owning it.
 //!
 //! Playback trails the reference by the largest target a live track holds
@@ -46,12 +49,6 @@ pub struct Delay {
 	pub extra: Duration,
 }
 
-impl Delay {
-	fn total(self) -> Duration {
-		self.network.saturating_add(self.extra)
-	}
-}
-
 /// Which [`Track`] a [`Part`] belongs to, unique for its clock's life.
 type Id = u64;
 
@@ -87,6 +84,7 @@ impl Part {
 			self.window = Some(Window {
 				start: arrival.at,
 				least: arrival,
+				last: None,
 			});
 			return;
 		};
@@ -95,12 +93,21 @@ impl Part {
 		}
 		// The arrival that closes a window counts in it and opens the next.
 		if arrival.at.saturating_duration_since(window.start) < FOLLOW {
+			if self.minimum.is_some_and(|minimum| arrival.earlier(&minimum)) {
+				self.minimum = Some(arrival);
+			}
 			self.window = Some(window);
 			return;
 		}
 		self.window = Some(Window {
 			start: arrival.at,
 			least: arrival,
+			last: Some(window.least),
+		});
+		// After bootstrap, require two full windows for a rise but follow faster arrivals immediately.
+		self.minimum = Some(match window.last {
+			Some(last) if last.earlier(&window.least) => last,
+			_ => window.least,
 		});
 		let Some(anchor) = self.anchor else { return };
 		let Some(at) = anchor.at.checked_add(half) else { return };
@@ -149,6 +156,8 @@ struct Part {
 	delay: Option<Delay>,
 	/// The window of arrivals that decides whether the anchor follows a lasting step later.
 	window: Option<Window>,
+	/// Keep the completed minimum as a schedule so a reference handoff rebases it.
+	minimum: Option<Anchor>,
 }
 
 /// A window of one track's arrivals: when it opened and the earliest schedule among them.
@@ -156,6 +165,8 @@ struct Part {
 struct Window {
 	start: Instant,
 	least: Anchor,
+	/// The preceding completed window’s minimum.
+	last: Option<Anchor>,
 }
 
 /// The playout clock every track of one broadcast presents against.
@@ -200,9 +211,27 @@ impl State {
 
 	/// How far behind the reference playback runs.
 	fn delay(&self) -> Duration {
+		let reference = self.reference();
 		self.parts
 			.values()
-			.filter_map(|part| part.delay.map(Delay::total))
+			.filter_map(|part| {
+				let delay = part.delay?;
+				let offset = match (reference, part.anchor, part.minimum) {
+					(Some(reference), Some(anchor), Some(least)) if reference.earlier(&anchor) => {
+						// Subtract only after combining wall and media time. The later
+						// schedule's fastest frame may have arrived first.
+						least
+							.at
+							.duration_since(Instant::ZERO)
+							.saturating_add(reference.media)
+							.saturating_sub(reference.at.duration_since(Instant::ZERO).saturating_add(least.media))
+					}
+					_ => Duration::ZERO,
+				};
+				let explicit = delay.network.saturating_add(delay.extra);
+				let inferred = delay.network.saturating_add(offset).min(crate::container::DELAY_MAX);
+				Some(explicit.max(inferred))
+			})
 			.max()
 			.unwrap_or(self.delay)
 	}
@@ -230,7 +259,7 @@ impl State {
 			return false;
 		};
 		let arrival = Anchor { at: now, media };
-		let before = self.reference();
+		let before = self.schedule();
 		let half = self.network() / 2;
 		let part = self.parts.entry(id).or_default();
 		if part.anchor.is_none_or(|anchor| arrival.earlier(&anchor)) {
@@ -238,16 +267,18 @@ impl State {
 		}
 		part.follow(arrival, half);
 		self.left = None;
-		moved(before, self.reference())
+		before != self.schedule()
 	}
 
 	/// End track `id`'s timeline, reporting whether that moved the schedule.
 	fn reset(&mut self, id: Id) -> bool {
-		let before = self.reference();
+		let before = self.schedule();
 		let part = self.parts.entry(id).or_default();
-		part.anchor = None;
-		part.window = None;
-		moved(before, self.reference())
+		*part = Part {
+			delay: part.delay,
+			..Part::default()
+		};
+		before != self.schedule()
 	}
 
 	/// Release track `id` as it goes.
@@ -345,8 +376,8 @@ impl Track {
 	/// moved the schedule.
 	///
 	/// A frame arriving earlier than the schedule predicted pulls playback toward
-	/// live; a late one leaves it alone. A move makes every queued frame due
-	/// earlier, so a presenter has to recompute the deadline it is asleep on.
+	/// live; a late one leaves it alone. A move changes queued deadlines in either
+	/// direction, so a presenter has to recompute the deadline it is asleep on.
 	/// An [unscaled](Timestamp::unscaled) timestamp has no media time, so it
 	/// moves nothing.
 	pub fn received(&self, timestamp: Timestamp, now: Instant) -> bool {
@@ -368,7 +399,9 @@ impl Track {
 
 	/// Ask playback to trail the reference by at least `delay`, reporting
 	/// whether that moved the schedule. Playback holds the largest target any
-	/// live track asks for.
+	/// live track asks for. An observed inter-track offset can raise that
+	/// target up to [`crate::container::DELAY_MAX`]. Hold a fixed target on
+	/// a separate track without arrivals.
 	pub fn set_delay(&self, delay: Delay) -> bool {
 		let moved = self.clock.state.lock().unwrap().set_delay(self.id, delay);
 		if moved {
@@ -550,574 +583,4 @@ impl Consumer {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	const DELAY: Duration = Duration::from_millis(100);
-
-	fn ms(millis: u64) -> Timestamp {
-		Timestamp::from_millis(millis).unwrap()
-	}
-
-	#[derive(serde::Deserialize)]
-	struct Case {
-		name: String,
-		delay: u64,
-		audio: Option<Target>,
-		video: Option<Target>,
-		runs: Vec<Run>,
-	}
-
-	#[derive(serde::Deserialize)]
-	struct Target {
-		network: u64,
-		extra: u64,
-	}
-
-	#[derive(serde::Deserialize)]
-	struct Run {
-		tracks: Vec<String>,
-		start: u64,
-		every: u64,
-		frames: u64,
-		offsets: Vec<u64>,
-		reference: u64,
-	}
-
-	/// Each case plays runs of arrivals and checks where the reference sits after each.
-	#[test]
-	fn the_reference_conforms_to_the_corpus() {
-		// Media starts this far into the track, so it is never negative.
-		const MEDIA: u64 = 100_000;
-		let cases: Vec<Case> =
-			serde_json::from_str(include_str!("../../../doc/concept/audio-jitter/clock/corpus.json")).unwrap();
-		let base = Instant::ZERO.saturating_add(Duration::from_secs(5));
-		for case in cases {
-			let delay = Duration::from_millis(case.delay);
-			let clock = Producer::new(delay);
-			let audio = clock.track(Kind::Audio);
-			let video = clock.track(Kind::Video);
-			for (track, target) in [(&audio, case.audio), (&video, case.video)] {
-				if let Some(target) = target {
-					track.set_delay(Delay {
-						network: Duration::from_millis(target.network),
-						extra: Duration::from_millis(target.extra),
-					});
-				}
-			}
-			for (index, run) in case.runs.iter().enumerate() {
-				for i in 0..run.frames {
-					let arrival = run.start + i * run.every;
-					let offset = run.offsets[(i as usize) % run.offsets.len()];
-					let track = match run.tracks[(i as usize) % run.tracks.len()].as_str() {
-						"audio" => &audio,
-						"video" => &video,
-						other => panic!("unknown track {other}"),
-					};
-					track.received(
-						ms(MEDIA + arrival - offset),
-						base.saturating_add(Duration::from_millis(arrival)),
-					);
-				}
-				// The reference's offset is when media `MEDIA` is due, less the delay, after `base`.
-				let due = clock.due(ms(MEDIA)).unwrap().saturating_sub(delay);
-				assert_eq!(
-					due.duration_since(base),
-					Duration::from_millis(run.reference),
-					"{} run {index}",
-					case.name
-				);
-			}
-		}
-	}
-
-	/// Earlier arrivals pull the reference forward so playback converges on the
-	/// live edge without giving up the delay; late ones leave it alone.
-	#[test]
-	fn the_earliest_arrival_sets_the_schedule() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let video = clock.track(Kind::Video);
-		assert_eq!(clock.due(ms(0)), None, "nothing anchors before the first frame");
-
-		assert!(video.received(ms(0), start), "the first anchor");
-		assert_eq!(clock.due(ms(0)), Some(start.saturating_add(DELAY)));
-
-		// 40ms of media later, but only 20ms of wall clock: the first frame was
-		// 20ms late, so the schedule moves onto this one.
-		let now = start.saturating_add(Duration::from_millis(20));
-		assert!(video.received(ms(40), now), "an early frame left the schedule alone");
-		assert_eq!(clock.due(ms(40)), Some(now.saturating_add(DELAY)));
-
-		// A frame that merely arrives late keeps its media instant. The delay is
-		// the room it has to be late in.
-		let late = now.saturating_add(Duration::from_millis(70));
-		assert!(!video.received(ms(80), late), "a late arrival moved the schedule");
-		assert_eq!(clock.due(ms(80)), Some(now.saturating_add(Duration::from_millis(140))));
-	}
-
-	#[test]
-	fn due_before_the_clock_origin_saturates_after_delay() {
-		let clock = Producer::new(Duration::from_millis(250));
-		let video = clock.track(Kind::Video);
-		video.received(ms(300), Instant::ZERO);
-		assert_eq!(
-			clock.due(ms(200)),
-			Some(Instant::ZERO.saturating_add(Duration::from_millis(150)))
-		);
-		assert_eq!(clock.due(ms(0)), Some(Instant::ZERO));
-		let due = clock.due(ms(200)).unwrap();
-		assert_eq!(clock.consume().position(due), Some(Duration::from_millis(200)));
-	}
-
-	/// The required decoupling: audio stalled by congestion arrives late, which
-	/// neither holds video back nor moves it, while both share one schedule in
-	/// the steady state.
-	#[test]
-	fn stalled_audio_no_longer_holds_video() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let audio = clock.track(Kind::Audio);
-		let video = clock.track(Kind::Video);
-		audio.received(ms(0), start);
-		video.received(ms(0), start);
-		let steady = clock.due(ms(1_000));
-		assert_eq!(
-			steady,
-			Some(start.saturating_add(DELAY).saturating_add(Duration::from_secs(1)))
-		);
-
-		// Video keeps arriving on time while audio stalls for 500ms, then audio
-		// lands in a late burst and resets its timeline on a fresh sink.
-		for frame in 1..=25 {
-			let at = start.saturating_add(Duration::from_millis(frame * 40));
-			assert!(!video.received(ms(frame * 40), at));
-		}
-		let resumed = start.saturating_add(Duration::from_millis(1_000));
-		for frame in 0..25 {
-			assert!(!audio.received(ms(500 + frame * 20), resumed), "late audio moved video");
-		}
-		audio.reset();
-		assert!(!audio.received(ms(1_000), resumed.saturating_add(Duration::from_millis(100))));
-		assert_eq!(clock.due(ms(1_000)), steady, "stalled audio held video");
-	}
-
-	/// A video tune-in burst is the live edge: nothing owns the schedule, so it
-	/// moves every track onto it, audio included.
-	#[test]
-	fn a_video_burst_moves_audio_onto_the_live_edge() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let audio = clock.track(Kind::Audio);
-		let video = clock.track(Kind::Video);
-		audio.received(ms(1_000), start);
-		assert!(video.received(ms(4_000), start));
-		assert_eq!(clock.due(ms(4_000)), Some(start.saturating_add(DELAY)));
-	}
-
-	/// A track that resets gives up its arrivals: the schedule falls back to the
-	/// earliest track left, and with none left the next frame anchors afresh.
-	#[test]
-	fn a_reset_hands_the_schedule_to_the_tracks_left() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let audio = clock.track(Kind::Audio);
-		let video = clock.track(Kind::Video);
-		video.received(ms(0), start);
-		// Audio runs 30ms ahead of video, so it holds the schedule.
-		audio.received(ms(30), start);
-		assert_eq!(clock.due(ms(30)), Some(start.saturating_add(DELAY)));
-
-		audio.reset();
-		assert_eq!(
-			clock.due(ms(30)),
-			Some(start.saturating_add(DELAY).saturating_add(Duration::from_millis(30)))
-		);
-
-		video.reset();
-		assert_eq!(clock.due(ms(30)), None);
-		let now = start.saturating_add(Duration::from_secs(5));
-		audio.received(ms(500), now);
-		assert_eq!(clock.due(ms(500)), Some(now.saturating_add(DELAY)));
-
-		// The last track to go leaves its schedule for what it queued, until
-		// another anchors afresh.
-		drop(audio);
-		assert_eq!(clock.due(ms(500)), Some(now.saturating_add(DELAY)));
-		let later = now.saturating_add(Duration::from_secs(5));
-		video.received(ms(0), later);
-		assert_eq!(clock.due(ms(0)), Some(later.saturating_add(DELAY)));
-	}
-
-	/// Playback holds the deepest target a live track asks for, and the default
-	/// while none asks.
-	#[test]
-	fn the_delay_is_the_largest_target_held() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let reader = clock.consume();
-		let audio = clock.track(Kind::Audio);
-		let video = clock.track(Kind::Video);
-		video.received(ms(0), start);
-		assert_eq!(reader.delay(), DELAY);
-
-		assert!(audio.set_delay(Delay {
-			network: Duration::from_millis(60),
-			extra: Duration::ZERO
-		}));
-		assert_eq!(reader.delay(), Duration::from_millis(60));
-		assert_eq!(clock.due(ms(0)), Some(start.saturating_add(Duration::from_millis(60))));
-		assert!(video.set_delay(Delay {
-			network: Duration::from_millis(80),
-			extra: Duration::ZERO
-		}));
-		assert!(
-			!audio.set_delay(Delay {
-				network: Duration::from_millis(70),
-				extra: Duration::ZERO
-			}),
-			"a shallower target moved the delay"
-		);
-		assert_eq!(reader.delay(), Duration::from_millis(80));
-
-		drop(video);
-		assert_eq!(reader.delay(), Duration::from_millis(70));
-		drop(audio);
-		assert_eq!(reader.delay(), DELAY);
-	}
-
-	#[test]
-	fn presentation_selects_due_frames_on_the_current_schedule() {
-		let clock = Producer::new(Duration::from_millis(40));
-		let reader = clock.consume();
-		let audio = clock.track(Kind::Audio);
-		let video = clock.track(Kind::Video);
-		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		video.received(ms(0), now);
-		let frames = [ms(0), ms(20), ms(40)];
-		assert_eq!(reader.present(frames, now), None);
-		assert_eq!(
-			reader.present(frames, now.saturating_add(Duration::from_millis(60))),
-			Some(1)
-		);
-		// Audio arrives 40ms ahead; stale video deadlines no longer apply.
-		audio.received(ms(40), now);
-		assert_eq!(reader.present(frames, now), Some(0));
-		assert_eq!(
-			reader.present(frames, now.saturating_add(Duration::from_millis(39))),
-			Some(1)
-		);
-		assert_eq!(
-			reader.present(frames, now.saturating_add(Duration::from_millis(40))),
-			Some(2)
-		);
-		// Neither a stall nor a future-only queue invents a new picture.
-		assert_eq!(reader.present([], now.saturating_add(Duration::from_secs(1))), None);
-		assert_eq!(
-			reader.present([ms(200)], now.saturating_add(Duration::from_millis(100))),
-			None
-		);
-	}
-
-	/// A second track of one kind, such as another audio rendition, holds its own place: its
-	/// reset, target, and drop leave the first's untouched.
-	#[test]
-	fn tracks_of_one_kind_keep_their_own_places() {
-		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let reader = clock.consume();
-		let first = clock.track(Kind::Audio);
-		first.received(ms(0), now);
-		first.set_delay(Delay {
-			network: Duration::from_millis(500),
-			extra: Duration::ZERO,
-		});
-
-		let second = clock.track(Kind::Audio);
-		second.set_delay(Delay {
-			network: Duration::from_millis(100),
-			extra: Duration::ZERO,
-		});
-		assert_eq!(reader.delay(), Duration::from_millis(500), "the larger target holds");
-		second.reset();
-		assert_eq!(
-			reader.due(ms(0)),
-			Some(now.saturating_add(Duration::from_millis(500))),
-			"the first track's anchor survives the second's reset"
-		);
-		drop(second);
-		assert_eq!(reader.delay(), Duration::from_millis(500));
-		assert_eq!(reader.due(ms(0)), Some(now.saturating_add(Duration::from_millis(500))));
-	}
-
-	#[test]
-	fn replacing_a_broadcast_isolates_its_old_update_handles() {
-		let now = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let reader = clock.consume();
-		let previous = clock.clone();
-		let old = clock.track(Kind::Audio);
-		let clock = clock.reset(DELAY);
-		let audio = clock.track(Kind::Audio);
-		audio.received(ms(0), now);
-		// A JoinSet abort can leave these updates and drops until after the new track started.
-		old.received(ms(10_000), now);
-		drop(old);
-		previous.track(Kind::Audio).received(ms(10_000), now);
-		assert_eq!(reader.due(ms(0)), Some(now.saturating_add(DELAY)));
-	}
-
-	/// Counts the wakes a parked poll receives.
-	struct Wakes(std::sync::atomic::AtomicUsize);
-
-	impl std::task::Wake for Wakes {
-		fn wake(self: Arc<Self>) {
-			self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-		}
-	}
-
-	impl Wakes {
-		fn waiter() -> (Arc<Self>, kio::Waiter) {
-			let wakes = Arc::new(Self(Default::default()));
-			let waiter = kio::Waiter::new(std::task::Waker::from(wakes.clone()));
-			(wakes, waiter)
-		}
-
-		fn count(&self) -> usize {
-			self.0.load(std::sync::atomic::Ordering::Relaxed)
-		}
-	}
-
-	/// Parks a waiter on the current schedule, applies `change`, and checks that
-	/// the waiter woke and resolved to the schedule the change left behind.
-	fn wakes_on(reader: &Consumer, change: impl FnOnce()) -> Schedule {
-		let seen = reader.schedule();
-		let (wakes, waiter) = Wakes::waiter();
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-		change();
-		assert!(wakes.count() > 0, "the change left the waiter asleep");
-		let Poll::Ready(moved) = reader.poll_changed(&waiter, seen) else {
-			panic!("the change did not resolve the wait");
-		};
-		assert_ne!(moved, seen);
-		assert_eq!(moved, reader.schedule());
-		moved
-	}
-
-	/// Every way a due time can move wakes a parked reader.
-	#[test]
-	fn the_change_waiter_wakes_on_every_schedule_move() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let reader = clock.consume();
-		let audio = clock.track(Kind::Audio);
-		let video = clock.track(Kind::Video);
-
-		let anchored = wakes_on(&reader, || assert!(video.received(ms(0), start)));
-		assert_eq!(anchored.due(ms(0)), Some(start.saturating_add(DELAY)));
-
-		// Audio arrives 20ms ahead of video's schedule and re-pins it.
-		let pinned = wakes_on(&reader, || {
-			assert!(audio.received(ms(40), start.saturating_add(Duration::from_millis(20))))
-		});
-		assert_eq!(
-			pinned.due(ms(40)),
-			Some(start.saturating_add(Duration::from_millis(20) + DELAY))
-		);
-
-		let deeper = wakes_on(&reader, || {
-			assert!(video.set_delay(Delay {
-				network: Duration::from_millis(300),
-				extra: Duration::ZERO
-			}))
-		});
-		assert_eq!(deeper.delay(), Duration::from_millis(300));
-
-		// Releasing the deepest target falls back to the default delay.
-		let shallower = wakes_on(&reader, || drop(video));
-		assert_eq!(shallower.delay(), DELAY);
-
-		// The only anchored track breaks its timeline: nothing is scheduled.
-		let reset = wakes_on(&reader, || audio.reset());
-		assert_eq!(reset.due(ms(0)), None);
-
-		// A producer reset onto a clock with another delay moves readers onto it.
-		let replaced = wakes_on(&reader, || drop(clock.reset(Duration::from_millis(250))));
-		assert_eq!(replaced.delay(), Duration::from_millis(250));
-	}
-
-	/// A wait resolves only when a due time moves, not on every signal the
-	/// clock raises.
-	#[test]
-	fn the_change_waiter_ignores_what_leaves_the_schedule_alone() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let reader = clock.consume();
-		let audio = clock.track(Kind::Audio);
-		let video = clock.track(Kind::Video);
-		video.received(ms(0), start);
-		assert!(audio.set_delay(Delay {
-			network: Duration::from_millis(200),
-			extra: Duration::ZERO
-		}));
-
-		let seen = reader.schedule();
-		let (wakes, waiter) = Wakes::waiter();
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-
-		// A late arrival and a shallower target raise no signal at all.
-		assert!(!video.received(ms(40), start.saturating_add(Duration::from_millis(60))));
-		assert!(!video.set_delay(Delay {
-			network: Duration::from_millis(150),
-			extra: Duration::ZERO
-		}));
-		assert_eq!(wakes.count(), 0, "an unmoved schedule woke the waiter");
-
-		// A target that moves and moves back before the reader looks is no change.
-		assert!(audio.set_delay(Delay {
-			network: Duration::from_millis(400),
-			extra: Duration::ZERO
-		}));
-		assert!(audio.set_delay(Delay {
-			network: Duration::from_millis(200),
-			extra: Duration::ZERO
-		}));
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-
-		// The reference passing to another anchor on the same line, as the track
-		// holding it goes and then as the last one leaves its schedule behind,
-		// moves no due time.
-		let data = clock.track(Kind::Data);
-		assert!(!data.received(ms(40), start.saturating_add(Duration::from_millis(40))));
-		drop(video);
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-		drop(data);
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-	}
-
-	/// A producer reset onto a clock that schedules the same way leaves the
-	/// reader waiting, now on the new clock.
-	#[test]
-	fn the_change_waiter_follows_a_producer_reset() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let reader = clock.consume();
-		let seen = reader.schedule();
-		let (wakes, waiter) = Wakes::waiter();
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-
-		let clock = clock.reset(DELAY);
-		assert!(wakes.count() > 0, "the reset left the reader on the old clock");
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-
-		let woken = wakes.count();
-		let video = clock.track(Kind::Video);
-		assert!(video.received(ms(0), start));
-		assert!(wakes.count() > woken, "the reader still waits on the old clock");
-		assert_eq!(reader.poll_changed(&waiter, seen), Poll::Ready(reader.schedule()));
-	}
-
-	/// A stale clone's reset replaces the clock readers follow, not its own, and
-	/// wakes them on that one.
-	#[test]
-	fn the_change_waiter_follows_a_stale_clone_reset() {
-		let clock = Producer::new(DELAY);
-		let stale = clock.clone();
-		let reader = clock.consume();
-		let _current = clock.reset(DELAY);
-		let seen = reader.schedule();
-		let (wakes, waiter) = Wakes::waiter();
-		assert!(reader.poll_changed(&waiter, seen).is_pending());
-
-		let replaced = stale.reset(Duration::from_millis(300));
-		assert!(wakes.count() > 0, "the reset left the reader on the clock it replaced");
-		let Poll::Ready(moved) = reader.poll_changed(&waiter, seen) else {
-			panic!("the reset did not resolve the wait");
-		};
-		assert_eq!(moved.delay(), Duration::from_millis(300));
-		drop(replaced);
-	}
-
-	/// One move wakes every reader of the clock, clones and separate consumers alike.
-	#[test]
-	fn the_change_waiter_wakes_every_reader() {
-		let start = Instant::ZERO.saturating_add(Duration::from_secs(1));
-		let clock = Producer::new(DELAY);
-		let first = clock.consume();
-		let readers = [first.clone(), first, clock.consume()];
-		let video = clock.track(Kind::Video);
-		let seen = readers[0].schedule();
-		let waiters: Vec<_> = readers
-			.iter()
-			.map(|reader| {
-				let (wakes, waiter) = Wakes::waiter();
-				assert!(reader.poll_changed(&waiter, seen).is_pending());
-				(wakes, waiter)
-			})
-			.collect();
-
-		video.received(ms(0), start);
-		for (reader, (wakes, waiter)) in readers.iter().zip(&waiters) {
-			assert!(wakes.count() > 0, "a reader slept through the move");
-			assert_eq!(reader.poll_changed(waiter, seen), Poll::Ready(reader.schedule()));
-		}
-	}
-
-	/// Dropping a wait loses nothing: a move made while no wait is pending
-	/// resolves the next one at once.
-	#[kio::test]
-	async fn a_dropped_change_wait_keeps_the_move() {
-		let clock = Producer::new(DELAY);
-		let reader = clock.consume();
-		let video = clock.track(Kind::Video);
-		video.received(ms(0), kio::clock::now());
-		let seen = reader.schedule();
-		{
-			let mut wait = std::pin::pin!(reader.changed(seen));
-			assert!(futures::poll!(wait.as_mut()).is_pending());
-		}
-
-		assert!(video.set_delay(Delay {
-			network: Duration::from_millis(300),
-			extra: Duration::ZERO
-		}));
-		let moved = reader.changed(seen).await;
-		assert_eq!(moved.delay(), Duration::from_millis(300));
-		assert_eq!(moved, reader.schedule());
-	}
-
-	/// A presenter asleep on a picture's due time wakes when the delay drops,
-	/// and presents at the new due time instead of the one it slept on.
-	#[kio::test]
-	async fn a_presenter_reschedules_when_the_delay_moves() {
-		use futures::future::{Either, select};
-
-		let clock = Producer::new(Duration::from_millis(500));
-		let reader = clock.consume();
-		let video = clock.track(Kind::Video);
-		let start = kio::clock::now();
-		video.received(ms(0), start);
-
-		let present = async {
-			let mut schedule = reader.schedule();
-			loop {
-				let due = schedule.due(ms(0)).expect("anchored");
-				let sleep = std::pin::pin!(kio::clock::sleep_until(due));
-				let moved = std::pin::pin!(reader.changed(schedule));
-				match select(sleep, moved).await {
-					Either::Left(_) => return kio::clock::now(),
-					Either::Right((moved, _)) => schedule = moved,
-				}
-			}
-		};
-		let lower = async {
-			kio::clock::sleep(Duration::from_millis(100)).await;
-			assert!(video.set_delay(Delay {
-				network: Duration::from_millis(200),
-				extra: Duration::ZERO
-			}));
-		};
-		let (presented, ()) = futures::join!(present, lower);
-		assert_eq!(presented, start.saturating_add(Duration::from_millis(200)));
-	}
-}
+mod test;

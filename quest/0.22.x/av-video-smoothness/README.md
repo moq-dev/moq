@@ -23,9 +23,8 @@ Non-goals:
 
 ## Plan
 
-Staged into two follow-up quests after the `0.22.0` shared-clock fixes land:
+Staged into a follow-up quest after the `0.22.0` shared-clock fixes land:
 
 1. [Ease presentation delay decreases in browser Sync](/quest/0.22.x/av-video-smoothness/sync-delay-fall-easing.md)
-2. [Compensate steady-state inter-track arrival offset in Sync](/quest/0.22.x/av-video-smoothness/sync-inter-track-offset.md)
 
 Public API: none. Wire: none.

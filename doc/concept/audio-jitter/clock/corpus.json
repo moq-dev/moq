@@ -70,5 +70,71 @@
 			{ "tracks": ["audio", "video"], "start": 2000, "every": 10, "frames": 400, "offsets": [40], "reference": 0 },
 			{ "tracks": ["audio", "video"], "start": 6000, "every": 10, "frames": 402, "offsets": [60], "reference": 60 }
 		]
+	},
+	{
+		"name": "closing-minimum",
+		"about": "The closing video arrival lowers the window minimum even when the audio reference arrived after the opening video frame",
+		"delay": 100,
+		"video": { "network": 100, "extra": 0 },
+		"runs": [
+			{ "tracks": ["video", "audio"], "start": 0, "every": 10, "frames": 2, "offsets": [50, 0], "reference": 0 },
+			{ "tracks": ["video"], "start": 2000, "every": 10, "frames": 1, "offsets": [30], "reference": 0, "resolved": 130 }
+		]
+	},
+	{
+		"name": "video-offset-50ms",
+		"about": "A steady unadvertised video pipeline offset raises extra without moving the shared reference",
+		"delay": 100,
+		"audio": { "network": 100, "extra": 0 },
+		"video": { "network": 100, "extra": 0 },
+		"runs": [
+			{ "tracks": ["audio", "video"], "start": 0, "every": 10, "frames": 200, "offsets": [0, 50], "reference": 0 },
+			{ "tracks": ["audio", "video"], "start": 2000, "every": 10, "frames": 2, "offsets": [0, 50], "reference": 0, "resolved": 150 }
+		]
+	},
+	{
+		"name": "video-offset-100ms",
+		"about": "A larger steady unadvertised video pipeline offset is measured after the follow window",
+		"delay": 100,
+		"audio": { "network": 100, "extra": 0 },
+		"video": { "network": 100, "extra": 0 },
+		"runs": [
+			{ "tracks": ["video", "audio"], "start": 0, "every": 10, "frames": 200, "offsets": [100, 0], "reference": 0 },
+			{ "tracks": ["video", "audio"], "start": 2000, "every": 10, "frames": 2, "offsets": [100, 0], "reference": 0, "resolved": 200 }
+		]
+	},
+	{
+		"name": "path-speeds-up",
+		"about": "Both tracks advance by 200 ms before the next window closes, leaving only the 50 ms video offset",
+		"delay": 100,
+		"video": { "network": 100, "extra": 0 },
+		"runs": [
+			{ "tracks": ["audio", "video"], "start": 0, "every": 10, "frames": 202, "offsets": [200, 250], "reference": 200 },
+			{ "tracks": ["audio", "video"], "start": 2020, "every": 10, "frames": 2, "offsets": [0, 50], "reference": 0, "resolved": 150 }
+		]
+	},
+	{
+		"name": "pipeline-change",
+		"about": "One slower window is filtered, two raise the delay, and a faster frame lowers it immediately",
+		"delay": 100,
+		"video": { "network": 100, "extra": 0 },
+		"runs": [
+			{ "tracks": ["audio"], "start": 0, "every": 10, "frames": 1, "offsets": [0], "reference": 0 },
+			{ "tracks": ["video"], "start": 50, "every": 20, "frames": 100, "offsets": [50], "reference": 0, "resolved": 100 },
+			{ "tracks": ["video"], "start": 2100, "every": 20, "frames": 101, "offsets": [100], "reference": 0, "resolved": 150 },
+			{ "tracks": ["video"], "start": 4120, "every": 20, "frames": 100, "offsets": [100], "reference": 0, "resolved": 200 },
+			{ "tracks": ["video"], "start": 6120, "every": 20, "frames": 1, "offsets": [30], "reference": 0, "resolved": 130 }
+		]
+	},
+	{
+		"name": "video-offset-advertised",
+		"about": "A declared video delay is a floor and is never added to the measured offset",
+		"delay": 150,
+		"audio": { "network": 100, "extra": 0 },
+		"video": { "network": 100, "extra": 50 },
+		"runs": [
+			{ "tracks": ["audio", "video"], "start": 0, "every": 10, "frames": 200, "offsets": [0, 50], "reference": 0 },
+			{ "tracks": ["audio", "video"], "start": 2000, "every": 10, "frames": 2, "offsets": [0, 50], "reference": 0, "resolved": 150 }
+		]
 	}
 ]
