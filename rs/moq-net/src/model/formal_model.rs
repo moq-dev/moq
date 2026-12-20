@@ -26,23 +26,12 @@ enum FrontEvent {
 	Lagged,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct FrontMachine {
 	history: Vec<FrontEvent>,
 	serving: Option<u64>,
 	finished: bool,
 	aborted: bool,
-}
-
-impl Default for FrontMachine {
-	fn default() -> Self {
-		Self {
-			history: Vec::new(),
-			serving: None,
-			finished: false,
-			aborted: false,
-		}
-	}
 }
 
 impl FrontMachine {
