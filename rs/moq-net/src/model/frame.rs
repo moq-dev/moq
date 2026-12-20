@@ -15,6 +15,35 @@ use arrayvec::ArrayVec;
 use bytes::{Buf, Bytes, BytesMut};
 // Frame charges count locks inline. The standard mutex allocates separately on macOS.
 use kio::Mutex;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::View as VerusView;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof_with {
+	($($t:tt)*) => {};
+}
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof {
+	($($t:tt)*) => {};
+}
+
+#[cfg(not(verus_keep_ghost))]
+macro_rules! open_atomic_invariant {
+	($g:expr => $s:ident => $body:block) => {
+		$body
+	};
+}
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof_decl {
+	($($t:tt)*) => {};
+}
+mod handoff;
+mod publish;
+mod write;
+mod written;
+use handoff::Handoff;
 
 #[cfg(feature = "unsafe")]
 mod segment;
@@ -23,7 +52,7 @@ mod segment;
 mod segment;
 
 #[cfg(feature = "unsafe")]
-use segment::{OWNER_HEAP, SEGMENT_HEAP, Segment, share};
+use segment::{OWNER_HEAP, SEGMENT_HEAP, Segment};
 use segment::{Open, SEALED_HEAP};
 
 use crate::cache;
@@ -91,7 +120,20 @@ impl Frame {
 /// Sized from `benches/frame.rs`: smaller segments cost allocations per byte, and larger
 /// ones a bigger allocation and credit held ahead of the bytes. Most media frames fit in
 /// one, so a whole read of them never copies.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const SEGMENT: usize = 1024 * 1024;
+
+/// Whether a byte range is wholly inside a frame. The Verus contract is the arithmetic
+/// boundary shared by `write_chunk`, segment growth, and the initialized-prefix proof.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	ensures
+		r ==> offset <= size && len <= size - offset,
+		offset <= size && len <= size - offset ==> r,
+))]
+const fn within_frame(offset: usize, len: usize, size: usize) -> bool {
+	offset <= size && len <= size - offset
+}
 
 /// `len` test bytes counting up from `seed` modulo 251, a prime, so the pattern never
 /// lines up with a [`SEGMENT`] and a segment out of place shows. Repeated rather than
@@ -510,10 +552,12 @@ struct View {
 	bill: OnceLock<cache::Extra>,
 }
 
+// TRUSTED: Frame identity, storage and counters are projected by the accessors below.
+#[cfg_attr(verus_keep_ghost, verus_verify(external_body))]
 struct FrameContent {
 	size: usize,
 	grow: AtomicBool,
-	written: AtomicUsize,
+	written: written::Written,
 	// The creating delivery's received bytes; a fork counts its own in its [`View`].
 	received: AtomicUsize,
 	storage: OnceLock<FrameStorage>,
@@ -521,13 +565,7 @@ struct FrameContent {
 	// freezes as itself and leaves this empty.
 	frozen: OnceLock<Payload>,
 	publication: Mutex<Publication>,
-	// Set by the creating delivery around each write it makes without the publication
-	// lock, and by `attach`, after which every write takes the lock.
-	writing: AtomicBool,
-	attached: AtomicBool,
-	// Whether the creating delivery still holds the admission it took with the content,
-	// so attaching counts it among the publication's producers.
-	creator_admitted: AtomicBool,
+	handoff: Handoff,
 	bill: OnceLock<cache::Extra>,
 	identity: OnceLock<Identity>,
 }
@@ -580,17 +618,16 @@ impl Shared {
 
 	pub(super) fn from_payload(payload: Payload) -> Self {
 		let size = payload.len();
+		let (handoff, written) = Handoff::new(false, size, size);
 		Self(Arc::new(FrameContent {
 			size,
 			grow: AtomicBool::new(false),
-			written: AtomicUsize::new(size),
+			written,
 			received: AtomicUsize::new(size),
 			storage: OnceLock::from(FrameStorage::Shared(payload)),
 			frozen: OnceLock::new(),
 			publication: Mutex::default(),
-			writing: AtomicBool::new(false),
-			attached: AtomicBool::new(false),
-			creator_admitted: AtomicBool::new(false),
+			handoff,
 			bill: OnceLock::new(),
 			identity: OnceLock::new(),
 		}))
@@ -599,7 +636,7 @@ impl Shared {
 		SharedWeak(Arc::downgrade(&self.0))
 	}
 	pub(super) fn fork(&self) -> FrameBuf {
-		if !self.0.attached.load(Ordering::Acquire) {
+		if !self.0.handoff.attached() {
 			self.0.attach(&mut self.0.publication.lock());
 		}
 		FrameBuf {
@@ -615,7 +652,7 @@ impl Shared {
 	}
 	#[cfg(test)]
 	pub(super) fn written(&self) -> usize {
-		self.0.written.load(Ordering::Acquire)
+		self.0.written.observe()
 	}
 	pub(super) fn bill_content(&self, bill: cache::Extra) {
 		self.0.bill_content(bill);
@@ -669,20 +706,7 @@ impl FrameContent {
 	///
 	/// Caller holds `publication`, so attachers are serialized.
 	fn attach(&self, publication: &mut Publication) {
-		if self.attached.load(Ordering::Relaxed) {
-			return;
-		}
-		// With the creator's SeqCst store to `writing` and load of `attached`, at least one
-		// side sees the other's store: either the creator takes the lock, or this waits.
-		self.attached.store(true, Ordering::SeqCst);
-		// A lock-free write is a bounded copy that never waits on anything, so this ends
-		// once its thread runs again.
-		while self.writing.load(Ordering::SeqCst) {
-			std::thread::yield_now();
-		}
-		// The creator's admission joins the shared count; its reservation stays with it
-		// until it ends, and passes to any producer still active then.
-		if self.creator_admitted.load(Ordering::Relaxed) {
+		if self.handoff.attach() {
 			publication.producers += 1;
 		}
 	}
@@ -710,7 +734,7 @@ impl FrameContent {
 	}
 
 	fn freeze(&self) -> Payload {
-		debug_assert_eq!(self.written.load(Ordering::Acquire), self.size);
+		debug_assert_eq!(self.written.observe(), self.size);
 		// A whole payload is already its own frozen form; only copied storage builds one.
 		if let Some(FrameStorage::Shared(payload)) = self.storage.get() {
 			return payload.clone();
@@ -731,44 +755,6 @@ impl FrameContent {
 				_ => Payload::Whole(self.slice(0, self.size)),
 			})
 			.clone()
-	}
-
-	fn slice(&self, start: usize, end: usize) -> Bytes {
-		if start >= end {
-			return Bytes::new();
-		}
-		// Loaded only to build a new owner. The Acquire pairs with `store_written`'s
-		// Release, so every byte it covers is initialized. `Growing`/`Chain` also load it
-		// under the lock that holds their segment steady, so those bytes are in the
-		// segment being sliced; a `Fixed` segment never moves, and its writers never take
-		// the `shared` lock.
-		let published = || self.written.load(Ordering::Acquire);
-		match self.storage.get() {
-			Some(FrameStorage::Shared(payload)) => {
-				let chunk = payload.chunk_at(start);
-				chunk.slice(..chunk.len().min(end - start))
-			}
-			#[cfg(feature = "unsafe")]
-			Some(FrameStorage::Fixed { segment, shared }) => {
-				let mut shared = shared.lock();
-				share(&mut shared, segment, start..end, published)
-			}
-			#[cfg(feature = "unsafe")]
-			Some(FrameStorage::Growing(open)) => open.lock().slice(start..end, published),
-			Some(FrameStorage::Chain(segments)) => {
-				let mut segments = segments.lock();
-				let index = start / SEGMENT;
-				let base = index * SEGMENT;
-				let range = start - base..end.min(base + SEGMENT) - base;
-				if let Some(sealed) = segments.sealed.get(index) {
-					return sealed.slice(range);
-				}
-				let open = segments.open.as_mut().expect("written bytes are sealed or open");
-				open.slice(range, || published().min(base + SEGMENT) - base)
-			}
-			// Nothing written, so the range is empty.
-			None => Bytes::new(),
-		}
 	}
 }
 
@@ -815,11 +801,35 @@ enum FrameStorage {
 
 /// The segments of a frame as it streams in.
 #[derive(Default)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 struct Segments {
 	// Every full segment so far, in order.
 	sealed: Vec<Bytes>,
 	// Allocated by the first byte and grown up to the segment boundary.
 	open: Option<Open>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+tracked struct Tail { open: Option<segment::Prefix> }
+impl Segments {
+	spec fn valid(&self, tail: Option<segment::Prefix>, at: usize, size: usize) -> bool {
+		let within = at % SEGMENT;
+		let len = if size - (at - within) < SEGMENT { size - (at - within) } else { SEGMENT as int };
+		&&& at <= size
+		&&& self.sealed@.len() == at / SEGMENT + if at == size && within > 0 { 1int } else { 0int }
+		&&& forall|i: int| 0 <= i < self.sealed@.len() ==> {
+			let n = size - i * SEGMENT;
+			segment::bytes_len(#[trigger] self.sealed@[i]) == if n < SEGMENT { n } else { SEGMENT as int }
+		}
+		&&& match (self.open, tail) {
+			(None, None) => within == 0 || at == size,
+			(Some(open), Some(p)) => at < size && p.data() == open.segment.data
+				&& p.end() == within && within <= open.segment.capacity <= len,
+			_ => false,
+		}
+	}
+}
 }
 
 impl Segments {
@@ -836,24 +846,62 @@ impl Segments {
 		size_of::<Mutex<Self>>() + list + frozen + segments
 	}
 
-	/// Copy `src` in at frame offset `offset`, sealing each segment it fills.
+	/// TRUSTED: reserving vector space changes no payload. The new owner
+	/// is appended after all previously sealed segments.
+	#[cfg_attr(verus_keep_ghost, verus_verify(external_body), verus_spec(
+		ensures final(sealed)@ == old(sealed)@.push(bytes),
+	))]
+	fn seal(sealed: &mut Vec<Bytes>, size: usize, bytes: Bytes) {
+		if sealed.is_empty() {
+			sealed.reserve_exact(size.div_ceil(SEGMENT));
+		}
+		sealed.push(bytes);
+	}
+
+	/// Copy a suffix in order, ending each segment exactly at its boundary.
+	#[cfg_attr(verus_keep_ghost, verus_verify)]
+	#[cfg_attr(verus_keep_ghost, verus_spec(
+		with Tracked(tail): Tracked<&mut Tail>
+		requires offset + src.len() <= size, old(self).valid(old(tail).open, offset, size),
+		ensures final(self).valid(final(tail).open, (offset + src.len()) as usize, size),
+	))]
 	fn append(&mut self, mut offset: usize, mut src: &[u8], size: usize, grow: bool) {
+		proof_decl! { let ghost end = offset + src.len(); }
+		#[cfg_attr(verus_keep_ghost, verus_spec(
+			invariant offset + src.len() == end <= size, self.valid(tail.open, offset, size),
+			decreases src.len(),
+		))]
 		while !src.is_empty() {
-			let base = offset - offset % SEGMENT;
+			let within = offset % SEGMENT;
+			let base = offset - within;
 			let len = (size - base).min(SEGMENT);
-			let within = offset - base;
 			let take = src.len().min(len - within);
-			let open = self.open.get_or_insert_with(|| Open::new(if grow { 0 } else { len }));
+			if self.open.is_none() {
+				proof_with!(=> Tracked(prefix));
+				let open = Open::new(if grow { 0 } else { len });
+				self.open = Some(open);
+				proof! { tail.open = Some(prefix); }
+			}
+			let open = self.open.as_mut().unwrap();
+			proof_decl! { let tracked mut prefix = tail.open.tracked_take(); }
+			proof_with!(Tracked(&mut prefix));
 			open.append(within, &src[..take], len);
 			if within + take == len {
-				let open = self.open.take().expect("written above");
-				// Sized for the whole frame once its first segment is sealed, so the list
-				// holds no spare slots (a frame is at most a few dozen segments).
-				if self.sealed.is_empty() {
-					self.sealed.reserve_exact(size.div_ceil(SEGMENT));
+				let open = self.open.take().unwrap();
+				proof_with!(Tracked(&prefix));
+				let sealed = open.seal(len);
+				proof_decl! { let ghost old_len = self.sealed@.len(); }
+				Self::seal(&mut self.sealed, size, sealed);
+				proof! {
+					assert forall|i: int| 0 <= i < self.sealed@.len() implies {
+						let n = size - i * SEGMENT;
+						segment::bytes_len(#[trigger] self.sealed@[i]) == if n < SEGMENT { n } else { SEGMENT as int }
+					} by {
+						if i == old_len { assert(i * SEGMENT == base); }
+					}
 				}
-				self.sealed.push(open.seal(len));
 			}
+			proof! { if within + take != len { tail.open = Some(prefix); } }
 			offset += take;
 			src = &src[take..];
 		}
@@ -869,13 +917,13 @@ impl FrameBuf {
 	/// The oversized-frame guard lives in [`group::Producer`], which rejects a declared
 	/// size larger than the group's byte budget before calling this.
 	pub(super) fn new(size: usize) -> Self {
-		Self::with_growth(size, false)
+		Self::with_growth(size, false, false)
 	}
 
 	/// A buffer for a frame of `size` bytes that allocates only as bytes arrive.
 	#[cfg(test)]
 	pub(super) fn growing(size: usize) -> Self {
-		Self::with_growth(size, true)
+		Self::with_growth(size, true, false)
 	}
 
 	/// A buffer for a frame of `size` bytes with its creating delivery's admission,
@@ -886,25 +934,22 @@ impl FrameBuf {
 			return (Self::new(0), None);
 		}
 		let reserved = budget.reserve(size.min(SEGMENT));
-		let buf = Self::with_growth(size, reserved.is_none());
-		// Nothing else holds the content yet.
-		buf.content.creator_admitted.store(true, Ordering::Relaxed);
+		let buf = Self::with_growth(size, reserved.is_none(), true);
 		(buf, Some(Admission::Creator(reserved)))
 	}
 
-	fn with_growth(size: usize, grow: bool) -> Self {
+	fn with_growth(size: usize, grow: bool, admitted: bool) -> Self {
+		let (handoff, written) = Handoff::new(admitted, 0, size);
 		Self {
 			content: Arc::new(FrameContent {
 				size,
 				grow: AtomicBool::new(grow),
-				written: AtomicUsize::new(0),
+				written,
 				received: AtomicUsize::new(0),
 				storage: OnceLock::new(),
 				frozen: OnceLock::new(),
 				publication: Mutex::default(),
-				writing: AtomicBool::new(false),
-				attached: AtomicBool::new(false),
-				creator_admitted: AtomicBool::new(false),
+				handoff,
 				bill: OnceLock::new(),
 				identity: OnceLock::new(),
 			}),
@@ -999,13 +1044,9 @@ impl FrameBuf {
 		let reserved = match admission {
 			Admission::Creator(reserved) => {
 				// Alone, the creator's reservation is the frame's; see `write_chunk`.
-				content.writing.store(true, Ordering::SeqCst);
-				if !content.attached.load(Ordering::SeqCst) {
-					content.creator_admitted.store(false, Ordering::Relaxed);
-					content.writing.store(false, Ordering::Release);
+				if content.handoff.release() {
 					return;
 				}
-				content.writing.store(false, Ordering::Release);
 				reserved
 			}
 			Admission::Shared => None,
@@ -1041,154 +1082,9 @@ impl FrameBuf {
 		self.content.written.load(ord)
 	}
 
-	fn try_set_bytes(&self, bytes: Bytes) -> std::result::Result<(), Bytes> {
-		if bytes.len() != self.size() || self.shared_written(Ordering::Acquire) != 0 {
-			return Err(bytes);
-		}
-		self.content
-			.storage
-			.set(FrameStorage::Shared(Payload::Whole(bytes)))
-			.map_err(|storage| match storage {
-				FrameStorage::Shared(Payload::Whole(bytes)) => bytes,
-				_ => unreachable!("try_set_bytes only installs shared storage"),
-			})
-	}
-
-	/// Called by the only publisher, under the publication mutex or alone as the creator.
-	fn store_written(&self, new_written: usize) {
-		let content = &self.content;
-		let before = content.written.load(Ordering::Relaxed);
-		content.add_charge((new_written - before) as u64);
-		// Release pairs with consumers' Acquire load to publish prior writes.
-		content.written.store(new_written, Ordering::Release);
-	}
-
 	/// Validate this delivery's overlap, then publish only its unseen suffix.
 	pub(super) fn append(&self, src: &[u8]) -> Result<()> {
 		self.write_chunk(src)
-	}
-
-	fn write_chunk<B: IntoBytes>(&self, chunk: B) -> Result<()> {
-		let content = &self.content;
-		if self.fork.is_none() {
-			// The SeqCst store then load pairs with `FrameContent::attach`'s: a write that
-			// misses the attachment finishes before the attacher continues.
-			content.writing.store(true, Ordering::SeqCst);
-			if !content.attached.load(Ordering::SeqCst) {
-				let written = self.write_alone(chunk);
-				content.writing.store(false, Ordering::Release);
-				return written;
-			}
-			content.writing.store(false, Ordering::Release);
-		}
-		let _publication = content.publication.lock();
-		let start = self.written(Ordering::Relaxed);
-		let end = start
-			.checked_add(chunk.as_ref().len())
-			.filter(|end| *end <= self.size())
-			.ok_or(Error::WrongSize)?;
-		let published = self.shared_written(Ordering::Acquire);
-		if start > published {
-			return Err(Error::ProtocolViolation);
-		}
-		let overlap = end.min(published);
-		let mut at = start;
-		while at < overlap {
-			let prior = self.slice(at, overlap);
-			if prior.as_ref() != &chunk.as_ref()[at - start..at - start + prior.len()] {
-				return Err(Error::ProtocolViolation);
-			}
-			at += prior.len();
-		}
-		if end > published {
-			if published == 0 && end == self.size() {
-				match self.try_set_bytes(chunk.into_bytes()) {
-					Ok(()) => self.store_written(end),
-					Err(chunk) => self.append_suffix(&chunk),
-				}
-			} else {
-				self.append_suffix(&chunk.as_ref()[published - start..]);
-			}
-		}
-		self.received().store(end, Ordering::Release);
-		Ok(())
-	}
-
-	/// Publish the creating delivery's chunk while nothing else can reach the content: its
-	/// progress is the content's, so no published byte overlaps the chunk.
-	fn write_alone<B: IntoBytes>(&self, chunk: B) -> Result<()> {
-		let content = &self.content;
-		let start = content.written.load(Ordering::Relaxed);
-		let end = start
-			.checked_add(chunk.as_ref().len())
-			.filter(|end| *end <= self.size())
-			.ok_or(Error::WrongSize)?;
-		if end == start {
-			return Ok(());
-		}
-		match start == 0 && end == self.size() {
-			true => match self.try_set_bytes(chunk.into_bytes()) {
-				Ok(()) => self.store_written(end),
-				Err(chunk) => self.append_suffix(&chunk),
-			},
-			false => self.append_suffix(chunk.as_ref()),
-		}
-		content.received.store(end, Ordering::Release);
-		Ok(())
-	}
-
-	/// Append after the shared prefix as its only publisher: holding the publication
-	/// mutex, or the creator writing alone.
-	fn append_suffix(&self, src: &[u8]) {
-		if src.is_empty() {
-			return;
-		}
-		let prev = self.shared_written(Ordering::Relaxed);
-		let size = self.size();
-		let content = &self.content;
-		let grow = content.grow.load(Ordering::Relaxed);
-		let mut created = false;
-		let storage = content.storage.get_or_init(|| {
-			created = true;
-			match grow {
-				#[cfg(feature = "unsafe")]
-				true if size <= SEGMENT => FrameStorage::Growing(Mutex::new(Open::new(0))),
-				#[cfg(feature = "unsafe")]
-				false if size <= SEGMENT => FrameStorage::Fixed {
-					segment: Arc::new(Segment::new(size)),
-					shared: Mutex::default(),
-				},
-				_ => FrameStorage::Chain(Box::default()),
-			}
-		});
-		// Billed as it is allocated: the storage once created, and a chain's sealed list as
-		// it grows.
-		let mut grown = match created {
-			true => content.storage_heap(),
-			false => 0,
-		};
-		match storage {
-			// Only reachable if the frame is already complete via shared storage, which
-			// `Producer::write` rejects for a non-empty chunk. Nothing to copy.
-			FrameStorage::Shared(_) => return,
-			#[cfg(feature = "unsafe")]
-			// SAFETY: sole writer, within the frame's size, after the published prefix.
-			FrameStorage::Fixed { segment, .. } => unsafe { segment.write(prev, src) },
-			#[cfg(feature = "unsafe")]
-			FrameStorage::Growing(open) => {
-				open.lock().append(prev, src, size);
-			}
-			FrameStorage::Chain(segments) => {
-				let mut segments = segments.lock();
-				let before = segments.heap();
-				segments.append(prev, src, size, grow);
-				grown += segments.heap() - before;
-			}
-		}
-		if grown > 0 {
-			content.add_charge(grown as u64);
-		}
-		self.store_written(prev + src.len());
 	}
 
 	/// The completed payload, shared by every delivery without copying its segments.
