@@ -10331,20 +10331,21 @@ impl OriginState {
 			}
 		};
 
-		// When a previously advertised pre-lite-07 transit claim is retracted solely because
-		// a lite-07 route now dominates it, withdraw it as Offline (`Change::Lost`) rather
-		// than End (`Change::Ended`) so it never poisons `withdrawn` holds on failover.
-		let dominated_current = own
+		// A scope can file distinct announcements at the same prefix. Losing that overlap
+		// doesn't withdraw the broader claim. A restart at the same announced prefix still
+		// ends the old run so its readers can drain it.
+		let displaced_current = own
 			&& cursor.current.get(presented).is_some_and(|last| {
 				best.is_none_or(|winner| winner.identity != last.identity)
 					&& routes.node(&last.prefix).is_some_and(|entries| {
-						entries.has_legacy_transit()
-							&& entries.of(&last.identity).any(|entry| {
-								cursor.visible(entry) && entry.permits(&absolute) && entries.dominated(entry)
-							})
+						entries.of(&last.identity).any(|entry| {
+							cursor.visible(entry)
+								&& entry.permits(&absolute)
+								&& (entries.dominated(entry) || best.is_some_and(|winner| winner.below != entry.below))
+						})
 					})
 			});
-		let gone = if dominated_current { Gone::Offline } else { gone };
+		let gone = if displaced_current { Gone::Offline } else { gone };
 
 		cursor.update(presented, best, gone);
 	}

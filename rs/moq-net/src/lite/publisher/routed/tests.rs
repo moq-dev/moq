@@ -6,9 +6,8 @@
 //! - When a prefix's SYNCED goes out, every claim the grant in effect shows under it has had
 //!   its Start. The grant in effect is the one whose change the session's key answered last;
 //!   a change queued behind it may only take claims away. A claim is owed only when it was
-//!   there before the read that tells it started: the edit adding the prefix, or the grant
-//!   change in effect. What a fresh answer under that grant tells for the prefix is what the
-//!   grant shows.
+//!   there when the read started: the edit adding the prefix, or the grant change in effect.
+//!   Replacing another identity at the same path is a live change after that marker.
 //! - A claim that leaves while its publisher still announces it ends as lost, never as
 //!   withdrawn.
 //! - A claim is shown only where its publisher's grant covers every path beneath it, so a
@@ -631,7 +630,10 @@ impl Sim {
 				.rev()
 				.find(|index| read(*index).is_none_or(|read| !view(index - 1).reads.contains(read)))
 				.map_or(asked.at, |index| self.grants[index].0);
-			let old = (self.claims.values()).any(|held| held.identity == *identity && held.at < since);
+			let replaced = held
+				.iter()
+				.any(|(held_path, held_identity)| held_path == path && held_identity != identity);
+			let old = !replaced && (self.claims.values()).any(|held| held.identity == *identity && held.at < since);
 			prop_assert!(
 				!old || held.contains(claim),
 				"SYNCED for {:?} went out before {path} ({identity}) under grant {:?}",
@@ -674,6 +676,14 @@ fn run(case: &Case) -> Result<(), TestCaseError> {
 	// Once everything is out, every prefix in effect has had its SYNCED.
 	for (id, asked) in &sim.prefixes {
 		prop_assert!(sim.synced.contains(id), "no SYNCED for {:?} once drained", asked.path);
+		let expected = shown(&sim.consumer, sim.grants.last().unwrap().1, &asked.path, asked.hidden).shown;
+		let held = sim
+			.peer
+			.holds()
+			.into_iter()
+			.filter(|(path, _)| path.has_prefix(&asked.path))
+			.collect::<BTreeSet<_>>();
+		prop_assert_eq!(held, expected, "peer holdings diverged under {:?}", asked.path);
 	}
 	// Quiet changes have not reached the answer yet. Rebuild from the last
 	// grant the simulation saw it queue, independently of its region indexes.
@@ -723,7 +733,7 @@ fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
 fn synced_follows_what_the_grant_shows() {
 	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
 	let seed = setting("MOQ_ANSWER_SEED", 0x616e73);
-	let count = setting("MOQ_ANSWER_CASES", 1024) as u32;
+	let count = setting("MOQ_ANSWER_CASES", 10_000) as u32;
 	let mut runner = TestRunner::new(Config {
 		cases: count,
 		rng_seed: RngSeed::Fixed(seed),
