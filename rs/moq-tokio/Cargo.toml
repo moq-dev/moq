@@ -105,7 +105,7 @@ chrono = "0.4"
 # be driven with synthetic daemon events.
 flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
-kla = { workspace = true }
+klaw = { workspace = true }
 kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.

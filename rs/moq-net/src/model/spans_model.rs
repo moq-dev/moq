@@ -1,4 +1,4 @@
-//! Group spans and frame timestamps checked exhaustively with [`kla`].
+//! Group spans and frame timestamps checked exhaustively with [`klaw`].
 //!
 //! A state is the history of producer calls a track accepted, timed or scale-less (whose
 //! frames each sit at their group's key, so only an end makes a span past it). Each step replays that
@@ -16,7 +16,7 @@
 //! start (`FramesBeforeSuccessor`): the moq-lite-07 span rule.
 
 use bytes::Bytes;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use crate::{Timestamp, broadcast, frame::Frame, group, track};
 
@@ -197,7 +197,7 @@ impl Explore for Spans {
 #[test]
 #[cfg_attr(miri, ignore = "replays tens of thousands of histories")]
 fn spans_never_overlap() {
-	let stats = kla::checker(Spans::new(4, true)).check().unwrap();
+	let stats = klaw::checker(Spans::new(4, true)).check().unwrap();
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -206,7 +206,7 @@ fn spans_never_overlap() {
 #[test]
 #[cfg_attr(miri, ignore = "replays thousands of histories")]
 fn scale_less_spans_never_overlap() {
-	let stats = kla::checker(Spans::new(4, false)).check().unwrap();
+	let stats = klaw::checker(Spans::new(4, false)).check().unwrap();
 	assert!(stats.distinct > 100, "{stats:?}");
 }
 

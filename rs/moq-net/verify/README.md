@@ -6,7 +6,7 @@ Each `.tla` header states its model and scope, each rule and `.cfg` comment says
 
 ## Subscription and session checks
 
-Run the Rust `kla` searches with the session driver enabled.
+Run the Rust `klaw` searches with the session driver enabled.
 
 ```sh
 quest gate just rs test -p moq-net --lib --features async -E 'test(accounting_model) | test(pressure_model) | test(fold_model) | test(shed_model) | test(relay_model) | test(tail_model) | test(announce_model) | test(lifecycle_model)'

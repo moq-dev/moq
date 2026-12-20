@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use super::{Cursor, MAX_SEGMENTS, Next, Phase, Producer, Row, State};
 use crate::export::grid::Groups;
@@ -590,7 +590,7 @@ fn models(witness: bool) -> [Model; 2] {
 #[cfg_attr(miri, ignore = "exhaustive window search")]
 fn windows_and_cursors() {
 	for model in models(false) {
-		let stats = kla::checker(model).check().unwrap();
+		let stats = klaw::checker(model).check().unwrap();
 		assert!(stats.distinct > 1_000, "{stats:?}");
 	}
 }
@@ -600,7 +600,7 @@ fn windows_and_cursors() {
 #[cfg_attr(miri, ignore = "exhaustive window search")]
 fn the_search_reaches_each_case() {
 	let found = |name: &str, model: usize, f: fn(&Reader, &Window) -> bool| {
-		let found = kla::checker(models(true)[model].clone())
+		let found = klaw::checker(models(true)[model].clone())
 			.find(move |m, _| m.window.reader.as_ref().is_some_and(|r| f(r, &m.window)))
 			.unwrap();
 		assert!(found.is_some(), "{name}");

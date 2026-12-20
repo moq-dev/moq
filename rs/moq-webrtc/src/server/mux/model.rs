@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use str0m::ice::TransId;
 
 use super::*;
@@ -140,7 +140,7 @@ impl State {
 		}
 	}
 
-	// Rebuild channels instead of sharing mutable inboxes between kla branches.
+	// Rebuild channels instead of sharing mutable inboxes between klaw branches.
 	// Keep the reverse index even for closed sessions. A later Registration
 	// drop may see stale entries after lazy promotion to a new holder.
 	fn registry(&self) -> (Registry, Vec<mpsc::Receiver<Packet>>) {
@@ -436,9 +436,9 @@ impl Explore for State {
 #[test]
 fn routing() {
 	let initial = State::new(Fault::None);
-	kla::checker(initial.clone()).exact().check().unwrap();
+	klaw::checker(initial.clone()).exact().check().unwrap();
 	assert!(
-		kla::checker(initial)
+		klaw::checker(initial)
 			.find(|s, _| s.holder == Some(1)
 				&& s.claim == Some(A)
 				&& s.gate.as_ref().is_some_and(|g| g.proved == Some(1)))
@@ -453,7 +453,7 @@ fn guards_matter() {
 		(Fault::ConfirmOnRequest, "NoUnconfirmedHijack"),
 		(Fault::SkipCheck, "ConfirmRequiresValidCheck"),
 	] {
-		let Err(kla::Error::Violation(v)) = kla::checker(State::new(fault)).check() else {
+		let Err(klaw::Error::Violation(v)) = klaw::checker(State::new(fault)).check() else {
 			panic!("missed {fault:?}");
 		};
 		assert_eq!(v.rule, rule);

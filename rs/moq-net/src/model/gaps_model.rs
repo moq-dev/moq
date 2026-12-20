@@ -1,4 +1,4 @@
-//! A received lite-07 copy's proven gaps checked exhaustively with [`kla`].
+//! A received lite-07 copy's proven gaps checked exhaustively with [`klaw`].
 //!
 //! A state is the history of what a lite-07 subscription delivered to one copy, as the
 //! subscriber session applies it: whole groups (with or without a `GROUP_END`, whose span
@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::FutureExt;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use crate::frame::Frame;
 use crate::track::{Hole, Item, Position, Received, Subscription};
@@ -312,8 +312,8 @@ impl Explore for Gaps {
 }
 
 /// Check every history of up to `depth` deliveries naming `keys` keys.
-fn explore(keys: u64, depth: usize) -> kla::Stats {
-	match kla::checker(Gaps {
+fn explore(keys: u64, depth: usize) -> klaw::Stats {
+	match klaw::checker(Gaps {
 		ops: Vec::new(),
 		keys,
 		depth,
@@ -321,7 +321,7 @@ fn explore(keys: u64, depth: usize) -> kla::Stats {
 	.check()
 	{
 		Ok(stats) => stats,
-		Err(kla::Error::Violation(violation)) => {
+		Err(klaw::Error::Violation(violation)) => {
 			let ops = &violation.trace.replay().finish().ops;
 			let (_, early, late) = replay(ops).unwrap();
 			panic!("{}: {ops:?}\nearly {early:?}\nlate {late:?}", violation.rule);

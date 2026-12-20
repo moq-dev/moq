@@ -72,7 +72,7 @@ futures = { workspace = true }
 kio = { path = "../kio", default-features = false, features = ["manual", "runtime", "sim"] }
 kixel-net = { path = "../kixel-net", default-features = false, features = ["test-support"] }
 # The exhaustive model checker for the state-machine tests.
-kla = { workspace = true }
+klaw = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
 moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
 proptest = { workspace = true }

@@ -113,8 +113,8 @@ jsonwebtoken = "12"
 kio = { version = "0.7.2", path = "rs/kio", default-features = false }
 kio-macros = { version = "0.7.0", path = "rs/kio/macros" }
 kixel-net = { version = "0.1.0", path = "rs/kixel-net", default-features = false }
-# An exhaustive model checker for pure state machines, published from kixel-ai/kla.
-kla = "0.4.0"
+# An exhaustive model checker for pure state machines, published from kixel-ai/klaw.
+klaw = "0.6.0"
 # H.264 bitstream syntax, published from moq-dev/kodecs.
 kodecs-h264 = "0.5.0"
 # H.265 bitstream syntax, published from moq-dev/kodecs.

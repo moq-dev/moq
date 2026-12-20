@@ -1,5 +1,5 @@
 //! Poll real tasks only on a notification. Giving every task a poll after
-//! every step would hide exactly the missing wake we want kla to find.
+//! every step would hide exactly the missing wake we want klaw to find.
 
 use std::{cell::Cell, task::Poll};
 

@@ -1,5 +1,5 @@
 //! Every order in which [`RelaySim`] can deliver, flush a router, let a reader's debounce
-//! run out, change a claim, and open or close a link on a small mesh, searched by kla
+//! run out, change a claim, and open or close a link on a small mesh, searched by klaw
 //! on [`relay::Router`].
 //!
 //! A router reads any burst before it answers, so flushing one is a step of its own and
@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::route::relay;
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::multi::Tie;
 use super::multicast::RelaySim;
@@ -589,7 +589,7 @@ fn run(mesh: Mesh, bounds: &Bounds) {
 
 fn verify(init: World<'_>) {
 	// No fairness on churn: it can stop at any prefix, even before the first change.
-	let report = kla::checker(init)
+	let report = klaw::checker(init)
 		.live(&[
 			Property::settles("Settles", World::settled),
 			Property::settles("Delivered", World::delivered),
@@ -656,7 +656,7 @@ fn two_cuts_form_a_transient_loop() {
 	};
 	let search = Search::new(&mesh, &bounds);
 	let init = search.start(mesh);
-	let trace = kla::checker(init.clone())
+	let trace = klaw::checker(init.clone())
 		.find(|s, _| s.loops())
 		.unwrap()
 		.expect("transient loop");
@@ -692,7 +692,7 @@ fn claim_lifetimes_and_progress_witnesses() {
 	let init = search.start(mesh);
 	assert!(!init.settled() && !init.delivered());
 	let reached = |goal: fn(&World) -> bool| {
-		kla::checker(init.clone())
+		klaw::checker(init.clone())
 			.find(|s, _| goal(s))
 			.unwrap()
 			.expect("reachable")

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::connection::{route::One, sent_packets::MAX_ACK_ONLY};
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use rand::{SeedableRng, rngs::StdRng};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -130,9 +130,9 @@ impl Explore for History {
 #[test]
 fn migration_conserves_flight() {
 	use Event::*;
-	kla::checker(History::default()).check().unwrap();
+	klaw::checker(History::default()).check().unwrap();
 	assert!(
-		kla::checker(History::default())
+		klaw::checker(History::default())
 			.find(|s, _| s.0 == [Data, Migrate, Padding, RemoveFirst, Discard])
 			.unwrap()
 			.is_some()

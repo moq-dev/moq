@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use super::{Anchor, Applied, LiveRanges, Range, RangeEdit, Retune, Version, range_size};
 use crate::track::{Order, Policy};
@@ -264,5 +264,5 @@ impl Explore for Ranges {
 #[test]
 #[cfg_attr(miri, ignore = "explores thousands of states")]
 fn live_ranges_stay_within_one_subscribe() {
-	kla::checker(Ranges::new(4)).check().unwrap();
+	klaw::checker(Ranges::new(4)).check().unwrap();
 }

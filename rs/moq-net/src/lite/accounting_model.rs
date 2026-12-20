@@ -1,4 +1,4 @@
-//! Lite-07 subscription accounting across a real session, checked exhaustively with [`kla`].
+//! Lite-07 subscription accounting across a real session, checked exhaustively with [`klaw`].
 //!
 //! The publisher side's wire is checked against the draft in `publisher/accounting_model.rs`.
 //! This one checks what the subscriber makes of it: a history replays on a fresh origin
@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use crate::frame::Frame;
 use crate::model::ProduceTest;
@@ -324,9 +324,9 @@ fn the_reader_gets_every_start() {
 		depth: 3,
 		broken: replay(&[]).expect("the empty history replays"),
 	};
-	match kla::checker(init).check() {
+	match klaw::checker(init).check() {
 		Ok(stats) => assert!(stats.distinct > 500, "{stats:?}"),
-		Err(kla::Error::Violation(violation)) => {
+		Err(klaw::Error::Violation(violation)) => {
 			let ops = &violation.trace.events;
 			panic!("{} after {ops:?}", violation.rule);
 		}

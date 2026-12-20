@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 use moq_net::Timestamp;
 
 use super::{Grid, Slot};
@@ -491,7 +491,7 @@ impl Explore for Stream {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive stream search")]
 fn edges_agree_on_every_stream() {
-	let stats = kla::checker(Stream::default()).check().unwrap();
+	let stats = klaw::checker(Stream::default()).check().unwrap();
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -500,7 +500,7 @@ fn edges_agree_on_every_stream() {
 #[cfg_attr(miri, ignore = "exhaustive stream search")]
 fn the_search_reaches_each_case() {
 	let find = |name: &str, f: fn(&Stream) -> bool| {
-		let found = kla::checker(Stream::default()).find(move |s, _| f(s)).unwrap();
+		let found = klaw::checker(Stream::default()).find(move |s, _| f(s)).unwrap();
 		assert!(found.is_some(), "{name}");
 	};
 	// A segment completed by its GROUP_END before the next group started.
@@ -576,7 +576,7 @@ fn a_final_group_end_heard_first_diverges() {
 		let heard = index(&s.edge(0, Profile::EarlyFinal, LENGTH));
 		s.tail.is_some() && agree(&heard, &index(&s.edge(0, Profile::Successor, LENGTH))).is_err()
 	}
-	let found = kla::checker(Stream::default()).find(|s, _| diverges(s)).unwrap();
+	let found = klaw::checker(Stream::default()).find(|s, _| diverges(s)).unwrap();
 	assert!(found.is_some());
 	// The issue's overrun: a last group at 0 whose content runs to 5.3 s.
 	let overrun = Stream {

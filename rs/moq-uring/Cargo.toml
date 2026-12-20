@@ -68,7 +68,7 @@ workspace-hack = { path = "../workspace-hack" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 io-uring = { workspace = true }
-kla = { workspace = true }
+klaw = { workspace = true }
 # The control-message fuzz target's input format, which its tests replay.
 kuic-sock = { path = "../kuic-sock", features = ["_fuzz"] }
 libc = { workspace = true }

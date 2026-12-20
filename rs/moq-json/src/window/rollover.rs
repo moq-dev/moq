@@ -1,7 +1,7 @@
 //! Replay each history on both full checkpoints and a one-record suffix. Record values
 //! are their absolute indices, so replaying the wrong suffix is observable too.
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use super::{Config, Decoder, Encoder, Event, decoder::Codec};
 
@@ -149,7 +149,7 @@ impl Explore for Window {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive history replay")]
 fn checkpoints() {
-	let search = || kla::checker(Window::default());
+	let search = || klaw::checker(Window::default());
 	search().check().unwrap();
 	assert!(search().find(|w, _| w.0 == [Push, Roll, Push]).unwrap().is_some());
 	assert!(

@@ -25,7 +25,7 @@ The [audit PR](https://github.com/moq-dev/moq/pull/11834) records the checks and
   one region through the archive consumer with object LIST and GET only.
   Report aggregate results only.
 - Check the [formal invariants epic](/quest/0.22.0/formal-invariants/README.md)
-  for code-level `kla` replacements first. Compare stale-copy recovery, live
+  for code-level `klaw` replacements first. Compare stale-copy recovery, live
   subscription settlement and receive credit with current Rust before relying
   on any remaining standalone models. The baseline used `StaleRecover.cfg`,
   `SubscribeAccountingCutGroupEnd.cfg` and `ReceiveCredit.cfg`; the last two now

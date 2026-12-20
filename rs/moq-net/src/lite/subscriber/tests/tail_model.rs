@@ -7,7 +7,7 @@
 //! stream, as the driver that owns it does.
 use super::accounting::Incoming;
 use super::*;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -239,7 +239,7 @@ impl Explore for TailRun {
 #[cfg_attr(miri, ignore = "replays subscription histories")]
 fn skips_and_teardown_release_their_writers() {
 	use Event::*;
-	let search = || kla::checker(TailRun::default());
+	let search = || klaw::checker(TailRun::default());
 	search().check().unwrap();
 	for trace in [
 		&[Header, Slice, Skip][..],

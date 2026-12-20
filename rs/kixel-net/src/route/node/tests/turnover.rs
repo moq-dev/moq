@@ -1,7 +1,7 @@
 //! Node clones share locks and stream queues. Use the short input prefix as the
 //! exact state key and replay it into a fresh node for each observation.
 
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::*;
 
@@ -275,17 +275,17 @@ fn turnover() {
 			unflushed: false,
 		};
 		assert!(!init.check().unwrap());
-		kla::checker(init.clone())
+		klaw::checker(init.clone())
 			.find(|s, _| s.unflushed)
 			.unwrap()
 			.expect("pending work");
 		for prefix in [witness, &[old[0], old[1], CloseOld, Connect, Offer, Snapshot, Flush]] {
-			kla::checker(init.clone())
+			klaw::checker(init.clone())
 				.find(|s, _| s.trace == prefix)
 				.unwrap()
 				.expect("turnover witness");
 		}
-		kla::checker(init)
+		klaw::checker(init)
 			.live(&[Property::settles("Flushed", |s: &Turnover| !s.unflushed)])
 			.unwrap();
 	}

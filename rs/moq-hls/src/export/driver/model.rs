@@ -10,14 +10,14 @@
 //! the media watcher's to hold until the retire hands it over, which
 //! `a_resize_ahead_of_the_catalog_hands_over_in_every_order` checks through the real listing.
 //! The driver never finishes while a cursor keeps a rendition's media flowing; and once every
-//! owner drops, it finishes (`kla::live`, weakly fair polls), so no task strands and no wakeup is
+//! owner drops, it finishes (`klaw::live`, weakly fair polls), so no task strands and no wakeup is
 //! lost.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Wake, Waker};
 
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 
 use super::{Driver, Owner, Spawner};
 
@@ -355,7 +355,7 @@ fn drains() -> [Property<Model>; 1] {
 #[test]
 #[cfg_attr(miri, ignore = "exhaustive driver search")]
 fn the_driver_drains_and_leads_first() {
-	let stats = kla::checker(Model::default()).live(&drains()).unwrap();
+	let stats = klaw::checker(Model::default()).live(&drains()).unwrap();
 	assert!(stats.distinct > 1_000, "{stats:?}");
 }
 
@@ -364,7 +364,7 @@ fn the_driver_drains_and_leads_first() {
 #[cfg_attr(miri, ignore = "exhaustive driver search")]
 fn the_search_reaches_each_case() {
 	let found = |name: &str, f: fn(&Model) -> bool| {
-		let found = kla::checker(Model::default()).find(move |m, _| f(m)).unwrap();
+		let found = klaw::checker(Model::default()).find(move |m, _| f(m)).unwrap();
 		assert!(found.is_some(), "{name}");
 	};
 	// The second poll after the catalog runs the media watcher the first one started.

@@ -4,7 +4,7 @@
 
 Cut test CPU and lines in `moq-net` by deleting unit tests added during mutation testing or for individual bugs where existing model, property, fuzz, or kept unit checks already guard the same behavior. Keep coverage of distinct cases by consolidating duplicated version and scenario permutations into table-driven or property suites, and shrink redundant cases in the heavy integration sweeps. Keep a unit test when it is the only check for an observable behavior: a shared code path, or killing the same mutants, is not by itself evidence of overlap.
 
-Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; weakening `kla` proofs, fuzzers, or `resume_model.rs`.
+Non-goals: changing `moq-net`'s public API, wire protocol, or runtime semantics; weakening `klaw` proofs, fuzzers, or `resume_model.rs`.
 
 ## Plan
 

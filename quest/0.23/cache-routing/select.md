@@ -488,10 +488,10 @@ models verification on demand. Measure that combination before porting it.
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
   - Replace `rs/kixel-net/verify/warm/` (`WarmSettle.tla`) and
-    `.agents/skills/verify-warm/` with a pure `kla` liveness proof
-    (`kla::live` checking `PullsQuiet` / `EventuallyFed` over bounded
+    `.agents/skills/verify-warm/` with a pure `klaw` liveness proof
+    (`klaw::live` checking `PullsQuiet` / `EventuallyFed` over bounded
     topologies including `Drones`, `Flap`, and `Mesh503`, plus negative
-    witnesses matching the rejected `Pick` and `Orderless` rules). `kla`
+    witnesses matching the rejected `Pick` and `Orderless` rules). `klaw`
     replaced the planned `kio::model` liveness checker (decided 2026-12-01,
     maintainer, /quest-import of
     [#10155](https://github.com/moq-dev/moq/issues/10155)).
@@ -643,4 +643,4 @@ Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build 
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Routing invariants](https://github.com/moq-dev/moq/issues/12045) - sibling `kla` verification issue; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Routing invariants](https://github.com/moq-dev/moq/issues/12045) - sibling `klaw` verification issue; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

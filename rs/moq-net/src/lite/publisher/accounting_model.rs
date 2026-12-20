@@ -1,4 +1,4 @@
-//! Lite-07 subscription accounting checked exhaustively with [`kla`].
+//! Lite-07 subscription accounting checked exhaustively with [`klaw`].
 //!
 //! A state is the history of what a publisher's track, its subscriber, and the transport did
 //! to one lite-07 subscription. Each step replays that history on a fresh track through the
@@ -35,7 +35,7 @@ use std::{
 	sync::Arc,
 };
 
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 use super::*;
 use crate::frame::Frame;
@@ -809,9 +809,9 @@ impl Explore for Accounting {
 
 /// Every history of three events settles each start its ranges owe exactly once.
 fn check(peer: Peer) {
-	match kla::checker(Accounting::new(3, peer)).check() {
+	match klaw::checker(Accounting::new(3, peer)).check() {
 		Ok(stats) => assert!(stats.distinct > 1_000, "{peer:?}: {stats:?}"),
-		Err(kla::Error::Violation(violation)) => {
+		Err(klaw::Error::Violation(violation)) => {
 			let ops = &violation.trace.events;
 			panic!("{peer:?}: {} after {ops:?}", violation.rule);
 		}

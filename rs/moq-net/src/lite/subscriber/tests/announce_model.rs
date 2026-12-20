@@ -2,7 +2,7 @@
 //! reader on one while the other loses or violates its announcement stream.
 use super::*;
 use crate::lite::test_transport::{Close, ScriptedSession};
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Event {
@@ -126,7 +126,7 @@ impl Explore for Announce {
 
 #[test]
 fn a_failed_announcer_cannot_block_a_sibling() {
-	let stats = kla::checker(Announce::default()).check().unwrap();
+	let stats = klaw::checker(Announce::default()).check().unwrap();
 	// Two orders of Read/Sync, each with four places for each failure.
 	assert_eq!(stats.distinct, 1 + 1 + 2 + 2 + 3 * (1 + 2 + 6 + 8));
 }

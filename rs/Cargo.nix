@@ -15581,8 +15581,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "serde_json";
@@ -15614,11 +15614,11 @@ rec {
           "unsafe"
         ];
       };
-      "kla" = rec {
-        crateName = "kla";
-        version = "0.4.0";
+      "klaw" = rec {
+        crateName = "klaw";
+        version = "0.6.0";
         edition = "2024";
-        sha256 = "1lypy906gas1f55209r14a81wa7n4pmgisxgarssx8xqcq4icx3g";
+        sha256 = "050cv297rk7dzayihwaiavr924siyla6lwklmp5la86ya5ffmbrz";
         dependencies = [
           {
             name = "hashbrown";
@@ -16174,8 +16174,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "kongest";
@@ -17800,8 +17800,8 @@ rec {
             features = [ "manual" ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-crypto";
@@ -19784,8 +19784,8 @@ rec {
             packageId = "async-trait";
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-archive";
@@ -20025,8 +20025,8 @@ rec {
             packageId = "json-patch";
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-json";
@@ -20454,8 +20454,8 @@ rec {
             features = [ "test-support" ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-net";
@@ -20863,8 +20863,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "kongest";
@@ -21783,8 +21783,8 @@ rec {
             ];
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "kuic";
@@ -22199,8 +22199,8 @@ rec {
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
             target = { target, features }: ("linux" == target."os" or null);
           }
           {
@@ -22965,8 +22965,8 @@ rec {
         ];
         devDependencies = [
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "moq-mux";
@@ -50408,8 +50408,8 @@ rec {
         ];
         dependencies = [
           {
-            name = "kla";
-            packageId = "kla";
+            name = "klaw";
+            packageId = "klaw";
           }
         ];
         devDependencies = [

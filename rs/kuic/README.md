@@ -184,7 +184,7 @@ Recheck the BBR3 changes when porting quinn#2481 updates, or if it merges, and t
 
 ### Invariant checks
 
-`just rs test -p kuic --lib` runs the small `kla` graphs, including the receive-credit guards, reassembly and reliable resets, selective ACK and loss, path migration, and recovery after a finite outage. Each graph checks a reachable witness. Recovery connects two seeded endpoints and drops up to three flights before allowing delivery.
+`just rs test -p kuic --lib` runs the small `klaw` graphs, including the receive-credit guards, reassembly and reliable resets, selective ACK and loss, path migration, and recovery after a finite outage. Each graph checks a reachable witness. Recovery connects two seeded endpoints and drops up to three flights before allowing delivery.
 
 The receive-credit graph in [lease/model.rs](src/connection/streams/lease/model.rs) drives kuic on compact snapshots. Each stream carries one group. Bytes arrive in order with FIN on the last byte, grants can race a lease handback, and a reader releases credit at segment seals. The graph checks conservation, paused credit, shrinking the connection window, eviction order and termination under weak fairness per stream. A reader that repeatedly drops and renews interest can prevent termination, so `reopen` checks safety and absence of deadlock. The moq-net tests `lease_model_pace` and `lease_model_budget` compare the finite environment with the real pacing and reservation code.
 

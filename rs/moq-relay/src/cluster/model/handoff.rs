@@ -7,7 +7,7 @@ use crate::{
 };
 use futures::{FutureExt, StreamExt};
 use kio::clock::sim::{idle, run_seeded, spawn};
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -170,7 +170,7 @@ fn dial_replacement_and_shutdown() {
 	std::thread::Builder::new()
 		.stack_size(32 * 1024 * 1024)
 		.spawn(|| {
-			kla::checker(Handoff::default())
+			klaw::checker(Handoff::default())
 				.exact()
 				.live(&[
 					Property::<Handoff>::leads_to("old session leaves", |s| s.history.contains(&Rotate), |s| s.retired),

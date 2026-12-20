@@ -23,7 +23,7 @@ hand-ported to `reload.ts`; REVIEW.md reads a line of fixes like that as a
 design problem.
 
 Keep the [atomic retirement fix](https://github.com/moq-dev/moq/pull/11931)
-and the joint `kla` checks in `rs/moq-tokio/src/connection/handover.rs`
+and the joint `klaw` checks in `rs/moq-tokio/src/connection/handover.rs`
 when replacing the action mirror with snapshots.
 
 Decided 2026-11-14 (maintainer, pick on [moq-dev/moq#8764](https://github.com/moq-dev/moq/pull/8764)): ✅ (a) port the policy object to JS and snapshot it in moq-tokio (rejected: (b) wait for rs2ts; (c) JS traces only).

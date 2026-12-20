@@ -1202,7 +1202,7 @@ fn expiring() -> cache::Pool {
 }
 
 /// Every publisher history over a few keys, read directly and through relay copies cold,
-/// warmed, and evicting, checked with [`kla`]: each copy reads what the publisher does.
+/// warmed, and evicting, checked with [`klaw`]: each copy reads what the publisher does.
 ///
 /// A history is publisher steps with the readers subscribing somewhere among them. Each is
 /// read from the publisher's own track, then through one hop with an unbounded pool and two
@@ -1210,7 +1210,7 @@ fn expiring() -> cache::Pool {
 /// relay pool with no room for one held group beside the live edges is left out: it gives up
 /// what it cannot hold for a reader rather than fetch it forever (`held.rs`).
 mod parity {
-	use kla::{Disabled, Explore, Machine};
+	use klaw::{Disabled, Explore, Machine};
 
 	use super::*;
 
@@ -1491,10 +1491,10 @@ mod parity {
 	}
 
 	/// Check every history, printing the shortest one any copy reads differently.
-	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> kla::Stats {
-		match kla::checker(History::new(source, depth, alphabet, warm)).check() {
+	fn explore(source: Source, depth: usize, alphabet: &'static [Step], warm: bool) -> klaw::Stats {
+		match klaw::checker(History::new(source, depth, alphabet, warm)).check() {
 			Ok(stats) => stats,
-			Err(kla::Error::Violation(violation)) => {
+			Err(klaw::Error::Violation(violation)) => {
 				let history = &violation.trace.replay().finish();
 				panic!(
 					"{} after {:?}: {:#?}",

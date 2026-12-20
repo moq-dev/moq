@@ -4,7 +4,7 @@
 use super::*;
 use crate::{Dir, Side};
 use bytes::Bytes;
-use kla::{Disabled, Explore, Machine};
+use klaw::{Disabled, Explore, Machine};
 
 const DATA: &[u8] = b"abc";
 
@@ -118,9 +118,9 @@ impl Explore for History {
 
 #[test]
 fn immutable_final_size() {
-	kla::checker(History::default()).check().unwrap();
+	klaw::checker(History::default()).check().unwrap();
 	assert!(
-		kla::checker(History::default())
+		klaw::checker(History::default())
 			.find(|s, _| matches!(
 				s.0.as_slice(),
 				[

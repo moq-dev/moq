@@ -17,7 +17,7 @@ Steps:
   - Replace `once: bool` + `backoff`/`goaway`/`restart` on `Config` with `pub enum Mode { Once, Redial { backoff: Backoff, goaway: Handover, restart: Restart } }`.
   - Move `healthy: Duration` out of `Backoff` (`reconnect.rs:105`) onto `Config` alongside `Config::timeout` (`reconnect.rs:194`) and `Config::pinned` (`reconnect.rs:201`) so one-shot connections keep their silent-version `Action::Established` uptime threshold (`reconnect.rs:699-709`), while `Backoff::timeout` (`reconnect.rs:115`) stays inside `Backoff` under `Mode::Redial`.
   - Change public `Reconnect::new` (`reconnect.rs:553`) to take `auth::Tokens` directly instead of `Option<auth::Tokens>` + `with_tokens` (so `presented` is always `Some` and the `Option` boilerplate disappears).
-- Update the reconnect `kla` checks in `rs/moq-tokio/src/connection/handover.rs`, `moq_tokio::Client`, `libmoq`, `moq-ffi` + every retained binding wrapper (Python, Go `go/wrapper` `ClientConfig`, Swift, Kotlin, C, C++), and `moq-cli` (`moq fetch` / `moq publish` reject reconnect-only flags instead of silently ignoring them).
+- Update the reconnect `klaw` checks in `rs/moq-tokio/src/connection/handover.rs`, `moq_tokio::Client`, `libmoq`, `moq-ffi` + every retained binding wrapper (Python, Go `go/wrapper` `ClientConfig`, Swift, Kotlin, C, C++), and `moq-cli` (`moq fetch` / `moq publish` reject reconnect-only flags instead of silently ignoring them).
 - Update `MIGRATE.md` entries (including Go's migration guide) and run `just test interop --all`.
 
 Public API: breaking across `moq-net`, `moq-tokio`, `libmoq`, `moq-ffi`, all retained bindings, and `moq-cli` (lands in `phase = "breaking"`). Wire: none.

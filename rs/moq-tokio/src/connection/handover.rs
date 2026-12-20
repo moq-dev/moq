@@ -45,7 +45,7 @@ async fn retiring_the_serving_predecessor_is_one_publication() {
 	assert_eq!(monitor.presence().sessions_ended, 1);
 }
 
-use kla::{Disabled, Explore, Fair, Machine, Property};
+use klaw::{Disabled, Explore, Fair, Machine, Property};
 use moq_net::reconnect::model::{Event, Model, Write};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -174,7 +174,7 @@ fn check_handover(init: Connection, restart: Restart) {
 			));
 		}
 	}
-	let stats = kla::checker(init).live(&properties).unwrap();
+	let stats = klaw::checker(init).live(&properties).unwrap();
 	eprintln!("{stats:?}");
 }
 

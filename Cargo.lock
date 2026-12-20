@@ -3568,7 +3568,7 @@ dependencies = [
  "arrayvec",
  "bytes",
  "kio",
- "kla",
+ "klaw",
  "rand 0.10.5",
  "serde",
  "serde_json",
@@ -3577,10 +3577,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "kla"
-version = "0.4.0"
+name = "klaw"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f74160966b8a3ae7556afebf8ea25f6281e90222127204a7141ab6740f2d7d3"
+checksum = "3fafea5c51de2045cbad74726a14f5511391f256517118bdfaedcc7c92d80c14"
 dependencies = [
  "hashbrown 0.17.2",
  "siphasher",
@@ -3742,7 +3742,7 @@ dependencies = [
  "fastbloom",
  "hex-literal",
  "kio",
- "kla",
+ "klaw",
  "kongest",
  "kuic",
  "lru-slab",
@@ -4170,7 +4170,7 @@ dependencies = [
  "bytes",
  "futures",
  "kio",
- "kla",
+ "klaw",
  "moq-crypto",
  "moq-net",
  "moq-tokio",
@@ -4495,7 +4495,7 @@ dependencies = [
  "http-body",
  "humantime",
  "kio",
- "kla",
+ "klaw",
  "m3u8-rs",
  "moq-archive",
  "moq-crypto",
@@ -4552,7 +4552,7 @@ dependencies = [
  "futures",
  "json-patch",
  "kio",
- "kla",
+ "klaw",
  "moq-json",
  "moq-net",
  "proptest",
@@ -4632,7 +4632,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "kio",
  "kixel-net",
- "kla",
+ "klaw",
  "moq-net",
  "num_enum",
  "proptest",
@@ -4680,7 +4680,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kio",
- "kla",
+ "klaw",
  "kongest",
  "kuic",
  "kuic-sock",
@@ -4848,7 +4848,7 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "kio",
- "kla",
+ "klaw",
  "kongest",
  "kuic",
  "kuic-sock",
@@ -4928,7 +4928,7 @@ dependencies = [
  "http",
  "io-uring",
  "kio",
- "kla",
+ "klaw",
  "kongest",
  "kuic",
  "kuic-sock",
@@ -5030,7 +5030,7 @@ dependencies = [
  "bytes",
  "hang",
  "kio",
- "kla",
+ "klaw",
  "kongest",
  "kuic-sock",
  "moq-crypto",
@@ -8500,7 +8500,7 @@ dependencies = [
 name = "test-env"
 version = "0.0.1"
 dependencies = [
- "kla",
+ "klaw",
  "workspace-hack",
 ]
 

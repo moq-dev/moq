@@ -28,7 +28,7 @@ has a [separate proof](verify/route-algebra/README.md).
   Churn may stop at any prefix. Eventually the network stays quiet and each
   connected reader sees and can route to every live claim. This assumes
   reliable ordered sessions until close, finite churn and no bound on delay.
-  The search uses kla's 128-bit state matching, with relative deadlines,
+  The search uses klaw's 128-bit state matching, with relative deadlines,
   the router's revision history and the reader's record of ended claims.
   It omits derived indexes (checked by the router), counters used only for
   measurement and traffic logs.
