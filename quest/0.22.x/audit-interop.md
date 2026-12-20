@@ -51,41 +51,17 @@ Previous runs: [moq-dev/moq#6538](https://github.com/moq-dev/moq/pull/6538),
 
 ### Check first
 
-- Most red cells were fixed on `main` and wait for the cut; confirm each
-  turned green once the [runner client bump](/quest/0.22.0/release/runner-client-bump.md)
-  lands.
-- Live `https://git.moq.dev/relays/results.json` baseline (2026-11-23T20:05Z,
-  published 0.17/0.4 clients): green on `moq-dev-rs` (`cdn.moq.dev`),
-  `stitcher-moq`, `aiomoqt-relay`, `libquicr`, `moq-rs-draft-18`, and `moxygen`.
-  Red on draft-22 relays to recheck after 0.22 publishes: `oracle-relay` (newly
-  registered 2026-11-17, `/interop` path fixed 2026-11-23, all 7 cells failing
-  with `RequestError`/`subscribe error` on `catalog.json`), `moq-ng` (`rust -> rust`
-  fails while all 5 JS pairs pass), `moqtail` (`js-web -> *` fails while
-  `rust -> *` passes), `imquic` WebTransport (`rust -> *` fails while QUIC and
-  `js-web -> *` pass), `red5-moq-relay` WebTransport (all JS cells fail while
-  `rust -> rust` passes), and `quiche-moq` WebTransport (`js-web -> rust` invalid
-  GOAWAY). `test/smoke/relays.sh` pulls `implementations.json` dynamically so
-  `oracle-relay` and `red5-moq-relay` are already included.
-- Ours, still red from `main`: moq-go's webtransport-go speaks WebTransport
-  draft 15 (SETTINGS_WT_ENABLED and `:protocol webtransport-h3`), which
-  `web-transport-proto` doesn't (check `web-transport-proto` 0.7.0); moq-dev-js
-  `data-subgroup-basic` against libquicr never sees the track end; moq-dev-js
-  `announce-subscribe` times out against imquic; moq-dev-js `setup-only` fails
-  across many relays.
-- Reported upstream, still open as of 2026-11-23 (6 earlier issues closed:
-  `moqtail#450`, `moqx#852`, `aiomoqt#123`, `Moqtopus#2`, `moxygen#252`,
-  `moxygen#225`):
-  [cloudflare/moq-rs#281](https://github.com/cloudflare/moq-rs/issues/281) and
-  [cloudflare/moq-rs#282](https://github.com/cloudflare/moq-rs/issues/282).
-  Not yet filed: cloudflare/moq-rs `SubscribeRecv::error` reports a
-  REQUEST_ERROR as `done` when the track has no reader.
-- Unsupported or down, not worth rechecking unless something changes:
-  anything past the frozen moq-transport scope `doc/concept/standard.md`
-  states, including PUBLISH and SUBSCRIBE_TRACKS cases, multi-group FETCH
-  requests to our publishers, relays without namespace discovery,
-  peers speaking only moq-transport drafts 14 to 17, raw-QUIC-only relays
-  from JS, quiche-moq, and xquic's docker relay.
+Live reports checked 2026-12-20T22:31Z (`relays/results.json`, [run 50687828000](https://github.com/moq-dev/moq/actions/runs/50687828000)) and 2026-12-20T22:36Z (runner nightly, target draft-18).
 
-## Related
+- Relays page: all moq-dev relay endpoints are green except `https://cdn.moq.dev/anon`, where Rust → Bun and JS-Web → Bun fail during the WebTransport handshake. Raw QUIC and WebSocket remain green. This does not reproduce through the relay's other transports, so no moq.dev fix is justified.
+- Runner cells with a moq.dev side are green for the moq-dev clients against `moq-dev-rs`, and for `moq-go`, `moq-net-media-ts`, `moq-playa`, `moq-wasm`, `moqx`, and `moxygen` against our relay. The remaining failures classify as follows.
+  - `moq-dev-js → moq-wasm` raw QUIC fails at H3 CONNECT while WebTransport passes. The moq-wasm remote relay is marked inactive and needs an auth token. Unsupported/inactive.
+  - `moq-dev-js → moqlivemock` fails in `subscribe-error`, with no moq.dev-side error in the log. Upstream report needed.
+  - `moq-dev-js → xquic-relay` raw QUIC fails in `subscribe-error` while WebTransport passes. Upstream xquic report needed.
+  - `moq-dev-js → imquic` has 7/8 passing cases. The lone failure is `announce-subscribe` with a timeout. The relay log reports unsupported parameters and no moq.dev-side failure. Upstream report needed.
+  - `moqtopus → moq-dev-rs` and `moq-mbt → moq-dev-rs` reject the runner's WebTransport relay URL because those clients require `moqt://` raw QUIC. Unsupported transport coverage.
+  - `moq-rs-draft-18`, `aiomoqt`, `quic-zig`, and `xquic-client` against `moq-dev-rs` have partial matrices with failures in cases outside the frozen moq-net scope. Their logs contain no moq.dev-side failure.
+- Other relay failures are outside this audit's actionable scope. `oracle-relay` returns SUBSCRIBE `not_supported` for `catalog.json`, `moqtail` drops headless groups for JS-Web, `moqt-nokiaresearch` returns HTTP 500 or QUIC protocol errors, `red5-moq-relay` is down/refusing connections, `quiche-moq` is down or times out, and `moq-wasm` is unauthorized. Keep these classified as upstream, down, or unsupported without changing moq.dev.
+- No registry entry or `test/smoke/relays.sh` configuration changed. The live registry already includes `oracle-relay` and `red5-moq-relay`; `WEBSOCKET_KEYS` correctly contains only `moq-dev-rs` and `stitcher-moq`.
 
-- [Runner teardown](/quest/parked/interop-runner-approval.md) - the runner's moq.dev clients move to the withdrawing `close()` once it ships
+The current run found no reproducible moq.dev implementation defect to fix. Runner-side failures needing external reports are recorded in this PR's `## Waiting` section rather than filed while the maintainer is AFK.
