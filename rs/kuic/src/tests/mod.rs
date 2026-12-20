@@ -33,7 +33,7 @@ use crate::{
 	datagram,
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::{Datagram, FrameStruct, FrameType},
-	packet::{Header, InitialHeader, PacketNumber, SpaceId},
+	packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PacketNumber, PartialDecode, SpaceId},
 	range_set::ArrayRangeSet,
 	transport_parameters::TransportParameters,
 };
@@ -3271,6 +3271,41 @@ fn handshake_1rtt_handling() {
 }
 
 #[test]
+fn handshake_packet_before_initial() {
+	let _guard = subscribe();
+	let mut server = server_config();
+	let mut client = client_config();
+	server.transport.max_paths = Some(std::num::NonZeroU8::MIN);
+	client.transport.max_paths = server.transport.max_paths;
+	let mut pair = Pair::new(Default::default(), server);
+	let client_ch = pair.begin_connect(client);
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = pair.server.assert_accept();
+
+	// Split the server's first flight and deliver its Handshake packet before its Initial.
+	let (time, ecn, mut initial) = pair.client.inbound.pop_front().unwrap();
+	let (first, _) = PartialDecode::new(initial.clone(), &FixedLengthConnectionIdParser::new(0), true).unwrap();
+	assert_eq!(first.space(), Some(SpaceId::Initial));
+	let handshake = initial.split_off(first.len());
+	pair.client.inbound.push_front((time, ecn, initial));
+	// A 1-RTT PING arrives even earlier. Replaying the Handshake promotes the route
+	// before the PING can be read.
+	let ping = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(time, SpaceId::Data, &[0x01]);
+	pair.client.inbound.push_front((time, ecn, handshake));
+	pair.client.inbound.push_front((time, ecn, ping.as_slice().into()));
+	pair.drive_client();
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+	assert!(pair.client_conn_mut(client_ch).is_many());
+	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.ping, 1);
+	pair.drive();
+
+	assert_eq!(pair.server_conn_mut(server_ch).stats().path.lost_packets, 0);
+}
+
+#[test]
 fn stop_before_finish() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
@@ -5201,12 +5236,17 @@ fn server_can_send_3_inital_packets() {
 
 /// Generate a big fat certificate that can't fit inside the initial anti-amplification limit
 fn big_cert_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+	cert_with_names(1000)
+}
+
+/// Vary the certificate size to control how many datagrams carry the first flight.
+fn cert_with_names(names: usize) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
 		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(
 			Some("localhost".into())
 				.into_iter()
-				.chain((0..1000).map(|x| format!("foo_{x}")))
+				.chain((0..names).map(|x| format!("foo_{x}")))
 				.collect::<Vec<_>>(),
 		)?;
 		params.serial_number = Some(1u64.into());

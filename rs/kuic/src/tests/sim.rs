@@ -94,6 +94,35 @@ fn handshake_under_loss() {
 	});
 }
 
+/// A reordered server flight does not add an RTT to handshake startup.
+#[test]
+fn handshake_reordered_server_flight() {
+	entropy::reseed(2);
+	// Split the first flight across datagrams within the anti-amplification limit.
+	let (cert, key) = cert_with_names(130);
+	let mut server = server_config_with_cert(cert.clone(), key);
+	server.transport.initial_rtt = Duration::from_millis(10);
+	let mut pair = Pair::new(Default::default(), server);
+	pair.latency = Duration::from_millis(10);
+	pair.to_client.reorder = 1.0;
+	pair.to_client.reorder_delay = Duration::from_millis(5);
+	let start = pair.time;
+	let client = pair.begin_connect(client_config_with_certs(vec![cert]));
+	pair.drive_client();
+	pair.time = pair.server.next_wakeup().unwrap();
+	pair.drive_server();
+	let (first, _, data) = &pair.client.inbound[0];
+	let (packet, _) = PartialDecode::new(data.clone(), &FixedLengthConnectionIdParser::new(0), true).unwrap();
+	let last = pair.client.inbound.back().unwrap().0;
+	assert_eq!(packet.space(), Some(SpaceId::Handshake));
+	assert!(*first < last);
+
+	// One round trip includes the link's delay of the Initial. No retransmit can arrive by then.
+	let connected = drive_until(&mut pair, |pair| is_connected(pair.client_conn_mut(client)));
+	assert!(connected <= last);
+	assert!(connected - start <= 2 * pair.latency + pair.to_client.reorder_delay);
+}
+
 fn handshake(seed: u64, latency: Duration, to_server: Link, to_client: Link) -> TestCaseResult {
 	entropy::reseed(seed);
 	let bound = transport::Config::default().handshake_timeout;

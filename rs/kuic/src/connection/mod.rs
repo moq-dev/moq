@@ -255,6 +255,8 @@ pub(crate) struct Conn<R: Route> {
 	/// Authenticated 1-RTT packets that arrived before the handshake completed, to be processed
 	/// once it has
 	early_1rtt: Vec<EarlyPacket>,
+	/// Packets that arrived before their keys, to be processed once those keys are available
+	undecryptable: Vec<UndecryptablePacket>,
 
 	//
 	// ACK frequency
@@ -391,6 +393,7 @@ impl<R: Route> Conn<R> {
 			timers: TimerTable::default(),
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
+			undecryptable: Vec::new(),
 
 			next_report: 0,
 			observed: None,
@@ -3653,44 +3656,52 @@ impl<R: Route> Conn<R> {
 		ecn: Option<EcnCodepoint>,
 		partial_decode: PartialDecode,
 	) -> Step {
-		// A server's Handshake or 1-RTT packet before its ServerHello means an Initial of its was
-		// lost
-		if self.side.is_client()
-			&& self.state.is_handshake()
-			&& remote == self.paths[path].data.remote
-			&& matches!(partial_decode.space(), Some(SpaceId::Handshake | SpaceId::Data))
-			&& self.spaces[SpaceId::Handshake].crypto.is_none()
-		{
-			self.recover_crypto_early(now, path, Missing::Theirs);
+		// Keep established traffic on the direct path (wire_decode).
+		if !self.state.is_handshake() || !self.side.is_client() {
+			return self.handle_packet(PacketTime::live(now), path, remote, local_ip, ecn, partial_decode);
 		}
-		match packet_crypto::unprotect_header(partial_decode, &self.spaces, self.path_reset_token(path)) {
-			Some(decoded) => self.handle_packet(
-				now,
-				path,
-				remote,
-				local_ip,
-				ecn,
-				decoded.packet,
-				decoded.stateless_reset,
-			),
-			None => Step::Next,
+		if partial_decode.space().is_some_and(|space| space > self.highest_space) {
+			// The ServerHello may be lost instead of delayed, even when the buffer is full.
+			if self.highest_space == SpaceId::Initial {
+				self.recover_crypto_early(now, path, Missing::Theirs);
+			}
+			if self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS {
+				self.undecryptable.push(UndecryptablePacket {
+					received: now,
+					arrival: self.arrival,
+					path: R::id(path),
+					remote,
+					local_ip,
+					ecn,
+					packet: partial_decode,
+				});
+			}
+			return Step::Next;
 		}
+		let step = self.handle_packet(PacketTime::live(now), path, remote, local_ip, ecn, partial_decode);
+		if matches!(step, Step::Next) && !self.undecryptable.is_empty() {
+			return self.replay_undecryptable(now);
+		}
+		step
 	}
 
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "the datagram metadata is passed unchanged to packet processing"
-	)]
 	fn handle_packet(
 		&mut self,
-		now: Instant,
+		time: PacketTime,
 		path: R::Path,
 		remote: SocketAddr,
 		local_ip: Option<IpAddr>,
 		ecn: Option<EcnCodepoint>,
-		packet: Option<Packet>,
-		stateless_reset: bool,
+		partial_decode: PartialDecode,
 	) -> Step {
+		let Some(packet_crypto::UnprotectHeaderResult {
+			packet,
+			stateless_reset,
+		}) = packet_crypto::unprotect_header(partial_decode, &self.spaces, self.path_reset_token(path))
+		else {
+			return Step::Next;
+		};
+		let now = time.now;
 		self.stats.udp_rx.ios += 1;
 		if let Some(packet) = &packet {
 			trace!(
@@ -3769,7 +3780,7 @@ impl<R: Route> Conn<R> {
 							self.recover_crypto_early(now, path, Missing::Theirs);
 						}
 						self.early_1rtt.push(EarlyPacket {
-							received: now,
+							received: time.received,
 							arrival: self.arrival,
 							remote,
 							local_ip,
@@ -3794,15 +3805,7 @@ impl<R: Route> Conn<R> {
 						return Step::Next;
 					}
 
-					self.process_authenticated_packet(
-						PacketTime::live(now),
-						path,
-						remote,
-						local_ip,
-						ecn,
-						number,
-						packet,
-					)
+					self.process_authenticated_packet(time, path, remote, local_ip, ecn, number, packet)
 				}
 			}
 		};
@@ -3820,6 +3823,37 @@ impl<R: Route> Conn<R> {
 				}
 			}
 			self.replay_early_1rtt(now);
+		}
+		Step::Next
+	}
+
+	/// Recheck from the front after each packet since a Handshake can unlock an earlier 1-RTT.
+	#[cold]
+	fn replay_undecryptable(&mut self, now: Instant) -> Step {
+		while !self.state.is_closed() {
+			let Some(index) = self
+				.undecryptable
+				.iter()
+				.position(|early| early.packet.space() <= Some(self.highest_space))
+			else {
+				break;
+			};
+			let early = self.undecryptable.remove(index);
+			let path = R::path(early.path).expect("the handshake path exists on both routes");
+			let arrival = mem::replace(&mut self.arrival, early.arrival);
+			let time = PacketTime {
+				now,
+				received: early.received,
+			};
+			let step = self.handle_packet(time, path, early.remote, early.local_ip, early.ecn, early.packet);
+			self.arrival = arrival;
+			if let Step::Promote = step {
+				// resume drains the rest after the route changes.
+				return Step::Promote;
+			}
+		}
+		if self.state.is_closed() || self.undecryptable.is_empty() {
+			self.undecryptable = Vec::new();
 		}
 		Step::Next
 	}
@@ -3892,6 +3926,8 @@ impl<R: Route> Conn<R> {
 		// Only packets coalesced with the Finished share its arrival
 		self.arrival = arrival;
 		self.replay_early_1rtt(now);
+		let step = self.replay_undecryptable(now);
+		debug_assert!(matches!(step, Step::Next));
 		if let Some(data) = rest {
 			// The packet that completed the handshake came from path 0's address, as the
 			// handshake accepts no other
@@ -4030,7 +4066,7 @@ impl<R: Route> Conn<R> {
 			State::Established => {
 				match packet.header.space() {
 					SpaceId::Data => self.process_payload(time, path, remote, local_ip, number.unwrap(), packet)?,
-					_ if packet.header.has_frames() => self.process_early_payload(now, path, packet)?,
+					_ if packet.header.has_frames() => self.process_early_payload(time, path, packet)?,
 					_ => {
 						trace!("discarding unexpected pre-handshake packet");
 					}
@@ -4140,7 +4176,7 @@ impl<R: Route> Conn<R> {
 				}
 				self.on_path_validated(path);
 
-				self.process_early_payload(now, path, packet)?;
+				self.process_early_payload(time, path, packet)?;
 				if self.state.is_closed() {
 					return Ok(());
 				}
@@ -4204,7 +4240,7 @@ impl<R: Route> Conn<R> {
 				}
 
 				let starting_space = self.highest_space;
-				self.process_early_payload(now, path, packet)?;
+				self.process_early_payload(time, path, packet)?;
 
 				if self.side.is_server() && starting_space == SpaceId::Initial && self.highest_space != SpaceId::Initial
 				{
@@ -4272,7 +4308,7 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Process an Initial or Handshake packet payload
-	fn process_early_payload(&mut self, now: Instant, path: R::Path, packet: Packet) -> Result<(), TransportError> {
+	fn process_early_payload(&mut self, time: PacketTime, path: R::Path, packet: Packet) -> Result<(), TransportError> {
 		debug_assert_ne!(packet.header.space(), SpaceId::Data);
 		let space = packet.header.space();
 		let read = self.spaces[space].crypto_stream.bytes_read();
@@ -4302,7 +4338,7 @@ impl<R: Route> Conn<R> {
 					self.read_crypto(packet.header.space(), &frame, payload_len)?;
 				}
 				Frame::Ack(ack) if ack.timestamps.is_none() => {
-					self.on_ack_received(PacketTime::live(now), path, packet.header.space(), ack)?;
+					self.on_ack_received(time, path, packet.header.space(), ack)?;
 				}
 				// Per RFC 9000 §12.4 Table 3, only a CONNECTION_CLOSE frame of type 0x1c may
 				// appear in Initial or Handshake packets. An application close (0x1d) falls
@@ -4326,7 +4362,7 @@ impl<R: Route> Conn<R> {
 			// A peer probing without moving its handshake forward, by repeating its CRYPTO or
 			// with a PING, is missing some of ours (RFC 9002 §6.2.3)
 			if self.spaces[space].crypto_stream.bytes_read() == read {
-				self.recover_crypto_early(now, path, Missing::Ours);
+				self.recover_crypto_early(time.now, path, Missing::Ours);
 			}
 		} else if space == SpaceId::Handshake
 			&& self.side.is_server()
@@ -6889,6 +6925,9 @@ const MAX_DATA_BACKOFF_EXPONENT: u32 = 2;
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;
 
+/// Maximum number of packets buffered until the keys of their packet number space are available
+const MAX_UNDECRYPTABLE_PACKETS: usize = 4;
+
 /// What a packet's handling leaves for the datagram it came in
 #[must_use]
 enum Step {
@@ -6936,6 +6975,17 @@ struct EarlyPacket {
 	ecn: Option<EcnCodepoint>,
 	number: u64,
 	packet: Packet,
+}
+
+/// A packet received before the keys of its packet number space were available
+struct UndecryptablePacket {
+	received: Instant,
+	arrival: Option<Instant>,
+	path: PathId,
+	remote: SocketAddr,
+	local_ip: Option<IpAddr>,
+	ecn: Option<EcnCodepoint>,
+	packet: PartialDecode,
 }
 
 /// A connection's congestion window as a test's observer sees it
