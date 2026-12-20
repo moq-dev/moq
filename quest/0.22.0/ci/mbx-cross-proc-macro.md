@@ -17,8 +17,8 @@ across Cargo homes. Once fixed upstream, bump mbx through kixel-ai/quest's
 nixpkgs and this repo's quest input. Remove the workaround and run
 `sh/rs/cross-cache.sh` on Linux. Verify that both target serde actions hit,
 the evicted macro rebuilds and fresh rustc loads both cached copies.
-Check native builds with the same eviction sequence before changing host
-Cargo settings.
+Run `sh/rs/macos-cache-test.sh` on Apple Silicon before removing the native
+remap in the dev shell and Rust cache action with the same upstream fix.
 
 ## Waiting
 
@@ -43,6 +43,14 @@ Evicting both target serde files cleared the failure. Trimming build dependency
 paths also worked with both target hits intact. Can mbx keep those hits while
 ensuring a rebuilt macro has the expected hash?
 [Original failure](https://github.com/moq-dev/moq/issues/12126)
+
+Native aarch64 macOS also reproduces this on Rust 1.98.1 and mbx 2.2.0.
+Build the registry copy of uniffi 0.32.2, evict only uniffi_macros, then
+change Cargo home and target directory. The rebuilt macro keeps its action
+key but rustc rejects its hash when loading the cached uniffi rlib. With
+the original Cargo home and a fresh target it loads. Remapping the physical
+Cargo home to /cargo also works with the macro miss and uniffi hit intact.
+[Native failure](https://github.com/moq-dev/moq/issues/12508)
 
 Original host: aarch64 Linux, Rust 1.98.1, mbx 2.1.0.
 

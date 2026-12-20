@@ -489,6 +489,23 @@
                 export PATH="$(dirname "$shim"):$PATH"
               fi
             ''
+            + pkgs.lib.optionalString (rust && pkgs.stdenv.hostPlatform.isDarwin) ''
+              if [ -x "$shim" ]; then
+                # mbx shares proc macros across Cargo homes, but rustc hashes
+                # their paths. Use physical paths (/tmp aliases /private/tmp)
+                # and the same remap as the macOS rust-cache action.
+                export CARGO_HOME="''${CARGO_HOME:-$HOME/.cargo}"
+                if [ -d "$CARGO_HOME" ]; then
+                  CARGO_HOME=$(cd "$CARGO_HOME" && pwd -P)
+                fi
+                remap="--remap-path-prefix=$CARGO_HOME=/cargo"
+                case " ''${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS-} " in
+                  *" $remap "*) ;;
+                  *) export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="''${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }$remap" ;;
+                esac
+                unset remap
+              fi
+            ''
             # Names the checkout this shell was entered for, so `quest test` runs
             # quest.toml's tasks here instead of entering the shell again; quest
             # itself checks that the toolchain matches that checkout's shell. A

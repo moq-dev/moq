@@ -149,3 +149,16 @@ runs:
           exit 1
         fi
         echo "${shim%[/\\]*}" >> "$GITHUB_PATH"
+
+    - name: Stabilize native macOS proc macro paths
+      if: runner.os == 'macOS' && runner.arch == 'ARM64' && (runner.environment == 'self-hosted' || github.repository_owner == 'moq-dev')
+      shell: bash
+      run: | # zizmor: ignore[github-env] Runner paths and flags only, checked for line breaks below.
+        # Keep restored dependents compatible with a rebuilt proc macro, as in flake.nix.
+        CARGO_HOME=$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)
+        remap="--remap-path-prefix=$CARGO_HOME=/cargo"
+        CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:+$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS }$remap"
+        # The flags include the physical home. Both writes must stay single-line.
+        [[ "$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS" != *[$'\r\n']* ]] || exit 1
+        echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=$CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS" >> "$GITHUB_ENV"
