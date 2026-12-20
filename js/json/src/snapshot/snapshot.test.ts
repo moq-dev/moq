@@ -207,6 +207,27 @@ test("next skips every superseded group, whatever budget another reader asks for
 	}
 });
 
+test("updates a snapshot consumer's live delay window", () => {
+	const track = new Track.Producer("test", { maxAge: null });
+	const consumer = new Consumer<Value>({ track, delay: Duration.millis(100), priority: 3 });
+	const range = () => track.subscription.peek()?.ranges?.[0];
+	expect(range()).toEqual({
+		start: { live: { min: Duration.millis(100), max: Duration.millis(100) } },
+		priority: 3,
+	});
+	consumer.setDelay({ min: Duration.millis(250), max: Duration.millis(1_000) });
+	expect(range()).toEqual({
+		start: { live: { min: Duration.millis(250), max: Duration.millis(1_000) } },
+		priority: 3,
+	});
+	consumer.setDelay({ min: Duration.millis(25), max: Duration.millis(75) });
+	expect(range()).toEqual({
+		start: { live: { min: Duration.millis(25), max: Duration.millis(75) } },
+		priority: 3,
+	});
+	consumer.close();
+});
+
 // A session-fed track owes the groups between its arrivals. A snapshot reader never waits on one:
 // group 2 arriving while group 1 is still owed supersedes it at once, whatever budget another
 // reader of the track, such as the caller's own, asks for.

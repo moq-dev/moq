@@ -228,6 +228,7 @@ export class Sync {
 	readonly out: Readonlys<SyncOutput>;
 	reset(): void;
 	seek(timestamp: Duration): void;
+	wait(timestamp: Duration, signal?: AbortSignal): Promise<boolean>;
 }
 
 export type SyncInput = {

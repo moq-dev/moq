@@ -467,7 +467,12 @@ export class Clock {
 		return wall() - reference - this.out.delay.peek().asMillis();
 	}
 
-	async wait(part: Part | undefined, timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
+	async wait(
+		part: Part | undefined,
+		timestamp: Duration,
+		signal?: AbortSignal,
+		publicWait = false,
+	): Promise<boolean> {
 		const epoch = this.epoch.peek();
 		const own = part?.epoch.peek();
 
@@ -477,12 +482,17 @@ export class Clock {
 
 			// A reset clears the reference, so an unanchored frame predates the current timeline.
 			const reference = this.out.reference.peek();
+			if (publicWait && this.epoch.peek() !== epoch) return false;
 			// A range can drain before the first frame has anchored playback.
 			if (!part && (reference === undefined || !this.playing.peek())) {
 				await this.sleep(part, undefined, signal);
 				continue;
 			}
-			if (reference === undefined || (part && this.epoch.peek() !== epoch) || this.skipped(timestamp))
+			if (
+				reference === undefined ||
+				(part !== undefined && this.epoch.peek() !== epoch) ||
+				this.skipped(timestamp)
+			)
 				return false;
 			if (part?.epoch.peek() !== own) return false;
 
@@ -769,6 +779,11 @@ export class Sync {
 	/** Wait for the playhead to need more history, even before startup. @internal */
 	waitForWindow(timestamp: Duration, signal: AbortSignal): Promise<boolean> {
 		return this.#clock.wait(undefined, timestamp, signal);
+	}
+
+	/** Wait until playout reaches `timestamp`, or return `false` when this timeline cannot present it. */
+	wait(timestamp: Duration, signal?: AbortSignal): Promise<boolean> {
+		return this.#clock.wait(undefined, timestamp, signal, true);
 	}
 
 	/**

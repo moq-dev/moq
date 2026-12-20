@@ -52,7 +52,7 @@ pub mod producer;
 #[cfg(test)]
 mod rollover;
 
-pub use consumer::Consumer;
+pub use consumer::{Consumer, Delay};
 pub use decoder::Decoder;
 pub use encoder::{Config, Encoded, Encoder, Pending};
 pub use producer::{Finished, Guard, Producer};
