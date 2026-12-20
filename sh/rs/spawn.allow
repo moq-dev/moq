@@ -32,7 +32,7 @@ rs/moq-relay/src/web.rs 1 one task per `tls://` connection on the HTTPS listener
 rs/moq-relay/src/websocket.rs 2 one task per upgraded WebSocket, and its QMux driver, which `moq_tokio::server::Request` gives the connection no way to poll
 rs/moq-rtsp/src/fake.rs 1 the `test-support` fake RTSP server's keepalive responder
 rs/moq-shaper/src/lib.rs 3 public `Shaper::bind` forwards datagrams on tokio sockets until its handle drops, with one `JoinSet` of reply and delivery tasks: a test and bench tool
-rs/moq-srt/src/srt.rs 2 the SRT socket's I/O task behind the public `Server`, `Published`, and `Played` handles, which nothing polls without a public driver
+rs/moq-srt/src/srt/udp.rs 1 the SRT socket's I/O tasks, spawned through one adapter behind the public `Server`, `Published`, and `Played` handles, which nothing polls without a public driver
 rs/moq-tokio/src/abort.rs 1 moq-tokio's tokio edge: `Detached`, a task beside its caller that a guard aborts on drop
 rs/moq-tokio/src/client.rs 2 moq-tokio's tokio edge: public `Client::connect` runs the session driver it returns no handle for
 rs/moq-tokio/src/connection.rs 1 moq-tokio's tokio edge: the public reconnecting `Connection`'s run loop as a `Detached` task its handle aborts on drop

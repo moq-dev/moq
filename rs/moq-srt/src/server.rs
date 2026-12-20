@@ -80,13 +80,30 @@ pub struct Config {
 	/// Requested SRT latency in both directions, 500 ms by default. The larger of this
 	/// and the peer's receive latency sets the export delay. Only remuxing needs at least a second.
 	pub latency: Duration,
+
+	/// The simulated host to bind on in place of real sockets, for benchmarks on
+	/// `kio::clock::sim`. `None` binds real sockets.
+	#[cfg(feature = "_sim")]
+	pub sim: Option<crate::sim::Host>,
 }
 
 impl Default for Config {
 	fn default() -> Self {
 		Self {
 			latency: DEFAULT_LATENCY,
+			#[cfg(feature = "_sim")]
+			sim: None,
 		}
+	}
+}
+
+impl Config {
+	/// The latency, and the network to bind on.
+	pub(crate) fn into_parts(self) -> (Duration, crate::srt::Network) {
+		#[cfg(feature = "_sim")]
+		return (self.latency, crate::srt::Network::new(self.sim));
+		#[cfg(not(feature = "_sim"))]
+		(self.latency, crate::srt::Network::Host)
 	}
 }
 
@@ -248,8 +265,8 @@ impl Server {
 	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common), as
 	/// `config` says.
 	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
-		let Config { latency } = config;
-		let listener = Listener::bind(addr, options(latency)).await?;
+		let (latency, network) = config.into_parts();
+		let listener = Listener::bind(&network, addr, options(latency)).await?;
 		Ok(Self { listener })
 	}
 

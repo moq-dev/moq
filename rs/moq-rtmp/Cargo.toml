@@ -49,13 +49,20 @@ url = { workspace = true }
 kio = { path = "../kio", features = ["sim"] }
 # The fuzz module's heap bound, which its tests replay.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
+# The benches await the broadcasts they check.
+moq-net = { path = "../moq-net", features = ["async"] }
 # The RTMPS test borrows moq-tokio's self-signed cert generation to build a
 # `rustls::ServerConfig`.
 moq-tokio = { path = "../moq-tokio" }
 rind-rustls = { workspace = true }
+swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[bench]]
+name = "rtmp_gateway"
+harness = false
 
 [[example]]
 name = "fuzz-seeds"

@@ -60,6 +60,8 @@ pub mod fuzz;
 mod passphrase;
 mod rate;
 mod server;
+#[cfg(feature = "_sim")]
+pub mod sim;
 mod srt;
 mod ts;
 

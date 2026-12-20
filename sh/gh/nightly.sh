@@ -196,6 +196,9 @@ case "$1" in
         ;;
     rust-gateways)
         swole hls -p moq-hls --bench hls_export
+        swole srt -p moq-srt --bench srt_gateway
+        swole rtmp -p moq-rtmp --bench rtmp_gateway
+        swole rtsp -p moq-rtsp --bench rtsp_ingest
         ;;
     # Keep added coverage out of the rust-bench and rust-shared legs. A paired run of it
     # outgrew one hour, so it splits in two of about equal build time: rust-extra's

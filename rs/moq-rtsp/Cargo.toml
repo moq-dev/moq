@@ -39,13 +39,23 @@ url = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+hang = { path = "../hang" }
 # A clock only the stall tests move, so a loaded runner never fires a deadline early.
 kio = { path = "../kio", features = ["manual"] }
 # The tests await the exported catalog and media.
 moq-mux = { path = "../moq-mux", features = ["async"] }
+# The benches await the broadcasts they check.
+moq-net = { path = "../moq-net", features = ["async"] }
+# The benches script the fake cameras.
+moq-rtsp = { path = ".", features = ["test-support"] }
+swole = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[bench]]
+name = "rtsp_ingest"
+harness = false
 
 [[example]]
 name = "fuzz-seeds"

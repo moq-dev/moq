@@ -6,10 +6,10 @@ use super::*;
 async fn a_stalled_peer_drops_late_packets_and_keeps_sending() {
 	clock::host_time();
 	let options = crate::server::options(Duration::from_millis(50));
-	let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
 		.await
 		.unwrap();
-	let caller = tokio::spawn(connect(listener.local_addr(), None, options));
+	let caller = tokio::spawn(connect(&Network::Host, listener.local_addr(), None, options));
 	let mut sender = listener.accept().await.unwrap().accept(None).await.unwrap().unwrap();
 	let _peer = caller.await.unwrap().unwrap();
 	assert!(sender.settings().peer_too_late_packet_drop);
@@ -44,10 +44,15 @@ async fn an_unread_connection_keeps_sending() {
 	const MESSAGES: usize = 2 * DATA_QUEUE;
 	let options = crate::server::options(Duration::from_millis(50));
 
-	let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
 		.await
 		.unwrap();
-	let caller = tokio::spawn(call(listener.local_addr(), Some("flood".parse().unwrap()), options));
+	let caller = tokio::spawn(call(
+		&Network::Host,
+		listener.local_addr(),
+		Some("flood".parse().unwrap()),
+		options,
+	));
 	let mut quiet = listener
 		.accept()
 		.await
@@ -97,10 +102,15 @@ async fn a_full_handle_gets_every_payload_after_the_peer_closes() {
 	const MESSAGES: usize = DATA_QUEUE + 1;
 	let options = crate::server::options(Duration::from_millis(50));
 
-	let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
 		.await
 		.unwrap();
-	let caller = tokio::spawn(call(listener.local_addr(), Some("close".parse().unwrap()), options));
+	let caller = tokio::spawn(call(
+		&Network::Host,
+		listener.local_addr(),
+		Some("close".parse().unwrap()),
+		options,
+	));
 	let mut receiver = listener
 		.accept()
 		.await
@@ -154,10 +164,15 @@ async fn a_connection_reports_once_more_as_it_ends() {
 	let mut options = crate::server::options(Duration::from_millis(50));
 	options.session.statistics_interval = Duration::from_secs(3600);
 
-	let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
 		.await
 		.unwrap();
-	let caller = tokio::spawn(call(listener.local_addr(), Some("report".parse().unwrap()), options));
+	let caller = tokio::spawn(call(
+		&Network::Host,
+		listener.local_addr(),
+		Some("report".parse().unwrap()),
+		options,
+	));
 	let mut sender = listener
 		.accept()
 		.await
@@ -201,11 +216,11 @@ async fn a_connection_reports_once_more_as_it_ends() {
 async fn a_stale_answer_applies_to_no_later_handshake() {
 	clock::host_time(); // real SRT sockets
 	let options = crate::server::options(Duration::from_millis(50));
-	let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), options.clone())
+	let mut listener = Listener::bind(&Network::Host, "127.0.0.1:0".parse().unwrap(), options.clone())
 		.await
 		.unwrap();
 	let addr = listener.local_addr();
-	let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+	let socket = Arc::new(Socket::Host(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()));
 	let call = |options: SocketOptions| {
 		let socket = socket.clone();
 		tokio::spawn(async move { handshake(&socket, addr, None, options).await })

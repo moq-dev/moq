@@ -7,9 +7,14 @@ use std::time::Duration;
 
 /// Dial `addr` with `stream_id` as the gateway's own client does.
 async fn call(addr: SocketAddr, stream_id: &str, latency: Duration) -> Connection {
-	crate::srt::call(addr, Some(stream_id.parse().unwrap()), options(latency))
-		.await
-		.unwrap()
+	crate::srt::call(
+		&crate::srt::Network::Host,
+		addr,
+		Some(stream_id.parse().unwrap()),
+		options(latency),
+	)
+	.await
+	.unwrap()
 }
 
 /// kodecs-srt's default sender buffer holds libsrt's 8192 packets, which a large keyframe
@@ -35,7 +40,12 @@ async fn rejecting_a_stream_id_logs_no_credentials() {
 	let stream_id = format!("#!::m=publish,jwt={SECRET}").parse().unwrap();
 	let result = kio::clock::timeout(
 		Duration::from_secs(10),
-		crate::srt::call(addr, Some(stream_id), options(DEFAULT_LATENCY)),
+		crate::srt::call(
+			&crate::srt::Network::Host,
+			addr,
+			Some(stream_id),
+			options(DEFAULT_LATENCY),
+		),
 	)
 	.await
 	.expect("the caller never heard back");
@@ -57,6 +67,7 @@ async fn accepted_socket_sends_a_burst_larger_than_the_default_buffer() {
 		"127.0.0.1:0".parse().unwrap(),
 		Config {
 			latency: Duration::from_millis(50),
+			..Config::default()
 		},
 	)
 	.await
@@ -99,9 +110,15 @@ async fn an_ingest_clock_starts_at_the_send_time() {
 	kio::clock::host_time(); // real SRT sockets
 	const LATENCY: Duration = Duration::from_millis(300);
 	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap();
+	let mut server = Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap();
 	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
 	let Some(Request::Publish(publish)) = server.accept().await else {
 		panic!("m=publish must create a publish request");
@@ -181,9 +198,15 @@ async fn a_stop_finishes_the_ingest_without_lingering() {
 	kio::clock::host_time(); // real SRT sockets
 	const LATENCY: Duration = Duration::from_millis(300);
 	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap();
+	let mut server = Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap();
 	let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
 	let Some(Request::Publish(publish)) = server.accept().await else {
 		panic!("m=publish must create a publish request");
@@ -289,6 +312,7 @@ async fn wire_covers_the_payload_a_connection_carried() {
 		"127.0.0.1:0".parse().unwrap(),
 		Config {
 			latency: Duration::from_millis(50),
+			..Config::default()
 		},
 	)
 	.await
@@ -861,9 +885,15 @@ async fn egress(
 ) -> (Connection, tokio::task::JoinHandle<Result<()>>) {
 	kio::clock::host_time(); // real SRT sockets
 	const LATENCY: Duration = Duration::from_millis(300);
-	let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap();
+	let mut server = Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap();
 	let addr = server.local_addr();
 	let caller = tokio::spawn(call(addr, "#!::r=live,m=request", LATENCY));
 	let Request::Play(play) = server.accept().await.expect("an SRT request") else {
@@ -1048,9 +1078,15 @@ const LATENCY: Duration = Duration::from_millis(50);
 
 async fn loopback() -> Server {
 	kio::clock::host_time(); // real SRT sockets
-	Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
-		.await
-		.unwrap()
+	Server::bind(
+		"127.0.0.1:0".parse().unwrap(),
+		Config {
+			latency: LATENCY,
+			..Config::default()
+		},
+	)
+	.await
+	.unwrap()
 }
 
 /// A caller's options, encrypting with `passphrase` and advertising `key_size`.
@@ -1092,7 +1128,12 @@ async fn handshake(
 					None => panic!("the listener stopped"),
 				}
 			},
-			crate::srt::call(addr, Some(stream_id.parse().unwrap()), caller),
+			crate::srt::call(
+				&crate::srt::Network::Host,
+				addr,
+				Some(stream_id.parse().unwrap()),
+				caller
+			),
 		)
 	};
 	kio::clock::timeout(Duration::from_secs(10), handshakes)
@@ -1164,7 +1205,9 @@ async fn a_publish_handshake_reads_no_media() {
 			},
 			async {
 				let stream_id = "#!::r=encrypted,m=publish".parse().unwrap();
-				let mut caller = crate::srt::call(addr, Some(stream_id), caller).await.unwrap();
+				let mut caller = crate::srt::call(&crate::srt::Network::Host, addr, Some(stream_id), caller)
+					.await
+					.unwrap();
 				for payload in [&b"first"[..], b"second"] {
 					caller
 						.send(kio::clock::now(), Bytes::from_static(payload))
@@ -1208,7 +1251,12 @@ async fn published_serve_encryption_error_aborts_the_socket() {
 			};
 			publish.handshake_encryption(None).await
 		},
-		crate::srt::call(addr, Some("#!::r=live,m=publish".parse().unwrap()), options(LATENCY)),
+		crate::srt::call(
+			&crate::srt::Network::Host,
+			addr,
+			Some("#!::r=live,m=publish".parse().unwrap()),
+			options(LATENCY)
+		),
 	);
 	let published = published.unwrap();
 	let mut caller = caller.unwrap();
@@ -1235,7 +1283,12 @@ async fn played_serve_encryption_error_aborts_the_socket() {
 			};
 			play.handshake_encryption(None).await
 		},
-		crate::srt::call(addr, Some("#!::r=live,m=request".parse().unwrap()), options(LATENCY)),
+		crate::srt::call(
+			&crate::srt::Network::Host,
+			addr,
+			Some("#!::r=live,m=request".parse().unwrap()),
+			options(LATENCY)
+		),
 	);
 	let played = played.unwrap();
 	let mut caller = caller.unwrap();
@@ -1306,7 +1359,12 @@ async fn listener_rejects_non_default_key_sizes() {
 				};
 				publish.handshake_encryption(Some(&encryption)).await
 			},
-			crate::srt::call(addr, Some("#!::r=live,m=publish".parse().unwrap()), caller),
+			crate::srt::call(
+				&crate::srt::Network::Host,
+				addr,
+				Some("#!::r=live,m=publish".parse().unwrap()),
+				caller
+			),
 		);
 		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
 
@@ -1320,7 +1378,12 @@ async fn listener_rejects_non_default_key_sizes() {
 				};
 				play.handshake_encryption(Some(&encryption)).await
 			},
-			crate::srt::call(addr, Some("#!::r=live,m=request".parse().unwrap()), caller),
+			crate::srt::call(
+				&crate::srt::Network::Host,
+				addr,
+				Some("#!::r=live,m=request".parse().unwrap()),
+				caller
+			),
 		);
 		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
 
@@ -1336,7 +1399,12 @@ async fn listener_rejects_non_default_key_sizes() {
 				import.encryption = Some(encryption.clone());
 				publish.accept(import).await
 			},
-			crate::srt::call(addr, Some("#!::r=live,m=publish".parse().unwrap()), caller),
+			crate::srt::call(
+				&crate::srt::Network::Host,
+				addr,
+				Some("#!::r=live,m=publish".parse().unwrap()),
+				caller
+			),
 		);
 		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
 
@@ -1352,7 +1420,12 @@ async fn listener_rejects_non_default_key_sizes() {
 				export.encryption = Some(encryption.clone());
 				play.accept(export).await
 			},
-			crate::srt::call(addr, Some("#!::r=live,m=request".parse().unwrap()), caller),
+			crate::srt::call(
+				&crate::srt::Network::Host,
+				addr,
+				Some("#!::r=live,m=request".parse().unwrap()),
+				caller
+			),
 		);
 		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
 	}
@@ -1508,8 +1581,12 @@ async fn passthrough_over_srt_and_a_relay_is_verbatim() {
 	};
 	let bridge = async {
 		let latency = Duration::from_millis(300);
-		let mut player = crate::srt::call(player, None, options(latency)).await.unwrap();
-		let mut encoder = crate::srt::call(encoder, None, options(latency)).await.unwrap();
+		let mut player = crate::srt::call(&crate::srt::Network::Host, player, None, options(latency))
+			.await
+			.unwrap();
+		let mut encoder = crate::srt::call(&crate::srt::Network::Host, encoder, None, options(latency))
+			.await
+			.unwrap();
 		let mut clip = CLIP[..48 * 188].to_vec();
 		clip[4 * 188 + 3] |= 0x80; // Scrambled video payload.
 		for chunk in clip.chunks(SRT_PAYLOAD) {
@@ -1695,7 +1772,7 @@ async fn single_broadcast_accepts_an_empty_id_after_a_wrong_direction() {
 	let dial = async {
 		for mode in ["request", "publish"] {
 			let id = format!("#!::r=live,m={mode}").parse().unwrap();
-			let refused = crate::srt::call(addr, Some(id), options(LATENCY)).await;
+			let refused = crate::srt::call(&crate::srt::Network::Host, addr, Some(id), options(LATENCY)).await;
 			assert_eq!(refusal(refused), Reject::Forbidden.reason());
 			let _connected = call(addr, "", LATENCY).await;
 		}

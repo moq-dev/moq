@@ -21128,12 +21128,21 @@ rec {
             features = [ "_fuzz" ];
           }
           {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "async" ];
+          }
+          {
             name = "moq-tokio";
             packageId = "moq-tokio";
           }
           {
             name = "rind-rustls";
             packageId = "rind-rustls";
+          }
+          {
+            name = "swole";
+            packageId = "swole";
           }
           {
             name = "tokio";
@@ -21235,6 +21244,10 @@ rec {
             packageId = "base64 0.23.1";
           }
           {
+            name = "hang";
+            packageId = "hang";
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [ "manual" ];
@@ -21243,6 +21256,20 @@ rec {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-rtsp";
+            packageId = "moq-rtsp";
+            features = [ "test-support" ];
+          }
+          {
+            name = "swole";
+            packageId = "swole";
           }
           {
             name = "tokio";
@@ -21418,6 +21445,12 @@ rec {
             packageId = "kongest";
           }
           {
+            name = "kuic";
+            packageId = "kuic";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21452,9 +21485,28 @@ rec {
             features = [ "async" ];
           }
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+          {
+            name = "kuic";
+            packageId = "kuic";
+            features = [ "sim" ];
+          }
+          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "_fuzz" ];
+          }
+          {
+            name = "moq-srt";
+            packageId = "moq-srt";
+            features = [ "_sim" ];
+          }
+          {
+            name = "swole";
+            packageId = "swole";
           }
           {
             name = "tracing-subscriber";
@@ -21471,8 +21523,16 @@ rec {
         ];
         features = {
           "_fuzz" = [ "moq-mux/_fuzz" ];
+          "_sim" = [
+            "dep:kuic"
+            "kuic/sim"
+            "kio/sim"
+          ];
         };
-        resolvedDefaultFeatures = [ "_fuzz" ];
+        resolvedDefaultFeatures = [
+          "_fuzz"
+          "_sim"
+        ];
       };
       "moq-stats" = rec {
         crateName = "moq-stats";

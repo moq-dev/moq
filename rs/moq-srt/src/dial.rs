@@ -39,6 +39,8 @@ pub struct Client {
 	request: StreamId,
 	/// The latency to request when dialing.
 	latency: Duration,
+	/// Where the caller's socket binds.
+	network: crate::srt::Network,
 }
 
 impl Client {
@@ -56,13 +58,14 @@ impl Client {
 		let (Some(publish), Some(request)) = (stream_id(Mode::Publish), stream_id(Mode::Request)) else {
 			return Err(crate::Error::InvalidResource(resource));
 		};
-		let Config { latency } = config;
+		let (latency, network) = config.into_parts();
 		Ok(Self {
 			addr,
 			resource,
 			publish,
 			request,
 			latency,
+			network,
 		})
 	}
 
@@ -102,7 +105,7 @@ impl Client {
 			options.encryption.key_size = key_size;
 			options.encryption.passphrase = Some(passphrase);
 		}
-		let socket = crate::srt::call(self.addr, Some(stream_id.clone()), options).await?;
+		let socket = crate::srt::call(&self.network, self.addr, Some(stream_id.clone()), options).await?;
 		let settings = socket.settings();
 		tracing::info!(
 			addr = %self.addr,

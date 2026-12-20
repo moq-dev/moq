@@ -227,6 +227,25 @@ weekly in its own leg on x86-64, timing its head alone, since a paired run of ca
 outgrows the hour. It stays out of the Valgrind instruction count for the same reason; count it
 locally with `nix run .#swole -- sim -- -p moq-relay --features test-support --bench relay_sim`.
 
+The ingest and egress gateways each publish or serve through one origin, run weekly in
+`rust-gateways`, and fail unless every track carries every group byte for byte from the one
+each copy joined at; a live export joins at the latest group, which `joined_late_groups` counts:
+
+```bash
+nix develop --command just bench -- -p moq-srt --bench srt_gateway
+nix develop --command just bench -- -p moq-rtmp --bench rtmp_gateway
+nix develop --command just bench -- -p moq-rtsp --bench rtsp_ingest
+```
+
+`srt_ingest` and `srt_egress` run SRT callers against one listener on the seeded simulated
+UDP network (moq-srt's private `_sim` feature), sweeping streams (1, 8, 32) by a clean link or
+one bufferbloated to 1.5x the clip's rate, plain or encrypted, and record the packets SRT
+retransmitted and dropped. `rtmp_ingest` sweeps publishers (1, 8, 32) by audio-only or HD
+streams, and `rtmp_play` broadcasts (1, 4) by players each (1, 16, 64), over in-memory pipes on
+the simulated clock, recording delivery latency. `rtsp_ingest` pulls cameras (1, 8, 32) by
+delta frame size (1, 4, 16 KB) over loopback from moq-rtsp's scripted cameras, on a manual
+clock that skips the pull's sender-report wait.
+
 The io\_uring `web_headers` target varies stalled partial headers independently of ready uni/bi
 streams. The shared integration test also completes every fragmented header and checks its payload
 and FIN, so a busy peer cannot hide a parser or stream-credit failure behind fast ready streams. It

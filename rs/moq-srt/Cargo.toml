@@ -15,6 +15,10 @@ categories = ["multimedia", "network-programming", "web-programming"]
 [features]
 # Exposes the `fuzz/` harness's target body and seeds through the `fuzz` module.
 _fuzz = ["moq-mux/_fuzz"]
+# Exposes `Sim` and `Config::sim`, which bind the gateway on kuic's seeded UDP network so it runs
+# on `kio::clock::sim`, as the benches do. Private: the leading `_` keeps it out of the API diff,
+# and any release may change it.
+_sim = ["dep:kuic", "kuic/sim", "kio/sim"]
 
 # Pure library: the SRT <-> MoQ gateway. The CLI lives in `moq-cli` (the `srt`
 # subcommand); a relay can also embed `moq_srt::Server` against its own origin.
@@ -30,6 +34,7 @@ kio = { workspace = true, features = ["runtime"] }
 kodecs-srt = { workspace = true }
 # The token bucket each capped connection draws its media from.
 kongest = { workspace = true }
+kuic = { workspace = true, optional = true }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true, features = ["async"] }
 # The OS-seeded RNG kodecs-srt draws socket ids, sequence numbers, and keys from.
@@ -41,11 +46,20 @@ tracing = { workspace = true }
 [dev-dependencies]
 # `Catalog::subscribe` in the tests.
 hang = { path = "../hang", features = ["async"] }
+kio = { path = "../kio", features = ["sim"] }
+kuic = { path = "../kuic", features = ["sim"] }
 # The fuzz tests replay each target under its heap bound.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
+# The benches bind on the simulated network.
+moq-srt = { path = ".", features = ["_sim"] }
+swole = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[bench]]
+name = "srt_gateway"
+harness = false
 
 [[example]]
 name = "fuzz-seeds"

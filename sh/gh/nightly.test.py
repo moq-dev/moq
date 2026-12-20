@@ -330,8 +330,16 @@ class NightlyTest(unittest.TestCase):
                     BENCH_JOBS=workload(gateway),
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual([base for base, _ in self.swole], [expected])
-                self.assertEqual(self.swole_cargo(calls), [["--locked", "-p", "moq-hls", "--bench", "hls_export"]])
+                self.assertEqual([base for base, _ in self.swole], [expected] * 4)
+                self.assertEqual(
+                    self.swole_cargo(calls),
+                    [
+                        ["--locked", "-p", "moq-hls", "--bench", "hls_export"],
+                        ["--locked", "-p", "moq-srt", "--bench", "srt_gateway"],
+                        ["--locked", "-p", "moq-rtmp", "--bench", "rtmp_gateway"],
+                        ["--locked", "-p", "moq-rtsp", "--bench", "rtsp_ingest"],
+                    ],
+                )
             # A named revision reaches swole as its commit.
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)

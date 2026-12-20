@@ -1,4 +1,4 @@
-//! The tokio driver for [`kodecs_srt`]'s sans-io state machines.
+//! The driver for [`kodecs_srt`]'s sans-io state machines.
 //!
 //! A [`Listener`] owns a UDP socket and feeds its datagrams to a [`MultiplexListener`].
 //! It hands each handshake to [`Server`](crate::Server) as an [`Incoming`] and forwards
@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +23,12 @@ use kodecs_srt::options::{OptionsError, SocketOptions, StreamId};
 use kodecs_srt::packet::{Packet, ReceivePacketResult};
 use kodecs_srt::settings::{ConnInitSettings, KeySettings};
 use kodecs_srt::statistics::SocketStatistics;
-use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
+
+mod udp;
+
+pub(crate) use udp::Network;
+use udp::Socket;
 
 /// Payloads queued each way between a [`Connection`] and its task.
 const DATA_QUEUE: usize = 128;
@@ -87,7 +91,7 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-	fn spawn(connection: connection::Connection, clock: Clock, socket: Arc<UdpSocket>, packets: Packets) -> Self {
+	fn spawn(connection: connection::Connection, clock: Clock, socket: Arc<Socket>, packets: Packets) -> Self {
 		let settings = connection.settings.clone();
 		let (send, outgoing) = mpsc::channel(DATA_QUEUE);
 		let (released, received) = mpsc::channel(DATA_QUEUE);
@@ -104,7 +108,7 @@ impl Connection {
 			report,
 			aborted,
 		};
-		tokio::spawn(async move {
+		udp::spawn(async move {
 			let (held, released) = task.run().await;
 			// The connection is over and has let go of its socket, the network and the handle's
 			// sends, so the last payload waits only for the handle to take it or drop.
@@ -163,7 +167,7 @@ impl Connection {
 /// Where a connection's task reads its datagrams from.
 enum Packets {
 	/// A caller's own socket, whether it is IPv6, and a buffer to read into.
-	Socket(Arc<UdpSocket>, bool, Vec<u8>),
+	Socket(Arc<Socket>, bool, Vec<u8>),
 	/// A listener's socket, through the listener's task, which closes it to end the connection.
 	Listener(mpsc::Receiver<(Packet, SocketAddr)>),
 }
@@ -179,14 +183,14 @@ impl Packets {
 }
 
 /// Send one packet. The protocol recovers from a send failure as it would from a lost datagram.
-async fn send(socket: &UdpSocket, buffer: &mut Vec<u8>, (packet, to): &(Packet, SocketAddr)) -> io::Result<()> {
+async fn send(socket: &Socket, buffer: &mut Vec<u8>, (packet, to): &(Packet, SocketAddr)) -> io::Result<()> {
 	buffer.clear();
 	packet.serialize(buffer);
-	let sent = socket.send_to(buffer, to).await;
+	let sent = socket.send_to(buffer, *to).await;
 	if let Err(err) = &sent {
 		tracing::debug!(%to, %err, "failed to send an SRT packet");
 	}
-	sent.map(drop)
+	sent
 }
 
 /// Options kodecs-srt refuses, such as a latency past the handshake's 16-bit field.
@@ -195,7 +199,7 @@ fn invalid_options(err: OptionsError) -> io::Error {
 }
 
 /// Receive and parse one datagram on a socket bound to an IPv6 address if `ipv6`.
-async fn receive(socket: &UdpSocket, ipv6: bool, buffer: &mut Vec<u8>) -> ReceivePacketResult {
+async fn receive(socket: &Socket, ipv6: bool, buffer: &mut Vec<u8>) -> ReceivePacketResult {
 	buffer.resize(MAX_DATAGRAM, 0);
 	let (size, from) = socket.recv_from(buffer).await?;
 	let packet = Packet::parse(&mut &buffer[..size], ipv6)?;
@@ -206,7 +210,7 @@ async fn receive(socket: &UdpSocket, ipv6: bool, buffer: &mut Vec<u8>) -> Receiv
 struct Task {
 	connection: DuplexConnection,
 	clock: Clock,
-	socket: Arc<UdpSocket>,
+	socket: Arc<Socket>,
 	/// Reused to serialize each packet.
 	buffer: Vec<u8>,
 	packets: Packets,
@@ -283,6 +287,8 @@ impl Task {
 		}
 		// The connection reports on an interval, so count what it did since the last one.
 		self.report.send_replace(self.connection.statistics().clone());
+		#[cfg(feature = "_sim")]
+		crate::sim::ended(self.connection.statistics());
 		(held, self.released)
 	}
 
@@ -376,10 +382,10 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-	/// Bind `addr` and start listening, with `options` for every connection.
-	pub async fn bind(addr: SocketAddr, options: SocketOptions) -> io::Result<Self> {
+	/// Bind `addr` on `network` and start listening, with `options` for every connection.
+	pub async fn bind(network: &Network, addr: SocketAddr, options: SocketOptions) -> io::Result<Self> {
 		let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
-		let socket = Arc::new(UdpSocket::bind(addr).await?);
+		let socket = Arc::new(network.bind(addr).await?);
 		let local_addr = socket.local_addr()?;
 		let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE);
 		let (responses_tx, responses) = mpsc::unbounded_channel();
@@ -394,7 +400,7 @@ impl Listener {
 			responses,
 			open: HashMap::new(),
 		};
-		tokio::spawn(task.run());
+		udp::spawn(task.run());
 		Ok(Self { requests, local_addr })
 	}
 
@@ -413,7 +419,7 @@ impl Listener {
 struct ListenerTask {
 	listener: MultiplexListener,
 	clock: Clock,
-	socket: Arc<UdpSocket>,
+	socket: Arc<Socket>,
 	ipv6: bool,
 	requests: mpsc::Sender<Incoming>,
 	/// Cloned into each [`Incoming`]; unbounded because each holds one answer at most.
@@ -529,17 +535,18 @@ impl ListenerTask {
 	}
 }
 
-/// Dial the SRT listener at `remote` with `stream_id`, as `options` says, resolving once the
+/// Dial the SRT listener at `remote` from `network` with `stream_id`, as `options` says, resolving once the
 /// handshake completes or failing after the connect timeout.
 ///
 /// A rejection fails with [`io::ErrorKind::ConnectionRefused`] around the
 /// [`ConnectionReject`](kodecs_srt::caller::ConnectionReject).
 pub(crate) async fn call(
+	network: &Network,
 	remote: SocketAddr,
 	stream_id: Option<StreamId>,
 	options: SocketOptions,
 ) -> io::Result<Connection> {
-	let (connection, clock, socket) = connect(remote, stream_id, options).await?;
+	let (connection, clock, socket) = connect(network, remote, stream_id, options).await?;
 	let ipv6 = remote.is_ipv6();
 	Ok(Connection::spawn(
 		connection,
@@ -550,22 +557,19 @@ pub(crate) async fn call(
 }
 
 async fn connect(
+	network: &Network,
 	remote: SocketAddr,
 	stream_id: Option<StreamId>,
 	options: SocketOptions,
-) -> io::Result<(connection::Connection, Clock, Arc<UdpSocket>)> {
-	let local: SocketAddr = match remote {
-		SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-		SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-	};
-	let socket = Arc::new(UdpSocket::bind(local).await?);
+) -> io::Result<(connection::Connection, Clock, Arc<Socket>)> {
+	let socket = Arc::new(network.bind_caller(remote).await?);
 	let (connection, clock) = handshake(&socket, remote, stream_id, options).await?;
 	Ok((connection, clock, socket))
 }
 
 /// Run a caller's handshake with `remote` from `socket`.
 async fn handshake(
-	socket: &UdpSocket,
+	socket: &Socket,
 	remote: SocketAddr,
 	stream_id: Option<StreamId>,
 	options: SocketOptions,
