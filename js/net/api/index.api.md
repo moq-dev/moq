@@ -186,6 +186,7 @@ export namespace Connection {
 		cost?: Origin.Cost;
 		implementation?: string;
 		publish?: Origin.Consumer;
+		setupToken?: Connection.SetupToken;
 		signal?: AbortSignal;
 		timeout?: Duration | null;
 		tokens?: readonly string[];
@@ -259,6 +260,10 @@ export namespace Connection {
 		readonly transport: Connection.Transport;
 		readonly url: URL;
 		readonly version: string;
+	}
+	export interface SetupToken {
+		kind: bigint;
+		value: Uint8Array;
 	}
 	export interface Stats {
 		bytesLost?: number;

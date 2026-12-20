@@ -34,11 +34,7 @@ const USE_ALIAS = 0x2n;
 /** Use the type and value carried inline. */
 const USE_VALUE = 0x3n;
 
-/**
- * A credential presented in an `AUTHORIZATION TOKEN` option or parameter.
- *
- * @internal
- */
+/** A binary credential with its wire Token Type. */
 export interface Token {
 	/** The wire Token Type, naming how `value` is encoded. */
 	kind: bigint;

@@ -139,7 +139,7 @@ export type Backoff = {
  */
 export type ReloadProps = Omit<
 	ConnectProps,
-	"url" | "signal" | "implementation" | "tokens" | "viewers" | "transport"
+	"url" | "signal" | "implementation" | "tokens" | "setupToken" | "viewers" | "transport"
 > & {
 	/**
 	 * See the connect `tokens` option; pass a `Signal` to replace them before they expire, or

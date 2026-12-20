@@ -61,7 +61,7 @@ export type SessionProps = {
 	/** Whether this side dialed; only the dialing side aborts on a publication its grant does not cover. */
 	client: boolean;
 	/** The connection credential SETUP presents, on versions that carry one. */
-	token?: Uint8Array;
+	token?: string | Ietf.Token;
 	/** What this side's moq-transport requests carry; see {@link Carried}. */
 	carry?: Carried;
 	/** The implementation this side advertises in SETUP; empty sends nothing. */
@@ -158,7 +158,7 @@ export async function exchangeSetup(
 		cost,
 	}: {
 		client: boolean;
-		token?: Uint8Array;
+		token?: SessionProps["token"];
 		/** Our price for this link, declared as RELAY_COST and winning over the peer's. */
 		cost?: Cost;
 	},
@@ -169,7 +169,14 @@ export async function exchangeSetup(
 	Ietf.hiddenIntoSetup(params);
 	Ietf.activeCountIntoSetup(params);
 	// Only a client presents a connection credential.
-	if (client && token) Ietf.tokenIntoSetup(params, { kind: Ietf.TOKEN_OUT_OF_BAND, value: token });
+	if (client && token !== undefined) {
+		Ietf.tokenIntoSetup(
+			params,
+			typeof token === "string"
+				? { kind: Ietf.TOKEN_OUT_OF_BAND, value: new TextEncoder().encode(token) }
+				: token,
+		);
+	}
 
 	// One id per session, like the moq-lite connection: nothing in this process forwards
 	// between sessions, so there is nothing for a shared id to detect.

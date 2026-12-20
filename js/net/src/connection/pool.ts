@@ -12,6 +12,7 @@ import type * as Auth from "../auth.ts";
 import type { Handle, Viewers } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
 import { error } from "../error.ts";
+import type { Token } from "../ietf/token.ts";
 import * as Origin from "../origin.ts";
 import * as Path from "../path.ts";
 import { closeUnwanted } from "../util/announce.ts";
@@ -549,6 +550,8 @@ export namespace Connection {
 	export type TokenStatus = TokenStatusType;
 	/** Options for {@link Connection.connect}. @reexport */
 	export type ConnectProps = ConnectPropsType;
+	/** A binary credential for the client's SETUP. @reexport */
+	export type SetupToken = Token;
 	/** Options for {@link Connection.accept}. @reexport */
 	export type AcceptProps = AcceptPropsType;
 	/** Backoff settings for a private reconnect loop. @reexport */

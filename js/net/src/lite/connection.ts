@@ -7,6 +7,7 @@ import type { Audience } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
 import { DirectBroadcasts } from "../connection/direct.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
+import type { SessionProps } from "../connection/handshake.ts";
 import type { Liveness } from "../connection/liveness.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, inspect, type Probe, type Stats, type TransportStats, transportStats } from "../connection/stats.ts";
@@ -89,7 +90,7 @@ export interface ConnectionProps {
 	 */
 	client?: boolean;
 	/** The connection credential the client's SETUP presents, on versions that carry one (lite-07+). */
-	token?: Uint8Array;
+	token?: SessionProps["token"];
 	/** The implementation our SETUP advertises (lite-05+). Defaults to this library's; empty sends nothing. */
 	implementation?: string;
 	/** The PROBE target to send a peer that advertised `Increase`, in bits per second; zero sends none. */
@@ -231,8 +232,16 @@ export class Connection implements Session {
 		if (cost === 0n && hasRoutes(version)) throw new RangeError("a moq-lite-07 link cannot cost 0");
 		this.#cost = cost;
 		this.url = url;
-		// Older versions carry the credential in the URL instead.
-		this.#token = client && hasAuth(version) ? token : undefined;
+		if (client && token !== undefined) {
+			if (typeof token === "string") {
+				// Older versions carry string credentials in the URL instead.
+				if (hasAuth(version)) this.#token = new TextEncoder().encode(token);
+			} else {
+				if (!hasAuth(version)) throw new Error("moq-lite before 07 cannot carry a binary SETUP token");
+				if (token.kind !== 0n) throw new Error("moq-lite requires SETUP token kind zero");
+				this.#token = token.value;
+			}
+		}
 		this.#quic = quic;
 		this.#session = session;
 		// The session stream was opened at the SETUP exchange's version; the rest of it speaks this one.
