@@ -10,7 +10,6 @@ pub use caps::Limits;
 pub(crate) use caps::{Caps, Pacer};
 
 use std::collections::VecDeque;
-use std::panic::RefUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -94,40 +93,6 @@ pub struct Config {
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[serde_as(as = "OneOrMany<_>")]
 	pub public_publish: Vec<Prefix>,
-
-	/// How a session the decider forbade with a recognized refusal detail closes. Set it
-	/// in code; without it, or for a detail it maps to `None`, the session closes
-	/// [`Unauthorized`](moq_net::SessionError::Unauthorized).
-	#[usage(skip)]
-	#[serde(skip)]
-	pub codes: Option<Codes>,
-}
-
-/// Maps the [`detail`](moq_auth::Refusal::detail) of a
-/// [`Forbidden`](moq_auth::refusal::Reason::Forbidden) refusal to the application code
-/// ([`moq_net::SessionError::App`]) a session closes with, at admission or on a re-check.
-///
-/// It sets only the code a client sees: HTTP refusals, and how the relay counts
-/// refusals, never depend on the detail. The relay already closes with codes 400 to 599
-/// for HTTP statuses (502 when the auth server is unreachable), so map outside that range.
-#[derive(Clone)]
-pub struct Codes(Arc<CodeFn>);
-
-type CodeFn = dyn Fn(&moq_auth::refusal::Detail) -> Option<u16> + Send + Sync + RefUnwindSafe;
-
-impl Codes {
-	/// Map each detail through `code`, which answers `None` for one it does not recognize.
-	pub fn new(
-		code: impl Fn(&moq_auth::refusal::Detail) -> Option<u16> + Send + Sync + RefUnwindSafe + 'static,
-	) -> Self {
-		Self(Arc::new(code))
-	}
-}
-
-impl std::fmt::Debug for Codes {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("Codes(..)")
-	}
 }
 
 impl std::fmt::Debug for Config {
@@ -140,7 +105,6 @@ impl std::fmt::Debug for Config {
 			.field("public", &self.public)
 			.field("public_subscribe", &self.public_subscribe)
 			.field("public_publish", &self.public_publish)
-			.field("codes", &self.codes)
 			.finish_non_exhaustive()
 	}
 }
@@ -208,11 +172,7 @@ impl Config {
 			)),
 			(None, None) => unreachable!("validated above"),
 		};
-		let auth = Auth::new(node, decider);
-		Ok(match self.codes.clone() {
-			Some(codes) => auth.with_codes(codes),
-			None => auth,
-		})
+		Ok(Auth::new(node, decider))
 	}
 }
 
@@ -298,28 +258,20 @@ impl From<Error> for http::StatusCode {
 }
 
 /// The code a refused session closes with, or a refused in-band token is answered with.
-/// Without [`Codes`]; [`Auth::session_error`] applies the mapping an `Auth` holds.
 impl From<&Error> for moq_net::SessionError {
 	fn from(err: &Error) -> Self {
-		session_error(err, None)
+		session_error(err)
 	}
 }
 
-/// The code a session refused with `err` closes with: the one `codes` maps a forbidding
-/// refusal's detail to, if any.
-fn session_error(err: &Error, codes: Option<&Codes>) -> moq_net::SessionError {
+fn session_error(err: &Error) -> moq_net::SessionError {
 	use moq_auth::refusal::Reason;
 	use moq_net::SessionError;
 	match err {
 		Error::Refused(refusal) => match refusal.reason {
 			Reason::Expired => SessionError::Expired,
 			Reason::Malformed => SessionError::MalformedAuthToken,
-			Reason::Forbidden => refusal
-				.detail
-				.as_ref()
-				.zip(codes)
-				.and_then(|(detail, codes)| (codes.0)(detail))
-				.map_or(SessionError::Unauthorized, SessionError::App),
+			Reason::Forbidden => SessionError::Unauthorized,
 			_ => SessionError::Unauthorized,
 		},
 		Error::Forbidden(_) | Error::Unenforced { .. } => SessionError::Unauthorized,
@@ -611,7 +563,7 @@ impl Lease {
 				self.watch = Watch::Drained;
 				Ended::Drain
 			}
-			reason => Ended::Close(Verdict::of(self.source.as_ref(), reason, &self.consumer)),
+			reason => Ended::Close(Verdict::of(reason, &self.consumer)),
 		}
 	}
 
@@ -717,9 +669,7 @@ impl Lease {
 	pub(crate) fn conclude(mut self, verdict: Verdict, bytes: Bytes) -> lease::Reason {
 		use futures::FutureExt;
 
-		let Verdict {
-			mut reason, mut detail, ..
-		} = verdict;
+		let Verdict { mut reason, mut detail } = verdict;
 		// A gateway has one credential, so its revocation caused the transfer to
 		// end. A refreshed session instead reports the result of its whole union,
 		// which may have ended before the supervisor saw it: its first credential
@@ -773,51 +723,41 @@ impl Ended {
 	}
 }
 
-/// Why a credential, or the session's last one, ended: the lease's reason, the detail
-/// of the refusal that forbade it, and the application code [`Codes`] maps that to.
+/// Why a credential, or the session's last one, ended, including the detail
+/// of the refusal that forbade it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Verdict {
 	pub(crate) reason: lease::Reason,
 	detail: Option<moq_auth::refusal::Detail>,
-	code: Option<u16>,
 }
 
 impl From<lease::Reason> for Verdict {
 	fn from(reason: lease::Reason) -> Self {
-		Self {
-			reason,
-			detail: None,
-			code: None,
-		}
+		Self { reason, detail: None }
 	}
 }
 
 impl Verdict {
 	/// The verdict of `consumer`, a credential's lease that ended with `reason`.
-	fn of(source: Option<&Source>, reason: lease::Reason, consumer: &lease::Consumer) -> Self {
+	fn of(reason: lease::Reason, consumer: &lease::Consumer) -> Self {
 		let detail = match reason {
 			lease::Reason::Forbidden => consumer.detail(),
 			_ => None,
 		};
-		let code = detail
-			.as_ref()
-			.zip(source)
-			.and_then(|(detail, source)| source.auth.app(detail));
-		Self { reason, detail, code }
+		Self { reason, detail }
 	}
 
 	/// The code an in-band credential that ended this way is revoked or answered with.
 	pub(crate) fn code(&self) -> moq_net::SessionError {
-		match (self.code, &self.reason) {
-			(Some(code), _) => moq_net::SessionError::App(code),
-			(None, lease::Reason::Expired) => moq_net::SessionError::Expired,
-			(None, _) => moq_net::SessionError::Unauthorized,
+		match self.reason {
+			lease::Reason::Expired => moq_net::SessionError::Expired,
+			_ => moq_net::SessionError::Unauthorized,
 		}
 	}
 
 	/// The failure the session closes with; see [`error`].
 	pub(crate) fn error(&self) -> moq_net::Error {
-		error(&self.reason, self.code)
+		error(&self.reason)
 	}
 
 	/// End `consumer` with `reason`, reporting `detail` on a forbidden end.
@@ -844,15 +784,11 @@ fn join(prefixes: &Prefixes) -> String {
 		.join(",")
 }
 
-/// The session failure a lease end exposes to a client, which is also how the session's
-/// stats count it: `expired` for an expired grant, a clean close for a shutdown or a
-/// reconnect, `code` when its refusal detail mapped to one, and `application` for any
-/// other reason.
-pub(crate) fn error(reason: &lease::Reason, code: Option<u16>) -> moq_net::Error {
-	match (reason, code) {
-		(_, Some(code)) => moq_net::Error::Session(moq_net::SessionError::App(code)),
-		(lease::Reason::Expired, None) => moq_net::Error::Expired,
-		(lease::Reason::Shutdown | lease::Reason::Reconnect, None) => moq_net::Error::GoingAway,
+/// Expiry and graceful shutdown have distinct session errors. Other lease ends deny access.
+pub(crate) fn error(reason: &lease::Reason) -> moq_net::Error {
+	match reason {
+		lease::Reason::Expired => moq_net::Error::Expired,
+		lease::Reason::Shutdown | lease::Reason::Reconnect => moq_net::Error::GoingAway,
 		_ => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 	}
 }
@@ -959,7 +895,6 @@ pub struct Auth {
 	node: Arc<str>,
 	/// Whether the decider can verify a token presented in band; public rules cannot.
 	in_band: bool,
-	codes: Option<Codes>,
 	/// How many in-band tokens one session may have the decider verifying at once.
 	#[cfg(test)]
 	verifications: usize,
@@ -988,7 +923,6 @@ impl Auth {
 			in_band: !matches!(decider, Decider::Public(_)),
 			decider,
 			node: Arc::from(node.into()),
-			codes: None,
 			#[cfg(test)]
 			verifications: VERIFICATIONS,
 		}
@@ -1007,26 +941,6 @@ impl Auth {
 		return self.verifications;
 		#[cfg(not(test))]
 		VERIFICATIONS
-	}
-
-	/// Close a session forbidden with a refusal detail under the code `codes` maps it to,
-	/// for an embedder that builds its `Auth` itself; [`Config::codes`] sets it otherwise.
-	pub fn with_codes(mut self, codes: Codes) -> Self {
-		self.codes = Some(codes);
-		self
-	}
-
-	/// The application code a forbidding refusal's `detail` maps to, if any.
-	fn app(&self, detail: &moq_auth::refusal::Detail) -> Option<u16> {
-		(self.codes.as_ref()?.0)(detail)
-	}
-
-	/// The code a session [`admit`](Self::admit) refused with `err` closes with, or a
-	/// refused in-band token is answered with: as
-	/// [`SessionError::from`](moq_net::SessionError::from), except a forbidding refusal's
-	/// detail that this `Auth`'s [`Codes`] maps. An accept loop of its own rejects with this.
-	pub fn session_error(&self, err: &Error) -> moq_net::SessionError {
-		session_error(err, self.codes.as_ref())
 	}
 
 	/// An `Auth` that refuses every session a server or a public grant would have
@@ -1075,7 +989,27 @@ impl Auth {
 	pub(crate) async fn admit_http(&self, request: Request, headers: &http::HeaderMap) -> Result<Lease, Error> {
 		let mut auth = self.clone();
 		if let Decider::Server(client) = &mut auth.decider {
-			client.set_trace_context(headers);
+			let mut parents = headers.get_all("traceparent").iter();
+			let parent = parents.next().and_then(|value| value.to_str().ok());
+			let parent = parent.filter(|_| parents.next().is_none());
+			let mut state = String::new();
+			for value in headers.get_all("tracestate").iter() {
+				let Ok(value) = value.to_str() else {
+					state.clear();
+					break;
+				};
+				let separator = usize::from(!state.is_empty());
+				if state.len() + separator + value.len() > 512 {
+					state.clear();
+					break;
+				}
+				if separator != 0 {
+					state.push(',');
+				}
+				state.push_str(value);
+			}
+			let state = (!state.is_empty()).then_some(state.as_str());
+			client.set_trace_context(parent.and_then(|parent| moq_auth::TraceContext::new(parent, state)));
 		}
 		auth.admit(request).await
 	}
@@ -1578,40 +1512,6 @@ mod tests {
 		admission.refuse(Error::Refused(Default::default()));
 		assert!(matches!(waiting.await, Err(Error::Refused(_))));
 		assert!(admissions.next().await.is_none());
-	}
-
-	/// An accept loop of its own rejects with the mapped code, as the relay's does; an
-	/// unmapped detail, another reason, or no mapping keeps the plain code.
-	#[test]
-	fn session_error_maps_only_a_recognized_forbidding_detail() {
-		use moq_auth::refusal::Reason;
-		use moq_net::SessionError;
-		let refused = |reason, detail: Option<&str>| {
-			let mut refusal = moq_auth::Refusal::default();
-			refusal.reason = reason;
-			refusal.detail = detail.map(|detail| detail.parse().unwrap());
-			Error::Refused(refusal)
-		};
-		let auth =
-			Auth::refuse("test").with_codes(Codes::new(|detail| (detail.as_str() == "plan-limit").then_some(4031)));
-		for (err, mapped) in [
-			(refused(Reason::Forbidden, Some("plan-limit")), SessionError::App(4031)),
-			(refused(Reason::Forbidden, Some("other")), SessionError::Unauthorized),
-			(refused(Reason::Forbidden, None), SessionError::Unauthorized),
-			(refused(Reason::Expired, Some("plan-limit")), SessionError::Expired),
-			(Error::Unavailable("down".into()), SessionError::App(502)),
-		] {
-			assert_eq!(auth.session_error(&err), mapped, "{err:?}");
-			assert_eq!(
-				Auth::refuse("test").session_error(&err),
-				SessionError::from(&err),
-				"{err:?}"
-			);
-		}
-		assert_eq!(
-			SessionError::from(&refused(Reason::Forbidden, Some("plan-limit"))),
-			SessionError::Unauthorized
-		);
 	}
 
 	fn prefixes(texts: &[&str]) -> moq_auth::Prefixes {

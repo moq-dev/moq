@@ -11,70 +11,6 @@ fn observation(transport: Option<moq_tokio::Transport>) -> moq_tokio::connection
 	}
 }
 
-#[kio::test]
-async fn only_the_live_leg_changes_the_observed_address() {
-	use futures::FutureExt;
-
-	let nodes = Nodes::default();
-	let peer = key("https://peer.example");
-	let dial = nodes.dial(&peer);
-	let mut peers = nodes.observer();
-	let before = nodes.outbound_links();
-	let mut changed = std::pin::pin!(nodes.outbound_links_changed(&before));
-	let mut observation = observation(Some(moq_tokio::Transport::Quic));
-	observation.observed_address = Some("192.0.2.1:443".parse().unwrap());
-	dial.observe(2, &observation);
-	assert!(futures::poll!(changed.as_mut()).is_pending());
-	assert_eq!(peers.snapshot().peers[0].connections.len(), 1);
-	dial.serving(2, &observation);
-	let Poll::Ready(links) = futures::poll!(changed.as_mut()) else {
-		panic!("no serving report")
-	};
-	assert_eq!(links[0].observed_address, observation.observed_address);
-	assert!(peers.changed().now_or_never().is_none());
-	dial.observe(1, &observation);
-	assert_eq!(peers.changed().await.unwrap().peers[0].connections.len(), 2);
-	dial.serving_drained(2);
-	assert_eq!(nodes.outbound_links_changed(&links).await, before);
-	let remaining = peers.changed().await.unwrap();
-	assert_eq!(remaining.peers[0].connections.len(), 1);
-	assert_eq!(remaining.peers[0].connections[0].id, 1);
-	let replacement = nodes.dial(&peer);
-	dial.serving(2, &observation);
-	assert_eq!(nodes.outbound_links(), before);
-	replacement.serving(3, &observation);
-	drop(dial);
-	assert_eq!(nodes.outbound_links(), links);
-	assert_eq!(peers.changed().await.unwrap().peers[0].connections.len(), 1);
-	nodes.close();
-	assert!(nodes.outbound_links_changed(&links).await.is_empty());
-	assert!(nodes.outbound_links_changed(&[]).now_or_never().is_none());
-	assert!(peers.changed().await.is_none());
-}
-
-#[test]
-fn configured_peers_list_before_they_connect_without_credentials() {
-	let nodes = Nodes::default();
-	let _dial = nodes.dial(&key("https://user:secret@peer.example//relay/?jwt=private#fragment"));
-	let links = nodes.outbound_links();
-	assert_eq!(links.len(), 1);
-	assert_eq!(links[0].node, "https://peer.example/relay");
-	assert_eq!(links[0].observed_address, None);
-
-	assert_eq!(
-		serde_json::to_value(nodes.observer().snapshot()).unwrap(),
-		serde_json::json!({
-			"nodes": [{
-				"node": "https://peer.example/relay",
-				"connections": [],
-				"last_connected_seconds_ago": null,
-				"reconnects": 0,
-				"last_disconnected_seconds_ago": null,
-			}]
-		}),
-	);
-}
-
 fn history(nodes: &Nodes) -> (usize, u64, Option<kio::clock::Instant>) {
 	let snapshot = nodes.observer().snapshot();
 	let peer = &snapshot.peers[0];
@@ -146,6 +82,30 @@ async fn terminal_leg_bookkeeping_does_not_repeat_a_snapshot() {
 	assert!(peers.changed().await.is_some());
 	dial.observe(1, &moq_tokio::connection::Observation::closed());
 	assert!(peers.changed().now_or_never().is_none());
+}
+
+#[kio::test]
+async fn an_observed_address_update_wakes_peers() {
+	use futures::FutureExt;
+
+	let nodes = Nodes::default();
+	let dial = nodes.dial(&key("https://peer.example/"));
+	let mut peers = nodes.observer();
+	assert!(peers.changed().await.is_some());
+
+	let mut connected = observation(Some(moq_tokio::Transport::Quic));
+	connected.observed_address = Some("127.0.0.1:443".parse().unwrap());
+	dial.serving(1, &connected);
+	assert!(peers.changed().await.is_some());
+	assert_eq!(peers.snapshot().peers[0].observed_address, connected.observed_address);
+	assert!(peers.changed().now_or_never().is_none());
+
+	connected.observed_address = Some("127.0.0.2:443".parse().unwrap());
+	dial.serving(1, &connected);
+	assert_eq!(
+		peers.changed().await.unwrap().peers[0].observed_address,
+		connected.observed_address
+	);
 }
 
 #[kio::test]

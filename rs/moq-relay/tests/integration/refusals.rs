@@ -165,7 +165,7 @@ async fn membership_outcome_keeps_the_proof_private() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
 	let relay = start(config).await;
 	let broadcast = relay
@@ -242,7 +242,7 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec!["anon".parse().unwrap()];
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.depth = 1;
 	config.stats.node = Some("test".into());
 	// Totals publish on this interval, which each wait below would otherwise sit out.
@@ -311,7 +311,7 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
 	// Totals publish on this interval, which each wait below would otherwise sit out.
 	config.stats.interval = Some(Duration::from_millis(50).into());
@@ -377,7 +377,7 @@ async fn explicit_auth_server_refusal_counts_once() {
 	let dir = tempfile::tempdir().unwrap();
 	let mut config = config(dir.path(), false);
 	config.auth.url = Some(url.parse().unwrap());
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	let relay = start(config).await;
 	assert_refused(format!("https://{}/room", relay.quic).parse().unwrap(), false).await;
 	assert_eq!(relay.refused("refused").await, 1);
@@ -411,7 +411,7 @@ async fn expired_verified_tokens_count_under_the_token_root_and_auth_tier() {
 		let dir = tempfile::tempdir().unwrap();
 		let mut config = config(dir.path(), false);
 		config.auth.url = Some(auth_url.parse().unwrap());
-		config.stats.enabled = true;
+		config.stats.mode = Some(moq_relay::stats::Mode::Full);
 		let relay = start(config).await;
 		assert_refused(
 			format!("https://{}/attacker/path?jwt={token}", relay.quic)

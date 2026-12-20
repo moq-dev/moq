@@ -102,7 +102,7 @@ mod tests {
 		assert!(!off.relay.stats().registry().is_enabled());
 
 		let mut config = test_config();
-		config.stats.enabled = true;
+		config.stats.mode = Some(crate::stats::Mode::Full);
 		let on = TestRelay::start(config).await.expect("load stats relay");
 		assert!(on.relay.stats().registry().is_enabled());
 	}

@@ -332,36 +332,6 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// keeps a session through the outages QUIC's 10s survives.
 pub const DEFAULT_QMUX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Which directions to advertise for QUIC address discovery.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, usage_rs::ValueEnum, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-#[non_exhaustive]
-pub enum AddressDiscovery {
-	/// Send observations as a server and receive them as a client.
-	#[default]
-	Auto,
-	/// Omit the extension, for example behind a source NAT that hides peer addresses.
-	Off,
-	/// Report the peer's address after validation.
-	Send,
-	/// Request reports of our address.
-	Receive,
-	/// Send and request reports.
-	Both,
-}
-
-impl From<AddressDiscovery> for kuic::transport::AddressDiscovery {
-	fn from(mode: AddressDiscovery) -> Self {
-		match mode {
-			AddressDiscovery::Auto => Self::Auto,
-			AddressDiscovery::Off => Self::Off,
-			AddressDiscovery::Send => Self::Send,
-			AddressDiscovery::Receive => Self::Receive,
-			AddressDiscovery::Both => Self::Both,
-		}
-	}
-}
-
 /// The `--quic-*` transport section, applied to dialed and accepted connections alike.
 #[derive(Clone, Debug, Default, usage_rs::Args, serde::Serialize, serde::Deserialize)]
 #[usage(unknown_flags = "error", args_override_self = false)]
@@ -452,17 +422,6 @@ pub struct Config {
 		require_equals = true,
 	)]
 	pub mtu_discovery: Option<bool>,
-
-	/// Address discovery defaults to sending on accepts and receiving on dials.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	#[usage(
-		name = "quic-address-discovery",
-		long = "quic-address-discovery",
-		env = "MOQ_QUIC_ADDRESS_DISCOVERY",
-		value_enum,
-		setting = "quic.address_discovery"
-	)]
-	pub address_discovery: Option<AddressDiscovery>,
 
 	/// Congestion control algorithm: `kbr` (BBR v3 with an RTT step-down, the default), `bbr`,
 	/// `cubic`, or `unlimited`.
@@ -867,7 +826,6 @@ impl Config {
 			qmux_idle_timeout: self.idle_timeout.map_or(Some(DEFAULT_QMUX_IDLE_TIMEOUT), Into::into),
 			ping_interval,
 			mtu_discovery: self.mtu_discovery.unwrap_or(true),
-			address_discovery: self.address_discovery.unwrap_or_default(),
 			congestion_control: self.congestion_control.clone().unwrap_or_default(),
 			receive_window: self.receive_window.unwrap_or(DEFAULT_RECEIVE_WINDOW),
 			stream_receive_window: self.stream_receive_window.unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
@@ -913,8 +871,6 @@ pub struct Resolved {
 	pub ping_interval: Option<Duration>,
 	/// Whether to run path MTU discovery.
 	pub mtu_discovery: bool,
-	/// Address discovery applied to both roles.
-	pub address_discovery: AddressDiscovery,
 	/// Congestion control algorithm, defaulting to [`CongestionControl::Kbr`].
 	pub congestion_control: CongestionControl,
 	/// Connection-wide receive window in bytes, defaulting to [`DEFAULT_RECEIVE_WINDOW`].
@@ -1027,31 +983,6 @@ mod tests {
 		assert_eq!(interval(10, Some(Duration::from_secs(5))), Duration::from_secs(5));
 		assert_eq!(interval(10, Some(Duration::from_secs(20))), Duration::from_secs(3));
 		assert_eq!(interval(0, Some(Duration::from_secs(20))), Duration::from_secs(20));
-	}
-
-	#[test]
-	fn canonical_flags_parse() {
-		let quic = parse(&[
-			"--quic-max-streams",
-			"5000",
-			"--quic-gso=false",
-			"--quic-address-discovery",
-			"off",
-			"--quic-congestion-control",
-			"cubic",
-			"--quic-qlog",
-			"/tmp/qlog",
-			"--quic-keylog",
-			"/tmp/keys.log",
-		]);
-		assert_eq!(quic.max_streams, Some(5000));
-		assert_eq!(quic.gso, Some(false));
-		assert_eq!(quic.address_discovery, Some(AddressDiscovery::Off));
-		let both: Config = toml::from_str("address_discovery = \"both\"").unwrap();
-		assert_eq!(both.address_discovery, Some(AddressDiscovery::Both));
-		assert_eq!(quic.congestion_control, Some(CongestionControl::Cubic));
-		assert_eq!(quic.qlog.as_deref(), Some(std::path::Path::new("/tmp/qlog")));
-		assert_eq!(quic.keylog.as_deref(), Some(std::path::Path::new("/tmp/keys.log")));
 	}
 
 	/// Each algorithm is spelled the same on the CLI, in TOML, and through `FromStr`,

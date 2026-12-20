@@ -1,7 +1,7 @@
 //! W3C Trace Context is untrusted transport metadata. Keep it outside the
 //! authorization request, including for revalidation and end reports.
 
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::HeaderValue;
 
 #[cfg(test)]
 mod test;
@@ -12,18 +12,29 @@ pub(super) struct Trace {
 	pub state: Option<HeaderValue>,
 }
 
-impl Trace {
-	pub fn extract(headers: &HeaderMap) -> Option<Self> {
-		let mut parents = headers.get_all("traceparent").iter();
-		let parent = parents.next()?;
-		if parents.next().is_some() || parent.len() > 512 || !valid_parent(parent.to_str().ok()?) {
-			return None;
-		}
-		Some(Self {
-			// Don't retain the entire inbound HTTP buffer for a streaming read.
-			parent: HeaderValue::from_bytes(parent.as_bytes()).ok()?,
-			state: state(headers),
+/// W3C trace context propagated to authorization requests.
+#[derive(Clone, Debug)]
+pub struct TraceContext {
+	parent: String,
+	state: Option<String>,
+}
+
+impl TraceContext {
+	/// Validate and retain a trace context. Invalid or oversized values are rejected.
+	pub fn new(parent: &str, state: Option<&str>) -> Option<Self> {
+		(parent.len() <= 512 && valid_parent(parent)).then(|| Self {
+			parent: parent.to_owned(),
+			state: state.and_then(valid_state),
 		})
+	}
+}
+
+impl Trace {
+	pub(super) fn from_context(context: TraceContext) -> Self {
+		Self {
+			parent: HeaderValue::from_str(&context.parent).expect("validated traceparent"),
+			state: context.state.and_then(|state| HeaderValue::from_str(&state).ok()),
+		}
 	}
 }
 
@@ -51,22 +62,12 @@ fn valid_parent(parent: &str) -> bool {
 		})
 }
 
-fn state(headers: &HeaderMap) -> Option<HeaderValue> {
-	// Combine field lines in order. Bound the bytes carried for the lifetime of
-	// the read to the W3C recommended propagation budget, including separators.
-	let mut combined = String::new();
-	for (i, line) in headers.get_all("tracestate").iter().enumerate() {
-		if i > 0 {
-			combined.push(',');
-		}
-		if combined.len() + line.len() > 512 {
-			return None;
-		}
-		combined.push_str(line.to_str().ok()?);
+fn valid_state(value: &str) -> Option<String> {
+	if value.len() > 512 {
+		return None;
 	}
-
 	let mut keys = Vec::new();
-	for (i, member) in combined.split(',').enumerate() {
+	for (i, member) in value.split(',').enumerate() {
 		if i >= 32 {
 			return None;
 		}
@@ -74,21 +75,18 @@ fn state(headers: &HeaderMap) -> Option<HeaderValue> {
 		if member.is_empty() {
 			continue;
 		}
-		let (key, value) = member.split_once('=')?;
+		let (key, item) = member.split_once('=')?;
 		if !valid_key(key)
 			|| keys.contains(&key)
-			|| value.is_empty()
-			|| value.len() > 256
-			|| !value.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'=')
+			|| item.is_empty()
+			|| item.len() > 256
+			|| !item.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'=')
 		{
 			return None;
 		}
 		keys.push(key);
 	}
-	if keys.is_empty() {
-		return None;
-	}
-	combined.parse().ok()
+	(!keys.is_empty()).then(|| value.to_owned())
 }
 
 fn valid_key(key: &str) -> bool {

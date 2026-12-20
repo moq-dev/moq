@@ -61,6 +61,7 @@ pub struct Config {
 	pub mode: Option<Mode>,
 
 	/// Enable full publishing. Conflicts with explicit off or aggregate mode.
+	#[deprecated(note = "use stats.mode = Mode::Full instead")]
 	#[usage(
 		long = "stats-enabled",
 		env = "MOQ_STATS_ENABLED",
@@ -134,6 +135,10 @@ pub struct Config {
 	pub roots: bool,
 }
 
+#[expect(
+	deprecated,
+	reason = "the legacy stats.enabled field remains as a compatibility input"
+)]
 impl Default for Config {
 	fn default() -> Self {
 		Self {
@@ -150,6 +155,10 @@ impl Default for Config {
 	}
 }
 
+#[expect(
+	deprecated,
+	reason = "the legacy stats.enabled field remains as a compatibility input"
+)]
 impl Config {
 	fn mode(&self) -> Mode {
 		self.mode.unwrap_or(if self.enabled { Mode::Full } else { Mode::Off })

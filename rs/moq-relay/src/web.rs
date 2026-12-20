@@ -1248,8 +1248,7 @@ impl ServeGroup {
 			},
 			why = lease.ended() => {
 				tracing::info!(%why, "lease ended, closing fetch");
-				// HTTP refusals never carry a refusal detail's code.
-				Err(crate::auth::error(&why, None))
+				Err(crate::auth::error(&why))
 			}
 		}
 	}

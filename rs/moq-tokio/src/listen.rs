@@ -539,6 +539,10 @@ impl Config {
 				"tls.resolver needs a TLS listener (--listen or --listen-tcp-tls)",
 			),
 			(
+				!tcp_tls && self.tls.reload.is_some(),
+				"tls.reload needs a TLS listener (--listen or --listen-tcp-tls)",
+			),
+			(
 				self.preferred_v4.is_some(),
 				"--listen-preferred-v4 needs a QUIC listener (--listen)",
 			),
@@ -932,11 +936,14 @@ peers = "peers.toml"
 			..Default::default()
 		};
 		type Set = fn(&mut Config);
-		let cases: [(&str, Set); 9] = [
+		let cases: [(&str, Set); 10] = [
 			("tls.provider", |c| c.tls.provider = Some(crate::crypto::provider())),
 			("--listen-tls-cert", |c| c.tls.cert = vec!["cert.pem".into()]),
 			("--listen-tls-key", |c| c.tls.key = vec!["key.pem".into()]),
 			("--listen-tls-generate", |c| c.tls.generate = vec!["localhost".into()]),
+			("tls.reload", |c| {
+				c.tls.reload = Some(crate::tls::ReloadTrigger::default())
+			}),
 			("tls.resolver", |c| {
 				#[derive(Debug)]
 				struct NoCert;

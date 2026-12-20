@@ -416,7 +416,6 @@ impl Config {
 /// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
 	cluster_shutdown: Option<crate::shutdown::Observer>,
-	auth_codes: Option<crate::auth::Codes>,
 	stats_registry: moq_net::stats::Config,
 	listen_provider: Option<moq_tokio::crypto::Provider>,
 	connect_provider: Option<moq_tokio::crypto::Provider>,
@@ -424,6 +423,8 @@ struct Programmatic {
 	cluster_provider: Option<moq_tokio::crypto::Provider>,
 	identity: Option<moq_tokio::tls::Identity>,
 	connect_identity: Option<moq_tokio::tls::Identity>,
+	listen_reload: Option<moq_tokio::tls::ReloadTrigger>,
+	connect_reload: Option<moq_tokio::tls::ReloadTrigger>,
 	any_client_cert: bool,
 	require: bool,
 	resolver: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
@@ -444,7 +445,6 @@ impl Programmatic {
 		let tls = &config.listen.tls;
 		Self {
 			cluster_shutdown: config.cluster_shutdown.clone(),
-			auth_codes: config.auth.codes.clone(),
 			stats_registry: config.stats.registry.clone(),
 			listen_provider: config.listen.tls.provider.clone(),
 			connect_provider: config.connect.tls.provider.clone(),
@@ -452,6 +452,8 @@ impl Programmatic {
 			cluster_provider: config.cluster.listen.provider.clone(),
 			identity: tls.identity.clone(),
 			connect_identity: config.connect.tls.identity.clone(),
+			listen_reload: tls.reload.clone(),
+			connect_reload: config.connect.tls.reload.clone(),
 			any_client_cert: tls.any_client_cert,
 			require: tls.require,
 			resolver: tls.resolver.clone(),
@@ -472,7 +474,6 @@ impl Programmatic {
 
 	fn restore(self, config: &mut Config) {
 		config.cluster_shutdown = self.cluster_shutdown;
-		config.auth.codes = self.auth_codes;
 		config.stats.registry = self.stats_registry;
 		config.listen.tls.provider = self.listen_provider;
 		config.connect.tls.provider = self.connect_provider;
@@ -486,6 +487,8 @@ impl Programmatic {
 		config.web.https.resolver = self.https_resolver;
 		config.web.https.acme_tls_alpn01 = self.acme_tls_alpn01;
 		config.connect.tls.identity = self.connect_identity;
+		config.listen.tls.reload = self.listen_reload;
+		config.connect.tls.reload = self.connect_reload;
 		config.listen.implementation = self.listen_implementation;
 		config.connect.implementation = self.connect_implementation;
 		config.connect.backoff.healthy = self.healthy;
@@ -712,6 +715,7 @@ impl std::ops::Deref for Resolved {
 }
 
 #[cfg(test)]
+#[expect(deprecated, reason = "tests cover the legacy stats.enabled compatibility input")]
 mod tests {
 	use super::*;
 
@@ -1732,6 +1736,7 @@ max_streams = 64
 		}
 		let (parsed, cli) = Cli::parse_from_with_settings(&[] as &[&std::ffi::OsStr]).unwrap();
 		let identity = moq_tokio::tls::Identity::generate(["localhost"]).unwrap();
+		let reload = moq_tokio::tls::ReloadTrigger::default();
 		let resolver: Arc<dyn rustls::server::ResolvesServerCert> =
 			Arc::new(rustls::server::ResolvesServerCertUsingSni::new());
 		let mut config = parsed.config;
@@ -1743,14 +1748,15 @@ max_streams = 64
 		config.web.https.provider = Some(https);
 		config.cluster.listen.provider = Some(cluster);
 		config.listen.tls.identity = Some(identity.clone());
+		config.listen.tls.reload = Some(reload.clone());
 		let outbound = moq_tokio::tls::Identity::generate(["peer.test"]).unwrap();
 		config.connect.tls.identity = Some(outbound.clone());
+		config.connect.tls.reload = Some(reload.clone());
 		config.listen.tls.any_client_cert = true;
 		config.listen.tls.require = true;
 		config.listen.tls.resolver = Some(resolver.clone());
 		config.web.https.resolver = Some(resolver.clone());
 		config.web.https.acme_tls_alpn01 = true;
-		config.auth.codes = Some(crate::auth::Codes::new(|_| Some(4031)));
 
 		let file = toml::from_str::<toml::Value>("[cluster]\nmax_hops = 7\n").unwrap();
 		let source = moq_tokio::cli::FileSource {
@@ -1761,14 +1767,7 @@ max_streams = 64
 			.merge_into(&cli, &usage_rs::config::EnvLayer::from_process(), Some(source))
 			.unwrap();
 		assert_eq!(config.cluster.max_hops, Some(7), "the file was merged");
-		let mut forbidden = moq_auth::Refusal::default();
-		forbidden.reason = moq_auth::refusal::Reason::Forbidden;
-		forbidden.detail = Some("plan-limit".parse().unwrap());
-		let auth = crate::auth::Auth::refuse("test").with_codes(config.auth.codes.clone().expect("codes kept"));
-		assert_eq!(
-			auth.session_error(&crate::auth::Error::Refused(forbidden)),
-			moq_net::SessionError::App(4031)
-		);
+
 		let kept = [
 			config.listen.tls.provider.as_ref(),
 			config.connect.tls.provider.as_ref(),
@@ -1789,6 +1788,8 @@ max_streams = 64
 		let https = config.web.https.resolver.as_ref();
 		assert!(https.is_some_and(|kept| Arc::ptr_eq(kept, &resolver)));
 		assert!(config.web.https.acme_tls_alpn01);
+		assert!(config.listen.tls.reload.is_some());
+		assert!(config.connect.tls.reload.is_some());
 		let connect = config.connect.tls.identity.as_ref();
 		assert_eq!(
 			connect.map(|identity| identity.fingerprint()),

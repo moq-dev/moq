@@ -179,6 +179,8 @@ pub struct PeerState {
 	/// `last_connected`.
 	#[serde(rename = "last_disconnected_seconds_ago", serialize_with = "seconds_ago")]
 	pub last_disconnected: Option<kio::clock::Instant>,
+	/// The address observed during the latest successful handshake, if known.
+	pub observed_address: Option<std::net::SocketAddr>,
 }
 
 fn seconds_ago<S: serde::Serializer>(at: &Option<kio::clock::Instant>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -198,13 +200,6 @@ pub struct PeerConnection {
 }
 
 impl State {
-	fn outbound_links(&self) -> impl Iterator<Item = crate::cluster::OutboundLink> {
-		self.peers.iter().map(|(key, peer)| crate::cluster::OutboundLink {
-			node: key.to_string(),
-			observed_address: peer.observed_address,
-		})
-	}
-
 	fn snapshot(&self) -> PeerSnapshot {
 		let peers = self.peers.iter().map(|(peer, entry)| entry.snapshot(peer)).collect();
 		PeerSnapshot { peers }
@@ -228,6 +223,7 @@ impl Peer {
 			last_connected: self.last_connected,
 			reconnects: self.reconnects,
 			last_disconnected: self.last_disconnected,
+			observed_address: self.observed_address,
 		}
 	}
 }
@@ -253,8 +249,12 @@ impl Nodes {
 		};
 		if let Ok(mut state) = self.state.write() {
 			if let Some(entry) = state.peers.get_mut(peer) {
+				let address_changed = entry.observed_address.is_some();
 				entry.dial = dial.peer.clone();
 				entry.observed_address = None;
+				if address_changed {
+					state.revision += 1;
+				}
 			} else {
 				state.peers.insert(
 					peer.clone(),
@@ -271,32 +271,6 @@ impl Nodes {
 			}
 		}
 		dial
-	}
-
-	pub(crate) fn outbound_links(&self) -> Vec<crate::cluster::OutboundLink> {
-		self.state.read().outbound_links().collect()
-	}
-
-	pub(crate) async fn outbound_links_changed(
-		&self,
-		previous: &[crate::cluster::OutboundLink],
-	) -> Vec<crate::cluster::OutboundLink> {
-		kio::wait(|waiter| {
-			let changed = self.state.poll_ref(waiter, |state| {
-				let live = state
-					.peers
-					.iter()
-					.map(|(key, peer)| (key.as_str(), peer.observed_address));
-				if live.eq(previous.iter().map(|link| (link.node.as_str(), link.observed_address))) {
-					Poll::Pending
-				} else {
-					Poll::Ready(state.outbound_links().collect())
-				}
-			});
-			// A closed, already-empty set can never differ from the caller's snapshot.
-			std::task::ready!(changed).map_or(Poll::Pending, Poll::Ready)
-		})
-		.await
 	}
 
 	/// Retire a peer's history only when it leaves the dial set.
@@ -361,6 +335,7 @@ impl Dial {
 			peer.observed_address = observation.observed_address;
 		}
 		if !connectivity_changed {
+			state.revision += 1;
 			return;
 		}
 		let (was_up, connected_before) = (peer.up(), peer.last_connected.is_some());
@@ -427,12 +402,13 @@ impl Dial {
 		let Some(peer) = state.peers.get_mut(self.peer.as_ref()) else {
 			return;
 		};
-		if Arc::ptr_eq(&peer.dial, &self.peer) {
+		let before = peer.snapshot(self.peer.as_ref());
+		let serving = Arc::ptr_eq(&peer.dial, &self.peer);
+		if serving {
 			peer.observed_address = None;
 		}
-		let before = peer.snapshot(self.peer.as_ref());
 		let was_up = peer.up();
-		let address_changed = Arc::ptr_eq(&peer.dial, &self.peer) && peer.observed_address.is_some();
+		let address_changed = serving && before.observed_address.is_some();
 		peer.legs
 			.retain(|&id, leg| !Arc::ptr_eq(&leg.dial, &self.peer) || !remove(id));
 		peer.transition(&self.peer, was_up, true, None, None);

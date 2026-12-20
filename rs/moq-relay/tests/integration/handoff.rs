@@ -48,7 +48,7 @@ fn config(dir: &Path, cert: &Path, key: &Path, backend: Backend) -> Config {
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
 	config.runtime.pin = false;
 	config.auth.public = vec![moq_auth::Prefix::all()];
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.stats.node = Some("test".into());
 	config.handoff.socket = Some(dir.join("handoff.sock"));
 	config.quic = quic();

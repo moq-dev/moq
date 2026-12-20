@@ -527,6 +527,7 @@ struct EmbeddedConfig {
 
 /// A flattened relay merges its settings without resetting the embedder's flags.
 #[test]
+#[expect(deprecated, reason = "tests cover the legacy stats.enabled compatibility input")]
 fn embedded_cli_merges_only_relay_settings() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("relay.toml");

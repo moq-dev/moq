@@ -11,7 +11,6 @@
 //! wrapper over the two.
 
 #![warn(missing_docs)]
-
 pub mod auth;
 pub mod cache;
 /// Joining other relays into a cluster that shares one origin.

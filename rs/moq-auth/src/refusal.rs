@@ -59,9 +59,8 @@ pub struct Refusal {
 	/// tier that [`tier::validate`](crate::tier::validate) refuses does not parse.
 	#[serde(default, deserialize_with = "tier")]
 	pub tier: Option<String>,
-	/// The application's own name for why, which an embedding relay may map to the code
-	/// a client sees. A body's detail that [`Detail::new`] refuses reads as absent,
-	/// keeping the reason.
+	/// The application's name for the refusal. An invalid detail is ignored,
+	/// preserving the reason.
 	#[serde(default, deserialize_with = "detail")]
 	pub detail: Option<Detail>,
 }

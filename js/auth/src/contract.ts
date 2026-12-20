@@ -353,8 +353,8 @@ export const RefusalSchema = z.object({
 	/** The tier resolved by the decider, as in a grant; absent uses the default tier. */
 	tier: z.optional(TierSchema),
 	/**
-	 * The application's own name for why, which an embedding relay may map to the code a client
-	 * sees. One that {@link RefusalDetailSchema} refuses reads as absent, keeping the reason.
+	 * The application's name for the refusal. An invalid detail is ignored,
+	 * preserving the reason.
 	 */
 	detail: z.optional(z.catch(z.optional(RefusalDetailSchema), undefined)),
 });

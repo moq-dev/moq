@@ -1187,7 +1187,6 @@ async fn check_read_traces(listener: impl axum::serve::Listener<Addr: std::fmt::
 	);
 	assert_eq!(missing.unwrap().status(), StatusCode::OK);
 	assert_eq!(invalid.unwrap().status(), StatusCode::OK);
-
 	let mut events = std::collections::HashSet::new();
 	// One connect and one end per read, in any order across leases.
 	while events.len() < 8 {

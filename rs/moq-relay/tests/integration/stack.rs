@@ -14,7 +14,7 @@ async fn load_and_run(
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.web.ws = true;
-	config.stats.enabled = true;
+	config.stats.mode = Some(moq_relay::stats::Mode::Full);
 	config.auth.public = vec![moq_auth::Prefix::all()];
 	config.drain_timeout = Some((std::time::Duration::ZERO).into());
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);

@@ -525,7 +525,7 @@ impl Lifecycle {
 			.map_err(|err| {
 				// Cluster admission owns this refusal; only local/drain refusals remain here.
 				Rejection {
-					code: self.auth.session_error(&err),
+					code: moq_net::SessionError::from(&err),
 					refusal: None,
 					source: err.into(),
 				}

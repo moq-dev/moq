@@ -155,7 +155,7 @@ async fn a_moved_gateway_tier_retags_its_stats() {
 #[tokio::test(start_paused = true)]
 async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
 	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(crate::stats::Config {
-		enabled: true,
+		mode: Some(crate::stats::Mode::Full),
 		..Default::default()
 	}))
 	.unwrap();
@@ -190,7 +190,7 @@ async fn gateway_admission_refuses_once_in_the_shared_stats_registry() {
 async fn embedded_expired_refusals_keep_verified_root_and_tier() {
 	tokio::time::pause();
 	let cluster = cluster::Cluster::spawn(cluster::Options::default().with_stats(crate::stats::Config {
-		enabled: true,
+		mode: Some(crate::stats::Mode::Full),
 		..Default::default()
 	}))
 	.unwrap();

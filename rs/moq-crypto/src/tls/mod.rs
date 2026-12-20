@@ -442,6 +442,15 @@ pub struct Connect {
 	#[serde(skip)]
 	pub provider: Option<crypto::Provider>,
 
+	/// Group file reloads with other TLS configurations.
+	///
+	/// This programmatic-only field disables OS file watches, even with the `watch` feature,
+	/// and reloads file-backed material only when [`ReloadTrigger::reload`] is called.
+	/// Clones share the same reload group. It is not settable from CLI or config files.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub reload: Option<ReloadTrigger>,
+
 	/// Trust the TLS root at this path, encoded as PEM.
 	///
 	/// This value can be provided multiple times for multiple roots.
@@ -1021,13 +1030,7 @@ impl Connect {
 	/// [`host_name`](Self::host_name) is only validated here: a standalone caller must pass
 	/// it to its own connector as the server name, as MoQ's transports do.
 	pub fn build(&self) -> Result<rustls::ClientConfig> {
-		self.build_with(Source::Default)
-	}
-
-	/// Build as in [`Self::build`], reloading the client identity and custom roots
-	/// only on [`ReloadTrigger::reload`]. The resulting config owns the registrations.
-	pub fn build_manual(&self, trigger: &ReloadTrigger) -> Result<rustls::ClientConfig> {
-		self.build_with(Source::Manual(trigger))
+		self.build_with(self.reload.as_ref().map_or(Source::Default, Source::Manual))
 	}
 
 	fn build_with(&self, source: Source<'_>) -> Result<rustls::ClientConfig> {
@@ -1299,6 +1302,15 @@ pub struct Listen {
 	#[serde(skip)]
 	pub provider: Option<crypto::Provider>,
 
+	/// Group file reloads with other TLS configurations.
+	///
+	/// This programmatic-only field disables OS file watches, even with the `watch` feature,
+	/// and reloads file-backed material only when [`ReloadTrigger::reload`] is called.
+	/// Clones share the same reload group. It is not settable from CLI or config files.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub reload: Option<ReloadTrigger>,
+
 	/// Load the given certificate from disk.
 	#[usage(
 		long = "listen-tls-cert",
@@ -1455,15 +1467,9 @@ pub(crate) struct ListenDeprecated {
 impl Listen {
 	/// Load one served identity and client-auth policy, sharing reloads across listeners.
 	///
-	/// File-backed certificates reload on the file watcher's thread, so this needs no runtime.
+	/// File-backed certificates reload on the file watcher's thread unless [`Self::reload`] is set.
 	pub fn load(&self) -> Result<Serve> {
-		self.load_with(Source::Default)
-	}
-
-	/// Load as in [`Self::load`], reloading the server identity and client roots
-	/// only on [`ReloadTrigger::reload`]. [`Serve`] and its configs keep the registrations alive.
-	pub fn load_manual(&self, trigger: &ReloadTrigger) -> Result<Serve> {
-		self.load_with(Source::Manual(trigger))
+		self.load_with(self.reload.as_ref().map_or(Source::Default, Source::Manual))
 	}
 
 	fn load_with(&self, source: Source<'_>) -> Result<Serve> {
@@ -1493,6 +1499,7 @@ impl Listen {
 			|| self.require
 			|| self.identity.is_some()
 			|| self.resolver.is_some()
+			|| self.reload.is_some()
 			|| self.provider.is_some()
 	}
 

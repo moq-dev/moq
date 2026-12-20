@@ -21,7 +21,3 @@ Steps:
 - Mark PR with `!` and document the removal under `## Impact` for `MIGRATE.md`.
 
 Public API: breaking removal of `moq_relay::stats::Config::enabled`, `--stats-enabled`, `MOQ_STATS_ENABLED`, and `stats.enabled`. Wire: none.
-
-## Related
-
-- [Clean up unpublished relay, auth, tokio, and crypto APIs](/quest/0.22.0/cleanup-relay-auth-crypto-apis.md) - deprecates `stats.enabled` ahead of this `0.23` removal

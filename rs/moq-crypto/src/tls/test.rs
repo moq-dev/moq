@@ -2,6 +2,14 @@ use super::*;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::ServerName;
 
+#[test]
+fn reload_alone_configures_listen() {
+	let mut listen = Listen::default();
+	assert!(!listen.configured());
+	listen.reload = Some(ReloadTrigger::default());
+	assert!(listen.configured());
+}
+
 /// The SHA-256 digest of `data` on the process's provider.
 fn sha256(data: &[u8]) -> [u8; 32] {
 	sha(&crypto::provider()).unwrap().hash(data)
@@ -124,13 +132,14 @@ fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.unwrap();
-	let config = Listen {
+	let mut config = Listen {
 		cert: vec![cert_path.clone()],
 		key: vec![key_path.clone()],
 		..Default::default()
 	};
 	let trigger = ReloadTrigger::default();
-	let serving = config.load_manual(&trigger).unwrap();
+	config.reload = Some(trigger.clone());
+	let serving = config.load().unwrap();
 	let sibling = serving.clone();
 	let certificates = sibling.certificates();
 	let previous = certificates.fingerprints();
@@ -1278,9 +1287,10 @@ fn reloadable_roots_disable_session_resumption() {
 		.with_no_client_auth();
 	let reloadable = Connect {
 		root: vec![root_file.path().to_path_buf()],
+		reload: Some(ReloadTrigger::default()),
 		..Default::default()
 	}
-	.build_manual(&ReloadTrigger::default())
+	.build()
 	.unwrap();
 	let server = rustls::ServerConfig::builder_with_provider(provider)
 		.with_safe_default_protocol_versions()
@@ -1317,9 +1327,10 @@ fn reloadable_roots_disable_session_resumption() {
 		insecure: Some(true),
 		cert: Some(cert),
 		key: Some(key),
+		reload: Some(ReloadTrigger::default()),
 		..Default::default()
 	}
-	.build_manual(&ReloadTrigger::default())
+	.build()
 	.unwrap();
 	let identity = Arc::new(identity);
 	for _ in 0..2 {
@@ -1355,9 +1366,10 @@ fn client_certificate_reloads_for_new_handshakes() {
 		insecure: Some(true),
 		cert: Some(cert.clone()),
 		key: Some(key.clone()),
+		reload: Some(trigger.clone()),
 		..Default::default()
 	}
-	.build_manual(&trigger)
+	.build()
 	.unwrap();
 	let leaf = || config.client_auth_cert_resolver.resolve(&[], &[]).unwrap().cert[0].clone();
 	assert_eq!(leaf(), read_certs(&cert).unwrap()[0]);
@@ -1493,23 +1505,25 @@ fn manual_rotation_reaches_both_sides_of_the_next_handshake() {
 		}
 		(server, client)
 	};
-	let build = |trigger| {
+	let build = |trigger: &ReloadTrigger| {
 		let serve = Listen {
 			cert: vec![path("server.pem")],
 			key: vec![path("server.key")],
 			root: vec![path("root.pem")],
 			require: true,
+			reload: Some(trigger.clone()),
 			..Default::default()
 		}
-		.load_manual(trigger)
+		.load()
 		.unwrap();
 		let client = Connect {
 			cert: Some(path("client.pem")),
 			key: Some(path("client.key")),
 			root: vec![path("root.pem")],
+			reload: Some(trigger.clone()),
 			..Default::default()
 		}
-		.build_manual(trigger)
+		.build()
 		.unwrap();
 		(Arc::new(client), serve.config(Vec::new()).unwrap())
 	};
@@ -1558,12 +1572,16 @@ fn manual_reload_stops_with_the_last_config() {
 		root: vec![root.clone()],
 		..Default::default()
 	};
-	let client = connect.build_manual(&trigger).unwrap();
+	let mut connect = connect;
+	connect.reload = Some(trigger.clone());
+	let client = connect.build().unwrap();
 	let listen = Listen {
 		root: vec![root.clone()],
 		..pem_identity(dir.path())
 	};
-	let serve = listen.load_manual(&trigger).unwrap();
+	let mut listen = listen;
+	listen.reload = Some(trigger.clone());
+	let serve = listen.load().unwrap();
 	let server = serve.config(Vec::new()).unwrap();
 	let server_roots = serve.0.roots.clone();
 	let owner = Arc::downgrade(&serve.0);
