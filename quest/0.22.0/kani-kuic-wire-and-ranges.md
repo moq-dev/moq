@@ -11,6 +11,8 @@ Non-goals: proving `kuic` stream/loss/congestion state machines (owned by [moq-d
 Decided 2026-12-15 (maintainer, `/quest-plan` on core formal proofs):
 - ✅ Prove `kuic`'s hostile wire parsers and `range_set` implementations with Kani directly on the Rust code, running as its own Nightly matrix leg (`just rs kani kuic`) rather than adding EverParse/C FFI or leaving wire decoders to fuzzing alone (rejected: EverParse/Low\*; leaving `kuic` wire parsers out of Kani).
 
+The draft now checks the CRYPTO extent before queueing, shares allocation between stream opens and accepts, carries stream credit as a VarInt, and exercises the full token decoder with a plaintext key. The new production-storage, queue and decoder proofs still need a tractable Nightly run. Keep the original bounds and mutation coverage when splitting the proofs.
+
 Remaining work after [the first bounded proofs](https://github.com/moq-dev/moq/pull/12596):
 
 - Prove the caller-side bounds for every unchecked VarInt conversion. The stream ID and send-buffer proofs assume legal stream indices and offsets. Establish those assumptions from stream limits and flow-control credit. Track CRYPTO offsets from creation through queueing, splitting and retransmission to the conversion in `connection/mod.rs`. The debug assertion only checks executed paths.
