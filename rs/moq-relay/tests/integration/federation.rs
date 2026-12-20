@@ -33,7 +33,15 @@ const TENANT: &str = "tenant-a";
 /// Its stats count what it serves, so a test can read its subscriptions per broadcast with
 /// [`subscriptions`].
 pub(super) async fn relay(net: &Net, name: &str, connect: Vec<Peer>) -> cluster::Cluster {
-	let mut dial = moq_tokio::connect::Config::default();
+	relay_with_dial(net, name, connect, Default::default()).await
+}
+
+async fn relay_with_dial(
+	net: &Net,
+	name: &str,
+	connect: Vec<Peer>,
+	mut dial: moq_tokio::connect::Config,
+) -> cluster::Cluster {
 	dial.version = vec!["moq-lite-07".parse().unwrap()];
 	let mut options = net.options(name, &[]);
 	options.config.connect = connect;
