@@ -1410,6 +1410,47 @@ mod tests {
 		);
 	}
 
+	/// Keep both ends open despite GOAWAY. An accepted peer, like a client, must
+	/// hold the dialed link open until the deadline.
+	#[tokio::test(start_paused = true)]
+	async fn forced_drain_distinguishes_clients_and_links() {
+		let clock = manual();
+		let window = Duration::from_secs(5);
+		for (accepted, dialed, expected) in [
+			(None, false, (1, 0)),
+			(None, true, (2, 1)),
+			(Some(moq_auth::Link::Peer), true, (2, 2)),
+		] {
+			let mut grant = grant("a", 3000);
+			grant.link = accepted;
+			let (_producer, consumer) = lease::Producer::new(grant);
+			let lease = super::super::Lease::new("/room", consumer).unwrap();
+			let (client, session, lease) = connect(lease).await;
+			let (trigger, shutdown) = crate::shutdown::Observer::new(window);
+			let serving = shutdown.serve();
+			let link = dialed.then(|| shutdown.serve_link());
+			let supervising = tokio::spawn(crate::task::boxed(crate::connection::supervise(
+				session, lease, serving, None,
+			)));
+			let draining = client.draining();
+			trigger.start();
+			kio::wait(|waiter| draining.poll(waiter)).await.expect("GOAWAY");
+			let mut drain = tokio::spawn(async move {
+				if let Some(link) = link {
+					link.drain_dialed(Some(&client), None).await;
+				} else {
+					client.closed().await;
+				}
+			});
+			assert!(settles_pending(&mut drain).await);
+			clock.advance(window);
+			drain.await.unwrap();
+			supervising.await.unwrap().unwrap();
+			let summary = shutdown.drained().await;
+			assert_eq!((summary.forced, summary.forced_links), expected);
+		}
+	}
+
 	/// A reconnect drain is no shutdown's on its own, but a shutdown starting during it
 	/// waits on the session and counts it among those its deadline force-closed.
 	#[tokio::test(start_paused = true)]

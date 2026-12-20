@@ -47,6 +47,7 @@ async fn clean_drain_logs_once_across_multiple_observers() {
 
 	let expected = Drained {
 		forced: 0,
+		forced_links: 0,
 		ending: 0,
 		elapsed: Duration::from_secs(1),
 	};
@@ -90,6 +91,7 @@ async fn forced_drain_logs_once_across_multiple_observers() {
 
 	let expected = Drained {
 		forced: 1,
+		forced_links: 0,
 		ending: 0,
 		elapsed: window,
 	};
@@ -102,6 +104,7 @@ async fn forced_drain_logs_once_across_multiple_observers() {
 		1,
 		"{text}"
 	);
+	assert!(text.contains("forced_links=0"), "{text}");
 	assert_eq!(text.matches("every session gone").count(), 0, "{text}");
 }
 
