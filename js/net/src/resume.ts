@@ -3401,6 +3401,11 @@ class Reader implements ResumeSource {
 		return serving && hooks.wholeAround(serving.sub, key);
 	}
 
+	openAround(key: bigint): Getter<unknown> | undefined {
+		const serving = this.#serving();
+		return serving && hooks.openAround(serving.sub, key);
+	}
+
 	// A failed serving copy's own resolution is no placement while the front may still replace it:
 	// the reader's ranges stay as placed, pending until a copy continuing the track places them.
 	// Mirrors the Rust reader answering from its window.

@@ -2449,6 +2449,32 @@ test.each([
 	}
 });
 
+// Lite-07: a stream reset after its header but before its GROUP_END still accounts for its group, but
+// tells none of the starts inside its span: once the group finishes whole, they are skipped while the
+// track is live, and once only. Mirrors the Rust `lite07_a_reset_before_the_group_end_skips_its_span`.
+test("lite-07 a reset before the GROUP_END skips the span once the group ends", async () => {
+	const version = Version.DRAFT_07;
+	const sub = await servedSubscription({ version, startGroup: 0n, reliable: true });
+	try {
+		// Left open, so the span is unknown when the stop ends its stream.
+		const group = hooks.createEmpty(sub.track, 0n);
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(0)));
+		expect(await sub.stopAfterHeader(StreamCode.Cancel)).toBe(0n);
+		await flush();
+		expect(sub.reliable.resets).toHaveLength(1);
+		expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
+		group.finishAt(3n);
+		expect(await decodeSubscribeResponse(sub.client.reader, version)).toMatchObject({
+			skip: { start: 1n, end: 3n },
+		});
+		sub.track.finish();
+		sub.track.close();
+		expect(await holesToEnd(sub.client.reader)).toEqual([]);
+	} finally {
+		await sub.close();
+	}
+});
+
 // A lite-07 stream whose group expires mid-frame resets with OLD at once rather than wait for the
 // frame, as the Rust `GroupServe` does.
 test("lite draft-07: a stream expiring mid-frame resets at once", async () => {
@@ -6871,6 +6897,16 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		const missResponses = await oneShot(1n, { absolute: 500n, frame: 0 }, { absolute: 501n, frame: 0 });
 		// No group starts there: a key inside a whole group's span is skipped.
 		expect(missResponses.some((r) => "skip" in r)).toBe(true);
+		// So is one there partway through, or at the span's first inner start: the skip names the
+		// starts asked, whatever frame the Position names. Mirrors the Rust
+		// `lite07_a_bounded_position_inside_a_span_settles_live`.
+		for (const [id, at, frame] of [
+			[8n, 500n, 2],
+			[9n, 1n, 0],
+		] as const) {
+			const inside = await oneShot(id, { absolute: at, frame }, { absolute: 501n, frame: 0 });
+			expect(inside.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", at, 501n]]);
+		}
 
 		// 3) Frame slice [Position(0, 1), Position(0, 3)) delivers f1, f2 and closes with bare FIN (NO GROUP_END).
 		const sliceGroup = readGroup();
@@ -7031,6 +7067,107 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 			more.close();
 			await servingMore;
 		}
+	} finally {
+		pair.client.close();
+		pair.server.close();
+		await serveBidi;
+		publisher.close();
+		route.broadcast.close();
+		origin.close();
+	}
+});
+
+test("lite-07 bounded Position inside a lone or open whole span settles live", async () => {
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const track = defined(route.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	// Only group 0 exists, finished at 1000: no successor group is appended.
+	const g0 = hooks.createEmpty(track, 0n);
+	g0.writeFrame(textFrame("f0", Timestamp.fromMillis(0)));
+	g0.writeFrame(textFrame("f1", Timestamp.fromMillis(50)));
+	g0.finishAt(1000n);
+
+	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
+	const serveBidi = (async () => {
+		const reader = pair.server.incomingBidirectionalStreams.getReader();
+		try {
+			for (;;) {
+				const next = await reader.read();
+				if (next.done) break;
+				const s = new Stream({ readable: next.value.readable, writable: next.value.writable, version });
+				const typ = await s.reader.u53();
+				if (typ === 2) {
+					const sub = await Subscribe.decode(s.reader, version);
+					void publisher.runSubscribe(sub, s);
+				}
+			}
+		} catch {}
+	})();
+
+	const uniReader = pair.client.incomingUnidirectionalStreams.getReader();
+
+	const oneShot = async (
+		id: bigint,
+		ranges: {
+			start: { absolute: bigint; frame: number };
+			end: { absolute: bigint; frame: number };
+		}[],
+	) => {
+		const s = await Stream.open(pair.client, { version });
+		const msg = new Subscribe({
+			id,
+			broadcast: Path.from("room"),
+			track: "video",
+			priority: 0,
+			order: "ascending",
+			maxDelay: null,
+			ranges,
+		});
+		const bytes = await Writer.collect(version, async (w) => {
+			await w.u53(2);
+			await msg.encode(w, version);
+		});
+		await s.writer.write(bytes);
+		s.writer.close();
+		const responses = [];
+		for (;;) {
+			const resp = await decodeSubscribeResponseMaybe(s.reader, version);
+			if (!resp) break;
+			responses.push(resp);
+		}
+		return responses;
+	};
+
+	try {
+		// 1) Lone finished group [0, 1000) with no successor: Position(500, 0)..Position(501, 0) settles live.
+		const lone = await oneShot(0n, [{ start: { absolute: 500n, frame: 0 }, end: { absolute: 501n, frame: 0 } }]);
+		expect(lone.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", 500n, 501n]]);
+
+		// 2) Frame-limited slice on group 0 sends bare FIN (no GROUP_END), so inner 500..501 is still skipped.
+		const sliceStream = uniReader.read();
+		const sliced = await oneShot(1n, [
+			{ start: { absolute: 0n, frame: 0 }, end: { absolute: 0n, frame: 1 } },
+			{ start: { absolute: 500n, frame: 0 }, end: { absolute: 501n, frame: 0 } },
+		]);
+		expect(sliced.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", 500n, 501n]]);
+		expect((await sliceStream).done).toBe(false);
+
+		// 3) Open group 1000 parks the inner Position request until finishAt(2000n) wakes and closes it.
+		const g1000 = track.appendGroup(textFrame("g1", Timestamp.fromMillis(1000)));
+		let settled = false;
+		const pending = oneShot(2n, [
+			{ start: { absolute: 1100n, frame: 0 }, end: { absolute: 1200n, frame: 0 } },
+		]).then((responses) => {
+			settled = true;
+			return responses;
+		});
+		for (let i = 0; i < 5; i++) await yieldNow();
+		expect(settled).toBe(false);
+		g1000.finishAt(2000n);
+		const woken = await pending;
+		expect(woken.map(given).filter((hole) => hole !== undefined)).toEqual([["skip", 1100n, 1200n]]);
 	} finally {
 		pair.client.close();
 		pair.server.close();

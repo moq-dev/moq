@@ -1827,6 +1827,34 @@ impl Subscriber {
 		}
 	}
 
+	/// The span of the group the track holds whole that holds `key` strictly past its start, which
+	/// no other group starts inside: `None` when no such group is held. Registers `waiter` on an
+	/// open candidate group's outcome so finishing it whole wakes the caller.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn poll_whole_around(&self, key: u64, waiter: &kio::Waiter) -> Option<ops::Range<u64>> {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().poll_whole_around(key, waiter),
+			Inner::Resume(resume, _) => resume.poll_whole_around(key, waiter),
+		}
+	}
+
+	/// Whether a placed range of this subscriber holds group `key` within its [`Self::with_range`]
+	/// bounds (O(log R) point membership without materializing window runs).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn holds_group(&mut self, key: u64) -> bool {
+		let bounds = self.bounds();
+		if key < bounds.start || bounds.end.is_some_and(|cap| key >= cap) {
+			return false;
+		}
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.sync();
+				cursor.filter.window.holds(key)
+			}
+			Inner::Resume(resume, _) => resume.with_window(|window| window.holds(key)),
+		}
+	}
+
 	/// The freshness bound the track holds this reader to, whatever budget it asks: `None`
 	/// when unlimited. A run stale under it stays stale under any wider budget.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]

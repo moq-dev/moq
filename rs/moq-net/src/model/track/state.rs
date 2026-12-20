@@ -806,6 +806,21 @@ impl TrackState {
 		}
 	}
 
+	/// The span of the group held whole that holds `key` strictly past its start, which no other
+	/// group starts inside: `None` when the group starting below `key` is not held whole or ends
+	/// at or before it. When that group is still open, registers `waiter` on its outcome so
+	/// finishing it whole wakes the caller without a track-level write.
+	pub(super) fn poll_whole_around(&self, key: u64, waiter: &kio::Waiter) -> Option<ops::Range<u64>> {
+		let (&start, slot) = self.data.lookup.range(..key).next_back()?;
+		if let Some(end) = slot.end() {
+			return (end > key).then_some(start..end);
+		}
+		for copy in slot.copies() {
+			let _ = copy.poll_closed(waiter);
+		}
+		None
+	}
+
 	/// When the latest group cached at `keys` landed here, `None` when none is.
 	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		self.data.lookup.range(keys).map(|(_, slot)| slot.arrived).max()

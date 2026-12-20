@@ -1,5 +1,6 @@
 use super::*;
 use crate::Timescale;
+use crate::clock::Instant;
 use crate::coding::{Decode, Encode};
 use crate::frame::Frame;
 use crate::lite::test_transport::SinkSession;
@@ -2737,7 +2738,11 @@ async fn a_duplicate_group_stream_still_counts_toward_the_end() {
 
 	// SUBSCRIBE_END counted one stream: the tail settles without the clock moving.
 	let mut settle = Settle::new(&clock, tail.consume());
-	assert!(settle.poll(&kio::Waiter::noop(), |tail| tail.streams() >= 1).is_ready());
+	assert!(
+		settle
+			.poll(&kio::Waiter::noop(), |tail, _| tail.streams() >= 1)
+			.is_ready()
+	);
 }
 
 /// A duplicate of a whole copy the cache already holds accounts for the copy's span, which its
@@ -2915,7 +2920,7 @@ async fn a_duplicate_of_an_arriving_copy_waits_for_it_to_settle() {
 		assert_eq!(tail.read().streams(), 1);
 		assert!(!tail.read().is_reading(), "first fails: {first_fails}");
 		let mut settle = Settle::new(&clock, tail.consume());
-		assert!(settle.poll(&waiter, |tail| tail.covers(3..4)).is_ready());
+		assert!(settle.poll(&waiter, |tail, _| tail.covers(3..4)).is_ready());
 
 		let mut original = reader.assert_group();
 		let frame = original.read_frame().await.unwrap().unwrap();
@@ -4083,7 +4088,7 @@ fn recovering_on(
 	let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 		panic!("the read is a miss");
 	};
-	let mut fills = fills::RangeFills::new(version);
+	let mut fills = fills::RangeFills::new(version, &serve.subscriber.runtime);
 	fills.push(fill);
 	fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 	// A scripted refusal may already have completed in the first poll.
@@ -4358,7 +4363,7 @@ async fn a_recovery_drop_below_its_start_leaves_the_start_answer() {
 		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("the read is a miss");
 		};
-		let mut fills = fills::RangeFills::new(version);
+		let mut fills = fills::RangeFills::new(version, &serve.subscriber.runtime);
 		fills.push(fill);
 		// The recovery opens, reads both responses, and the next poll answers the fill.
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
@@ -4499,7 +4504,10 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 			tail.account(6 + i * 2..7 + i * 2, now);
 		}
 	}
-	assert!(tail.read().lost(std::slice::from_ref(&(2..6))), "group 2 was forgotten");
+	assert!(
+		tail.read().lost(std::slice::from_ref(&(2..6)), Instant::ZERO),
+		"group 2 was forgotten"
+	);
 
 	// The FIN is read with 3..6 still on the wire.
 	assert!(recovery.poll(&waiter).is_pending(), "3..6 may still land");
@@ -4517,6 +4525,67 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 		.collect();
 	assert_eq!(refused.len(), 1, "{refused:?}");
 	assert_eq!(refused[0].0, 2..3);
+	assert!(
+		matches!(refused[0].1, Error::Stream(crate::StreamError::Unroutable)),
+		"{refused:?}"
+	);
+}
+
+/// A lite-07 recovery whose group stream was evicted before its GROUP_END refuses, once the
+/// rest lands, only the start the span's lost proof named, with a retryable UNROUTABLE, rather
+/// than waiting for good for a SKIP the publisher may never send again.
+#[kio::test]
+async fn a_recovery_refuses_the_start_an_evicted_span_named() {
+	let version = Version::Lite07;
+	let responses = encode_responses(
+		version,
+		[lite::SubscribeResponse::Start(lite::SubscribeStart {
+			id: 0,
+			start: Some(2),
+			largest: lite::Edge::Unknown,
+		})],
+	);
+	let serve = serve_over(crate::lite::test_transport::ScriptedSession::eof(responses), version);
+	let copy = crate::track::Producer::new(
+		std::sync::Arc::new(crate::broadcast::Info::default()),
+		"video",
+		crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+	);
+	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+	let waiter = kio::Waiter::noop();
+	assert!(
+		recovery.poll(&waiter).is_pending(),
+		"the subscription is being established"
+	);
+	let tail = {
+		let subscribes = serve.subscriber.subscribes.lock();
+		let (_, entry) = subscribes.iter().next().expect("the recovery subscribed");
+		entry.tail.clone()
+	};
+	// Group 2's header lands, then its stream is evicted before its GROUP_END.
+	if let Ok(mut tail) = tail.write() {
+		let now = serve.subscriber.runtime.now();
+		tail.account(2..3, now);
+		tail.forget_span(2, now);
+	}
+	assert!(recovery.poll(&waiter).is_pending(), "4..6 may still land");
+	if let Ok(mut tail) = tail.write() {
+		tail.account(4..6, serve.subscriber.runtime.now());
+	}
+	assert!(
+		recovery.poll(&waiter).is_pending(),
+		"the eviction grace has not passed yet"
+	);
+	kio::clock::sleep(crate::tail::GRACE).await;
+	let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
+		panic!("everything above the lost proof is accounted for");
+	};
+	let refused: Vec<_> = refused
+		.iter()
+		.map(|(groups, refusal)| (groups.clone(), refusal.error()))
+		.collect();
+	assert_eq!(refused.len(), 1, "{refused:?}");
+	assert_eq!(refused[0].0, 3..4);
 	assert!(
 		matches!(refused[0].1, Error::Stream(crate::StreamError::Unroutable)),
 		"{refused:?}"
@@ -6342,6 +6411,83 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 	assert_eq!(read, [3, 2, 1]);
 }
 
+/// Lite-07: a group stream the transport evicts once its header is read, ready or parked on
+/// the accept, discards the GROUP_END naming the starts in its span, and the publisher may never
+/// name them again: the subscription's tail stops vouching for the first of them, so a reader
+/// owed it gives the subscription up rather than waiting for good. Its group is evicted, not
+/// failed, so a reader asks for it again.
+#[kio::test]
+async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
+	let version = Version::Lite07;
+	let group = |key: u64| {
+		let mut bytes = Vec::new();
+		let mut w = crate::coding::Encoder::new(&mut bytes, version.into());
+		lite::DataType::Group.encode(&mut w, version).unwrap();
+		lite::Group {
+			subscribe: 0,
+			key,
+			frame_start: 0,
+		}
+		.encode(&mut w, version)
+		.unwrap();
+		bytes
+	};
+	for parked in [true, false] {
+		let session = crate::lite::test_transport::ScriptedSession::eof(Vec::new()).with_incoming_unis(vec![group(5)]);
+		session.close(crate::lite::test_transport::Close::Evicted);
+		let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::default()
+				.with_timescale(Timescale::MILLI)
+				.with_max_age(None),
+		);
+		let tail = kio::Producer::new(Tail::proven());
+		let mut entry = TrackEntry::new(None, tail.clone());
+		let accepted = Accepted {
+			recovery: false,
+			producer: track.clone(),
+			framing: lite::Framing::new(track.info(), version),
+		};
+		let mut accepted = Some(accepted);
+		if !parked {
+			entry.accept(accepted.take().unwrap(), version, subscriber.runtime.now());
+		}
+		subscriber.subscribes.lock().insert(0, entry);
+		let mut accept = UniAccept::new(subscriber.clone(), Vec::new(), None);
+		assert!(accept.poll(&kio::Waiter::noop()).is_pending());
+		kio::clock::sleep(crate::tail::GRACE).await;
+
+		let tail_read = tail.read();
+		assert!(
+			tail_read.covers(5..6),
+			"parked={parked}: the header accounted for its key"
+		);
+		drop(tail_read);
+		let tail_read = tail.read();
+		assert!(
+			tail_read.lost(std::slice::from_ref(&(6..7)), subscriber.runtime.now()),
+			"parked={parked}: the span's next start lost its proof"
+		);
+		assert!(
+			tail_read.lost(std::slice::from_ref(&(7..8)), subscriber.runtime.now()),
+			"parked={parked}: the evicted span reaches the next accounted run"
+		);
+		drop(tail_read);
+		if let Some(accepted) = accepted {
+			let mut subs = subscriber.subscribes.lock();
+			subs.get_mut(&0)
+				.unwrap()
+				.accept(accepted, version, subscriber.runtime.now());
+		}
+		assert!(
+			track.consume().peek_group(5).is_none(),
+			"parked={parked}: the evicted group holds nothing"
+		);
+	}
+}
+
 /// A parked stream that fails before taking its group withdraws it: the accept opens none
 /// for it, or the group it opened ends with the stream's error, and the rest still open.
 #[kio::test]
@@ -6357,7 +6503,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	let (_early_wait, early) = entry.park(&header(1), now);
 	let (_late_wait, late) = entry.park(&header(2), now);
 	let (_kept_wait, kept) = entry.park(&header(3), now);
-	entry.withdraw(early, &Error::Stream(crate::StreamError::Cancel));
+	entry.withdraw(early, &Error::Stream(crate::StreamError::Cancel), false);
 
 	let track = crate::track::Producer::new(
 		Arc::new(crate::broadcast::Info::default()),
@@ -6386,7 +6532,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	opened.sort_unstable();
 	assert_eq!(opened, [late, kept], "nothing opened for the withdrawn header");
 
-	entry.withdraw(late, &Error::Stream(crate::StreamError::Evicted));
+	entry.withdraw(late, &Error::Stream(crate::StreamError::Evicted), true);
 	let opened = match entry.parked.as_ref().unwrap().write() {
 		Ok(state) => state.opened.keys().copied().collect::<Vec<_>>(),
 		Err(_) => panic!("the entry holds the parked streams"),

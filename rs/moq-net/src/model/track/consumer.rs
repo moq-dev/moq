@@ -1003,6 +1003,15 @@ impl Consumer {
 			.unwrap_or(end)
 	}
 
+	/// The span of the whole group holding `key` past its start, registering `waiter` on an open
+	/// candidate's outcome; see [`Subscriber::poll_whole_around`].
+	pub(in super::super) fn poll_whole_around(&self, key: u64, waiter: &kio::Waiter) -> Option<ops::Range<u64>> {
+		if let Some(serving) = self.serving() {
+			return serving.poll_whole_around(key, waiter);
+		}
+		self.with_state(|state| state.and_then(|state| state.read().poll_whole_around(key, waiter)))
+	}
+
 	/// When the latest group cached at `keys` landed; see [`Subscriber::landed`].
 	pub(in super::super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		if let Some(serving) = self.serving() {

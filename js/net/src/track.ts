@@ -1272,6 +1272,8 @@ let departedEdge: (producer: Producer) => { key: bigint; latest: Timestamp } | u
 // The span of the held group finished whole that holds `key` strictly past its start, undefined
 // when none does; assigned in its static block.
 let wholeAround: (producer: Producer, key: bigint) => Run | undefined;
+// The `closed` signal of a still-open held group strictly below `key`; assigned in its static block.
+let openAround: (producer: Producer, key: bigint) => Getter<unknown> | undefined;
 // Where the held group at `key` ends, once finished whole; assigned in its static block.
 let wholeAt: (producer: Producer, key: bigint) => bigint | undefined;
 // The runs of `[start, end)` outside every cached whole group's span; assigned in its static block.
@@ -2476,6 +2478,13 @@ export class Producer {
 			const start = keys[index - 1];
 			const end = wholeAt(producer, start);
 			return end !== undefined && key < end ? { start, end } : undefined;
+		};
+		openAround = (producer, key) => {
+			const keys = producer.#keys;
+			const index = keyIndex(keys, key);
+			if (index === 0 || keys[index] === key) return undefined;
+			const group = producer.#cached.get(keys[index - 1])?.group;
+			return group && group.closed.peek() === undefined ? group.closed : undefined;
 		};
 		outsideSpans = (producer, start, end) => producer.#outsideSpans(start, end);
 		timeAnchors = (producer) => ({
@@ -7641,6 +7650,13 @@ export class Subscriber {
 			const to = min(end, cursor.end ?? end);
 			return subscriber.#resume?.runs(from, to) ?? subscriber.#window.runs(from, to);
 		};
+		hooks.servingHolds = (subscriber, key) => {
+			const cursor = subscriber.#cursor.peek();
+			if (key < cursor.start || (cursor.end !== undefined && key >= cursor.end)) return false;
+			if (subscriber.#resume) return subscriber.#resume.window().holds(key);
+			subscriber.#settle();
+			return subscriber.#window.holds(key);
+		};
 		hooks.servingEnd = (subscriber) => {
 			const cursor = subscriber.#cursor.peek();
 			if (!subscriber.#resume) return subscriber.#window.end() === undefined ? undefined : cursor.end;
@@ -7851,6 +7867,11 @@ export class Subscriber {
 			if (subscriber.#resume) return subscriber.#resume.wholeAround(key);
 			const producer = subscriber.#state.producer;
 			return producer && wholeAround(producer, key);
+		};
+		hooks.openAround = (subscriber, key) => {
+			if (subscriber.#resume) return subscriber.#resume.openAround(key);
+			const producer = subscriber.#state.producer;
+			return producer && openAround(producer, key);
 		};
 		hooks.staleHeld = (subscriber, start, end) => {
 			if (subscriber.#resume) return subscriber.#resume.staleHeld(start, end);

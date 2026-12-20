@@ -123,13 +123,15 @@ pub(super) struct RangeFills {
 	recovered: RangeSet<u64>,
 	/// The subscriptions recovering them.
 	recoveries: Vec<Recovery>,
+	eviction: Option<Box<crate::clock::Deadline>>,
 }
 
 impl RangeFills {
 	/// The fills of a copy whose upstream speaks `version`.
-	pub fn new(version: lite::Version) -> Self {
+	pub fn new(version: lite::Version, runtime: &crate::clock::Deadlines) -> Self {
 		Self {
 			per_run: !version.has_ranges(),
+			eviction: Some(Box::new(crate::clock::Deadline::new(runtime))),
 			..Default::default()
 		}
 	}
@@ -342,6 +344,9 @@ impl RangeFills {
 		waiter: &kio::Waiter,
 	) -> Result<bool, Error> {
 		if self.held.is_empty() && self.recover.is_empty() && self.recoveries.is_empty() && self.ask.is_empty() {
+			if let Some(eviction) = &mut self.eviction {
+				eviction.set(None);
+			}
 			self.refused.clear();
 			self.recovering.clear();
 			self.recovered.clear();
@@ -379,23 +384,43 @@ impl RangeFills {
 		// recovered group again as it lands, so one recovered already is refused rather than
 		// recovered again without end. A fill whose answer no reader picked up yet asks for
 		// nothing more.
-		if let Some(accounted) = accounted {
-			let tail = accounted.read();
-			for run in asked.iter() {
-				for gone in tail.spent(run.clone()) {
-					for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
-						for owed in self.unrefused(gap) {
-							for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
-								let once = once.start.max(owed.start)..once.end.min(owed.end);
-								self.refuse_unholdable(serving, once, &unfit);
-							}
-							for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
-								self.recover.insert(fresh);
+		if let Some(accounted) = accounted
+			&& !asked.is_empty()
+		{
+			let _ = accounted.poll_ref(waiter, |tail| {
+				let now = loop {
+					let now = serve.subscriber.runtime.now();
+					let Some(eviction) = &mut self.eviction else {
+						break now;
+					};
+					let next = asked
+						.iter()
+						.filter_map(|run| tail.eviction_expiry(run.clone(), now))
+						.min();
+					eviction.set(next);
+					if next.is_none() || eviction.poll(waiter).is_pending() {
+						break now;
+					}
+				};
+				for run in asked.iter() {
+					for gone in tail.spent(run.clone(), now) {
+						for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
+							for owed in self.unrefused(gap) {
+								for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
+									let once = once.start.max(owed.start)..once.end.min(owed.end);
+									self.refuse_unholdable(serving, once, &unfit);
+								}
+								for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
+									self.recover.insert(fresh);
+								}
 							}
 						}
 					}
 				}
-			}
+				Poll::<()>::Pending
+			});
+		} else if let Some(eviction) = &mut self.eviction {
+			eviction.set(None);
 		}
 		// Each stale run goes out on its own subscription with no max delay, once, with the
 		// priority of the fills held now: the last ask may predate them.
@@ -890,8 +915,12 @@ impl Recovery {
 					// is refused for the fill to ask again.
 					if let Some(settle) = draining {
 						let groups = self.groups.clone();
-						ready!(settle.poll(waiter, |tail| tail.answered(groups.clone())));
-						let err = match active.tail.read().lost(std::slice::from_ref(&self.groups)) {
+						let mut lost = false;
+						ready!(settle.poll(waiter, |tail, now| {
+							lost = tail.lost(std::slice::from_ref(&groups), now);
+							tail.answered(groups.clone(), now)
+						}));
+						let err = match lost {
 							true => StreamError::Unroutable,
 							false => StreamError::NotFound,
 						};

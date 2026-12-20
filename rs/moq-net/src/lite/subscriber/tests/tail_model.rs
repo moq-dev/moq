@@ -183,7 +183,7 @@ impl TailRun {
 			let answered = verdict.is_some() || (header && end == 1);
 			assert_eq!(tail.read().covers(0..end), answered, "{:?}", self.events);
 			assert_eq!(
-				settle.poll(waiter, |t| t.answered(0..end)).is_ready(),
+				settle.poll(waiter, |t, now| t.answered(0..end, now)).is_ready(),
 				answered && !self.stalled
 			);
 		}

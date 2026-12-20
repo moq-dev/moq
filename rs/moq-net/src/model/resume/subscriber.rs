@@ -620,6 +620,13 @@ impl Subscriber {
 		serving.map_or(end, |serving| serving.span_end(end))
 	}
 
+	/// The span of the whole group the serving copy holds around `key`, registering `waiter` on an
+	/// open candidate's outcome; see [`track::Subscriber::poll_whole_around`].
+	pub(in super::super) fn poll_whole_around(&self, key: u64, waiter: &kio::Waiter) -> Option<std::ops::Range<u64>> {
+		let serving = self.reader().copies.last().map(|copy| copy.track.clone());
+		serving.and_then(|serving| serving.poll_whole_around(key, waiter))
+	}
+
 	/// A nested front judges expiry on its serving copy.
 	pub(in super::super) fn has_successor(&self, key: u64, cap: Option<u64>) -> bool {
 		self.reader()

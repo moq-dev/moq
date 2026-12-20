@@ -8654,7 +8654,7 @@ fn open_fill_group(
 fn poll_settled(settle: &mut Settle, waiter: &kio::Waiter, fill: &kio::Producer<Fill>, count: u64) -> Poll<()> {
 	// Read before the tail: Done is terminal, so the answer cannot go stale.
 	let filled = !fill.read().outstanding();
-	settle.poll(waiter, |tail| filled && count > 0 && tail.streams() >= count)
+	settle.poll(waiter, |tail, _| filled && count > 0 && tail.streams() >= count)
 }
 
 /// Ready once a join's head is in the copy, or none is coming.

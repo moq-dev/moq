@@ -529,8 +529,9 @@ impl TrackEntry {
 	}
 
 	/// Withdraw the parked stream `ticket`, which failed before taking its group: a group the
-	/// accept already opened for it ends with `err` rather than waiting for a writer.
-	fn withdraw(&mut self, ticket: u64, err: &Error) {
+	/// accept already opened for it ends with `err` rather than waiting for a writer, or is
+	/// given up as the transport `evicted` its stream, so a reader asks for it again.
+	fn withdraw(&mut self, ticket: u64, err: &Error, evicted: bool) {
 		let Some(parked) = &self.parked else {
 			return;
 		};
@@ -543,7 +544,12 @@ impl TrackEntry {
 			Err(_) => return,
 		};
 		if let Some(Ok(Open::Group(opened))) = opened {
-			let _ = opened.group.abort(err.clone());
+			match evicted {
+				true => opened.group.evict(),
+				false => {
+					let _ = opened.group.abort(err.clone());
+				}
+			}
 		}
 		if done {
 			self.parked = None;
@@ -1676,6 +1682,7 @@ impl UniServe {
 				UniState::Group(recv) => {
 					let res = ready!(recv.poll_serve(waiter));
 					if let Err(err) = res {
+						recv.forget_span();
 						self.abort(&err);
 					}
 					return Poll::Ready(Ok(()));
@@ -1695,6 +1702,8 @@ struct GroupRecv {
 	setup_wait: Option<SetupWait>,
 	/// Held while parked on the subscription's TRACK_INFO, so a drain reads it first.
 	park_wait: Option<ParkWait>,
+	/// The subscription and group a header named, until the group's span is accounted for.
+	unspanned: Option<(u64, u64)>,
 }
 
 /// Counts one GROUP stream parked on the peer's SETUP for as long as it lives.
@@ -1725,6 +1734,26 @@ impl GroupRecv {
 			state: GroupRecvState::Start,
 			setup_wait: None,
 			park_wait: None,
+			unspanned: None,
+		}
+	}
+
+	/// Lite-07: a stream the transport evicted after its header but before its span was
+	/// accounted for discarded the GROUP_END that proved the starts inside the span, and the
+	/// publisher, which may have seen its FIN acknowledged, never names them again: the
+	/// subscription's tail stops vouching for them until the control stream names them again
+	/// (see [`Tail::forget_span`]).
+	fn forget_span(&self) {
+		let Some((subscribe, key)) = self.unspanned else {
+			return;
+		};
+		if !self.reader.evicted() || !self.subscriber.version.has_group_span() {
+			return;
+		}
+		if let Some(entry) = self.subscriber.subscribes.lock().get(&subscribe)
+			&& let Ok(mut tail) = entry.tail.write()
+		{
+			tail.forget_span(key, self.subscriber.runtime.now());
 		}
 	}
 
@@ -1733,6 +1762,7 @@ impl GroupRecv {
 		// SETUP, and reading it first lets us account for `hdr.key` in the subscription's tail
 		// before parking, so a reset or eviction while parked never drops the group unaccounted.
 		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
+		self.unspanned = Some((hdr.subscribe, hdr.key));
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
 		let parked: Option<(kio::Consumer<SendCell<Parked>>, u64)> = {
@@ -1763,7 +1793,7 @@ impl GroupRecv {
 		if let (Err(err), Some((_, ticket))) = (&accepted, &parked)
 			&& let Some(entry) = self.subscriber.subscribes.lock().get_mut(&hdr.subscribe)
 		{
-			entry.withdraw(*ticket, err);
+			entry.withdraw(*ticket, err, self.reader.evicted());
 		}
 		accepted?;
 
@@ -1809,6 +1839,7 @@ impl GroupRecv {
 						duplicate
 							.reading
 							.account(hdr.key..end, self.subscriber.runtime.now());
+						self.unspanned = None;
 					}
 					break Poll::Ready(Err(Error::Duplicate));
 				}
@@ -1835,7 +1866,7 @@ impl GroupRecv {
 		})?;
 		// Wait for the peer's SETUP only once `hdr.key` is accounted for, to know whether the
 		// `ietf` extension's object records precede each frame.
-		let ietf: bool = wait!(Setup => {
+		let ietf: Result<bool, Error> = wait!(Setup => {
 			match self.subscriber.peer_setup.poll_ietf(waiter) {
 				Poll::Ready(ietf) => {
 					self.setup_wait = None;
@@ -1850,7 +1881,19 @@ impl GroupRecv {
 					self.reader.poll_reset(waiter).map(Err)
 				}
 			}
-		})?;
+		});
+		let ietf = match ietf {
+			Ok(ietf) => ietf,
+			Err(err) => {
+				// An evicted stream gives its opened group up, so a reader asks for it again.
+				if self.reader.evicted()
+					&& let ReadyOpen::Group(opened) = ready_open
+				{
+					opened.group.evict();
+				}
+				return Poll::Ready(Err(err));
+			}
+		};
 		let opened = match ready_open {
 			ReadyOpen::Group(opened) => opened,
 			ReadyOpen::Fill(reading) => {
@@ -1904,6 +1947,7 @@ impl GroupRecv {
 					&& group.handle().check_end(end).is_ok()
 				{
 					reading.account(hdr.key..end, self.subscriber.runtime.now());
+					self.unspanned = None;
 					if let OpenedTarget::Copy(track) = &target {
 						track.skip_groups(hdr.key.saturating_add(1)..end);
 					}
@@ -1950,6 +1994,7 @@ impl GroupRecv {
 					&& let Some(end) = end
 				{
 					reading.account(hdr.key..end, self.subscriber.runtime.now());
+					self.unspanned = None;
 					if let OpenedTarget::Copy(track) = &target {
 						track.skip_groups(hdr.key.saturating_add(1)..end);
 					}
@@ -6992,7 +7037,7 @@ impl ServeLoop {
 			sub: Sub::None,
 			fetches,
 			feed_fetches: FeedFetches::new(&serve.subscriber.runtime),
-			range_fills: RangeFills::new(serve.subscriber.version),
+			range_fills: RangeFills::new(serve.subscriber.version, &serve.subscriber.runtime),
 			closed: serve.subscriber.session.clone(),
 			supports_update: !matches!(serve.subscriber.version, Version::Lite01 | Version::Lite02),
 			mode: ServeMode::Select,
@@ -7463,8 +7508,8 @@ impl ServeLoop {
 		};
 		// The settle watches the tail, so a run it forgets wakes this.
 		let mut lost = false;
-		ready!(settle.poll(waiter, |tail| {
-			lost = owed.as_ref().is_some_and(|owed| tail.lost(owed));
+		ready!(settle.poll(waiter, |tail, now| {
+			lost = owed.as_ref().is_some_and(|owed| tail.lost(owed, now));
 			lost || owed
 				.as_ref()
 				.is_some_and(|owed| owed.iter().all(|owed| tail.covers(owed.clone())))
@@ -7634,21 +7679,22 @@ impl ServeLoop {
 					{
 						return Poll::Ready(ServeEnd::GiveBack(err));
 					}
-					if let (Sub::Active(active), Some(owed)) = (&self.sub, &owed)
-						&& active.tail.read().lost(owed)
-					{
-						return Poll::Ready(ServeEnd::GiveBack(lost_proof(serve)));
-					}
 					// The original feed ends with its tail. A separate recovery carries on
 					// in FinishedServe, even if its reader is still waiting for it.
+					let mut lost = false;
 					if settle
-						.poll(waiter, |tail| {
-							owed.as_ref()
+						.poll(waiter, |tail, now| {
+							lost = owed.as_ref().is_some_and(|owed| tail.lost(owed, now));
+							lost || owed
+								.as_ref()
 								.is_some_and(|owed| owed.iter().all(|owed| tail.covers(owed.clone())))
 						})
 						.is_ready()
 					{
-						return Poll::Ready(ServeEnd::Finished);
+						return Poll::Ready(match lost {
+							true => ServeEnd::GiveBack(lost_proof(serve)),
+							false => ServeEnd::Finished,
+						});
 					}
 
 					if self.fetches.is_empty()
@@ -8022,6 +8068,12 @@ impl ServeLoop {
 									};
 								}
 							}
+						}
+						if let Poll::Ready(res) = self.poll_finishing(serve, waiter) {
+							return Poll::Ready(match res {
+								Ok(()) => ServeEnd::Finished,
+								Err(err) => ServeEnd::GiveBack(err),
+							});
 						}
 						if repoll {
 							continue;
@@ -8641,7 +8693,7 @@ impl kio::Task for SubFillRun {
 						}
 					}
 					let key = self.group;
-					ready!(settle.poll(waiter, |tail| tail.covers(key..key.saturating_add(1))));
+					ready!(settle.poll(waiter, |tail, _| tail.covers(key..key.saturating_add(1))));
 					if let Some(req) = self.take_unaccepted() {
 						req.reject(Error::Stream(crate::StreamError::NotFound));
 					}

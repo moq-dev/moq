@@ -63,8 +63,8 @@ pub(crate) struct Ledger {
 	// Lite-07: the publisher names every start, so a gap is never given up on. Folding one
 	// would claim groups were accounted for that never were.
 	proven: bool,
-	// Below this, a proven ledger forgot runs to stay within MAX_RUNS, so a key there it does
-	// not cover may still have been accounted for.
+	// Below this, a proven ledger forgot runs to stay within MAX_RUNS, or lost the proof an
+	// evicted stream carried, so a key there it does not cover may still have been accounted for.
 	forgotten: Option<u64>,
 	// The lowest key ever accounted for, which neither a forgotten run nor a forgotten key
 	// raises: where a feed that declared no start began.
@@ -322,6 +322,12 @@ impl Ledger {
 			.map(|(_, run)| run.end)
 	}
 
+	/// The next accounted run starting at or above `key`.
+	#[cfg(feature = "async")]
+	pub fn next_run_start(&self, key: u64) -> Option<u64> {
+		self.runs.range(key..).next().map(|(&start, _)| start)
+	}
+
 	/// The exclusive end of the highest accounted run starting at or below `key`.
 	pub fn end_below(&self, key: u64) -> Option<u64> {
 		self.runs.range(..=key).next_back().map(|(_, run)| run.end)
@@ -369,11 +375,24 @@ impl Ledger {
 		self.grace = Duration::MAX;
 	}
 
-	/// The exclusive end of the runs a proven ledger forgot, `None` while it forgot none: a key
+	/// The exclusive end of what a proven ledger forgot, `None` while it forgot nothing: a key
 	/// below it that the ledger does not cover may have been accounted for, so nothing proves it
-	/// is still owed.
+	/// is still owed. It forgets its lowest runs to stay within [`MAX_RUNS`], and whatever
+	/// [`Self::forget_below`] says.
 	pub fn forgotten(&self) -> Option<u64> {
 		self.forgotten
+	}
+
+	pub fn is_proven(&self) -> bool {
+		self.proven
+	}
+
+	/// Forget whether a proven ledger was told of the keys below `end` it does not cover: what
+	/// accounted for them is gone unread. An unproven ledger waits out its grace instead.
+	pub fn forget_below(&mut self, end: u64) {
+		if self.proven {
+			self.forgotten = Some(self.forgotten.map_or(end, |below| below.max(end)));
+		}
 	}
 
 	/// How long a gap is waited for once a later group opened it.

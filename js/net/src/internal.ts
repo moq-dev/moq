@@ -1011,6 +1011,8 @@ export interface ResumeSource {
 	wholeEnd(key: bigint): bigint | undefined;
 	/** The span of the group the serving copy holds whole around `key`; see `hooks.wholeAround`. */
 	wholeAround(key: bigint): Run | undefined;
+	/** The `closed` signal of an open group just below `key` on the serving copy; see `hooks.openAround`. */
+	openAround(key: bigint): Getter<unknown> | undefined;
 	/**
 	 * The exclusive end past every group the serving copy reads: undefined while one of its
 	 * ranges stays open or without a serving copy.
@@ -1590,6 +1592,11 @@ interface Hooks {
 	 */
 	servingRuns: (subscriber: Subscriber, start: bigint, end: bigint) => Run[];
 	/**
+	 * Whether a placed range of a subscriber holds group `key` within its local bounds.
+	 * Assigned by `track.ts`.
+	 */
+	servingHolds: (subscriber: Subscriber, key: bigint) => boolean;
+	/**
 	 * Whether a time start still waiting below `end` holds back a gap an ordered read at `at` would
 	 * return. Assigned by `track.ts`.
 	 */
@@ -1837,6 +1844,11 @@ interface Hooks {
 	 * past its start, which no other group starts inside; undefined when none does.
 	 */
 	wholeAround: (subscriber: Subscriber, key: bigint) => Run | undefined;
+	/**
+	 * The `closed` signal of the still-open group held just below `key` when its span is not yet
+	 * known; undefined when no open candidate exists below `key`.
+	 */
+	openAround: (subscriber: Subscriber, key: bigint) => Getter<unknown> | undefined;
 	/**
 	 * Where the run of keys from `key` that no group can arrive at on the subscriber's track ends:
 	 * a skip, or with `dropped` a drop given up for good. Mirrors the Rust crate-private
