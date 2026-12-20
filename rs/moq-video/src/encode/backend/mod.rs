@@ -22,6 +22,7 @@ use crate::device::Drives;
 use crate::encode::Encoded;
 use crate::{Error, Frame};
 
+mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
 
@@ -214,6 +215,7 @@ pub const NAMES: &[&str] = &[
 	"vaapi",
 	"v4l2",
 	"openh264",
+	"kodecs-h264",
 ];
 
 /// Whether the backend called `name` reads, in place, the GPU surface this
@@ -330,6 +332,15 @@ const HARDWARE: &[Candidate] = &[
 /// H.265 is hardware-only. A slice so a build can omit it entirely and future
 /// software codecs can slot in.
 const SOFTWARE: &[Candidate] = &[
+	Candidate {
+		name: kodecs_h264::NAME,
+		codecs: &[Codec::H264],
+		open: kodecs_h264::KodecsH264::open,
+		cuts: true,
+		drives: Drives::Own,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,
@@ -1175,12 +1186,11 @@ mod tests {
 		}
 	}
 
-	#[cfg(not(feature = "openh264"))]
 	#[test]
-	fn disabled_software_backend_is_not_selected() {
+	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = config();
 		config.backend = Choice::Software;
-		assert!(matches!(open(&config), Err(Error::NoEncoder(_))));
+		assert_eq!(open(&config).unwrap().name(), "kodecs-h264");
 
 		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));

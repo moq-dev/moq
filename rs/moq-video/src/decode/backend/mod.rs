@@ -28,6 +28,7 @@ use super::decoder::{Backend as Choice, Config};
 use crate::device::Drives;
 use crate::{Error, Frame, Size};
 
+mod kodecs_h264;
 #[cfg(feature = "openh264")]
 mod openh264;
 
@@ -241,6 +242,7 @@ pub const NAMES: &[&str] = &[
 	"vaapi",
 	"v4l2",
 	"openh264",
+	"kodecs-h264",
 	"vpx",
 ];
 
@@ -316,6 +318,13 @@ const HARDWARE: &[Candidate] = &[
 ];
 
 const SOFTWARE: &[Candidate] = &[
+	Candidate {
+		name: kodecs_h264::NAME,
+		supports: |c| matches!(c, Codec::H264),
+		configured: |stream| kodecs_h264::KodecsH264::configuration(stream).is_ok(),
+		open: kodecs_h264::KodecsH264::open,
+		drives: Drives::Own,
+	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,
@@ -804,15 +813,11 @@ mod tests {
 		}
 	}
 
-	#[cfg(not(feature = "openh264"))]
 	#[test]
-	fn disabled_software_backend_is_not_selected() {
+	fn kodecs_h264_software_backend_is_selected_without_openh264() {
 		let mut config = Config::new();
 		config.backend = Choice::Software;
-		assert!(matches!(
-			open(&Codec::H264.into(), &config),
-			Err(Error::UnsupportedCodec(_))
-		));
+		assert_eq!(open(&Codec::H264.into(), &config).unwrap().name(), "kodecs-h264");
 
 		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(
