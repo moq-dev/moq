@@ -152,6 +152,14 @@ name = "playlist"
 path = "fuzz_targets/moq-hls/playlist.rs"
 
 [[bin]]
+name = "hls_export"
+path = "fuzz_targets/moq-hls/hls_export.rs"
+
+[[bin]]
+name = "hls_media"
+path = "fuzz_targets/moq-hls/hls_media.rs"
+
+[[bin]]
 name = "rtsp"
 path = "fuzz_targets/moq-rtsp/rtsp.rs"
 

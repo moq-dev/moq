@@ -605,7 +605,7 @@ impl Track {
 			// exporter that kept it.
 			return match &mut self.declared {
 				Some(clock) => {
-					clock.push(None, to_ticks(pending.frame.timestamp), pending.frame.timestamp)?;
+					clock.push(None, to_ticks(pending.frame.timestamp)?, pending.frame.timestamp)?;
 					self.release(name, jitter, false)
 				}
 				None => Ok(()),
@@ -626,7 +626,7 @@ impl Track {
 			self.declared_group = self.source.group();
 		}
 		let source = pending.frame.timestamp;
-		let pts = to_ticks(source);
+		let pts = to_ticks(source)?;
 		let (arrived, bytes) = (pending.arrived, pending.frame.payload.len());
 		let item = (pending, self.source.description().cloned());
 		match &mut self.declared {
@@ -667,7 +667,7 @@ impl Track {
 				Kind::Video(_) if pending.frame.keyframe => self.timing.reorder.is_some(),
 				Kind::Video(_) => (self.declared)
 					.as_ref()
-					.is_some_and(|clock| clock.reorders_past(to_ticks(pts))),
+					.is_some_and(|clock| to_ticks(pts).is_ok_and(|ticks| clock.reorders_past(ticks))),
 				_ => true,
 			};
 		if stepped {
@@ -956,7 +956,7 @@ impl Track {
 					};
 					// A tie the clock moved presents on the tick it moved to: the least microsecond
 					// that `to_ticks` reads back as that tick.
-					if to_ticks(pending.frame.timestamp) != pts {
+					if to_ticks(pending.frame.timestamp)? != pts {
 						let micros =
 							u64::try_from((u128::from(pts) * 100).div_ceil(9)).map_err(|_| moq_net::TimeOverflow)?;
 						pending.frame.timestamp = Timestamp::from_micros(micros)?;
@@ -983,7 +983,7 @@ impl Track {
 			let Some(((mut pending, description), dts)) = self.clock.pop(lookahead, delay, settle) else {
 				break;
 			};
-			if !self.returns(&pending, dts) {
+			if !self.returns(&pending, dts)? {
 				jitter.lose(&self.key, true);
 				continue;
 			}
@@ -1008,10 +1008,10 @@ impl Track {
 
 	/// Whether a frame the inferred clock gave `dts` goes out, as [`Returned`] decides after a
 	/// return mid-group.
-	fn returns(&mut self, pending: &Pending, dts: i128) -> bool {
-		match self.returned {
+	fn returns(&mut self, pending: &Pending, dts: i128) -> Result<bool> {
+		Ok(match self.returned {
 			Returned::Settled => true,
-			Returned::Following if dts <= i128::from(to_ticks(pending.frame.timestamp)) => true,
+			Returned::Following if dts <= i128::from(to_ticks(pending.frame.timestamp)?) => true,
 			Returned::Following => {
 				self.base.1 += 1;
 				self.base.2 += 1;
@@ -1019,7 +1019,7 @@ impl Track {
 				false
 			}
 			Returned::Cut => false,
-		}
+		})
 	}
 
 	/// Queue a frame decoding at `dts` (signed 90 kHz ticks), else at its PTS.
@@ -1036,14 +1036,14 @@ impl Track {
 		jitter: &mut jitter::Buffer<TrackKey, Queued>,
 	) -> Result<()> {
 		let frame = &pending.frame;
+		let pts = i128::from(to_ticks(frame.timestamp)?);
 		if matches!(self.kind, Kind::Video(_)) {
-			let ticks = dts.unwrap_or_else(|| i128::from(to_ticks(frame.timestamp)));
-			self.decode_floor = Floor::At(ticks + 1);
+			self.decode_floor = Floor::At(dts.unwrap_or(pts) + 1);
 		}
-		let dts = dts.filter(|&dts| dts != i128::from(to_ticks(frame.timestamp)));
+		let dts = dts.filter(|&dts| dts != pts);
 		let decode = match dts {
 			Some(ticks) => {
-				let origin = (self.origin.as_nanos() * 90_000 / 1_000_000_000) as i128;
+				let origin = i128::from(to_ticks(Timestamp::try_from(self.origin)?)?);
 				let ticks = u64::try_from(ticks + origin)
 					.map_err(|_| malformed!("MPEG-TS DTS before the earliest the schedule carries"))?;
 				Timestamp::from_scale(ticks, 90_000)?
@@ -1156,9 +1156,10 @@ impl Timing {
 	/// Take the rendition's timing from a catalog snapshot, before or after the program
 	/// tables are written.
 	fn configure(&mut self, config: &VideoConfig, name: &str) -> crate::Result<()> {
-		self.jitter = config
-			.jitter
-			.map_or(0, |t| (t.as_nanos() * 90_000 / 1_000_000_000) as u64);
+		self.jitter = match config.jitter {
+			Some(jitter) => to_ticks(Timestamp::try_from(jitter)?)?,
+			None => 0,
+		};
 		self.framerate = config.framerate.filter(|fps| fps.is_finite() && *fps > 0.0);
 		self.level = Some(video_level(config, name));
 		self.reorder = crate::container::declared::depth(config)?;
@@ -4480,19 +4481,19 @@ where
 		let pid = track.pid;
 		let origin = self.program.schedule.origin();
 		let place = scheduled_nanos(frame.timestamp, origin);
+		let at = to_ticks(frame.timestamp)?;
 		if track.kind.class() == super::stats::Class::Video
 			&& let Some(pts) = pes.as_ref().and_then(|pes| pes.pts)
 		{
 			// A whole PES's frame timestamp is its transport placement.
-			let ticks =
-				u64::try_from(unwrap_pts(pts, frame.timestamp)).map_err(|_| malformed!("video PTS out of range"))?;
+			let ticks = u64::try_from(unwrap_pts(pts, at)).map_err(|_| malformed!("video PTS out of range"))?;
 			self.program.video_pts = Some(Timestamp::from_scale(ticks, 90_000)?);
 		}
 		// Its first access unit decodes at the DTS, which a reordered picture carries ahead of its PTS.
 		let decode = pes
 			.as_ref()
 			.and_then(|pes| pes.dts.or(pes.pts))
-			.map(|ticks| unwrap_pts(ticks, frame.timestamp) * 1_000_000_000 / 90_000 + origin.as_nanos());
+			.map(|ticks| unwrap_pts(ticks, at) * 1_000_000_000 / 90_000 + origin.as_nanos());
 		let dolby = Dolby::described(&track.descriptors)
 			.filter(|_| matches!(track.kind, Kind::PesPacket { stream_type: 0x06 }));
 		let frames = match (&pes, decode, dolby) {
@@ -5236,9 +5237,9 @@ impl PesPacket {
 /// A 33-bit PTS read off a placed PES, on the media timeline in 90 kHz ticks: the value
 /// nearest its placement `at` that the wrapped field allows, since a PES decodes close to
 /// where it is placed.
-fn unwrap_pts(pts: u64, at: Timestamp) -> u128 {
+fn unwrap_pts(pts: u64, at: u64) -> u128 {
 	const WRAP: i128 = 1 << 33;
-	let base = i128::from(to_ticks(at));
+	let base = i128::from(at);
 	let ahead = (i128::from(pts) - base).rem_euclid(WRAP);
 	let ticks = base + if ahead >= WRAP / 2 { ahead - WRAP } else { ahead };
 	ticks.max(0) as u128
@@ -5262,7 +5263,8 @@ fn splice_lead(section: &[u8], place: Timestamp) -> Option<Duration> {
 		(u64::from(section[4] & 1) << 32) | u64::from(u32::from_be_bytes(section.get(5..9)?.try_into().ok()?));
 	let len = (usize::from(*section.get(11)? & 0x0f) << 8) | usize::from(*section.get(12)?);
 	let command = section.get(14..14 + len)?;
-	let unwrap = |pts| unwrap_pts((pts + adjustment) & TS_TIMESTAMP_MASK, place);
+	let at = to_ticks(place).ok()?;
+	let unwrap = |pts| unwrap_pts((pts + adjustment) & TS_TIMESTAMP_MASK, at);
 	let ticks = match *section.get(13)? {
 		0x06 => unwrap(specified(command)?), // time_signal
 		0x05 => {
@@ -5285,7 +5287,7 @@ fn splice_lead(section: &[u8], place: Timestamp) -> Option<Duration> {
 		}
 		_ => return None,
 	};
-	let lead = ticks.checked_sub(u128::from(to_ticks(place)))?;
+	let lead = ticks.checked_sub(u128::from(at))?;
 	Some(Duration::from_nanos(u64::try_from(lead * 1_000_000_000 / 90_000).ok()?))
 }
 
@@ -5441,15 +5443,9 @@ const TS_TIMESTAMP_MASK: u64 = (1 << 33) - 1;
 ///
 /// Converted straight from the timestamp's own scale, so a 90 kHz source keeps its ticks and a
 /// 29.97 fps or 48 kHz one rounds once rather than through whole nanoseconds and microseconds.
-fn to_ticks(timestamp: Timestamp) -> u64 {
-	timestamp.as_scale(TICKS).unwrap_or_default() as u64
+fn to_ticks(timestamp: Timestamp) -> Result<u64, moq_net::TimeOverflow> {
+	crate::container::ticks(timestamp, crate::container::NINETY_KHZ)
 }
-
-/// The 90 kHz clock a PTS and DTS count in.
-const TICKS: moq_net::Timescale = match moq_net::Timescale::new(90_000) {
-	Ok(scale) => scale,
-	Err(_) => unreachable!(),
-};
 
 /// A media timestamp on a schedule's timeline, `origin` past the media's ([`Schedule::origin`]),
 /// so a DTS before the media's zero is laid at an unsigned time. In the timestamp's own scale, so
@@ -5475,7 +5471,7 @@ fn nanos(timestamp: Timestamp) -> u128 {
 
 fn to_ts_timestamp(timestamp: Timestamp) -> Result<TsTimestamp> {
 	// Continuous 90 kHz ticks, wrapped into the 33-bit field.
-	TsTimestamp::new(to_ticks(timestamp) & TS_TIMESTAMP_MASK).map_err(|err| malformed!("{err}"))
+	TsTimestamp::new(to_ticks(timestamp)? & TS_TIMESTAMP_MASK).map_err(|err| malformed!("{err}"))
 }
 
 fn video_kind(config: &VideoConfig, name: &str) -> Result<Kind> {
@@ -6156,7 +6152,7 @@ mod tests {
 	#[test]
 	fn a_timestamp_converts_to_ticks_in_one_rounding() {
 		for n in 0..10_000u64 {
-			let at = |value: u64, scale: u64| super::to_ticks(Timestamp::from_scale(value, scale).unwrap());
+			let at = |value: u64, scale: u64| super::to_ticks(Timestamp::from_scale(value, scale).unwrap()).unwrap();
 			assert_eq!(at(1001 * n, 30_000), 3003 * n, "29.97 fps picture {n}");
 			assert_eq!(at(1001 * n, 60_000), 3003 * n / 2, "59.94 fps picture {n}");
 			assert_eq!(at(1024 * n, 48_000), 1920 * n, "48 kHz AAC frame {n}");
@@ -6164,7 +6160,7 @@ mod tests {
 		}
 		// One past the wire field's wrap stays continuous.
 		assert_eq!(
-			super::to_ticks(Timestamp::from_scale(1 << 33, 90_000).unwrap()),
+			super::to_ticks(Timestamp::from_scale(1 << 33, 90_000).unwrap()).unwrap(),
 			1 << 33
 		);
 	}
@@ -6291,7 +6287,7 @@ mod tests {
 					let prior = track.declared.take();
 					track.declared = reorder.map(|depth| super::DeclaredClock::after(prior, depth));
 				}
-				let pts = super::to_ticks(ms(at));
+				let pts = super::to_ticks(ms(at)).unwrap();
 				match &mut track.declared {
 					Some(clock) => {
 						clock.push(Some((pending, None)), pts, ms(at)).unwrap();
@@ -6548,7 +6544,7 @@ mod tests {
 			std::task::Poll::Pending => None,
 		})
 		.map(|ready| {
-			let pts = super::to_ticks(ready.item.frame.timestamp);
+			let pts = super::to_ticks(ready.item.frame.timestamp).unwrap();
 			let dts = ready.item.dts.unwrap_or(pts);
 			((dts << 31) as i64) >> 31
 		})
@@ -7349,9 +7345,10 @@ mod tests {
 	fn placed_pts_unwraps_near_its_placement() {
 		// A PTS just past the 33-bit wrap belongs after a placement just before it.
 		let at = Timestamp::from_micros(((1u64 << 33) - 900) * 1_000_000 / 90_000).unwrap();
+		let at = super::to_ticks(at).unwrap();
 		assert_eq!(unwrap_pts(900, at), (1u128 << 33) + 900);
 		// A PTS a little ahead, and one a little behind, stay where they are.
-		let at = ms(10_000);
+		let at = super::to_ticks(ms(10_000)).unwrap();
 		assert_eq!(unwrap_pts(90 * 10_100, at), 90 * 10_100);
 		assert_eq!(unwrap_pts(90 * 9_900, at), 90 * 9_900);
 	}

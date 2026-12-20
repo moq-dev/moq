@@ -608,7 +608,11 @@ impl<S: Stream> Export<S> {
 							// Clocked in FLV's milliseconds, the tag clock's tick.
 							let source = arrival.item.timestamp;
 							let arrived = arrival.arrived;
-							clock.push((arrival, record, bill), source.as_millis()? as u64, source)?;
+							clock.push(
+								(arrival, record, bill),
+								crate::container::ticks(source, moq_net::Timescale::MILLI)?,
+								source,
+							)?;
 							track.release(key, Some(arrived), self.shift, false, &mut self.jitter)?;
 						}
 						None => {

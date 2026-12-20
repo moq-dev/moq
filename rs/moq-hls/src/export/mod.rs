@@ -38,6 +38,8 @@
 #[cfg(test)]
 mod archive_tests;
 pub(crate) mod driver;
+#[cfg(any(test, feature = "_fuzz"))]
+pub(crate) mod fuzz;
 mod grid;
 pub(crate) mod include;
 pub mod master;

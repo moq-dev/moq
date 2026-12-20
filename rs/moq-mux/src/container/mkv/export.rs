@@ -10,11 +10,11 @@ use webm_iterable::{WebmWriter, WriteOptions};
 
 use crate::Result;
 use crate::catalog::Stream;
-use crate::container::ExportSource;
 use crate::container::Frame;
 use crate::container::consumer::Event;
 use crate::container::decode::{DecodeClock, Settle};
 use crate::container::mkv::Error;
+use crate::container::{ExportSource, NINETY_KHZ, ticks};
 
 /// Matroska TimestampScale: 1 ms (in nanoseconds).
 const TIMESTAMP_SCALE_NS: u64 = 1_000_000;
@@ -214,7 +214,7 @@ impl MkvTrack {
 		arrival: crate::jitter::Arrival<Frame>,
 		jitter: &mut crate::jitter::Buffer<String, Frame>,
 	) -> Result<()> {
-		let pts = (arrival.item.timestamp.as_nanos()? * 90_000 / 1_000_000_000) as u64;
+		let pts = ticks(arrival.item.timestamp, NINETY_KHZ)?;
 		match &mut self.declared {
 			Some(clock) => {
 				let source = arrival.item.timestamp;
@@ -232,7 +232,7 @@ impl MkvTrack {
 		if let Some(clock) = &mut self.declared {
 			while let Some((mut arrival, dts, pts)) = clock.pop(flush)? {
 				// A tie the clock moved presents on the tick it moved to.
-				if (arrival.item.timestamp.as_nanos()? * 90_000 / 1_000_000_000) as u64 != pts {
+				if ticks(arrival.item.timestamp, NINETY_KHZ)? != pts {
 					arrival.item.timestamp = moq_net::Timestamp::from_scale(pts, 90_000)?;
 				}
 				if self.read == Read::Live && !flush {
@@ -243,6 +243,10 @@ impl MkvTrack {
 			}
 		}
 		let Some(config) = &self.config else { return Ok(()) };
+		let declared_jitter = match config.jitter {
+			Some(jitter) => ticks(moq_net::Timestamp::try_from(jitter)?, NINETY_KHZ)?,
+			None => 0,
+		};
 		let (floor, lookahead) = *self.reorder.get_or_insert_with(|| {
 			let declared = self.source.description().and_then(|description| match config.codec {
 				VideoCodec::H264(_) => {
@@ -255,13 +259,7 @@ impl MkvTrack {
 			});
 			let (floor, lookahead) = declared.map_or((0, 0), |reorder| reorder.timing(config.framerate));
 			let limit = crate::container::decode::MAX_REORDER;
-			let lookahead = lookahead
-				.max(
-					config
-						.jitter
-						.map_or(0, |jitter| (jitter.as_nanos() * 90_000 / 1_000_000_000) as u64),
-				)
-				.min(limit);
+			let lookahead = lookahead.max(declared_jitter).min(limit);
 			(floor.min(limit), lookahead)
 		});
 		loop {
