@@ -308,3 +308,20 @@ async fn a_pruned_rendition_that_encodes_comes_back_under_its_handle() {
 	drop(guard);
 	assert!(!cursor.next().await.unwrap().encoding);
 }
+
+#[test]
+fn decoded_counters_are_shared_monotonic() {
+	let active = Producer::default();
+	let consumer = active.consume();
+	let first = consumer.decoded();
+	let second = first.clone();
+
+	assert_eq!(first.frames(), 0);
+	assert_eq!(first.pixels(), 0);
+	first.record(moq_video::Size::new(320, 240));
+	assert_eq!(second.frames(), 1);
+	assert_eq!(second.pixels(), 320 * 240);
+	first.record(moq_video::Size::new(640, 360));
+	assert_eq!(second.frames(), 2);
+	assert_eq!(second.pixels(), 320 * 240 + 640 * 360);
+}

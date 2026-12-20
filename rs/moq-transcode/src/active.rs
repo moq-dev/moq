@@ -83,6 +83,42 @@ pub struct Update {
 #[derive(Clone)]
 pub struct Rendition(Arc<Meter>);
 
+/// A handle to monotonic source decode counters.
+///
+/// Cheap to clone and independent of demand. The counters remain readable while
+/// the decoder is idle and after its source track ends.
+#[derive(Clone, Default)]
+pub struct Decoded(Arc<DecodedMeter>);
+
+impl Decoded {
+	/// How many source video pictures have been decoded.
+	pub fn frames(&self) -> u64 {
+		self.0.counts.lock().frames
+	}
+
+	/// How many source pixels have been decoded, summing each picture's size.
+	pub fn pixels(&self) -> u64 {
+		self.0.counts.lock().pixels
+	}
+
+	pub(crate) fn record(&self, size: moq_video::Size) {
+		let mut counts = self.0.counts.lock();
+		counts.frames += 1;
+		counts.pixels += size.pixels();
+	}
+}
+
+#[derive(Default)]
+struct DecodedMeter {
+	counts: kio::Lock<DecodedCounts>,
+}
+
+#[derive(Default)]
+struct DecodedCounts {
+	frames: u64,
+	pixels: u64,
+}
+
 impl Rendition {
 	fn new(rung: &Resolved, interval: Arc<OnceLock<Duration>>) -> Self {
 		Self(Arc::new(Meter {
@@ -246,6 +282,7 @@ struct State {
 #[derive(Clone, Default)]
 pub(crate) struct Producer {
 	state: kio::Producer<State>,
+	decoded: Decoded,
 	/// The source's longest group, once declared. hang fixes it once set, so the first holds.
 	interval: Arc<OnceLock<Duration>>,
 }
@@ -256,8 +293,13 @@ impl Producer {
 	pub(crate) fn consume(&self) -> Consumer {
 		Consumer {
 			state: self.state.consume(),
+			decoded: self.decoded.clone(),
 			seen: Seen::default(),
 		}
+	}
+
+	pub(crate) fn decoded(&self) -> Decoded {
+		self.decoded.clone()
 	}
 
 	/// Publish the resolved ladder, and retire the `retired` renditions it no
@@ -442,6 +484,7 @@ impl Drop for Guard {
 /// ```
 pub struct Consumer {
 	state: kio::Consumer<State>,
+	decoded: Decoded,
 	seen: Seen,
 }
 
@@ -464,6 +507,11 @@ struct Reported {
 }
 
 impl Consumer {
+	/// A handle to monotonic source decode counters.
+	pub fn decoded(&self) -> Decoded {
+		self.decoded.clone()
+	}
+
 	/// The next rendition to report, or `None` once the transcoder is gone.
 	#[kio::wrapper]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Option<Update>> {

@@ -106,7 +106,11 @@ pub(crate) fn video_feed(
 		..Default::default()
 	}
 	.decoder();
-	let options = crate::feed::VideoOptions { decoder, latest };
+	let options = crate::feed::VideoOptions {
+		decoder,
+		latest,
+		decoded: crate::active::Decoded::default(),
+	};
 	crate::feed::Feed::new(source.consume(), "video".into(), config, options)
 }
 

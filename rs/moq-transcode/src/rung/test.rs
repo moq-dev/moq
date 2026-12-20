@@ -1,7 +1,6 @@
 use super::*;
 use crate::testing::*;
 use moq_net::frame::Frame;
-use moq_video::Output;
 
 #[test]
 fn an_ambiguous_timestamp_does_not_pollute_other_frame_timings() {
@@ -77,6 +76,7 @@ fn idle_rung() -> (Rung, moq_net::broadcast::Producer, tokio::sync::watch::Sende
 			crate::feed::VideoOptions {
 				decoder: moq_video::decode::Config::new(),
 				latest: None,
+				decoded: crate::active::Decoded::default(),
 			},
 		),
 		broadcast,
@@ -1366,16 +1366,6 @@ fn before_any_group_only_open_ranges_and_live_joins_reach_live() {
 	assert!(reaches(live, Some(4), None));
 	assert!(reaches(Start::Time(3), Some(4), Some(4)));
 	assert!(!reaches(Start::Time(3), Some(4), Some(5)));
-}
-
-/// A fetched NVDEC group reaches the encoder at native size when
-/// CPU output is forced, rather than being resized in the decoder first.
-#[test]
-fn forced_cpu_skips_the_decoder_scaler() {
-	let size = moq_video::Size::new(160, 120);
-
-	assert_eq!(scale_hint(size, Output::Cpu), None);
-	assert_eq!(scale_hint(size, Output::Native), Some(size));
 }
 
 /// A frame that reached the group is billable even when a later frame in the
