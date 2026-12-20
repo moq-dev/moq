@@ -6710,7 +6710,7 @@ impl TrackRun {
 					start: Some(start),
 					largest: lite::Edge::Unknown,
 				}))?;
-				self.name_skipped(start, &skipped, writer)?;
+				self.name_skipped(start, skipped, writer)?;
 				// An end declared while this start was held follows it.
 				if let Some(end) = held_end {
 					writer.buffer(&lite::SubscribeResponse::End(end))?;
@@ -6754,7 +6754,7 @@ impl TrackRun {
 		// below, which a subscriber reads only once a range has started.
 		self.report_started(false, writer, &kio::Waiter::noop())?;
 		let from = self.answer.from().expect("resolved above");
-		self.name_skipped(from, &skipped, writer)?;
+		self.name_skipped(from, skipped, writer)?;
 		// Sent now unless still withheld for the first START, which releases them then.
 		let withheld = self
 			.answer
@@ -6786,10 +6786,16 @@ impl TrackRun {
 	/// track's own freshness bound is final all the same, since no budget reaches past that bound:
 	/// a relay reading from the oldest group would otherwise wait on it forever. Earlier drafts
 	/// name a drop with no range, which a capped read could still serve, so they stop there.
+	///
+	/// On lite-07, a skip run from 0 ending where those runs reach is named with them though
+	/// this subscription never scanned it: a live join placed at a track's first group starts its
+	/// window there, below which the append skipped everything, and a reader tells the track's
+	/// first packet only from that skip. Earlier drafts carry a skip as a drop, which proves
+	/// nothing.
 	fn name_skipped(
 		&mut self,
 		start: u64,
-		skipped: &RangeMap<u64, Hole>,
+		mut skipped: RangeMap<u64, Hole>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
 		let bound = self
@@ -6808,6 +6814,10 @@ impl TrackRun {
 				break;
 			}
 			reach = range.start;
+		}
+		if self.ctx.version.has_skip() && reach > 0 && self.track.skipped_below(reach) == reach {
+			skipped.insert(0..reach, Hole::Skip);
+			reach = 0;
 		}
 		// On lite-07, a subscription can also name disjoint history ranges below `reach` whose
 		// groups were already given up before delivery resolved: forward their drops too so the

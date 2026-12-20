@@ -119,6 +119,7 @@ import {
 	hasReliableReset,
 	hasRouteCost,
 	hasRoutes,
+	hasSkip,
 	hasTrackStream,
 	keepsSubscribeOpen,
 	resolvesStart,
@@ -2184,8 +2185,12 @@ export class Publisher {
 		// wait on it forever. Earlier drafts name a drop with no range, which a capped read could still
 		// serve, so they stop there. Mirrors the Rust `TrackRun::name_skipped`, whose bound also takes in
 		// the hop's cache ceiling, which a TypeScript publisher does not have.
+		//
+		// On lite-07, a skip run from 0 ending where those runs reach is named with them though this
+		// subscription never scanned it: a live join placed at a track's first group starts its window
+		// there, below which the append skipped everything, and a reader tells the track's first packet
+		// only from that skip. Earlier drafts carry a skip as a drop, which proves nothing.
 		const nameSkipped = async (start: bigint, skipped: Runs<QueuedDrop>): Promise<boolean> => {
-			if (skipped.size === 0) return true;
 			const bound = hasRanges(this.version) ? serving.maxAge : undefined;
 			const finalStale = (stale: number) => bound !== undefined && stale >= bound;
 			let reach = start;
@@ -2199,6 +2204,11 @@ export class Publisher {
 					break;
 				reach = range.start;
 			}
+			if (hasSkip(this.version) && reach > 0n && hooks.skippedBelow(track, reach) === reach) {
+				skipped.set(0n, reach, { ...skipHole(), start: 0n, end: reach });
+				reach = 0n;
+			}
+			if (skipped.size === 0) return true;
 			// On lite-07, a subscription can also name disjoint history ranges below `reach` whose groups
 			// were already given up before delivery resolved: forward their drops too.
 			const send: Run[] = [];

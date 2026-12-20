@@ -4731,6 +4731,25 @@ async fn lite07_sends_a_declared_skip() {
 	assert_eq!(holes(&mut writer, &log).await, [("skip", 1..3)]);
 }
 
+/// A live join placed at a track's first group names the skip its append declared below it,
+/// though the join's window starts at that group: a reader tells the track's first packet by it.
+#[kio::test]
+async fn lite07_a_join_at_the_first_group_names_the_skip_below_it() {
+	let track = track_producer("test");
+	let subscriber = track.subscribe(None);
+	let session = Log::default();
+	let (mut run, mut writer, log) = lite07_run(SinkSession::new(session.clone()), subscriber);
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	let mut group = track.append_empty(Timestamp::from_millis(5).unwrap()).unwrap();
+	group
+		.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
+		.unwrap();
+	group.finish().unwrap();
+	while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+	assert_eq!(group_headers(&session, Version::Lite07), [5]);
+	assert_eq!(holes(&mut writer, &log).await, [("skip", 0..5)]);
+}
+
 /// Appending skips the starts between groups, but a whole group's GROUP_END names those in
 /// its span first, so the SKIP names only the pause from its end to the next start, and
 /// contiguous groups send none, even when each finishes as the next is appended.

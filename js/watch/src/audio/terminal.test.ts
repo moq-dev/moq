@@ -1,6 +1,23 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { Terminal } from "./terminal.ts";
+import * as Catalog from "@moq/hang/catalog";
+import * as Container from "@moq/hang/container";
+import * as Moq from "@moq/net";
+import { accept, connect } from "../../../net/src/connection/index.ts";
+import { ALPN_07 } from "../../../net/src/lite/version.ts";
+import { createMockTransportPair, manual } from "../../../net/src/mock.ts";
+import { wireOf } from "../../../net/src/wire.ts";
+import { defined } from "../defined.test-util.ts";
+import { waitFor } from "../wait-for.test-util.ts";
+import { type DecodedSpan, Terminal } from "./terminal.ts";
+
+const URL = new globalThis.URL("https://localhost/");
+// A mono 20 ms CELT fullband packet: TOC config 31, one frame.
+const OPUS_20MS = new Uint8Array([0xf8, 0xff, 0xfe]);
+// The Opus pre-skip at 48 kHz, as libopus states it.
+const PRE_SKIP = 312;
+// Where the encoder's first packet lands, in microseconds.
+const START = 5_000_000;
 
 const frame = (group: bigint, timestamp: number) => ({
 	kind: "frame" as const,
@@ -356,4 +373,69 @@ test("only the first read can start the track", () => {
 	update(terminal, gap, start);
 	update(terminal, frame(5n, 1_000_000), start);
 	expect(terminal.span(opus(1_000_000)).frames).toBe(0);
+});
+
+// Read a published Opus track's first frame the way the decoder does, through a session, the
+// container consumer and the subscriber's skips, and report how much of its decoded output plays.
+// `before` subscribes before the encoder starts, whose first packets reach the publisher together
+// and span the join's whole min, so the join lands exactly on the first group with nothing below
+// it in its window. Otherwise the viewer joins two seconds in.
+async function firstPacket(before: boolean): Promise<DecodedSpan> {
+	using _clock = manual();
+	const pair = createMockTransportPair(ALPN_07);
+	const origin = new Moq.Origin.Producer();
+	const [client, server] = await Promise.all([
+		connect({ url: URL, transport: pair.client }),
+		accept({ transport: pair.server, url: URL, publish: origin.consume() }),
+	]);
+	const broadcast = origin.route(Moq.Path.from("live")).broadcast;
+	const track = defined(
+		broadcast.createTrack("audio", { timescale: Moq.Time.Timescale.MICRO, maxAge: Container.MAX_AGE }),
+	);
+	const config = Catalog.AudioConfigSchema.parse({
+		codec: "opus",
+		container: { kind: "legacy" },
+		sampleRate: 48_000,
+		numberOfChannels: 1,
+		warmup: 80,
+	});
+	const format = new Container.Legacy.Format(config);
+	const producer = new Container.Legacy.Producer(track, format);
+	// 20 ms CELT packets from five seconds in, each its own group as `@moq/publish` sends them.
+	const encode = (from: number, to: number) => {
+		for (let n = from; n < to; n++) producer.encode(OPUS_20MS, Duration.micros(START + n * 20_000), true);
+	};
+	if (!before) encode(0, 100);
+
+	const remote = wireOf(client).consume(Moq.Path.from("live"));
+	const warmup = Duration.millis(config.warmup ?? 0);
+	const delay = { min: Duration.millis(100).add(warmup), max: Duration.millis(500) };
+	const read = remote.track("audio").subscribe(Container.subscription(delay));
+	const consumer = new Container.Consumer(read, { format, delay, warmup });
+	try {
+		await waitFor(track.subscription, (subscription) => subscription !== undefined);
+		// 180 ms past the first packet: the join's min, so it starts at the first.
+		if (before) encode(0, 10);
+		const first = await consumer.next();
+		if (first?.kind !== "frame") throw new Error(`expected a frame first, read ${first?.kind}`);
+		const terminal = new Terminal();
+		terminal.clear(PRE_SKIP, warmup.asMicros());
+		terminal.update(first, read);
+		return terminal.span({ timestamp: first.frame.timestamp.asMicros(), sampleRate: 48_000, numberOfFrames: 960 });
+	} finally {
+		consumer.close();
+		read.close();
+		remote.close();
+		broadcast.close();
+		client.abort();
+		server.abort();
+	}
+}
+
+// A viewer subscribed before the encoder starts reads its first packet, which owes only the Opus
+// pre-skip, so the audio plays from its first sample. One joining mid-stream still trims the warmup
+// its decoder converges over.
+test("a viewer subscribed before the first packet plays it whole, a mid-stream join trims the warmup", async () => {
+	expect(await firstPacket(true)).toEqual({ timestamp: START, frameOffset: PRE_SKIP, frames: 960 - PRE_SKIP });
+	expect((await firstPacket(false)).frames).toBe(0);
 });

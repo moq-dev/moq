@@ -1942,6 +1942,27 @@ test("lite-07 sends a declared skip below a served group as SUBSCRIBE_SKIP", asy
 	}
 });
 
+// A live join placed at a track's first group names the skip its append declared below it, though
+// the join's window starts at that group: a reader tells the track's first packet by it. Mirrors
+// the Rust `lite07_a_join_at_the_first_group_names_the_skip_below_it`.
+test("lite-07 names the skip below a live join placed at the track's first group", async () => {
+	const sub = await servedSubscription({
+		version: Version.DRAFT_07,
+		ranges: [{ start: { live: { min: 0, max: null } } }],
+	});
+	try {
+		const group = hooks.appendEmpty(sub.track, Timestamp.fromMillis(5));
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(5)));
+		group.finish();
+		expect((await sub.servedGroup())?.key).toBe(5n);
+		sub.track.finish();
+		sub.track.close();
+		expect(await holesToFinish(sub.client.reader)).toEqual([["skip", 0n, 5n]]);
+	} finally {
+		await sub.close();
+	}
+});
+
 // Appending names the starts between one group's End and the next group's start with
 // SUBSCRIBE_SKIP: a pause, or a sparse data track's gaps. Contiguous groups, each starting at the
 // previous End, skip nothing, and the starts inside each span are accounted for by its GROUP_END.
