@@ -100,12 +100,17 @@ A step changes a direction's delay, jitter, loss, reorder or rate once the run r
 when forwarding started. It changes only what it names, so a later step puts one knob back. A rate step
 sets the rate limit's `bits_per_second`, so it needs a direction with a rate limit. It keeps the order:
 datagrams already queued keep their departures, and those after the step queue behind them at the new
-rate, with the same `queue` limit on how long they wait. A step that leaves the profile as it was, or comes
-at zero, is refused. Steps
-come from a profile file. `verify` holds each phase's impairments only to the traffic that phase treated.
+rate, with the same `queue` limit on how long they wait. Each step must come after zero and change a knob or request a rebind.
+Steps come from a profile file. `verify` holds each phase's impairments only to the traffic that phase treated.
 A direction that carried traffic fails `verify` unless some datagram saw each phase: the profile before
 the first step and after every step. Traffic that starts late, ends early, or goes quiet across a step
 never saw the path change.
+
+Set `rebind = true` in `[[up.steps]]` to simulate NAT rebinding. On its next datagram each existing
+client gets a fresh target-facing UDP socket. The kernel chooses the port. The listener, seeded draws
+and queues stay unchanged. Queued packets retain their original socket, but replies to the old port
+stop at cutover. A new client starts on the current mapping. A client silent across several rebinds
+exercises only the latest one. `verify` names each rebind no existing client exercised.
 
 ## Profiles
 
@@ -146,6 +151,10 @@ delay = "5ms"
 at = "90s"
 bits_per_second = 500000
 
+[[up.steps]]               # at 120s active flows get a new NAT source port
+at = "120s"
+rebind = true
+
 [down]
 delay = "5ms"
 ```
@@ -183,9 +192,10 @@ shape only the uplink and keep a plain delay on the way back, so the acknowledgm
 
 ## Report
 
-`--report <file>` writes `{"profile", "seed", "up", "down"}` at exit, before the verdict, so a run that
+`--report <file>` writes `{"profile", "seed", "up", "down", "rebinds"}` at exit, before the verdict, so a run that
 fails it still leaves its counters behind. `profile` is the profile's name, or null when the flags built
-it, and `up` and `down` hold the counters above. `--report-interval` prints the same object as one line on
+it, and `up` and `down` hold the counters above. The top-level `rebinds` counts target-facing UDP socket
+replacements across all flows (zero when unused). `--report-interval` prints the same object as one line on
 stdout each period, which also survives a shaper killed before it could write the file.
 
 A profile that silently did nothing turns an impaired run into an unimpaired pass. `verify` catches that

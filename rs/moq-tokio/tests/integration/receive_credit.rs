@@ -79,14 +79,14 @@ async fn setup_through(
 	transport: driver::transport::Config,
 	profile: Option<moq_shaper::Profile>,
 ) -> Setup {
-	setup_served(version, transport, profile, Default::default()).await
+	setup_served(version, transport, profile.map(|p| (p, Vec::new())), Default::default()).await
 }
 
 /// [`setup_through`], with the server's QUIC settings.
 async fn setup_served(
 	version: &str,
 	transport: driver::transport::Config,
-	profile: Option<moq_shaper::Profile>,
+	profile: Option<(moq_shaper::Profile, Vec<moq_shaper::Step>)>,
 	quic: moq_tokio::quic::Config,
 ) -> Setup {
 	let _ = rind_rustls::default_provider().install_default();
@@ -104,17 +104,17 @@ async fn setup_served(
 	let mut server = config.init(quic).expect("init server").listen().await.expect("listen");
 	let server_addr: std::net::SocketAddr = ([127, 0, 0, 1], server.local_addr().expect("addr").port()).into();
 	let shaper = match profile {
-		Some(profile) => Some(
-			moq_shaper::Shaper::bind(moq_shaper::Config {
+		Some((profile, steps)) => {
+			let mut setup = moq_shaper::Setup::from(moq_shaper::Config {
 				bind: "127.0.0.1:0".parse().unwrap(),
 				target: server_addr,
 				seed: rand_seed(),
 				up: profile.clone(),
 				down: profile,
-			})
-			.await
-			.expect("start the shaper"),
-		),
+			});
+			setup.up.steps = steps;
+			Some(moq_shaper::Shaper::bind(setup).await.expect("start the shaper"))
+		}
 		None => None,
 	};
 	let addr = shaper.as_ref().map_or(server_addr, |shaper| shaper.addr());
@@ -222,6 +222,47 @@ impl Setup {
 		let shaper = self.shaper.as_ref()?;
 		Some(shaper.verify().unwrap_or_else(|err| panic!("shaper: {err:#}")))
 	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn quic_frames_survive_a_shaper_rebind() {
+	use crate::fresh_port::socket_step;
+
+	let at = Duration::from_secs(5);
+	let step = moq_shaper::Step {
+		at,
+		rebind: true,
+		..Default::default()
+	};
+	let setup = socket_step(setup_served(
+		"moq-lite-07",
+		Default::default(),
+		Some((Default::default(), vec![step])),
+		Default::default(),
+	))
+	.await;
+	let (track, mut reader) = socket_step(setup.subscribe("voice", 0)).await;
+	let before = socket_step(setup.conn.observed_address_changed(None)).await.unwrap();
+	for id in 0..3u8 {
+		if id == 1 {
+			assert_eq!(setup.shaper.as_ref().unwrap().stats().rebinds, 0);
+			tokio::time::advance(at).await;
+			// A client request makes the new mapping known before the server sends again.
+			let _probe = socket_step(setup.subscribe("probe", 0)).await;
+			let after = socket_step(setup.conn.observed_address_changed(Some(before)))
+				.await
+				.unwrap();
+			assert_ne!(before.port(), after.port());
+		}
+		let payload = Bytes::from(vec![id; 8192]);
+		track
+			.append_group(Frame::new(Timestamp::from_millis(id.into()).unwrap(), payload.clone()))
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(socket_step(next_frame(&mut reader)).await, payload);
+	}
+	assert_eq!(setup.verify().unwrap().rebinds, 1);
 }
 
 /// The next group, which must arrive in time.
@@ -1430,7 +1471,7 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 		}),
 		..Default::default()
 	};
-	let setup = setup_served("moq-lite-06", transport, Some(profile), quic).await;
+	let setup = setup_served("moq-lite-06", transport, Some((profile, Vec::new())), quic).await;
 	// Groups in flight fall behind the live edge, so a zero budget would skip them.
 	let subscription = || {
 		Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
