@@ -130,6 +130,11 @@ impl RangeSet {
 		}
 	}
 
+	#[cfg(any(test, kani))]
+	pub(super) fn max(&self) -> Option<u64> {
+		self.overlapping(0..u64::MAX).next_back().map(|r| r.end - 1)
+	}
+
 	pub(crate) fn pop_min(&mut self) -> Option<Range<u64>> {
 		match self {
 			Self::Empty => None,
@@ -171,10 +176,6 @@ impl RangeSet {
 impl RangeSet {
 	pub(super) fn new() -> Self {
 		Self::default()
-	}
-
-	pub(super) fn max(&self) -> Option<u64> {
-		self.overlapping(0..u64::MAX).next_back().map(|r| r.end - 1)
 	}
 
 	pub(super) fn len(&self) -> usize {

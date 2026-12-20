@@ -299,7 +299,7 @@ impl Header {
 		use Header::*;
 		let start = w.len();
 		// The Length counts fewer bytes than the whole packet, so `max_len` bounds it
-		let len_size = if max_len < 2usize.pow(14) { 2 } else { 4 };
+		let len_size = if max_len < 1 << 14 { 2 } else { 4 };
 		match self {
 			Initial(InitialHeader {
 				dst_cid,

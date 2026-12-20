@@ -37,3 +37,47 @@ fn ecn_is_transactional() {
 		assert_eq!(ce, new.ce > old.ce);
 	}
 }
+
+#[kani::proof]
+fn crypto_extent_is_a_varint() {
+	let offset: u64 = kani::any();
+	let len: u64 = kani::any();
+	let end = crypto_end(offset, len);
+	let sum = u128::from(offset) + u128::from(len);
+	assert_eq!(end.is_ok(), sum <= u128::from(VarInt::MAX.into_inner()));
+	if let Ok(end) = end {
+		assert_eq!(u128::from(end), sum);
+	}
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn crypto_offsets_survive_retransmission() {
+	let mut space = PacketSpace::new();
+	assert_eq!(space.crypto_offset, 0);
+	// Use both offset widths at the boundaries. A fixed room for each
+	// makes the split concrete without restricting the extent proof.
+	let base = if kani::any() { 0 } else { VarInt::MAX.into_inner() - 16 };
+	space.crypto_offset = base;
+	space.append_crypto(Bytes::from_static(b"0123456789abcdef")).unwrap();
+	assert_eq!(space.crypto_offset, base + 16);
+	let room = frame::Crypto::SIZE_BOUND + 1;
+	let first = space.take_crypto(room).unwrap();
+	assert_eq!(first.offset, base);
+	let split = first.data.len();
+	assert!(split > 0 && split < 16);
+	let mut wire = [0; frame::Crypto::SIZE_BOUND + 1];
+	first.encode(&mut wire.as_mut_slice());
+	queue_crypto(&mut space.pending.crypto, [first]);
+	let resent = space.take_crypto(room).unwrap();
+	assert_eq!(resent.offset, base);
+	assert_eq!(resent.data.len(), split);
+	let tail = space.take_crypto(32).unwrap();
+	assert_eq!(tail.offset, base + split as u64);
+	assert_eq!(tail.data.len(), 16 - split);
+	assert!(space.pending.crypto.is_empty());
+	if base != 0 {
+		assert!(space.append_crypto(Bytes::from_static(b"x")).is_err());
+		assert!(space.pending.crypto.is_empty());
+	}
+}

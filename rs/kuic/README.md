@@ -64,6 +64,7 @@ Changes on top of the upstream commit, besides the renames:
   of connection-ID entropy. Validation temporarily accepts the previous 3-byte nonce and 5-byte
   FxHasher tag during rolling upgrades; the legacy branch is removed at the next version bump.
 - **Stateless resets** use `rind::constant_time::verify` for both token equality and packet suffix checks. This fork already depends on `rind` for cryptography.
+- **Outgoing CRYPTO offsets** are checked before TLS data is queued, including on Retry. This fork checks the 62-bit bound and the split and retransmission paths with Kani.
 - **Packet number bounds** follow RFC 9000 Appendix A.3. Three-byte numbers retain only their low 24 bits.
   Expansion stays in the final legal window even when the expected number reaches 2^62.
   `ArrayRangeSet::insert_one` rejects `u64::MAX` because a half-open singleton would overflow.

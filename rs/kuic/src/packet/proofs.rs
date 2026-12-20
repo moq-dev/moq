@@ -58,3 +58,40 @@ fn packet_number_expands_to_nearest_legal_value() {
 	assert!(n < win || n.abs_diff(expected) <= (n - win).abs_diff(expected));
 	assert!(n + win >= LIMIT || n.abs_diff(expected) < (n + win).abs_diff(expected));
 }
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn short_header_round_trip() {
+	let cid: [u8; 4] = kani::any();
+	let dst_cid = ConnectionId::new(&cid);
+	let spin = kani::any();
+	let key_phase = kani::any();
+	let number = PacketNumber::U32(kani::any());
+	let mut bytes = Vec::with_capacity(9);
+	Header::Short {
+		spin,
+		key_phase,
+		dst_cid,
+		number,
+	}
+	.encode(&mut bytes, 9);
+	let mut cursor = io::Cursor::new(bytes.as_slice());
+	let parser = FixedLengthConnectionIdParser::new(cid.len());
+	let Some(ProtectedHeader::Short {
+		spin: decoded,
+		dst_cid: actual,
+	}) = ProtectedHeader::decode(&mut cursor, &parser, false).unwrap()
+	else {
+		panic!()
+	};
+	assert_eq!(decoded, spin);
+	assert_eq!(actual.len(), cid.len());
+	let i = kani::any::<usize>() % cid.len();
+	assert_eq!(actual[i], cid[i]);
+	assert_eq!(bytes[0] & KEY_PHASE_BIT != 0, key_phase);
+	assert_eq!(
+		PacketNumber::decode(PacketNumber::decode_len(bytes[0]), &mut cursor).unwrap(),
+		number
+	);
+	assert!(!cursor.has_remaining());
+}

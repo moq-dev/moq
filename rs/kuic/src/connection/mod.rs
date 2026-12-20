@@ -435,9 +435,10 @@ impl<R: Route> Conn<R> {
 		if path_validated {
 			this.on_path_validated(R::ZERO);
 		}
-		if side.is_client() {
-			// Kick off the connection
-			this.write_crypto();
+		if side.is_client()
+			&& let Err(err) = this.write_crypto()
+		{
+			this.kill(err.into());
 		}
 		this
 	}
@@ -3493,7 +3494,7 @@ impl<R: Route> Conn<R> {
 		Ok(())
 	}
 
-	fn write_crypto(&mut self) {
+	fn write_crypto(&mut self) -> Result<(), TransportError> {
 		loop {
 			let space = self.highest_space;
 			let mut outgoing = Vec::new();
@@ -3516,25 +3517,20 @@ impl<R: Route> Conn<R> {
 					continue;
 				}
 			}
-			let offset = self.spaces[space].crypto_offset;
-			let outgoing = Bytes::from(outgoing);
-			if let State::Handshake(state) = &mut self.state
-				&& space == SpaceId::Initial
-				&& offset == 0
-				&& self.side.is_client()
-			{
-				state.client_hello = Some(outgoing.clone());
-			}
 			trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), space);
-			// TLS writes only at a level whose keys it just gave, which no discard has freed
+			// TLS writes only at a level whose keys it just gave, which no discard has freed.
 			if let Some(packets) = self.spaces.get_mut(space) {
-				packets.crypto_offset += outgoing.len() as u64;
-				packets
-					.pending
-					.crypto
-					.push_back(frame::Crypto { offset, data: outgoing });
+				let queued = packets.append_crypto(Bytes::from(outgoing))?;
+				if let State::Handshake(state) = &mut self.state
+					&& space == SpaceId::Initial
+					&& queued.offset == 0
+					&& self.side.is_client()
+				{
+					state.client_hello = Some(queued.data.clone());
+				}
 			}
 		}
+		Ok(())
 	}
 
 	/// Switch to stronger cryptography during handshake
@@ -4131,16 +4127,9 @@ impl<R: Route> Conn<R> {
 				if let Some(initial) = self.spaces.get_mut(SpaceId::Initial) {
 					*initial = PacketSpace {
 						crypto: Some(initial_keys),
-						crypto_offset: client_hello.len() as u64,
-						pending: spaces::Retransmits {
-							crypto: VecDeque::from([frame::Crypto {
-								offset: 0,
-								data: client_hello,
-							}]),
-							..spaces::Retransmits::default()
-						},
 						..PacketSpace::new()
 					};
+					initial.append_crypto(client_hello)?;
 				}
 				// Packet numbers keep counting up past the Retry
 				let numbers = &mut self.paths[R::ZERO].spaces[SpaceId::Initial];
@@ -4383,8 +4372,7 @@ impl<R: Route> Conn<R> {
 			numbers.ping_pending = true;
 		}
 
-		self.write_crypto();
-		Ok(())
+		self.write_crypto()
 	}
 
 	fn process_payload(
@@ -5458,38 +5446,13 @@ impl<R: Route> Conn<R> {
 
 		// CRYPTO
 		while buf.len() + frame::Crypto::SIZE_BOUND < max_size {
-			let Some(mut frame) = space.pending.crypto.pop_front() else {
+			let Some(truncated) = space.take_crypto(max_size - buf.len()) else {
 				break;
-			};
-
-			// Calculate the maximum amount of crypto data we can store in the buffer.
-			// Since the offset is known, we can reserve the exact size required to encode it.
-			// For length we reserve 2bytes which allows to encode up to 2^14,
-			// which is more than what fits into normally sized QUIC frames.
-			let max_crypto_data_size = max_size
-                - buf.len()
-                - 1 // Frame Type
-				- {
-					debug_assert!(frame.offset <= VarInt::MAX.into_inner());
-					VarInt::size(unsafe { VarInt::from_u64_unchecked(frame.offset) })
-				}
-                - 2; // Maximum encoded length for frame size, given we send less than 2^14 bytes
-
-			let len = frame.data.len().min(2usize.pow(14) - 1).min(max_crypto_data_size);
-
-			let data = frame.data.split_to(len);
-			let truncated = frame::Crypto {
-				offset: frame.offset,
-				data,
 			};
 			trace!("CRYPTO: off {} len {}", truncated.offset, truncated.data.len());
 			truncated.encode(buf);
 			self.stats.frame_tx.crypto += 1;
 			sent.retransmits.get_or_create().crypto.push_back(truncated);
-			if !frame.data.is_empty() {
-				frame.offset += len as u64;
-				space.pending.crypto.push_front(frame);
-			}
 		}
 
 		if space_id == SpaceId::Data {

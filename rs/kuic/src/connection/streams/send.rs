@@ -341,7 +341,8 @@ impl Send {
 	/// Handle increase to stream-level flow control limit
 	///
 	/// Returns whether the stream was unblocked
-	pub(super) fn increase_max_data(&mut self, offset: u64) -> bool {
+	pub(super) fn increase_max_data(&mut self, offset: VarInt) -> bool {
+		let offset = offset.into_inner();
 		if offset <= self.max_data || self.state != SendState::Ready {
 			return false;
 		}
@@ -1096,5 +1097,35 @@ impl From<Error> for io::Error {
 			Error::Closed | Error::ConnectionLost => io::ErrorKind::NotConnected,
 		};
 		Self::new(kind, err)
+	}
+}
+
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	#[kani::proof]
+	#[kani::unwind(3)]
+	fn credit_bounds_transmit() {
+		let base = VarInt::from_u64(kani::any::<u64>() >> 2).unwrap();
+		let credit = VarInt::from_u64(kani::any::<u64>() >> 2).unwrap();
+		let mut stream = Send::new(base);
+		stream.pending = SendBuffer::at_offset(base);
+		stream.increase_max_data(credit);
+		let limit: u64 = kani::any();
+		let mut data = bytes::Bytes::from_static(b"0123456789abcdef");
+		let written = stream.write(&mut data, limit).unwrap().unwrap_or_default();
+		let expected = credit.into_inner().saturating_sub(base.into_inner()).min(limit).min(16);
+		assert_eq!(written as u64, expected);
+		assert_eq!(stream.pending.offset(), base.into_inner() + expected);
+		assert!(stream.pending.offset() <= VarInt::MAX.into_inner());
+		let (range, _) = stream.pending.poll_transmit(16);
+		assert_eq!(range.start, base.into_inner());
+		assert!(range.end <= stream.pending.offset());
+		if !range.is_empty() {
+			assert_eq!(stream.pending.duplicate(range.clone(), 32).unwrap().0, range);
+			stream.pending.retransmit(range.clone());
+			assert_eq!(stream.pending.poll_transmit(32).0, range);
+		}
 	}
 }

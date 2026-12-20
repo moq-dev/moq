@@ -3,7 +3,7 @@ use std::{mem, task::Poll};
 use tracing::trace;
 
 use super::spaces::{Retransmits, ThinRetransmits};
-use crate::{Dir, StreamId, connection::Error, frame};
+use crate::{Dir, Side, StreamId, connection::Error, frame};
 
 mod lease;
 pub mod recv;
@@ -20,6 +20,16 @@ use send::{Send, SendState};
 
 mod state;
 pub(crate) use state::StreamsState;
+
+/// Allocate one ID below the stream count granted for this direction.
+fn allocate(side: Side, dir: Dir, next: &mut u64, limit: u64) -> Option<StreamId> {
+	if *next >= limit {
+		return None;
+	}
+	let id = StreamId::new(side, dir, *next);
+	*next += 1;
+	Some(id)
+}
 
 /// Access to streams
 pub struct Streams<'a> {
@@ -43,7 +53,12 @@ impl<'a> Streams<'a> {
 			return None;
 		}
 
-		if self.state.next[dir as usize] >= self.state.max[dir as usize] {
+		let Some(id) = allocate(
+			self.state.side,
+			dir,
+			&mut self.state.next[dir as usize],
+			self.state.max[dir as usize],
+		) else {
 			// One STREAMS_BLOCKED per limit: each refusal past the first would cost a packet of
 			// its own, saying what the peer already heard
 			if !mem::replace(&mut self.state.open_refused[dir as usize], true) {
@@ -51,10 +66,7 @@ impl<'a> Streams<'a> {
 				self.state.waits.wake_transmit();
 			}
 			return None;
-		}
-
-		self.state.next[dir as usize] += 1;
-		let id = StreamId::new(self.state.side, dir, self.state.next[dir as usize] - 1);
+		};
 		self.state.insert_local(id);
 		self.state.send_streams += 1;
 
@@ -75,20 +87,20 @@ impl<'a> Streams<'a> {
 
 	/// Accept a stream the peer opened, as [`Self::poll_accept`] does without waiting
 	pub(crate) fn accept(&mut self, dir: Dir) -> Option<StreamId> {
-		if self.state.next_remote[dir as usize] == self.state.next_reported_remote[dir as usize] {
-			return None;
-		}
-
-		let x = self.state.next_reported_remote[dir as usize];
-		self.state.next_reported_remote[dir as usize] = x + 1;
-		self.state.materialize(StreamId::new(!self.state.side, dir, x));
+		let id = allocate(
+			!self.state.side,
+			dir,
+			&mut self.state.next_reported_remote[dir as usize],
+			self.state.next_remote[dir as usize],
+		)?;
+		self.state.materialize(id);
 		if dir == Dir::Bi {
 			self.state.send_streams += 1;
 		}
 		// A quiesce waiting on the stream can end it now.
 		self.state.waits.wake_ended();
 
-		Some(StreamId::new(!self.state.side, dir, x))
+		Some(id)
 	}
 
 	/// Open a stream, its sending half scheduled by `options`, or wait for the peer to allow

@@ -26,7 +26,7 @@ impl VarInt {
 
 	/// Succeeds iff `x` < 2^62
 	pub fn from_u64(x: u64) -> Result<Self, VarIntBoundsExceeded> {
-		if x < 2u64.pow(62) {
+		if x < 1 << 62 {
 			Ok(Self(x))
 		} else {
 			Err(VarIntBoundsExceeded)
@@ -56,13 +56,13 @@ impl VarInt {
 	pub(crate) const fn size(self) -> usize {
 		let x = self.0;
 		#[expect(clippy::panic, reason = "VarInt constructors enforce the 62-bit limit")]
-		if x < 2u64.pow(6) {
+		if x < 1 << 6 {
 			1
-		} else if x < 2u64.pow(14) {
+		} else if x < 1 << 14 {
 			2
-		} else if x < 2u64.pow(30) {
+		} else if x < 1 << 30 {
 			4
-		} else if x < 2u64.pow(62) {
+		} else if x < 1 << 62 {
 			8
 		} else {
 			panic!("malformed VarInt");
@@ -174,13 +174,13 @@ impl Codec for VarInt {
 
 	fn encode<B: BufMut>(&self, w: &mut B) {
 		let x = self.0;
-		if x < 2u64.pow(6) {
+		if x < 1 << 6 {
 			w.put_u8(x as u8);
-		} else if x < 2u64.pow(14) {
+		} else if x < 1 << 14 {
 			w.put_u16((0b01 << 14) | x as u16);
-		} else if x < 2u64.pow(30) {
+		} else if x < 1 << 30 {
 			w.put_u32((0b10 << 30) | x as u32);
-		} else if x < 2u64.pow(62) {
+		} else if x < 1 << 62 {
 			w.put_u64((0b11 << 62) | x);
 		} else {
 			unreachable!("malformed VarInt")

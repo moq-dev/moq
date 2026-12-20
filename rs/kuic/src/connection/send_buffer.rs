@@ -42,6 +42,7 @@ fn fit(range: Range<u64>, mut max_len: usize) -> (u64, bool) {
 	// When the offset is known, we know how many bytes are required to encode it.
 	// Offset 0 requires no space
 	if range.start != 0 {
+		// SAFETY: writes stop at the stream credit, and retransmits cover only sent bytes.
 		max_len -= VarInt::size(unsafe { VarInt::from_u64_unchecked(range.start) });
 	}
 	let len = range.end - range.start;
@@ -81,6 +82,16 @@ struct Segment {
 }
 
 impl SendBuffer {
+	/// Induction step after acknowledging all bytes through the previous write.
+	#[cfg(kani)]
+	pub(super) fn at_offset(base: VarInt) -> Self {
+		Self {
+			offset: base.into_inner(),
+			unsent: base.into_inner(),
+			..Self::new()
+		}
+	}
+
 	/// Construct an empty buffer at the initial offset
 	pub(super) fn new() -> Self {
 		Self::default()

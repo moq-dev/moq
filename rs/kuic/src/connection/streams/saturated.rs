@@ -355,7 +355,7 @@ fn blocked_streams_hold_no_turn() {
 	let open = sender.group(0);
 	let blocked = sender.open(Some(&blocked), 0, 5_000);
 	let open = sender.open(Some(&open), 0, 5_000);
-	let unlimited = 1 << 60;
+	let unlimited = VarInt::from_u64(1 << 60).unwrap();
 	sender.state.received_max_stream_data(open, unlimited).unwrap();
 	sender.write(open, 1_000_000);
 

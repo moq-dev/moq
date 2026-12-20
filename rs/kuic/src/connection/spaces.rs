@@ -5,6 +5,7 @@ use std::{
 	ops::{Index, IndexMut, Range},
 };
 
+use bytes::Bytes;
 use rand::{Rng, RngExt};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use tracing::trace;
@@ -31,6 +32,13 @@ pub(super) struct PacketSpace {
 	pub(super) sent_with_keys: u64,
 }
 
+fn crypto_end(offset: u64, len: u64) -> Result<u64, TransportError> {
+	offset
+		.checked_add(len)
+		.filter(|&end| end <= VarInt::MAX.into_inner())
+		.ok_or_else(|| TransportError::INTERNAL_ERROR("CRYPTO stream exhausted"))
+}
+
 impl PacketSpace {
 	/// The bytes a 1-RTT packet spends on its header and AEAD tag, with this space's keys, a
 	/// `cid_len`-byte connection ID, and a `pn_len`-byte packet number
@@ -49,6 +57,32 @@ impl PacketSpace {
 			crypto_offset: 0,
 			sent_with_keys: 0,
 		}
+	}
+
+	/// Queue TLS output only if every split of it has a representable offset.
+	pub(super) fn append_crypto(&mut self, data: Bytes) -> Result<&frame::Crypto, TransportError> {
+		let offset = self.crypto_offset;
+		self.crypto_offset = crypto_end(offset, data.len() as u64)?;
+		self.pending.crypto.push_back(frame::Crypto { offset, data });
+		Ok(self.pending.crypto.back().unwrap())
+	}
+
+	/// Take a prefix that fits, retaining the unsent suffix ahead of later TLS output.
+	pub(super) fn take_crypto(&mut self, room: usize) -> Option<frame::Crypto> {
+		let mut frame = self.pending.crypto.pop_front()?;
+		// Reserve the type, exact offset and a two-byte length, even on large paths.
+		let offset = VarInt::from_u64(frame.offset).unwrap();
+		let budget = room - 1 - offset.size() - 2;
+		let len = frame.data.len().min((1 << 14) - 1).min(budget);
+		let data = frame.data.split_to(len);
+		if !frame.data.is_empty() {
+			frame.offset += len as u64;
+			self.pending.crypto.push_front(frame);
+		}
+		Some(frame::Crypto {
+			offset: offset.into_inner(),
+			data,
+		})
 	}
 
 	/// Drop the keys and the buffers only sending and receiving here used

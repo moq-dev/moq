@@ -293,6 +293,21 @@ enum Episode {
 	Since(Instant),
 }
 
+fn remote_grant(limit: u64, allocated: u64, desired: u64) -> u64 {
+	desired
+		.saturating_sub(allocated)
+		.min(MAX_STREAM_COUNT.saturating_sub(limit))
+}
+
+fn raise_limit(current: &mut u64, count: u64) -> Result<bool, TransportError> {
+	if count > MAX_STREAM_COUNT {
+		return Err(TransportError::FRAME_ENCODING_ERROR("unrepresentable stream limit"));
+	}
+	let raised = count > *current;
+	*current = count.max(*current);
+	Ok(raised)
+}
+
 impl StreamsState {
 	pub(crate) fn new(
 		side: Side,
@@ -399,9 +414,11 @@ impl StreamsState {
 	/// to be open, and notify the peer if the window has moved
 	fn ensure_remote_streams(&mut self, dir: Dir) {
 		// RFC 9000 caps a stream count at 2^60: a peer refuses a larger MAX_STREAMS.
-		let new_count = self.max_concurrent_remote_count[dir as usize]
-			.saturating_sub(self.allocated_remote_count[dir as usize])
-			.min(MAX_STREAM_COUNT.saturating_sub(self.max_remote[dir as usize]));
+		let new_count = remote_grant(
+			self.max_remote[dir as usize],
+			self.allocated_remote_count[dir as usize],
+			self.max_concurrent_remote_count[dir as usize],
+		);
 		self.allocated_remote_count[dir as usize] += new_count;
 		self.max_remote[dir as usize] += new_count;
 	}
@@ -1331,13 +1348,7 @@ impl StreamsState {
 	}
 
 	pub(crate) fn received_max_streams(&mut self, dir: Dir, count: u64) -> Result<(), TransportError> {
-		if count > MAX_STREAM_COUNT {
-			return Err(TransportError::FRAME_ENCODING_ERROR("unrepresentable stream limit"));
-		}
-
-		let current = &mut self.max[dir as usize];
-		if count > *current {
-			*current = count;
+		if raise_limit(&mut self.max[dir as usize], count)? {
 			self.streams_blocked[dir as usize] = false;
 			self.open_refused[dir as usize] = false;
 			self.waits.wake_open(dir);
@@ -1352,7 +1363,7 @@ impl StreamsState {
 		self.distribute();
 	}
 
-	pub(crate) fn received_max_stream_data(&mut self, id: StreamId, offset: u64) -> Result<(), TransportError> {
+	pub(crate) fn received_max_stream_data(&mut self, id: StreamId, offset: VarInt) -> Result<(), TransportError> {
 		self.validate_send_id(id).inspect_err(|_| {
 			debug!("received illegal MAX_STREAM_DATA frame");
 		})?;
@@ -2459,7 +2470,7 @@ mod tests {
 		.unwrap();
 		// Late stream credit must not register a terminal writer again.
 		for &id in &ids[..3] {
-			server.received_max_stream_data(id, 2048).unwrap();
+			server.received_max_stream_data(id, VarInt::from_u32(2048)).unwrap();
 		}
 		let wakes = |writers: &[Counter]| writers.iter().map(Counter::wakes).collect::<Vec<_>>();
 		let before = wakes(&writers);
@@ -4264,7 +4275,7 @@ mod tests {
 		let mut server = make(Side::Server);
 		// The limit is 128 streams, so the client may open the streams 0 to 127.
 		let id = StreamId::new(Side::Client, Dir::Bi, 1 << 40);
-		let result = server.received_max_stream_data(id, 1);
+		let result = server.received_max_stream_data(id, VarInt::from_u32(1));
 		assert_eq!(
 			result.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
@@ -6270,7 +6281,7 @@ mod tests {
 			),
 		] {
 			let mut server = make(Side::Server);
-			let result = server.received_max_stream_data(id, 1);
+			let result = server.received_max_stream_data(id, VarInt::from_u32(1));
 			assert_eq!(result.map_err(|e| e.code), Err(expected), "MAX_STREAM_DATA {id:?}");
 			let result = server.received_stop_sending(id, 0u32.into());
 			assert_eq!(result.map_err(|e| e.code), Err(expected), "STOP_SENDING {id:?}");
@@ -6299,7 +6310,9 @@ mod tests {
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
 		);
 		assert_eq!(
-			client.received_max_stream_data(id, 1).map_err(|e| e.code),
+			client
+				.received_max_stream_data(id, VarInt::from_u32(1))
+				.map_err(|e| e.code),
 			Err(TransportErrorCode::STREAM_LIMIT_ERROR),
 		);
 
@@ -6315,7 +6328,7 @@ mod tests {
 		);
 		assert!(!buf.is_empty());
 
-		assert_eq!(client.received_max_stream_data(id, 1), Ok(()));
+		assert_eq!(client.received_max_stream_data(id, VarInt::from_u32(1)), Ok(()));
 		assert!(client.received_stop_sending(id, 0u32.into()).is_ok());
 		assert!(client.received(frame(), 1).is_ok());
 	}
@@ -6407,5 +6420,39 @@ mod tests {
 			server.received(frame(1000, 1), 1).unwrap_err().code,
 			TransportErrorCode::FLOW_CONTROL_ERROR
 		);
+	}
+}
+
+#[cfg(kani)]
+mod proofs {
+	use super::*;
+
+	#[kani::proof]
+	fn granted_stream_ids_fit() {
+		let mut limit = 0;
+		let count: u64 = kani::any();
+		let result = raise_limit(&mut limit, count);
+		assert_eq!(result.is_ok(), count <= 1 << 60);
+		assert_eq!(limit, if result.is_ok() { count } else { 0 });
+		let allocated = kani::any_where(|&n| n <= limit);
+		let grant = remote_grant(limit, allocated, kani::any());
+		assert!(allocated + grant <= limit + grant);
+		assert!(limit + grant <= 1 << 60);
+		if kani::any() {
+			limit += grant;
+		}
+		let mut next: u64 = kani::any();
+		let index = next;
+		let side = if kani::any() { Side::Client } else { Side::Server };
+		let dir = if kani::any() { Dir::Bi } else { Dir::Uni };
+		let id = super::super::allocate(side, dir, &mut next, limit);
+		assert_eq!(id.is_some(), index < limit);
+		if let Some(id) = id {
+			assert_eq!(next, index + 1);
+			assert_eq!(id.index(), index);
+			assert_eq!(id.initiator(), side);
+			assert_eq!(id.dir(), dir);
+			assert!(VarInt::from(id) <= VarInt::MAX);
+		}
 	}
 }

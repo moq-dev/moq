@@ -177,7 +177,7 @@ pub(crate) enum Frame {
 	NewToken(NewToken),
 	Stream(Stream),
 	MaxData(VarInt),
-	MaxStreamData { id: StreamId, offset: u64 },
+	MaxStreamData { id: StreamId, offset: VarInt },
 	MaxStreams { dir: Dir, count: u64 },
 	DataBlocked { offset: u64 },
 	StreamDataBlocked { id: StreamId, offset: u64 },
@@ -926,7 +926,7 @@ impl Iter {
 			FrameType::MAX_DATA => Frame::MaxData(self.bytes.get()?),
 			FrameType::MAX_STREAM_DATA => Frame::MaxStreamData {
 				id: self.bytes.get()?,
-				offset: self.bytes.get_var()?,
+				offset: self.bytes.get()?,
 			},
 			FrameType::MAX_STREAMS_BIDI => Frame::MaxStreams {
 				dir: Dir::Bi,

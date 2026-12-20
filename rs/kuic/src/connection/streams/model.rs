@@ -64,8 +64,8 @@ impl Machine for Sender {
 					if !finished && !reset {
 						limit = 3;
 					}
-					s.received_max_stream_data(id, 3).unwrap();
-					s.received_max_stream_data(id, 0).unwrap();
+					s.received_max_stream_data(id, VarInt::from_u32(3)).unwrap();
+					s.received_max_stream_data(id, VarInt::from_u32(0)).unwrap();
 				}
 				Event::Write => {
 					let poll = tx.try_write(&mut &b"x"[..]);
