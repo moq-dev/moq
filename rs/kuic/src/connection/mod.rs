@@ -70,7 +70,7 @@ mod packet_crypto;
 use packet_crypto::PrevCrypto;
 
 mod paths;
-use paths::{Challenge, Path, PathData, PathState, Report};
+use paths::{Challenge, Path, PathData, PathState, Report, same_local};
 
 pub(crate) mod qlog;
 use qlog::QlogSink;
@@ -769,7 +769,7 @@ impl<R: Route> Conn<R> {
 		let challenge_due = p
 			.prev
 			.as_deref()
-			.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending));
+			.is_some_and(|(_, prev, _)| prev.challenge.is_some_and(|challenge| challenge.pending));
 		let keep_alive_probe_due = p.keep_alive_probe;
 		if challenge_due
 			&& !self.state.is_closed()
@@ -1414,6 +1414,7 @@ impl<R: Route> Conn<R> {
 			// as the response counts in flight.
 			if space_id == SpaceId::Data
 				&& !held && num_datagrams == 1
+				&& let current_local_ip = R::local(self, path)
 				&& let p = &mut self.paths[path]
 				&& !p.responses.is_empty()
 				// Padded to the smallest maximum datagram size only as far as that address's
@@ -1422,9 +1423,10 @@ impl<R: Route> Conn<R> {
 				&& let validated = p
 					.prev
 					.as_deref()
-					.filter(|(_, prev)| prev.validated)
-					.map(|(_, prev)| prev.remote)
-				&& let Some((token, remote, pad)) = p.responses.pop_off_path(p.data.remote, validated)
+					.filter(|(_, prev, _)| prev.validated)
+					.map(|(_, prev, ip)| (prev.remote, *ip))
+				&& let Some((token, remote, local_ip, pad)) =
+					p.responses.pop_off_path(p.data.remote, current_local_ip, validated)
 			{
 				// `unwrap` guaranteed to succeed because `builder_storage` was populated just
 				// above.
@@ -1450,7 +1452,7 @@ impl<R: Route> Conn<R> {
 					size: buf.len(),
 					ecn: None,
 					segment_size: None,
-					local_ip: R::local(self, path),
+					local_ip,
 				});
 			}
 
@@ -1667,7 +1669,8 @@ impl<R: Route> Conn<R> {
 
 	/// Send PATH_CHALLENGE for a previous path if necessary
 	fn send_path_challenge(&mut self, now: Instant, path: R::Path, buf: &mut Vec<u8>) -> Option<Transmit> {
-		let (prev_cid, prev_path) = self.paths[path].prev.as_deref_mut()?;
+		let (prev_cid, prev_path, ip) = self.paths[path].prev.as_deref_mut()?;
+		let local_ip = *ip;
 		let challenge = prev_path.challenge.as_mut().filter(|challenge| challenge.pending)?;
 		challenge.pending = false;
 		let token = challenge.token;
@@ -1706,7 +1709,7 @@ impl<R: Route> Conn<R> {
 			size: buf.len(),
 			ecn: None,
 			segment_size: None,
-			local_ip: R::local(self, path),
+			local_ip,
 		})
 	}
 
@@ -1797,6 +1800,7 @@ impl<R: Route> Conn<R> {
 			now,
 			arrival,
 			remote,
+			local_ip,
 			ecn,
 			first_decode,
 			remaining,
@@ -1833,22 +1837,25 @@ impl<R: Route> Conn<R> {
 
 		// Coalesced packets share the datagram's arrival
 		self.arrival = arrival;
-		let step = self.handle_decode(now, path, remote, ecn, first_decode);
+		let step = self.handle_decode(now, path, remote, local_ip, ecn, first_decode);
 		// The path's current 4-tuple might have changed inside `handle_decode`, since the packet
 		// could have triggered a migration. Make sure the data received is accounted for the most
 		// recent one by reading it after `handle_decode`. A datagram from any other address, which
 		// was dropped or answered there, raises no path's anti-amplification limit (RFC 9000
 		// section 8.1). A validated path has no limit, and never will again, so it counts without
 		// asking where the datagram came from.
-		let data = &mut self.paths[path].data;
-		let credited = data.validated || data.remote == remote;
+		let data = &self.paths[path].data;
+		let credited = data.validated || (data.remote == remote && same_local(local_ip, R::local(self, path)));
 		if credited {
+			let data = &mut self.paths[path].data;
 			data.total_recvd = data.total_recvd.saturating_add(data_len as u64);
 		}
 
 		let rest = match step {
 			Step::Promote => Some(remaining),
-			Step::Next => remaining.and_then(|data| self.handle_coalesced(now, path, remote, ecn, data, credited)),
+			Step::Next => {
+				remaining.and_then(|data| self.handle_coalesced(now, path, remote, local_ip, ecn, data, credited))
+			}
 		};
 		self.arrival = None;
 		if let Some(rest) = rest {
@@ -1856,6 +1863,7 @@ impl<R: Route> Conn<R> {
 				now,
 				arrival,
 				remote,
+				local_ip,
 				ecn,
 				rest,
 				was_anti_amplification_blocked,
@@ -1921,12 +1929,8 @@ impl<R: Route> Conn<R> {
 			}
 			// A one-path connection issued no connection ID for another path, so the endpoint
 			// routes it none of their datagrams
-			OtherEvent::PathDatagram(PathDatagram {
-				path,
-				local_ip,
-				datagram,
-			}) => match R::many(self) {
-				Some(conn) => conn.handle_path_datagram(path, local_ip, datagram),
+			OtherEvent::PathDatagram(PathDatagram { path, datagram }) => match R::many(self) {
+				Some(conn) => conn.handle_path_datagram(path, datagram),
 				None => debug_assert!(false, "datagram for {path:?}, which this connection never opened"),
 			},
 		}
@@ -2241,7 +2245,7 @@ impl<R: Route> Conn<R> {
 		self.bandwidth_probe.set_target(bytes_per_second);
 		self.paths.for_each_mut(|p| {
 			bandwidth_probe::report_target(&mut *p.data.congestion, bytes_per_second);
-			if let Some((_, prev)) = p.prev.as_deref_mut() {
+			if let Some((_, prev, _)) = p.prev.as_deref_mut() {
 				bandwidth_probe::report_target(&mut *prev.congestion, bytes_per_second);
 			}
 		});
@@ -2258,7 +2262,7 @@ impl<R: Route> Conn<R> {
 			p.rebuild_congestion(now, || rng.random(), config);
 			ack_frequency.sync_controller(&mut p.data);
 			bandwidth_probe::report_target(&mut *p.data.congestion, target);
-			if let Some((_, prev)) = p.prev.as_deref_mut() {
+			if let Some((_, prev, _)) = p.prev.as_deref_mut() {
 				ack_frequency.sync_controller(prev);
 				bandwidth_probe::report_target(&mut *prev.congestion, target);
 			}
@@ -2844,7 +2848,7 @@ impl<R: Route> Conn<R> {
 			path: R::id(path),
 			space: &mut p.spaces[pn_space],
 			data: &mut p.data,
-			prev: p.prev.as_deref_mut().map(|(_, prev)| prev),
+			prev: p.prev.as_deref_mut().map(|(_, prev, _)| prev),
 			stats: &mut p.stats,
 			pending: &mut packets.pending,
 			streams: &mut self.streams,
@@ -3385,7 +3389,14 @@ impl<R: Route> Conn<R> {
 			false,
 		);
 
-		self.process_decrypted_packet(PacketTime::live(now), path, remote, Some(packet_number), packet.into())?;
+		self.process_decrypted_packet(
+			PacketTime::live(now),
+			path,
+			remote,
+			R::local(self, path),
+			Some(packet_number),
+			packet.into(),
+		)?;
 		// The first packet can already close the connection, as a client's close sent before
 		// its first flight reached us, which needs the bookkeeping of any other packet.
 		self.finish_packet(now, path, remote, Ok(()), false, false);
@@ -3393,12 +3404,13 @@ impl<R: Route> Conn<R> {
 		// moves the connection with the rest of the datagram. The path took this datagram's
 		// address, so all of it counts.
 		if let Some(data) = remaining
-			&& let Some(rest) = self.handle_coalesced(now, path, remote, ecn, data, true)
+			&& let Some(rest) = self.handle_coalesced(now, path, remote, R::local(self, path), ecn, data, true)
 		{
 			return Ok(Some(Promote {
 				now,
 				arrival: None,
 				remote,
+				local_ip: R::local(self, path),
 				ecn,
 				rest,
 				was_anti_amplification_blocked: false,
@@ -3573,11 +3585,16 @@ impl<R: Route> Conn<R> {
 	/// `credited` is whether the datagram's bytes count toward the path's anti-amplification
 	/// limit: whether it came from the path's address, after any migration its first packet made,
 	/// while the path still has a limit.
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "the datagram metadata is passed unchanged to each coalesced packet"
+	)]
 	fn handle_coalesced(
 		&mut self,
 		now: Instant,
 		path: R::Path,
 		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
 		ecn: Option<EcnCodepoint>,
 		data: BytesMut,
 		credited: bool,
@@ -3594,7 +3611,7 @@ impl<R: Route> Conn<R> {
 			) {
 				Ok((partial_decode, rest)) => {
 					remaining = rest;
-					if let Step::Promote = self.handle_decode(now, path, remote, ecn, partial_decode) {
+					if let Step::Promote = self.handle_decode(now, path, remote, local_ip, ecn, partial_decode) {
 						// What follows counts once the new route reads it
 						if credited && let Some(tail) = &remaining {
 							let data = &mut self.paths[path].data;
@@ -3617,6 +3634,7 @@ impl<R: Route> Conn<R> {
 		now: Instant,
 		path: R::Path,
 		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
 		ecn: Option<EcnCodepoint>,
 		partial_decode: PartialDecode,
 	) -> Step {
@@ -3631,16 +3649,29 @@ impl<R: Route> Conn<R> {
 			self.recover_crypto_early(now, path, Missing::Theirs);
 		}
 		match packet_crypto::unprotect_header(partial_decode, &self.spaces, self.path_reset_token(path)) {
-			Some(decoded) => self.handle_packet(now, path, remote, ecn, decoded.packet, decoded.stateless_reset),
+			Some(decoded) => self.handle_packet(
+				now,
+				path,
+				remote,
+				local_ip,
+				ecn,
+				decoded.packet,
+				decoded.stateless_reset,
+			),
 			None => Step::Next,
 		}
 	}
 
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "the datagram metadata is passed unchanged to packet processing"
+	)]
 	fn handle_packet(
 		&mut self,
 		now: Instant,
 		path: R::Path,
 		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
 		ecn: Option<EcnCodepoint>,
 		packet: Option<Packet>,
 		stateless_reset: bool,
@@ -3726,6 +3757,7 @@ impl<R: Route> Conn<R> {
 							received: now,
 							arrival: self.arrival,
 							remote,
+							local_ip,
 							ecn,
 							number,
 							packet,
@@ -3747,7 +3779,15 @@ impl<R: Route> Conn<R> {
 						return Step::Next;
 					}
 
-					self.process_authenticated_packet(PacketTime::live(now), path, remote, ecn, number, packet)
+					self.process_authenticated_packet(
+						PacketTime::live(now),
+						path,
+						remote,
+						local_ip,
+						ecn,
+						number,
+						packet,
+					)
 				}
 			}
 		};
@@ -3788,6 +3828,7 @@ impl<R: Route> Conn<R> {
 				},
 				R::ZERO,
 				early.remote,
+				early.local_ip,
 				early.ecn,
 				Some(early.number),
 				early.packet,
@@ -3828,6 +3869,7 @@ impl<R: Route> Conn<R> {
 			now,
 			arrival,
 			remote,
+			local_ip,
 			ecn,
 			rest,
 			was_anti_amplification_blocked,
@@ -3838,7 +3880,7 @@ impl<R: Route> Conn<R> {
 		if let Some(data) = rest {
 			// The packet that completed the handshake came from path 0's address, as the
 			// handshake accepts no other
-			let promoted = self.handle_coalesced(now, R::ZERO, remote, ecn, data, true);
+			let promoted = self.handle_coalesced(now, R::ZERO, remote, local_ip, ecn, data, true);
 			debug_assert!(promoted.is_none(), "the handshake completes once");
 		}
 		self.arrival = None;
@@ -3846,11 +3888,16 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Process a packet that has been decrypted and authenticated
+	#[expect(
+		clippy::too_many_arguments,
+		reason = "the datagram metadata is passed unchanged to authenticated processing"
+	)]
 	fn process_authenticated_packet(
 		&mut self,
 		time: PacketTime,
 		path: R::Path,
 		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
 		ecn: Option<EcnCodepoint>,
 		number: Option<u64>,
 		packet: Packet,
@@ -3863,7 +3910,7 @@ impl<R: Route> Conn<R> {
 			};
 			self.on_packet_authenticated(time, path, packet.header.space(), ecn, number, spin);
 		}
-		let result = self.process_decrypted_packet(time, path, remote, number, packet);
+		let result = self.process_decrypted_packet(time, path, remote, local_ip, number, packet);
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
 		// Version Negotiation packet. One from another address, such as a probe of a new path,
 		// says nothing of the active one.
@@ -3956,6 +4003,7 @@ impl<R: Route> Conn<R> {
 		time: PacketTime,
 		path: R::Path,
 		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
 		number: Option<u64>,
 		packet: Packet,
 	) -> Result<(), Error> {
@@ -3966,7 +4014,7 @@ impl<R: Route> Conn<R> {
 		let state = match &mut self.state {
 			State::Established => {
 				match packet.header.space() {
-					SpaceId::Data => self.process_payload(time, path, remote, number.unwrap(), packet)?,
+					SpaceId::Data => self.process_payload(time, path, remote, local_ip, number.unwrap(), packet)?,
 					_ if packet.header.has_frames() => self.process_early_payload(now, path, packet)?,
 					_ => {
 						trace!("discarding unexpected pre-handshake packet");
@@ -4293,6 +4341,7 @@ impl<R: Route> Conn<R> {
 		time: PacketTime,
 		path: R::Path,
 		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
 		number: u64,
 		packet: Packet,
 	) -> Result<(), TransportError> {
@@ -4373,10 +4422,18 @@ impl<R: Route> Conn<R> {
 					close = Some(reason);
 				}
 				Frame::PathChallenge(token) => {
+					let current_local_ip = R::local(self, path);
 					let p = &mut self.paths[path];
-					p.responses
-						.push(number, token, remote, p.data.remote, mem::take(&mut packet_len));
-					if remote == self.paths[path].data.remote {
+					p.responses.push(
+						number,
+						token,
+						remote,
+						local_ip,
+						p.data.remote,
+						current_local_ip,
+						mem::take(&mut packet_len),
+					);
+					if remote == p.data.remote && same_local(local_ip, current_local_ip) {
 						// PATH_CHALLENGE on active path, possible off-path packet forwarding
 						// attack. Send a non-probing packet on it to recover it.
 						let ack_frequency = self.peer_supports_ack_frequency();
@@ -4387,7 +4444,7 @@ impl<R: Route> Conn<R> {
 						}
 					}
 				}
-				Frame::PathResponse(token) => self.received_path_response(now, path, remote, token),
+				Frame::PathResponse(token) => self.received_path_response(now, path, remote, local_ip, token),
 				Frame::MaxData(bytes) => {
 					self.streams.received_max_data(bytes);
 				}
@@ -4639,19 +4696,14 @@ impl<R: Route> Conn<R> {
 		}
 
 		// The packet may have abandoned its own path, which then migrates nowhere
-		if remote != self.paths[path].data.remote
+		let on_path = remote == self.paths[path].data.remote && same_local(local_ip, R::local(self, path));
+		if self.side.remote_may_migrate()
+			&& !on_path
 			&& !is_probing_packet
 			&& number == self.paths[path].spaces[SpaceId::Data].rx_packet
 			&& self.paths[path].is_open()
 		{
-			let ConnectionSide::Server { server_config } = &self.side else {
-				panic!("packets from unknown remote should be dropped by clients");
-			};
-			debug_assert!(
-				server_config.migration,
-				"migration-initiating packets should have been dropped immediately"
-			);
-			self.migrate(now, path, remote);
+			self.migrate(now, path, remote, local_ip.or(R::local(self, path)));
 			// Break linkability, if possible
 			self.update_rem_cid(path)?;
 			self.paths[path].spin = false;
@@ -4661,14 +4713,23 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Handle a PATH_RESPONSE received on `path` from `remote`
-	fn received_path_response(&mut self, now: Instant, path: R::Path, remote: SocketAddr, token: u64) {
+	fn received_path_response(
+		&mut self,
+		now: Instant,
+		path: R::Path,
+		remote: SocketAddr,
+		local_ip: Option<IpAddr>,
+		token: u64,
+	) {
 		let timeout = self.validation_window(path);
+		let current_local_ip = R::local(self, path);
 		let p = &mut self.paths[path];
 		if let Some(challenge) = p.data.challenge.filter(|challenge| challenge.token == token)
 			&& remote == p.data.remote
+			&& same_local(local_ip, current_local_ip)
 		{
 			p.data.validated = true;
-			if let Some((_, prev)) = p.prev.as_deref_mut() {
+			if let Some((_, prev, _)) = p.prev.as_deref_mut() {
 				prev.challenge = None;
 			}
 			if challenge.short {
@@ -4681,8 +4742,9 @@ impl<R: Route> Conn<R> {
 				trace!(%path, "new path validated");
 				self.finish_validation(now, path);
 			}
-		} else if let Some((_, prev)) = p.prev.as_deref_mut()
+		} else if let Some((_, prev, ip)) = p.prev.as_deref_mut()
 			&& remote == prev.remote
+			&& same_local(local_ip, *ip)
 			&& prev.challenge.is_some_and(|challenge| challenge.token == token)
 		{
 			// The previous path still works, so a migration back to it skips validation
@@ -4717,7 +4779,7 @@ impl<R: Route> Conn<R> {
 
 		debug!(%path, "path validation failed");
 		match p.prev.take() {
-			Some(prev) => self.fall_back(now, path, prev.1),
+			Some(prev) => self.fall_back(now, path, prev.1, prev.2),
 			None if path == R::ZERO => p.data.challenge = None,
 			// A path of its own, which never validated
 			None => {
@@ -4885,14 +4947,17 @@ impl<R: Route> Conn<R> {
 		Ok(())
 	}
 
-	fn migrate(&mut self, now: Instant, path: R::Path, remote: SocketAddr) {
+	fn migrate(&mut self, now: Instant, path: R::Path, remote: SocketAddr, local_ip: Option<IpAddr>) {
 		trace!(%remote, "migration initiated");
 		// The peer is back on the address validated before an apparent migration, which was
 		// spurious, as when an attacker forwards a copy of its packet (RFC 9000 §9.3.3). Return to
 		// that path, skipping validation and keeping its loss detection and congestion state (§9.3).
-		if let Some(prev) = self.paths[path].prev.take_if(|prev| prev.1.remote == remote) {
+		if let Some(prev) = self.paths[path]
+			.prev
+			.take_if(|prev| prev.1.remote == remote && same_local(local_ip, prev.2))
+		{
 			trace!("returning to the previous path");
-			self.fall_back(now, path, prev.1);
+			self.fall_back(now, path, prev.1, prev.2);
 			return;
 		}
 		self.path_counter = self.path_counter.wrapping_add(1);
@@ -4920,7 +4985,9 @@ impl<R: Route> Conn<R> {
 		new_path.challenge = Some(Challenge::new(self.rng.random()));
 		let prev_timeout = self.validation_window(path);
 
+		let previous_local_ip = R::local(self, path);
 		let mut prev = self.replace_path(now, path, new_path);
+		R::set_local_ip(self, path, local_ip);
 		self.datagrams().drop_oversized();
 		// A path's state reads from its 4-tuple, which validates anew
 		let was_live = prev.validated && prev.challenge.is_none();
@@ -4932,7 +4999,7 @@ impl<R: Route> Conn<R> {
 			&& let Some(cid) = self.cids[path].remote.as_ref().map(CidQueue::active)
 		{
 			prev.challenge = Some(Challenge::new(self.rng.random()));
-			self.paths[path].prev = Some(Box::new((cid, prev)));
+			self.paths[path].prev = Some(Box::new((cid, prev, previous_local_ip)));
 		}
 
 		let timeout = cmp::max(self.validation_window(path), prev_timeout);
@@ -4951,8 +5018,9 @@ impl<R: Route> Conn<R> {
 	}
 
 	/// Return to the path the peer left, abandoning the unvalidated ones it moved to
-	fn fall_back(&mut self, now: Instant, path: R::Path, prev: PathData) {
+	fn fall_back(&mut self, now: Instant, path: R::Path, prev: PathData, previous_local_ip: Option<IpAddr>) {
 		self.replace_path(now, path, prev);
+		R::set_local_ip(self, path, previous_local_ip);
 		let p = &mut self.paths[path];
 		p.data.challenge = None;
 		p.timers.stop(PathTimer::PathValidation);
@@ -5004,6 +5072,7 @@ impl<R: Route> Conn<R> {
 
 	/// Make `data` the 4-tuple `path` runs on, returning the one it replaces
 	fn replace_path(&mut self, now: Instant, path: R::Path, data: PathData) -> PathData {
+		let old_ip = R::local(self, path);
 		let p = &mut self.paths[path];
 		// The old 4-tuple's congestion wait ends with it.
 		p.observe_congestion(now, true);
@@ -5016,7 +5085,7 @@ impl<R: Route> Conn<R> {
 		// counted toward its own anti-amplification limit, so the answers still queued to it have
 		// no credit left to go off the path with
 		if !old.validated || old.challenge.is_some() {
-			p.responses.forget(old.remote);
+			p.responses.forget(old.remote, old_ip);
 		}
 		// The endpoint matches a stateless reset by the address it comes from, which this one
 		// changed, whether or not a new connection ID with its own token follows
@@ -5294,8 +5363,9 @@ impl<R: Route> Conn<R> {
 		// PATH_RESPONSE, one for each challenge received on this path
 		while buf.len() + 9 < max_size
 			&& space_id == SpaceId::Data
+			&& let current_local_ip = R::local(self, path)
 			&& let p = &mut self.paths[path]
-			&& let Some(token) = p.responses.pop_on_path(p.data.remote)
+			&& let Some(token) = p.responses.pop_on_path(p.data.remote, current_local_ip)
 		{
 			sent.non_retransmits = true;
 			sent.requires_padding = true;
@@ -6818,6 +6888,7 @@ pub(crate) struct Promote {
 	now: Instant,
 	arrival: Option<Instant>,
 	remote: SocketAddr,
+	local_ip: Option<IpAddr>,
 	ecn: Option<EcnCodepoint>,
 	/// The packets coalesced after that one
 	rest: Option<BytesMut>,
@@ -6843,6 +6914,7 @@ struct EarlyPacket {
 	received: Instant,
 	arrival: Option<Instant>,
 	remote: SocketAddr,
+	local_ip: Option<IpAddr>,
 	ecn: Option<EcnCodepoint>,
 	number: u64,
 	packet: Packet,

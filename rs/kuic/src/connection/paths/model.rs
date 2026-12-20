@@ -69,6 +69,7 @@ impl Machine for History {
 					path.prev = Some(Box::new((
 						ConnectionId::new(&[1]),
 						std::mem::replace(&mut path.data, new),
+						None,
 					)));
 				}
 				Event::RemoveFirst | Event::RemoveLast => {

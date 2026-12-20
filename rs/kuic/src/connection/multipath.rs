@@ -890,15 +890,11 @@ impl Conn<Many> {
 
 	/// Handle a datagram whose first packet named a connection ID of `path`, other than path 0,
 	/// received at `local_ip`, opening the path if the peer may
-	pub(super) fn handle_path_datagram(
-		&mut self,
-		path: PathId,
-		local_ip: Option<IpAddr>,
-		datagram: DatagramConnectionEvent,
-	) {
+	pub(super) fn handle_path_datagram(&mut self, path: PathId, datagram: DatagramConnectionEvent) {
 		let DatagramConnectionEvent {
 			now,
 			remote,
+			local_ip,
 			ref first_decode,
 			..
 		} = datagram;

@@ -7101,6 +7101,98 @@ fn preferred_address() {
 }
 
 #[test]
+fn preferred_address_probe_and_rollback() {
+	let _guard = subscribe();
+	for rebind in [false, true] {
+		let mut config = server_config();
+		config.preferred_address_v4 = Some("127.0.0.2:4434".parse().unwrap());
+		let mut pair = Pair::new(Default::default(), config);
+		let original = Some(Ipv4Addr::LOCALHOST.into());
+		let preferred = Some(Ipv4Addr::new(127, 0, 0, 2).into());
+		pair.server.local_ip = original;
+		let (client, server) = pair.connect();
+		let old = pair.client.addr;
+		let mut remote = old;
+		if rebind {
+			remote.set_port(pair.next_port());
+		}
+		pair.server.local_ip = preferred;
+		let now = pair.time;
+		let probe = pair
+			.client_conn_mut(client)
+			.forge_packet(now, SpaceId::Data, &[0x1a, 1, 2, 3, 4, 5, 6, 7, 8]);
+		pair.server.inbound.push_back((now, None, probe.as_slice().into()));
+		pair.server.drive(now, remote);
+		assert_eq!(pair.server_conn_mut(server).stats().frame_tx.path_response, 1);
+		assert!(!pair.server_conn_mut(server).has_prev_path());
+		assert_eq!(pair.server_conn_mut(server).remote_address(), old);
+		assert!(
+			pair.server
+				.outbound
+				.drain(..)
+				.any(|(tx, _)| (tx.remote, tx.local_ip) == (remote, preferred))
+		);
+
+		// Only a non-probing packet moves the path. Challenge both pairs from their own IPs.
+		let ping = pair.client_conn_mut(client).forge_packet(now, SpaceId::Data, &[1]);
+		pair.server.inbound.push_back((now, None, ping.as_slice().into()));
+		pair.server.drive(now, remote);
+		assert!(pair.server_conn_mut(server).has_prev_path());
+		let (challenge, _) = pair.server.outbound.pop_front().unwrap();
+		assert_eq!((challenge.remote, challenge.local_ip), (old, original));
+		assert!(
+			pair.server
+				.outbound
+				.drain(..)
+				.any(|(tx, _)| (tx.remote, tx.local_ip) == (remote, preferred))
+		);
+
+		// Rebind again before validation. Only the original pair is a valid fallback.
+		remote.set_port(pair.next_port());
+		let ping = pair.client_conn_mut(client).forge_packet(now, SpaceId::Data, &[1]);
+		pair.server.inbound.push_back((now, None, ping.as_slice().into()));
+		pair.server.drive(now, remote);
+		assert_eq!(pair.server_conn_mut(server).remote_address(), remote);
+		while pair.server_conn_mut(server).has_prev_path() {
+			pair.server.outbound.clear();
+			pair.time = pair.server_conn_mut(server).poll_timeout().unwrap();
+			pair.server.drive(pair.time, remote);
+		}
+		assert_eq!(pair.server_conn_mut(server).remote_address(), old);
+		pair.server_conn_mut(server).ping();
+		pair.server.drive(pair.time, old);
+		assert!(!pair.server.outbound.is_empty());
+		assert!(
+			pair.server
+				.outbound
+				.iter()
+				.all(|(tx, _)| (tx.remote, tx.local_ip) == (old, original))
+		);
+	}
+}
+
+#[test]
+fn preferred_address_ignores_disabled_migration_and_mapped_aliases() {
+	let _guard = subscribe();
+	for migration in [false, true] {
+		let mut config = server_config();
+		config.migration = migration;
+		let mut pair = Pair::new(Default::default(), config);
+		pair.server.local_ip = Some(Ipv4Addr::LOCALHOST.into());
+		let (client, server) = pair.connect();
+		pair.server.local_ip = Some(if migration {
+			Ipv4Addr::LOCALHOST.to_ipv6_mapped().into()
+		} else {
+			Ipv4Addr::new(127, 0, 0, 2).into()
+		});
+		pair.client_conn_mut(client).ping();
+		pair.drive_client();
+		pair.server.drive(pair.time, pair.client.addr);
+		assert!(!pair.server_conn_mut(server).has_prev_path());
+	}
+}
+
+#[test]
 fn handshake_sequence() {
 	let _guard = subscribe();
 
