@@ -11,6 +11,7 @@
 //! wrapper over the two.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 pub mod auth;
 pub mod cache;
 /// Joining other relays into a cluster that shares one origin.

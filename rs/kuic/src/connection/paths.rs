@@ -817,6 +817,7 @@ impl<T> std::ops::IndexMut<PathId> for PathMap<T> {
 
 #[cold]
 #[inline(never)]
+#[expect(clippy::panic, reason = "Index and IndexMut require an existing path")]
 fn missing(id: PathId) -> ! {
 	panic!("no {id:?}")
 }

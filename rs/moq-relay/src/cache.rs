@@ -312,6 +312,10 @@ impl Pressure {
 			Self::Psi(watch) => {
 				let interval = !watch.covers_cgroup();
 				let fired = async {
+					#[expect(
+						clippy::panic,
+						reason = "losing the cgroup trigger requires a driver restart to re-arm it"
+					)]
 					if let Err(err) = watch.fired().await {
 						// A trigger is lost only with its cgroup, which cannot go while this
 						// process is in it; a process moved out watches the wrong cgroup anyway.

@@ -323,6 +323,7 @@ impl Timestamp {
 	const fn new_const(value: u64, scale: Timescale) -> Self {
 		match Self::new(value, scale) {
 			Ok(time) => time,
+			#[expect(clippy::panic, reason = "new_const checks timestamp literals at compile time")]
 			Err(_) => panic!("timestamp value exceeds 2^61 - 1"),
 		}
 	}

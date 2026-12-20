@@ -2005,6 +2005,7 @@ impl NamespaceSubscription {
 					self.state = NamespaceSubscriptionState::Done;
 					return Poll::Ready(Ok(namespaces::Ended::Local));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				NamespaceSubscriptionState::Done => panic!("NamespaceSubscription polled after it finished"),
 			}
 		}
@@ -2482,6 +2483,7 @@ impl ServePublishNamespace {
 					};
 					return Poll::Ready(delivered.and(result));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				ServeNamespaceState::Done => panic!("ServePublishNamespace polled after it finished"),
 			}
 		}
@@ -2602,6 +2604,7 @@ impl LiveAnnounce {
 				LiveStep::Updates(updates) => {
 					return updates.poll(waiter, this, stream, &self.path, &mut self.attached);
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				LiveStep::Ended => panic!("LiveAnnounce polled after it ended"),
 			}
 		}

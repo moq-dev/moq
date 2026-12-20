@@ -702,6 +702,7 @@ impl Handshaking {
 					};
 					self.step = Self::lite_step(runtime, session, version);
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				AcceptStep::Done => panic!("handshake polled after it resolved"),
 			}
 		}

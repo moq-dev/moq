@@ -243,6 +243,7 @@ fn endpoint(url: &Url) -> &'static str {
 	match url.as_str() {
 		A => A,
 		B => B,
+		#[expect(clippy::panic, reason = "the model must never dial a refused address")]
 		_ => panic!("dial to a refused address"),
 	}
 }

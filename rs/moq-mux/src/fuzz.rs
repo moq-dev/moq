@@ -287,6 +287,7 @@ fn repair_chapters(selector: u8) -> Vec<crate::container::mp4::Chapter> {
 ///
 /// A repair that rebuilds a finish leaves a file that repairs as already finished, whose boxes
 /// all decode and end with the `moov` it appended.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn mp4_repair(data: &[u8]) -> bool {
 	use crate::container::mp4;
 	use mp4_atom::DecodeMaybe;
@@ -335,6 +336,7 @@ fn crashed_recording() -> Vec<u8> {
 ///
 /// A frame that decodes encodes to one that decodes to the same timestamp, timescale, and
 /// payload.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn loc(data: &[u8]) -> bool {
 	use crate::container::loc;
 
@@ -500,6 +502,7 @@ fn imported(passthrough: bool) -> crate::catalog::hang::Catalog<()> {
 }
 
 /// The moov of an MP4 fixture.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn moov(mp4: &[u8]) -> mp4_atom::Moov {
 	use mp4_atom::DecodeMaybe;
 
@@ -523,6 +526,7 @@ fn start_codes(nals: &[&[u8]]) -> Vec<u8> {
 }
 
 /// An H.264 access unit: bbb.mp4's SPS and PPS, then an IDR slice.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn h264_stream() -> Vec<u8> {
 	let mp4_atom::Codec::Avc1(avc1) = codec(include_bytes!("container/fmp4/test_data/bbb.mp4")) else {
 		panic!("bbb.mp4 opens with its H.264 track");
@@ -541,6 +545,7 @@ fn h265_stream() -> Vec<u8> {
 }
 
 /// An AV1 temporal unit: a temporal delimiter, av1.mp4's sequence header, and a key frame.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn av1_stream() -> Vec<u8> {
 	let mp4_atom::Codec::Av01(av01) = codec(include_bytes!("container/fmp4/test_data/av1.mp4")) else {
 		panic!("av1.mp4 carries AV1");

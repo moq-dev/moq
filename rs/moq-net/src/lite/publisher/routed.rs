@@ -1356,6 +1356,7 @@ impl RequestBench {
 	pub fn new(prefixes: usize) -> Self {
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let session = crate::driver::Transport::new(local);
+		#[expect(clippy::panic, reason = "the benchmark uses synchronous in-memory streams")]
 		let Poll::Ready(Ok(stream)) = session.poll_open_uni(
 			&mut Default::default(),
 			&kio::Waiter::noop(),
@@ -1415,6 +1416,7 @@ impl RequestBench {
 		let reader = match &mut self.reader {
 			Some(reader) => reader,
 			None => {
+				#[expect(clippy::panic, reason = "the benchmark uses synchronous in-memory streams")]
 				let Poll::Ready(Ok(reader)) = self.peer.poll_accept_uni(&waiter) else {
 					panic!("the answer's stream arrives at once");
 				};
@@ -1512,6 +1514,7 @@ impl GrantBench {
 	fn session(auth: crate::auth::Link, claims: usize, mount: Option<(&str, &str)>) -> Self {
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let session = crate::driver::Transport::new(local);
+		#[expect(clippy::panic, reason = "the benchmark uses synchronous in-memory streams")]
 		let Poll::Ready(Ok(stream)) = session.poll_open_uni(
 			&mut Default::default(),
 			&kio::Waiter::noop(),
@@ -1605,6 +1608,7 @@ impl GrantBench {
 		let reader = match &mut self.reader {
 			Some(reader) => reader,
 			None => {
+				#[expect(clippy::panic, reason = "the benchmark uses synchronous in-memory streams")]
 				let Poll::Ready(Ok(reader)) = self.peer.poll_accept_uni(&waiter) else {
 					panic!("the answer's stream arrives at once");
 				};

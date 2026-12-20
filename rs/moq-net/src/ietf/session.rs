@@ -157,6 +157,7 @@ impl Machine {
 			};
 			*self = Self::Running(Box::new(launch.run()));
 		}
+		#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 		let Self::Running(running) = self else {
 			panic!("session driver polled after it finished");
 		};

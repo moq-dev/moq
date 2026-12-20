@@ -508,6 +508,7 @@ const IETF_SETUP_KIND: u8 = 26;
 ///
 /// `scratch` holds our own encoding while the second decode borrows it, as the first
 /// borrows `data`.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn roundtrip<'a, T, V>(data: &'a [u8], scratch: &'a mut Vec<u8>, version: V) -> bool
 where
 	T: Decode<'a, V> + Encode<V>,
@@ -543,6 +544,7 @@ where
 /// Assert the invariant every path holds once built: its spelling parses back to it under
 /// the strict constructor, and so does every run of its leading segments, which is what
 /// stats grouping and announce compression derive from it.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn assert_strict(path: &Path) {
 	let reparsed = Path::new(path.as_str()).unwrap_or_else(|err| panic!("{path:?} is refused: {err}"));
 	assert_eq!(reparsed, *path, "{path:?} did not parse back to itself");
@@ -1261,6 +1263,7 @@ impl ProbeTarget {
 
 /// Subscribe `track` as a session serving `allocator`'s connection does, so the allocator
 /// counts the subscription as its own reader, for the bandwidth bench.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn watch(track: &crate::track::Producer, allocator: &crate::bandwidth::Allocator) -> crate::track::Subscriber {
 	let scope = crate::stats::Session::default()
 		.with_audience(allocator.audience())
@@ -1888,6 +1891,7 @@ pub fn decode_subscribe(data: &[u8], ietf: bool) -> (Path, usize) {
 /// The input is UTF-8, split at the first newline into a target path and a base. The
 /// base doubles as a prefix and as a relative reference, so one input drives prefix
 /// matching, joining, and the [`Path::relative`] / [`Path::resolve`] inverse pair.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 pub fn path(data: &[u8]) -> bool {
 	let Ok(text) = std::str::from_utf8(data) else {
 		return false;

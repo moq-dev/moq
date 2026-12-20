@@ -1,4 +1,5 @@
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 #![cfg_attr(
 	not(feature = "async"),
 	allow(

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), warn(clippy::panic))]
+
 use moq_relay::{Config, Relay};
 
 mod supervise;

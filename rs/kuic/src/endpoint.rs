@@ -702,6 +702,10 @@ impl Endpoint {
 			return None;
 		}
 
+		#[expect(
+			clippy::panic,
+			reason = "dispatch checked the Initial header before completing the same decode"
+		)]
 		let Header::Initial(header) = packet.header else {
 			panic!("non-initial packet in handle_first_packet()");
 		};

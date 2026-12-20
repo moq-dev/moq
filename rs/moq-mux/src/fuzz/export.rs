@@ -247,6 +247,7 @@ pub fn mux_export(data: &[u8]) -> bool {
 }
 
 /// Assert that `data` is whole ISO BMFF boxes back to back, each size fitting what remains.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_boxes(mut data: &[u8]) {
 	while !data.is_empty() {
 		let header = data
@@ -283,6 +284,7 @@ fn check_boxes(mut data: &[u8]) {
 
 /// Assert that `data` is whole EBML elements: only the Segment may leave its size unknown,
 /// since it streams to the end, and every element inside it is whole.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_elements(mut data: &[u8]) {
 	const SEGMENT: u64 = 0x18538067;
 	while !data.is_empty() {
@@ -315,6 +317,7 @@ fn vint(data: &mut &[u8]) -> Option<(u64, u32)> {
 }
 
 /// Assert that `data` is an FLV header then whole tags, each followed by its own size.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_tags(data: &[u8]) {
 	if data.is_empty() {
 		return;
@@ -426,6 +429,7 @@ fn catalog(video: Option<hang::catalog::VideoConfig>, audio: Option<hang::catalo
 
 /// H.264 with an `avcC` and AAC, as RTMP and fMP4 ingest publish them; in-band H.264, as SRT and
 /// Annex-B ingest do; and CMAF passthrough renditions.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn broadcasts() -> Vec<Broadcast> {
 	use hang::catalog::{AAC, AudioConfig, Container, H264, VideoConfig};
 
@@ -489,6 +493,7 @@ fn broadcasts() -> Vec<Broadcast> {
 
 /// bbb.mp4's fragments, passed through as the CMAF renditions its import publishes. Only fMP4
 /// passes CMAF through.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn cmaf() -> Broadcast {
 	use mp4_atom::DecodeMaybe;
 

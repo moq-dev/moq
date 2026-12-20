@@ -5564,6 +5564,7 @@ impl<R: Route> Conn<R> {
 		// NEW_TOKEN
 		while let Some(remote_addr) = space.pending.new_tokens.pop() {
 			debug_assert_eq!(space_id, SpaceId::Data);
+			#[expect(clippy::panic, reason = "only servers enqueue NEW_TOKEN frames")]
 			let ConnectionSide::Server { server_config } = &self.side else {
 				panic!("NEW_TOKEN frames should not be enqueued by clients");
 			};

@@ -7173,6 +7173,7 @@ impl CoverageBench {
 		let version = Version::Lite07;
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let session = Transport::new(local);
+		#[expect(clippy::panic, reason = "the benchmark opens an in-memory stream synchronously")]
 		let Poll::Ready(Ok(stream)) =
 			session.poll_open_uni(&mut Default::default(), &kio::Waiter::noop(), SendOptions::default())
 		else {
@@ -7242,6 +7243,7 @@ impl CoverageBench {
 	fn step(&mut self) -> Poll<()> {
 		match self.run.poll_step(&mut self.writer, &kio::Waiter::noop()) {
 			Poll::Ready(Ok(ControlFlow::Continue(()))) => Poll::Ready(()),
+			#[expect(clippy::panic, reason = "the benchmark keeps a subscription range open")]
 			Poll::Ready(res) => panic!("the subscription ended: {res:?}"),
 			Poll::Pending => Poll::Pending,
 		}
@@ -7357,6 +7359,7 @@ impl UpdateBench {
 		let version = Version::Lite07;
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let session = Transport::new(local);
+		#[expect(clippy::panic, reason = "the benchmark opens an in-memory stream synchronously")]
 		let Poll::Ready(Ok(stream)) =
 			session.poll_open_uni(&mut Default::default(), &kio::Waiter::noop(), SendOptions::default())
 		else {
@@ -7379,6 +7382,7 @@ impl UpdateBench {
 		let subscriber = match &routed {
 			Some(routed) => {
 				let pending = routed.logical.consume().subscribe(bounds.groups());
+				#[expect(clippy::panic, reason = "the benchmark has already accepted this logical track")]
 				let Poll::Ready(Ok(subscriber)) = pending.poll_ok(&kio::Waiter::noop()) else {
 					panic!("an accepted logical track answers at once");
 				};
@@ -7494,6 +7498,7 @@ impl UpdateBench {
 		loop {
 			match self.run.poll_step(&mut self.writer, &kio::Waiter::noop()) {
 				Poll::Ready(Ok(ControlFlow::Continue(()))) => continue,
+				#[expect(clippy::panic, reason = "the benchmark edits a live subscription")]
 				Poll::Ready(res) => panic!("the subscription ended: {res:?}"),
 				Poll::Pending => return,
 			}

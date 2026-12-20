@@ -3344,6 +3344,7 @@ impl RankedBench {
 	}
 
 	fn read(&mut self) {
+		#[expect(clippy::panic, reason = "the benchmark preloads the entire backlog")]
 		let std::task::Poll::Ready(Ok(Some(_))) = self.subscriber.poll_recv_group_above(None, &kio::Waiter::noop())
 		else {
 			panic!("a group is unread");

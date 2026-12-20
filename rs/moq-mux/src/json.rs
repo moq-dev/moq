@@ -478,6 +478,7 @@ impl<T: DeserializeOwned> kio::Task for Opening<T> {
 					Default::default(),
 				)))))
 			}
+			#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 			Self::Done => panic!("JSON track polled after it opened"),
 		}
 	}
@@ -567,6 +568,7 @@ impl<T: DeserializeOwned> Subscribing<T> {
 				self.state = State::Done;
 				opened?.1
 			}
+			#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 			State::Done => panic!("JSON subscription polled after it resolved"),
 		};
 		Poll::Ready(Ok(Consumer {

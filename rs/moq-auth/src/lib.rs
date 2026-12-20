@@ -27,6 +27,7 @@
 //! `lease::Consumer::reported`; `client` and `serve` enable it.
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 
 mod access;
 mod algorithm;

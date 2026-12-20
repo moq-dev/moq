@@ -323,6 +323,7 @@ fn reader<V: coding::StreamCodes>(payload: Bytes, chunk: usize, version: V) -> S
 /// so a stream of `len` bytes settles within a few polls per byte, given a reader that
 /// keeps up (see [`keep_up`]). One that does not is waiting on something other than the
 /// stream, which a peer could hold forever.
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn drive<T>(
 	len: usize,
 	mut poll: impl FnMut(&kio::Waiter) -> std::task::Poll<Result<T, crate::Error>>,

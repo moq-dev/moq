@@ -227,6 +227,7 @@ impl Reader {
 	fn take_pending(&mut self) -> Header {
 		match std::mem::replace(&mut self.body, Body::Between) {
 			Body::Pending(header) => header,
+			#[expect(clippy::panic, reason = "only a Start event allows a choice of body handling")]
 			_ => panic!("no started element awaits a choice"),
 		}
 	}

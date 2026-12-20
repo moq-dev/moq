@@ -10,6 +10,7 @@
 //! managing a single connection and all the related state (such as streams).
 
 #![warn(missing_docs)]
+#![cfg_attr(not(test), warn(clippy::panic))]
 #![cfg_attr(test, allow(dead_code, reason = "test builds compile helpers only some tests call"))]
 
 use std::{

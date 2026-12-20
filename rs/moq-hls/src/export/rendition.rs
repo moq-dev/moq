@@ -2289,6 +2289,7 @@ impl Fetch {
 	pub(crate) fn row(&self) -> &segments::Row {
 		match &self.plan {
 			Plan::Row(row) | Plan::Cut(row) => row,
+			#[expect(clippy::panic, reason = "only listed segments have callers requesting their row")]
 			Plan::Open { .. } => panic!("an open segment has no row yet"),
 		}
 	}
@@ -2611,6 +2612,7 @@ impl Fetch {
 					);
 					return Poll::Ready(Ok(Reached::Missing));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Fetching::Whole(_) | Fetching::Unavailable | Fetching::Failed(_) => {
 					panic!("polled a finished segment fetch")
 				}
@@ -2818,6 +2820,7 @@ impl Loading {
 					};
 					return Poll::Ready(Ok(Some(rendition.cache_init(*epoch, bytes))));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("polled a finished init load"),
 			}
 		}
@@ -2923,6 +2926,7 @@ impl Playlist {
 					}
 					return Poll::Ready(rendition.media_playlist_with_sources(query));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				Self::Done => panic!("polled a finished playlist render"),
 			}
 		}

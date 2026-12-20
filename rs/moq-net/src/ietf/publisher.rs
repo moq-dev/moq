@@ -639,6 +639,7 @@ impl FindFetch {
 					let group = ready!(kio::Task::poll(&mut **fetching, waiter))?;
 					return Poll::Ready(Ok((info.clone(), group)));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FindFetchState::Done => panic!("polled after it resolved"),
 			}
 		}
@@ -1333,6 +1334,7 @@ impl SubscribeServe {
 					}
 					return res;
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				SubscribeServe::Done => panic!("polled after it resolved"),
 			};
 		}
@@ -1406,6 +1408,7 @@ impl SubscribeRequest {
 					drop(serving);
 					self.served(subscribed, slot)?
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				SubscribeState::Done => panic!("polled after it resolved"),
 			};
 			match next {
@@ -2056,6 +2059,7 @@ impl Serving {
 						return Poll::Ready(Ok(Self::ended(track, served)));
 					}
 				},
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				ServingStep::Done => panic!("polled after it resolved"),
 			}
 		}
@@ -2668,6 +2672,7 @@ impl WritePublishDone {
 					self.state = PublishDoneState::Done;
 					return Poll::Ready(self.res.take().expect("resolves once"));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				PublishDoneState::Done => panic!("polled after it resolved"),
 			}
 		}
@@ -4857,6 +4862,7 @@ impl FetchServe {
 					}
 					return Poll::Ready(Ok(()));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FetchServe::Done => panic!("polled after it finished"),
 			};
 		}
@@ -5428,6 +5434,7 @@ impl FetchOpen {
 					self.state = FetchState::Done;
 					return Poll::Ready(res.map(|()| FetchEnd::Done));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FetchState::Done => panic!("polled after it finished"),
 			}
 		}
@@ -5644,6 +5651,7 @@ impl TrackStatusServe {
 					}
 					return Poll::Ready(Ok(()));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				TrackStatusServe::Done => panic!("polled after it finished"),
 			};
 		}
@@ -5841,6 +5849,7 @@ impl TrackStatusOpen {
 					};
 					return Poll::Ready(Ok(TrackStatusEnd::Answered(track)));
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				TrackStatusState::Done => panic!("polled after it finished"),
 			}
 		}
@@ -6502,6 +6511,7 @@ impl NamespaceServe {
 					*self = NamespaceServe::Run { publisher, run };
 					return res;
 				}
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				NamespaceServe::Done => panic!("polled after it finished"),
 			};
 		}
@@ -6630,6 +6640,7 @@ impl NamespaceOpen {
 					return Poll::Ready(res.map(|()| None));
 				}
 
+				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				NamespaceServeState::Done => panic!("polled after it finished"),
 			}
 		}

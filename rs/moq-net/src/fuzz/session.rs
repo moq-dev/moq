@@ -452,6 +452,7 @@ struct Bystander {
 }
 
 impl Bystander {
+	#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 	async fn new(relay: &origin::Producer, version: Version) -> Self {
 		let server = || {
 			Server::new()

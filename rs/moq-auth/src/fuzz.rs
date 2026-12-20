@@ -126,6 +126,7 @@ pub fn token(data: &[u8]) -> bool {
 	}
 }
 
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn verify(token: &str) -> bool {
 	let check = |key: usize, claims: &Claims| {
 		let issued = issued()
@@ -155,6 +156,7 @@ fn verify(token: &str) -> bool {
 	verified
 }
 
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn payload(json: &str) -> bool {
 	let Ok(claims) = serde_json::from_str::<Claims>(json) else {
 		return false;
@@ -259,6 +261,7 @@ fn encode_key(key: &Key) -> Value {
 	jwk
 }
 
+#[expect(clippy::panic, reason = "fuzzing must report invariant violations as crashes")]
 fn check_key(key: &Key) {
 	let text = key.to_base64().expect("a parsed key encodes");
 	let again: Key = text
