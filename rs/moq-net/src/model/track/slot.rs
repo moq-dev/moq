@@ -254,12 +254,12 @@ impl Holdings for TrackState {
 		!self.data.upstream.anchors.received() && self.data.fills.read().has_handlers()
 	}
 
-	fn containing(&self, time: u64, budget: Duration) -> Containing {
+	fn containing(&self, time: u64, _: Duration) -> Containing {
 		if self.data.upstream.starts_at_keys {
 			return Containing::At(time);
 		}
 		if self.data.upstream.anchors == Anchors::Wire {
-			return self.containing_received(time, budget);
+			return self.containing_received(time);
 		}
 		match self.data.lookup.range(..=time).next_back() {
 			// A live group the cache let go of between them starts after it, so this one does
@@ -284,24 +284,28 @@ impl Holdings for TrackState {
 	/// Only times [`Self::containing`] can't place, but those `time_starts` places directly.
 	fn unplaced(&self) -> Option<Unplaced> {
 		let none = Unplaced::NONE;
-		// The times at or after `from` whose keys from `from` through them drops do not all
-		// cover. As in `dropped_cover`, the last time checks the keys below it only, so a run
-		// from the last key covers nothing and leaves nothing unplaced.
-		let uncovered = |from: u64| match self.data.drops.keys.get(&from) {
-			_ if from == u64::MAX => none.clone(),
-			Some(run) if run.end == u64::MAX => none.clone(),
-			Some(run) => run.end..=u64::MAX,
-			None => from..=u64::MAX,
+		// Use the same proof as containing: on a wire copy only skips rule out group starts.
+		// The last time checks only the keys below it, as in dropped_cover.
+		let uncovered = |from: u64| {
+			let end = if self.data.upstream.anchors == Anchors::Wire {
+				self.skip_end(from)
+			} else {
+				self.data.drops.keys.get(&from).map(|run| run.end)
+			};
+			match end.unwrap_or(from) {
+				u64::MAX => none.clone(),
+				start => start..=u64::MAX,
+			}
 		};
 		let [below, above] = if self.data.upstream.starts_at_keys {
 			[none.clone(), none]
 		} else {
 			match (self.data.lookup.first_key_value(), self.data.lookup.last_key_value()) {
-				// Before any group, only a time whose keys down to 0 were all dropped is placed.
+				// Before any group, the proof must reach all the way down to 0.
 				(None, _) | (_, None) => [uncovered(0), none],
 				(Some(_), Some(_)) if self.data.upstream.anchors != Anchors::Wire => [none.clone(), none],
 				// A copy places a time below its groups only once the keys down to 0 were
-				// dropped, and one above them only once the keys down to the newest were.
+				// skipped, and one above them only once the keys down to the newest were.
 				(Some((&first, _)), Some((&last, slot))) => {
 					let below = uncovered(0);
 					let below = *below.start()..=(*below.end()).min(first.saturating_sub(1));
@@ -309,7 +313,7 @@ impl Holdings for TrackState {
 						0 => none.clone(),
 						_ => below,
 					};
-					// Past the newest group, a time is unplaced until the drops reach it, and past
+					// Past the newest group, a time is unplaced until the skips reach it, and past
 					// that group's newest frame until it finishes.
 					let above = match last.checked_add(1) {
 						Some(next) => {
@@ -465,7 +469,7 @@ impl Holdings for TrackState {
 		let target = edge.saturating_sub(back);
 		// No group starts before time 0, so a join reaching back that far starts where a time
 		// start from 0 does, whatever a copy holds.
-		if target == 0 || !wire || self.containing_received(target, budget) != Containing::Unknown {
+		if target == 0 || !wire || self.containing_received(target) != Containing::Unknown {
 			return Join::Time(self.past_departures(target));
 		}
 		// Groups never overlap in time, so one held starting by the target with a frame at or
@@ -496,15 +500,8 @@ impl Holdings for TrackState {
 	}
 
 	fn never_produced(&self, keys: ops::Range<u64>) -> bool {
-		// Skip runs coalesce, so a gap between two held groups is one run unless the cache
-		// evicted a group inside it.
-		keys.is_empty()
-			|| self
-				.data
-				.drops
-				.map
-				.get_key_value(&keys.start)
-				.is_some_and(|(run, hole)| *hole == Hole::Skip && run.end >= keys.end)
+		// Adjacent skips coalesce even when they came from different sources.
+		keys.is_empty() || self.skip_end(keys.start).is_some_and(|end| end >= keys.end)
 	}
 }
 

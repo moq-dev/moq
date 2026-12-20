@@ -3667,45 +3667,79 @@ fn a_fronts_ordered_reader_reports_a_drop_landing_with_the_group_above_it() {
 		}
 		items
 	}
-	let holes = [track::Hole::Drop, track::Hole::stale(HOUR), track::Hole::superseded()];
+	let holes = [
+		track::Hole::Drop,
+		track::Hole::stale(HOUR),
+		// A stale verdict wider than this reader remains unresolved until the upstream places it.
+		track::Hole::stale(HOUR + HOUR),
+		track::Hole::superseded(),
+	];
 	for anchored in [false, true] {
 		// The copy's own lowest group, if any, and where the read starts.
 		for (below, from) in [(None, 0), (None, 1), (Some(0), 1)] {
 			for hole in &holes {
-				let case = format!("anchored {anchored}, {hole:?}, {below:?} from {from}");
-				let routes = Producer::new();
-				let logical = logical(&routes);
-				let a = received_copy();
-				if anchored {
-					a.anchored();
+				for answered in [false, true] {
+					if (!anchored || below.is_none()) && !answered {
+						continue;
+					}
+					let case = format!("anchored {anchored}, {hole:?}, {below:?} from {from}, answered {answered}");
+					let routes = Producer::new();
+					let logical = logical(&routes);
+					let a = received_copy();
+					if anchored {
+						a.anchored();
+					}
+					if let Some(key) = below {
+						write(&a, key);
+					}
+					routes.serve(a.consume());
+					let range = if anchored {
+						track::Range {
+							start: track::Start::Time(from),
+							..Default::default()
+						}
+					} else {
+						track::Range::groups(from..)
+					};
+					let subscription = Subscription::default().with_ranges([range]).with_max(HOUR);
+					let front = logical.consume().subscribe(subscription.clone());
+					let mut front = front.now_or_never().unwrap().unwrap().ordered();
+					let plain = a.consume().subscribe(subscription);
+					let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
+					// The upstream places time `from` at the group below it, else at `from` itself. A
+					// copy resolving starts against what it holds places it there itself.
+					if anchored && answered {
+						assert_eq!(read(&mut front), Vec::<String>::new(), "front: {case}");
+						assert_eq!(read(&mut plain), Vec::<String>::new(), "plain: {case}");
+						a.time_starts([(from, Some(below.unwrap_or(from)))]);
+					}
+					let first: Vec<String> = if answered {
+						below.iter().map(|key| format!("group {key}")).collect()
+					} else {
+						Vec::new()
+					};
+					assert_eq!(read(&mut front), first, "front: {case}");
+					assert_eq!(read(&mut plain), first, "plain: {case}");
+					a.give_up(from..4, hole.clone());
+					write(&a, 4);
+					if !answered {
+						assert_eq!(read(&mut front), Vec::<String>::new(), "front: {case}");
+						assert_eq!(read(&mut plain), Vec::<String>::new(), "plain: {case}");
+						a.time_starts([(from, Some(below.unwrap()))]);
+					}
+					let expected = if answered {
+						vec![format!("gap {:?}", from..4), "group 4".to_string()]
+					} else {
+						vec![
+							format!("group {}", below.unwrap()),
+							format!("gap {:?}", from..4),
+							"group 4".to_string(),
+						]
+					};
+					let (front, plain) = (read(&mut front), read(&mut plain));
+					assert_eq!(front, plain, "front vs plain: {case}");
+					assert_eq!(front, expected, "front: {case}");
 				}
-				if let Some(key) = below {
-					write(&a, key);
-				}
-				routes.serve(a.consume());
-				let subscription = Subscription::default()
-					.with_ranges([track::Range::groups(from..)])
-					.with_max(HOUR);
-				let front = logical.consume().subscribe(subscription.clone());
-				let mut front = front.now_or_never().unwrap().unwrap().ordered();
-				let plain = a.consume().subscribe(subscription);
-				let mut plain = plain.now_or_never().unwrap().unwrap().ordered();
-				// The upstream places time `from` at the group below it, else at `from` itself. A
-				// copy resolving starts against what it holds places it there itself.
-				if anchored {
-					assert_eq!(read(&mut front), Vec::<String>::new(), "front: {case}");
-					assert_eq!(read(&mut plain), Vec::<String>::new(), "plain: {case}");
-					a.time_starts([(from, Some(below.unwrap_or(from)))]);
-				}
-				let first: Vec<String> = below.iter().map(|key| format!("group {key}")).collect();
-				assert_eq!(read(&mut front), first, "front: {case}");
-				assert_eq!(read(&mut plain), first, "plain: {case}");
-				a.give_up(from..4, hole.clone());
-				write(&a, 4);
-				let expected = [format!("gap {:?}", from..4), "group 4".to_string()];
-				let (front, plain) = (read(&mut front), read(&mut plain));
-				assert_eq!(front, plain, "front vs plain: {case}");
-				assert_eq!(front, expected, "front: {case}");
 			}
 		}
 	}

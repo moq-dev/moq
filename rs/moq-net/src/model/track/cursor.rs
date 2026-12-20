@@ -2707,24 +2707,30 @@ impl Cursor {
 				let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
 				let grace = state.arrival_grace();
 				for time in window.unresolved_in(floor..times.end) {
-					// With every key from the floor through the time accounted for, a group still
-					// to come containing it lies below the floor, which the read never hands out.
-					let unaccounted = match state.data.upstream.anchors.received() {
-						true => state.unaccounted(floor..time.saturating_add(1), drift, grace, self.misses.as_deref()),
-						false => Some(None),
-					};
-					let Some(unaccounted) = unaccounted else {
+					if state.answered_empty(time) {
 						continue;
-					};
-					if let Some(folds) = unaccounted {
-						state.cache.watch_wall(folds, waiter);
 					}
-					// Its range had no group to deliver, so the feed lands none of it. Its
-					// successor is this group's or one below: the group containing the time is
-					// judged as an owed group at it would be.
-					if state.answered_empty(time)
-						|| state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter)
+					// A verdict or drift can rule out later arrivals, but cannot place a time
+					// past an unread group we already hold. Only the last start by it can match.
+					if let Some((&key, slot)) = state.data.lookup.range(floor..=time).next_back()
+						&& slot.serves_end()
 					{
+						let end = slot.end().or_else(|| state.key_after(key));
+						if end.is_none_or(|end| end > time) && window.may_hold(key, end) {
+							waited.borrow_mut().push(time);
+							continue;
+						}
+					}
+					if state.data.upstream.anchors.received() {
+						let keys = floor..time.saturating_add(1);
+						let Some(folds) = state.unaccounted(keys, drift, grace, self.misses.as_deref()) else {
+							continue;
+						};
+						if let Some(folds) = folds {
+							state.cache.watch_wall(folds, waiter);
+						}
+					}
+					if state.poll_drifted(time, &drift.edge.servable, drift.budget.at(time), None, waiter) {
 						continue;
 					}
 					waited.borrow_mut().push(time);

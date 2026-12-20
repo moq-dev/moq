@@ -140,24 +140,15 @@ impl TrackState {
 			}
 	}
 
-	/// [`Holdings::containing`] on a lite-07 copy, which holds only part of the track, for a
-	/// reader within `budget`. It places a time only where it can prove what its upstream would
-	/// answer: at a group held there, at a group held before it once every key between is
-	/// given up for this reader (a GROUP's Previous Start links the two, and a whole group's
-	/// GROUP_END gives up the starts inside its span, so it alone proves every time there),
-	/// or at its End once the time is past that span, before every group
-	/// once every key through it is, or where its upstream answered a range asked from that
-	/// time. A stale drop is given up only for a reader within the budget it was judged under:
-	/// a wider one may still get that group, as for an answer.
-	/// Anything else is unknown, and the reader's session asks its upstream for it (see
-	/// [`Subscriber::asks`]): a group held after the time says nothing of one between.
-	pub(super) fn containing_received(&self, time: u64, budget: Duration) -> Containing {
+	/// A wire copy can place a time from a held span and publisher skips, or an upstream
+	/// answer. A reader giving up a key says nothing about where a group started.
+	pub(super) fn containing_received(&self, time: u64) -> Containing {
 		let held = self.data.lookup.range(..=time).next_back();
 		// An open group's End may yet land at or before the time, so only a frame past it, or
 		// the group finishing, proves the group reaches it: an aborted copy may have lost its End.
 		if let Some((&key, slot)) = held
 			&& (key == time || slot.places(time))
-			&& self.given_up_for(Self::past_span(key, slot)..time.saturating_add(1), budget)
+			&& self.never_produced(Self::past_span(key, slot)..time.saturating_add(1))
 		{
 			return Containing::At(slot.reached(key, time));
 		}
@@ -166,7 +157,7 @@ impl TrackState {
 			return placed;
 		}
 		match held {
-			None if self.given_up_for(0..time.saturating_add(1), budget) => Containing::Before,
+			None if self.never_produced(0..time.saturating_add(1)) => Containing::Before,
 			_ => Containing::Unknown,
 		}
 	}

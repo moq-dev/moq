@@ -605,9 +605,9 @@ test("an answered time start places whatever the budget", () => {
 
 // Mirrors the Rust `a_stale_drop_places_no_time_start_past_a_held_group`.
 test("a stale drop places no time start past a held group", () => {
-	const producer = receivedTrack();
-	put(producer, 1000n, false);
-	put(producer, 2000n, false);
+	const producer = anchoredTrack();
+	put(producer, 1000n);
+	put(producer, 2000n);
 	hooks.skipTrackGroups(producer, 1001n, 1400n);
 	hooks.dropTrackGroups(producer, 1400n, 1401n, staleHole(100));
 	hooks.skipTrackGroups(producer, 1401n, 2000n);
@@ -616,7 +616,14 @@ test("a stale drop places no time start past a held group", () => {
 	// A time start never goes stale, so it may still get 1400.
 	expect(hooks.servingResolved(waiting)).toEqual([undefined]);
 	waiting.close();
+	// Half a second behind the edge, the join needs proof even within the stale verdict's budget.
+	const join = producer.subscribe({
+		ranges: [{ start: { live: { min: Duration.millis(500), max: Duration.millis(100) } } }],
+	});
+	expect(hooks.servingResolved(join)).toEqual([undefined]);
 	hooks.skipTrackGroups(producer, 1400n, 1401n);
+	expect(hooks.servingResolved(join)[0]?.start).toBe(1000n);
+	join.close();
 	const placed = producer.subscribe(from);
 	expect(hooks.servingResolved(placed)[0]?.start).toBe(1000n);
 	placed.close();
@@ -910,6 +917,7 @@ test("a waiting time start below an ordered read's own floor holds nothing", () 
 
 test("a waiting time start holds no gap once nothing from the read's floor through it may land", () => {
 	const producer = receivedTrack();
+	put(producer, 1000n, false);
 	put(producer, 2000n, false);
 	const ordered = () =>
 		producer
@@ -983,6 +991,8 @@ test("a capped read asks a stale run again before passing a time start", async (
 		.subscribe({ ranges: [{ start: { live: { min: Duration.millis(500), max: Duration.secs(1) } } }] })
 		.withRange({ start: { included: 900n }, end: { excluded: 1600n } })
 		.ordered();
+	expect(items(ordered)).toEqual([]);
+	hooks.timeStarts(producer, [[1500n, 900n]]);
 	expect(items(ordered)).toEqual(["group 900"]);
 	const fill = await requests.requestedFill();
 	expect([fill?.start, fill?.end]).toEqual([1000n, 1500n]);
@@ -1123,7 +1133,11 @@ test("a skip is no group to place a waiting time start from", () => {
 	put(producer, 2000n, false);
 	const ordered = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 1500n }] })).ordered();
 	expect(items(ordered)).toEqual([]);
-	put(producer, 1000n, false);
+	const open = hooks.createEmpty(producer, 1000n);
+	open.writeFrame(textFrame("x", Timestamp.unscaled(1000n)));
+	// The skip rules out intermediate starts, but the open group may still end before 1500.
+	expect(items(ordered)).toEqual([]);
+	open.finish();
 	expect(items(ordered)).toEqual(["group 1000", "group 2000"]);
 });
 
@@ -1434,10 +1448,12 @@ test("nextSkip alone resolves Start::Time via fill handler and received open gro
 	const recvReq = received.requests();
 	const open = hooks.createEmpty(received, 1000n);
 	open.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
-	recvReq.skipGroups(1001n, 1500n);
-	recvReq.dropGroups(1500n, 1501n);
+	recvReq.skipGroups(1001n, 1501n);
 
-	const recvOrdered = received.subscribe({ ranges: [{ start: 1500n, order: "ascending" }] }).ordered();
+	const recvOrdered = received
+		.subscribe({ ranges: [{ start: 1500n, order: "ascending" }] })
+		.withRange({ end: { excluded: 1500n } })
+		.ordered();
 	expect(recvOrdered.tryNextSkip()).toBeUndefined();
 	const pending = recvOrdered.nextSkip();
 	open.writeFrame(textFrame("y", Timestamp.fromMillis(1600)));

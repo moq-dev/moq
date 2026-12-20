@@ -6139,14 +6139,14 @@ export class Subscriber {
 			}
 			return newest;
 		};
-		// The times from `from` on that the drops from there leave open.
+		// Use the same proof as containing: on a wire copy only skips rule out group starts.
 		const uncovered = (from: bigint): Run | undefined => {
-			const start = drops.coveredFrom(from);
+			const start = wire ? drops.skippedFrom(from, UNBOUNDED) : drops.coveredFrom(from);
 			return start < UNBOUNDED ? { start, end: UNBOUNDED } : undefined;
 		};
 		const holdings: Holdings = {
 			resolves: () => true,
-			containing: (time, budget) => {
+			containing: (time) => {
 				// A fetch names its group by start: the one starting there, never an earlier one
 				// containing it, as a Rust fetch reads by key.
 				if (anchors.atKeys || state.fetch) return { at: time };
@@ -6154,27 +6154,20 @@ export class Subscriber {
 				const below = index > 0 ? keys[index - 1] : undefined;
 				// No group contains a time past a whole group's span, so one there starts at its End.
 				const at = (below: bigint): { at: bigint } => ({ at: reached(below, time, wholeAt(producer, below)) });
-				// A lite-07 copy holds only part of the track, so it places a time only where it can prove
-				// what its upstream would answer: at a group held before it once every key between is
-				// given up for this reader (a whole group's GROUP_END gives up the starts inside its span,
-				// so it alone proves every time there), or at its End once the time is past that span,
-				// before every group once every key through it is, or where its
-				// upstream answered a range asked from that time. Anything else waits, and the reader asks
-				// its upstream for it (see `askTimes`): a group held after the time says nothing of one
-				// between, nor does a stale drop of a reader wider than the budget it was judged under.
-				// Mirrors the Rust `TrackState::containing_received`.
+				// A wire copy can place a time from a held span and publisher skips, or an upstream
+				// answer. A reader giving up a key says nothing about where a group started.
 				if (wire) {
 					// An open group's End may yet land at or before the time, so only a frame past it, or the
 					// group finishing, proves the group reaches it: an aborted copy may have lost its End.
 					if (
 						below !== undefined &&
 						(below === time || placesAt(producer, below, time)) &&
-						drops.givenUp(pastSpan(producer, below), time + 1n, budget)
+						drops.skipsCover(pastSpan(producer, below), time + 1n)
 					)
 						return at(below);
 					const reported = timeStartContaining(anchors.starts.get(time), time);
 					if (reported !== undefined) return reported;
-					if (below === undefined && drops.givenUp(0n, time + 1n, budget)) return "before";
+					if (below === undefined && drops.skipsCover(0n, time + 1n)) return "before";
 					return "unknown";
 				}
 				// A live group the cache let go of between them starts after it, so this one does not
@@ -6204,10 +6197,10 @@ export class Subscriber {
 					const open = uncovered(0n);
 					if (open) runs.push(open);
 				} else if (wire) {
-					// Below every group, up to the first, and above the last, past the drops after it.
+					// Below every group, up to the first, and above the last, past the skips after it.
 					const below = uncovered(0n);
 					if (below && below.start < first) runs.push({ start: below.start, end: first });
-					// Past the newest group, a time is unplaced until the drops reach it, and past that
+					// Past the newest group, a time is unplaced until the skips reach it, and past that
 					// group's newest frame until it finishes.
 					const above = uncovered(pastSpan(producer, last));
 					const from = unplacedFromAt(producer, last);
@@ -6239,17 +6232,7 @@ export class Subscriber {
 			},
 			answersJoins: () => answers,
 			answeredJoin: joinAnswer,
-			// Skip runs coalesce, so a gap between two held groups is one run unless the cache
-			// evicted a group inside it.
-			neverProduced: (start, end) => {
-				if (start >= end) return true;
-				let at = start;
-				for (const run of drops.overlapping(start, end)) {
-					if (run.reason !== "skip" || run.start > at) return false;
-					at = run.end;
-				}
-				return at >= end;
-			},
+			neverProduced: (start, end) => drops.skipsCover(start, end),
 		};
 		return holdings;
 	}
@@ -9495,21 +9478,20 @@ export class Subscriber {
 		let waits = false;
 		const coverage = this.#coverage();
 		for (const time of this.#window.unresolvedIn(start, key)) {
+			if (producer && answeredEmpty(producer, time)) continue;
+			// Verdicts and drift only rule out later arrivals. An unread group already held
+			// may still contain the time, so wait for placement even after its budget expires.
+			if (this.#heldMayContain(start, time)) {
+				waits = true;
+				continue;
+			}
 			if (producer && wireFed(producer)) {
-				// With every key from the floor through the time accounted for, a group still to come
-				// containing it lies below the floor, which the read never hands out. A verdict on those
-				// keys proves no group boundary, though, so a held group that may contain the time still
-				// waits for the start to place.
 				const open = unaccounted(producer, start, time + 1n, (from, to) =>
 					this.#verdicts(from, to, drift, coverage),
 				);
-				if (open === undefined) {
-					if (!this.#heldMayContain(time)) continue;
-				} else if (open.folds !== undefined) this.#wakeAt(open.folds.since(Instant.ZERO).asNanos());
+				if (open === undefined) continue;
+				if (open.folds !== undefined) this.#wakeAt(open.folds.since(Instant.ZERO).asNanos());
 			}
-			// Its range had no group to deliver, so the feed lands none of it. Its successor is this
-			// group's or one below: the group containing the time is judged as an owed group at it would be.
-			if (producer && answeredEmpty(producer, time)) continue;
 			if (this.#staleAt(time, drift, true)) continue;
 			waits = true;
 		}
@@ -9520,13 +9502,19 @@ export class Subscriber {
 	// Whether a buffered group may contain `time`: only one at the last key held at or below it can, as
 	// no group spans another's start, unless its own end rules it out; and a range still to be placed
 	// may come to hold it.
-	#heldMayContain(time: bigint): boolean {
+	#heldMayContain(floor: bigint, time: bigint): boolean {
+		const held = this.#items?.held;
+		if (held && floor <= held.start && held.start <= time) {
+			const end = held.end ?? this.#keyAfter(held.start);
+			if ((end === undefined || end > time) && this.#mayHold(held.start, end)) return true;
+		}
 		const groups = this.#state.groups.peek();
 		const after = lowerBound(groups, time + 1n);
 		const next = groups[after]?.start;
 		for (let i = after - 1; i >= 0 && groups[i].start === groups[after - 1].start; i--) {
 			const end = groups[i].end ?? next;
-			if ((end === undefined || end > time) && this.#mayHold(groups[i].start, end)) return true;
+			if (groups[i].start >= floor && (end === undefined || end > time) && this.#mayHold(groups[i].start, end))
+				return true;
 		}
 		return false;
 	}

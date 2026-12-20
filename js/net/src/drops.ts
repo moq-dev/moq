@@ -206,6 +206,22 @@ export class DropSet {
 		return start >= end || this.coveredFrom(start) >= end;
 	}
 
+	/** Where contiguous publisher skips from `start` stop, looking only up to `end`. */
+	skippedFrom(start: bigint, end: bigint): bigint {
+		let covered = start;
+		for (const run of this.#runs.walk(start, end)) {
+			if (run.start > covered || run.reason !== "skip") break;
+			covered = run.end;
+			if (covered >= end) break;
+		}
+		return covered;
+	}
+
+	/** Whether publisher skips cover every key in `[start, end)`. */
+	skipsCover(start: bigint, end: bigint): boolean {
+		return start >= end || this.skippedFrom(start, end) >= end;
+	}
+
 	/**
 	 * Whether every key in `[start, end)` is given up for a reader within `budget` milliseconds:
 	 * skipped, dropped for good, or judged stale under at least that budget. An empty run is.

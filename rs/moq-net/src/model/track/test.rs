@@ -4678,10 +4678,16 @@ fn a_received_copy_waits_for_an_open_group_to_reach_a_time() {
 	write_group(&producer, 3000);
 	assert_eq!(start(&producer, 1000), Some(1000), "its own start");
 	assert_eq!(start(&producer, 1700), None, "its End may leave 1700 in a pause");
+	let mut ordered = producer
+		.subscribe(Subscription::default().with_ranges([Range::from(Start::Time(1700))]))
+		.ordered();
+	assert_eq!(held_next(&mut ordered), None, "the skip cannot settle the open group");
 	group
 		.write_frame(Frame::new(Timestamp::from_millis(1800).unwrap(), &b"x"[..]))
 		.unwrap();
 	assert_eq!(start(&producer, 1700), Some(1000), "a frame past it");
+	assert_eq!(held_next(&mut ordered), Some(Ok(1000)));
+	assert_eq!(held_next(&mut ordered), Some(Ok(3000)));
 	assert_eq!(start(&producer, 1900), None);
 	group.finish_at(1900).unwrap();
 	assert_eq!(start(&producer, 1950), Some(1900), "past its End");
@@ -4717,10 +4723,8 @@ fn an_answered_time_start_places_whatever_the_budget() {
 	}
 }
 
-/// A stale drop between a held group and the time a live join lands at proves nothing of a
-/// join wider than the budget it was judged under, nor of a history read from that time, so
-/// those wait for it, where a join within that budget, or any read once skips cover the
-/// same keys, places it at the held group.
+/// Even a live join within the stale verdict's budget needs a publisher skip to place
+/// its time past a held group.
 #[test]
 fn a_stale_drop_places_no_time_start_past_a_held_group() {
 	let from = Subscription::default().with_ranges([Range {
@@ -4748,7 +4752,7 @@ fn a_stale_drop_places_no_time_start_past_a_held_group() {
 	assert_eq!(placed(&mut reader), None, "a history read may still get 1400");
 	assert_eq!(placed(&mut producer.subscribe(join(None))), None, "so may a wider join");
 	let narrow = join(Some(Duration::from_millis(100)));
-	assert_eq!(placed(&mut producer.subscribe(narrow)), Some(1000));
+	assert_eq!(placed(&mut producer.subscribe(narrow)), None);
 	producer.skip_groups(1400..1401);
 	assert_eq!(placed(&mut producer.subscribe(from)), Some(1000));
 	assert_eq!(placed(&mut producer.subscribe(join(None))), Some(1000));
@@ -6018,6 +6022,7 @@ fn a_waiting_time_start_holds_no_gap_once_nothing_past_the_floor_may_contain_it(
 	let producer = track_producer("test", Info::timed());
 	producer.received();
 	producer.anchored();
+	write_group(&producer, 1000);
 	write_group(&producer, 2000);
 	let ordered = |producer: &Producer| {
 		producer
@@ -6121,6 +6126,8 @@ fn a_capped_read_asks_a_stale_run_again_before_passing_a_time_start() {
 			}
 		}
 	};
+	assert!(read().is_empty(), "the stale run cannot place the join");
+	producer.time_starts([(1500, Some(900))]);
 	assert_eq!(read(), [Ok(900)], "the read asks the stale run again");
 	let fill = dynamic
 		.requested_fill()
@@ -30592,10 +30599,8 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
 		group
 			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 			.unwrap();
-		// Skip keys strictly below 1500 (unplaced until group 1000 places Start::Time(1500)) and
-		// drop 1500 so `1001..=1500` is all given up without producing a skip at >= 1500.
-		producer.skip_groups(1001..1500);
-		producer.requests().drop_groups(1500..1501).unwrap();
+		// Only observe skips below the time, which become readable once the group places it.
+		producer.skip_groups(1001..1501);
 
 		let from = Subscription::default()
 			.with_ranges([Range {
@@ -30605,7 +30610,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor() {
 				..Default::default()
 			}])
 			.with_max(None);
-		let mut ordered = producer.subscribe(from).ordered();
+		let mut ordered = producer.subscribe(from).with_range(..1500).ordered();
 		let (flag, waiter) = Flag::waiter();
 
 		// Calling only `poll_next_skip` must register placement wakeups on the already-open group.
@@ -30690,8 +30695,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fr
 	group
 		.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), &b"x"[..]))
 		.unwrap();
-	track.skip_groups(1001..1500);
-	track.requests().drop_groups(1500..1501).unwrap();
+	track.skip_groups(1001..1501);
 
 	inner_routes.serve(track.consume());
 	outer_routes.serve(inner.consume());
@@ -30710,6 +30714,7 @@ fn ordered_next_skip_alone_resolves_received_open_group_anchor_through_nested_fr
 		.now_or_never()
 		.unwrap()
 		.unwrap()
+		.with_range(..1500)
 		.ordered();
 	let (flag, waiter) = Flag::waiter();
 
