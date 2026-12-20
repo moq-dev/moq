@@ -109,5 +109,4 @@ inbound `--listen` allocator wiring. Wire: none.
 
 ## Related
 
-- [Export moq-shaper in flake.nix and verify WebRTC ICE/UDP shaping](/quest/0.22.x/media-transport-bench/shaper-flake-and-ice.md) - companion `moq`-side prerequisite for `moq-dev/bench`
 - [moq-dev/bench#4](https://github.com/moq-dev/bench/issues/4) - MoQ native and JS adapters consuming these CLI flags

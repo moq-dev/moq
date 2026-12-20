@@ -652,6 +652,7 @@
           inherit (overlayPkgs)
             moq-relay
             moq-bench
+            moq-shaper
             moq-boy
             libmoq
             moq-gst

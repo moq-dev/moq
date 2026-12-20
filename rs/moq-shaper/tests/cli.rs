@@ -67,6 +67,7 @@ fn a_profile_run_reports_its_counters() {
 	assert_eq!(json["profile"], "mild");
 	assert_eq!(json["seed"], 7);
 	assert_eq!(json["up"]["packets"], 50);
+	assert_eq!(json["up"]["bytes"], 200);
 	assert_eq!(json["up"]["delayed"], 50);
 	assert_eq!(json["up"]["lost"], 0);
 }

@@ -190,5 +190,14 @@ stdout each period, which also survives a shaper killed before it could write th
 
 A profile that silently did nothing turns an impaired run into an unimpaired pass. `verify` catches that
 for the shaper's own exit; a harness grading a run should also check the report, where `near-zero` is the
-only profile for which a `delayed` of zero is the right answer. Keep the name, the seed and the counters
-with the run's artifacts: the seed is what turns a failing run into one that can be looked at again.
+only profile for which a `delayed` of zero is the right answer.
+
+A path that went around the shaper is the other silent pass: WebRTC's ICE can pick a direct loopback
+candidate, or a transport can fall back to TCP, leaving only signaling or a handshake on the shaper. A
+harness catches that from the report: hold the impaired direction's `up.bytes` or `down.bytes` to the
+media bytes it measured being sent that way. A WebRTC session stays on the shaper when the peer behind
+it advertises the shaper's listen address as its candidate and never learns the other peer's own
+address: the other peer's SDP carries no host candidate, so the peer behind the shaper sees it only as
+the peer-reflexive address its checks arrive from, the shaper's (`tests/webrtc.rs`). Keep the name, the
+seed and the counters with the run's artifacts: the seed is what turns a failing run into one that can
+be looked at again.

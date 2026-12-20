@@ -21326,6 +21326,15 @@ rec {
         ];
         devDependencies = [
           {
+            name = "rind-str0m";
+            packageId = "rind-str0m";
+          }
+          {
+            name = "str0m";
+            packageId = "str0m";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];

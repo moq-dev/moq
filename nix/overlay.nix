@@ -89,6 +89,9 @@ in
 
   moq-bench = crates.build { root = "moq-bench"; };
 
+  # The impairment relay, for harnesses outside this repository (moq-dev/bench).
+  moq-shaper = crates.build { root = "moq-shaper"; };
+
   moq-boy = crates.build {
     root = "moq-boy";
     # moq-boy encodes 160x144, below every hardware encoder's minimum.
