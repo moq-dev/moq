@@ -1921,7 +1921,10 @@ impl Requests {
 	/// [`group::Producer::skip`] does for one group. A group that finished here keeps what it
 	/// is, since it was produced after all; one still arriving, or cut short, ends for good.
 	/// Unlike a group, a skip needs no track info, so it lands before the request is accepted
-	/// too.
+	/// too. Admission is bounded: a fresh skip is protected through the publisher's original
+	/// finite [`crate::track::Info::max_age`], then up to 1,024 retired skip runs are retained. Once both
+	/// indexes forget it, an old group may be admitted again. Keep a sufficiently long history
+	/// handler authoritative for retired read verdicts and preserve skipped keys across replay.
 	pub fn skip_groups(&self, groups: ops::Range<u64>) {
 		Writer(&self.state, Some(self.generation)).skip_received(groups);
 	}

@@ -98,8 +98,11 @@ class GroupProducer:
     def skip(self) -> None:
         """Give up this group for good: it will never be produced.
 
-        Its readers end with a skip, and creating it again fails. Raises ``moq.Error.Closed`` once
-        the group finished, since it was produced after all.
+        Its readers end with a skip, and creating it again fails while fresh Max Age and the bounded
+        retired skip history retain the verdict. Once both indexes forget it, an old group may be
+        admitted again. Keep a sufficiently long history handler authoritative for retired read
+        verdicts and preserve skipped keys across replay. Raises ``moq.Error.Closed`` once the group
+        finished, since it was produced after all.
         """
         self._inner.skip()
 
@@ -401,9 +404,12 @@ class TrackRequests(_Stream[Fill]):
     def skip_groups(self, start: int, end: int) -> None:
         """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
 
-        Below the newest group or not: readers move past them. A skip is final: creating a group
-        there then fails, while a group already finished keeps what it is and one still being
-        written ends skipped.
+        Below the newest group or not: readers move past them. A fresh skip is protected through
+        the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both
+        indexes forget it, creating a group there may succeed again. A group already finished
+        keeps what it is and one still being written ends skipped. Keep a sufficiently long
+        history handler authoritative for retired read verdicts and preserve skipped keys across
+        replay.
         """
         self._inner.skip_groups(start, end)
 

@@ -160,9 +160,12 @@ public final class TrackRequests: AsyncSequence, Sendable {
     }
 
     /// Declare that groups `start` up to the exclusive `end`, below the newest group or not,
-    /// will never be produced, so readers move past them. A skip is final: creating a group
-    /// there then throws, while a group already finished keeps what it is and one still being
-    /// written ends skipped.
+    /// will never be produced, so readers move past them. A fresh skip is protected through the
+    /// publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once both
+    /// indexes forget it, creating a group there may succeed again. A group already finished
+    /// keeps what it is and one still being written ends skipped. Keep a sufficiently long
+    /// history handler authoritative for retired read verdicts and preserve skipped keys across
+    /// replay.
     public func skipGroups(start: UInt64, end: UInt64) throws {
         try ffi.skipGroups(start: start, end: end)
     }

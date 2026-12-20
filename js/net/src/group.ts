@@ -1097,8 +1097,11 @@ export class Producer {
 
 	/**
 	 * Declares that the group will never exist. Unread frames are discarded, readers end with
-	 * `StreamCode.Skip`, and its track records the key skipped for good, refusing to create it again,
-	 * which a relay forwards. A no-op once the group finished, aborted, or skipped. Mirrors the Rust
+	 * `StreamCode.Skip`, and its track records the key while the bounded admission window lasts, refusing to create it
+	 * again until fresh Max Age and retired skip history are forgotten. Once both indexes forget it,
+	 * an old group may be admitted again. Keep a sufficiently long history handler authoritative
+	 * for retired read verdicts and preserve skipped keys across replay. A no-op once the group
+	 * finished, aborted, or skipped. Mirrors the Rust
 	 * `group::Producer::skip`.
 	 */
 	skip(): void {

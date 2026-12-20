@@ -833,10 +833,13 @@ export class Requests {
 	}
 
 	/**
-	 * Declare that the track will never hold `[start, end)`, at any key. A skip is final: creating a group there throws
-	 * {@link Skipped}. A group that finished here keeps what it is, since it was produced after all;
-	 * one still arriving, or aborted, ends for good, as `GroupProducer.skip` ends one. Mirrors the
-	 * Rust `Requests::skip_groups`.
+	 * Declare that the track will never hold `[start, end)`, at any key. A fresh skip is protected
+	 * through the publisher's finite Max Age, then up to 1,024 retired skip runs are retained. Once
+	 * both indexes forget it, creating a group there may succeed again. A group that finished here
+	 * keeps what it is, since it was produced after all; one still arriving, or aborted, ends for
+	 * good, as `GroupProducer.skip` ends one. Keep a sufficiently long history handler authoritative
+	 * for retired read verdicts and preserve skipped keys across replay. Mirrors the Rust
+	 * `Requests::skip_groups`.
 	 */
 	skipGroups(start: bigint, end: bigint): void {
 		checkKey(start);
