@@ -2613,3 +2613,115 @@ test("ceiling growth updates the served track in place", async () => {
 		broadcast.close();
 	}
 });
+
+test("device thumbnails sample only on a join or a due refresh", async () => {
+	using recording = await installRecording();
+	const original = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+	const draws: number[] = [];
+	let canvases = 0;
+	class Canvas {
+		constructor() {
+			canvases++;
+		}
+		getContext() {
+			return {
+				drawImage(frame: VideoFrame) {
+					draws.push(frame.timestamp);
+				},
+				translate() {},
+				scale() {},
+				rotate() {},
+				setTransform() {},
+			};
+		}
+		async convertToBlob({ type }: ImageEncodeOptions) {
+			return new Blob(["image"], { type });
+		}
+	}
+	Object.defineProperty(globalThis, "OffscreenCanvas", { configurable: true, value: Canvas });
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("device.hang"),
+		onDemand: "all",
+	});
+	const enabled = new Signal(true);
+	const encoder = new Encoder("video", { broadcast, enabled, capture: recording.capture as never });
+	try {
+		await settle();
+		const entries = Object.entries((await readCatalog(broadcast))?.thumbnail?.renditions ?? {});
+		expect(entries).toHaveLength(1);
+		const [name, config] = entries[0];
+		expect(config).toEqual({ mime: "image/jpeg", width: Catalog.u53(320), height: Catalog.u53(240) });
+		expect(canvases).toBe(0);
+		const net = broadcast.out.active.peek();
+		if (!net) throw new Error("no broadcast");
+		const reader = net.track(name).subscribe();
+		await settle();
+		await recording.send(1);
+		await settle();
+		expect(draws).toEqual([1000]);
+		const refresh = reader.refresh();
+		await recording.send(2);
+		await clock.advance(Duration.secs(4));
+		expect(draws).toEqual([1000]);
+		await clock.advance(Duration.secs(1));
+		await recording.send(5002);
+		await refresh;
+		expect(draws).toEqual([1000, 5002000]);
+		reader.close();
+		await settle();
+		await recording.send(6000);
+		expect(draws).toHaveLength(2);
+		enabled.set(false);
+		await settle();
+		expect((await readCatalog(broadcast))?.thumbnail).toBeUndefined();
+	} finally {
+		encoder.close();
+		broadcast.close();
+		if (original) Object.defineProperty(globalThis, "OffscreenCanvas", original);
+		else Reflect.deleteProperty(globalThis, "OffscreenCanvas");
+	}
+});
+
+test("thumbnail false leaves device video alone", async () => {
+	using recording = await installRecording();
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("device.hang"),
+		thumbnail: false,
+	});
+	const encoder = new Encoder("video", { broadcast, capture: recording.capture as never });
+	try {
+		await settle();
+		const catalog = await readCatalog(broadcast);
+		expect(catalog?.video).toBeDefined();
+		expect(catalog?.thumbnail).toBeUndefined();
+	} finally {
+		encoder.close();
+		broadcast.close();
+	}
+});
+
+test("simulcast shares one upright thumbnail across encoder removal", async () => {
+	using recording = await installRecording();
+	const broadcast = new Broadcast({
+		origin: new Moq.Origin.Producer(),
+		name: Moq.Path.from("portrait.hang"),
+		rotation: 90,
+	});
+	const props = { broadcast, capture: recording.capture as never };
+	const first = new Encoder("video/hd", props);
+	const second = new Encoder("video/sd", props);
+	try {
+		await settle();
+		const entries = Object.values((await readCatalog(broadcast))?.thumbnail?.renditions ?? {});
+		expect(entries.map(({ width, height }) => [width, height])).toEqual([[Catalog.u53(240), Catalog.u53(320)]]);
+		first.close();
+		await settle();
+		expect(Object.values((await readCatalog(broadcast))?.thumbnail?.renditions ?? {})).toEqual(entries);
+	} finally {
+		first.close();
+		second.close();
+		broadcast.close();
+	}
+});

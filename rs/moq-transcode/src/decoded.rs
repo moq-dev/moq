@@ -128,6 +128,9 @@ impl Writer {
 	/// handle open.
 	pub(crate) fn bind(&self, feed: &Feed) {
 		let Ok(mut state) = self.slot.write() else { return };
+		if self.current(&state) {
+			return;
+		}
 		let binding = match state.handles {
 			0 => Binding::Unbound,
 			_ => Binding::Bound {

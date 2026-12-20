@@ -98,6 +98,10 @@ pub struct CaptureArgs {
 	#[usage(long)]
 	pub no_cursor: bool,
 
+	/// Do not publish the on-demand JPEG thumbnail rendition.
+	#[usage(long)]
+	pub no_thumbnail: bool,
+
 	/// Requested capture width. The source snaps to its nearest supported mode.
 	#[usage(long)]
 	pub width: Option<u32>,
@@ -1441,6 +1445,7 @@ impl CaptureArgs {
 		options.on_demand = self.video == Mode::Demand;
 		options.device = crate::device(&self.vaapi_device, &self.v4l2_encoder);
 		options.renditions = self.renditions.clone();
+		options.thumbnail = !self.no_thumbnail;
 		Ok(options)
 	}
 
@@ -1596,6 +1601,13 @@ pub(crate) mod tests {
 
 		let args = capture_args(&[]);
 		assert!(!args.video_capture(Allocator::unlimited()).unwrap().on_demand);
+		assert!(args.video_capture(Allocator::unlimited()).unwrap().thumbnail);
+		assert!(
+			!capture_args(&["--no-thumbnail"])
+				.video_capture(Allocator::unlimited())
+				.unwrap()
+				.thumbnail
+		);
 		assert!(args.audio_capture(Allocator::unlimited()).2);
 
 		for (video, audio) in [("on", "on"), ("on", "demand"), ("demand", "on"), ("demand", "demand")] {

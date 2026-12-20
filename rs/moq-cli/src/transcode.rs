@@ -43,6 +43,10 @@ pub struct Args {
 	#[usage(long = "audio-rung")]
 	audio: Vec<AudioArg>,
 
+	/// Do not publish JPEG previews on demand.
+	#[usage(long)]
+	pub no_thumbnail: bool,
+
 	/// Reference source video directly without opening a video decoder or encoder.
 	#[usage(long, requires = "--audio-rung", conflicts("--rung"))]
 	no_video_rungs: bool,
@@ -239,6 +243,7 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		config.ladder =
 			moq_transcode::Ladder::new(args.rungs.iter().map(|rung| rung.0)).context("invalid --rung ladder")?;
 	}
+	config.thumbnail = !args.no_thumbnail && !args.no_video_rungs;
 	config.codec_fallback = args.codec_fallback;
 	config.encoder.backend = match args.encoder.as_str() {
 		"auto" => moq_video::encode::Backend::Auto,

@@ -40,6 +40,9 @@ impl AudioRung {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
+	/// Offer JPEG previews from the shared video decode on demand. Off by default.
+	pub thumbnail: bool,
+
 	/// Candidate output renditions, lowest first. Never upscale. Rungs must
 	/// undercut the known source bitrate, and at equal size need a known bitrate
 	/// to undercut, except when converting fields to progressive video. A codec

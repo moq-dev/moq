@@ -216,7 +216,7 @@ mod clock {
 				let state = starting();
 				let finish = moq_mux::Stop::default();
 				tokio::select! {
-					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state, &finish) => res?,
+					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state, None, &finish) => res?,
 					_ = stopped => {}
 				}
 				producer.finish().await.map(drop)
@@ -1118,6 +1118,60 @@ mod publish {
 		.await
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn thumbnail_alone_wakes_and_releases_capture() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				on_demand: true,
+				thumbnail: true,
+				..Capture::default()
+			};
+			let (probed, probe) = camera();
+			let (camera, stream) =
+				Synthetic::open_turning(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap());
+			let source = Streams::new([probe, stream]);
+			let opens = source.opens.clone();
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(source));
+			status(&mut publication, |s| matches!(s, Status::Waiting)).await;
+			assert!(probed.released());
+			assert_eq!(opens.load(Ordering::SeqCst), 1);
+			let snapshot = catalog.snapshot();
+			let (name, config) = snapshot.thumbnail.renditions.iter().next().unwrap();
+			assert_eq!(config.mime, "image/jpeg");
+			let mut reader = broadcast.consume().track(name).unwrap().subscribe(None).await.unwrap();
+			status(&mut publication, |s| matches!(s, Status::Live)).await;
+			camera.push_native(surface(), us(0));
+			let mut group = reader.recv_group().await.unwrap().unwrap();
+			assert!(
+				group
+					.read_frame()
+					.await
+					.unwrap()
+					.unwrap()
+					.payload
+					.starts_with(&[0xff, 0xd8])
+			);
+			assert!(group.read_frame().await.unwrap().is_none());
+			camera.turn(90.0);
+			camera.push_native(surface(), us(33_333));
+			assert!(reader.recv_group().await.unwrap().is_none());
+			let turned = catalog.snapshot();
+			assert!(!turned.thumbnail.renditions.contains_key(name));
+			let preview = turned.thumbnail.renditions.values().next().unwrap();
+			assert_eq!((preview.width, preview.height), (240, 320));
+			drop(reader);
+			status(&mut publication, |s| matches!(s, Status::Waiting)).await;
+			assert!(camera.released());
+			run.abort();
+			assert!(run.await.unwrap_err().is_cancelled());
+		})
+		.await;
+	}
+
 	/// On demand, the probe's camera closes at once, and only a viewer opens it again.
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_a_viewer() {
@@ -1319,6 +1373,7 @@ mod publish {
 			&options,
 			&mut capturing,
 			&state,
+			None,
 			&finish
 		));
 		let mut micros = 0;
@@ -1708,6 +1763,7 @@ mod publish {
 			&options,
 			&mut capturing,
 			&state,
+			None,
 			&finish
 		));
 		let mut micros = 0;
@@ -1779,6 +1835,7 @@ mod publish {
 			&options,
 			&mut capturing,
 			&state,
+			None,
 			&finish
 		));
 
@@ -1842,6 +1899,7 @@ mod publish {
 			&options,
 			&mut capturing,
 			&state,
+			None,
 			&finish,
 		);
 

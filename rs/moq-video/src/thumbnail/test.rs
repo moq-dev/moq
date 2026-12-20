@@ -269,11 +269,71 @@ async fn cancelled_refresh_keeps_the_in_flight_sample() {
 	assert!(poll!(std::pin::pin!(producer.refresh())).is_pending());
 	clock.advance(Duration::from_secs(1)).unwrap();
 	producer.update(picture([0, 0, 255, 255]));
-	*reply.write().ok().unwrap() = Some(Ok(producer.encoder.encode(&red).unwrap()));
+	*reply.write().ok().unwrap() = Some(Ok(producer.encoder.encode(&red, Rotation::R0, false).unwrap()));
 	drop(reply);
 	let bytes = still(&mut producer, &mut reader, timestamp).await;
 	assert_eq!(
 		png_pixels(&bytes),
 		red.surface.to_rgba(&Default::default()).unwrap().data()
 	);
+}
+
+#[test]
+fn preview_preserves_aspect_without_upscaling() {
+	for (source, expected) in [
+		((1920, 1080), (320, 180)),
+		((1080, 1920), (180, 320)),
+		((123, 67), (123, 67)),
+		((1, u32::MAX), (1, 320)),
+	] {
+		let options = Options::preview(source.into());
+		assert_eq!(options.size, expected.into());
+		assert_eq!(options.format, Format::Jpeg);
+		assert_eq!(options.interval, Duration::from_secs(5));
+	}
+}
+
+#[test]
+fn orient_before_encoding() {
+	let source = Size::new(3, 2);
+	for (degrees, expected) in [
+		(0., [1, 2, 3, 4, 5, 6]),
+		(90., [4, 1, 5, 2, 6, 3]),
+		(180., [6, 5, 4, 3, 2, 1]),
+		(-90., [3, 6, 2, 5, 1, 4]),
+	] {
+		for flip in [false, true] {
+			let rotation = Rotation::from_degrees(degrees);
+			let size = Options::preview_oriented(source, rotation, flip).size;
+			let pixels = (1..=6).flat_map(|i| [i; 4]).collect();
+			let mut rows = expected;
+			if flip {
+				for row in rows.chunks_exact_mut(size.width as usize) {
+					row.reverse();
+				}
+			}
+			assert_eq!(rotation.orient(pixels, size, flip), rows.map(|i| [i; 4]).concat());
+		}
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_frame_advances_one_source_tick() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+	let frame = picture([0, 0, 0, 255]);
+	let mut options = Options::new(Format::Png, frame.size(), Duration::ZERO);
+	options.timing = Timing::Frame;
+	let mut producer = Producer::new(&broadcast, &catalog, options).unwrap();
+	let mut reader = broadcast
+		.consume()
+		.track(producer.name())
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
+	producer.update(frame.clone());
+	still(&mut producer, &mut reader, Timestamp::from_micros(999_000_000).unwrap()).await;
+	let _refresh = reader.refresh();
+	still(&mut producer, &mut reader, Timestamp::from_micros(999_000_001).unwrap()).await;
 }

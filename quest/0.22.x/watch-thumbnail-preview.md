@@ -16,10 +16,6 @@ Design requirements when re-landing (fixing the flaws caught in `#12268`):
 
 Public API: additive thumbnail reader/preview support in `@moq/hang` and `@moq/watch`. Wire: none (uses the `thumbnail` catalog section).
 
-## Required
-
-- [Publish thumbnails from @moq/publish and moq CLI](/quest/0.22.x/publish-thumbnails.md) - stock publishers emit catalog `thumbnail` renditions so previews work out of the box
-
 ## Related
 
 - [Try and promote watch demo thumbnail previews](/quest/0.22.x/try-watch-thumbnails.md) - end-to-end trial once publishers and previews land

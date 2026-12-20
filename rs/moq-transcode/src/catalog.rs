@@ -617,7 +617,7 @@ pub(crate) fn inherit(rungs: &mut [Published], source: &VideoConfig) {
 /// as they can, in effect for whatever media the reader holds.
 pub(crate) struct Derived {
 	pub(crate) audio: crate::audio::Ladder,
-	producer: moq_mux::catalog::Producer,
+	pub(crate) producer: moq_mux::catalog::Producer,
 	/// Where the source's renditions are referenced from, when they are passed through.
 	source: Option<Relative>,
 	anchor: Anchor,
@@ -654,6 +654,17 @@ impl Derived {
 		self.audio.publish(&mut guard.audio)?;
 		guard.commit()?;
 		self.last = Some(at);
+		Ok(())
+	}
+
+	/// A locally registered still can publish between source updates. Its group is also a
+	/// lower bound for the next source stamp, even on a clockless source.
+	pub(crate) fn observe(&mut self, output: &moq_net::broadcast::Producer) -> Result<(), Error> {
+		let mut track = output.consume().track(hang::Catalog::DEFAULT_NAME)?;
+		if let std::task::Poll::Ready(Some(position)) = track.poll_largest(&kio::Waiter::noop()) {
+			let scale = hang::Catalog::default_track_info().timescale.expect("timed catalog");
+			self.last = Some(moq_net::Timestamp::new(position.group, scale)?);
+		}
 		Ok(())
 	}
 

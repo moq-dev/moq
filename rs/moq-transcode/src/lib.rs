@@ -49,6 +49,8 @@ mod error;
 mod feed;
 mod pipeline;
 mod rung;
+mod thumbnail;
+use thumbnail::Thumbnail;
 #[cfg(test)]
 mod testing;
 
@@ -186,6 +188,12 @@ impl Transcoder {
 			active,
 			decoded,
 		} = &mut self;
+		let mut thumbnail = if config.thumbnail && !config.ladder.rungs().is_empty() {
+			decoded.get_or_init(decoded::Producer::default);
+			Thumbnail::Waiting
+		} else {
+			Thumbnail::Off
+		};
 		let outputs = pipeline::Outputs {
 			active: active.clone(),
 			decoded: decoded.get().cloned(),
@@ -202,6 +210,7 @@ impl Transcoder {
 			Draining,
 		}
 		let mut state = State::Waiting;
+		let mut finished_thumbnail = None;
 
 		// Serve rung requests and follow source catalog updates until the source ends.
 		let mut tasks = tokio::task::JoinSet::new();
@@ -215,6 +224,13 @@ impl Transcoder {
 		// Once the catalog ends, serving rungs drain their source tracks and idle ones stop.
 		while state != State::Draining || !tasks.is_empty() {
 			tokio::select! {
+				result = thumbnail.run(&video) => {
+					if let Err(err) = result {
+						tracing::warn!(%err, "thumbnail unavailable");
+					}
+					thumbnail = Thumbnail::Off;
+					derived.observe(output)?;
+				},
 				request = dynamic.requested_track(), if state != State::Waiting => {
 					let Ok(request) = request else { break };
 					if state != State::Serving || source.is_closed() {
@@ -263,6 +279,7 @@ impl Transcoder {
 						};
 						if audio || state != State::Waiting {
 							derived.publish(&mut snapshot, video.rungs())?;
+							thumbnail.follow(&video, output, derived)?;
 							if state == State::Waiting {
 								state = State::Serving;
 							}
@@ -279,6 +296,7 @@ impl Transcoder {
 						moving = None;
 						video.end();
 						derived.audio.end();
+						finished_thumbnail = thumbnail.finish()?;
 						derived.finish()?;
 						state = State::Draining;
 					}
@@ -304,6 +322,7 @@ impl Transcoder {
 							}
 							if !audio_only {
 								derived.publish(&mut snapshot, video.rungs())?;
+								thumbnail.follow(&video, output, derived)?;
 								state = State::Serving;
 							}
 						}
@@ -329,6 +348,7 @@ impl Transcoder {
 		// On failure the media may stay live indefinitely. A clean end already joined every rung.
 		tasks.shutdown().await;
 		output.close();
+		drop(finished_thumbnail);
 		Ok(())
 	}
 }

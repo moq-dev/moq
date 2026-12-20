@@ -85,6 +85,23 @@ impl VideoState {
 		Ok(())
 	}
 
+	pub(crate) fn size(&self) -> Option<moq_video::Size> {
+		let Self::Serving(ladder) = self else { return None };
+		Some(moq_video::Size::new(
+			ladder.rendition.coded_width?,
+			ladder.rendition.coded_height?,
+		))
+	}
+
+	/// A first pull handle arriving after the ladder started must acquire the feed too.
+	pub(crate) fn pictures(&self) -> Option<decoded::Consumer> {
+		let Self::Serving(ladder) = self else { return None };
+		let decoded = ladder.decoded.as_ref()?;
+		let reader = decoded.consume();
+		ladder.latest.as_ref()?.bind(&ladder.feed);
+		Some(reader)
+	}
+
 	pub(crate) fn rungs(&self) -> &[Published] {
 		match self {
 			Self::Waiting(_) => &[],
@@ -132,6 +149,7 @@ pub(crate) struct Pipeline {
 	/// The shared live decode of that rendition: one subscription and one
 	/// decoder for every rung serving off it.
 	feed: Feed,
+	latest: Option<decoded::Writer>,
 
 	/// The rungs published for it, each with its catalog entry.
 	rungs: Vec<Published>,
@@ -199,6 +217,7 @@ impl Pipeline {
 			rendition,
 			scale,
 			feed,
+			latest,
 			rungs: Vec::new(),
 			names: Names::default(),
 			context: catalog::Context::default(),
@@ -219,7 +238,7 @@ impl Pipeline {
 		ladder.active.publish(rungs.iter().map(|published| &published.rung), []);
 		ladder.rungs = rungs;
 		// Only now that the ladder serves: a failed resolve leaves the slot unbound.
-		if let Some(latest) = latest {
+		if let Some(latest) = &ladder.latest {
 			latest.bind(&ladder.feed);
 		}
 		Ok(ladder)
@@ -538,9 +557,10 @@ impl Pipeline {
 				&rendition,
 			);
 			self.feed = feed;
+			self.latest = latest;
 			// The old feed may keep decoding for a retiring rung's last group, but the
 			// pull handles take only this one's pictures from here on.
-			if let Some(latest) = latest {
+			if let Some(latest) = &self.latest {
 				latest.bind(&self.feed);
 			}
 		}

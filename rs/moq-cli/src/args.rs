@@ -1998,6 +1998,21 @@ mod tests {
 	}
 
 	/// Capture's released `--no-*` spellings name their replacement instead of an unknown flag.
+	#[cfg(feature = "transcode")]
+	#[test]
+	fn transcode_thumbnail_is_opt_out() {
+		for disabled in [false, true] {
+			let mut argv = vec!["moq", "transcode"];
+			if disabled {
+				argv.push("--no-thumbnail");
+			}
+			let Command::Transcode(args) = Invocation::try_parse_from(argv).unwrap().stages.remove(0) else {
+				panic!()
+			};
+			assert_eq!(args.no_thumbnail, disabled);
+		}
+	}
+
 	#[cfg(feature = "capture")]
 	#[test]
 	fn capture_names_the_released_spellings() {

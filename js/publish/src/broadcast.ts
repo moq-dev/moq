@@ -10,6 +10,7 @@ import { Order } from "./order.ts";
 import { type Identity, identity, type Listing, Publication, type Slot } from "./publication.ts";
 import type { Kind, Rendition, RenditionInfo } from "./rendition.ts";
 import { makeRendition } from "./rendition-internal.ts";
+import { thumbnail } from "./video/thumbnail.ts";
 
 // The refresh video tracks advertise: a joiner forces a keyframe once a group's deltas outweigh
 // twice its keyframe. Matches moq-video's capture `REFRESH`; see it for the measurements.
@@ -97,6 +98,9 @@ export type BroadcastInput = {
 	 * the broadcast name is left out of the catalog with a warning, since every viewer would refuse it.
 	 */
 	echoPath: Getter<Moq.Path.Relative | undefined>;
+
+	/** Offer JPEG stills on demand from the first enabled video encoder. Defaults to true. */
+	thumbnail?: Getter<boolean>;
 
 	/** Which renditions wait for a subscriber before encoding. Defaults to `"retain"`. */
 	onDemand: Getter<OnDemand>;
@@ -215,6 +219,7 @@ export class Broadcast {
 
 	// Each catalog ID in the latest catalog fold, which seeds a new network broadcast's publication.
 	#listed = new Map<string, Listing>();
+	readonly #thumbnailNames = new Set<string>();
 
 	readonly #started = now();
 	#signals = new Effect();
@@ -233,12 +238,43 @@ export class Broadcast {
 			probe: getter(props?.probe),
 			sample: getter(props?.sample),
 			echoPath: getter(props?.echoPath),
+			thumbnail: getter(props?.thumbnail ?? true),
 			onDemand: getter(props?.onDemand ?? "retain"),
 		};
 
 		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runEcho.bind(this));
 		this.#signals.run(this.#run.bind(this));
+
+		const device = this.#signals.computed((effect) => {
+			if (this.in.thumbnail && !effect.get(this.in.thumbnail)) return;
+			for (const rendition of effect.get(this.#renditions).values()) {
+				const capture = rendition.capture && effect.get(rendition.capture);
+				if (capture) return capture;
+			}
+			return undefined;
+		});
+		let revision = 0;
+		this.#signals.run((effect) => {
+			const active = effect.get(this.out.active);
+			const capture = effect.get(device);
+			if (!active || !capture) return;
+			const taken = this.#reserved();
+			let name: string;
+			do {
+				name = `thumbnail/${++revision}`;
+			} while (taken.has(name) || this.#thumbnailNames.has(name));
+			this.#thumbnailNames.add(name);
+			thumbnail(
+				effect,
+				active,
+				this.catalog,
+				capture,
+				effect.get(this.in.rotation),
+				effect.get(this.in.flip),
+				name,
+			);
+		});
 	}
 
 	/**

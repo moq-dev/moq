@@ -248,3 +248,62 @@ async fn handles_taken_before_run_read_independently() {
 	assert!(wanted.wanted());
 	task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn thumbnail_joins_and_releases_the_shared_decode() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let mut source = source_catalog(320, 240);
+	source.catalog.modify(None).unwrap().video.rotation = Some(90.0);
+	let wanted = source._track.demand();
+	let output = moq_net::broadcast::Info::default().produce();
+	let viewer = output.consume();
+	let mut config = config();
+	config.thumbnail = true;
+	let transcoder = Transcoder::new(source.broadcast.consume(), output, config).unwrap();
+	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(viewer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+	let task = tokio::spawn(transcoder.run());
+	let catalog = await_catalog(&mut catalogs, |root| !root.thumbnail.is_empty()).await;
+	let (name, entry) = catalog.thumbnail.renditions.iter().next().unwrap();
+	assert_eq!(entry, &hang::catalog::ThumbnailConfig::new("image/jpeg", 240, 320));
+	assert!(!wanted.wanted());
+	let mut last = None;
+	for index in [108_000, 108_005] {
+		let mut reader = subscribe(&viewer, name).await;
+		rung::until_wanted(&wanted, true).await.unwrap();
+		media_group(&source._track, Open::Append, frames(index, 5))
+			.finish()
+			.unwrap();
+		// A rejoin may deliver the previous image before the requested refresh.
+		let refresh = reader.refresh();
+		clock.advance(reader.info().refresh.interval.unwrap()).unwrap();
+		refresh.await.unwrap();
+		let mut group = reader.recv_group().await.unwrap().unwrap();
+		if Some(group.start) == last {
+			group = reader.recv_group().await.unwrap().unwrap();
+		}
+		assert!(Some(group.start) > last);
+		last = Some(group.start);
+		assert!((108_000 * FRAME..(index + 5) * FRAME).contains(&group.start));
+		assert!(
+			group
+				.read_frame()
+				.await
+				.unwrap()
+				.unwrap()
+				.payload
+				.starts_with(&[0xff, 0xd8])
+		);
+		drop(group);
+		drop(reader);
+		rung::until_wanted(&wanted, false).await.unwrap();
+	}
+	source.resize(640, 360);
+	let resized = await_catalog(&mut catalogs, |root| {
+		root.thumbnail.renditions.values().any(|entry| entry.height == 180)
+	})
+	.await;
+	assert_eq!(resized.thumbnail.renditions.len(), 1);
+	assert!(!resized.thumbnail.renditions.contains_key(name));
+	assert!(!wanted.wanted());
+	task.abort();
+}

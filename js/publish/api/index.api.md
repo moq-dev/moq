@@ -162,6 +162,7 @@ export type BroadcastInput = {
 	rotation: Getter<number>;
 	sample: Getter<Connection.Sample | undefined>;
 	stats: Getter<boolean>;
+	thumbnail?: Getter<boolean>;
 };
 
 export type BroadcastOutput = {

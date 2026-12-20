@@ -376,6 +376,12 @@ export class Encoder {
 		if (!broadcast) return;
 
 		const rendition = broadcast.video(this.name);
+		rendition.capture = effect.computed((inner) => {
+			if (!inner.get(this.in.enabled)) return;
+			const capture = inner.get(this.in.capture);
+			const source = capture && inner.get(capture.in.source);
+			return source ? capture : undefined;
+		});
 		effect.cleanup(() => rendition.close());
 		effect.proxy(this.#slot, rendition.slot);
 		effect.cleanup(() => this.#slot.set(undefined));
