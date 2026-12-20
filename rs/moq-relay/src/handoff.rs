@@ -507,7 +507,9 @@ mod imp {
 			};
 			// A predecessor gone already is noticed as the connection's end.
 			match send(predecessor, &[TOOK], &[]).await {
-				Ok(()) => tracing::info!("serving beside the relay this one replaces; it drains now"),
+				Ok(()) => tracing::info!(
+					"serving beside the relay this one replaces; it will drain once its stream listeners stop"
+				),
 				Err(err) => tracing::warn!(%err, "the relay this one replaces is gone"),
 			}
 		}
@@ -580,7 +582,6 @@ mod imp {
 							Ok(()) => {
 								successor = Some(stream);
 								handed.send_replace(true);
-								drain.start();
 							}
 							Err(err) => {
 								tracing::warn!(err = %format!("{err:#}"), "a relay failed to take over");

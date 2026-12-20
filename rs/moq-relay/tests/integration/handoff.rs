@@ -97,7 +97,7 @@ async fn established(client: moq_tokio::Client, url: &str) -> moq_tokio::Connect
 	client
 		.connect(url.parse::<url::Url>().unwrap())
 		.await
-		.expect("connect failed")
+		.unwrap_or_else(|err| panic!("connect failed to {url}: {err:?}"))
 }
 
 /// A session that leaves on the relay's GOAWAY.

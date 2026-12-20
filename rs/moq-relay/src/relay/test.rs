@@ -157,3 +157,53 @@ async fn two_phase_drain_logs_each_phase_once() {
 		"{text}"
 	);
 }
+
+/// Hold the stream listener unscheduled through the entire socket exchange.
+/// A GOAWAY now would send clients back to an accept loop about to be cancelled.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn taking_the_sockets_does_not_drain_before_streams_stop() {
+	use crate::handoff::{Config, Events, Role, Sockets};
+
+	kio::clock::host_time();
+	let dir = tempfile::tempdir().unwrap();
+	let config = Config {
+		socket: Some(dir.path().join("handoff.sock")),
+		..Default::default()
+	};
+	let mut old = Sockets::open(&config).await.unwrap();
+	let addr = "127.0.0.1:0".parse().unwrap();
+	let mut server = moq_tokio::server::Config::default();
+	server.listen.tcp.bind = Some(addr);
+	server.streams.tcp = old.tcp(Role::Tcp, addr).unwrap();
+	let mut listener = server.init_streams().unwrap().listen().await.unwrap();
+	let old = old.finish().unwrap().unwrap();
+	let (handed, stop) = tokio::sync::watch::channel(false);
+	let (drain, shutdown) = Observer::new(Duration::from_secs(10));
+	let events = Events {
+		handed,
+		alone: None,
+		drain: drain.clone(),
+		left: None,
+		window: shutdown.drain_timeout,
+	};
+	tokio::select! {
+		result = old.run(events) => panic!("handoff stopped: {result:?}"),
+		() = async {
+			let mut new = Sockets::open(&config).await.unwrap();
+			let inherited = new.tcp(Role::Tcp, addr).unwrap().unwrap();
+			assert_eq!(listener.tcp_local_addr().unwrap(), inherited.local_addr().unwrap());
+			let new = new.finish().unwrap().unwrap();
+			new.took().await;
+			super::handed_set(stop).await;
+			// On this current-thread runtime the accept task cannot finish aborting
+			// until we yield. Hold the join pending and check for premature GOAWAY.
+			let retiring = super::retire_streams(&mut listener, &drain);
+			tokio::pin!(retiring);
+			assert!(futures::poll!(&mut retiring).is_pending());
+			assert!(shutdown.deadline().is_none(), "drained with the old accept loop still live");
+			retiring.await;
+			assert!(shutdown.deadline().is_some());
+		} => {}
+	}
+}

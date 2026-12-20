@@ -834,8 +834,7 @@ impl Relay {
 		// With the QUIC listener owned by a worker group, the shared server has
 		// only the `tcp`/`unix` stream listeners left, and a config with none
 		// of those has nothing to accept: its loop would fail with
-		// `NoBackend` immediately and take the healthy relay down. Pend instead;
-		// the workers are what serve.
+		// `NoBackend` immediately and take the healthy relay down. Only wait for shutdown.
 		#[cfg(uring)]
 		let quic_on_workers = has_workers || uring_serving;
 		#[cfg(not(uring))]
@@ -859,17 +858,16 @@ impl Relay {
 		};
 
 		let stop_streams = stop_external();
+		let stream_drain = shutdown_trigger.clone();
 		let serve_shared = Box::pin(async {
-			if quic_on_workers && server.accept_health().is_empty() {
-				return std::future::pending().await;
-			}
+			let listening = !quic_on_workers || !server.accept_health().is_empty();
 			// Keep the large accept loop off the Windows main stack.
 			tokio::select! {
 				biased;
 				() = stop_streams => {}
-				res = Box::pin(serve_listening(&mut server, &cluster, &auth, &shutdown, &sessions)) => return res,
+				res = Box::pin(serve_listening(&mut server, &cluster, &auth, &shutdown, &sessions)), if listening => return res,
 			}
-			server.close_streams().await;
+			retire_streams(&mut server, &stream_drain).await;
 			// Keep refusing QUIC handshakes on the shared socket. It can
 			// also carry cluster dials and demultiplexed traffic.
 			if server.local_addr().is_some() {
@@ -1008,6 +1006,13 @@ async fn until_stopped<T>(
 		res = serve => return res,
 	}
 	std::future::pending().await
+}
+
+/// GOAWAY can send a client straight back to the shared listener. Join the
+/// old accept loops first so they cannot take and cancel that handshake.
+async fn retire_streams(server: &mut moq_tokio::Listener, drain: &shutdown::Trigger) {
+	server.close_streams().await;
+	drain.start();
 }
 
 /// A relay without handoff drops its sender without ever handing over.
