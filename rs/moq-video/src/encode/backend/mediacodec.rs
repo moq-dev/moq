@@ -37,7 +37,6 @@ use std::mem::MaybeUninit;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use kio::clock::Instant;
 use moq_net::Timestamp;
 use ndk::media::media_codec::{
 	self, BufferInfo, DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodecDirection, OutputBuffer,
@@ -115,6 +114,20 @@ const FLAG_END_OF_STREAM: u32 = 4;
 /// while waiting can be delayed by up to INPUT_TIMEOUT.
 const INPUT_POLL: Duration = Duration::from_millis(10);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Share one timeout across all native waits and the output drains between them.
+#[expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "MediaCodec blocks in host time even when the caller's clock is paused"
+)]
+fn input_polls() -> impl Iterator<Item = Duration> {
+	let start = std::time::Instant::now();
+	std::iter::from_fn(move || {
+		let remaining = INPUT_TIMEOUT.saturating_sub(start.elapsed());
+		(!remaining.is_zero()).then_some(INPUT_POLL.min(remaining))
+	})
+}
 
 /// Poll for finished output without waiting. [`MediaCodec::encode`] drains on
 /// both sides of every submission, so output that isn't ready yet is collected
@@ -287,19 +300,10 @@ impl MediaCodec {
 		let i420 = frame.surface.to_i420()?;
 		let size = I420::len(crate::Size::new(self.width as u32, self.height as u32))?;
 		let sample_time = self.sample_time();
-		let start = Instant::now();
-		loop {
-			let remaining = INPUT_TIMEOUT.saturating_sub(start.elapsed());
-			if remaining.is_zero() {
-				return Err(Error::codec(anyhow::anyhow!(
-					"MediaCodec wedged: no input buffer within {INPUT_TIMEOUT:?} with {} frames in flight",
-					self.pending.len()
-				)));
-			}
-
+		for timeout in input_polls() {
 			let codec = self.session.codec()?;
 			if let DequeuedInputBufferResult::Buffer(mut buffer) = codec
-				.dequeue_input_buffer(INPUT_POLL.min(remaining))
+				.dequeue_input_buffer(timeout)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				// Draining while waiting for this slot may have satisfied the cut.
@@ -323,14 +327,17 @@ impl MediaCodec {
 				if let Some(request) = request {
 					self.keyframe = request;
 				}
-				break;
+				self.pending.push_back((sample_time, frame.timestamp));
+				self.frame_index += 1;
+				return Ok(());
 			}
 			self.drain(OUTPUT_TIMEOUT)?;
 		}
 
-		self.pending.push_back((sample_time, frame.timestamp));
-		self.frame_index += 1;
-		Ok(())
+		Err(Error::codec(anyhow::anyhow!(
+			"MediaCodec wedged: no input buffer within {INPUT_TIMEOUT:?} with {} frames in flight",
+			self.pending.len()
+		)))
 	}
 
 	/// Queue every access unit the codec has ready, waiting `timeout` on each
@@ -768,6 +775,9 @@ fn codec_err(what: &str, error: MediaError) -> Error {
 fn clamp_i32(value: u64) -> i32 {
 	value.min(i32::MAX as u64) as i32
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
