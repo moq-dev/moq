@@ -7,7 +7,7 @@
 import { Duration } from "@moq/clock";
 import { Derived, Effect, type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type * as Announce from "../announce.ts";
-import { Producer as AnnounceProducer, list, routes, type WireRoutes } from "../announced.ts";
+import { Producer as AnnounceProducer, list, type WireRoutes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type { Handle, Viewers } from "../bandwidth.ts";
 import type * as Broadcast from "../broadcast.ts";
@@ -406,16 +406,6 @@ export class Connection {
 	 */
 	announced(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Consumer {
 		return list(this.wireRoutes(prefix, options));
-	}
-
-	/**
-	 * Every change to the routes at or beneath `prefix`, spanning reconnects like
-	 * {@link announced}: a route changing in place, such as starting or stopping to drain, is an
-	 * `update`, and another identity serving a prefix a `restart`.
-	 */
-	// fallow-ignore-next-line unused-class-member
-	routes(prefix: Path.Valid = Path.empty(), options?: Announce.Options): Announce.Routes {
-		return routes(this.wireRoutes(prefix, options));
 	}
 
 	/**

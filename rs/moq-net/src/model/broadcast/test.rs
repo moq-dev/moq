@@ -2257,33 +2257,6 @@ fn a_datagram_request_resolves_with_its_answer() {
 }
 
 #[test]
-fn forwarded_datagrams_count_activity_only_on_the_serving_scope() {
-	let registry = stats::Registry::new(stats::Config::new().with_track_activity(1));
-	let session = registry
-		.tier(Default::default())
-		.session(stats::SessionInfo::new(crate::Path::empty()));
-	let source = Info::new().produce();
-	let _audio = source.create_datagrams("audio", Default::default()).unwrap();
-	let serving = Info::new().produce();
-	serving.serve_datagrams_from(Some(
-		source
-			.consume()
-			.with_stats(session.egress(crate::Path::from_static("source"))),
-	));
-	let path = crate::Path::from_static("serving");
-	let broadcast = serving.consume().with_stats(session.egress(&path));
-	let _reader = broadcast.datagrams("audio").unwrap();
-
-	let mut report = stats::Report::default();
-	registry.report(&mut report, crate::clock::Instant::now());
-	assert_eq!(report.track_activity.len(), 1);
-	assert_eq!(report.track_activity[0].path, path);
-	assert_eq!(report.track_activity[0].active_subscriptions(), 1);
-}
-
-/// Creating a datagram track serves the readers already asking for it, before any
-/// handler takes their request.
-#[test]
 fn create_datagrams_fulfills_a_queued_request() {
 	let producer = Info::new().produce();
 	let mut handler = producer.requests().datagrams();

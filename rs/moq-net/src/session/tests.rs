@@ -1,3 +1,5 @@
+//! Session tests over the in-memory transport.
+//!
 //! [`Session::poll_idle`] reports a session that carries no subscription or fetch in either
 //! direction, which is when a migrated session can close without cutting anything off.
 //!
@@ -55,13 +57,34 @@ async fn setup(version: &str) -> Setup {
 }
 
 async fn setup_with_server(version: &str, spawn_server: impl FnOnce(crate::Driver)) -> Setup {
-	let version: Version = version.parse().unwrap();
 	let publisher = origin(1);
 	let broadcast = publisher.route("bcast", crate::origin::RouteOptions::hidden()).unwrap();
 	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
 	broadcast.announce().unwrap();
 
 	let subscriber = origin(2);
+	let pair = connect(version, &publisher, &subscriber, spawn_server).await;
+	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("bcast", None).unwrap().available())
+		.await
+		.expect("resolve timeout")
+		.expect("broadcast resolves")
+		.unwrap();
+
+	Setup {
+		pair,
+		track,
+		remote,
+		broadcast,
+	}
+}
+
+async fn connect(
+	version: &str,
+	publisher: &crate::origin::Producer,
+	subscriber: &crate::origin::Producer,
+	spawn_server: impl FnOnce(crate::Driver),
+) -> Pair {
+	let version: Version = version.parse().unwrap();
 	let (client, server) = crate::transport::memory::pair({
 		let mut config = crate::transport::memory::Config::default();
 		config.protocol = Some(version.alpn().to_string());
@@ -87,22 +110,87 @@ async fn setup_with_server(version: &str, spawn_server: impl FnOnce(crate::Drive
 		},
 	);
 
-	let remote = kio::clock::timeout(TIMEOUT, subscriber.consume().follow("bcast", None).unwrap().available())
-		.await
-		.expect("resolve timeout")
-		.expect("broadcast resolves")
-		.unwrap();
-
-	Setup {
-		pair: Pair {
-			client,
-			server,
-			client_transport,
-		},
-		track,
-		remote,
-		broadcast,
+	Pair {
+		client,
+		server,
+		client_transport,
 	}
+}
+
+/// An empty inventory loses sync across both hops until route news permits a retry.
+#[kio::test]
+async fn parked_listing_recovers_across_two_hops() {
+	use crate::broadcast::{Tracks, TracksEvent, TracksUpdate};
+
+	async fn update(reader: &mut Tracks) -> TracksUpdate {
+		kio::clock::timeout(TIMEOUT, reader.next_update())
+			.await
+			.expect("listing stalled")
+			.unwrap()
+			.expect("listing ended")
+	}
+
+	let [publisher, relay, subscriber] = [1, 2, 3].map(|hop| {
+		let mut config = crate::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+		config.proxy = true;
+		config.produce()
+	});
+	let source = publisher
+		.route("bcast", crate::origin::RouteOptions::default())
+		.unwrap();
+	let lister = source.broadcast().requests().lister().unwrap();
+	lister.synced();
+	let spawn = |driver| drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+	let _upstream = connect("moq-lite-07", &publisher, &relay, spawn).await;
+	let _downstream = connect("moq-lite-07", &relay, &subscriber, spawn).await;
+
+	let mut readers = Vec::new();
+	for origin in [&publisher, &relay, &subscriber] {
+		let broadcast = origin
+			.consume()
+			.follow("bcast", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut reader = broadcast.tracks().unwrap();
+		assert!(matches!(
+			update(&mut reader).await,
+			TracksUpdate::Event(TracksEvent::Synced)
+		));
+		readers.push(reader);
+	}
+	let mut public = readers.last().unwrap().broadcast().tracks().unwrap();
+	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Synced)));
+
+	lister.abort(crate::Error::Stream(crate::StreamError::Unroutable));
+	for reader in &mut readers {
+		assert!(matches!(update(reader).await, TracksUpdate::Incomplete));
+	}
+	let waiter = kio::Waiter::noop();
+	assert!(public.poll_next(&waiter).is_pending());
+	let _late = source.broadcast().create_track("late", None).unwrap();
+	kio::clock::sim::yield_now().await;
+	for reader in &mut readers {
+		assert!(reader.poll_next_update(&waiter).is_pending());
+	}
+	assert!(public.poll_next(&waiter).is_pending());
+
+	source.set_cost(2).unwrap();
+	for reader in &mut readers {
+		assert!(
+			matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Added { name, .. }) if &*name == "late")
+		);
+		assert!(reader.poll_next_update(&waiter).is_pending());
+	}
+	lister.synced();
+	for reader in &mut readers {
+		assert!(matches!(update(reader).await, TracksUpdate::Event(TracksEvent::Synced)));
+		assert!(reader.poll_next_update(&waiter).is_pending());
+	}
+	assert!(matches!(public.next().await.unwrap(), Some(TracksEvent::Added { name, .. }) if &*name == "late"));
+	assert!(public.poll_next(&waiter).is_pending());
 }
 
 /// An announcement alone leaves both ends idle. A subscription keeps the end serving it

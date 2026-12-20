@@ -105,7 +105,7 @@ async fn excluded_egress_counts_only_delivered_frames_outside_reports() {
 	for &version in VERSIONS {
 		let publisher = produce_origin(1);
 		let downstream = produce_origin(2);
-		let mut config = stats::Config::new().with_tracks(true).with_track_activity(1);
+		let mut config = stats::Config::new().with_tracks(true);
 		let running = config.track_excluded_egress(".stats".parse().unwrap(), stats::Tier::default());
 		let total = config.track_excluded_egress(".stats".parse().unwrap(), stats::Tier::default());
 		let registry = stats::Registry::new(config);
@@ -161,8 +161,6 @@ async fn excluded_egress_counts_only_delivered_frames_outside_reports() {
 		assert_eq!(running.bytes(), FRAME as u64 + 31 + 23, "{version}");
 		let mut report = stats::Report::default();
 		registry.report(&mut report, moq_net::clock::Instant::now());
-		assert_eq!(report.track_activity.len(), 1, "{version}");
-		assert_eq!(report.track_activity[0].path.as_str(), "room");
 		assert_eq!(report.traffic.len(), 1, "{version}");
 		assert_eq!(report.traffic[0].path.as_str(), "room");
 		assert_eq!(report.sessions[0].presence.sent_bytes, 17);

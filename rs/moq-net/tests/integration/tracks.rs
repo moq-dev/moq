@@ -1,7 +1,7 @@
 #![cfg(feature = "async")]
 
 //! A moq-lite-07 TRACKS listing over a session and through a relay: each hop lists the
-//! upstream's tracks as they arrive and follows its loss and recovery of sync.
+//! upstream's tracks as they arrive and follows inventory changes across failover.
 
 use crate::support;
 use support::AppendNext;
@@ -29,24 +29,18 @@ fn lite07() -> Version {
 /// The next event as `+name`, `-name`, `~name` (finished), `synced`, `end`, or `error: ..`, a
 /// datagram track's name prefixed `d:`.
 async fn next(tracks: &mut moq_net::broadcast::Tracks) -> String {
-	describe(tracks.next()).await
-}
-
-async fn update(tracks: &mut moq_net::broadcast::Tracks) -> String {
-	describe(tracks.next_update()).await
-}
-
-async fn describe(read: impl Future<Output = Result<Option<TracksEvent>, moq_net::Error>>) -> String {
 	let named = |kind: Kind, name: &str| match kind {
 		Kind::Track => name.to_string(),
 		Kind::Datagrams => format!("d:{name}"),
 		kind => panic!("unexpected kind {kind:?}"),
 	};
-	match kio::clock::timeout(TIMEOUT, read).await.expect("listing stalled") {
+	match kio::clock::timeout(TIMEOUT, tracks.next())
+		.await
+		.expect("listing stalled")
+	{
 		Ok(Some(TracksEvent::Added { name, info, .. })) => format!("+{}", named(info.kind(), &name)),
 		Ok(Some(TracksEvent::Removed { kind, name, .. })) => format!("-{}", named(kind, &name)),
 		Ok(Some(TracksEvent::Finished { kind, name, .. })) => format!("~{}", named(kind, &name)),
-		Ok(Some(TracksEvent::Incomplete)) => "incomplete".into(),
 		Ok(Some(TracksEvent::Synced)) => "synced".into(),
 		Ok(Some(event)) => panic!("unexpected event {event:?}"),
 		Ok(None) => "end".into(),
@@ -443,68 +437,16 @@ async fn a_listing_survives_an_unroutable_primary_then_link_loss() {
 	let _downstream = link(lite07(), &relay, &subscriber).await;
 	settle().await;
 	let mut listing = resolve(&subscriber).await.tracks().unwrap();
-	assert_eq!(update(&mut listing).await, "+a");
-	assert_eq!(update(&mut listing).await, "synced");
+	assert_eq!(next(&mut listing).await, "+a");
+	assert_eq!(next(&mut listing).await, "synced");
 
 	lister.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
 	settle().await;
-	assert_eq!(update(&mut listing).await, "incomplete");
 	upstream
 		.server
 		.abort(moq_net::Error::Session(moq_net::SessionError::Cancel));
-	assert_eq!(update(&mut listing).await, "+b");
-	assert_eq!(update(&mut listing).await, "-a");
-	assert_eq!(update(&mut listing).await, "synced");
+	assert_eq!(next(&mut listing).await, "+b");
+	assert_eq!(next(&mut listing).await, "-a");
 	let _c = second.broadcast().create_track("c", None).unwrap();
-	assert_eq!(update(&mut listing).await, "+c");
-}
-
-/// Losing a listing need not withdraw its route. The same readers must learn
-/// that even an empty inventory is incomplete until route news permits a retry.
-#[kio::test]
-async fn parked_listing_recovers_across_two_hops() {
-	use crate::route_change::settle;
-
-	let publisher = produce_origin(1);
-	let source = publisher
-		.route("bcast", moq_net::origin::RouteOptions::default())
-		.unwrap();
-	let lister = source.broadcast().requests().lister().unwrap();
-	lister.synced();
-	let (relay, _upstream) = connect(&publisher, 2, lite07()).await;
-	let (subscriber, _downstream) = connect(&relay, 3, lite07()).await;
-	let mut readers = [
-		resolve(&publisher).await.tracks().unwrap(),
-		resolve(&relay).await.tracks().unwrap(),
-		resolve(&subscriber).await.tracks().unwrap(),
-	];
-	for reader in &mut readers {
-		assert_eq!(update(reader).await, "synced");
-	}
-	let mut legacy = resolve(&subscriber).await.tracks().unwrap();
-	assert_eq!(next(&mut legacy).await, "synced");
-
-	lister.abort(moq_net::Error::Stream(moq_net::StreamError::Unroutable));
-	settle().await;
-	for reader in &mut readers {
-		assert_eq!(update(reader).await, "incomplete");
-	}
-	assert!(legacy.poll_next(&kio::Waiter::noop()).is_pending());
-	let _late = source.broadcast().create_track("late", None).unwrap();
-	settle().await;
-	for reader in &mut readers {
-		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
-	}
-
-	source.set_cost(2).unwrap();
-	for reader in &mut readers {
-		assert_eq!(update(reader).await, "+late");
-		assert!(reader.poll_next_update(&kio::Waiter::noop()).is_pending());
-	}
-	lister.synced();
-	for reader in &mut readers {
-		assert_eq!(update(reader).await, "synced");
-	}
-	assert_eq!(next(&mut legacy).await, "+late");
-	assert!(legacy.poll_next(&kio::Waiter::noop()).is_pending());
+	assert_eq!(next(&mut listing).await, "+c");
 }

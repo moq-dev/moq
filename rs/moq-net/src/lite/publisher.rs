@@ -2353,28 +2353,38 @@ impl Request for TracksServe {
 		let next = if ready!(shared.peer_setup.poll_track_resync(waiter)) {
 			self.tracks.poll_next_update(waiter)
 		} else {
-			self.tracks.poll_next(waiter)
+			self.tracks
+				.poll_next(waiter)
+				.map(|result| result.map(|event| event.map(crate::broadcast::TracksUpdate::Event)))
 		};
 		let event = match ready!(next)? {
-			Some(crate::broadcast::TracksEvent::Added { name, info }) => lite::TracksEvent::Added {
-				name: name.to_string().into(),
-				info: match info {
-					crate::broadcast::Listed::Track(info) => {
-						lite::Listed::Track(lite::TrackInfo::serve(&info, shared.version))
-					}
-					crate::broadcast::Listed::Datagrams(info) => lite::Listed::Datagrams(info.into()),
-				},
-			},
-			Some(crate::broadcast::TracksEvent::Removed { kind, name }) => lite::TracksEvent::Removed {
-				kind,
-				name: name.to_string().into(),
-			},
-			Some(crate::broadcast::TracksEvent::Finished { kind, name }) => lite::TracksEvent::Finished {
-				kind,
-				name: name.to_string().into(),
-			},
-			Some(crate::broadcast::TracksEvent::Synced) => lite::TracksEvent::Synced,
-			Some(crate::broadcast::TracksEvent::Incomplete) => lite::TracksEvent::Incomplete,
+			Some(crate::broadcast::TracksUpdate::Event(crate::broadcast::TracksEvent::Added { name, info })) => {
+				lite::TracksEvent::Added {
+					name: name.to_string().into(),
+					info: match info {
+						crate::broadcast::Listed::Track(info) => {
+							lite::Listed::Track(lite::TrackInfo::serve(&info, shared.version))
+						}
+						crate::broadcast::Listed::Datagrams(info) => lite::Listed::Datagrams(info.into()),
+					},
+				}
+			}
+			Some(crate::broadcast::TracksUpdate::Event(crate::broadcast::TracksEvent::Removed { kind, name })) => {
+				lite::TracksEvent::Removed {
+					kind,
+					name: name.to_string().into(),
+				}
+			}
+			Some(crate::broadcast::TracksUpdate::Event(crate::broadcast::TracksEvent::Finished { kind, name })) => {
+				lite::TracksEvent::Finished {
+					kind,
+					name: name.to_string().into(),
+				}
+			}
+			Some(crate::broadcast::TracksUpdate::Event(crate::broadcast::TracksEvent::Synced)) => {
+				lite::TracksEvent::Synced
+			}
+			Some(crate::broadcast::TracksUpdate::Incomplete) => lite::TracksEvent::Incomplete,
 			None => return Poll::Ready(Ok(ControlFlow::Break(()))),
 		};
 		writer.buffer(&event)?;

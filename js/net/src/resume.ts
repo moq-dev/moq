@@ -4235,7 +4235,7 @@ export class Front {
 			}
 		};
 		const read = (reader: Tracks): Promise<{ event?: TracksUpdate; err?: Error }> =>
-			reader.nextUpdate().then(
+			hooks.nextTracksUpdate(reader).then(
 				(event) => ({ event }),
 				(err: unknown) => ({ err: err instanceof Error ? err : new Error(String(err)) }),
 			);

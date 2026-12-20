@@ -32,6 +32,6 @@ Public API & wire: breaking in `0.23` (`phase = "breaking"`): removes `stats.roo
 
 ## Related
 
-- [Clean up unpublished moq-net and @moq/net stats, track-listing, and route wrappers](/quest/0.22.0/cleanup-net-stats-apis.md) - cleans up unpublished `moq_net::stats` fields ahead of this work ([moq-dev/moq#12566](https://github.com/moq-dev/moq/pull/12566))
+- PR [#12566](https://github.com/moq-dev/moq/pull/12566) cleaned up unpublished `moq_net::stats` fields ahead of this work.
 - [Clean up unpublished relay, auth, tokio, and crypto APIs](/quest/0.22.0/cleanup-relay-auth-crypto-apis.md) - deprecates `moq_relay::stats::Config::enabled` ahead of this work ([moq-dev/moq#12576](https://github.com/moq-dev/moq/pull/12576))
 - [Drop legacy stats.enabled from moq-relay](/quest/0.23/relay-drop-stats-enabled.md) - `0.23` relay stats config cleanup

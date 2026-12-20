@@ -87,12 +87,8 @@ pub enum TracksEvent {
 	/// relay's copy does on its moq-lite upstream's SYNCED. A copy of a moq-transport upstream
 	/// syncs at once with the tracks this hop already knows, since that upstream never signals a
 	/// complete list. Sent once by [`Tracks::poll_next`], and again after each
-	/// [`Self::Incomplete`] by [`Tracks::poll_next_update`].
+	/// by the internal recovery reader after an incomplete listing.
 	Synced,
-	/// The inventory is no longer complete. Keep the listed tracks and apply
-	/// changes until [`Self::Synced`] confirms the reconciled inventory.
-	/// Only reported by [`Tracks::poll_next_update`].
-	Incomplete,
 	/// A track is no longer listed, unfinished: its producer dropped or aborted before
 	/// declaring its end, or the route or handler that listed it withdrew. A handler may still
 	/// serve its name on request.
@@ -131,6 +127,13 @@ struct Entry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 // Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 pub(crate) struct Owner(u64);
+
+/// A listing update including the internal recovery marker.
+#[derive(Debug)]
+pub(crate) enum TracksUpdate {
+	Event(TracksEvent),
+	Incomplete,
+}
 
 impl Owner {
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
@@ -525,7 +528,7 @@ impl Queue {
 			|| matches!(self.sync, SyncPhase::Owed(_) | SyncPhase::Incomplete(_))
 	}
 
-	fn next(&mut self) -> Result<Option<TracksEvent>, Error> {
+	fn next(&mut self) -> Result<Option<TracksUpdate>, Error> {
 		match &self.end {
 			Some(Err(err)) => return Err(err.clone()),
 			// A clean end still reports each track that left before it, and how; an add the
@@ -535,7 +538,7 @@ impl Queue {
 					match pending {
 						Pending::Add(_) => {}
 						Pending::Remove { finished } | Pending::Readd { finished, .. } => {
-							return Ok(Some(removal(key, finished)));
+							return Ok(Some(TracksUpdate::Event(removal(key, finished))));
 						}
 					}
 				}
@@ -545,16 +548,16 @@ impl Queue {
 		}
 		if let SyncPhase::Incomplete(recovery) = &mut self.sync {
 			self.sync = recovery.take().map_or(SyncPhase::Waiting, SyncPhase::Owed);
-			return Ok(Some(TracksEvent::Incomplete));
+			return Ok(Some(TracksUpdate::Incomplete));
 		}
 		if let SyncPhase::Owed(owed) = &self.sync
 			&& owed.is_empty()
 		{
 			self.sync = SyncPhase::Sent;
-			return Ok(Some(TracksEvent::Synced));
+			return Ok(Some(TracksUpdate::Event(TracksEvent::Synced)));
 		}
 		let (key, pending) = self.pending.pop_front().expect("a ready queue has a pending change");
-		Ok(Some(match pending {
+		Ok(Some(TracksUpdate::Event(match pending {
 			// Its add stays queued in place, so SYNCED still waits on it if it did.
 			Pending::Readd { finished, info } => {
 				self.pending.insert_front(key.clone(), Pending::Add(info));
@@ -568,7 +571,7 @@ impl Queue {
 				self.dequeued(&key);
 				removal(key, finished)
 			}
-		}))
+		})))
 	}
 }
 
@@ -602,26 +605,26 @@ impl Tracks {
 		loop {
 			let synced = self.synced_once;
 			match ready!(self.poll_next_update(waiter))? {
-				Some(TracksEvent::Incomplete) => continue,
-				Some(TracksEvent::Synced) if synced => continue,
-				event => return Poll::Ready(Ok(event)),
+				Some(TracksUpdate::Incomplete) => continue,
+				Some(TracksUpdate::Event(TracksEvent::Synced)) if synced => continue,
+				Some(TracksUpdate::Event(event)) => return Poll::Ready(Ok(Some(event))),
+				None => return Poll::Ready(Ok(None)),
 			}
 		}
 	}
 
 	/// Like [`Self::poll_next`], including loss and recovery of completeness.
 	///
-	/// Use this for every read when relying on a complete inventory. After
-	/// [`TracksEvent::Incomplete`], wait for another [`TracksEvent::Synced`].
+	/// This is an internal recovery reader. Public readers use [`Self::poll_next`].
 	/// Only hops negotiating track resync can report a loss upstream of them.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
+	pub(crate) fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksUpdate>, Error>> {
 		let mut queue = ready!(self.queue.poll(waiter, |queue| match queue.is_ready() {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
 		}));
 		let event = queue.next()?;
-		self.synced_once |= matches!(event, Some(TracksEvent::Synced));
+		self.synced_once |= matches!(event, Some(TracksUpdate::Event(TracksEvent::Synced)));
 		Poll::Ready(Ok(event))
 	}
 

@@ -8,6 +8,7 @@ import { defined } from "../defined.test-util.ts";
 import { fromTransport, NotFound, SessionCode, StreamCode, StreamError } from "../error.ts";
 import { randomHop } from "../hop.ts";
 import * as Identity from "../identity.ts";
+import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -700,15 +701,15 @@ test("a synced listing loses and regains completeness through lite-07 and a fron
 	const tracks = front.consumer.tracks();
 	const legacy = front.consumer.tracks();
 	try {
-		expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
 		expect(await next(legacy)).toBe("synced");
 		lister.unsync();
-		expect(await tracks.nextUpdate()).toEqual({ kind: "incomplete" });
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "incomplete" });
 		defined(route.broadcast.createTrack("late"));
-		expect(await tracks.nextUpdate()).toMatchObject({ kind: "added", name: "late" });
+		expect(await hooks.nextTracksUpdate(tracks)).toMatchObject({ kind: "added", name: "late" });
 		expect(await next(legacy)).toBe("+late");
 		lister.synced();
-		expect(await tracks.nextUpdate()).toEqual({ kind: "synced" });
+		expect(await hooks.nextTracksUpdate(tracks)).toEqual({ kind: "synced" });
 		route.broadcast.removeTrack("late");
 		expect(await next(legacy)).toBe("-late");
 	} finally {
