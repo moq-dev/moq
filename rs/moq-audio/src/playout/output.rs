@@ -21,6 +21,8 @@ pub struct Stream {
 	/// How far audio may trail its clock before it skips onto it; zero turns the
 	/// time stretch off, placing each write exactly.
 	pub stretch: Duration,
+	/// Extra tolerance for early media, independent of the mixer's glide.
+	pub lookahead: Duration,
 }
 
 impl Stream {
@@ -32,6 +34,7 @@ impl Stream {
 			layout,
 			latency: super::MIN_LATENCY,
 			stretch: Duration::ZERO,
+			lookahead: Duration::ZERO,
 		}
 	}
 }
@@ -124,7 +127,11 @@ mod device {
 					latency: stream.latency,
 				},
 			)?;
-			sink.stretch = stream.stretch;
+			sink.stretch = if stream.stretch.is_zero() {
+				Duration::ZERO
+			} else {
+				stream.stretch.max(stream.lookahead)
+			};
 			Ok(sink)
 		}
 	}

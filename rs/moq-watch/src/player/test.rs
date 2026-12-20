@@ -713,3 +713,42 @@ fn an_unplayable_config_is_refused() {
 
 #[cfg(test)]
 mod shaped;
+
+/// Eight seconds arrive in 1.5 seconds, then the network goes quiet for two seconds.
+#[tokio::test(start_paused = true)]
+async fn lookahead_plays_through_a_blackout() {
+	let origin = moq_tokio::origin::spawn();
+	let (route, catalog) = publish(&origin);
+	let mut speech = audio(&route, &catalog);
+	let mut settings = config(Duration::ZERO);
+	settings.delay = Delay::Auto;
+	settings.lookahead = Duration::from_secs(30);
+	let player = play(&origin, settings);
+	let mut pcm = player.pcm().unwrap();
+	let writer = tokio::spawn(async move {
+		let start = Instant::now();
+		for index in 0..400 {
+			kio::clock::sleep_until(start.saturating_add(Duration::from_micros(3750 * index))).await;
+			speech.write(packet(index)).unwrap();
+		}
+		kio::clock::sleep_until(start.saturating_add(Duration::from_millis(3500))).await;
+		speech.write(packet(400)).unwrap();
+		speech
+	});
+	let mut count = 0;
+	while count < 401 * PACKET && Instant::now() < pcm.start().saturating_add(Duration::from_secs(9)) {
+		let block = pcm.read().await.unwrap();
+		for &value in block.data.iter() {
+			if count == 0 && value == 0.0 {
+				continue;
+			}
+			if count == 401 * PACKET {
+				break;
+			}
+			assert_eq!(value, sample(count / PACKET), "sample {count}");
+			count += 1;
+		}
+	}
+	writer.await.unwrap();
+	assert_eq!(count, 401 * PACKET);
+}

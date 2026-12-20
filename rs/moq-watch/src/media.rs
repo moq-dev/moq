@@ -314,7 +314,7 @@ impl<O: Output> Media<O> {
 									frames: self.video.clone(),
 									changed: self.drained.clone(),
 									output: self.output.clone(),
-									max_delay: self.config.fixed_delay().unwrap_or_default(),
+									max_delay: self.config.fixed_delay().unwrap_or_default().saturating_add(self.config.lookahead),
 									min_delay: self.config.fixed_delay().unwrap_or_default(),
 									delay: held,
 								};
@@ -830,8 +830,7 @@ impl<O: Output> Media<O> {
 			arranged,
 			|binding, name, config, reference| async move {
 				let decoder = self.output.decoder(&config).await?;
-				// Nothing older than the playhead is worth presenting, so the delay
-				// doubles as the staleness budget on the wire.
+				// Retain future groups without increasing the startup delay.
 				let fixed = self.config.fixed_delay();
 				let mut target = Target::video(fixed.map_or(Mode::Auto(Duration::ZERO), Mode::Fixed), &config);
 				if let Some((path, outgoing)) = previous
@@ -842,7 +841,7 @@ impl<O: Output> Media<O> {
 				let initial = target.playout(config.delay);
 				let delay = moq_mux::container::Delay {
 					min: Some(initial),
-					max: Some(initial),
+					max: Some(initial.saturating_add(self.config.lookahead)),
 				};
 				let playout = moq_mux::container::Playout::new(delay, Duration::ZERO);
 				// The whole delay from the first request, so a cold join never states a
@@ -851,13 +850,14 @@ impl<O: Output> Media<O> {
 				// live edge, never at a warm copy's backlog, so it names no cached group
 				// for the shared publisher subscription to rewind to. Through the binding,
 				// which follows a cold claim onto its job.
+				let mut range = moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video);
+				if !self.config.lookahead.is_zero() {
+					range.order = moq_net::track::Order::Ascending;
+				}
 				let (_, subscriber) = binding
 					.subscribe(
 						hang::catalog::Reference::track(&config, &name),
-						playout
-							.subscription(moq_net::track::Subscription::default().with_ranges([
-								moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
-							])),
+						playout.subscription(moq_net::track::Subscription::default().with_ranges([range])),
 					)
 					.await?;
 				let format = catalog::hang::Wire::try_from(&config)?;

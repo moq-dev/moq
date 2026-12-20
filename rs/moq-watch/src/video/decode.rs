@@ -175,7 +175,7 @@ impl<O: Output> Video<O> {
 	fn budget(&self, held: Duration) -> moq_mux::container::Delay {
 		moq_mux::container::Delay {
 			min: Some(self.min_delay + held),
-			max: Some(self.max_delay + held),
+			max: Some(self.max_delay.saturating_add(held)),
 		}
 	}
 
@@ -217,7 +217,7 @@ impl<O: Output> Video<O> {
 			// decoder runs. Keep its decode lead locally so a short target
 			// cannot evict their keyframe. The wire still follows the clock.
 			let retention = |held| {
-				let budget: Duration = self.max_delay + held;
+				let budget: Duration = self.max_delay.saturating_add(held);
 				if auto { budget.max(DECODE_AHEAD) } else { budget }
 			};
 			let target = |delay| {

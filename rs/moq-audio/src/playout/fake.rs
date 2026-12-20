@@ -22,6 +22,8 @@ pub(super) struct Played {
 	pub utterance: usize,
 	/// Its first sample, which tells a test's renditions apart.
 	pub sample: f32,
+	/// When this packet entered the playback ring.
+	pub written: Instant,
 	/// When it starts sounding.
 	pub from: Instant,
 	/// When it stops sounding, which is earlier than its length if the sink was
@@ -238,6 +240,7 @@ impl FakeSink {
 			sink: self.id,
 			utterance: self.utterance,
 			sample,
+			written: Instant::now(),
 			from: self.end,
 			to: self.end.saturating_add(duration),
 		});

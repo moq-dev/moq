@@ -1,5 +1,45 @@
 use super::*;
 
+#[test]
+fn lookahead_moves_only_the_excess_and_survives_reset() {
+	let start = Instant::ZERO;
+	let clock = Producer::new(Duration::ZERO);
+	let ms = |time| Timestamp::from_millis(time).unwrap();
+	for bound in [0, 30_000] {
+		let clock = clock
+			.clone()
+			.with_lookahead(Duration::from_millis(bound))
+			.reset(Duration::ZERO);
+		let track = clock.track(Kind::Audio);
+		assert!(track.received(ms(0), start));
+		let video = clock.track(Kind::Video);
+		assert!(!video.received(ms(bound), start));
+		assert!(!track.received(ms(bound), start));
+		assert!(track.received(ms(bound + 1), start));
+		assert_eq!(
+			clock.due(ms(bound + 1)),
+			start.checked_add(Duration::from_millis(bound))
+		);
+	}
+}
+
+#[test]
+fn lookahead_keeps_the_burst_on_its_first_deadline() {
+	let delay = Duration::from_millis(200);
+	let clock = Producer::new(delay);
+	let clock = clock.with_lookahead(Duration::from_secs(30));
+	let track = clock.track(Kind::Audio);
+	for index in 0..400 {
+		let timestamp = Timestamp::from_millis(index * 20).unwrap();
+		let arrival = Instant::ZERO.saturating_add(Duration::from_micros(index * 3750));
+		assert_eq!(track.received(timestamp, arrival), index == 0);
+		assert_eq!(
+			clock.due(timestamp),
+			Instant::ZERO.checked_add(delay + Duration::from_millis(index * 20))
+		);
+	}
+}
+
 const DELAY: Duration = Duration::from_millis(100);
 
 #[test]

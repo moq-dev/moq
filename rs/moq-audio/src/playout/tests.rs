@@ -445,26 +445,7 @@ fn assert_on_time(sounded: Duration, due: Duration) {
 /// `min` as the jitter target within a `max` budget, plus a catalog and a video delay.
 async fn first_sound(min: Duration, max: Duration, catalog: Option<Duration>, video: Option<Duration>) -> Duration {
 	tokio::time::pause();
-	let broadcast = moq_net::broadcast::Info::new().produce();
-	let track = broadcast
-		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
-		.unwrap();
-	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
-	let mut options = crate::decode::Options::new();
-	options.delay = crate::decode::Delay {
-		min: Some(min),
-		max: Some(max),
-	};
-	options.estimate = false;
-	options.output.format = crate::Format::F32;
-	let consumer = crate::decode::Consumer::new(
-		&broadcast.consume(),
-		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
-		"audio",
-		options,
-	)
-	.await
-	.unwrap();
+	let (mut producer, consumer, _broadcast) = live_pcm(min, max).await;
 	let presentation = sync::Producer::new(min);
 	// Held for the whole test: a dropped track stops asking for its delay.
 	let _video = video.map(|video| {
@@ -1134,4 +1115,68 @@ async fn a_hole_past_the_pcm_budget_keeps_the_sink() {
 	task.await.unwrap().unwrap().sink.finish().await;
 	assert_eq!(recorder.latencies().len(), 1);
 	assert!(recorder.played().iter().any(|part| part.sample == 0.5));
+}
+
+async fn live_pcm(
+	min: Duration,
+	max: Duration,
+) -> (
+	moq_mux::container::Producer<Wire>,
+	decode::Consumer,
+	moq_net::broadcast::Producer,
+) {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+	let mut options = crate::decode::Options::new();
+	options.delay = crate::decode::Delay {
+		min: Some(min),
+		max: Some(max),
+	};
+	options.estimate = false;
+	options.output.format = crate::Format::F32;
+	let consumer = crate::decode::Consumer::new(
+		&broadcast.consume(),
+		&AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
+		"audio",
+		options,
+	)
+	.await
+	.unwrap();
+	(producer, consumer, broadcast)
+}
+
+#[tokio::test(start_paused = true)]
+async fn lookahead_plays_every_packet_at_media_pace() {
+	let latency = Duration::from_millis(200);
+	let (mut producer, consumer, _broadcast) = live_pcm(latency, latency).await;
+	let recorder = Recorder::default();
+	let config = Config {
+		latency,
+		lookahead: Duration::from_secs(30),
+		..Default::default()
+	};
+	let playback = Playout::new(consumer, sync::Producer::new(latency), recorder.clone(), config).unwrap();
+	let task = tokio::spawn(async move {
+		playback.run().await.unwrap().sink.finish().await;
+	});
+	let start = Instant::now();
+	for index in 0..400 {
+		kio::clock::sleep_until(start.saturating_add(Duration::from_micros(3750 * index))).await;
+		producer.write(packet(index, (index + 1) as f32)).unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+	task.await.unwrap();
+	let played = recorder.played();
+	let mut packets = played.iter().filter(|part| part.sample != 0.0);
+	for index in 0..400 {
+		let part = packets.next().unwrap();
+		assert_eq!(part.sample, (index + 1) as f32);
+		assert_eq!(part.to - part.from, PACKET_DURATION);
+		assert!(part.to - part.written <= latency.max(DEFAULT_STRETCH) + PACKET_DURATION);
+		assert_eq!(part.from - start, latency + PACKET_DURATION * index);
+	}
+	assert!(packets.next().is_none());
 }

@@ -97,6 +97,9 @@ pub struct Config {
 	/// How far audio may trail the clock before it skips ahead, [`DEFAULT_STRETCH`]
 	/// by default; zero turns the time stretch off.
 	pub stretch: Duration,
+	/// How far future media may arrive ahead of playback without advancing the clock.
+	/// Defaults to zero. A larger lookahead on the clock takes precedence.
+	pub lookahead: Duration,
 	/// Where the media of the track this one replaces ended, so a join reaching
 	/// back past it resumes there rather than replay what that track already played.
 	pub resume: Option<Duration>,
@@ -110,6 +113,7 @@ impl Default for Config {
 		Self {
 			latency: MIN_LATENCY,
 			stretch: DEFAULT_STRETCH,
+			lookahead: Duration::ZERO,
 			resume: None,
 			report: None,
 		}
@@ -201,6 +205,9 @@ impl<O: Output> Playout<O> {
 				"a playout reads interleaved f32 (got {format:?})"
 			)));
 		}
+		let mut config = config;
+		config.lookahead = config.lookahead.max(clock.lookahead());
+		let clock = clock.with_lookahead(config.lookahead);
 		Ok(Self {
 			consumer,
 			clock,
@@ -237,10 +244,12 @@ impl<O: Output> Playout<O> {
 		let Config {
 			latency,
 			stretch,
+			lookahead,
 			resume,
 			report,
 		} = config;
 		let latency = latency.max(MIN_LATENCY);
+		let bound = stretch.max(lookahead);
 
 		// The playout delay is the consumer's to size, from how unevenly packets arrive,
 		// and the sink is where it lives: a sample handed over now sounds that much
@@ -281,6 +290,7 @@ impl<O: Output> Playout<O> {
 			// target on each write and let it stretch received PCM to converge.
 			latency,
 			stretch,
+			lookahead,
 		};
 		let mut sink = Reported::new(output.sink(stream.clone())?, report.clone());
 
@@ -352,6 +362,10 @@ impl<O: Output> Playout<O> {
 		// is sounding: audio follows that clock, so a raised delay holds media encoded
 		// until it is due instead of decoding toward a sink that would play it early.
 		let backpressure = consumer.backpressure();
+		if !lookahead.is_zero() {
+			consumer.oldest_first();
+			backpressure.set_lookahead(lookahead);
+		}
 		let steer = |device, wrote: Option<(moq_net::Timestamp, Duration)>| {
 			let shared = schedule.delay();
 			let ahead = reach(device);
@@ -406,6 +420,9 @@ impl<O: Output> Playout<O> {
 			};
 			target_role.set_delay(capped(network, delay.unwrap_or_default().saturating_add(output)));
 		};
+		// This is the receiver backlog, separate from the sink's startup cushion.
+		// Even a short lookahead must stop reads once that window is full.
+		let queue_limit = if lookahead.is_zero() { cap } else { lookahead.min(cap) };
 		let receive = async {
 			let mut stated = control.delay();
 			let mut resume = resume;
@@ -418,7 +435,7 @@ impl<O: Output> Playout<O> {
 			let mut paused = None;
 			// Only estimation needs to observe arrivals past the stretch window.
 			// Preserve a caller's explicit larger budget in either mode.
-			let reach = if estimate { REACH } else { stretch };
+			let reach = if estimate { REACH.max(lookahead) } else { bound };
 			let floor = consumer.options().delay.max.unwrap_or_default();
 			let mut asked = floor;
 			// A raised delay can hold packets inside one long read, so what it counted reaches the
@@ -435,7 +452,7 @@ impl<O: Output> Playout<O> {
 				};
 				let max = delay.saturating_add(reach).max(floor);
 				if estimate {
-					consumer.skip_after(delay.saturating_add(stretch));
+					consumer.skip_after(delay.saturating_add(bound));
 				}
 				if max != asked {
 					consumer.set_max_delay(max);
@@ -446,9 +463,10 @@ impl<O: Output> Playout<O> {
 				// without bound. A history subscription may have no age budget, and its
 				// media arrives all at once, so the queue's audio is bounded too: the
 				// rest stays encoded until play takes some.
-				let budget = max_delay.saturating_add(seen);
+				let budget = max_delay.max(lookahead).saturating_add(seen);
 				let stale = |queue: &Backlog| {
-					queue.audio >= cap || queue.items.front().is_some_and(|front| front.queued.elapsed() > budget)
+					queue.audio >= queue_limit
+						|| queue.items.front().is_some_and(|front| front.queued.elapsed() > budget)
 				};
 				if stale(&received.read()) {
 					let changed = kio::wait(|waiter| {
@@ -684,7 +702,7 @@ impl<O: Output> Playout<O> {
 				// Never let that backlog move an already running shared clock.
 				if let Some(position) = join {
 					let end = start.saturating_add(Duration::from_secs_f64(length as f64 / sample_rate as f64));
-					if end >= position.saturating_sub(join_reach) && end < position.saturating_sub(stretch) {
+					if end >= position.saturating_sub(join_reach) && end < position.saturating_sub(bound) {
 						continue;
 					}
 				}
@@ -738,22 +756,30 @@ impl<O: Output> Playout<O> {
 				let room = sink.room();
 				let mut held_back = false;
 				loop {
-					let seen = schedule.delay();
+					let seen = schedule.schedule();
 					let starts = presentation
 						.due(frame.timestamp)
 						.and_then(|due| due.checked_sub(reach(device)));
 					let fits = ends
 						.and_then(|end| presentation.due(end))
 						.and_then(|due| due.checked_sub(room));
-					let Some(at) = starts.max(fits).filter(|at| *at > Instant::now()) else {
+					// A stalled device can trail its deadline. Leave room for the next
+					// packet even when the schedule alone would release a whole burst.
+					let drain = (!lookahead.is_zero() && matches!(phase, Phase::Playing))
+						.then(|| sink.buffered().saturating_sub(reach(device)))
+						.and_then(|wait| Instant::now().checked_add(wait));
+					let Some(at) = starts.max(fits).max(drain).filter(|at| *at > Instant::now()) else {
 						break;
 					};
 					held_back = true;
 					let mut sleep = std::pin::pin!(kio::clock::sleep_until(at));
 					let woke = kio::wait(|waiter| {
-						if waiter.poll_future(sleep.as_mut()).is_ready()
-							|| role.poll_delay_changed(waiter, seen).is_ready()
-						{
+						let moved = if lookahead.is_zero() {
+							role.poll_delay_changed(waiter, seen.delay()).is_ready()
+						} else {
+							schedule.poll_changed(waiter, seen).is_ready()
+						};
+						if moved || waiter.poll_future(sleep.as_mut()).is_ready() {
 							return Poll::Ready(Woke::Due);
 						}
 						if let Poll::Ready(delay) = control.poll_delay(waiter, stated) {

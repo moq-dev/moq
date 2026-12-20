@@ -173,7 +173,7 @@ struct Window {
 ///
 /// Each track keeps the earliest arrival on its own timeline, and the reference
 /// is the earliest of those. That is what pulls playback toward live: a frame
-/// arriving earlier than the reference predicted re-pins it, while a late
+/// arriving beyond the lookahead advances it, while a late
 /// frame only reports that it is late. A lasting step later in the path's
 /// delay moves a track's anchor later once a whole window of its arrivals
 /// trailed it by more than half the network delay. A track that resets or goes away
@@ -253,7 +253,7 @@ impl State {
 	}
 
 	/// Fold an arrival into track `id`'s timeline, reporting whether that moved the schedule.
-	fn received(&mut self, id: Id, timestamp: Timestamp, now: Instant) -> bool {
+	fn received(&mut self, id: Id, timestamp: Timestamp, now: Instant, lookahead: Duration) -> bool {
 		// An unscaled key has no media time to anchor on.
 		let Ok(media) = Duration::try_from(timestamp) else {
 			return false;
@@ -262,9 +262,22 @@ impl State {
 		let before = self.schedule();
 		let half = self.network() / 2;
 		let part = self.parts.entry(id).or_default();
-		if part.anchor.is_none_or(|anchor| arrival.earlier(&anchor)) {
-			part.anchor = Some(arrival);
-		}
+		// The first arrival sets the pace. Advance only by the excess over the
+		// window so crossing its edge never discards the whole buffer.
+		let limit = Anchor {
+			at: now.saturating_add(lookahead),
+			media,
+		};
+		part.anchor = Some(match part.anchor {
+			Some(anchor) if !limit.earlier(&anchor) => anchor,
+			Some(_) => limit,
+			// A joining track cannot pull the other tracks forward within the window.
+			None => match before.reference.filter(|_| self.left.is_none() && !lookahead.is_zero()) {
+				Some(anchor) if limit.earlier(&anchor) => limit,
+				Some(anchor) if arrival.earlier(&anchor) => anchor,
+				_ => arrival,
+			},
+		});
 		part.follow(arrival, half);
 		self.left = None;
 		before != self.schedule()
@@ -367,6 +380,7 @@ impl PartialEq for Schedule {
 ///
 /// Dropping it releases its arrivals and target.
 pub struct Track {
+	lookahead: Duration,
 	clock: Arc<Clock>,
 	id: Id,
 }
@@ -375,13 +389,18 @@ impl Track {
 	/// Fold a frame that arrived at `now` into the clock, reporting whether that
 	/// moved the schedule.
 	///
-	/// A frame arriving earlier than the schedule predicted pulls playback toward
+	/// A frame arriving beyond the configured lookahead pulls playback toward
 	/// live; a late one leaves it alone. A move changes queued deadlines in either
 	/// direction, so a presenter has to recompute the deadline it is asleep on.
 	/// An [unscaled](Timestamp::unscaled) timestamp has no media time, so it
 	/// moves nothing.
 	pub fn received(&self, timestamp: Timestamp, now: Instant) -> bool {
-		let moved = self.clock.state.lock().unwrap().received(self.id, timestamp, now);
+		let moved = self
+			.clock
+			.state
+			.lock()
+			.unwrap()
+			.received(self.id, timestamp, now, self.lookahead);
 		if moved {
 			self.clock.wake();
 		}
@@ -444,6 +463,7 @@ impl Drop for Track {
 /// clock its previous clones or tracks update.
 #[derive(Clone)]
 pub struct Producer {
+	lookahead: Duration,
 	clock: Arc<Clock>,
 	current: Arc<Mutex<Arc<Clock>>>,
 }
@@ -462,9 +482,23 @@ impl Producer {
 	pub fn new(delay: Duration) -> Self {
 		let clock = Arc::new(Clock::new(delay));
 		Self {
+			lookahead: Duration::ZERO,
 			clock: clock.clone(),
 			current: Arc::new(Mutex::new(clock)),
 		}
+	}
+
+	/// Allow frames to arrive this far early before advancing the shared clock.
+	/// Applies to tracks created through this handle and survives resets.
+	#[must_use]
+	pub fn with_lookahead(mut self, lookahead: Duration) -> Self {
+		self.lookahead = lookahead;
+		self
+	}
+
+	/// How far tracks may arrive early. Defaults to zero for live playback.
+	pub fn lookahead(&self) -> Duration {
+		self.lookahead
 	}
 
 	/// Replace this producer with a new broadcast clock and switch readers to it.
@@ -479,6 +513,7 @@ impl Producer {
 		replaced.wake();
 		Self {
 			clock,
+			lookahead: self.lookahead,
 			current: self.current,
 		}
 	}
@@ -498,6 +533,7 @@ impl Producer {
 		let _ = kind;
 		let id = self.clock.state.lock().unwrap().join();
 		Track {
+			lookahead: self.lookahead,
 			clock: self.clock.clone(),
 			id,
 		}

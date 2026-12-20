@@ -589,14 +589,24 @@ impl Consumer {
 	/// resubscribing, so nothing already fetched is dropped or fetched again.
 	pub fn set_priority(&mut self, priority: i8) {
 		self.options.priority = priority;
+		self.update_ranges(|range| range.priority = priority);
+	}
+
+	/// Prefer the next audible group over the furthest one in the buffer.
+	pub(crate) fn oldest_first(&mut self) {
+		self.update_ranges(|range| range.order = moq_net::track::Order::Ascending);
+	}
+
+	fn update_ranges(&mut self, update: impl Fn(&mut moq_net::track::Range)) {
 		let timing = self.timing.observer().map(|observer| observer.track.control());
 		for control in self.control.iter().chain(timing.iter()) {
-			let mut subscription = control.subscription();
-			if subscription.ranges.iter().any(|range| range.priority != priority) {
-				for range in &mut subscription.ranges {
-					range.priority = priority;
-				}
-				// Closed only once the track ended, when there is nothing left to prioritize.
+			let current = control.subscription();
+			let mut subscription = current.clone();
+			for range in &mut subscription.ranges {
+				update(range);
+			}
+			if subscription != current {
+				// A closed track has nothing left to schedule.
 				let _ = control.update(subscription);
 			}
 		}
@@ -1214,6 +1224,9 @@ impl Consumer {
 
 			let track = &mut self.track;
 			let ended = self.ended.is_some();
+			// With an anchored lookahead the deadline alone releases the packet.
+			// Leave the rest encoded in the bounded subscription until then.
+			let paced = deadline.is_some() && gate.is_some_and(|gate| !gate.read().lookahead.is_zero());
 			let read = kio::wait(|waiter| {
 				if let Some(observer) = self.timing.observer() {
 					observer.poll(waiter, &mut self.target, self.max_delay.saturating_add(self.warmup));
@@ -1221,7 +1234,9 @@ impl Consumer {
 						return Poll::Ready(None);
 					}
 				}
-				if !ended && let Poll::Ready(read) = track.poll_read(waiter) {
+				if !ended
+					&& !paced && let Poll::Ready(read) = track.poll_read(waiter)
+				{
 					return Poll::Ready(Some(read));
 				}
 				if flush {
@@ -1307,6 +1322,17 @@ impl Consumer {
 	fn admit(&self, timestamp: Duration, arrived: kio::clock::Instant) -> Option<kio::clock::Instant> {
 		let gate = self.gate.as_ref().filter(|gate| !gate.is_closed())?;
 		let state = gate.read();
+		if !state.lookahead.is_zero() {
+			let (playhead, at) = state
+				.playhead
+				.filter(|(head, _)| self.boundary.is_none_or(|end| *head > end))?;
+			// Let a jump beyond the window reach the clock immediately to re-anchor.
+			let due = at
+				.checked_add(timestamp.checked_sub(playhead)?)?
+				.checked_sub(state.floor)?;
+			return (due > kio::clock::Instant::now() && due.saturating_duration_since(arrived) <= state.lookahead)
+				.then_some(due);
+		}
 		if state.hold.is_zero() || self.ended.is_some() {
 			return None;
 		}

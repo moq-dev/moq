@@ -29,6 +29,7 @@ pub struct Backpressure {
 #[derive(Debug, Default)]
 pub(super) struct State {
 	pub floor: Duration,
+	pub lookahead: Duration,
 	pub hold: Duration,
 	/// Media at the first value sounds at the second, advancing in real time from there.
 	pub playhead: Option<(Duration, Instant)>,
@@ -49,6 +50,11 @@ impl Backpressure {
 			state.floor = floor;
 			state.hold = hold;
 		});
+	}
+
+	/// Pace decoding against the last write, leaving future packets in the subscription.
+	pub(crate) fn set_lookahead(&self, lookahead: Duration) {
+		self.update(|state| state.lookahead = lookahead);
 	}
 
 	/// Note that media at `timestamp`, on the consumer's timeline, sounds at `at`.

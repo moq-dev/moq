@@ -47,6 +47,9 @@ pub struct Config {
 	/// time stretch off. After a stall audio slows down rather than dropping what
 	/// arrives late, then speeds up until it is back on the clock.
 	pub stretch: Duration,
+	/// How far future media may arrive ahead of playback without advancing the clock.
+	/// Defaults to zero for live playback. This adds no startup delay.
+	pub lookahead: Duration,
 	/// The catalog format, or `None` to detect it from the path's suffix.
 	pub catalog: Option<CatalogFormat>,
 	/// Which renditions may play, by name and codec. A medium it leaves out never
@@ -71,6 +74,7 @@ impl Config {
 		Self {
 			delay: Delay::Auto,
 			stretch: moq_audio::playout::DEFAULT_STRETCH,
+			lookahead: Duration::ZERO,
 			catalog: None,
 			select: moq_mux::select::Broadcast::default()
 				.video(Default::default())
@@ -95,11 +99,12 @@ impl Config {
 	}
 
 	/// How long a stalled audio group is waited on before it is skipped: the arrival estimator's
-	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay.
+	/// [`REACH`] under `auto`, or the configured delay plus stretch under a fixed delay,
+	/// extended to cover buffered playback.
 	pub(crate) fn max_delay(&self) -> Duration {
 		match self.delay {
-			Delay::Auto => REACH,
-			Delay::Fixed(delay) => delay.saturating_add(self.stretch),
+			Delay::Auto => REACH.max(self.lookahead),
+			Delay::Fixed(delay) => delay.saturating_add(self.stretch.max(self.lookahead)),
 		}
 	}
 
@@ -427,7 +432,8 @@ impl Player {
 			mixed: mixed.clone(),
 			volume: volume.clone(),
 		};
-		let presentation = moq_mux::sync::Producer::new(config.fixed_delay().unwrap_or_default());
+		let presentation =
+			moq_mux::sync::Producer::new(config.fixed_delay().unwrap_or_default()).with_lookahead(config.lookahead);
 		let playhead = Playhead::default();
 		let video = Arc::new(Mutex::new(VecDeque::new()));
 		let drained = Arc::new(tokio::sync::Notify::new());
