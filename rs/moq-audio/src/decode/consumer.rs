@@ -5046,3 +5046,6 @@ pub(crate) mod tests {
 		assert_eq!(samples.len(), (960 - 312) * 2);
 	}
 }
+
+#[cfg(test)]
+mod history;

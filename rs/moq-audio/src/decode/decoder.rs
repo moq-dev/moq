@@ -46,6 +46,15 @@ pub struct Decoder {
 }
 
 impl Decoder {
+	#[cfg(test)]
+	pub(super) fn from_backend(backend: Box<dyn backend::Backend>) -> Self {
+		let delay = backend.delay();
+		Self {
+			backend,
+			delay,
+			delay_remaining: delay,
+		}
+	}
 	/// Compiled playback candidates for this catalog entry, before probing any device.
 	pub fn candidates(catalog: &hang::catalog::AudioConfig) -> Vec<&'static str> {
 		backend::available_names(catalog)

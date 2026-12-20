@@ -263,3 +263,6 @@ mod tests {
 		assert_eq!(Vec::from(ready), [1, 2, 3]);
 	}
 }
+
+#[cfg(test)]
+mod history;

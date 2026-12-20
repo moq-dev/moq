@@ -337,6 +337,7 @@ ash = { workspace = true }
 futures = { workspace = true }
 # `Manual::install`, a clock the capture-loop tests move while the encoder thread works.
 kio = { path = "../kio", features = ["manual"] }
+klaw = { workspace = true }
 # `clock_gettime`, so the GPU workload test can report CPU time next to wall
 # latency. std has no CPU clock and the dependency is optional at build time.
 libc = { workspace = true }

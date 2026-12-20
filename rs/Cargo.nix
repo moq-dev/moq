@@ -18092,6 +18092,10 @@ rec {
             features = [ "sim" ];
           }
           {
+            name = "klaw";
+            packageId = "klaw";
+          }
+          {
             name = "moq-hls";
             packageId = "moq-hls";
             usesDefaultFeatures = false;
@@ -22761,6 +22765,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "manual" ];
+          }
+          {
+            name = "klaw";
+            packageId = "klaw";
           }
           {
             name = "libc";

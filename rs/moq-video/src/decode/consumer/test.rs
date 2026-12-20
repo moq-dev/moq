@@ -1467,3 +1467,5 @@ async fn video_delay_floors_and_retention() {
 	options.delay.min = Some(Duration::from_millis(501));
 	assert!(Consumer::new(&subscriber, &config, "video", options).await.is_err());
 }
+
+mod history;

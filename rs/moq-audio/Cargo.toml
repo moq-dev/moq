@@ -179,6 +179,7 @@ windows-core = { version = "0.101", optional = true }
 
 [dev-dependencies]
 kio = { path = "../kio", features = ["sim"] }
+klaw = { workspace = true }
 # An HLS-only viewer starting an on-demand capture. Path-only, so `cargo publish` strips it:
 # moq-hls publishes after moq-audio, and a versioned dev-dependency must already be on crates.io.
 moq-hls = { path = "../moq-hls", default-features = false, features = ["async"] }
