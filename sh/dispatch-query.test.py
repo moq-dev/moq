@@ -860,6 +860,7 @@ esac
             ("packaging/moq-cli/nfpm.yaml", True),
             ("package.json", True),
             ("bun.lock", True),
+            ("rs/moq-net/verify/resume/ThreeRoutes.cfg", True),
             ("js/net/bench/fills.ts", True),
             ("js/justfile", True),
             ("flake.lock", True),

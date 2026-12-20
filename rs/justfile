@@ -12,7 +12,7 @@ set working-directory := '..'
 default:
     just check
 
-# Model-check a remaining TLA+ spec with TLC, e.g. `just rs tla kixel-net/verify/warm/WarmSettle.tla`.
+# Model-check a TLA+ spec with TLC, e.g. `just rs tla moq-net/verify/failover/FailoverChain.tla`.
 # Pass `-config rs/<path>.cfg` for a config not named after the spec, and
 # `../<path>.tla` for a spec outside `rs/`, such as a generated one in `.tmp/`.
 # sh/tlc.py says how a run shares the host.
