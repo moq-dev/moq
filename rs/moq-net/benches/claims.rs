@@ -14,8 +14,12 @@
 //! `request`: one ANNOUNCE_REQUEST removing the oldest prefix and adding a fresh one, over
 //! the prefixes the peer holds, up to the most that fit the one message the set must.
 //!
-//! `reader` resolves the stacked path once, through a viewer's split horizon. `limit` narrows
-//! and restores our scope while keeping all stacked claims. `grant` adds and removes a peer
+//! `reader` resolves the stacked path once, through a viewer's split horizon. `serves` asks
+//! whether one of the stacked claims serves a path a lite-07 peer may ask for, as an answer does
+//! for each claim it tells: it should not grow with how many share the path. `limit` narrows
+//! and restores our scope while keeping all stacked claims. `nested` changes the cost of one claim
+//! on an origin limited to exact paths, filed at each of the paths beneath it, which keeps it
+//! filed at each: the cost should grow with the paths no faster than telling each of the change. `grant` adds and removes a peer
 //! grant region beside the one holding every interest, each asked of the peer. Both pairs start
 //! with the computed permit, after the session combines tokens.
 //!
@@ -133,9 +137,20 @@ fn reader(bench: &mut ClaimBench) {
 	std::hint::black_box(bench.reader());
 }
 
+#[bench(args = CLAIMS, setup = stacked)]
+fn serves(bench: &mut ClaimBench) {
+	std::hint::black_box(bench.serves());
+}
+
 #[bench(args = CLAIMS, setup = stacked, items = |_: usize| 2)]
 fn limit(bench: &mut ClaimBench) {
 	bench.limit();
+}
+
+/// Exact paths beneath one claim, each a filing of it.
+#[bench(args = CLAIMS, setup = ClaimBench::nested, items = |paths: usize| paths)]
+fn nested(bench: &mut ClaimBench) {
+	bench.reprice();
 }
 
 /// Interests the session asks the peer for, each a prefix of its own: up to about the most that

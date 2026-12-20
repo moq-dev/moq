@@ -26,7 +26,15 @@ import {
 } from "../error.ts";
 import type * as group from "../group.ts";
 import type { Hop, WireRoute } from "../hop.ts";
-import { datagramTrackInfo, firstEligible, hiddenBelow, hooks, presented, type ReadGroupFrame } from "../internal.ts";
+import {
+	claiming,
+	datagramTrackInfo,
+	firstEligible,
+	hiddenBelow,
+	hooks,
+	presented,
+	type ReadGroupFrame,
+} from "../internal.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendPayload } from "../payload.ts";
@@ -2214,11 +2222,12 @@ export class Publisher {
 				dispose = change.dispose;
 				const { changed } = change;
 				const advertised = this.#advertised.peek();
-				const root = this.#publish && wireOf(this.#publish).root;
+				const origin = this.#publish && wireOf(this.#publish);
+				const shows = (advertised: Advertised, path: Path.Valid) => origin?.shows(path, advertised) ?? true;
 				const paths = cursor.read(advertised);
 				const delta = advertised && paths && affected(advertised, prefix, paths);
 				const updated = advertised
-					? presented(prefix, delta?.rows ?? advertised, carries, { root })
+					? presented(prefix, delta?.rows ?? advertised, carries, { root: origin?.root, shows })
 					: new Map<Path.Valid, Advertised>();
 				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
 				if (!answered) {
@@ -2377,6 +2386,7 @@ export class Publisher {
 					break;
 				}
 
+				const origin = this.#publish && wireOf(this.#publish);
 				const paths = cursor.read(advertised);
 				// Only revisit outstanding refusals when their retry wakes. Unrelated writes
 				// must neither scan them nor keep postponing their timer.
@@ -2388,7 +2398,9 @@ export class Publisher {
 					// Only peers that declared MoQ Hidden filter unsolicited discovery, and
 					// nothing our grant does not cover reaches the peer at all.
 					if ((this.#hidden && hiddenBelow(Path.empty(), covered)) || !this.#gate.allows(covered)) continue;
-					const best = firstEligible(candidates);
+					// A claim above the served root may serve only paths beneath it, not the root itself.
+					const at = origin && Path.tryJoin(origin.root, covered);
+					const best = firstEligible(at === undefined ? candidates : claiming(candidates, at));
 					if (best) updated.set(covered, best);
 				}
 				// Another broadcast at the path starts its backoff fresh, as a refusal does.

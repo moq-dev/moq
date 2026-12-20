@@ -5597,6 +5597,23 @@ test.each(["lost route", "stream FIN"] as const)("a lite-07 claim goes offline a
 	subscriber.close();
 });
 
+test("a looped lite-07 claim stays out of the ranking until its chain clears", async () => {
+	const { subscriber, announced, send } = await routedStream();
+	const room = Path.from("room");
+	const looped = claimOf({ chain: [7n, 8n, 7n] });
+	const good = Identity.parse("good");
+	const bad = Identity.parse("bad");
+	await send({ status: "start", suffix: room, identity: bad, claim: looped });
+	await send({ status: "start", suffix: room, identity: good, claim: claimOf({ cost: 1n }) });
+	expect(await announced.next()).toMatchObject({ route: { identity: good } });
+	await send({ status: "change", id: 0n, claim: claimOf() });
+	expect(await announced.next()).toMatchObject({ route: { identity: bad } });
+	await send({ status: "change", id: 0n, claim: looped });
+	expect(await announced.next()).toMatchObject({ route: { identity: good } });
+	announced.close();
+	subscriber.close();
+});
+
 // The unavailable bit counts only on a run this node already holds: a claim first told
 // unavailable is not there, and one it held turns unavailable and stays.
 test("a lite-07 claim is taken once it is told available, and held while unavailable", async () => {

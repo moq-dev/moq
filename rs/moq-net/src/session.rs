@@ -657,6 +657,10 @@ impl Session {
 	/// older. On moq-lite-07, the peer needs publish rights for the path. The default
 	/// grant covers the subscribe origin's scope, or all paths without a subscribe origin.
 	///
+	/// The read goes directly to the session under its auth grant. The exact paths of a
+	/// subscribe origin narrowed with
+	/// [`Producer::scope_exact`](crate::origin::Producer::scope_exact) do not limit it.
+	///
 	/// Use a path that stays bound to the same publisher identity for the duration of the
 	/// read. Direct requests name only the path, including when filling a gap in the cache.
 	/// Repeat calls for a path while a handle to it is still held share that broadcast, so

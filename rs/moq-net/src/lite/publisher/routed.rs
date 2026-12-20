@@ -1228,11 +1228,22 @@ impl Answer {
 	/// shows. A claim that goes is `lost`, or else ended.
 	fn sync(&mut self, writer: &mut Writer, key: Named, lost: bool) -> Result<(), Error> {
 		let depth = self.depth(&key.0);
-		let wanted = (self.told.get(&key)).filter(|_| self.shows(&key.0)).map(|(_, claim)| {
-			let mut claim = claim.clone();
-			claim.item.above = claim.item.above.min(depth);
-			claim
-		});
+		// A claim through a handle limited to exact paths is shown only where it serves a path the
+		// peer may ask for, as a covering listing shows it: one through a mount where the origin
+		// holds it, judged as the listing through that mount judges it.
+		let serves = |source: &Source| match self.mounts.get(source) {
+			Some(mount) => {
+				(mount.mount.resolve(&key.0)).is_some_and(|path| self.origin.serves(&path, &key.1, Some(&mount.mount)))
+			}
+			None => self.origin.serves(&key.0, &key.1, None),
+		};
+		let wanted = (self.told.get(&key))
+			.filter(|(source, _)| self.shows(&key.0) && serves(source))
+			.map(|(_, claim)| {
+				let mut claim = claim.clone();
+				claim.item.above = claim.item.above.min(depth);
+				claim
+			});
 		match (self.live.map.get_mut(&key), wanted) {
 			(None, Some(claim)) => {
 				// The peer names every claim from the session's root.

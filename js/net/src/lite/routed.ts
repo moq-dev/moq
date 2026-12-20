@@ -712,7 +712,7 @@ export class Routed {
 					identities.add(msg.identity);
 					this.#identities.set(path, identities);
 				}
-				live.taken = !msg.claim.unavailable;
+				live.taken = takes(msg.claim, false);
 				this.#serve(id, live, false, false, false);
 				break;
 			}
@@ -725,7 +725,7 @@ export class Routed {
 				live.claim = msg.claim;
 				// The bit counts only on a run this node already holds: another run is taken once
 				// it is told available, and the one held before it is lost.
-				live.taken = run ? !msg.claim.unavailable : live.taken || !msg.claim.unavailable;
+				live.taken = takes(msg.claim, !run && live.taken);
 				this.#serve(msg.id, live, restart, true, was);
 				break;
 			}
@@ -741,6 +741,11 @@ export class Routed {
 				throw new ProtocolViolation(`${msg.status} announcement on lite-07`);
 		}
 	}
+}
+
+// An endpoint has no Node ID to append, but a repeated relay already makes the chain a loop.
+function takes(claim: Claim, held: boolean): boolean {
+	return (held || !claim.unavailable) && claim.chain.every((node, i, chain) => chain.indexOf(node) === i);
 }
 
 // Whether `reader` reports a claim at `path`. A path holding a `*` is kept on record but never

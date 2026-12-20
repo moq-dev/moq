@@ -156,6 +156,7 @@ function publisher(
 		grant,
 		activeCount,
 		auth,
+		consume = (origin) => origin.consume(),
 	}: {
 		requiresSolicitation?: boolean;
 		session?: Session;
@@ -163,6 +164,7 @@ function publisher(
 		grant?: Signal<Grant | undefined>;
 		activeCount?: boolean;
 		auth?: Tokens;
+		consume?: (origin: OriginProducer) => ReturnType<OriginProducer["consume"]>;
 	} = {},
 ): { pub: Publisher; origin: OriginProducer } {
 	const origin = new OriginProducer();
@@ -171,7 +173,7 @@ function publisher(
 		pub: new Publisher({
 			quic: transport,
 			session: inner,
-			publish: origin.consume(),
+			publish: consume(origin),
 			requiresSolicitation,
 			cluster,
 			grant,
@@ -1422,6 +1424,100 @@ test("a subscription outside a covering route's claim does not hear it", async (
 });
 
 /**
+ * A handle limited to exact `room` never reaches `room/private`, so a subscription there must not
+ * hear the claim at `room`; one between nested exact paths does, since the claim serves the deeper.
+ */
+test("a subscription beneath an exact path does not hear the claim covering it", async () => {
+	const cases: [string[], string, number][] = [
+		[["room"], "room/private", 0],
+		[["room"], "room", 1],
+		[["room", "room/a/b"], "room/a", 1],
+		[["room", "room/a/b"], "room/a/b/c", 0],
+	];
+	for (const [paths, asked, count] of cases) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const { pub, origin } = publisher(pair.server, {
+			requiresSolicitation: true,
+			consume: (origin) =>
+				origin
+					.scopeExact(
+						Path.empty(),
+						paths.map((path) => Path.from(path)),
+					)
+					.consume(),
+		});
+		const room = origin.claim(Path.from("room"));
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from(asked) }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+		await yieldNow();
+		// Closing the origin ends the request, after an end for each entry it sent.
+		origin.close();
+		let heard = 0;
+		while (!(await subscription.reader.done())) {
+			if ((await subscription.reader.u53()) !== SubscribeNamespaceEntry.id) break;
+			await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+			heard++;
+		}
+		expect([paths, asked, heard]).toEqual([paths, asked, count]);
+		room.close();
+		subscription.close();
+	}
+});
+
+/**
+ * A claim from an exact scope covering the subscribed namespace from above is heard only when it
+ * serves a path there the publishing scope may ask for.
+ */
+test("a subscription hears a covering exact claim only where it serves the publishing scope", async () => {
+	const cases: [string[], number][] = [
+		[["room", "room/a/b"], 0],
+		[["room", "room/a"], 1],
+	];
+	for (const [publishing, count] of cases) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const { pub, origin } = publisher(pair.server, {
+			requiresSolicitation: true,
+			consume: (origin) =>
+				origin
+					.scopeExact(
+						Path.empty(),
+						publishing.map((path) => Path.from(path)),
+					)
+					.consume(),
+		});
+		const room = origin.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a")]).claim(Path.from("room"));
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from("room/a") }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+		await yieldNow();
+		// Closing the origin ends the request, after an end for each entry it sent.
+		origin.close();
+		let heard = 0;
+		while (!(await subscription.reader.done())) {
+			if ((await subscription.reader.u53()) !== SubscribeNamespaceEntry.id) break;
+			await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+			heard++;
+		}
+		expect([publishing, heard]).toEqual([publishing, count]);
+		room.close();
+		subscription.close();
+	}
+});
+
+/**
  * A cheaper route claiming `room/chat` does not hide a costlier `room/video` route at the
  * same prefix from a subscription at `room/video`.
  */
@@ -1527,6 +1623,91 @@ test("a covering route's claim is compared relative to the served root", async (
 	dynamic.close();
 	subscription.close();
 	origin.close();
+});
+
+/**
+ * Claimed at `room` itself through a scope of exactly `room` and `room/a/b`, the claim is filed
+ * at both: a subscription at either hears it, and one at a path neither covers does not.
+ */
+test("a subscription hears a claim from an exact scope at each exact path it serves", async () => {
+	for (const [root, asked, told] of [
+		["", "room/a/b", true],
+		["room/a", "b", true],
+		["", "room", true],
+		["", "room/a/x", false],
+		["room/a", "x", false],
+	] as const) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const origin = new OriginProducer();
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from("room"));
+		const pub = new Publisher({
+			quic: pair.server,
+			session: new NativeSession(pair.server, VERSION, true),
+			publish: origin.scope(Path.from(root), Path.Prefixes.all()).consume(),
+			requiresSolicitation: true,
+		});
+		const subscription = await Stream.open(pair.client, { version: VERSION });
+		const accepted = await Stream.accept(pair.server, VERSION);
+		if (!accepted) throw new Error("the subscription stream was never accepted");
+		void pub.runSubscribeNamespace(
+			new SubscribeNamespace({ requestId: 0n, namespace: Path.from(asked) }),
+			accepted,
+		);
+		expect(await subscription.reader.u53()).toBe(RequestOk.id);
+		await RequestOk.decode(subscription.reader, VERSION);
+
+		// A broadcast beneath the prefix follows, so a subscription told nothing hears it first.
+		publish(origin, Path.join(Path.join(Path.from(root), Path.from(asked)), Path.from("cam")));
+		expect(await subscription.reader.u53()).toBe(SubscribeNamespaceEntry.id);
+		const { suffix } = await SubscribeNamespaceEntry.decode(subscription.reader, VERSION);
+		expect([root, asked, suffix]).toEqual([root, asked, told ? Path.empty() : Path.from("cam")]);
+		claim.close();
+		subscription.close();
+		origin.close();
+	}
+});
+
+/**
+ * Unsolicited, a served root is advertised by the claim a request for it takes: not by one from
+ * an exact scope that serves only a path beneath the root.
+ */
+test("a served root is not advertised by a claim that serves only a path beneath it", async () => {
+	for (const [root, own] of [
+		["room/a/b", true],
+		["room/a", false],
+	] as const) {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const origin = new OriginProducer();
+		const broad = origin.claim(Path.empty());
+		const claim = origin
+			.scopeExact(Path.empty(), [Path.from("room"), Path.from("room/a/b")])
+			.claim(Path.from("room"));
+		const served = origin.scope(Path.from(root), Path.Prefixes.all()).consume();
+		const pub = new Publisher({
+			quic: pair.server,
+			session: new NativeSession(pair.server, VERSION, true),
+			publish: served,
+			requiresSolicitation: false,
+		});
+		void pub.runPublishNamespaces();
+		// The root's stream, whichever order the rows beneath it are announced in.
+		let first = await nextStream(pair.client);
+		while ((await readPublishNamespace(first)) !== Path.empty()) {
+			await acceptPublishNamespace(first);
+			first = await nextStream(pair.client);
+		}
+		await acceptPublishNamespace(first);
+		// Withdrawn, the claim that was advertised ends its stream; the other leaves it open.
+		const ended = first.reader.closed.then(() => true);
+		(own ? broad : claim).close();
+		for (let i = 0; i < 20; i++) await yieldNow();
+		expect([root, await Promise.race([ended, yieldNow().then(() => false)])]).toEqual([root, false]);
+		origin.close();
+		pair.client.close();
+		pair.server.close();
+	}
 });
 
 /**

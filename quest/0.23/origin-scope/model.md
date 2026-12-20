@@ -23,7 +23,7 @@ Implementation guidance:
    - Provide `Scope::new(prefixes: Prefixes)`, `Scope::all()`, `Scope::set(&self, prefixes: Prefixes)` (no-op once revoked), `Scope::revoke(&self, err: Error)` (terminal; first error wins), and `Scope::prefixes(&self)` / `is_revoked(&self)`. Dropping the last `Scope` closes the `kio::Producer`, which readers observe as `Error::Stream(StreamError::Unauthorized)`.
    - Generalize `origin::Producer::scope(&self, root, scope)` and `origin::Consumer::scope(&self, root, scope)` to accept `&Prefixes`, `Prefixes`, or `&origin::Scope`.
    - Static empty prefixes still fail with `StreamError::Unauthorized`; a dynamic `Scope::new(Prefixes::new())` succeeds (starting with no permitted paths so callers can widen it later with `.set(...)`, e.g. when in-band `AUTH` grants arrive).
-   - Composing nested dynamic and static scopes (`scope`, `scope_exact` from [origin-exact-scope-mount](/quest/0.22.x/origin-exact-scope-mount.md), `exclude`, `exclude_hidden`, `mount`, `mount_exact`) must remain strictly monotonic: every effective check intersects the parent chain and never escalates above an ancestor's prefixes, exclusions, or revocation.
+   - Composing nested dynamic and static scopes (`scope`, `scope_exact`, `exclude`, `exclude_hidden`, `mount`, `mount_exact`) must remain strictly monotonic: every effective check intersects the parent chain and never escalates above an ancestor's prefixes, exclusions, or revocation.
    - Note that a `with_unlisted` handler needing per-selection revocation can obtain its `broadcast::Consumer` from a per-selection dynamically-scoped `origin::Consumer` and revoke/drop that `Scope`, covering single-reader revocation on a shared path without adding a separate `broadcast::Consumer::revocable()` API.
 
 2. **Consumer-side cascading revocation (`broadcast`, `track`, `group`, `datagram`, `meta`)**:
@@ -51,6 +51,6 @@ Public API: breaking in `moq-net` (`origin::Scope` added; `origin::Producer::sco
 ## Related
 
 - [moq-dev/moq#12557](https://github.com/moq-dev/moq/issues/12557) - closed by [session](/quest/0.23/origin-scope/session.md) once model scoping and session/relay unification both land
-- [Add local exact-path mount_exact and scope_exact on moq-net Origin](/quest/0.22.x/origin-exact-scope-mount.md) - compose `scope_exact` and `mount_exact` monotonically with dynamic `origin::Scope`
+- [moq-dev/moq#11250](https://github.com/moq-dev/moq/issues/11250) - compose `scope_exact` and `mount_exact` monotonically with dynamic `origin::Scope`
 - [Unify Session and moq-relay live auth onto dynamic origin::Scope](/quest/0.23/origin-scope/session.md) - wires `Session` and `moq-relay` onto this primitive
 - [Require an origin to create broadcasts](/quest/0.23/origin-scope/broadcast-origin.md) - companion `0.23` cleanup making `origin` the sole broadcast owner
