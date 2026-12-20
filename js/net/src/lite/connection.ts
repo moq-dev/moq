@@ -64,9 +64,6 @@ import {
 	versionName,
 } from "./version.ts";
 
-// A buffered initial listing can span thousands of messages without yielding to the browser.
-const announceBudget = new Budget();
-
 /**
  * Constructor options for {@link Connection}.
  *
@@ -181,6 +178,8 @@ export class Connection implements Session {
 	#peerLeft: { finished: boolean } | undefined;
 	// The transport closed, so a stream breaking says nothing about the peer.
 	#transportClosed = false;
+	// A buffered initial listing can span thousands of messages without yielding to the browser.
+	#announceBudget = new Budget();
 
 	// Written by the Subscriber as PROBE messages arrive.
 	#probe = new Observed<Probe>({});
@@ -691,7 +690,7 @@ export class Connection implements Session {
 	async #runAnnounce(stream: Reader) {
 		let finished = true;
 		for (;;) {
-			const pause = announceBudget.poll();
+			const pause = this.#announceBudget.poll();
 			if (pause !== undefined) await pause;
 			let msg: AnnounceBroadcast | undefined;
 			try {
