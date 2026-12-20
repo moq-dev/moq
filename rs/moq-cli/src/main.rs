@@ -923,8 +923,7 @@ fn spawn_import(
 			ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
 					let name = require_broadcast(name, "import webrtc --listen")?;
-					// WebRTC sessions don't take the stop yet, so they end with the session.
-					tasks.spawn(webrtc::listen_import(
+					gateways.spawn(webrtc::listen_import(
 						target(name),
 						webrtc::Listen {
 							addr,
@@ -934,7 +933,7 @@ fn spawn_import(
 						},
 					));
 				} else if let Some(url) = webrtc.connect {
-					tasks.spawn(webrtc::connect_import(target(name), url, identity));
+					gateways.spawn(webrtc::connect_import(target(name), url, identity));
 				}
 			}
 			ImportSource::Archive(args) => {
@@ -1309,6 +1308,35 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
+	}
+
+	/// A WHEP endpoint can hold the HTTP offer indefinitely during shutdown.
+	#[tokio::test]
+	async fn stop_interrupts_a_pending_whep_offer() {
+		kio::clock::host_time();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}/whep", listener.local_addr().unwrap());
+		let cli = Invocation::try_parse_from(["moq", "import", "--linger", "1h", "webrtc", "--connect", &url]).unwrap();
+		cli.validate().unwrap();
+		let Ok([Command::Import(import)]) = <[Command; 1]>::try_from(cli.stages) else {
+			panic!("expected one import");
+		};
+		let mut finishing = Finishing::default();
+		let mut tasks = JoinSet::new();
+		let origin = moq_tokio::origin::spawn();
+		spawn_import(
+			&origin,
+			import,
+			"pulled".into(),
+			moq_net::Identity::random(),
+			Default::default(),
+			&mut tasks,
+			&mut finishing,
+		)
+		.unwrap();
+		let (_offer, _) = listener.accept().await.unwrap();
+		finishing.stop.stop();
+		finishing.tasks.join_next().await.unwrap().unwrap().unwrap();
 	}
 
 	/// The first signal waits for a gateway import, here a live HLS pull, to finish its tracks

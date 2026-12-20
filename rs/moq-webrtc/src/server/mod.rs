@@ -40,7 +40,7 @@ pub struct Response {
 }
 
 impl Response {
-	/// Run the negotiated media session until the peer disconnects, DELETE terminates it, or it errors.
+	/// Run until peer disconnect, DELETE, ingest stop, or error.
 	/// A WHEP session also ends `Ok` once its broadcast ends cleanly and it has sent the last
 	/// frames, closing the peer connection.
 	pub async fn run(self) -> Result<()> {
@@ -62,45 +62,58 @@ impl std::fmt::Debug for Response {
 /// the server registry on drop. Built by [`whip::accept`] / [`whep::accept`]
 /// (descendant modules, so the private fields are in scope there).
 struct AcceptedSession {
-	server: Server,
-	resource_id: String,
-	session: Option<crate::session::Session>,
-	registration: Option<mux::Registration>,
-	cancel: Option<oneshot::Receiver<()>>,
-	/// How long a cleanly ended ingest stays up.
-	linger: Duration,
-	role: &'static str,
+	session: crate::session::Session,
+	registration: mux::Registration,
+	cancel: oneshot::Receiver<()>,
+	kind: Kind,
+	_resource: Resource,
+}
+
+enum Kind {
+	Whip { stop: moq_mux::Stop, linger: Duration },
+	Whep,
 }
 
 impl AcceptedSession {
-	async fn run(mut self) -> Result<()> {
-		let mut session = self.session.take().expect("accepted session missing driver");
-		let registration = self
-			.registration
-			.take()
-			.expect("accepted session missing mux registration");
-		let cancel = self.cancel.take().expect("accepted session missing cancel receiver");
-
-		{
-			// Release the mux registration before lingering. A DELETE can race ICE loss.
-			let _registration = registration;
-			tokio::select! {
-				biased;
-				_ = cancel => tracing::debug!(role = self.role, "webrtc session terminated by DELETE"),
-				res = session.run() => crate::session::end(self.role, res)?,
+	async fn run(self) -> Result<()> {
+		let Self {
+			mut session,
+			registration,
+			cancel,
+			kind,
+			_resource,
+		} = self;
+		let role = match &kind {
+			Kind::Whip { .. } => "whip server",
+			Kind::Whep => "whep server",
+		};
+		let stopped = async {
+			match &kind {
+				Kind::Whip { stop, .. } => stop.stopped().await,
+				Kind::Whep => std::future::pending().await,
 			}
+		};
+		tokio::select! {
+			biased;
+			_ = stopped => {},
+			_ = cancel => tracing::debug!(role, "webrtc session terminated by DELETE"),
+			res = session.run() => crate::session::end(role, res)?,
 		}
-
-		if let Some((broadcast, sink)) = session.finish()? {
-			let linger = self.linger;
-			tracing::info!(role = self.role, ?linger, "serving the finished broadcast");
-			moq_mux::Linger::new([broadcast], sink, linger).wait().await;
+		// Release the mux registration before lingering. A DELETE can race ICE loss.
+		drop(registration);
+		if let Kind::Whip { stop, linger } = kind {
+			session.finish_ingest(&stop, linger).await?;
 		}
 		Ok(())
 	}
 }
 
-impl Drop for AcceptedSession {
+struct Resource {
+	server: Server,
+	resource_id: String,
+}
+
+impl Drop for Resource {
 	fn drop(&mut self) {
 		self.server.unregister_session(&self.resource_id);
 	}
@@ -159,6 +172,9 @@ struct Inner {
 	/// session task selects on. Lets [`Server::terminate`] (and the bundled
 	/// `DELETE` route) end a session by its `Location` id.
 	sessions: Mutex<HashMap<String, oneshot::Sender<()>>>,
+	/// One consumer per bundled WHIP request, handed to its session on acceptance.
+	#[cfg(feature = "server")]
+	ingests: kio::Producer<()>,
 }
 
 impl Server {
@@ -196,8 +212,19 @@ impl Server {
 			inner: Arc::new(Inner {
 				mux,
 				sessions: Mutex::new(HashMap::new()),
+				#[cfg(feature = "server")]
+				ingests: kio::Producer::new(()),
 			}),
 		}
+	}
+
+	/// Wait for all sessions started by this server's [`Self::publish_router`] instances.
+	///
+	/// Fire each router's [`moq_mux::Ingest::stop`] first to prevent further admissions.
+	/// Callers of [`whip::accept`] drive and await their own sessions.
+	#[cfg(feature = "server")]
+	pub async fn wait_ingests(&self) {
+		let _ = self.inner.ingests.wanted_changed(true).await;
 	}
 
 	/// The shared media mux.

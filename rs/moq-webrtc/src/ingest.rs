@@ -10,7 +10,7 @@ use crate::{Error, Result, codec, session};
 
 pub struct IngestSink {
 	broadcast: moq_net::broadcast::Producer,
-	catalog: moq_mux::catalog::Producer,
+	pub(crate) catalog: moq_mux::catalog::Producer,
 	/// Every track's timestamp base, so the session's audio and video shift onto the catalog's
 	/// clock by one offset, fixed at the first frame's arrival. The catalog is not withheld for it:
 	/// a viewer negotiates against the catalog before the publisher's first frame.

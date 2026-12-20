@@ -8,7 +8,17 @@ async fn pull_keeps_the_unread_tail() {
 	let mut live = Live::new(&mut *bridge);
 	live.push(OPUS_PACKET);
 	let (url, http, mut sessions) = serve_whep(&origin).await;
-	let (pull, mut played) = view(url).await;
+	let mut ingest = moq_mux::Ingest::default();
+	ingest.linger = TIMEOUT * 100;
+	let stop = ingest.stop.clone();
+	let (pull, output) = pull_output(url, ingest).await;
+	let mut played = opus_output(&output).await;
+	let mut listing = output
+		.track(hang::Catalog::DEFAULT_NAME)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
 	let session = sessions.recv().await.unwrap();
 	assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
 	live.push(NEW_PACKET);
@@ -16,7 +26,11 @@ async fn pull_keeps_the_unread_tail() {
 	catalog.finish().unwrap();
 
 	session.await.unwrap().unwrap();
-	pull.await.unwrap().unwrap();
+	while listing.recv_group().await.unwrap().is_some() {}
+	assert!(!output.is_closed(), "a clean peer close lingers");
+	stop.stop();
+	kio::clock::timeout(TIMEOUT, pull).await.unwrap().unwrap().unwrap();
+	assert!(output.is_closed());
 	assert_eq!(fresh(&mut played, Some(OPUS_PACKET)).await.as_deref(), Some(NEW_PACKET));
 	assert_eq!(played.played().await, None);
 	http.abort();
@@ -180,7 +194,10 @@ async fn delete_without_close_notify_finishes_and_lingers() {
 	let server = Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
 		.await
 		.unwrap();
-	let (address, http) = serve(server.publish_router(origin.clone(), Default::default(), None)).await;
+	let mut ingest = moq_mux::Ingest::default();
+	ingest.linger = TIMEOUT * 100;
+	let stop = ingest.stop.clone();
+	let (address, http) = serve(server.publish_router(origin.clone(), ingest, None)).await;
 	let mut rtc = crate::session::rtc_with_codecs(&[str0m::format::Codec::Opus]);
 	let mut api = rtc.sdp_api();
 	api.add_media(
@@ -208,5 +225,96 @@ async fn delete_without_close_notify_finishes_and_lingers() {
 	client.delete(location).await.unwrap();
 	while catalog.recv_group().await.unwrap().is_some() {}
 	assert!(!broadcast.is_closed());
+	tokio::select! {
+		biased;
+		_ = server.wait_ingests() => panic!("drain missed the lingering session"),
+		_ = std::future::ready(()) => {}
+	}
+	stop.stop();
+	kio::clock::timeout(TIMEOUT, server.wait_ingests()).await.unwrap();
+	assert!(broadcast.is_closed());
+	let rejected = reqwest::Client::new().post(url).send().await.unwrap();
+	assert_eq!(rejected.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
 	http.abort();
+}
+
+#[tokio::test]
+async fn stop_finishes_whip() {
+	kio::clock::host_time();
+	let source = moq_tokio::origin::spawn();
+	let (_route, mut bridge, _catalog) = publish_opus(&source, moq_net::Identity::random());
+	let mut live = Live::new(&mut *bridge);
+	live.push(OPUS_PACKET);
+	let origin = moq_tokio::origin::spawn();
+	let server = Server::bind("127.0.0.1:0".parse().unwrap(), Default::default())
+		.await
+		.unwrap();
+	let mut ingest = moq_mux::Ingest::default();
+	ingest.linger = TIMEOUT * 100;
+	let stop = ingest.stop.clone();
+	let (address, http) = serve(server.publish_router(origin.clone(), ingest, None)).await;
+	let url = format!("http://{address}/live").parse().unwrap();
+	let consumer = source.consume();
+	let broadcast = consumer.request("source", None).await.unwrap();
+	let push = tokio::spawn(async move {
+		Client::new()
+			.unwrap()
+			.publish(url, moq_mux::Source::new(consumer, broadcast))
+			.await
+	});
+	let consumer = origin.consume();
+	let output = consumer
+		.follow("live", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	check_stop(&mut live, &output, stop, server.wait_ingests()).await;
+	assert!(output.is_closed());
+	push.abort();
+	http.abort();
+}
+
+#[tokio::test]
+async fn stop_finishes_whep_pull() {
+	kio::clock::host_time();
+	let source = moq_tokio::origin::spawn();
+	let (_route, mut bridge, _catalog) = publish_opus(&source, moq_net::Identity::random());
+	let mut live = Live::new(&mut *bridge);
+	live.push(OPUS_PACKET);
+	let (url, http, mut sessions) = serve_whep(&source).await;
+	let mut ingest = moq_mux::Ingest::default();
+	ingest.linger = TIMEOUT * 100;
+	let stop = ingest.stop.clone();
+	let (pull, output) = pull_output(url, ingest).await;
+	let session = sessions.recv().await.unwrap();
+	check_stop(&mut live, &output, stop, async { pull.await.unwrap().unwrap() }).await;
+	session.abort();
+	http.abort();
+}
+
+async fn check_stop(
+	live: &mut Live<'_>,
+	output: &moq_net::broadcast::Consumer,
+	stop: moq_mux::Stop,
+	drain: impl Future<Output = ()>,
+) {
+	let mut played = opus_output(output).await;
+	assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
+	let mut catalog = output
+		.track(hang::Catalog::DEFAULT_NAME)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap();
+	assert!(catalog.recv_group().await.unwrap().is_some());
+	stop.stop();
+	kio::clock::timeout(TIMEOUT, async {
+		drain.await;
+		while played.next().await.unwrap().is_some() {}
+		while catalog.recv_group().await.unwrap().is_some() {}
+	})
+	.await
+	.expect("stop must skip linger");
 }

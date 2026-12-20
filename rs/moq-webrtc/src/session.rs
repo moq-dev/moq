@@ -176,12 +176,25 @@ impl Session {
 		self.handle_media(mid)
 	}
 
-	/// Finish an ingest and return its owner so a server can keep serving the tracks.
+	/// Release the transport and return the finished tracks for late readers.
 	pub fn finish(self) -> Result<Option<(moq_net::broadcast::Producer, Box<dyn MediaSink>)>> {
 		match self.role {
 			MediaRole::Ingest(mut sink, _) => Ok(Some((sink.finish()?, sink))),
 			MediaRole::Egress(_) => Ok(None),
 		}
+	}
+
+	/// A stop also cuts short an ongoing linger.
+	pub async fn finish_ingest(self, stop: &moq_mux::Stop, linger: Duration) -> Result<()> {
+		if let Some((broadcast, sink)) = self.finish()? {
+			let tail = moq_mux::Linger::new([broadcast], sink, linger);
+			tokio::select! {
+				biased;
+				_ = stop.stopped() => {},
+				_ = tail.wait() => {},
+			}
+		}
+		Ok(())
 	}
 
 	/// Only a peer close_notify or a drained local close ends cleanly.

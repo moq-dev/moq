@@ -838,8 +838,8 @@ pub struct Import {
 	///
 	/// Subscribers already reading get the tail either way; this serves one that arrives after
 	/// the end, such as a player that read the final catalog late. A clean end is stdin EOF, an
-	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, or an HLS
-	/// playlist's `EXT-X-ENDLIST`. A failure, and Ctrl-C, close the broadcast at once.
+	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
+	/// peer close, or an HLS playlist's `EXT-X-ENDLIST`. A failure or Ctrl-C closes it at once.
 	#[usage(long)]
 	pub linger: Option<moq_tokio::cli::Duration>,
 
@@ -963,9 +963,6 @@ impl ImportSource {
 			// Every run is followed by a redial publishing the next one, so a run's end is not
 			// the end of the content, and its finished catalog would tell readers to stop.
 			Self::Rtsp(_) => Some("`import rtsp` redials after every session, so a run's end is not the content's"),
-			Self::Webrtc(webrtc) | Self::Rtc(webrtc) if webrtc.connect.is_some() => {
-				Some("a WHEP pull has no clean end")
-			}
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
 			#[cfg(feature = "capture")]
 			Self::Capture(_) => Some("`import capture` has no clean end"),

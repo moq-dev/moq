@@ -5,7 +5,7 @@ use std::{task::Poll, time::Duration};
 /// How a gateway publishes what it ingests: the media tracks' max age, the allocator they
 /// claim on, and how long a cleanly ended broadcast stays up.
 ///
-/// RTMP, SRT, RTSP, and WHIP each take one per ingest, so the same knobs mean the same thing
+/// RTMP, SRT, RTSP, and WebRTC each take one per ingest, so the same knobs mean the same thing
 /// across them.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -30,9 +30,8 @@ pub struct Ingest {
 	/// zero closes it at once.
 	pub linger: Duration,
 
-	/// Ends an ingest that observes it (RTMP, SRT, RTSP) as a clean publisher end once fired,
-	/// skipping [`linger`](Self::linger); WHIP does not observe it yet. Defaults to one that
-	/// only fires if a clone of it does.
+	/// Requests a clean publisher end, skipping [`linger`](Self::linger).
+	/// Clones share the signal. It stays idle until explicitly fired.
 	pub stop: Stop,
 }
 
@@ -64,7 +63,7 @@ impl Default for Ingest {
 /// A one-shot signal requesting that an ingest end as if its source ended cleanly, such as on
 /// a process shutdown.
 ///
-/// Once fired, gateways that observe it (RTMP, SRT, RTSP) stop reading their source, finish their
+/// Once fired, gateways that observe it stop reading their source, finish their
 /// tracks and catalog where they got to, and close the broadcast without the
 /// [linger](Ingest::linger). Clones share one signal, and it stays fired.
 #[derive(Clone, Debug)]

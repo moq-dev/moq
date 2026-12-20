@@ -621,21 +621,19 @@ At stdin EOF, `import` keeps the finished broadcast announced for
 as a player that read the final catalog after the end, still gets the tail;
 `--linger 0s` closes it at once, and Ctrl-C ends the wait early. A gateway
 import does the same at a clean end: an RTMP unpublish (`deleteStream`) or
-completed play, the end of an SRT stream, a WHIP `DELETE`, or an HLS playlist
-ending with `EXT-X-ENDLIST`. A dropped connection or an error closes the
+completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
+peer close, or an HLS playlist ending with `EXT-X-ENDLIST`. A dropped connection or an error closes the
 broadcast at once. A reconnect publishes a new
 [identity](/concept/moq-lite#publisher-identities) at the same path, which takes over
 the path while the old broadcast finishes its linger. `import rtsp` redials
 after every session, so it closes each run at once and refuses `--linger`, as
-do `import archive`, `import capture`, and a WHEP pull (`import webrtc --connect`).
+do `import archive` and `import capture`.
 
-The first Ctrl-C (or SIGTERM) ends `import` the same clean way without the
-linger: stdin, capture, HLS, RTSP, and every RTMP or SRT session stop reading,
-finish their media and catalog tracks where they got to, and the process exits
-once they have, so a reader sees the broadcast end rather than fail. A second
-signal exits at once and leaves them unfinished. `import webrtc` and
-`import archive` end with the session instead, which readers see as a lost
-route.
+The first Ctrl-C or SIGTERM skips the linger. Stdin, capture, HLS, RTSP,
+RTMP, SRT, and WebRTC imports finish their media and catalog tracks before
+the process exits, so readers see a clean end. A second signal exits at once
+and leaves them unfinished. Stopping `import archive` removes the route
+without ending the recording.
 
 `export ts`, `export flv`, `export rtmp`, and `export mkv` take `--delay` instead, like an SRT
 receiver's latency, all tracks in decode order, so two exporters of one broadcast

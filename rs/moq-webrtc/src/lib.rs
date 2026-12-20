@@ -7,7 +7,7 @@
 //! | | RTP-in (ingest into MoQ) | RTP-out (egress from MoQ) |
 //! |---|---|---|
 //! | HTTP server | [`Server::publish_router`] (WHIP server) | [`Server::subscribe_router`] (WHEP server) |
-//! | HTTP client | [`Client::pull`] (WHEP client) | [`Client::publish`] (WHIP client) |
+//! | HTTP client | [`Client::pull_ingest`] (WHEP client) | [`Client::publish`] (WHIP client) |
 //!
 //! The two HTTP-client paths and the two HTTP-server paths share a single
 //! internal session driver and the same per-codec adapters; the per-direction

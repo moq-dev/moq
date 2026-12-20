@@ -54,6 +54,15 @@ async fn handle(
 	headers: HeaderMap,
 	body: Bytes,
 ) -> HttpResponse {
+	// Keep post-stop traffic out of the drain. Recheck after registering so a
+	// racing drain either waits for us or sees a request that cannot publish.
+	if state.ingest.stop.is_stopped() {
+		return StatusCode::SERVICE_UNAVAILABLE.into_response();
+	}
+	let active = state.server.inner.ingests.consume();
+	if state.ingest.stop.is_stopped() {
+		return StatusCode::SERVICE_UNAVAILABLE.into_response();
+	}
 	match accept_offer(&state, &path, &headers, body).await {
 		Ok(response) => {
 			let Response {
@@ -68,6 +77,7 @@ async fn handle(
 				response_headers.insert(header::LOCATION, loc);
 			}
 			tokio::spawn(async move {
+				let _active = active;
 				let _ = session.run().await;
 			});
 			(StatusCode::CREATED, response_headers, answer).into_response()
@@ -168,7 +178,8 @@ impl<'a> Request<'a> {
 /// publisher only as far as that TIAS allows.
 ///
 /// A peer that ends the session with a `DELETE` or DTLS close_notify leaves its finished broadcast up for the
-/// ingest's [linger](moq_mux::Ingest::linger).
+/// ingest's [linger](moq_mux::Ingest::linger). [Stop](moq_mux::Ingest::stop) finishes the
+/// tracks immediately and interrupts any linger.
 pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	let Request {
 		publisher,
@@ -238,13 +249,17 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		resource_id: resource_id.clone(),
 		answer,
 		session: crate::server::AcceptedSession {
-			server: server.clone(),
-			resource_id,
-			session: Some(session),
-			registration: Some(registration),
-			cancel: Some(cancel),
-			linger: ingest.linger,
-			role: "whip server",
+			session,
+			registration,
+			cancel,
+			kind: super::Kind::Whip {
+				stop: ingest.stop,
+				linger: ingest.linger,
+			},
+			_resource: super::Resource {
+				server: server.clone(),
+				resource_id,
+			},
 		},
 	})
 }

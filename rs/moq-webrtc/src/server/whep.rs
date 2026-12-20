@@ -216,13 +216,14 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 		resource_id: resource_id.clone(),
 		answer: sdp::render_answer(&answer, &refused),
 		session: crate::server::AcceptedSession {
-			server: server.clone(),
-			resource_id,
-			session: Some(session),
-			registration: Some(registration),
-			cancel: Some(cancel),
-			linger: Duration::ZERO,
-			role: "whep server",
+			session,
+			registration,
+			cancel,
+			kind: super::Kind::Whep,
+			_resource: super::Resource {
+				server: server.clone(),
+				resource_id,
+			},
 		},
 	})
 }

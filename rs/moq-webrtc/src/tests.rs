@@ -150,19 +150,31 @@ async fn serve_whep_on(
 
 /// A WHEP viewer pulling `url` into a fresh broadcast: its task, and its first Opus rendition.
 async fn view(url: url::Url) -> (tokio::task::JoinHandle<crate::Result<()>>, Track) {
-	let output_origin = moq_tokio::origin::spawn();
-	let output = output_origin
-		.route("output", moq_net::origin::RouteOptions::hidden())
-		.expect("create output broadcast");
-	let output_consumer = output.broadcast().consume();
-	let client = Client::new().unwrap();
-	let mut fill = output.broadcast().clone();
-	let catalog = moq_mux::catalog::Producer::new(&mut fill, Default::default()).unwrap();
+	let mut ingest = moq_mux::Ingest::default();
+	ingest.linger = Duration::ZERO;
+	let (viewer, output) = pull_output(url, ingest).await;
+	(viewer, opus_output(&output).await)
+}
+
+async fn pull_output(
+	url: url::Url,
+	ingest: moq_mux::Ingest,
+) -> (tokio::task::JoinHandle<crate::Result<()>>, moq_net::broadcast::Consumer) {
+	let origin = moq_tokio::origin::spawn();
+	let consumer = origin.consume();
 	let viewer = tokio::spawn(async move {
-		let _output = output;
-		client.pull(url, &fill, &catalog).await
+		let mut pull = crate::client::Pull::new(url, &origin, moq_net::Path::from_static("output"));
+		pull.ingest = ingest;
+		Client::new().unwrap().pull_ingest(pull).await
 	});
-	(viewer, opus_output(&output_consumer).await)
+	let output = consumer
+		.follow("output", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	(viewer, output)
 }
 
 /// A bare str0m WHEP viewer of `url`, an audio line alone: the task driving it, which ends
@@ -771,6 +783,7 @@ async fn whip_and_whep_round_trip_opus() {
 		.expect("WHEP URL");
 	let mut fill = output.broadcast().clone();
 	let catalog = moq_mux::catalog::Producer::new(&mut fill, Default::default()).unwrap();
+	#[expect(deprecated, reason = "exercise the caller-owned WHEP API until its removal")]
 	let whep_client = tokio::spawn(async move { client.pull(whep, &fill, &catalog).await });
 	let (whep_id, whep_task) = kio::clock::timeout(TIMEOUT, sources_rx.recv())
 		.await
