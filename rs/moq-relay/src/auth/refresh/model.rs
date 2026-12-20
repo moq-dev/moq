@@ -147,7 +147,7 @@ impl Watch {
 						};
 					} else {
 						assert!(result.is_pending());
-						let credential = &refresh.credentials[&0];
+						let credential = refresh.credentials.iter().find(|(id, _)| **id == 0).unwrap().1;
 						let expected = grant(if narrowed { "live/room" } else { "live" });
 						assert_eq!(credential.grant, expected);
 						for role in [None, Some(Role::Publisher), Some(Role::Subscriber)] {

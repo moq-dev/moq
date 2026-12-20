@@ -29,8 +29,18 @@ allocation is filed under the leaf-most frame naming a layer:
 | QUIC driver (`moq-tokio`) | 25.6 | `ConnectionInner` 10 KiB (holds kuic's `Connection`), the connection's event channel 12.6 KiB | `Connection` shrunk 1.6 KB inline by freeing the handshake spaces; the event channel has no owner yet; re-measure with the idle workload |
 | QUIC connection (`kuic`, `kongest`) | 14.3 | sent-packet slot chunk 4.2 KiB, BBRv3 1.5 KiB, datagram schedule 1.4 KiB | Slot chunks start at 4 slots ([moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)); re-measure with the idle workload |
 | TLS (rustls) | 13.5 | packet keys 5 KiB, handshake buffer 2.6 KiB, `TlsSession` 1.4 KiB | A confirmed server frees its rustls session ([moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)); re-measure with the idle workload |
-| Auth (`moq-net`, `moq-relay`, `moq-auth`) | 9.9 | one-entry `BTreeMap` leaves: `auth::State::links` 3.5 KiB, `Refresh::credentials` 3.1 KiB | [auth-state](/quest/0.22.x/idle-conn-memory/auth-state.md) |
+| Auth (`moq-net`, `moq-relay`, `moq-auth`) | 7.5 | `Link::bound` 2.6 KiB including inline state, `Lease::preparing` 1.4 KiB | [Inline auth state](https://github.com/moq-dev/moq/pull/12701) saved 10.8 KiB/conn |
 | WebTransport session (`moq-tokio`) | 6.6 | `web::Session` state and task 5.4 KiB | [session-futures](/quest/0.22.x/idle-conn-memory/session-futures.md) |
+
+The Auth row was remeasured on Linux x86_64 with 2,000 connections on
+2026-12-20. Use the loopback setup above with a 10 s startup ramp and
+`lg_prof_sample:12`. Dump before load and 40 s after the stats first show
+2,000 established connections. Sum each `jeprof --collapsed --show_bytes
+--inuse_space --base=before.heap moq-relay steady-end.heap` stack containing
+`moq_net::auth::`, `moq_relay::auth::` or `moq_auth::` once. Auth fell from
+18.24 to 7.47 KiB/conn and total sampled heap from 96.78 to 85.25 KiB/conn.
+The tally tree leaves disappeared, with the single entries now counted in
+the shared handle allocation.
 
 The parts no child owns are needed: the current and next 1-RTT key
 generations, the core connection and congestion state, and one task per

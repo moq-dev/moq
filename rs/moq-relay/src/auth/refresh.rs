@@ -15,19 +15,17 @@ pub(super) struct Refresh {
 	requests: auth::Requests,
 	requests_open: bool,
 	owner: lease::Consumer,
-	source: Option<Source>,
+	source: Option<Box<Source>>,
 	admitted: Granted,
 	stats: moq_net::stats::Session,
 	role: Option<Role>,
-	/// Boxed because a connection holds one almost always, and a B-tree leaf reserves
-	/// eleven inline slots.
-	credentials: BTreeMap<u64, Box<Credential>>,
+	credentials: Credentials,
 	/// One armed watch per credential for a change to its grant, its expiry, or its end,
 	/// each handing its consumer back to be watched again. Polling only wakes the watch
 	/// that has news, so a connection's cost per event does not grow with its credentials.
-	changes: FuturesUnordered<Abortable<BoxFuture<'static, (u64, Change, lease::Consumer)>>>,
+	changes: Changes,
 	/// One armed watch per issued credential for the peer withdrawing it.
-	withdrawals: FuturesUnordered<Abortable<BoxFuture<'static, u64>>>,
+	withdrawals: Withdrawals,
 	/// Tokens the decider is verifying, at most `Auth::verifications` counting
 	/// `settling`. A sent check runs to completion, even once its token is withdrawn,
 	/// so the connection's `end` stays its last request.
@@ -50,6 +48,8 @@ pub(super) struct Refresh {
 	caps: Caps,
 }
 
+type Changes = FuturesUnordered<Abortable<BoxFuture<'static, (u64, Change, lease::Consumer)>>>;
+type Withdrawals = FuturesUnordered<Abortable<BoxFuture<'static, u64>>>;
 type Verified = (auth::Request, Result<lease::Consumer, super::Error>);
 type Settling = BoxFuture<'static, ()>;
 
@@ -64,6 +64,64 @@ struct Waiting {
 impl Waiting {
 	fn withdrawn(&self) -> bool {
 		self.request.closed().now_or_never().is_some()
+	}
+}
+
+/// Keep the oldest credential in the refresh allocation. Empty AUTH requests
+/// reuse the oldest unissued connection credential, even after a withdrawal.
+#[derive(Default)]
+struct Credentials {
+	first: Option<(u64, Credential)>,
+	others: BTreeMap<u64, Box<Credential>>,
+}
+
+impl Credentials {
+	fn iter(&self) -> impl Iterator<Item = (&u64, &Credential)> + Clone {
+		self.first
+			.iter()
+			.map(|(id, c)| (id, c))
+			.chain(self.others.iter().map(|(id, c)| (id, c.as_ref())))
+	}
+
+	fn values(&self) -> impl Iterator<Item = &Credential> + Clone {
+		self.iter().map(|(_, c)| c)
+	}
+
+	fn get_mut(&mut self, id: &u64) -> Option<&mut Credential> {
+		match &mut self.first {
+			Some((key, c)) if key == id => Some(c),
+			_ => self.others.get_mut(id).map(Box::as_mut),
+		}
+	}
+
+	fn len(&self) -> usize {
+		usize::from(self.first.is_some()) + self.others.len()
+	}
+
+	fn is_empty(&self) -> bool {
+		self.first.is_none()
+	}
+
+	fn insert(&mut self, id: u64, credential: Credential) {
+		// IDs increase and live updates mutate in place.
+		if self.first.is_none() {
+			self.first = Some((id, credential));
+		} else {
+			self.others.insert(id, Box::new(credential));
+		}
+	}
+
+	fn remove(&mut self, id: &u64) -> Option<Credential> {
+		let result = if self.first.as_ref().is_some_and(|(key, _)| key == id) {
+			let next = self.others.pop_first().map(|(key, c)| (key, *c));
+			std::mem::replace(&mut self.first, next).map(|(_, c)| c)
+		} else {
+			self.others.remove(id).map(|c| *c)
+		};
+		if self.others.is_empty() {
+			self.others = BTreeMap::new();
+		}
+		result
 	}
 }
 
@@ -150,7 +208,7 @@ impl Refresh {
 			admitted: lease.token.clone(),
 			stats: lease.stats.clone(),
 			role,
-			credentials: BTreeMap::new(),
+			credentials: Credentials::default(),
 			changes: FuturesUnordered::new(),
 			withdrawals: FuturesUnordered::new(),
 			pending: FuturesUnordered::new(),
@@ -182,13 +240,13 @@ impl Refresh {
 		let id = self.next;
 		self.next += 1;
 		let consumer = credential.consumer.clone();
-		self.arm_changes(id, &mut credential, consumer);
-		self.arm_withdrawal(id, &mut credential);
-		self.credentials.insert(id, Box::new(credential));
+		Self::arm_changes(&self.changes, id, &mut credential, consumer);
+		Self::arm_withdrawal(&self.withdrawals, id, &mut credential);
+		self.credentials.insert(id, credential);
 	}
 
 	/// Watch `credential`'s grant through `consumer` until it changes, expires, or ends.
-	fn arm_changes(&self, id: u64, credential: &mut Credential, mut consumer: lease::Consumer) {
+	fn arm_changes(changes: &Changes, id: u64, credential: &mut Credential, mut consumer: lease::Consumer) {
 		let expires = credential.expires;
 		let (watch, handle) = futures::future::abortable(
 			async move {
@@ -197,12 +255,12 @@ impl Refresh {
 			}
 			.boxed(),
 		);
-		self.changes.push(watch);
+		changes.push(watch);
 		credential.watches.changes = Some(handle);
 	}
 
 	/// Watch the peer withdrawing what `credential` was issued, if it was.
-	fn arm_withdrawal(&self, id: u64, credential: &mut Credential) {
+	fn arm_withdrawal(withdrawals: &Withdrawals, id: u64, credential: &mut Credential) {
 		let Some(issued) = &credential.issued else {
 			return;
 		};
@@ -214,7 +272,7 @@ impl Refresh {
 			}
 			.boxed(),
 		);
-		self.withdrawals.push(watch);
+		withdrawals.push(watch);
 		credential.watches.withdrawal = Some(handle);
 	}
 
@@ -304,10 +362,9 @@ impl Refresh {
 				.find_map(|(&id, credential)| (credential.initial && credential.issued.is_none()).then_some(id))
 				.filter(|_| matches!(ended, None | Some(lease::Reason::Reconnect)));
 			if let Some(id) = unissued {
-				let mut initial = self.credentials.remove(&id).expect("found above");
+				let initial = self.credentials.get_mut(&id).expect("found above");
 				initial.issued = Some(request.accept(initial.wire(self.role)));
-				self.arm_withdrawal(id, &mut initial);
-				self.credentials.insert(id, initial);
+				Self::arm_withdrawal(&self.withdrawals, id, initial);
 				return;
 			}
 			if let Some(reason) = ended {
@@ -333,7 +390,7 @@ impl Refresh {
 			self.authorize();
 			return;
 		}
-		let Some(source) = self.source.as_ref().filter(|source| source.auth.in_band) else {
+		let Some(source) = self.source.as_ref() else {
 			request.reject(SessionError::Unsupported, "tokens are not verified in band");
 			return;
 		};
@@ -502,7 +559,7 @@ impl Refresh {
 				}
 				Event::Changed(id, Change::Grant(grant), Some(consumer)) if self.valid(&grant) => {
 					let fresh = self.admitted.recheck(&grant).expect("checked by valid");
-					let mut credential = self.credentials.remove(&id).expect("observed credential");
+					let credential = self.credentials.get_mut(&id).expect("observed credential");
 					credential.expires = grant.deadline();
 					if credential.initial {
 						self.stats.retag(fresh.tier, &fresh.label);
@@ -511,8 +568,7 @@ impl Refresh {
 					if let Some(issued) = &credential.issued {
 						issued.update(credential.wire(self.role));
 					}
-					self.arm_changes(id, &mut credential, consumer);
-					self.credentials.insert(id, credential);
+					Self::arm_changes(&self.changes, id, credential, consumer);
 					self.authorize();
 				}
 				// The connection lease asking for a reconnect drains the whole session, which
@@ -521,7 +577,10 @@ impl Refresh {
 				// close it anyway.
 				Event::Changed(id, Change::Ended(lease::Reason::Reconnect), _)
 					if self.credentials.len() == 1
-						|| self.credentials.get(&id).is_some_and(|credential| credential.initial) =>
+						|| self
+							.credentials
+							.get_mut(&id)
+							.is_some_and(|credential| credential.initial) =>
 				{
 					return Ended::Drain;
 				}

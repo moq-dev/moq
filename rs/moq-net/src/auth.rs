@@ -55,6 +55,8 @@ use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 
 #[cfg(feature = "_fuzz")]
 mod bench;
+mod map;
+use map::Map;
 mod tally;
 #[cfg(feature = "async")]
 pub(crate) use tally::{Delta, Members};
@@ -111,11 +113,10 @@ pub(crate) struct State {
 	closed: Option<Error>,
 	next_id: u64,
 	/// Every token the application added that it has not withdrawn.
-	tokens: BTreeMap<u64, Entry>,
+	tokens: Map<u64, Entry>,
 	next_link: u64,
-	/// Every session built on this handle that has not dropped, oldest first. Boxed because
-	/// a map holds one entry almost always, and a B-tree leaf reserves eleven inline slots.
-	links: BTreeMap<u64, Box<Attached>>,
+	/// Every session built on this handle that has not dropped, oldest first.
+	links: Map<u64, Attached>,
 	/// What the peer's connection credential lets it do, in the peer's terms: `None` (only
 	/// the origin handles bound it) until [`Handle::authorize`] sets it; the grant it was
 	/// last called with.
@@ -149,7 +150,7 @@ struct Attached {
 	/// The session's GOAWAY: once either side sends one, the session is draining.
 	goaway: Option<std::sync::Arc<crate::goaway::Handle>>,
 	/// Every token this session presented that has not been withdrawn.
-	slots: BTreeMap<u64, Slot>,
+	slots: Map<u64, Slot>,
 	/// Signed AUTH tokens belonging only to this session.
 	extras: BTreeMap<Bytes, u64>,
 	/// Tokens waiting for the driver to open their stream.
@@ -161,7 +162,7 @@ struct Attached {
 	/// The grants the application issued to the peer's session tokens, by issue, in the
 	/// peer's terms: its AUTH tokens and the moq-transport tokens its requests carry. A route
 	/// token, on a PUBLISH_NAMESPACE or PUBLISH, never joins them.
-	issued: BTreeMap<u64, Grant>,
+	issued: Map<u64, Grant>,
 	/// The limit and every issued grant.
 	scoped: tally::Tally,
 	#[cfg(feature = "_relay")]
@@ -292,12 +293,12 @@ impl Attached {
 			requests,
 			closed: None,
 			goaway: None,
-			slots: BTreeMap::new(),
+			slots: Map::default(),
 			extras: BTreeMap::new(),
 			opening: VecDeque::new(),
 			granted: tally::Tally::default(),
 			replied: false,
-			issued: BTreeMap::new(),
+			issued: Map::default(),
 			scoped: tally::Tally::default(),
 			#[cfg(feature = "_relay")]
 			changes: None,
@@ -448,7 +449,7 @@ impl State {
 			.iter()
 			.rev()
 			.find(|(_, link)| link.closed.is_none())
-			.map(|(&id, link)| (id, &**link))
+			.map(|(&id, link)| (id, link))
 	}
 
 	/// Record a session's answer to token `id`: an acceptance settles [`Credential::answered`],
@@ -644,25 +645,6 @@ impl Permit {
 	}
 }
 
-/// The members `a` holds that `b` lacks, and those `b` holds that `a` lacks, in one walk of
-/// both.
-pub(crate) fn differing<'a>(a: &'a Prefixes, b: &'a Prefixes) -> (Vec<&'a crate::Prefix>, Vec<&'a crate::Prefix>) {
-	let (mut only_a, mut only_b) = (Vec::new(), Vec::new());
-	let (mut a, mut b) = (a.iter().peekable(), b.iter().peekable());
-	loop {
-		match (a.peek(), b.peek()) {
-			(None, None) => return (only_a, only_b),
-			(Some(left), Some(right)) if left == right => {
-				a.next();
-				b.next();
-			}
-			(Some(left), Some(right)) if left < right => only_a.extend(a.next()),
-			(Some(_), None) => only_a.extend(a.next()),
-			(_, Some(_)) => only_b.extend(b.next()),
-		}
-	}
-}
-
 /// The tokens this side presents and the grant they earn, across every session built on it.
 ///
 /// A session made without one creates its own, returned by `Session::auth`, which ends
@@ -816,14 +798,13 @@ impl Handle {
 /// Cheap to clone; the session leaves its handle when the last clone drops.
 #[derive(Clone)]
 pub(crate) struct Link {
-	handle: Handle,
 	attached: std::sync::Arc<Detach>,
 }
 
 /// Removes a session from its handle once nothing holds its [`Link`].
 struct Detach {
 	bindings: crate::origin::Bindings,
-	state: kio::Shared<State>,
+	handle: Handle,
 	id: u64,
 	/// Route tokens, indexed only while at least one naming request holds them. Kept out of
 	/// the handle's state, whose every lock wakes everything waiting on the session's permits.
@@ -854,7 +835,6 @@ struct SessionTokens {
 /// The [`Hold`] a background check keeps until the acceptor answers or lets go of it, which
 /// starts the token waiting behind it.
 struct BackgroundSlot {
-	handle: Handle,
 	attached: std::sync::Weak<Detach>,
 }
 
@@ -863,10 +843,7 @@ impl Drop for BackgroundSlot {
 		let Some(attached) = self.attached.upgrade() else {
 			return;
 		};
-		let link = Link {
-			handle: self.handle.clone(),
-			attached,
-		};
+		let link = Link { attached };
 		let waiting = link.attached.session_tokens.lock().unwrap().waiting.take();
 		if let Some((token, scoped)) = waiting
 			&& let Some(queue) = link.acceptor()
@@ -915,7 +892,7 @@ impl SessionToken {
 impl Drop for Detach {
 	fn drop(&mut self) {
 		let queue = {
-			let mut state = self.state.lock();
+			let mut state = self.handle.state.lock();
 			// The link's credential may hold the answer a token set still waits on.
 			state.record();
 			state.links.remove(&self.id);
@@ -977,15 +954,14 @@ impl Link {
 			.filter(|(_, token)| token.ended.is_none())
 			.filter_map(|(token_id, token)| Some((*token_id, link.offer(*token_id, &token.value)?)))
 			.collect();
-		state.links.insert(id, Box::new(link));
+		state.links.insert(id, link);
 		for (token_id, answer) in answers {
 			state.answer(token_id, answer.map(|()| Answer::Requests));
 		}
 		Ok(Self {
-			handle: handle.clone(),
 			attached: std::sync::Arc::new(Detach {
 				bindings: Default::default(),
-				state: handle.state.clone(),
+				handle: handle.clone(),
 				id,
 				request_tokens: Default::default(),
 				session_tokens: Default::default(),
@@ -999,11 +975,11 @@ impl Link {
 
 	/// The handle this session is built on.
 	pub(crate) fn handle(&self) -> &Handle {
-		&self.handle
+		&self.attached.handle
 	}
 
 	fn state(&self) -> &kio::Shared<State> {
-		&self.handle.state
+		&self.attached.handle.state
 	}
 
 	pub(crate) fn id(&self) -> u64 {
@@ -1074,7 +1050,7 @@ impl Link {
 	/// alone, or else one of the handle's, presented on every session.
 	pub(crate) fn present(&self, token: Bytes, setup: bool) -> Result<Credential> {
 		if !setup {
-			return self.handle.add(token);
+			return self.handle().add(token);
 		}
 		let id = self.with_state(|state, link| {
 			let id = state.next_id;
@@ -1339,7 +1315,6 @@ impl Link {
 				}
 				None => {
 					let slot = std::sync::Arc::new(BackgroundSlot {
-						handle: self.handle.clone(),
 						attached: std::sync::Arc::downgrade(&self.attached),
 					});
 					tokens.slot = std::sync::Arc::downgrade(&slot);
@@ -1364,7 +1339,7 @@ impl Link {
 	/// Decide who answers the peer's tokens: the app if it took the requests,
 	/// otherwise the session itself (`None`). Idempotent.
 	pub(crate) fn acceptor(&self) -> Option<Pending> {
-		self.handle.acceptor()
+		self.handle().acceptor()
 	}
 
 	/// The next token to open a stream for, or `Ready(None)` once the session ends.
@@ -1847,7 +1822,7 @@ impl Link {
 }
 
 /// A session's side of the handle, which lives as long as any [`Link`] to it.
-fn attached(links: &mut BTreeMap<u64, Box<Attached>>, id: u64) -> &mut Attached {
+fn attached(links: &mut Map<u64, Attached>, id: u64) -> &mut Attached {
 	links.get_mut(&id).expect("a link outlives its session's state")
 }
 

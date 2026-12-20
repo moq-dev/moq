@@ -380,7 +380,7 @@ impl Granted {
 /// the session; the holder then closes the session, and the lease with the reason.
 pub struct Lease {
 	watch: Watch,
-	source: Option<Source>,
+	source: Option<Box<Source>>,
 	consumer: lease::Consumer,
 	token: Granted,
 	/// The live session a re-check re-authorizes in place, once attached.
@@ -1028,9 +1028,11 @@ impl Auth {
 		// pick up an update that skipped the check.
 		let (consumer, grant) = self.decide(request.clone()).await?;
 		let mut lease = Lease::from_grant(&request.path, &grant, consumer, pacer)?;
-		lease.source = Some(Source {
-			auth: self.clone(),
-			request,
+		lease.source = self.in_band.then(|| {
+			Box::new(Source {
+				auth: self.clone(),
+				request,
+			})
 		});
 		Ok(lease)
 	}

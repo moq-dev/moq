@@ -77,7 +77,7 @@ fn held(set: &Tokens) -> Vec<String> {
 }
 
 fn presented(set: &Tokens, id: u64) -> bool {
-	set.handle.state.read().tokens.contains_key(&id)
+	set.handle.state.read().tokens.get(&id).is_some()
 }
 
 fn answered(set: &Tokens) -> Poll<Result<()>> {
