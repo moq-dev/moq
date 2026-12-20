@@ -1108,7 +1108,7 @@ mod tests {
 	/// A VP8 key frame whose 320x240 geometry is only known inline.
 	const KEYFRAME: &[u8] = &[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00];
 
-	fn vp8_frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
+	pub(super) fn vp8_frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
 		let payload = if keyframe { KEYFRAME } else { &[0x31, 0x00, 0x00][..] };
 		moq_mux::container::Frame::new(
 			moq_net::Timestamp::from_micros(micros).unwrap(),
@@ -1117,7 +1117,7 @@ mod tests {
 		.with_keyframe(keyframe)
 	}
 
-	fn video_config() -> hang::catalog::VideoConfig {
+	pub(super) fn video_config() -> hang::catalog::VideoConfig {
 		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
@@ -4477,14 +4477,14 @@ mod tests {
 	}
 
 	/// A media track written by hand: one keyframe group at each pts given.
-	struct Gops {
+	pub(super) struct Gops {
 		track: moq_net::track::Producer,
 	}
 
 	impl Gops {
 		/// Write the group starting at `pts_ms` with a keyframe there and, when `frames` is more
 		/// than one, that many frames a tenth of the interval apart.
-		fn group(&mut self, pts_ms: u64, frames: u64) {
+		pub(super) fn group(&mut self, pts_ms: u64, frames: u64) {
 			let mut group: Option<moq_net::group::Producer> = None;
 			for index in 0..frames.max(1) {
 				let micros = (pts_ms + index * INTERVAL.as_millis() as u64 / 10) * 1_000;
@@ -4508,7 +4508,7 @@ mod tests {
 
 		/// Write the group at `pts_ms` with a single keyframe declaring a `width`x`height`
 		/// picture in band.
-		fn sized(&mut self, pts_ms: u64, size: (u16, u16)) {
+		pub(super) fn sized(&mut self, pts_ms: u64, size: (u16, u16)) {
 			self.sized_until(pts_ms, size, None);
 		}
 
@@ -4566,7 +4566,7 @@ mod tests {
 
 	/// Renditions over hand-published media groups, reconciled the way `WatchCatalog` does, on a
 	/// two-second join interval.
-	struct Groups {
+	pub(super) struct Groups {
 		broadcast: moq_net::broadcast::Producer,
 		catalog: moq_mux::catalog::hang::Catalog,
 		renditions: renditions::Producer,
@@ -4579,7 +4579,7 @@ mod tests {
 		}
 
 		/// `video` and `audio` renditions, each with its own media track.
-		fn with(video: &[&str], audio: &[&str]) -> Self {
+		pub(super) fn with(video: &[&str], audio: &[&str]) -> Self {
 			Self::joined(video, audio, INTERVAL)
 		}
 
@@ -4632,13 +4632,13 @@ mod tests {
 		}
 
 		/// Publish `track`'s media, written group by group.
-		fn publish(&self, track: &str) -> Gops {
+		pub(super) fn publish(&self, track: &str) -> Gops {
 			Gops {
 				track: self.broadcast.create_track(track, timed()).unwrap(),
 			}
 		}
 
-		fn rendition(&self, name: &str) -> Arc<Rendition> {
+		pub(super) fn rendition(&self, name: &str) -> Arc<Rendition> {
 			self.renditions
 				.get(Kind::Video, name)
 				.or_else(|| self.renditions.get(Kind::Audio, name))
@@ -5667,7 +5667,7 @@ mod tests {
 	}
 
 	/// Reconfigure `video0` to `width`.
-	fn resize(test: &mut Groups, width: u32) {
+	pub(super) fn resize(test: &mut Groups, width: u32) {
 		test.catalog.video.renditions.get_mut("video0").unwrap().coded_width = Some(width);
 		test.sync();
 	}

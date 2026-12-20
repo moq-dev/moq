@@ -15,7 +15,7 @@ use std::time::Duration;
 use klaw::{Disabled, Explore, Machine};
 use moq_net::Timestamp;
 
-use super::{Grid, Slot};
+use super::{Grid, Groups, Slot};
 
 /// The segment length, whose slack past each line is 125 ms.
 const LENGTH: u64 = 2_000;
@@ -618,4 +618,179 @@ fn a_missing_gap_is_caught() {
 		.collect();
 	assert_eq!(numbered(&missing), Err("EdgeAgreement"));
 	assert_eq!(agree(&index(&full), &index(&missing)), Err("EdgeAgreement"));
+}
+
+/// Every prefix starts with a key on the line. Vary the frames inside the slack,
+/// at the part step, on either side of the next line and into the next segment.
+const TIMES: [u64; 8] = [0, 60, 500, 1_100, 1_700, 2_000, 2_060, 2_600];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sample {
+	Key,
+	Delta,
+	Skip,
+}
+
+struct Parts;
+
+#[derive(Clone, Copy, Default)]
+struct Coverage {
+	serving: usize,
+	partial: bool,
+	multiple: bool,
+}
+
+impl klaw::History for Parts {
+	type Event = Sample;
+	type Observation = Result<Coverage, &'static str>;
+
+	fn events(&self, history: &[Sample], _: &Self::Observation, out: &mut Vec<Sample>) {
+		out.push(Sample::Key);
+		if !history.is_empty() {
+			out.extend([Sample::Delta, Sample::Skip]);
+		}
+	}
+
+	fn replay(&self, history: &[Sample]) -> Result<Self::Observation, Disabled> {
+		Ok(open_parts(history))
+	}
+
+	fn invariant(&self, result: &Self::Observation) -> Result<(), &'static str> {
+		result.map(|_| ())
+	}
+}
+
+fn open_parts(history: &[Sample]) -> Result<Coverage, &'static str> {
+	use crate::export::tests::{video_config, vp8_frame};
+	use moq_mux::container::fmp4::Muxer;
+
+	let length = Duration::from_millis(LENGTH);
+	let mut keys = Vec::new();
+	let mut frames = Vec::new();
+	let mut edges = Vec::new();
+	let mut listed = Vec::new();
+	for (&sample, at) in history.iter().zip(TIMES) {
+		if sample == Sample::Skip {
+			continue;
+		}
+		let key = sample == Sample::Key;
+		if key {
+			keys.push(at);
+			edges.push(Grid::new(length, MAX_GAPS));
+		}
+		frames.push((*keys.last().unwrap(), vp8_frame(at * 1_000, key)));
+		for (i, grid) in edges.iter_mut().enumerate() {
+			let slots = if key {
+				grid.group(at, ms(at), ms(at))
+			} else {
+				grid.reach(ms(at))
+			};
+			if i == 0 {
+				listed.extend(slots);
+			}
+		}
+	}
+
+	let mut coverage = Coverage::default();
+	let Some(warm) = edges.first() else { return Ok(coverage) };
+	// Finish the earliest join independently of opened(). A pending key may
+	// land in this segment or the next one, but cannot change a placed group.
+	let placed = keys.len() - usize::from(warm.pending());
+	let reach = frames.last().unwrap().1.timestamp;
+	let open: Vec<_> = edges
+		.iter()
+		.map(|edge| edge.opened().map(|(n, groups, whole)| (n, groups.clone(), whole)))
+		.collect();
+	listed.extend(edges[0].finish(Some(reach), None));
+	let last = keys[placed - 1];
+	let Some(Slot::Media { segment, groups, .. }) = listed
+		.iter()
+		.find(|slot| matches!(slot, Slot::Media { groups, .. } if groups.starts().any(|start| start == last)))
+	else {
+		return Err("PlacedGroupMissing");
+	};
+
+	let muxer = Muxer::video(&video_config()).unwrap();
+	let cut = |segment, groups: &Groups, step| {
+		let mut parts = muxer.parts(segment, step).unwrap();
+		let mut bytes = Vec::new();
+		for (start, frame) in &frames {
+			if groups.starts().any(|key| key == *start) {
+				bytes.extend(parts.push(frame.clone()).unwrap().into_iter().map(|part| part.bytes));
+			}
+		}
+		bytes
+	};
+	// A two-second segment cuts every 500 ms. Only parts closed by a following
+	// frame are observable before listing, even when another group is pending.
+	let expected = cut(*segment, &groups.through(last), Duration::from_millis(500));
+	for (join, opened) in keys.into_iter().zip(open) {
+		if join > last {
+			if opened.is_some() {
+				return Err("PendingServed");
+			}
+			continue;
+		}
+		let (number, held, whole) = opened.ok_or("MissingOpen")?;
+		check_open(join, last, (*segment, groups), (number, &held, whole))?;
+		if whole {
+			let bytes = cut(number, &held, super::part_step(length));
+			if bytes != expected {
+				return Err("OpenPartBytes");
+			}
+			coverage.serving += usize::from(!bytes.is_empty());
+			coverage.multiple |= bytes.len() > 1 && held.len() > 1;
+		} else {
+			coverage.partial |= held.first() != groups.first();
+		}
+	}
+	Ok(coverage)
+}
+
+fn check_open(
+	join: u64,
+	last: u64,
+	(segment, groups): (u64, &Groups),
+	(number, held, whole): (u64, &Groups, bool),
+) -> Result<(), &'static str> {
+	let starts = groups.starts().filter(|start| (join..=last).contains(start));
+	if number != segment || !held.starts().eq(starts) {
+		return Err("OpenGroups");
+	}
+	// Only the first slot after joining may have missed an earlier group.
+	if whole != (held.first() != Some(join) || join <= number * LENGTH) {
+		return Err("OpenWhole");
+	}
+	Ok(())
+}
+
+#[test]
+fn a_missing_open_group_or_false_whole_is_caught() {
+	let mut warm = Grid::new(Duration::from_millis(LENGTH), MAX_GAPS);
+	let mut late = Grid::new(Duration::from_millis(LENGTH), MAX_GAPS);
+	warm.group(0, ms(0), ms(0));
+	warm.group(60, ms(60), ms(60));
+	late.group(60, ms(60), ms(60));
+	let (segment, groups, _) = warm.opened().unwrap();
+	let (number, held, whole) = late.opened().unwrap();
+	let listed = (segment, groups);
+	check_open(60, 60, listed, (number, held, whole)).unwrap();
+	assert_eq!(check_open(60, 60, listed, (number, held, true)), Err("OpenWhole"));
+	assert_eq!(check_open(0, 60, listed, (number, held, true)), Err("OpenGroups"));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "exhaustive open-part search")]
+fn edges_agree_on_open_parts() {
+	klaw::history(Parts, TIMES.len())
+		.cover(
+			"two serving edges and a late join missing groups",
+			|_, result| matches!(result, Ok(c) if c.serving >= 2 && c.partial),
+		)
+		.cover(
+			"multiple parts across groups",
+			|_, result| matches!(result, Ok(c) if c.multiple),
+		)
+		.check()
+		.unwrap();
 }

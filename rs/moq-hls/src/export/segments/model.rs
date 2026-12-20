@@ -10,16 +10,16 @@
 //! next, so a cursor that stalls on an available row or ends before a listed one breaks the rule
 //! too.
 //!
-//! The numbering holds only between bursts: the export pushes a burst's rows one at a time, so a
-//! render racing one can list a jump (<https://github.com/moq-dev/moq/issues/12386>).
+//! A separate history search reads real parts across group placement, listing, and resize.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use klaw::{Disabled, Explore, Machine};
 
-use super::{Cursor, MAX_SEGMENTS, Next, Phase, Producer, Row, State};
+use super::{At, Cursor, Cutting, Id, MAX_SEGMENTS, Next, Opened, Phase, Producer, Row, State};
 use crate::export::grid::Groups;
 
 /// Every segment lasts two seconds.
@@ -618,4 +618,231 @@ fn the_search_reaches_each_case() {
 		let first = w.state.produced - w.state.rows.len() as u64;
 		w.state.rows.front().is_some_and(|row| row.segment > first)
 	});
+}
+
+/// One reader may read before or after the grid places more groups. The catalog can
+/// retire the rendition at either boundary, leaving the cut's last part to a new URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+	Read,
+	Grow,
+	List,
+	Resize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+	Open,
+	Listed(usize),
+	Cut(usize),
+}
+
+struct Parts;
+
+impl klaw::History for Parts {
+	type Event = Action;
+	type Observation = Result<Outcome, &'static str>;
+
+	fn events(&self, history: &[Action], _: &Self::Observation, out: &mut Vec<Action>) {
+		if matches!(history.last(), Some(Action::List | Action::Resize)) {
+			return;
+		}
+		let grown = history.contains(&Action::Grow);
+		if !grown {
+			out.push(Action::Grow);
+		}
+		// At 5 fps one part closes per three frames, once its successor arrives.
+		if history.iter().filter(|a| **a == Action::Read).count() < 1 + usize::from(grown) {
+			out.push(Action::Read);
+		}
+		out.extend([Action::List, Action::Resize]);
+	}
+
+	fn replay(&self, history: &[Action]) -> Result<Self::Observation, Disabled> {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.start_paused(true)
+			.build()
+			.unwrap();
+		// Local media needs no timer. The first tick of paused time means every
+		// task stalled, e.g. a lost open update left the reader waiting forever.
+		Ok(runtime.block_on(async {
+			kio::clock::timeout(Duration::from_millis(1), parts(history))
+				.await
+				.unwrap_or(Err("Stalled"))
+		}))
+	}
+
+	fn invariant(&self, result: &Self::Observation) -> Result<(), &'static str> {
+		result.map(|_| ())
+	}
+
+	fn quiet(&self, result: &Self::Observation) -> Result<(), &'static str> {
+		match result {
+			Ok(Outcome::Listed(_) | Outcome::Cut(_)) => Ok(()),
+			_ => Err("Unfinished"),
+		}
+	}
+}
+
+/// Drain a reader under the opening tag. The final fragment of a cut can
+/// only be read with the new tag, even by a reader started before the cut.
+async fn drain(
+	mut reader: super::Parts,
+	cut: bool,
+	mut seen: Vec<bytes::Bytes>,
+) -> Result<Vec<bytes::Bytes>, &'static str> {
+	loop {
+		match kio::wait(|w| reader.poll_cut(w)).await.unwrap() {
+			Cutting::Part(part) => seen.push(part.bytes),
+			Cutting::Whole(_) if !cut => return Ok(seen),
+			Cutting::Unavailable if cut => return Ok(seen),
+			_ => return Err("ReaderEnd"),
+		}
+	}
+}
+
+fn identity(state: &State, id: &Id, serves: bool) -> Result<(), &'static str> {
+	if state.serves_open(&id.tag, id.at) != serves
+		|| state.serves_open("other", id.at)
+		|| state.serves_open(&id.tag, At::Sequence(2))
+		|| state.serves_open(&id.tag, At::Pts(0))
+	{
+		return Err("OpenIdentity");
+	}
+	Ok(())
+}
+
+#[test]
+fn a_cut_that_loses_its_original_tag_is_caught() {
+	let live = Producer::new(0);
+	let mut listed = row(0, true);
+	let id = Id {
+		generation: None,
+		tag: listed.tag.to_string(),
+		at: At::Sequence(0),
+	};
+	live.set_open(Some(super::Open {
+		tag: listed.tag.clone(),
+		segment: listed.segment,
+		groups: listed.groups.clone(),
+	}));
+	identity(&live.state.read(), &id, true).unwrap();
+	listed.tag = super::cut(&id.tag, listed.groups.last(), listed.end).into();
+	listed.original = Some(Arc::from("wrong"));
+	live.push(listed, LENGTH);
+	live.set_open(None);
+	assert_eq!(identity(&live.state.read(), &id, true), Err("OpenIdentity"));
+}
+
+async fn parts(history: &[Action]) -> Result<Outcome, &'static str> {
+	use crate::export::tests::{Groups, resize};
+
+	let mut test = Groups::with(&["video0"], &[]);
+	let mut media = test.publish("video0");
+	let old = test.rendition("video0");
+	let window = old.segments().state;
+	let id = Id {
+		generation: None,
+		tag: old.tag().to_owned(),
+		at: At::Sequence(0),
+	};
+	media.group(0, 4);
+	let placed = |count| {
+		window.wait(move |state| match &state.open {
+			Some(open) if open.groups.len() >= count => Poll::Ready(()),
+			_ => Poll::Pending,
+		})
+	};
+	placed(1).await.unwrap();
+	identity(&window.read(), &id, true)?;
+	let mut reader = old.parts(&id).unwrap().ok_or("OpenNotServed")?;
+	let mut early = Vec::new();
+	let mut end = 800;
+	for action in history {
+		match action {
+			Action::Read => early.push(reader.next().await.unwrap().ok_or("EarlyEnd")?.bytes),
+			Action::Grow => {
+				media.group(800, 4);
+				// The next key places the off-grid group at 800 ms.
+				media.group(1_600, 1);
+				placed(2).await.unwrap();
+				identity(&window.read(), &id, true)?;
+				end = 1_800;
+			}
+			Action::List => media.group(2_000, 1),
+			Action::Resize => {
+				resize(&mut test, 640);
+				media.sized(end, (640, 240));
+				media.sized(2_000, (640, 240));
+			}
+		}
+	}
+	let cut = match history.last() {
+		Some(Action::Resize) => true,
+		Some(Action::List) => false,
+		_ => return Ok(Outcome::Open),
+	};
+	let row = window
+		.wait(|state| match state.rows.front() {
+			Some(row) => Poll::Ready(row.clone()),
+			None => Poll::Pending,
+		})
+		.await
+		.unwrap();
+	{
+		let state = window.read();
+		identity(&state, &id, cut)?;
+		let last = if history.contains(&Action::Grow) { 1_600 } else { 0 };
+		let expected = if cut {
+			super::cut(&id.tag, Some(last), Duration::from_millis(end))
+		} else {
+			id.tag.clone()
+		};
+		if *row.tag != expected || row.original.as_deref() != cut.then_some(id.tag.as_str()) {
+			return Err("ListedIdentity");
+		}
+		match state.opened(&id.tag, 0) {
+			Some(Opened::Cut(found)) if cut && found == row => (),
+			Some(Opened::Listed(found)) if !cut && found == row => (),
+			_ => return Err("OpenedUnderOriginalTag"),
+		}
+	}
+	// Drop each shared fetch before the next request so the successor has to
+	// resolve the URL and mux the bytes afresh.
+	let count = early.len();
+	let seen = drain(reader, cut, early).await?;
+	let current = test.rendition("video0");
+	let fresh = current.parts(&id).unwrap().ok_or("OriginalNotServed")?;
+	if drain(fresh, cut, Vec::new()).await? != seen {
+		return Err("PartBytes");
+	}
+	if cut && current.start_segment(&id).unwrap().is_some() {
+		return Err("CutServedWhole");
+	}
+	let listed = Id {
+		tag: row.tag.to_string(),
+		..id
+	};
+	let whole = current.segment(&listed).await.unwrap().ok_or("ListedNotServed")?;
+	let prefix = seen.concat();
+	if !whole.starts_with(&prefix) || (whole.len() > prefix.len()) != cut {
+		return Err("ListedBytes");
+	}
+	Ok(if cut {
+		Outcome::Cut(count)
+	} else {
+		Outcome::Listed(count)
+	})
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "exhaustive rendition search")]
+fn parts_keep_their_identity() {
+	// Grow, two reads, and a listing or resize in every possible order.
+	klaw::history(Parts, 4)
+		.cover("listed after two parts", |_, result| *result == Ok(Outcome::Listed(2)))
+		.cover("cut after two parts", |_, result| *result == Ok(Outcome::Cut(2)))
+		.check()
+		.unwrap();
 }
