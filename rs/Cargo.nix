@@ -20703,6 +20703,11 @@ rec {
             ];
           }
           {
+            name = "kixel-net";
+            packageId = "kixel-net";
+            usesDefaultFeatures = false;
+          }
+          {
             name = "kuic";
             packageId = "kuic";
             usesDefaultFeatures = false;

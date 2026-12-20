@@ -4682,6 +4682,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kio",
+ "kixel-net",
  "klaw",
  "kongest",
  "kuic",

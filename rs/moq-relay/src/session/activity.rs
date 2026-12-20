@@ -9,6 +9,7 @@ use super::Phase;
 use std::sync::{Arc, PoisonError, Weak};
 use std::task::Poll;
 
+use kixel_net::route::prefix;
 use moq_net::{NodeId, Path, Session, origin};
 
 /// An established connection, unique within this process even across relays and reconnects.
@@ -124,21 +125,45 @@ impl Handle {
 
 	/// Read current state and acknowledge preceding changes. Never requests media or samples.
 	pub fn snapshot(&mut self) -> Snapshot {
+		self.snapshot_prefix(&Path::empty())
+	}
+
+	/// Read connections whose admission roots and routes whose advertised prefixes
+	/// are at, above or below this absolute prefix. Grants and subscriptions are
+	/// returned whole, including activity outside the prefix. Only matching routes
+	/// appear in [`Snapshot::publications`].
+	///
+	/// Like [`Self::snapshot`], acknowledges preceding changes across the entire relay.
+	pub fn snapshot_prefix(&mut self, prefix: &Path) -> Snapshot {
 		self.seen = *self.changes.read();
 		// Copy weak handles first. Reading grants and subscriptions takes each session's
 		// own locks and must not stall admission or disconnect on the registry lock.
 		let live: Vec<_> = {
 			let sessions = self.sessions.inner.lock().unwrap_or_else(PoisonError::into_inner);
-			sessions
-				.entries
-				.iter()
-				.filter_map(|(&key, entry)| {
-					let Phase::Established(live) = &entry.phase else {
-						return None;
-					};
-					Some((Id(key), entry.request.role, entry.started, live.clone()))
-				})
-				.collect()
+			let established = |key, entry: &super::Entry| {
+				let Phase::Established(live) = &entry.phase else {
+					return None;
+				};
+				Some((Id(key), entry.request.role, entry.started, live.clone()))
+			};
+			if prefix.is_empty() {
+				// For the full inventory avoid a second lookup per registration.
+				sessions
+					.entries
+					.iter()
+					.filter_map(|(&key, entry)| established(key, entry))
+					.collect()
+			} else {
+				// Grants are relative to the admission root. Even a mounted read is
+				// recorded under the absolute name the reader requested.
+				let roots = &sessions.roots;
+				prefix::heads(prefix)
+					.filter_map(|head| roots.get(head))
+					.chain(prefix::below(roots, prefix).map(|(_, keys)| keys))
+					.flatten()
+					.filter_map(|&key| established(key, &sessions.entries[&key]))
+					.collect()
+			}
 		};
 		let connections = live
 			.into_iter()
@@ -164,7 +189,12 @@ impl Handle {
 				})
 			})
 			.collect();
-		let routes = self.origin.inventory().into_iter().map(Route::new).collect();
+		let routes = self
+			.origin
+			.inventory_prefix(prefix)
+			.into_iter()
+			.map(Route::new)
+			.collect();
 		Snapshot { connections, routes }
 	}
 
@@ -235,19 +265,19 @@ impl Route {
 pub(super) struct Live {
 	session: Weak<Session>,
 	admission: Grant,
-	root: Path,
+	pub(super) root: Path,
 	link: Option<moq_auth::Link>,
 }
 
 impl super::Registration {
 	pub(crate) fn established(&self, session: &Arc<Session>, lease: &crate::auth::Lease) {
-		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		let sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
 		let Some(changes) = sessions.changes.clone() else {
 			return;
 		};
+		drop(sessions);
 		session.observe(self.key, changes.clone());
-		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
-		entry.phase = Phase::Established(Arc::new(Live {
+		let live = Arc::new(Live {
 			session: Arc::downgrade(session),
 			admission: Grant {
 				publish: lease.granted().publish.path.clone(),
@@ -255,7 +285,11 @@ impl super::Registration {
 			},
 			root: lease.granted().root.clone(),
 			link: lease.granted().link,
-		}));
+		});
+		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
+		sessions.roots.entry(live.root.clone()).or_default().insert(self.key);
+		let entry = sessions.entries.get_mut(&self.key).expect("registered until drop");
+		entry.phase = Phase::Established(live);
 		drop(sessions);
 		changes.notify();
 	}

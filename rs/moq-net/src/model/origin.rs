@@ -5309,12 +5309,22 @@ impl Inspection {
 
 	/// Copy the inventory in one traversal. Ranking needs a concrete request path.
 	pub fn inventory(&self) -> Vec<Provenance> {
+		self.inventory_prefix(&Path::empty())
+	}
+
+	/// Live advertisements filed at, above or below an absolute prefix, without ranking.
+	pub fn inventory_prefix(&self, prefix: &Path) -> Vec<Provenance> {
 		let shared = self.0.read();
 		let mut out = Vec::new();
 		if !shared.closed {
-			shared.routes.root.walk(&mut |node| {
+			let (above, subtree) = shared.routes.split(prefix);
+			let mut collect = |node: &RouteNode| {
 				out.extend(node.entries.iter().filter(|entry| entry.live()).map(Provenance::from));
-			});
+			};
+			above.into_iter().for_each(&mut collect);
+			if let Some(node) = subtree {
+				node.walk(&mut collect);
+			}
 		}
 		out
 	}

@@ -8,7 +8,7 @@
 pub mod activity;
 
 use kio::clock::Wall;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,6 +34,7 @@ pub struct Registry {
 struct Sessions {
 	/// Boxed: the table keeps spare buckets, which then cost a pointer, not an entry.
 	entries: HashMap<u64, Box<Entry>>,
+	roots: BTreeMap<moq_net::Path, BTreeSet<u64>>,
 	changes: Option<moq_net::stats::Changes>,
 }
 
@@ -85,6 +86,18 @@ pub struct Registration {
 	seen: AtomicU64,
 }
 
+impl Sessions {
+	fn unindex(&mut self, key: u64, phase: Phase) -> Option<moq_net::stats::Changes> {
+		let Phase::Established(live) = phase else { return None };
+		let keys = self.roots.get_mut(&live.root)?;
+		keys.remove(&key);
+		if keys.is_empty() {
+			self.roots.remove(&live.root);
+		}
+		self.changes.clone()
+	}
+}
+
 impl Registration {
 	pub(crate) fn closed(&self) {
 		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -93,9 +106,8 @@ impl Registration {
 			return;
 		}
 		let previous = std::mem::replace(&mut entry.phase, Phase::Closed(kio::clock::wall()));
-		if matches!(previous, Phase::Established(_))
-			&& let Some(changes) = &sessions.changes
-		{
+		if let Some(changes) = sessions.unindex(self.key, previous) {
+			drop(sessions);
 			changes.notify();
 		}
 	}
@@ -112,9 +124,9 @@ impl Drop for Registration {
 	fn drop(&mut self) {
 		let mut sessions = self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(entry) = sessions.entries.remove(&self.key)
-			&& matches!(entry.phase, Phase::Established(_))
-			&& let Some(changes) = &sessions.changes
+			&& let Some(changes) = sessions.unindex(self.key, entry.phase)
 		{
+			drop(sessions);
 			changes.notify();
 		}
 	}

@@ -202,6 +202,9 @@ async fn scenario(metered: bool) {
 	assert!(sample.bytes_sent.unwrap() > 0);
 	assert!(handle.stats(x.id).await.unwrap().at > sample.at);
 
+	let scoped = handle.snapshot_prefix(&path);
+	assert!(reading(&scoped, y.id, "room/two"));
+	assert_eq!(scoped.routes, std::slice::from_ref(original));
 	let (swapped_x, swapped_y) = tokio::join!(x.listen("two"), y.listen("one"));
 	drop((one, two));
 	until(&mut handle, |s| {
@@ -220,6 +223,12 @@ async fn scenario(metered: bool) {
 	})
 	.await;
 
+	let scoped = handle.snapshot_prefix(&path);
+	let narrowed = scoped.connections.iter().find(|row| row.id == x.id).unwrap();
+	assert!(!narrowed.grant.subscribe.matches("one"));
+	assert!(narrowed.grant.subscribe.matches("two"));
+	assert!(reading(&scoped, x.id, "room/two"));
+
 	let (standby, _spare) = b.publish("one", 100);
 	until(&mut handle, |s| s.publications(b.id).count() == 2).await;
 	let candidates = handle.routes(&path);
@@ -237,6 +246,7 @@ async fn scenario(metered: bool) {
 	})
 	.await;
 	assert_eq!(replaced.connections.len(), 4);
+	assert_eq!(handle.snapshot_prefix(&path).routes, std::slice::from_ref(spare));
 	assert_eq!(handle.routes(&path).selected.as_ref(), Some(spare));
 
 	let peer = Client::connect(
@@ -265,6 +275,13 @@ async fn scenario(metered: bool) {
 	x.connection.close().await.unwrap();
 	until(&mut handle, |s| s.connections.iter().all(|c| c.id != x.id)).await;
 	assert!(pending.await.is_none());
+	assert!(
+		handle
+			.snapshot_prefix(&path)
+			.connections
+			.iter()
+			.all(|row| row.id != x.id)
+	);
 	assert!(handle.stats(x.id).await.is_none());
 	let new = Client::connect(&url, &mut admissions, &mut handle, Role::Subscriber, None).await;
 	assert_ne!(x.id, new.id);

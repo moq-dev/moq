@@ -185,8 +185,9 @@ case "$1" in
     # The larger reconnect-burst fleets, timed alone: a 10,000-client call takes half a minute
     # and 4 GiB, which a paired run's samples cannot fit in the hour.
     rust-relay-burst)
-        RECONNECT_BURST_CLIENTS=1000,10000 swole relay-burst -p moq-relay --features test-support \
-            --bench relay_reconnect_burst
+        # The 100k activity fixture exceeds the hosted runner's 16 GiB. Keep it in the local sweep.
+        ACTIVITY_PUBLISHERS=10000 RECONNECT_BURST_CLIENTS=1000,10000 swole relay-burst -p moq-relay --features test-support \
+            --bench relay_reconnect_burst --bench activity
         ;;
     # Relays on simulated QUIC, every call a whole seeded run of seconds, so it takes its own
     # hour and times its head alone: a paired run outgrows it.

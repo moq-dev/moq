@@ -53,6 +53,7 @@ hyper = { workspace = true }
 # `server-auto` reclaims the socket from under the auto builder `axum_server` serves with.
 hyper-util = { workspace = true, features = ["server-auto"] }
 kio = { workspace = true, features = ["runtime", "serde"] }
+kixel-net = { workspace = true }
 # The flow-control limits both QUIC runtimes take, for widening a peer's connection.
 kuic = { workspace = true }
 moq-auth = { workspace = true, features = ["async", "client"] }
@@ -138,6 +139,10 @@ socket2 = { workspace = true, features = ["all"] }
 # path rather than the trigger behind it.
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }
+
+[[bench]]
+name = "activity"
+harness = false
 
 [[bench]]
 name = "http_idle"
