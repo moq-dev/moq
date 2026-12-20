@@ -68,6 +68,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_keep_ghost))]
+macro_rules! proof {
+	($($proof:tt)*) => {};
+}
+
 use super::origin::Link;
 use super::track::{self, Position, TrackState};
 use super::{expiry, flate, group};
@@ -110,6 +118,38 @@ const SPARE_ENCODERS: usize = 8;
 /// that encoding, a tenth of `u64::MAX`. A byte-weighted mean would overflow u64
 /// even at whole-second ticks, which is why the mean is count-weighted.
 const TICK_MS: u64 = 100;
+
+/// The arithmetic behind eviction debt, kept separate from atomics for verification.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	requires
+		target > 0,
+	ensures
+		r as int == (written as int) * (used as int) / (target as int),
+))]
+fn debt_product(written: u64, used: u64, target: u64) -> u128 {
+	proof! {
+		assert((written as u128) * (used as u128) <= u64::MAX as u128 * u64::MAX as u128) by (nonlinear_arith);
+	}
+	(written as u128) * (used as u128) / (target as u128)
+}
+
+/// Convert the debt quotient to the counter's bounded representation.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	requires
+		target > 0,
+	ensures
+		r == if (written as int) * (used as int) / (target as int) > u64::MAX as int {
+			u64::MAX
+	} else {
+		((written as int) * (used as int) / (target as int)) as u64
+	},
+))]
+fn accrue_amount(written: u64, used: u64, target: u64) -> u64 {
+	let debt = debt_product(written, used, target);
+	if debt > u64::MAX as u128 { u64::MAX } else { debt as u64 }
+}
 
 /// Default idle window for standalone origins and relays.
 pub const DEFAULT_EXPIRY: Duration = Duration::from_secs(30);
@@ -918,8 +958,7 @@ impl Pool {
 		if used <= target {
 			return None;
 		}
-		let debt = written as u128 * used as u128 / target.max(1) as u128;
-		Some(u64::try_from(debt).unwrap_or(u64::MAX))
+		Some(accrue_amount(written, used, target.max(1)))
 	}
 }
 

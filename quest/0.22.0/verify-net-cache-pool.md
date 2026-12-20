@@ -8,6 +8,8 @@ Non-goals: duplicating `moq-relay`'s cache-budget wrapper proof (covered by rela
 
 ## Plan
 
+Done so far: the bounded Verus slice for `Pool::accrue` multiplication, division, and saturation is complete. The remaining charge-conservation, the `used <= target` guard, the `reclaimable()` cap, carried-debt, access-mean, and production-backed KLA lifecycle work stays open for a follow-up iteration on this quest.
+
 Decided 2026-12-15 (maintainer, `/quest-plan` on core formal proofs):
 - ✅ Prove `moq-net`'s `cache.rs` using Verus for unbounded accounting/debt/mean-frontier arithmetic and `klaw` for write/evict/pin/floor/resize/expiry lifecycles, running as a standalone core verification quest in `0.22.0` (rejected: leaving `cache.rs` outside formal verification; blocking on `formal-invariants`' closing review).
 
