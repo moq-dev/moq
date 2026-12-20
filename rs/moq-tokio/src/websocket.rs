@@ -153,8 +153,7 @@ impl Options {
 pub struct SocketStats(qmux::SharedSocketStats);
 
 impl SocketStats {
-	/// Capture `stream`'s statistics, or `None` where this platform exposes none or the
-	/// read fails.
+	/// Capture `stream` for socket statistics and pacing, or `None` if duplication fails.
 	pub fn new(stream: &tokio::net::TcpStream) -> Option<Self> {
 		qmux::tcp::stats(stream).map(Self)
 	}
@@ -1017,7 +1016,7 @@ mod tests {
 		let (stream, stats, _) = listener.accept_socket().await;
 		assert!(stream.nodelay().unwrap());
 		// The handle the session bounds the kernel's unsent queue through.
-		assert_eq!(stats.is_some(), cfg!(any(target_os = "linux", target_os = "macos")));
+		assert!(stats.is_some());
 	}
 
 	#[tokio::test]

@@ -119,6 +119,12 @@ impl Incoming for moq_tokio::server::Request {
 	}
 
 	fn pacer(&self) -> Option<auth::Pacer> {
+		if let Some(qmux) = self.qmux_pacer() {
+			return Some(auth::Pacer::Gateway(auth::Limits {
+				publish: Some(qmux.receive),
+				subscribe: Some(qmux.send),
+			}));
+		}
 		let quic = moq_tokio::server::Request::quic_limits(self)?;
 		Some(auth::Pacer::new(move |caps| {
 			if let Err(err) = quic.set(caps.limits()) {
@@ -128,8 +134,8 @@ impl Incoming for moq_tokio::server::Request {
 	}
 
 	fn with_quic_limits(self, mut limits: kuic::Limits) -> anyhow::Result<Self> {
-		// QMux takes window and stream limits, but only the upgraded IO paces.
-		if matches!(self.transport(), moq_tokio::Transport::WebSocket) {
+		// QMux paces through the session handle, not kuic's rate fields.
+		if self.qmux_pacer().is_some() {
 			limits.receive_rate = None;
 			limits.send_rate = None;
 		}

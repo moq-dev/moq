@@ -28,6 +28,7 @@ pub(crate) struct Inner {
 	/// Updated by the driver, so stats never take the lock.
 	pub(crate) wire: net::Wire,
 	address: Address,
+	pacer: Option<crate::Pacer>,
 }
 
 /// The connection underneath a session, for its metrics
@@ -226,6 +227,7 @@ impl Session {
 			}),
 			wire,
 			address: transport.address(),
+			pacer: transport.pacer(),
 		});
 		let session = Self {
 			_guard: Arc::new(Guard(inner.clone())),
@@ -260,6 +262,11 @@ impl Session {
 		self.protocol.as_deref()
 	}
 
+	/// Live receive and send limits, if the transport exposes byte-level pacing.
+	pub fn pacer(&self) -> Option<crate::Pacer> {
+		self.inner.pacer.clone()
+	}
+
 	/// The wire format this session speaks.
 	pub fn version(&self) -> crate::Version {
 		self.inner.lock().conn.version()
@@ -268,7 +275,7 @@ impl Session {
 	/// Apply the windows, stream counts, and PING interval in `limits`, for example once
 	/// the session's peer is known. Unspecified limits keep their previous values.
 	///
-	/// Refuses, changing nothing, a rate cap (QMux never paces, so only
+	/// Use [Self::pacer] for rate caps. This refuses a rate cap (only
 	/// [`Rate::Unlimited`](kuic::Rate::Unlimited) is accepted), a receive window below
 	/// moq-net's [`MIN_RECEIVE_WINDOW`](net::MIN_RECEIVE_WINDOW), and limits a peer would refuse.
 	/// A window only grows at once: credit already granted cannot be taken back.

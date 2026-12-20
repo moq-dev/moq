@@ -1430,6 +1430,16 @@ impl std::fmt::Debug for QuicLimits {
 	}
 }
 
+/// Live rate limits on the QMux byte stream underlying a request.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct QmuxPacer {
+	/// Limit on incoming bytes, including framing.
+	pub receive: moq_net::bandwidth::Limit,
+	/// Limit on outgoing bytes, including framing.
+	pub send: moq_net::bandwidth::Limit,
+}
+
 /// An incoming MoQ session that can be accepted or rejected.
 ///
 /// The transport connection and the MoQ SETUP are already complete, so [`path`](Self::path),
@@ -1545,6 +1555,17 @@ impl Request {
 		}
 	}
 
+	/// A handle for live receive and send bitrate caps on QMux sessions.
+	pub fn qmux_pacer(&self) -> Option<QmuxPacer> {
+		match &self.under {
+			Under::Qmux(session) => session.pacer().map(|pacer| QmuxPacer {
+				receive: pacer.receive,
+				send: pacer.send,
+			}),
+			_ => None,
+		}
+	}
+
 	/// Set the QUIC limits [`Self::ok`] applies before answering SETUP, replacing any set
 	/// before.
 	///
@@ -1552,7 +1573,7 @@ impl Request {
 	/// `ok` applies the other limits first, then has moq-net open `receive_window`, or
 	/// `[quic] receive_window` when it is unset, so a `receive_rate` set here paces the opened
 	/// window. A qmux session starts at the `[quic]` windows and takes the windows and stream
-	/// count set here; it never paces, so `ok` refuses a rate cap on one.
+	/// count set here; use [Self::qmux_pacer] for its rates.
 	pub fn with_quic_limits(mut self, limits: kuic::Limits) -> Result<Self, kuic::LimitsError> {
 		limits.validate()?;
 		self.quic_limits = limits;

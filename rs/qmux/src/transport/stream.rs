@@ -38,8 +38,7 @@ const WRITE_BUFFER: usize = 64 * 1024;
 /// # }
 /// ```
 pub struct Stream<T> {
-	io: T,
-	socket_stats: Option<crate::SharedSocketStats>,
+	io: Box<crate::pacing::Paced<T>>,
 	framing: Framing,
 
 	/// Bytes read but not yet handed out; records are split off its front.
@@ -79,8 +78,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream<T> {
 	/// Wrap a byte stream; session establishment binds its framing and starts I/O.
 	pub fn new(io: T) -> Self {
 		Self {
-			io,
-			socket_stats: None,
+			io: crate::pacing::Paced::new(io),
 			framing: Framing::new(&Config::default()),
 			read: BytesMut::new(),
 			need: 0,
@@ -96,7 +94,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Stream<T> {
 	/// `Stream` is generic over the byte stream, so it can't discover the socket on its own;
 	/// the builder that knows the concrete type attaches it. See [`tcp::stats`](crate::tcp::stats).
 	pub fn with_socket_stats(mut self, stats: crate::SharedSocketStats) -> Self {
-		self.socket_stats = Some(stats);
+		self.io.socket = Some(stats);
 		self
 	}
 
@@ -226,8 +224,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Transport for Stream<T> {
 		Poll::Ready(Ok(()))
 	}
 
+	fn pacer(&self) -> Option<crate::Pacer> {
+		Some(self.io.pacer())
+	}
+
 	fn socket_stats(&self) -> Option<crate::SharedSocketStats> {
-		self.socket_stats.clone()
+		self.io.socket.clone()
 	}
 }
 

@@ -48,6 +48,11 @@ pub trait SocketStats: Send + Sync + 'static {
 		None
 	}
 
+	/// Size the TCP send buffer to one burst in bytes, or restore the uncapped size.
+	fn limit_send_buffer(&self, _burst: Option<usize>) -> std::io::Result<()> {
+		Ok(())
+	}
+
 	/// Shut the connection down, since the session's driver ended and this handle may hold
 	/// its socket open. Statistics stay readable afterward.
 	fn shutdown(&self) {}
@@ -105,6 +110,73 @@ impl RateFilter {
 	}
 }
 
+/// Both the congestion window and the pacing burst can control SO_SNDBUF on macOS.
+#[derive(Debug, Default)]
+struct SendBuffer {
+	restore: Option<usize>,
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	window: Option<u32>,
+}
+
+impl SendBuffer {
+	fn limit(&mut self, socket: socket2::SockRef<'_>, burst: Option<usize>) -> std::io::Result<()> {
+		let Some(bytes) = burst else {
+			if let Some(size) = self.restore {
+				socket.set_send_buffer_size(size)?;
+				self.restore = None;
+			}
+			return Ok(());
+		};
+		// Linux doubles the requested size and permanently disables autotuning.
+		// On lift, request the kernel maximum instead of the small initial buffer.
+		let max = i32::MAX as usize;
+		let (size, restore) = if cfg!(target_os = "linux") {
+			(bytes.div_ceil(2), max)
+		} else {
+			(
+				bytes,
+				match self.restore {
+					Some(size) => size,
+					None => socket.send_buffer_size()?,
+				},
+			)
+		};
+		socket.set_send_buffer_size(size.clamp(1, max))?;
+		self.restore = Some(restore);
+		Ok(())
+	}
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct TcpStats {
+	socket: socket2::Socket,
+	buffer: std::sync::Mutex<SendBuffer>,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl TcpStats {
+	pub(crate) fn new(socket: &tokio::net::TcpStream) -> std::io::Result<Self> {
+		Ok(Self {
+			socket: socket2::SockRef::from(socket).try_clone()?,
+			buffer: Default::default(),
+		})
+	}
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl SocketStats for TcpStats {
+	fn limit_send_buffer(&self, burst: Option<usize>) -> std::io::Result<()> {
+		self.buffer
+			.lock()
+			.unwrap()
+			.limit(socket2::SockRef::from(&self.socket), burst)
+	}
+
+	fn shutdown(&self) {
+		let _ = self.socket.shutdown(std::net::Shutdown::Both);
+	}
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use unix::TcpStats;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -115,7 +187,6 @@ mod unix {
 	use super::*;
 	use std::io;
 	use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-	use std::sync::atomic::{AtomicU32, Ordering};
 
 	/// Kernel TCP statistics for a socket, via `TCP_INFO` (Linux) or
 	/// `TCP_CONNECTION_INFO` (macOS).
@@ -133,10 +204,7 @@ mod unix {
 		/// Delivery-rate samples, filtered so app-limited ones cannot lower the estimate.
 		#[cfg(target_os = "linux")]
 		rate: std::sync::Mutex<RateFilter>,
-		/// The congestion window the unsent bound was last set from, so an unchanged window
-		/// costs no `setsockopt`.
-		/// Zero until the first, since a live socket's window never is.
-		window: AtomicU32,
+		buffer: std::sync::Mutex<SendBuffer>,
 	}
 
 	impl TcpStats {
@@ -146,7 +214,7 @@ mod unix {
 				fd: socket.as_fd().try_clone_to_owned()?,
 				#[cfg(target_os = "linux")]
 				rate: Default::default(),
-				window: AtomicU32::new(0),
+				buffer: Default::default(),
 			})
 		}
 
@@ -377,6 +445,13 @@ mod unix {
 	}
 
 	impl SocketStats for TcpStats {
+		fn limit_send_buffer(&self, burst: Option<usize>) -> io::Result<()> {
+			self.buffer
+				.lock()
+				.unwrap()
+				.limit(socket2::SockRef::from(&self.fd), burst)
+		}
+
 		fn rtt(&self) -> Option<Duration> {
 			let (info, len) = sys::tcp_info(self.borrow())?;
 
@@ -445,10 +520,18 @@ mod unix {
 			// A changed mark wakes a parked writer once the unsent bytes are under half of it
 			// (Linux's `tcp_stream_memory_free` with `wake`), so a raise frees it at or before
 			// the next ACK that would have.
-			if self.window.load(Ordering::Relaxed) != window {
+			let mut buffer = self.buffer.lock().unwrap();
+			if buffer.window != Some(window) {
+				// macOS uses SO_SNDBUF for both. Save the latest window for when the cap lifts.
+				#[cfg(target_os = "macos")]
+				if buffer.restore.is_some() {
+					buffer.restore = Some(sys::unsent_bound(u64::from(window)).min(i32::MAX as u64) as usize);
+					buffer.window = Some(window);
+					return Some(window as usize);
+				}
 				// Only a socket already torn down refuses it, and its session is ending anyway.
 				set_unsent_bound(self.borrow(), window).ok()?;
-				self.window.store(window, Ordering::Relaxed);
+				buffer.window = Some(window);
 			}
 			usize::try_from(window).ok()
 		}

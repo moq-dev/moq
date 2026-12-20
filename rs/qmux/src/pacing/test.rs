@@ -1,24 +1,21 @@
 use super::*;
-use crate::auth::{Auth, Caps};
-use futures::FutureExt;
-use moq_auth::{Grant, Prefix, Rate, Transport, lease};
+use moq_net::bandwidth::Rate;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
-fn caps(bps: u64) -> Caps {
-	let rate = Some(Rate::from_bps(bps).unwrap());
-	Caps {
-		publish: rate,
-		subscribe: rate,
-	}
+fn cap(bps: u64) -> Cap {
+	Cap::new(Rate::from_bps(bps))
 }
 
 #[tokio::test(start_paused = true)]
 async fn both_directions_spend_one_burst_then_earn_bytes_independently() {
 	let (io, mut peer) = tokio::io::duplex(4096);
-	let (mut relay, pacer) = Paced::new(io, None);
+	let mut relay = Paced::new(io);
+	let pacer = relay.pacer();
 	let data = [7; 1500];
 	peer.write_all(&data).await.unwrap();
-	pacer.pace(caps(8000));
+	pacer.receive.set(cap(8000));
+	pacer.send.set(cap(8000));
 	let start = clock::now();
 	let mut buf = [0; 1500];
 	assert_eq!(relay.read(&mut buf).await.unwrap(), 1000);
@@ -37,28 +34,19 @@ async fn both_directions_spend_one_burst_then_earn_bytes_independently() {
 #[tokio::test(start_paused = true)]
 async fn revalidation_changes_a_blocked_write_and_lifts_a_blocked_read() {
 	let (io, mut peer) = tokio::io::duplex(64);
-	let (mut relay, pacer) = Paced::new(io, None);
-	let (auth, mut admissions) = Auth::embedded("test");
-	let request = auth.request(Transport::WebSocket, "/room");
-	let mut grant = Grant::new(Prefix::all(), Prefix::all());
-	grant.publish.rate = caps(1).publish;
-	grant.subscribe.rate = caps(1).subscribe;
-	let (producer, consumer) = lease::Producer::new(grant.clone());
-	let (lease, ()) = tokio::join!(auth.admit_paced(request, Some(pacer)), async {
-		admissions.next().await.unwrap().grant(consumer);
-	});
-	let mut lease = lease.unwrap();
+	let mut relay = Paced::new(io);
+	let pacer = relay.pacer();
+	pacer.receive.set(cap(1));
+	pacer.send.set(cap(1));
 	peer.write_all(b"xy").await.unwrap();
 	assert_eq!(relay.read_u8().await.unwrap(), b'x');
 	relay.write_u8(1).await.unwrap();
 	let (mut read, mut write) = tokio::io::split(relay);
 	let mut next = Box::pin(async { tokio::join!(read.read_u8(), write.write_u8(2)) });
 	assert!(futures::poll!(&mut next).is_pending());
-	grant.publish.rate = None;
-	grant.subscribe.rate = caps(16).subscribe;
 	let start = clock::now();
-	producer.update(grant);
-	assert!(lease.ended().now_or_never().is_none());
+	pacer.receive.set(None);
+	pacer.send.set(cap(16));
 	let (received, sent) = next.await;
 	assert_eq!(received.unwrap(), b'y');
 	sent.unwrap();
@@ -71,8 +59,11 @@ async fn tcp_publisher_stalls_and_subscriber_receives_only_earned_bytes() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
 	let (io, _) = listener.accept().await.unwrap();
-	let (mut relay, pacer) = Paced::new(io, Some(|io| io));
-	pacer.pace(caps(800_000));
+	let mut relay = Paced::new(io);
+	relay.socket = crate::tcp::stats(&relay.io);
+	let pacer = relay.pacer();
+	pacer.receive.set(cap(800_000));
+	pacer.send.set(cap(800_000));
 	let (mut subscriber, mut publisher) = peer.split();
 	let (mut read, mut write) = tokio::io::split(&mut relay);
 	let data = vec![42; 110_000];
@@ -101,4 +92,48 @@ async fn tcp_publisher_stalls_and_subscriber_receives_only_earned_bytes() {
 	}
 	assert_eq!(published, data);
 	assert_eq!(received, data);
+}
+
+#[tokio::test]
+async fn send_buffer_follows_the_burst_until_lifted() {
+	clock::host_time();
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+	let (server, _) = listener.accept().await.unwrap();
+	let stats = crate::tcp::stats(&server).unwrap();
+	let buffer = socket2::SockRef::from(&server);
+	let initial = buffer.send_buffer_size().unwrap();
+	stats.limit_send_buffer(None).unwrap();
+	assert_eq!(buffer.send_buffer_size().unwrap(), initial);
+
+	let reference = socket2::SockRef::from(&client);
+	reference
+		.set_send_buffer_size(if cfg!(target_os = "linux") { 4096 } else { 8192 })
+		.unwrap();
+	stats.limit_send_buffer(Some(8192)).unwrap();
+	let _window = stats.limit_unsent();
+	assert_eq!(
+		buffer.send_buffer_size().unwrap(),
+		reference.send_buffer_size().unwrap()
+	);
+	stats.limit_send_buffer(None).unwrap();
+	#[cfg(target_os = "linux")]
+	{
+		reference.set_send_buffer_size(i32::MAX as usize).unwrap();
+		assert_eq!(
+			buffer.send_buffer_size().unwrap(),
+			reference.send_buffer_size().unwrap()
+		);
+	}
+	#[cfg(target_os = "macos")]
+	{
+		// Compare against the same kernel so its rounding applies on both sides.
+		reference.set_send_buffer_size(2 * _window.unwrap()).unwrap();
+		assert_eq!(
+			buffer.send_buffer_size().unwrap(),
+			reference.send_buffer_size().unwrap()
+		);
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	assert_eq!(buffer.send_buffer_size().unwrap(), initial);
 }

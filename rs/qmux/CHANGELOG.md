@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Session::pacer` exposes independent live send and receive limits on byte streams and WebSockets.
+
 ## [0.8.3](https://github.com/moq-dev/moq/compare/qmux-v0.8.2...qmux-v0.8.3) - 2026-12-13
 
 ### Other

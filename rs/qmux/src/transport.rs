@@ -55,6 +55,11 @@ pub trait Transport {
 	/// finishes, which only the peer bounds, so the driver bounds the wait.
 	fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>>;
 
+	/// Live limits when the transport can pace bytes before decoding records.
+	fn pacer(&self) -> Option<crate::Pacer> {
+		None
+	}
+
 	/// Statistics for the connection underneath, if it exposes any.
 	///
 	/// A transport that returns `None` leaves the session reporting only what it can measure
@@ -117,6 +122,10 @@ macro_rules! forward {
 
 			fn poll_close(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<(), $crate::Error>> {
 				self.0.poll_close(waiter)
+			}
+
+			fn pacer(&self) -> Option<$crate::Pacer> {
+				self.0.pacer()
 			}
 
 			fn socket_stats(&self) -> Option<$crate::SharedSocketStats> {

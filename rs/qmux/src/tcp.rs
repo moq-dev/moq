@@ -46,24 +46,16 @@ pub fn adopt(stream: &TcpStream) -> std::io::Result<Option<crate::SharedSocketSt
 }
 
 /// The kernel's view of a TCP socket, read through a duplicate of its descriptor so it
-/// outlives whatever takes the socket, such as TLS or an HTTP server's upgrade. `None` where
-/// the platform exposes none (only Linux and macOS do) or the descriptor can't be duplicated.
+/// outlives whatever takes the socket, such as TLS or an HTTP server's upgrade. `None` if
+/// duplication fails. Outside Linux and macOS this only supports send buffer tuning.
 ///
 /// The kernel already tracks the socket's RTT (and, on Linux, its delivery rate) from the TCP
 /// handshake, so a session handed this reports both at once rather than waiting on its own
 /// QX_PING round trip, and holds the kernel's unsent queue to about one congestion window.
 pub fn stats(stream: &TcpStream) -> Option<crate::SharedSocketStats> {
-	#[cfg(any(target_os = "linux", target_os = "macos"))]
-	{
-		crate::socket::TcpStats::new(stream)
-			.ok()
-			.map(|s| std::sync::Arc::new(s) as crate::SharedSocketStats)
-	}
-	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-	{
-		let _ = stream;
-		None
-	}
+	crate::socket::TcpStats::new(stream)
+		.ok()
+		.map(|stats| std::sync::Arc::new(stats) as crate::SharedSocketStats)
 }
 
 #[cfg(test)]

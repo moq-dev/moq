@@ -2380,6 +2380,7 @@ dependencies = [
  "moq-net",
  "rustls",
  "rustls-platform-verifier",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

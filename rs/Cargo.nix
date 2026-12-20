@@ -20816,10 +20816,6 @@ rec {
             ];
           }
           {
-            name = "socket2";
-            packageId = "socket2 0.6.7";
-          }
-          {
             name = "sysinfo";
             packageId = "sysinfo";
             usesDefaultFeatures = false;
@@ -42026,6 +42022,10 @@ rec {
           {
             name = "rustls-platform-verifier";
             packageId = "rustls-platform-verifier";
+          }
+          {
+            name = "socket2";
+            packageId = "socket2 0.6.7";
           }
           {
             name = "thiserror";
@@ -63444,6 +63444,12 @@ rec {
             ];
           }
           {
+            name = "socket2";
+            packageId = "socket2 0.6.7";
+            usesDefaultFeatures = false;
+            features = [ "all" ];
+          }
+          {
             name = "spki";
             packageId = "spki";
             usesDefaultFeatures = false;
@@ -64982,6 +64988,12 @@ rec {
               "union"
               "write"
             ];
+          }
+          {
+            name = "socket2";
+            packageId = "socket2 0.6.7";
+            usesDefaultFeatures = false;
+            features = [ "all" ];
           }
           {
             name = "spki";

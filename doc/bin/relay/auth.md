@@ -320,15 +320,14 @@ A role may cap its bitrate, in bits per second, by naming its prefixes as
 what the relay sends it. Each direction can burst by one second of its rate.
 Older relays refuse a capped role.
 
-QUIC and WebTransport count QUIC overhead and retransmissions. WebSocket counts bytes on
-the upgraded stream, including framing but excluding TLS and TCP overhead.
+QUIC and WebTransport count QUIC overhead and retransmissions. QMux over
+`tls://`, `tcp://`, `unix://` and WebSocket counts stream bytes including
+framing and excluding TLS and TCP overhead.
 Pacing starts at admission. Bytes already buffered during SETUP do not
-count toward the burst. TCP can queue more bytes before the publisher
-feels backpressure. On Linux, setting the send buffer disables autotuning.
+count toward the burst. Socket buffers can delay backpressure. On Linux, setting the send buffer disables autotuning.
 Lifting the cap requests the system maximum, so the kernel buffer limit
 can still constrain throughput on long paths.
-`tls://`, plaintext qmux over TCP, Unix sockets and HTTP `/fetch` and
-`/announced` refuse capped grants.
+Transports without pacing, including HTTP `/fetch` and `/announced`, refuse capped grants.
 
 When in-band tokens
 add grants to one session, each direction takes the highest cap among them, and

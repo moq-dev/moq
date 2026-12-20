@@ -36,6 +36,7 @@ mod alpn;
 mod config;
 mod driver;
 mod error;
+mod pacing;
 mod protocol;
 mod session;
 mod socket;
@@ -66,6 +67,7 @@ pub use error::Error;
 pub use error::WebSocketError;
 pub use kuic::connection::mux::Version;
 pub use kuic::{Limits, LimitsError};
+pub use pacing::Pacer;
 pub use session::{RecvStream, SendGroup, SendStream, Session};
 pub use socket::{SharedSocketStats, SocketBytes, SocketStats};
 

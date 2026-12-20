@@ -8,37 +8,40 @@ use std::{
 use kio::clock::{self, Instant};
 use moq_net::bandwidth::{Cap, Limit};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 
-use crate::auth::{Limits, Pacer};
+/// Live byte-stream limits shared with the session driver.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Pacer {
+	/// Limit on bytes arriving from the peer, including framing.
+	pub receive: Limit,
+	/// Limit on bytes sent to the peer, including framing.
+	pub send: Limit,
+}
 
-/// Charge the upgraded byte stream before QMux can buffer a whole WebSocket message.
-pub(super) struct Paced<S> {
+/// Limit each I/O before either record framing or tungstenite can buffer a message.
+pub(crate) struct Paced<S> {
 	io: S,
 	read: Direction,
 	write: Direction,
-	tcp: Option<fn(&S) -> &TcpStream>,
-	uncapped_send_buffer: Option<usize>,
+	pub(crate) socket: Option<crate::SharedSocketStats>,
 }
 
 impl<S> Paced<S> {
-	pub(super) fn new(io: S, tcp: Option<fn(&S) -> &TcpStream>) -> (Self, Pacer) {
-		let read = Direction::default();
-		let write = Direction::default();
-		let pacer = Pacer::Gateway(Limits {
-			publish: Some(read.limit.clone()),
-			subscribe: Some(write.limit.clone()),
-		});
-		(
-			Self {
-				io,
-				read,
-				write,
-				tcp,
-				uncapped_send_buffer: None,
-			},
-			pacer,
-		)
+	pub(crate) fn new(io: S) -> Box<Self> {
+		Box::new(Self {
+			io,
+			read: Direction::default(),
+			write: Direction::default(),
+			socket: None,
+		})
+	}
+
+	pub(crate) fn pacer(&self) -> Pacer {
+		Pacer {
+			receive: self.read.limit.clone(),
+			send: self.write.limit.clone(),
+		}
 	}
 }
 
@@ -61,7 +64,7 @@ struct Bucket {
 
 impl Bucket {
 	fn burst(cap: Cap) -> u128 {
-		(u128::from(cap.rate.as_bps()) * cap.burst.as_nanos()).max(BYTE)
+		(u128::from(cap.rate.as_bps()).saturating_mul(cap.burst.as_nanos())).max(BYTE)
 	}
 
 	fn refill(&mut self, now: Instant) {
@@ -106,8 +109,13 @@ impl Direction {
 		let now = clock::now();
 		bucket.refill(now);
 		let rate = u128::from(bucket.cap.rate.as_bps());
-		// Batch wakeups at high rates. Auth rates are positive, even for sub-byte caps.
-		let target = (rate * Duration::from_millis(10).as_nanos() / BYTE).clamp(1, len as u128);
+		// At zero, only a change to the limit can make progress.
+		if rate == 0 {
+			return Poll::Pending;
+		}
+		// Batch wakeups without waiting for more credit than the burst can hold.
+		let target = (rate * Duration::from_millis(10).as_nanos() / BYTE)
+			.clamp(1, (len as u128).min(Bucket::burst(bucket.cap) / BYTE));
 		if bucket.credit >= target * BYTE {
 			return Poll::Ready((bucket.credit / BYTE).min(len as u128) as usize);
 		}
@@ -149,12 +157,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Paced<S> {
 	fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
 		let this = self.get_mut();
 		let available = ready!(this.write.poll_allowance(cx, buf.len(), |cap| {
-			if let Some(tcp) = this.tcp
-				&& let Err(err) = tune_send_buffer(tcp(&this.io), &mut this.uncapped_send_buffer, cap)
+			if let Some(socket) = &this.socket
+				&& let Err(err) = socket
+					.limit_send_buffer(cap.map(|cap| (Bucket::burst(cap) / BYTE).min(usize::MAX as u128) as usize))
 			{
 				// Some kernels reject bursts larger than their maximum. The bucket
 				// still enforces the cap, just as for a type-erased HTTP upgrade.
-				tracing::debug!(%err, "could not tune WebSocket send buffer");
+				tracing::debug!(%err, "could not tune TCP send buffer");
 			}
 		}));
 		let written = ready!(Pin::new(&mut this.io).poll_write(cx, &buf[..available]))?;
@@ -169,37 +178,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Paced<S> {
 	fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		Pin::new(&mut self.io).poll_shutdown(cx)
 	}
-}
-
-fn tune_send_buffer(tcp: &TcpStream, uncapped: &mut Option<usize>, cap: Option<Cap>) -> io::Result<()> {
-	let socket = socket2::SockRef::from(tcp);
-	let max = i32::MAX as usize;
-	let restore = match *uncapped {
-		Some(size) => size,
-		None => {
-			// Linux permanently disables autotuning on the first SO_SNDBUF.
-			// When uncapped, ask for the kernel maximum (clamped to wmem_max)
-			// instead of pinning the socket to its small handshake-time buffer.
-			let size = if cfg!(target_os = "linux") {
-				max
-			} else {
-				socket.send_buffer_size()?
-			};
-			*uncapped = Some(size);
-			size
-		}
-	};
-	let Some(cap) = cap else {
-		return socket.set_send_buffer_size(restore);
-	};
-	let burst = Bucket::burst(cap) / BYTE;
-	// Linux doubles the requested size for bookkeeping.
-	let size = if cfg!(target_os = "linux") {
-		burst.div_ceil(2)
-	} else {
-		burst
-	};
-	socket.set_send_buffer_size(size.clamp(1, max as u128) as usize)
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ moq-net = { workspace = true }
 rustls = { version = "0.23", default-features = false }
 # The OS trust store for `wss://` dials given no TLS config, as moq-tokio verifies.
 rustls-platform-verifier = "0.7"
+socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 tokio-rustls = { workspace = true }
