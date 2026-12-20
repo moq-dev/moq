@@ -459,28 +459,10 @@ impl Ordered {
 	/// they exclude waits, in case they widen again, and so does one only a range still to be
 	/// placed may name, as a held group does.
 	pub(super) fn lowest_gap(&mut self) -> Option<(u64, ops::Range<u64>)> {
-		// The fields borrow apart, so the map is walked in place and the walk stops at the
-		// first gap the ranges cover.
-		let mut budget = None;
-		loop {
-			let (at, mut span, stale) = self.gaps.iter().find_map(|(start, (end, hole))| {
-				let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
-				Some((*start, span, hole.stale_budget()))
-			})?;
-			// A front can buffer several of its copy's OLD reports before returning any of
-			// them. The copy has already moved past those keys, so it cannot withdraw them
-			// for us as a plain cursor does. Judge the head again before returning it.
-			if let (Some(stale), Inner::Resume(resume, logical)) = (stale, &mut self.inner.inner) {
-				let (within, end) = budget.get_or_insert_with(|| resume.gap_budget()).stretch(span.start);
-				span.end = end.map_or(span.end, |end| span.end.min(end));
-				if within > stale {
-					logical.record.untell(span.clone());
-					self.cut_gap(at, span.start, span.end);
-					continue;
-				}
-			}
-			return Some((at, span));
-		}
+		self.gaps.iter().find_map(|(start, (end, _))| {
+			let span = self.inner.placed_in_range(*start, *end).into_iter().next()?;
+			Some((*start, span))
+		})
 	}
 
 	/// Take `given` from the gap `lowest_gap` found, as an item. What lies from `resume` on stays

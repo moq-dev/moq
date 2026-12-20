@@ -1150,6 +1150,20 @@ impl Consumer {
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().max_age_bound()))
 	}
 
+	/// Like [`Self::max_age_bound`], distinguishing an unresolved track (`None`) from a resolved
+	/// unlimited one (`Some(None)`).
+	pub(crate) fn resolved_max_age_bound(&self) -> Option<Option<Duration>> {
+		if let Some(serving) = self.serving() {
+			return serving.resolved_max_age_bound();
+		}
+		self.with_backend(|state| {
+			dispatch!(state?, |channel| {
+				let state = channel.read();
+				state.info.is_some().then(|| state.max_age_bound())
+			})
+		})
+	}
+
 	/// Ready once [`Self::latest_key`] is `Some`: the track holds a group. Stays pending
 	/// on a track that closed without one.
 	pub(in super::super) fn poll_grouped(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -1387,6 +1401,7 @@ impl Subscribing {
 						dropping: false,
 						key_order: false,
 						passed: 0,
+						withdrawn: RangeSet::new(),
 					},
 				)
 			}

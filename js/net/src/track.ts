@@ -5160,7 +5160,13 @@ export class Subscriber {
 	// Whether a publisher polled a resumed reader's drops: only then does it report what it
 	// hands out. A debt fold raising #floor is no sign of it. Mirrors the Rust `Logical::dropping`.
 	#resumeDropping = false;
-	#reported = new Runs<Run>(() => true);
+	#reported = new Runs<Run & { maxAge?: number }>((a, b) => a.maxAge === b.maxAge);
+	// Conservative hint that `#reported` may hold a withdrawable stale report, letting hot reads
+	// skip scanning `#reported` when none exists.
+	#hasStaleReport = false;
+	// Last `(budget, withdrawable, rev)` tuple rejudged for `#resume`, so steady-state polls skip
+	// rescanning drops and reports in O(1).
+	#rejudged?: { budget: Budget; withdrawable: boolean; rev: number };
 	// Everything below was settled for good and folded out of #reported: handed out, told, or
 	// passed, so nothing there is reported again. Mirrors the Rust `Record::floor`, which folds
 	// under pool pressure; a key-order read folds at where it is instead (see #fold).
@@ -5192,6 +5198,9 @@ export class Subscriber {
 	// Fill-owed runs this reader gave up once its budget convicted them: never wanted again, so
 	// the fills withdraw them and their handlers hear, as the Rust `Misses` gives up a stale run.
 	#givenUp: Run[] = [];
+	// Stale fill give-ups with the budget that judged them, so a wider budget reopens them
+	// unless already settled. Mirrors the Rust `Misses::stale`.
+	#staleGivenUp = new Runs<Run & { budget: number }>((a, b) => a.budget === b.budget);
 	// The track's drops that settled a hole this reader judged, taken as its own verdicts, stale ones
 	// under the budget the upstream judged them by: the track forgets its drop set under pool pressure
 	// or once it expires, which must not reopen what this reader already gave up. Only a wider budget
@@ -5719,6 +5728,7 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (!asker || !producer) return;
 		this.#reclip(this.#givenUp, start, end, (run) => this.#reads(run.start, run.end));
+		if (this.#staleGivenUp.size) this.#staleGivenUp.set(start, end);
 		this.#reclip(this.#heads, start, end, (run) => this.#reads(run.start, run.end));
 		this.#reclip(this.#asked, start, end, (run) => this.#wants(run.start, run.end));
 		this.#retireRefused(start, end);
@@ -5758,6 +5768,14 @@ export class Subscriber {
 	// clipped group asks it once more, as in Rust.
 	#clipAsked(): void {
 		if (this.#givenUp.length > 0) this.#givenUp = this.#givenUp.flatMap((run) => this.#reads(run.start, run.end));
+		if (this.#staleGivenUp.size > 0) {
+			const kept: Run[] = [];
+			for (const run of this.#staleGivenUp.all) {
+				for (const part of this.#reads(run.start, run.end)) insertRun(kept, part.start, part.end);
+			}
+			const dropped = this.#staleGivenUp.all.flatMap((run) => runGaps(kept, run.start, run.end));
+			if (dropped.length > 0) this.#staleGivenUp.clear(dropped);
+		}
 		if (this.#heads.length > 0) this.#heads = this.#heads.flatMap((run) => this.#reads(run.start, run.end));
 		if (this.#asked.length > 0) this.#asked = this.#asked.flatMap((run) => this.#wants(run.start, run.end));
 		// A refusal belongs to the read that asked. Retiring a range frees its verdict too,
@@ -5780,6 +5798,7 @@ export class Subscriber {
 		if (floor === undefined || floor <= this.#nextKey) return;
 		const passed = this.#nextKey;
 		this.#nextKey = floor;
+		if (this.#resume) this.#delivered.passBelow(floor);
 		if (this.#skipped.size) this.#skipped.set(0n, floor);
 		this.#judge(passed, floor);
 		this.#stoppedReading(passed, floor);
@@ -6581,6 +6600,7 @@ export class Subscriber {
 			// A moving read floor retires only its prefix: what lies above it stays asked.
 			const read = max(this.#cursor.peek().start, this.#nextKey);
 			for (const runs of [this.#asked, this.#givenUp, this.#heads]) cutRun(runs, 0n, read);
+			if (this.#staleGivenUp.size) this.#staleGivenUp.set(0n, read);
 			// Below where the budget passed, no fill is judged again, so no verdict is needed there. What
 			// this reader asked or gave up stays until its read passes it: a bounded read ends on those.
 			const { floor: walked, passed } = this.#pastBudget(drift, read);
@@ -6703,7 +6723,7 @@ export class Subscriber {
 		// Every group of an owed run waits on the same successor, so its newest judges the run;
 		// a stale run is given up, and gives way to a later one the budget still wants.
 		let owed: bigint | undefined;
-		const stale: Run[] = [];
+		const stale: { run: Run; budget: number }[] = [];
 		for (const covered of fills.covered(start, end, asker)) {
 			drift ??= this.#drift();
 			// Under no budget nothing expires, so the first run still owed ends the look.
@@ -6714,20 +6734,24 @@ export class Subscriber {
 			// A stretch under one budget with no group the cache let go of inside it shares one
 			// successor, so its newest key judges it. One that landed late restarts the clock of the
 			// keys below it, so each piece cut at such a group is judged by its own newest key.
-			for (const [stretch] of drift.budget.runs(covered.start, covered.end)) {
+			for (const [stretch, budget] of drift.budget.runs(covered.start, covered.end)) {
 				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
-					if (this.#driftedAt(run.end - 1n, drift, true)) stale.push(run);
+					if (this.#driftedAt(run.end - 1n, drift, true)) stale.push({ run, budget });
 					else owed ??= run.start;
 				}
 			}
 		}
 		if (owed !== undefined) this.#fillWait = true;
 		if (stale.length > 0) {
-			for (const run of stale) {
+			for (const { run, budget } of stale) {
 				insertRun(this.#givenUp, run.start, run.end);
 				this.#judge(run.start, run.end);
+				this.#giveUp(run, staleHole(budget));
+				if (drift?.bound === undefined || budget < drift.bound) {
+					this.#staleGivenUp.set(run.start, run.end, { start: run.start, end: run.end, budget });
+				}
 			}
-			this.#fillsMoved(stale);
+			this.#fillsMoved(stale.map((entry) => entry.run));
 		}
 		return owed;
 	}
@@ -6864,6 +6888,7 @@ export class Subscriber {
 	// lost or gained with the gaps they bound, and what the received edge rose over, which
 	// arrives live no more.
 	#reopen(producer: Producer, fills: FillState, budget: Budget, coverage: Coverage): void {
+		if (this.#staleGivenUp.size > 0) this.#rejudgeStaleGivenUp(budget);
 		const state = this.#state;
 		const at = this.#judgedAt;
 		const edge = this.#fillHorizon(producer);
@@ -7575,6 +7600,7 @@ export class Subscriber {
 		hooks.fillRuns = (subscriber) =>
 			subscriber.#asked.length +
 			subscriber.#givenUp.length +
+			subscriber.#staleGivenUp.size +
 			subscriber.#heads.length +
 			subscriber.#adopted.length +
 			subscriber.#state.refused.peek().length;
@@ -7706,6 +7732,8 @@ export class Subscriber {
 			// A copy that is itself a front has copies of its own that reported it.
 			subscriber.#resume?.untell(start, end);
 		};
+		hooks.maxAgeBound = (subscriber) =>
+			subscriber.#resume ? subscriber.#resume.maxAgeBound() : subscriber.#state.info.peek()?.maxAge?.asMillis();
 		hooks.wire = (subscriber) => subscriber.#wireRecord();
 		hooks.deliveredRuns = (subscriber) => subscriber.#delivered.runs;
 		hooks.reportedRuns = (subscriber) => subscriber.#reported.size;
@@ -7826,6 +7854,7 @@ export class Subscriber {
 			return producer && wholeAround(producer, key);
 		};
 		hooks.staleHeld = (subscriber, start, end) => {
+			if (subscriber.#resume) return subscriber.#resume.staleHeld(start, end);
 			const held: Run[] = [];
 			for (const run of subscriber.#state.drops.overlapping(start, end)) {
 				if (run.maxAge !== undefined) insertRun(held, max(run.start, start), min(run.end, end));
@@ -8582,7 +8611,13 @@ export class Subscriber {
 		if (start >= to) return undefined;
 		const [gap] = runGaps(this.#reported.overlapping(start, to), start, to);
 		if (!gap) return undefined;
-		this.#reported.set(gap.start, gap.end, { start: gap.start, end: gap.end });
+		const maxAge = this.#items ? hole.maxAge : undefined;
+		if (maxAge !== undefined) this.#hasStaleReport = true;
+		this.#reported.set(gap.start, gap.end, {
+			start: gap.start,
+			end: gap.end,
+			maxAge,
+		});
 		const dropped: Recv & { kind: "drop" } = { kind: "drop", ...gap, reason: hole.reason, maxAge: hole.maxAge };
 		if (hole.failed) dropped.failed = true;
 		if (hole.refusal) dropped.refusal = hole.refusal;
@@ -8595,6 +8630,8 @@ export class Subscriber {
 	#tryDrop(drain = false): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
 			this.#resumeDropping = true;
+			// A widened budget rejudges only when the logical record is pulled again.
+			this.#rejudgeResumed();
 			for (;;) {
 				// What any copy declared skipped, one the front served before too, goes first: a skip
 				// is the most authoritative verdict, so a copy's drop of the same keys, such as the
@@ -8770,6 +8807,9 @@ export class Subscriber {
 					if (this.#driftedAt(run.end - 1n, drift, true)) {
 						insertRun(this.#givenUp, run.start, run.end);
 						this.#giveUp(run, staleHole(budget));
+						if (drift.bound === undefined || budget < drift.bound) {
+							this.#staleGivenUp.set(run.start, run.end, { start: run.start, end: run.end, budget });
+						}
 					} else waiting = true;
 				}
 			}
@@ -8786,6 +8826,9 @@ export class Subscriber {
 	// A group from the routes' copies; see #resume.
 	#tryResumed(ordered: boolean, dispositions = false, admit?: bigint): Recv {
 		const resume = this.#resume as ResumeSource;
+		// Rejudge before polling copies so a widened budget untells copies before their
+		// fill probe consumes stale verdicts.
+		this.#rejudgeResumed();
 		for (;;) {
 			if (dispositions) {
 				// The skips any copy declared go first, as in #tryDrop: a lite publisher reads its drops here.
@@ -9342,7 +9385,128 @@ export class Subscriber {
 	// Record `[start, end)` as settled: handed out, or told as a gap.
 	#settled(start: bigint, end: bigint): void {
 		start = max(start, this.#floor);
-		if (start < end) this.#reported.set(start, end, { start, end });
+		if (start < end) {
+			this.#reported.set(start, end, { start, end });
+		}
+	}
+
+	// Reopen stale fill give-ups on a plain copy/reader whose judged budget is narrower than
+	// `budget`, leaving already-reported final runs settled. Mirrors the Rust `Cursor::rejudge`.
+	#rejudgeStaleGivenUp(budget: Budget): void {
+		const widened: Run[] = [];
+		for (const run of this.#staleGivenUp.all) {
+			for (const [part, within] of budget.runs(run.start, run.end)) {
+				if (within > run.budget) insertRun(widened, part.start, part.end);
+			}
+		}
+		if (widened.length === 0) return;
+		this.#staleGivenUp.clear(widened);
+		let untold = false;
+		for (const run of widened) {
+			const start = max(run.start, this.#floor);
+			if (start >= run.end) continue;
+			const open = runGaps(this.#reported.overlapping(start, run.end), start, run.end);
+			if (this.#items) {
+				for (const rep of this.#reported.overlapping(start, run.end)) {
+					if (rep.maxAge !== undefined) insertRun(open, max(rep.start, start), min(rep.end, run.end));
+				}
+			}
+			for (const part of open) {
+				cutRun(this.#givenUp, part.start, part.end);
+				insertRun(this.#unjudged, part.start, part.end);
+				if (this.#pending.first) {
+					this.#pending = new Queue(
+						[...this.#pending].flatMap((drop) =>
+							drop.received || drop.maxAge === undefined
+								? [drop]
+								: removeRun([drop], part.start, part.end),
+						),
+					);
+				}
+				if (this.#items && this.#reported.overlapping(part.start, part.end).length > 0) {
+					this.#reported.set(part.start, part.end);
+					this.#items.gaps = new Queue(removeRun([...this.#items.gaps], part.start, part.end));
+					untold = true;
+				}
+			}
+		}
+		if (untold) this.#dropsSeen = undefined;
+	}
+
+	// Reopen stale reports in the logical record after its resumed budget widens. Returned gaps
+	// are overwritten as final reports, so they remain excluded across switches.
+	#rejudgeResumed(): void {
+		const resume = this.#resume;
+		if (!resume) return;
+		const withdrawable = this.#items !== undefined;
+		if (!(withdrawable && this.#hasStaleReport) && !this.#pending.first && !resume.hasStaleDrops()) {
+			this.#rejudged = undefined;
+			return;
+		}
+		const budget = resume.gapBudget();
+		const rev = resume.staleDropsRev();
+		if (
+			this.#rejudged &&
+			this.#rejudged.withdrawable === withdrawable &&
+			this.#rejudged.rev === rev &&
+			this.#rejudged.budget.equals(budget)
+		) {
+			return;
+		}
+		this.#rejudged = { budget, withdrawable, rev };
+		const reopenedReported: Run[] = [];
+		if (withdrawable && this.#hasStaleReport) {
+			let hasStale = false;
+			for (const run of this.#reported.all) {
+				if (run.maxAge === undefined) continue;
+				for (const [part, within] of budget.runs(run.start, run.end)) {
+					if (within > run.maxAge) reopenedReported.push(part);
+					else hasStale = true;
+				}
+			}
+			this.#hasStaleReport = hasStale;
+		}
+		const reopenedPending: Run[] = [];
+		let pending: DropRun[] | undefined;
+		if (this.#pending.first) {
+			pending = [...this.#pending];
+			for (const run of pending) {
+				if (run.received || run.maxAge === undefined) continue;
+				for (const [part, within] of budget.runs(run.start, run.end)) {
+					if (within > run.maxAge) insertRun(reopenedPending, part.start, part.end);
+				}
+			}
+		}
+		const reopenedDrops = resume.rejudgeDrops(budget);
+		if (reopenedReported.length === 0 && reopenedPending.length === 0 && reopenedDrops.length === 0) return;
+		if (reopenedReported.length > 0) this.#reported.clear(reopenedReported);
+		const reopened: Run[] = [];
+		for (const run of reopenedReported) insertRun(reopened, run.start, run.end);
+		const clipUntold = (runs: readonly Run[]): void => {
+			for (const run of runs) {
+				const start = max(run.start, this.#floor);
+				if (start >= run.end) continue;
+				for (const gap of runGaps(this.#reported.overlapping(start, run.end), start, run.end)) {
+					insertRun(reopened, gap.start, gap.end);
+				}
+			}
+		};
+		clipUntold(reopenedPending);
+		clipUntold(reopenedDrops);
+		if (pending && reopenedPending.length > 0) {
+			for (const run of reopenedPending) {
+				pending = pending.flatMap((drop) =>
+					drop.received || drop.maxAge === undefined ? [drop] : removeRun([drop], run.start, run.end),
+				);
+			}
+			this.#pending = new Queue(pending);
+		}
+		if (reopened.length === 0) return;
+		for (const run of reopened) {
+			if (this.#items) this.#items.gaps = new Queue(removeRun([...this.#items.gaps], run.start, run.end));
+			resume.untell(run.start, run.end);
+		}
+		resume.rescanDrops();
 	}
 
 	// Fold the record below `at`, where a key-order read is, into the floor, held below every run

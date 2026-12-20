@@ -6616,9 +6616,13 @@ fn the_fronts_subscription_keeps_where_a_live_join_resolved() {
 	let preferences = track::Preferences::from(ranges(5));
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
-	let Poll::Ready(Ok(Some(candidate))) =
-		sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
-	else {
+	let Poll::Ready(Ok(Some(candidate))) = sub.poll_peek_group(
+		&mut track::Scan::next(false),
+		false,
+		&mut record,
+		None,
+		&kio::Waiter::noop(),
+	) else {
 		panic!("a group to reserve")
 	};
 	assert_eq!(sub.take(candidate).unwrap().start, 10);
@@ -6671,9 +6675,13 @@ fn the_fronts_subscription_leaves_changed_ranges_past_a_failed_copy() {
 	let preferences = track::Preferences::from(ranges(5));
 	let mut sub = routes.consume().subscribe(preferences.clone(), None);
 	let mut record = Record::default();
-	let Poll::Ready(Ok(Some(candidate))) =
-		sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
-	else {
+	let Poll::Ready(Ok(Some(candidate))) = sub.poll_peek_group(
+		&mut track::Scan::next(false),
+		false,
+		&mut record,
+		None,
+		&kio::Waiter::noop(),
+	) else {
 		panic!("a group to reserve")
 	};
 	assert_eq!(sub.take(candidate).unwrap().start, 5);
@@ -6724,9 +6732,13 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 		);
 		let mut sub = routes.consume().subscribe(preferences.clone(), None);
 		let mut record = Record::default();
-		let Poll::Ready(Ok(Some(candidate))) =
-			sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
-		else {
+		let Poll::Ready(Ok(Some(candidate))) = sub.poll_peek_group(
+			&mut track::Scan::next(false),
+			false,
+			&mut record,
+			None,
+			&kio::Waiter::noop(),
+		) else {
 			panic!("a group to reserve")
 		};
 		assert_eq!(sub.take(candidate).unwrap().start, 0);
@@ -6753,7 +6765,13 @@ fn the_fronts_subscription_starts_a_time_range_where_the_serving_copy_resolves_i
 			true => {
 				routes.serve(b.consume());
 				assert!(matches!(
-					sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop()),
+					sub.poll_peek_group(
+						&mut track::Scan::next(false),
+						false,
+						&mut record,
+						None,
+						&kio::Waiter::noop()
+					),
 					Poll::Ready(Ok(Some(_)))
 				));
 			}
@@ -6800,9 +6818,13 @@ fn a_placed_live_join_keeps_its_place_once_the_change_log_overflows() {
 		let mut sub = routes.consume().subscribe(preferences.clone(), None);
 		let mut record = Record::default();
 		let mut next = |sub: &mut Subscriber| {
-			let Poll::Ready(Ok(Some(candidate))) =
-				sub.poll_peek_group(&mut track::Scan::next(false), false, &mut record, &kio::Waiter::noop())
-			else {
+			let Poll::Ready(Ok(Some(candidate))) = sub.poll_peek_group(
+				&mut track::Scan::next(false),
+				false,
+				&mut record,
+				None,
+				&kio::Waiter::noop(),
+			) else {
 				panic!("a group to reserve")
 			};
 			sub.take(candidate).unwrap().start
@@ -8697,6 +8719,287 @@ async fn a_widening_reopens_a_skip_after_the_route_leaves() {
 		write(&b, 1);
 		assert_eq!(drain(&mut sub, false), [1], "nested {nested}");
 	}
+}
+
+/// A widened ordered reader on a front (direct or nested) takes back an unreturned stale gap
+/// its serving copy gave up under a narrower budget and asks its fill again, while a gap it
+/// already returned stays settled across widening and route switches.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_widened_front_ordered_reader_asks_stale_give_ups_again() {
+	let waiter = kio::Waiter::noop();
+	let read = |ordered: &mut track::Ordered| -> Vec<String> {
+		let mut items = Vec::new();
+		while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&waiter) {
+			items.push(match item {
+				track::Item::Group(group) => format!("group {}", group.start),
+				track::Item::Gap { range, error, .. } => format!("gap {range:?} ({error})"),
+			});
+		}
+		items
+	};
+	for nested in [false, true] {
+		for returned in [false, true] {
+			let routes = Producer::new();
+			let outer = logical(&routes);
+			let inner_routes = Producer::new();
+			let inner = logical(&inner_routes);
+			let a = received_copy();
+			let dynamic_a = a.requests();
+			if nested {
+				inner_routes.serve(a.consume());
+				routes.serve(inner.consume());
+			} else {
+				routes.serve(a.consume());
+			}
+			let narrow = Duration::from_secs(1);
+			let mut ordered = subscribe(&outer, narrow).ordered();
+			write(&a, 0);
+			assert_eq!(read(&mut ordered), ["group 0"], "nested={nested} returned={returned}");
+			if returned {
+				a.skip_groups(1..2);
+			}
+			a.give_up(2..3, track::Hole::stale(narrow));
+			write(&a, 3);
+			if returned {
+				assert_eq!(
+					read(&mut ordered),
+					["gap 2..3 (old)", "group 3"],
+					"nested={nested} returned={returned}"
+				);
+			} else {
+				assert_eq!(read(&mut ordered), Vec::<String>::new(), "nested={nested}");
+				assert!(
+					dynamic_a.poll_requested_fill(&waiter).is_pending(),
+					"2..3 is settled as stale under narrow budget (nested={nested})"
+				);
+			}
+
+			ordered.update(Subscription::default().with_max(HOUR)).unwrap();
+			if returned {
+				let b = received_copy();
+				let dynamic_b = b.requests();
+				if nested {
+					inner_routes.serve(b.consume());
+				} else {
+					routes.serve(b.consume());
+				}
+				assert_eq!(
+					read(&mut ordered),
+					Vec::<String>::new(),
+					"returned gap stays settled across switch (nested={nested})"
+				);
+				assert!(dynamic_a.poll_requested_fill(&waiter).is_pending());
+				assert!(dynamic_b.poll_requested_fill(&waiter).is_pending());
+				write(&b, 2);
+				write(&b, 4);
+				assert_eq!(
+					read(&mut ordered),
+					["group 4"],
+					"group 2 is never delivered after its gap was returned (nested={nested})"
+				);
+			} else {
+				a.skip_groups(1..2);
+				assert_eq!(
+					read(&mut ordered),
+					Vec::<String>::new(),
+					"group 3 waits while reopened 2..3 is asked again (nested={nested})"
+				);
+				let Poll::Ready(Ok(Some(fill))) = dynamic_a.poll_requested_fill(&waiter) else {
+					panic!("widened budget must ask fill for 2..3 again (nested={nested})");
+				};
+				assert_eq!(fill.start().group..fill.end(), 2..3, "nested={nested}");
+				write(&a, 2);
+				assert_eq!(read(&mut ordered), ["group 2", "group 3"], "nested={nested}");
+			}
+		}
+	}
+}
+
+/// A widened ordered reader on a front (direct or nested) asks its serving copy's fill again
+/// when that copy's own fill aged out as stale under a narrower live join while an earlier
+/// history range held the gap buffered.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_widened_front_ordered_reader_asks_its_copys_aged_fill_again() {
+	let waiter = kio::Waiter::noop();
+	let read = |ordered: &mut track::Ordered| -> Vec<String> {
+		let mut items = Vec::new();
+		while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&waiter) {
+			items.push(match item {
+				track::Item::Group(group) => format!("group {}", group.start),
+				track::Item::Gap { range, error, .. } => format!("gap {range:?} ({error})"),
+			});
+		}
+		items
+	};
+	for nested in [false, true] {
+		let routes = Producer::new();
+		let outer = logical(&routes);
+		let inner_routes = Producer::new();
+		let inner = logical(&inner_routes);
+		let a = received_copy();
+		let dynamic_a = a.requests();
+		if nested {
+			inner_routes.serve(a.consume());
+			routes.serve(inner.consume());
+		} else {
+			routes.serve(a.consume());
+		}
+		let narrow = Duration::from_secs(1);
+		let subscription = |max| {
+			Subscription::default().with_ranges([
+				track::Range::groups(0..2),
+				track::Range {
+					start: track::Start::Live {
+						min: None,
+						max: Some(max),
+					},
+					end: None,
+					..Default::default()
+				},
+			])
+		};
+		let mut ordered = outer
+			.consume()
+			.subscribe(subscription(narrow))
+			.now_or_never()
+			.unwrap()
+			.unwrap()
+			.ordered();
+		write(&a, 0);
+		assert_eq!(read(&mut ordered), ["group 0"], "nested={nested}");
+		write(&a, 2);
+		write(&a, 3);
+		a.evict(2);
+		assert_eq!(read(&mut ordered), Vec::<String>::new(), "nested={nested}");
+		let Poll::Ready(Ok(Some(initial_fill))) = dynamic_a.poll_requested_fill(&waiter) else {
+			panic!("fill requested for evicted 2..3 (nested={nested})");
+		};
+		assert_eq!(initial_fill.start().group..initial_fill.end(), 2..3, "nested={nested}");
+
+		// Age out 2..3 past the live join's narrow budget while 1..2 stays owed by history 0..2.
+		elapse(&a, Duration::from_millis(1500));
+		assert_eq!(
+			read(&mut ordered),
+			Vec::<String>::new(),
+			"2..3 waits behind owed 1..2 (nested={nested})"
+		);
+		assert!(
+			!initial_fill.is_wanted(2),
+			"aged fill for 2..3 must be cancelled before widening (nested={nested})"
+		);
+		drop(initial_fill);
+
+		ordered.update(subscription(HOUR)).unwrap();
+		a.skip_groups(1..2);
+		assert_eq!(
+			read(&mut ordered),
+			Vec::<String>::new(),
+			"group 3 waits while widened budget re-asks 2..3 (nested={nested})"
+		);
+		let Poll::Ready(Ok(Some(reopened))) = dynamic_a.poll_requested_fill(&waiter) else {
+			panic!("widened budget must re-ask fill for 2..3 (nested={nested})");
+		};
+		assert_eq!(reopened.start().group..reopened.end(), 2..3, "nested={nested}");
+		write(&a, 2);
+		assert_eq!(read(&mut ordered), ["group 2", "group 3"], "nested={nested}");
+	}
+}
+
+/// Rejudging a queued stale drop that overlaps an unreturned final gap must not delete
+/// the final gap waiting in `Ordered::gaps`.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_widened_front_rejudge_preserves_an_unreturned_final_gap() {
+	let waiter = kio::Waiter::noop();
+	let read = |ordered: &mut track::Ordered| -> Vec<String> {
+		let mut items = Vec::new();
+		while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&waiter) {
+			items.push(match item {
+				track::Item::Group(group) => format!("group {}", group.start),
+				track::Item::Gap { range, error, .. } => format!("gap {range:?} ({error})"),
+			});
+		}
+		items
+	};
+	let routes = Producer::new();
+	let outer = logical(&routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let narrow = Duration::from_secs(1);
+	let mut ordered = subscribe(&outer, narrow).ordered();
+	write(&a, 0);
+	assert_eq!(read(&mut ordered), ["group 0"]);
+
+	// Final drop 2..3 waits in Ordered::gaps behind owed 1..2.
+	a.drop_groups(2..3);
+	assert_eq!(read(&mut ordered), Vec::<String>::new());
+
+	// Switch to copy B which gives up 2..4 as stale(narrow) while copy A still feeds 1..2.
+	let b = received_copy();
+	routes.serve(b.consume());
+	b.give_up(2..4, track::Hole::stale(narrow));
+	assert_eq!(read(&mut ordered), Vec::<String>::new());
+
+	// Widening reopens 3..4 from B's queued stale drop, but must preserve final 2..3.
+	ordered.update(Subscription::default().with_max(HOUR)).unwrap();
+	assert_eq!(read(&mut ordered), Vec::<String>::new());
+	a.skip_groups(1..2);
+	b.skip_groups(1..2);
+	write(&b, 3);
+	write(&b, 4);
+	assert_eq!(read(&mut ordered), ["gap 2..3 (not found)", "group 3", "group 4"]);
+}
+
+/// While a route switch's new copy is still pending (or unresolved), rejudge keeps the track's
+/// `max_age` clamp instead of falsely withdrawing a buffered OLD gap and re-asking upstream.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_route_switch_keeps_the_tracks_max_age_clamp_while_pending() {
+	let waiter = kio::Waiter::noop();
+	let read = |ordered: &mut track::Ordered| -> Vec<String> {
+		let mut items = Vec::new();
+		while let Poll::Ready(Ok(Some(item))) = ordered.poll_next_item(&waiter) {
+			items.push(match item {
+				track::Item::Group(group) => format!("group {}", group.start),
+				track::Item::Gap { range, error, .. } => format!("gap {range:?} ({error})"),
+			});
+		}
+		items
+	};
+	let max_age = Duration::from_secs(2);
+	let info = crate::track::Info::timed().with_max_age(Some(max_age));
+	let routes = Producer::new();
+	let outer =
+		track::RouteRequest::new(Arc::new(broadcast::Info::default()), "video", routes.consume()).accept(info.clone());
+	let a = track::Producer::new(Arc::new(broadcast::Info::default()), "video", info.clone());
+	a.received();
+	let dynamic_a = a.requests();
+	routes.serve(a.consume());
+
+	let mut ordered = subscribe(&outer, Duration::from_secs(5)).ordered();
+	write(&a, 0);
+	assert_eq!(read(&mut ordered), ["group 0"]);
+	a.give_up(2..3, track::Hole::stale(max_age));
+	assert_eq!(read(&mut ordered), Vec::<String>::new());
+	assert!(dynamic_a.poll_requested_fill(&waiter).is_pending());
+
+	// Switch to an unresolved route request (no info yet) so the new copy is Sub::Pending.
+	let broadcast_b = crate::broadcast::Producer::new(broadcast::Info::default());
+	let request_b = broadcast_b.reserve_track("video").unwrap();
+	routes.serve(request_b.consume());
+	// Poll while pending: 2..3 must remain clamped by the track's 2s max_age, not withdrawn.
+	assert_eq!(read(&mut ordered), Vec::<String>::new());
+	let b = request_b.accept(info);
+	b.received();
+	let dynamic_b = b.requests();
+	a.skip_groups(1..2);
+	b.skip_groups(1..2);
+	write(&b, 3);
+	assert_eq!(read(&mut ordered), ["gap 2..3 (old)", "group 3"]);
+	assert!(dynamic_a.poll_requested_fill(&waiter).is_pending());
+	assert!(dynamic_b.poll_requested_fill(&waiter).is_pending());
 }
 
 /// Only the replaced copy holds the finished group at the switch boundary. Its successor

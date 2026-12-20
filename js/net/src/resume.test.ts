@@ -7218,6 +7218,427 @@ for (const nested of [false, true]) {
 }
 
 for (const nested of [false, true]) {
+	for (const returned of [false, true]) {
+		test(`a widened front ordered reader asks stale give-ups again (nested=${nested}, returned=${returned})`, async () => {
+			const { clock } = manual();
+			const front = new Front();
+			const inner = new Front();
+			const a = new BroadcastProducer();
+			const ta = copy(a);
+			hooks.receiveTrack(ta.producer);
+			const requestsA = ta.producer.requests();
+			if (nested) {
+				inner.serve(a.consume());
+				front.serve(inner.consumer);
+			} else front.serve(a.consume());
+			const ordered = front.consumer
+				.track("seq")
+				.subscribe(withMax({ delay: { max: SECOND } }))
+				.ordered();
+			const readItems = () => {
+				const out: string[] = [];
+				for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+					out.push(
+						item.kind === "gap"
+							? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+							: `group ${item.group.start}`,
+					);
+				}
+				return out;
+			};
+			defer(() => {
+				requestsA.close();
+				ordered.close();
+				front.consumer.close();
+				inner.consumer.close();
+				a.close();
+			});
+
+			ta.write(0n);
+			await clock.advance(Duration.ZERO);
+			expect(readItems()).toEqual(["group 0"]);
+			if (returned) hooks.skipTrackGroups(ta.producer, 1n, 2n);
+			else hooks.loseTrackGroups(ta.producer, 1n, 2n);
+			hooks.dropTrackGroups(ta.producer, 2n, 3n, staleHole(1_000));
+			ta.write(3n);
+			await clock.advance(Duration.ZERO);
+
+			if (returned) {
+				expect(readItems()).toEqual([`gap 2..3 (${StreamCode.Old})`, "group 3"]);
+			} else {
+				expect(readItems()).toEqual([]);
+				const fill = defined(await requestsA.requestedFill());
+				expect([fill.start, fill.end]).toEqual([1n, 2n]);
+				expect(await isPending(requestsA.requestedFill())).toBe(true);
+			}
+
+			ordered.update(withMax({ delay: { max: Duration.secs(3600) } }));
+			if (returned) {
+				const b = new BroadcastProducer();
+				const tb = copy(b);
+				hooks.receiveTrack(tb.producer);
+				const requestsB = tb.producer.requests();
+				defer(() => {
+					requestsB.close();
+					b.close();
+				});
+				if (nested) inner.serve(b.consume());
+				else front.serve(b.consume());
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual([]);
+				expect(await isPending(requestsA.requestedFill())).toBe(true);
+				expect(await isPending(requestsB.requestedFill())).toBe(true);
+				tb.write(2n);
+				tb.write(4n);
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual(["group 4"]);
+			} else {
+				hooks.skipTrackGroups(ta.producer, 1n, 2n);
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual([]);
+				const fill = defined(await requestsA.requestedFill());
+				expect([fill.start, fill.end]).toEqual([2n, 3n]);
+				ta.write(2n);
+				await clock.advance(Duration.ZERO);
+				expect(readItems()).toEqual(["group 2", "group 3"]);
+			}
+		});
+	}
+}
+
+for (const nested of [false, true]) {
+	test(`a widened front ordered reader asks its copy's aged fill again (nested=${nested})`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const inner = new Front();
+		const a = new BroadcastProducer();
+		const ta = copy(a);
+		hooks.receiveTrack(ta.producer);
+		const requestsA = ta.producer.requests();
+		if (nested) {
+			inner.serve(a.consume());
+			front.serve(inner.consumer);
+		} else front.serve(a.consume());
+		const terms = (max: Duration): track.Subscription => ({
+			ranges: [{ end: 1n }, { start: { live: { min: null, max } } }],
+		});
+		const ordered = front.consumer.track("seq").subscribe(terms(SECOND)).ordered();
+		const readItems = () => {
+			const out: string[] = [];
+			for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+				out.push(
+					item.kind === "gap"
+						? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+						: `group ${item.group.start}`,
+				);
+			}
+			return out;
+		};
+		defer(() => {
+			requestsA.close();
+			ordered.close();
+			front.consumer.close();
+			inner.consumer.close();
+			a.close();
+		});
+
+		const fills: track.FillGroups[] = [];
+		void (async () => {
+			for (let fill = await requestsA.requestedFill(); fill; fill = await requestsA.requestedFill()) {
+				fills.push(fill);
+			}
+		})();
+
+		ta.write(0n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual(["group 0"]);
+		hooks.loseTrackGroups(ta.producer, 1n, 3n);
+		ta.write(3n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual([]);
+		await settle();
+		expect(fills.length).toBeGreaterThan(0);
+		fills.length = 0;
+
+		// Age out 2..3 past the live join's narrow budget while 1..2 stays owed by history 0..2.
+		await clock.advance(Duration.millis(1500));
+		expect(readItems()).toEqual([]);
+
+		ordered.update(terms(Duration.secs(3600)));
+		hooks.skipTrackGroups(ta.producer, 1n, 2n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual([]);
+		await settle();
+		expect(fills.some((fill) => fill.start <= 2n && (fill.end === undefined || fill.end >= 3n))).toBe(true);
+		ta.write(2n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual(["group 2", "group 3"]);
+	});
+}
+
+test("a front's ordered read reports an OLD verdict its copy's maxAge bound decided", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const producer = defined(a.createTrack("seq", { timescale: Timescale.MILLI, maxAge: Duration.secs(2) }));
+	hooks.receiveTrack(producer);
+	front.serve(a.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.secs(5) } }))
+		.ordered();
+	const readItems = () => {
+		const out: string[] = [];
+		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+			out.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+					: `group ${item.group.start}`,
+			);
+		}
+		return out;
+	};
+	defer(() => {
+		ordered.close();
+		front.consumer.close();
+		a.close();
+	});
+
+	const g0 = hooks.createEmpty(producer, 0n);
+	g0.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
+	g0.finish();
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual(["group 0"]);
+
+	hooks.dropTrackGroups(producer, 1n, 3000n, staleHole(2_000));
+	const g3000 = hooks.createEmpty(producer, 3000n);
+	g3000.writeFrame(textFrame("3000", Timestamp.fromMillis(3000)));
+	g3000.finish();
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([`gap 1..3000 (${StreamCode.Old})`, "group 3000"]);
+});
+
+for (const nested of [false, true]) {
+	test(`a returned gap advances the ordered floor across a switch before any higher group arrives (nested=${nested})`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const inner = new Front();
+		const a = new BroadcastProducer();
+		const b = new BroadcastProducer();
+		const ta = copy(a);
+		hooks.receiveTrack(ta.producer);
+		const tb = copy(b);
+		hooks.receiveTrack(tb.producer);
+		const requestsB = tb.producer.requests();
+		const fillsB: FillGroups[] = [];
+		const drainB = (async () => {
+			for (;;) {
+				const fill = await requestsB.requestedFill();
+				if (!fill) break;
+				fillsB.push(fill);
+			}
+		})();
+		if (nested) {
+			inner.serve(a.consume());
+			front.serve(inner.consumer);
+		} else {
+			front.serve(a.consume());
+		}
+		const ordered = front.consumer
+			.track("seq")
+			.subscribe(withMax({ delay: { max: Duration.secs(1) } }))
+			.ordered();
+		const readItems = () => {
+			const out: string[] = [];
+			for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+				out.push(
+					item.kind === "gap"
+						? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+						: `group ${item.group.start}`,
+				);
+			}
+			return out;
+		};
+		defer(() => {
+			requestsB.close();
+			ordered.close();
+			front.consumer.close();
+			inner.consumer.close();
+			a.close();
+			b.close();
+			void drainB;
+		});
+
+		ta.write(0n);
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual(["group 0"]);
+
+		// Return OLD gap 1..2 BEFORE any higher group arrives (so #newest remains 0n).
+		hooks.dropTrackGroups(ta.producer, 1n, 2n, staleHole(1_000));
+		await clock.advance(Duration.ZERO);
+		expect(readItems()).toEqual([`gap 1..2 (${StreamCode.Old})`]);
+
+		// Widen and switch to a received copy that lost 1 and holds 2: 1 must NOT be asked again
+		// and group 2 must be delivered immediately without blocking on a fill for 1.
+		ordered.update(withMax({ delay: { max: Duration.secs(3600) } }));
+		hooks.loseTrackGroups(tb.producer, 1n, 2n);
+		tb.write(2n);
+		if (nested) inner.serve(b.consume());
+		else front.serve(b.consume());
+		await settle();
+		expect(readItems()).toEqual(["group 2"]);
+		expect(fillsB.length).toBe(0);
+	});
+}
+
+test("a widened front rejudge preserves an unreturned final gap", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	hooks.receiveTrack(ta.producer);
+	const tb = copy(b);
+	hooks.receiveTrack(tb.producer);
+	front.serve(a.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.secs(1) } }))
+		.ordered();
+	const readItems = () => {
+		const out: string[] = [];
+		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+			out.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+					: `group ${item.group.start}`,
+			);
+		}
+		return out;
+	};
+	defer(() => {
+		ordered.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+
+	ta.write(0n);
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual(["group 0"]);
+
+	// Final drop 2..3 waits in ordered gaps behind owed 1..2.
+	hooks.dropTrackGroups(ta.producer, 2n, 3n, { reason: "drop" });
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	// Switch to B giving up 2..4 as stale(1s) while A still feeds 1..2.
+	front.serve(b.consume());
+	hooks.dropTrackGroups(tb.producer, 2n, 4n, staleHole(1_000));
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	// Widen: 3..4 reopens, while final 2..3 must still be returned.
+	ordered.update(withMax({ delay: { max: Duration.secs(3600) } }));
+	await clock.advance(Duration.ZERO);
+	hooks.skipTrackGroups(ta.producer, 1n, 2n);
+	hooks.skipTrackGroups(tb.producer, 1n, 2n);
+	tb.write(3n);
+	tb.write(4n);
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([`gap 2..3 (${StreamCode.NotFound})`, "group 3", "group 4"]);
+});
+
+test("a route switch keeps the track maxAge clamp while the new copy is pending", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const pa = defined(a.createTrack("seq", { timescale: Timescale.MILLI, maxAge: Duration.secs(2) }));
+	hooks.receiveTrack(pa);
+	const requestsA = pa.requests();
+	const fillsA: FillGroups[] = [];
+	const drainA = (async () => {
+		for (;;) {
+			const fill = await requestsA.requestedFill();
+			if (!fill) break;
+			fillsA.push(fill);
+		}
+	})();
+	front.serve(a.consume());
+	const ordered = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.secs(5) } }))
+		.ordered();
+	const readItems = () => {
+		const out: string[] = [];
+		for (let item = ordered.tryNextItem(); item; item = ordered.tryNextItem()) {
+			out.push(
+				item.kind === "gap"
+					? `gap ${item.start}..${item.end} (${toStreamCode(item.error)})`
+					: `group ${item.group.start}`,
+			);
+		}
+		return out;
+	};
+	defer(() => {
+		requestsA.close();
+		ordered.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+		void drainA;
+	});
+
+	const g0 = hooks.createEmpty(pa, 0n);
+	g0.writeFrame(textFrame("0", Timestamp.fromMillis(0)));
+	g0.finish();
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual(["group 0"]);
+
+	hooks.dropTrackGroups(pa, 2n, 3n, staleHole(2_000));
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	// Switch to B while its track request is still pending (no info yet), poll, then accept B.
+	const requestedB = wireOf(b).requested();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	expect(readItems()).toEqual([]);
+
+	const pb1 = defined(await requestedB).accept({ timescale: Timescale.MILLI, maxAge: Duration.secs(2) });
+	const followUp = wireOf(b).requested();
+	await settle();
+	const r2 = await Promise.race([followUp, Promise.resolve(undefined)]);
+	const pb = r2 ? r2.accept({ timescale: Timescale.MILLI, maxAge: Duration.secs(2) }) : pb1;
+	hooks.receiveTrack(pb);
+	const requestsB = pb.requests();
+	const fillsB: FillGroups[] = [];
+	const drainB = (async () => {
+		for (;;) {
+			const fill = await requestsB.requestedFill();
+			if (!fill) break;
+			fillsB.push(fill);
+		}
+	})();
+	defer(() => {
+		requestsB.close();
+		void drainB;
+	});
+
+	hooks.skipTrackGroups(pa, 1n, 2n);
+	hooks.skipTrackGroups(pb, 1n, 2n);
+	const g3 = hooks.createEmpty(pb, 3n);
+	g3.writeFrame(textFrame("3", Timestamp.fromMillis(3)));
+	g3.finish();
+	await clock.advance(Duration.ZERO);
+	await settle();
+	expect(readItems()).toEqual([`gap 2..3 (${StreamCode.Old})`, "group 3"]);
+	expect(fillsA.length).toBe(0);
+	expect(fillsB.length).toBe(0);
+});
+
+for (const nested of [false, true]) {
 	test(`a widened budget recovers the switch boundary (nested=${nested})`, async () => {
 		const { clock } = manual();
 		const front = new Front();

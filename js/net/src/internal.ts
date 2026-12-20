@@ -863,6 +863,18 @@ export type SourceStart =
  * buffer of its own. Implemented by `resume.ts`, the counterpart of the Rust `Inner::Resume`.
  */
 export interface ResumeSource {
+	/** Freshness bound in milliseconds the serving copy holds readers to, if any. */
+	maxAgeBound(): number | undefined;
+	/** The parts of `[start, end)` the serving copy still holds as a received stale run. */
+	staleHeld(start: bigint, end: bigint): Run[];
+	/** Clamped max-age budget for rejudging stale reports against the serving copy's bound. */
+	gapBudget(): Budget;
+	/** Whether the serving copy's drop queue holds any stale drop that a widening could reopen. */
+	hasStaleDrops(): boolean;
+	/** Bumped if a stale drop narrower than the last gap budget enters the drop queue. */
+	staleDropsRev(): number;
+	/** Reopen stale drops queued on the reader whose judged max age is narrower than `budget`. */
+	rejudgeDrops(budget: Budget): Run[];
 	/** Shared identity of the front's skip history across its subscribers. */
 	readonly route: object;
 	/** Observe a serving copy's abort, including delivery failures a resumable reader waits past. */
@@ -1772,6 +1784,8 @@ interface Hooks {
 	fold: (subscriber: Subscriber, at: bigint) => void;
 	/** Forget what a route copy reported of `[start, end)`, which its reader's wire was never told. */
 	untell: (subscriber: Subscriber, start: bigint, end: bigint) => void;
+	/** Freshness bound in milliseconds the serving copy holds readers to, if any. */
+	maxAgeBound: (subscriber: Subscriber) => number | undefined;
 	/**
 	 * What a lite publisher told its wire about a subscriber's keys, kept in the
 	 * subscriber's own record. Mirrors the Rust crate-private `track::Subscriber::record_mut`.

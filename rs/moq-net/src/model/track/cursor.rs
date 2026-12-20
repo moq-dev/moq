@@ -2899,7 +2899,7 @@ impl Cursor {
 						unreturned_stale,
 						reported
 							.overlapping(0..floor)
-							.find(|(_, report)| **report == Report::Withdrawable)
+							.find(|(_, report)| matches!(report, Report::Stale(_)))
 							.map(|(run, _)| run.start),
 						self.record
 							.pending
@@ -3321,7 +3321,7 @@ impl Cursor {
 			let mut open = record.untold(run.clone());
 			if withdrawn.is_some() {
 				for (dropped, report) in record.reported.overlapping(run) {
-					if *report == Report::Withdrawable {
+					if matches!(report, Report::Stale(_)) {
 						open.insert(dropped.start.max(run.start)..dropped.end.min(run.end));
 					}
 				}

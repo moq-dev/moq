@@ -32,7 +32,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10346](https://github.com/moq-dev/moq/issues/10346)
-
-## Related
-
-- [A widened front reader asks stale keys again](/quest/0.22.0/widened-front-reader-asks-stale-again.md) - resumed front reader widening

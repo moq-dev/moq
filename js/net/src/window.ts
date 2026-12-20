@@ -1661,14 +1661,22 @@ export class Budget {
 		);
 	}
 
-	/** Whether `other` gives every group the same budget, as this one's copy. */
+	/** Whether `other` gives every group the same budget. */
 	equals(other: Budget | undefined): boolean {
 		if (other === this) return true;
 		return (
 			other !== undefined &&
 			this.#widest === other.#widest &&
 			this.layers.length === other.layers.length &&
-			this.layers.every(([budget, runs], i) => budget === other.layers[i][0] && runs === other.layers[i][1]) &&
+			this.layers.every(([budget, runs], i) => {
+				const [otherBudget, otherRuns] = other.layers[i];
+				return (
+					budget === otherBudget &&
+					(runs === otherRuns ||
+						(runs.length === otherRuns.length &&
+							runs.every((run, j) => run.start === otherRuns[j].start && run.end === otherRuns[j].end)))
+				);
+			}) &&
 			this.unplaced.length === other.unplaced.length &&
 			this.unplaced.every(([end, budget], i) => end === other.unplaced[i][0] && budget === other.unplaced[i][1])
 		);

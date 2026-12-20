@@ -744,6 +744,12 @@ class Reader implements ResumeSource {
 	#delivered = new Delivered();
 	/** Runs the serving copy gave up and the reader has yet to report; see {@link #takeDrops}. */
 	#drops = new Queue<DropRun>();
+	/** Conservative hint: true while {@link #drops} may hold a stale drop that a widening could reopen. */
+	#hasStaleDrops = false;
+	/** Bumped when a stale drop enters narrower than {@link #lastGapBudget}. */
+	#staleDropsRev = 0;
+	/** Last clamped budget returned by {@link gapBudget}. */
+	#lastGapBudget?: Budget;
 	/** The route's {@link Skips} revision {@link trySkip} last folded in. */
 	#skipsSeen = 0;
 	/** The cursor and window {@link trySkip} last folded the route's skips in under. */
@@ -848,6 +854,7 @@ class Reader implements ResumeSource {
 		this.#generation = route.generation;
 		// What a former route gave up is no verdict on the one that serves now.
 		this.#drops = new Queue();
+		this.#hasStaleDrops = false;
 		const source = route.source;
 		if (!source) return;
 		// The new copy starts at the boundary, so a lower group no replaced copy holds is asked of
@@ -1235,6 +1242,60 @@ class Reader implements ResumeSource {
 	/** The widest max age the reader's ranges ask, in milliseconds; see {@link widest}. */
 	widest(): number {
 		return widest(this.#ranges());
+	}
+
+	/** Freshness bound in milliseconds the newest copy holds readers to, falling back to logical track info while pending. */
+	maxAgeBound(): number | undefined {
+		const newest = this.#copies.at(-1);
+		return (newest && hooks.maxAgeBound(newest.sub)) ?? this.#shell.info()?.maxAge?.asMillis();
+	}
+
+	/** The parts of `[start, end)` the serving copy still holds as a received stale run. */
+	staleHeld(start: bigint, end: bigint): Run[] {
+		const serving = this.#serving();
+		return serving ? hooks.staleHeld(serving.sub, start, end) : [];
+	}
+
+	/** Clamped max-age budget for rejudging stale reports against the serving copy's bound. */
+	gapBudget(): Budget {
+		this.sync();
+		const budget = this.#readerBudget().clamped(this.maxAgeBound());
+		this.#lastGapBudget = budget;
+		return budget;
+	}
+
+	/** Whether the serving copy's drop queue holds any stale drop that a widening could reopen. */
+	hasStaleDrops(): boolean {
+		if (!this.#drops.first) this.#hasStaleDrops = false;
+		return this.#hasStaleDrops;
+	}
+
+	/** Bumped if a stale drop narrower than the last gap budget enters the drop queue. */
+	staleDropsRev(): number {
+		return this.#staleDropsRev;
+	}
+
+	/** Reopen stale drops queued on the reader whose judged max age is narrower than `budget`. */
+	rejudgeDrops(budget: Budget): Run[] {
+		if (!this.#drops.first) {
+			this.#hasStaleDrops = false;
+			return [];
+		}
+		if (!this.#hasStaleDrops) return [];
+		let hasStale = false;
+		const reopened: Run[] = [];
+		for (const run of this.#drops) {
+			if (run.maxAge === undefined) continue;
+			for (const [part, within] of budget.runs(run.start, run.end)) {
+				if (within > run.maxAge) insertRun(reopened, part.start, part.end);
+				else hasStale = true;
+			}
+		}
+		this.#hasStaleDrops = hasStale;
+		if (reopened.length === 0) return reopened;
+		this.#drops = new Queue(subtractRuns([...this.#drops], reopened));
+		if (!this.#drops.first) this.#hasStaleDrops = false;
+		return reopened;
 	}
 
 	/** Whether the reader's window names `key`; see {@link #window}. */
@@ -1760,7 +1821,7 @@ class Reader implements ResumeSource {
 			// #first already excluded keys at or above admit. A headless candidate
 			// may be discarded during the take, but nothing above it was cleared.
 			const limit = ordered && first.key !== undefined ? first.key + 1n : admit;
-			const recv = this.#take(next, ordered, dispositions, limit);
+			const recv = this.#take(next, ordered, delivered, dispositions, limit);
 			if (recv.kind === "drop") {
 				const [dropped] = this.#takeDrops(delivered);
 				if (dropped) return dropped;
@@ -1782,11 +1843,7 @@ class Reader implements ResumeSource {
 			if (ordered) {
 				// A capped take can discard its last headless group and then end or fail.
 				// Reselect after progress before another copy can pass the gap.
-				if (
-					hooks.peekGroup(next.sub, true, this.#newest === undefined ? undefined : this.#newest + 1n) !==
-					first.key
-				)
-					continue;
+				if (hooks.peekGroup(next.sub, true, this.#orderedFloor(true, delivered)) !== first.key) continue;
 				if (recv.kind === "idle") return recv;
 			}
 			break;
@@ -1800,7 +1857,7 @@ class Reader implements ResumeSource {
 			const copy = this.#copies[index];
 			if (!this.#feeds(copy) || owing.includes(copy)) continue;
 			for (;;) {
-				const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+				const newest = this.#orderedFloor(ordered, delivered);
 				// Its group stays there until placed, but how it ran out is still judged below. It got
 				// a group, so its route did not refuse the track.
 				const peeked = this.#mayWait(copy) ? hooks.peekGroup(copy.sub, ordered, newest) : undefined;
@@ -1809,7 +1866,7 @@ class Reader implements ResumeSource {
 					held.add(copy);
 					break;
 				}
-				const recv = this.#take(copy, ordered, dispositions, admit);
+				const recv = this.#take(copy, ordered, delivered, dispositions, admit);
 				if (recv.kind === "drop") {
 					const [dropped] = this.#takeDrops(delivered);
 					if (dropped) return dropped;
@@ -2178,7 +2235,10 @@ class Reader implements ResumeSource {
 		const runs: DropRun[] = [];
 		for (let dropped = hooks.tryDrop(serving.sub, true); dropped; dropped = hooks.tryDrop(serving.sub, true)) {
 			const run = this.#dropRun(serving, dropped);
-			if (run) runs.push(run);
+			if (run) {
+				this.#noteStaleDrop(run);
+				runs.push(run);
+			}
 		}
 		if (!runs.length) return;
 		runs.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
@@ -2188,7 +2248,32 @@ class Reader implements ResumeSource {
 	// Queue a run the serving copy gave up, to report once no other copy may still deliver it.
 	#queueDrop(serving: Copy, dropped: Recv & { kind: "drop" }): void {
 		const run = this.#dropRun(serving, dropped);
-		if (run) this.#drops = new Queue(insertDrops([...this.#drops], [run]));
+		if (!run) return;
+		this.#noteStaleDrop(run);
+		this.#drops = new Queue(insertDrops([...this.#drops], [run]));
+	}
+
+	#noteStaleDrop(run: DropRun): void {
+		if (run.maxAge === undefined) return;
+		this.#hasStaleDrops = true;
+		const last = this.#lastGapBudget;
+		if (!last) return;
+		for (const [, within] of last.runs(run.start, run.end)) {
+			if (within > run.maxAge) {
+				this.#staleDropsRev++;
+				return;
+			}
+		}
+	}
+
+	// The lowest key copies may still read or fill for an ordered read: never below the newest
+	// group handed out nor below any prefix of returned gaps already settled in `delivered`.
+	#orderedFloor(ordered: boolean, delivered: Delivered): bigint | undefined {
+		const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+		if (!ordered) return newest;
+		const floor = delivered.runEnd(0n);
+		if (floor === undefined) return newest;
+		return newest === undefined ? floor : max(newest, floor);
 	}
 
 	// The run to queue for one the serving copy gave up, if it says anything of the track.
@@ -2206,8 +2291,8 @@ class Reader implements ResumeSource {
 	// Take `copy`'s next group past the newest handed out. Under `dispositions`, the serving copy
 	// returns first what its budget skips on the way, which is queued, so a publisher hears of it
 	// before the group, as from a direct reader; only the serving copy's verdicts count.
-	#take(copy: Copy, ordered: boolean, dispositions: boolean, admit?: bigint): Recv {
-		const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
+	#take(copy: Copy, ordered: boolean, delivered: Delivered, dispositions: boolean, admit?: bigint): Recv {
+		const newest = this.#orderedFloor(ordered, delivered);
 		if (ordered && copy === this.#serving()) this.#collectDrops(copy);
 		const serving = dispositions ? this.#serving() : undefined;
 		const recv = take(copy, ordered, newest, copy === serving && "budget", admit);
@@ -2315,15 +2400,12 @@ class Reader implements ResumeSource {
 		let first: { copy: Copy; key: bigint } | undefined;
 		const owing: Copy[] = [];
 		const floor = ordered ? (delivered.runEnd(0n) ?? 0n) : 0n;
+		const nextFloor = this.#orderedFloor(ordered, delivered);
 		const ascending = ordered || rangesPolicy(this.#shell.subscription.peek()?.ranges ?? []).order === "ascending";
 		for (const copy of this.#copies) {
 			if (!this.#feeds(copy)) continue;
 			for (;;) {
-				const key = hooks.peekGroup(
-					copy.sub,
-					ordered,
-					this.#newest === undefined ? undefined : this.#newest + 1n,
-				);
+				const key = hooks.peekGroup(copy.sub, ordered, nextFloor);
 				// At or past `admit`, it stays next, unjudged.
 				if (key === undefined || this.#waits(copy, key) || (admit !== undefined && key >= admit)) break;
 				const deliverable = this.#deliverable(copy, key, delivered, ordered);
@@ -2338,13 +2420,7 @@ class Reader implements ResumeSource {
 					owing.push(copy);
 					break;
 				}
-				const recv = take(
-					copy,
-					ordered,
-					this.#newest === undefined ? undefined : this.#newest + 1n,
-					false,
-					ordered ? key + 1n : undefined,
-				);
+				const recv = take(copy, ordered, nextFloor, false, ordered ? key + 1n : undefined);
 				if (recv.kind !== "group") break;
 				if (deliverable) this.#skip(copy, recv.group.start);
 				recv.group.close();
@@ -3098,6 +3174,9 @@ class Reader implements ResumeSource {
 	}
 
 	untell(start: bigint, end: bigint): void {
+		if (start < end && this.#drops.first) {
+			this.#drops = new Queue(subtractRuns([...this.#drops], [{ start, end }]));
+		}
 		for (const copy of this.#copies) hooks.untell(copy.sub, start, end);
 	}
 
@@ -3211,8 +3290,7 @@ class Reader implements ResumeSource {
 	rescanDrops(): void {
 		// The front also remembers skips learned from copies it no longer serves.
 		this.#skipsView = undefined;
-		const serving = this.serving();
-		if (serving) hooks.rescanDrops(serving);
+		for (const copy of this.#copies) hooks.rescanDrops(copy.sub);
 	}
 
 	/** Whether the copy serving now places ranges as its publisher would; see `hooks.placesAsUpstream`. */

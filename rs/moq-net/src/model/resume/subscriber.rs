@@ -21,6 +21,16 @@ pub(super) fn retry<T>(waiter: &kio::Waiter, mut poll: impl FnMut() -> Option<Po
 }
 
 impl Subscriber {
+	/// Rejudge the logical record's stale reports against the current clamped front budget.
+	pub(in super::super) fn rejudge(&mut self, record: &mut Record, withdrawn: Option<&mut RangeSet<u64>>) {
+		let reopened = self.reader().rejudge(record, withdrawn.is_some());
+		if let Some(withdrawn) = withdrawn {
+			for range in reopened.iter() {
+				withdrawn.insert(range.clone());
+			}
+		}
+	}
+
 	pub(in super::super) fn follow(&self, frontier: Option<&Arc<stats::Frontier>>) {
 		let mut reader = self.reader();
 		reader.frontier = frontier.map(Arc::downgrade).unwrap_or_default();
@@ -84,6 +94,7 @@ impl Subscriber {
 		scan: &mut track::Scan,
 		parks: bool,
 		record: &mut Record,
+		withdrawn: Option<&mut RangeSet<u64>>,
 		waiter: &kio::Waiter,
 	) -> Poll<std::result::Result<Option<Candidate>, Failure>> {
 		let ordered = scan.ordered();
@@ -97,6 +108,14 @@ impl Subscriber {
 			// Registered before looking, so a route change from here on wakes the read,
 			// even on a path that parks without looking at the route.
 			reader.route.register(waiter);
+			// Rejudge before polling copies so a widened budget untells copies before their
+			// cursor's `Cursor::rejudge` consumes stale miss verdicts.
+			let reopened = reader.rejudge(record, withdrawn.is_some());
+			if let Some(withdrawn) = withdrawn {
+				for range in reopened.iter() {
+					withdrawn.insert(range.clone());
+				}
+			}
 			let polled = retry(waiter, || reader.poll_first(scan, parks, record, waiter));
 			// Below the cap: a read that ran out under a lowered cap, its window or the track
 			// having ended, still owes what lies above it. A read that ended leaves the gate
@@ -616,18 +635,39 @@ impl Subscriber {
 		serving.and_then(|serving| serving.max_age_bound())
 	}
 
-	/// The budget covering an ordered gap about to go out, as in `Reader::take_drops_below`.
-	pub(in super::super) fn gap_budget(&self) -> Budget {
-		let mut reader = self.reader();
-		let bound = reader
+	/// The parts of `run` the serving copy still holds as a received stale run; see
+	/// [`track::Subscriber::stale_held`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(in super::super) fn stale_held(&self, run: std::ops::Range<u64>) -> RangeSet<u64> {
+		let reader = self.reader();
+		let Some(copy) = reader
 			.copies
 			.last()
 			.filter(|copy| Some(copy.generation) == reader.generation)
-			.and_then(|copy| match &copy.sub {
-				Sub::Ready(sub) => sub.max_age_bound(),
-				_ => None,
+		else {
+			return RangeSet::new();
+		};
+		match &copy.sub {
+			Sub::Ready(sub) => sub.stale_held(run),
+			Sub::Pending(..) => RangeSet::new(),
+		}
+	}
+
+	/// Bumped whenever [`Self::stale_held`] may have changed, including across inner route switches;
+	/// see [`track::Subscriber::stale_revision`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(in super::super) fn stale_revision(&self) -> u64 {
+		let reader = self.reader();
+		let generation = reader.generation.unwrap_or(0);
+		let rev = reader
+			.copies
+			.last()
+			.filter(|copy| Some(copy.generation) == reader.generation)
+			.map_or(0, |copy| match &copy.sub {
+				Sub::Ready(sub) => sub.stale_revision(),
+				Sub::Pending(..) => 0,
 			});
-		reader.budget().clamped(bound)
+		generation.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ rev
 	}
 
 	/// When the latest group any copy caches at `keys` landed: a group a replaced copy
@@ -688,7 +728,8 @@ impl Subscriber {
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
-		self.reader().poll_drop(record, key_order, probe, waiter)
+		let mut reader = self.reader();
+		reader.poll_drop(record, key_order, probe, waiter)
 	}
 
 	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].

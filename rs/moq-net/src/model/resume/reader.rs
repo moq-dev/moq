@@ -89,6 +89,14 @@ pub(super) struct Reader {
 	/// Runs the serving copy gave up that the reader has yet to report; see
 	/// [`Reader::poll_drop`].
 	pub(super) drops: RangeMap<u64, track::Hole>,
+	/// Conservative hint: true while [`Self::drops`] may hold a stale drop that a widening could reopen.
+	pub(super) stale_drops: bool,
+	/// The effective `(budget, withdrawable)` pair [`Self::rejudge`] last ran under, so steady-state
+	/// polls skip rescanning queued drops and records in O(1).
+	pub(super) rejudged: Option<(Budget, bool)>,
+	/// The last resolved copy freshness bound, kept across route switches while the newest copy's
+	/// track info is still resolving so buffered stale reports are not falsely unclamped mid-switch.
+	pub(super) max_age_bound: Option<Duration>,
 	/// The part of [`Self::drops`] that is a received stale run the serving copy held, which
 	/// a new upstream subscription can supersede. Kept apart so a poll costs these runs, not every queued one.
 	pub(super) received: RangeSet<u64>,
@@ -488,8 +496,19 @@ impl Reader {
 			(generation, serving.clone(), harvest.clone())
 		};
 		self.generation = Some(generation);
+		// Capture the outgoing copy's resolved bound before the new copy (possibly unresolved)
+		// takes over or `let_go` drops the old copy.
+		if let Some(resolved) = self
+			.copies
+			.iter()
+			.rev()
+			.find_map(|copy| copy.track.resolved_max_age_bound())
+		{
+			self.max_age_bound = resolved;
+		}
 		// What a former route gave up is no verdict on the one that serves now.
 		self.drops = RangeMap::new();
+		self.stale_drops = false;
 		self.received = RangeSet::new();
 		self.received_checked = None;
 		if serving.is_some() && self.copies.last().is_some_and(|copy| copy.generation == generation) {
@@ -1881,11 +1900,7 @@ impl Reader {
 			self.remove_drop(run);
 		}
 		for (run, hole, received) in given_up {
-			match received {
-				true => self.received.insert(run.clone()),
-				false => self.received.remove(run.clone()),
-			}
-			self.drops.insert(run, hole);
+			self.insert_drop(run, hole, received);
 		}
 	}
 
@@ -1922,6 +1937,7 @@ impl Reader {
 		// take a wake meant for the read.
 		let serving = self.generation;
 		let mut bound = None;
+		let mut given_up = Vec::new();
 		if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving)
 			&& let Sub::Ready(sub) = &mut copy.sub
 		{
@@ -1934,12 +1950,11 @@ impl Reader {
 				}
 				// As in `collect_drops`: a stale run the copy holds may be superseded later.
 				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-				match received {
-					true => self.received.insert(run.clone()),
-					false => self.received.remove(run.clone()),
-				}
-				self.drops.insert(run, hole);
+				given_up.push((run, hole, received));
 			}
+		}
+		for (run, hole, received) in given_up {
+			self.insert_drop(run, hole, received);
 		}
 		let feeding = self.feeding();
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
@@ -2160,10 +2175,98 @@ impl Reader {
 		}
 	}
 
+	/// The reader's budget clamped to the serving copy's max-age bound, matching what the serving
+	/// copy can ask upstream. Retains the last resolved bound while a new route's info is still
+	/// resolving, even if the replaced copy has already been let go.
+	pub(super) fn gap_budget(&mut self) -> Budget {
+		if let Some(resolved) = self
+			.copies
+			.iter()
+			.rev()
+			.find_map(|copy| copy.track.resolved_max_age_bound())
+		{
+			self.max_age_bound = resolved;
+		}
+		self.budget().clamped(self.max_age_bound)
+	}
+
+	/// Rejudge stale pending runs, queued copy drops, and (when `withdrawable`) unreturned stale
+	/// reports against the current clamped front budget, untelling copies before their next poll
+	/// so widened fills ask again.
+	pub(super) fn rejudge(&mut self, record: &mut Record, withdrawable: bool) -> RangeSet<u64> {
+		if !record.has_stale(withdrawable) && !self.stale_drops {
+			self.rejudged = None;
+			return RangeSet::new();
+		}
+		self.sync(&kio::Waiter::noop());
+		let budget = self.gap_budget();
+		if self
+			.rejudged
+			.as_ref()
+			.is_some_and(|(last, prev)| *prev == withdrawable && *last == budget)
+		{
+			return RangeSet::new();
+		}
+		self.rejudged = Some((budget.clone(), withdrawable));
+		let mut reopened = record.rejudge(&budget, withdrawable);
+		if self.stale_drops {
+			let mut has_stale = false;
+			let mut drops = Vec::new();
+			for (range, hole) in self.drops.iter() {
+				let Some(judged) = hole.stale_budget() else {
+					continue;
+				};
+				for (part, within) in budget.runs(range.clone()) {
+					if within > judged {
+						drops.push(part);
+					} else {
+						has_stale = true;
+					}
+				}
+			}
+			self.stale_drops = has_stale;
+			for range in drops {
+				self.remove_drop(range.clone());
+				for untold in record.untold(range) {
+					reopened.insert(untold);
+				}
+			}
+		}
+		if reopened.is_empty() {
+			return reopened;
+		}
+		for range in reopened.iter() {
+			self.untell(range.clone());
+		}
+		self.rescan_drops();
+		reopened
+	}
+
+	/// Record a queued copy drop, marking `stale_drops` and invalidating `rejudged` if a stale
+	/// drop enters narrower than the last rejudged budget.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn insert_drop(&mut self, run: std::ops::Range<u64>, hole: track::Hole, received: bool) {
+		match received {
+			true => self.received.insert(run.clone()),
+			false => self.received.remove(run.clone()),
+		}
+		if let Some(judged) = hole.stale_budget() {
+			self.stale_drops = true;
+			if self
+				.rejudged
+				.as_ref()
+				.is_some_and(|(budget, _)| budget.runs(run.clone()).into_iter().any(|(_, within)| within > judged))
+			{
+				self.rejudged = None;
+			}
+		}
+		self.drops.insert(run, hole);
+	}
+
 	/// Forget every copy's report of `range`, so the copy serving when the reader's ranges ask
 	/// for it again reports it again: each copy's record would otherwise hold it as reported.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn untell(&mut self, range: std::ops::Range<u64>) {
+		self.remove_drop(range.clone());
 		for copy in &mut self.copies {
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.untell(range.clone());
@@ -2171,7 +2274,6 @@ impl Reader {
 		}
 	}
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn rescan_drops(&mut self) {
 		for copy in &mut self.copies {
 			if let Sub::Ready(sub) = &mut copy.sub {
@@ -2184,6 +2286,9 @@ impl Reader {
 	pub(super) fn remove_drop(&mut self, run: std::ops::Range<u64>) {
 		self.received.remove(run.clone());
 		self.drops.remove(run);
+		if self.drops.is_empty() {
+			self.stale_drops = false;
+		}
 	}
 
 	/// Whether a queued drop goes unreported, as keys `record` already handed out or passed.

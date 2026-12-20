@@ -5204,7 +5204,7 @@ impl TrackRun {
 		let record = self.track.record_mut();
 		let history = record.untold(reach..placed);
 		for gap in history.iter() {
-			record.tell(gap.clone(), Report::Withdrawable);
+			record.tell(gap.clone(), Report::Stale(budget));
 		}
 		self.history.extend(history);
 	}

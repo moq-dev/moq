@@ -505,7 +505,7 @@ fn withdrawable_report_stays_distinct_and_untell_preserves_delivered() {
 		record.report(11..12, &Hole::stale(Duration::from_secs(1)), true),
 		Some(11..12)
 	);
-	assert_eq!(record.reported.get(&11), Some(&Report::Withdrawable));
+	assert_eq!(record.reported.get(&11), Some(&Report::Stale(Duration::from_secs(1))));
 	assert!(!record.delivered.contains(11), "a stale drop is never delivered");
 
 	// Passing 11 in `delivered` and then withdrawing its report keeps `delivered` intact.
@@ -598,7 +598,7 @@ fn structural_coalescing_matches_reference_model() {
 						false => Hole::Drop,
 					};
 					let expected_report = match stale && withdrawable {
-						true => Report::Withdrawable,
+						true => Report::Stale(Duration::from_secs(1)),
 						false => Report::Final,
 					};
 					let expected: Vec<u64> = (start..end).filter(|k| !reported.contains_key(k)).collect();
@@ -941,7 +941,7 @@ fn debt_fold_preserves_withdrawable_reports_and_beside_verdicts() {
 	record.delivered.insert(100);
 	record.delivered.fold_below(100, None);
 	record.tell(0..20, Report::Final);
-	record.tell(20..30, Report::Withdrawable);
+	record.tell(20..30, Report::Stale(Duration::from_secs(1)));
 	record.tell(30..100, Report::Final);
 	let mut beside = GivenUp(RangeSet::new());
 	beside.0.insert(5..10);
@@ -951,15 +951,18 @@ fn debt_fold_preserves_withdrawable_reports_and_beside_verdicts() {
 	owe(&track, pool.used());
 	record.settle(|| track.clone(), &mut beside, Standing::default());
 
-	assert_eq!(record.floor, 20, "floor must stop before Report::Withdrawable");
+	assert_eq!(
+		record.floor, 20,
+		"floor must stop before Report::Stale(Duration::from_secs(1))"
+	);
 	assert_eq!(
 		record.reported.get(&25),
-		Some(&Report::Withdrawable),
-		"withdrawable report must stay Report::Withdrawable after debt fold"
+		Some(&Report::Stale(Duration::from_secs(1))),
+		"withdrawable report must stay Report::Stale(Duration::from_secs(1)) after debt fold"
 	);
 	assert!(
 		beside.0.contains(&25),
-		"beside stale verdict under Report::Withdrawable must survive debt fold"
+		"beside stale verdict under Report::Stale(Duration::from_secs(1)) must survive debt fold"
 	);
 	assert!(!beside.0.contains(&5) && !beside.0.contains(&45));
 }
@@ -1034,14 +1037,14 @@ fn fruitless_skip_scans_back_off_under_sustained_debt() {
 	);
 }
 
-/// Moving ranges past a wide `Report::Withdrawable` stale gap must jump straight to the
+/// Moving ranges past a wide `Report::Stale(Duration::from_secs(1))` stale gap must jump straight to the
 /// report's end during retirement rather than stepping one key at a time across the gap.
 #[test]
 fn retire_skips_wide_withdrawable_report_in_one_step() {
 	let (_pool, track) = account();
 	let mut record = Record::default();
 	let wide_end = 1_000_000_000u64;
-	record.tell(10..wide_end, Report::Withdrawable);
+	record.tell(10..wide_end, Report::Stale(Duration::from_secs(1)));
 	record.delivered.insert(wide_end + 10);
 	record.delivered.insert(wide_end + 20);
 	record.settle(
@@ -1059,7 +1062,7 @@ fn retire_skips_wide_withdrawable_report_in_one_step() {
 	);
 	assert_eq!(
 		record.reported.get(&10),
-		Some(&Report::Withdrawable),
+		Some(&Report::Stale(Duration::from_secs(1))),
 		"wide withdrawable report must stay intact after range retirement"
 	);
 }
@@ -1076,13 +1079,19 @@ fn debt_fold_visits_many_withdrawable_reports_linearly() {
 	}
 	for i in 0..1_000u64 {
 		let start = 10_000 + i * 2;
-		record.tell(start..start + 1, Report::Withdrawable);
+		record.tell(start..start + 1, Report::Stale(Duration::from_secs(1)));
 	}
 	record.settle(|| track.clone(), &mut (), Standing::default());
 	owe(&track, pool.used());
 	record.settle(|| track.clone(), &mut (), Standing::default());
-	assert_eq!(record.reported.get(&10_000), Some(&Report::Withdrawable));
-	assert_eq!(record.reported.get(&(10_000 + 999 * 2)), Some(&Report::Withdrawable));
+	assert_eq!(
+		record.reported.get(&10_000),
+		Some(&Report::Stale(Duration::from_secs(1)))
+	);
+	assert_eq!(
+		record.reported.get(&(10_000 + 999 * 2)),
+		Some(&Report::Stale(Duration::from_secs(1)))
+	);
 }
 
 /// When a serving cache only retains the last few declared skips, checking newly formed tail
@@ -1187,7 +1196,7 @@ fn late_skip_proofs_compact_on_the_full_scan() {
 	assert!(record.reported.is_empty());
 }
 
-/// When a `Report::Withdrawable` run sits directly at `self.floor` over a delivered prefix,
+/// When a `Report::Stale(Duration::from_secs(1))` run sits directly at `self.floor` over a delivered prefix,
 /// debt folding must still jump past it and fold fragmented final stretches above it.
 #[test]
 fn debt_fold_continues_past_withdrawable_report_at_floor() {
@@ -1195,7 +1204,7 @@ fn debt_fold_continues_past_withdrawable_report_at_floor() {
 	let mut record = Record::default();
 	record.delivered.insert_run(0..100);
 	record.tell(0..10, Report::Final);
-	record.tell(10..20, Report::Withdrawable);
+	record.tell(10..20, Report::Stale(Duration::from_secs(1)));
 	// Fragmented final reports above the withdrawable report sitting at floor 10.
 	record.tell(30..40, Report::Final);
 	record.tell(50..60, Report::Final);
@@ -1203,10 +1212,13 @@ fn debt_fold_continues_past_withdrawable_report_at_floor() {
 	owe(&track, pool.used());
 	record.settle(|| track.clone(), &mut (), Standing::default());
 
-	assert_eq!(record.floor, 10, "floor must stop at Report::Withdrawable");
+	assert_eq!(
+		record.floor, 10,
+		"floor must stop at Report::Stale(Duration::from_secs(1))"
+	);
 	assert_eq!(
 		record.reported.get(&15),
-		Some(&Report::Withdrawable),
+		Some(&Report::Stale(Duration::from_secs(1))),
 		"withdrawable report at floor stays withdrawable"
 	);
 	assert_eq!(
@@ -1469,4 +1481,68 @@ fn an_unpressed_fold_steps_over_open_misses_whole() {
 	assert_eq!(record.floor, 150, "the floor stops at the asked miss");
 	assert!(record.delivered.covers(WIDE..WIDE + 400), "folded above them");
 	assert!(!record.delivered.contains(WIDE - 1), "the stale miss is kept");
+}
+
+/// Rejudging evaluates piecewise multi-range budgets, splits partially widened stale runs, keeps
+/// final reports settled, and leaves reported stale runs untouched when not withdrawable.
+#[test]
+fn rejudge_splits_multi_range_budgets_and_respects_withdrawable() {
+	use crate::model::subscription::{Joining, Range, Start, Unheld, Window};
+	use std::collections::BTreeMap;
+
+	let narrow = Duration::from_secs(1);
+	let wide = Duration::from_secs(10);
+	let ranges: BTreeMap<u64, Range> = [
+		(
+			0,
+			Range {
+				start: Start::Live {
+					min: None,
+					max: Some(narrow),
+				},
+				end: Some(5),
+				..Default::default()
+			},
+		),
+		(
+			1,
+			Range {
+				start: Start::Live {
+					min: None,
+					max: Some(wide),
+				},
+				end: Some(10),
+				..Default::default()
+			},
+		),
+	]
+	.into();
+	let placed = |key| match key {
+		0 => Joining::At(0),
+		_ => Joining::At(5),
+	};
+	let budget = Window::keyed_since(ranges, placed, Some(9), &Unheld).budget();
+
+	let mut record = Record::default();
+	record.tell(0..1, Report::Final);
+	record.tell(1..10, Report::Stale(narrow));
+	// Overlapping final (0..1) and stale (1..10) plus untold (10..20).
+	record.pending.insert(0..20, Pending::own(Hole::stale(narrow)));
+
+	// Wire / non-withdrawable rejudge only reopens untold pending stale stretches, never reported ones.
+	let non_withdrawable = record.rejudge(&budget, false);
+	assert_eq!(non_withdrawable.iter().cloned().collect::<Vec<_>>(), vec![10..20]);
+	assert_eq!(record.reported.get(&7), Some(&Report::Stale(narrow)));
+	assert!(record.pending.get(&3).is_some());
+	assert!(record.pending.get(&7).is_none());
+	assert!(record.pending.get(&15).is_none());
+
+	// Withdrawable rejudge splits the reported stale run, keeping 1..5 stale and 0..1 final,
+	// and never reopens a final report even when a widened pending stale run overlaps it.
+	record.pending.insert(0..8, Pending::own(Hole::stale(narrow)));
+	let withdrawable = record.rejudge(&budget, true);
+	assert_eq!(withdrawable.iter().cloned().collect::<Vec<_>>(), vec![5..10]);
+	assert_eq!(record.reported.get(&0), Some(&Report::Final));
+	assert_eq!(record.reported.get(&3), Some(&Report::Stale(narrow)));
+	assert_eq!(record.reported.get(&7), None);
 }

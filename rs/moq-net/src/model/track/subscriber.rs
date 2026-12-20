@@ -95,6 +95,9 @@ pub(super) struct Logical {
 	/// The end of the newest gap an [`Ordered`] read returned, which it read past as a plain
 	/// cursor's next key does. Unlike the delivered floor, a drop reported to it moves nothing.
 	pub(super) passed: u64,
+	/// Stale gaps reported to an [`Ordered`] and withdrawn on a budget widening, drained by
+	/// [`Subscriber::take_withdrawn`].
+	pub(super) withdrawn: RangeSet<u64>,
 }
 
 /// A group a [`Subscriber`] reserved without handing it out; see
@@ -570,7 +573,8 @@ impl Subscriber {
 				polled
 			}
 			Inner::Resume(resume, logical) => {
-				let polled = resume.poll_peek_group(scan, self.parks, &mut logical.record, waiter);
+				let withdrawn = logical.key_order.then_some(&mut logical.withdrawn);
+				let polled = resume.poll_peek_group(scan, self.parks, &mut logical.record, withdrawn, waiter);
 				polled.map(|res| res.map(|candidate| candidate.map(|candidate| Reserved::Resume(Box::new(candidate)))))
 			}
 		}
@@ -1131,7 +1135,7 @@ impl Subscriber {
 	pub(super) fn take_withdrawn(&mut self) -> RangeSet<u64> {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.withdrawn.as_mut().map(std::mem::take).unwrap_or_default(),
-			Inner::Resume(..) => RangeSet::new(),
+			Inner::Resume(_, logical) => std::mem::take(&mut logical.withdrawn),
 		}
 	}
 
@@ -2055,22 +2059,26 @@ impl Subscriber {
 			Inner::Plain(cursor) => cursor.poll_drop(probe, waiter),
 			// Each copy reports to its own route; the logical record keeps one route's run from
 			// going out over what another's already settled.
-			Inner::Resume(resume, logical) => loop {
+			Inner::Resume(resume, logical) => {
 				logical.dropping = true;
-				// What any copy declared skipped, one the front served before too, goes first: a
-				// skip is the most authoritative verdict, so a copy's drop of the same keys, such
-				// as the serving copy giving up a gap it never received, goes out over none of it.
-				if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
-					return Poll::Ready(next);
+				// Rejudge once when pulled so stale reports open before polling copies.
+				resume.rejudge(&mut logical.record, logical.key_order.then_some(&mut logical.withdrawn));
+				loop {
+					// What any copy declared skipped, one the front served before too, goes first: a
+					// skip is the most authoritative verdict, so a copy's drop of the same keys, such
+					// as the serving copy giving up a gap it never received, goes out over none of it.
+					if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
+						return Poll::Ready(next);
+					}
+					if let Some(next) = logical.record.next_pending(logical.key_order) {
+						return Poll::Ready(next);
+					}
+					// Letting a copy go may keep its skips, which the next turn reports.
+					let (range, hole) =
+						std::task::ready!(resume.poll_drop(&mut logical.record, logical.key_order, probe, waiter));
+					logical.record.pending.insert(range, Pending::own(hole));
 				}
-				if let Some(next) = logical.record.next_pending(logical.key_order) {
-					return Poll::Ready(next);
-				}
-				// Letting a copy go may keep its skips, which the next turn reports.
-				let (range, hole) =
-					std::task::ready!(resume.poll_drop(&mut logical.record, logical.key_order, probe, waiter));
-				logical.record.pending.insert(range, Pending::own(hole));
-			},
+			}
 		}
 	}
 
@@ -2451,8 +2459,7 @@ impl Subscriber {
 				.filter(|(_, hole)| hole.stale_budget().is_some())
 				.map(|(held, _)| held.start.max(run.start)..held.end.min(run.end))
 				.collect(),
-			// A front's reader checks its own routes' copies.
-			Inner::Resume(..) => RangeSet::new(),
+			Inner::Resume(resume, _) => resume.stale_held(run),
 		}
 	}
 
@@ -2472,7 +2479,7 @@ impl Subscriber {
 	pub(crate) fn stale_revision(&self) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().data.drops.stale_revision,
-			Inner::Resume(..) => 0,
+			Inner::Resume(resume, _) => resume.stale_revision(),
 		}
 	}
 
