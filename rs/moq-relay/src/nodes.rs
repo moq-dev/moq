@@ -344,10 +344,16 @@ impl Dial {
 			.legs
 			.iter()
 			.all(|(&other, leg)| other == id || leg.transport.is_none());
+		// A newer serving leg covers this leg's latest drop when it connected first.
+		// Compare against the drop, rather than this leg's stale connection time, so
+		// reconnects completed before the handoff remain visible.
 		let overlapped = observation
-			.last_disconnected
-			.zip(peer.last_disconnected)
-			.is_some_and(|(dropped, previous)| dropped < previous);
+			.last_connected
+			.zip(peer.last_connected)
+			.zip(observation.last_disconnected)
+			.is_some_and(|((leg_connected, peer_connected), dropped)| {
+				leg_connected < peer_connected && peer_connected < dropped
+			});
 		peer.last_connected = last_connected;
 		let leg = Leg {
 			dial: self.peer.clone(),
