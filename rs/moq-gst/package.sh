@@ -143,9 +143,13 @@ esac
 
 mkdir -p "$OUTPUT_DIR"
 
+# Binary redistributions must carry the notices of the third-party code the plugin links.
+NOTICES_PATH="$(mktemp)"
+trap 'rm -f "$NOTICES_PATH"' EXIT
+"$WORKSPACE_DIR/sh/notices.sh" generate --crate moq-gst --target "$RUST_TARGET" --output "$NOTICES_PATH"
+
 echo ">> Running nfpm ($PACKAGER)..."
-export VERSION ARCH="$PKG_ARCH" PKG_NAME PLUGIN_PATH="$BUILT_SO" PLUGIN_DIR
-export LICENSE_OPUS="$WORKSPACE_DIR/LICENSE-OPUS"
+export VERSION ARCH="$PKG_ARCH" PKG_NAME PLUGIN_PATH="$BUILT_SO" PLUGIN_DIR NOTICES_PATH
 "$WORKSPACE_DIR/sh/rs/package-nfpm.sh" \
     "$WORKSPACE_DIR/packaging/moq-gst/nfpm.yaml" "$PACKAGER" "$OUTPUT_DIR/"
 

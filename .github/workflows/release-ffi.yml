@@ -86,6 +86,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # rs/moq-ffi/build.sh stages the notices of each target's library beside it.
+      - uses: ./.github/actions/cargo-about
+
       # No Rust cache: shipped binaries compile from source rather than from
       # whatever the shared B2 cache holds.
 

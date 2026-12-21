@@ -285,6 +285,15 @@ else: raise AssertionError(args)
                 )
                 for generator in ["uniffi-bindgen-go", "uniffi-bindgen-cpp"]:
                     self.tool(generator, "pass\n")
+                self.tool(
+                    "cargo-about",
+                    """import os, pathlib, sys
+args = sys.argv[1:]
+assert args[args.index("--target") + 1] == os.environ["NOTICES_TARGET"], args
+pathlib.Path(args[args.index("--output-file") + 1]).write_text("Third-party notices\\n")
+""",
+                )
+                self.env["NOTICES_TARGET"] = target
                 args = [
                     "bash",
                     str(ROOT / "rs/moq-ffi/build.sh"),
@@ -321,6 +330,7 @@ else: raise AssertionError(args)
                     str(self.root / "target").replace("\\", "/"),
                 )
                 staged = self.root / f"dist/moq-ffi-1.2.3-{target}/lib"
+                self.assertEqual((staged / "THIRD-PARTY-NOTICES").read_text(), "Third-party notices\n")
                 if target.endswith("-windows-gnu"):
                     self.assertEqual((staged / "libmoq_ffi.a").read_bytes(), payload)
                 elif not target.endswith("-android"):

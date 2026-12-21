@@ -52,6 +52,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Nix installs its build's notices; Windows generates them.
+      - uses: ./.github/actions/cargo-about
+        if: '!matrix.use_nix'
+
       - name: Parse version
         id: parse
         shell: bash

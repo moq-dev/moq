@@ -1,0 +1,606 @@
+# cargo-about's configuration for the THIRD-PARTY-NOTICES every native artifact ships
+# (sh/notices.sh renders them with notices/about.hbs).
+#
+# The licenses a linked crate may use, in the order a choice prefers them: a crate under
+# any other fails generation. MIT and the BSDs come first because their text carries the
+# crate's copyright line. Keep in step with deny.toml's [licenses] allow.
+accepted = [
+    "MIT",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MPL-2.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+]
+# Build scripts and proc macros' build-time dependencies ship nothing.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# Only a crate's top-level files: scanning its sources too costs ten times as long, and
+# only finds license text cargo-about drops unless its license is the one chosen.
+max-depth = 1
+# cargo-about's own clarification of chrono's combined license file.
+workarounds = ["chrono"]
+
+# Crate clarifications. A path under /MOQ_ROOT/ is in this repository (sh/notices.sh
+# substitutes it); any other is in the crate. A checksum mismatch, as when a bump changes a
+# file, fails generation, so check the new text and update the checksum.
+
+# jpeg-encoder ports libjpeg's encoder, and keeps its IJG license (deny.toml's exception).
+[jpeg-encoder]
+accepted = ["IJG"]
+
+# Crates published without license text, under a choice that includes Apache-2.0:
+# its text names no copyright holder, so the canonical one stands in.
+
+[asn1-rs-impl.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[dasp_sample.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[dispatch2.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[http-cache.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[http-cache-reqwest.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[http-serde.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[is.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[jni.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[jni-macros.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[jni-sys-macros.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[mp4ra-rust.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[ndk.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[ndk-context.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[ndk-sys.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-audio-toolbox.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-av-foundation.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-avf-audio.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-audio.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-audio-types.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-foundation.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-graphics.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-image.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-media.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-services.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-core-video.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-image-io.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-io-kit.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-media-toolbox.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-metal.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-quartz-core.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-replay-kit.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-screen-capture-kit.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-uniform-type-identifiers.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[objc2-video-toolbox.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[profiling.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[r-efi.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[retina.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[rustls-platform-verifier-android.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[str0m-proto.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[web-transport-proto.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[winapi-i686-pc-windows-gnu.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+[winapi-x86_64-pc-windows-gnu.clarify]
+license = "Apache-2.0"
+files = [{ path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }]
+
+# Crates published without license text: notices/vendored/README.md says where each text
+# comes from.
+
+[block2.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE.txt", checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5" },
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE-current.txt", checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54" },
+]
+
+[objc-sys.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE.txt", checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5" },
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE-current.txt", checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54" },
+]
+
+[objc2.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE.txt", checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5" },
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE-current.txt", checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54" },
+]
+
+[objc2-app-kit.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE.txt", checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5" },
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE-current.txt", checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54" },
+]
+
+[objc2-encode.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE.txt", checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5" },
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE-current.txt", checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54" },
+]
+
+[objc2-foundation.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE.txt", checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5" },
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE-current.txt", checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54" },
+]
+
+[objc2-ui-kit.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE.txt", checksum = "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5" },
+    { path = "/MOQ_ROOT/notices/vendored/objc2/LICENSE-current.txt", checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54" },
+]
+
+[cookie-factory.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/cookie-factory/LICENSE", checksum = "d09216dc1ea5f273997667935a8d6514d80f00b89fb6954ecc3a43e0a6e360de" },
+]
+
+[dispatch.clarify]
+license = "MIT"
+files = [{ path = "/MOQ_ROOT/notices/vendored/dispatch/LICENSE", checksum = "81c94fd2d4f9e7e2b75d037449a0d31062463c5d05681d650f7d90d0f7e301d1" }]
+
+[ebml-iterable-specification.clarify]
+license = "MIT"
+files = [{ path = "/MOQ_ROOT/notices/vendored/ebml-iterable/LICENSE", checksum = "de9438b66badf4e4fe664d27689cda73c988c1640c0ab47810cf4bd5a6ecb465" }]
+
+[ebml-iterable-specification-derive.clarify]
+license = "MIT"
+files = [{ path = "/MOQ_ROOT/notices/vendored/ebml-iterable/LICENSE", checksum = "de9438b66badf4e4fe664d27689cda73c988c1640c0ab47810cf4bd5a6ecb465" }]
+
+[hex-slice.clarify]
+license = "MIT"
+files = [{ path = "/MOQ_ROOT/notices/vendored/hex-slice/LICENSE", checksum = "a63142acf3530e1243758928f834871ab0f3626e5e5fab881d38aa1bcc8ac23b" }]
+
+[keyed_priority_queue.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/keyed_priority_queue/LICENSE", checksum = "20572e3a42da3038fd38c485ba5a7986a2b017cde35963e377437043b7dbc61a" },
+]
+
+[openh264.clarify]
+license = "BSD-2-Clause"
+files = [{ path = "/MOQ_ROOT/notices/vendored/openh264/LICENSE", checksum = "060a9189cd98cafa67fa5569c0dd57532e20700d4ac1e707131fd4ae1116bb0c" }]
+
+# With OpenH264's own license, and the ARM header its AArch64 assembly includes.
+[openh264-sys2.clarify]
+license = "BSD-2-Clause"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/openh264/LICENSE", checksum = "060a9189cd98cafa67fa5569c0dd57532e20700d4ac1e707131fd4ae1116bb0c" },
+    { path = "upstream/LICENSE", checksum = "dd5c1c9668512530fa5a96e4c29ac4033d70a7eeb0eed7a42fddb6dd794ebdbb" },
+    { path = "upstream/codec/common/arm64/arm_aarch64_common.h", start = "Copyright (c)  2024, ARM Ltd.", end = "POSSIBILITY OF SUCH DAMAGE.", checksum = "747aaad7b3c37b7134a607b10721705d2edd4939c9f2d6c296c9a59c3805ffa9" },
+]
+
+[sonora-aec3.clarify]
+license = "BSD-3-Clause"
+files = [{ path = "/MOQ_ROOT/notices/vendored/sonora/LICENSE", checksum = "d130affc26760004865ad4fb009f8daf7f6d4b1b738f01fb7623e99c1a275a4a" }]
+
+[usage-argv.clarify]
+license = "MIT"
+files = [{ path = "/MOQ_ROOT/notices/vendored/usage/LICENSE", checksum = "f68207e9c8798c1a64d04ad674e042eddb56d679d5294683e0ae57afff3562d6" }]
+
+[usage-config.clarify]
+license = "MIT"
+files = [{ path = "/MOQ_ROOT/notices/vendored/usage/LICENSE", checksum = "f68207e9c8798c1a64d04ad674e042eddb56d679d5294683e0ae57afff3562d6" }]
+
+[usage-derive.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/usage/LICENSE", checksum = "f68207e9c8798c1a64d04ad674e042eddb56d679d5294683e0ae57afff3562d6" },
+    { path = "NOTICE.md", checksum = "b86007b3c043ec4d8f52979ea3ca6bd91c95f1c5803e0dbc3658cd79eeedf36e" },
+]
+
+[usage-rs.clarify]
+license = "MIT"
+files = [
+    { path = "/MOQ_ROOT/notices/vendored/usage/LICENSE", checksum = "f68207e9c8798c1a64d04ad674e042eddb56d679d5294683e0ae57afff3562d6" },
+    { path = "NOTICE.md", checksum = "b86007b3c043ec4d8f52979ea3ca6bd91c95f1c5803e0dbc3658cd79eeedf36e" },
+]
+
+# Crates whose license text cargo-about misses: lowercase names, a LICENSES/ directory, or
+# one file covering several licenses.
+
+[windows.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-collections.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-core.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-future.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-implement.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-interface.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-link.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-numerics.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-reference.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-result.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-strings.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-sys.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-targets.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-threading.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows-time.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_aarch64_gnullvm.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_aarch64_msvc.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_i686_gnu.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_i686_gnullvm.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_i686_msvc.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_x86_64_gnu.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_x86_64_gnullvm.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+[windows_x86_64_msvc.clarify]
+license = "MIT"
+files = [{ path = "license-mit", checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383" }]
+
+# COPYING names the holder and the choice of licenses, and holds no license text.
+[anymap3.clarify]
+license = "Apache-2.0"
+files = [
+    { path = "COPYING", checksum = "cce3eaac7d45535f0c5421e1a7330933e816265e766f4a94f20442de9da548df" },
+    { path = "/MOQ_ROOT/LICENSE-APACHE", checksum = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" },
+]
+
+[crc-catalog.clarify]
+license = "MIT"
+files = [{ path = "LICENSES/MIT.txt", checksum = "5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5" }]
+
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+files = [
+    { path = "LICENSE", license = "Apache-2.0", checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a" },
+    { path = "LICENSE-LIBM-MIT", license = "MIT", checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997" },
+]
+
+[jpeg-encoder.clarify]
+license = "MIT AND IJG"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "4d022727ea392ebba2fe5e9a5f78c610a0eae506b491f3db29c78b6d430d6503" },
+    { path = "LICENSE-IJG", license = "IJG", checksum = "a21e92ec88aefc6823f0c51994783571a849e8d9b43d9ade61ec9d886776721e" },
+]
+
+# libm ports musl's and FreeBSD's math code: LICENSE.txt names its holders, but not
+# David Schultz's BSD conditions, Sun's notice, or CORE-MATH's copyright, which its
+# source headers carry.
+[libm]
+accepted = ["SunPro"]
+
+[libm.clarify]
+license = "MIT AND BSD-2-Clause AND SunPro"
+files = [
+    { path = "LICENSE.txt", license = "MIT", checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7" },
+    { path = "src/math/exp2.rs", license = "BSD-2-Clause", start = "Copyright (c) 2005 David Schultz", end = "SUCH DAMAGE.", checksum = "7afd40a0a18522c33714aa9d2cbc79573b06b640d966b0285238d964276e0618" },
+    { path = "src/math/acos.rs", license = "SunPro", start = "Copyright (C) 1993 by Sun Microsystems", end = "is preserved.", checksum = "225fa6189c41a64e7d18fd1d25ee2b2f811ef2128cd0082d20fac0299ade8303" },
+    { path = "src/math/acosf.rs", license = "SunPro", start = "Copyright (C) 1993 by Sun Microsystems", end = "is preserved.", checksum = "3e6490bb371bcabc59c987f533ad7bfbd80b026ca901aacd432c2ee981b4fc6c" },
+    { path = "src/math/exp.rs", license = "SunPro", start = "Copyright (C) 2004 by Sun Microsystems", end = "is preserved.", checksum = "2237fb2fea2082fcdd3a2ba3675ee43d062faeccfdb74dd7deee85c3482c06d7" },
+    { path = "src/math/cbrt.rs", license = "MIT", start = "Copyright (c) 2021-2022 Alexei Sibidanov.", end = "Copyright (c) 2021-2022 Alexei Sibidanov.", checksum = "46f707ac3a0645bfe0d58d0b07bd26ab0c6a14d92b8aa3e5867a43d4148a9447" },
+]
+
+[object_store.clarify]
+license = "Apache-2.0"
+files = [
+    { path = "LICENSE.txt", checksum = "240b8a39fdfd2bd3b3539c02e34466334884fc84b056b57f06e9da35323ecd97" },
+    { path = "NOTICE.txt", checksum = "1db0b824a8ebef8fae188c729f03ea91d1a05ff38e600d719de1bf701d225d9e" },
+]
+
+[rcgen.clarify]
+license = "MIT"
+files = [{ path = "LICENSE", checksum = "debe6fed7ac143217c7f533759c54b14f18cd01d5fe195c51d83c2ae2d136cb4" }]
+
+# rind's LICENSE holds every license its code is under, its third-party code's included,
+# so it ships whole; ISC is the choice it offers for its own code.
+[rind.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "d8399f08edf75caab281aee7509a4059f9230b156d8a170e37abd7e9b8fd7c5b" }]
+
+[rind-dimpl.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "d8399f08edf75caab281aee7509a4059f9230b156d8a170e37abd7e9b8fd7c5b" }]
+
+[rind-jsonwebtoken.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "d8399f08edf75caab281aee7509a4059f9230b156d8a170e37abd7e9b8fd7c5b" }]
+
+[rind-object-store.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "d8399f08edf75caab281aee7509a4059f9230b156d8a170e37abd7e9b8fd7c5b" }]
+
+[rind-rcgen.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "d8399f08edf75caab281aee7509a4059f9230b156d8a170e37abd7e9b8fd7c5b" }]
+
+[rind-rustls.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "d8399f08edf75caab281aee7509a4059f9230b156d8a170e37abd7e9b8fd7c5b" }]
+
+[rind-str0m.clarify]
+license = "ISC"
+files = [{ path = "LICENSE", checksum = "d8399f08edf75caab281aee7509a4059f9230b156d8a170e37abd7e9b8fd7c5b" }]
+
+# Notices beside the crate's own license, for code it vendors or ports.
+
+[atomic-waker.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE-THIRD-PARTY", checksum = "6226d0632e2e1a80c23597e964da9812ae193c535fe058154afb034e94167aa5" },
+]
+
+[crossbeam-channel.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", checksum = "5734ed989dfca1f625b40281ee9f4530f91b2411ec01cb748223e7eb87e201ab" },
+    { path = "LICENSE-THIRD-PARTY", checksum = "b16db96b93b1d7cf7bea533f572091ec6bca3234fbe0a83038be772ff391a44c" },
+]
+
+[futures-lite.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE-THIRD-PARTY", checksum = "6226d0632e2e1a80c23597e964da9812ae193c535fe058154afb034e94167aa5" },
+]
+
+[parking.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT", checksum = "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3" },
+    { path = "LICENSE-THIRD-PARTY", checksum = "9a6d7a3c1b8edcc706c4b6c37f8dae9a77f02c7f9051df603f975db136b55419" },
+]
+
+# src/mpsc/queue.rs is Dmitry Vyukov's, under BSD-2-Clause.
+[futures-channel.clarify]
+license = "MIT AND BSD-2-Clause"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd" },
+    { path = "src/mpsc/queue.rs", license = "BSD-2-Clause", start = "Copyright (c) 2010-2011 Dmitry Vyukov", end = "policies, either expressed or implied, of Dmitry Vyukov.", checksum = "8982be7e032ab245da96855a73c509e7e24834e849c398f980ac1e50f0b34186" },
+]
+
+[kodecs-vaapi.clarify]
+license = "BSD-3-Clause AND MIT"
+files = [
+    { path = "LICENSE", license = "BSD-3-Clause", checksum = "3abff8ddf961dfaf4b0cb5dc49a60da7f7c1f40db2c77a82c564349db91a8b04" },
+    { path = "LICENSE.libva", license = "MIT", checksum = "c86a782ee845b52472dae9b9d79fb915d333628ac0efe49cdce63644814931de" },
+]
+
+# src/gcc/ ports WebRTC's congestion control.
+[kongest.clarify]
+license = "MIT AND BSD-3-Clause"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "4b2d0aca6789fa39e03d6738e869ea0988cceba210ca34ebb59c15c463e93a04" },
+    { path = "src/gcc/LICENSE", license = "BSD-3-Clause", checksum = "ab00a482b6a3902e40211b43c5d0441962ea99b6cc7c25c0f243fa270b78d482" },
+    { path = "src/gcc/PATENTS", license = "BSD-3-Clause", checksum = "01462e2068d1a04c2274f3389773014c14ed9bc3446b28303543bd3e3c064145" },
+]
+
+[miniz_oxide.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE-MIT.md", checksum = "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d" },
+    { path = "LICENSE", checksum = "4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b" },
+]
+
+[moka.clarify]
+license = "MIT AND Apache-2.0"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "7fe7e5e13e445074314ba0aa12ec2e71132931632876ba27b98a1020cf24eb57" },
+    { path = "LICENSE-APACHE", license = "Apache-2.0", checksum = "021f4a01e58372b826203064fac216e15d51e07f7739b8ca33d4b746ec8abb3b" },
+    { path = "NOTICE", license = "Apache-2.0", checksum = "f6d3f84b39d597c19748c6b50a04abe1634edb3c0b15392daa217ec44119f652" },
+]
+
+[regex-syntax.clarify]
+license = "MIT AND Unicode-3.0"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb" },
+    { path = "src/unicode_tables/LICENSE-UNICODE", license = "Unicode-3.0", checksum = "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3" },
+]
+
+# src/subject_name/ and src/crl/ carry their authors' ISC headers.
+[rustls-webpki.clarify]
+license = "ISC"
+files = [
+    { path = "LICENSE", checksum = "5b698ca13897be3afdb7174256fa1574f8c6892b8bea1a66dd6469d3fe27885a" },
+    { path = "src/subject_name/mod.rs", start = "Copyright 2022 Rafael", end = "OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.", checksum = "9fbef21ebbdf736edcdadb087f3fd76620a8fdea779691524edddbbd8d6ef1a5" },
+    { path = "src/crl/mod.rs", start = "Copyright 2023 Daniel McCarney", end = "OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.", checksum = "d68ec5cbcf80ef02f43343b35f2164c0d9fd20e9dee53251fb3315cc975247e6" },
+]
+
+[tikv-jemalloc-sys.clarify]
+license = "MIT AND BSD-2-Clause"
+files = [
+    { path = "LICENSE-MIT", license = "MIT", checksum = "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397" },
+    { path = "jemalloc/COPYING", license = "BSD-2-Clause", checksum = "94aa2caa98c25d942f58b956c71dba6a99ff98fc3a31cbc669fe2a4cd0268b53" },
+]
+
+[wayland-protocols.clarify]
+license = "MIT"
+files = [
+    { path = "LICENSE.txt", checksum = "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161" },
+    { path = "protocols/COPYING", checksum = "f1a2b233e8a9a71c40f4aa885be08a0842ac85bb8588703c1dd7e6e6502e3124" },
+]

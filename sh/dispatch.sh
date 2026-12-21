@@ -281,7 +281,7 @@ demo_scope() {
 module swift '^(sdk/|\.cargo/config\.toml$|flake\.lock$|swift/|sh/swift/|rs/moq-ffi/|rs/uniffi-bindgen/|doc/lib/swift/|doc/lib/samples\.sh$)' \
     fix
 module go '^(sdk/|\.cargo/config\.toml$|go/|sh/go/|rs/moq-ffi/|doc/lib/go/|doc/lib/samples\.sh$)' \
-    tools='cargo go uniffi-bindgen-go' compiles=check fix
+    tools='cargo cargo-about go uniffi-bindgen-go' compiles=check fix
 module drafts '^(drafts/|sh/drafts/|doc/\.vitepress/drafts\.ts$)' \
     tools='bun uv kramdown-rfc xml2rfc'
 # rumdl, configured in .rumdl.toml.
@@ -296,8 +296,8 @@ module gh '' \
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
 # that pins their tools. Local checks let Quest select and cache individual
 # tests. The merge queue and host toolchains keep the uncached xtask runner.
-module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|infra/go/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
-    tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm shellcheck shfmt' compiles=check flake=swole
+module tooling '^(rs/xtask/|sdk/|quest\.toml$|sh/|fuzz/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|about\.toml$|notices/|LICENSE-APACHE$|rs/moq-ffi/build\.sh$|go/wrapper/|infra/maven/|infra/go/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+    tools='bun python3 uv cargo cargo-about release-plz clippy-driver dpkg-deb nfpm rpm shellcheck shfmt' compiles=check flake=swole
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
 module drill '^(rs/|test/drill/)'
@@ -322,9 +322,11 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
-# The notices (LICENSE-OPUS, LICENSE-IJG) linking artifacts ship against the resolved crates'.
-module license_notices '^(LICENSE-(OPUS|IJG)|Cargo\.(toml|lock)|sh/license-notices\.sh)$' \
-    tools='cargo jq'
+# Every crate a native artifact can link has license text, so its package step can
+# generate THIRD-PARTY-NOTICES: the lockfile and manifests pick the crates, and a
+# workspace crate's license file (any case) may add a text of its own.
+module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|about\.toml|sh/notices\.sh|LICENSE-APACHE)$|^rs/.*/([Ll][Ii][Cc][Ee][Nn][CcSs][Ee]|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]|[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt]|[Nn][Oo][Tt][Ii][Cc][Ee]|[Pp][Aa][Tt][Ee][Nn][Tt][Ss])[^/]*$' \
+    tools='cargo cargo-about'
 # deny.toml alone can only move its bans, which `rs lint` runs on every Rust
 # diff, so it runs those rather than the Rust build.
 module deny '^deny\.toml$' \
@@ -619,7 +621,7 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
-        check:license_notices) run sh/license-notices.sh ;;
+        check:notices) run sh/notices.sh check ;;
         check:deny) run just rs bans ;;
         check:cargo_patch) run uv run --no-project --python '>=3.11' python sh/cargo-patch.py ;;
         check:coverage_tables) run python3 sh/coverage-tables.py ;;

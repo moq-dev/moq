@@ -288,6 +288,10 @@
           # same artifact ships in both .deb and .rpm. No docker needed.
           cargo-zigbuild
           zig
+
+          # Generates the THIRD-PARTY-NOTICES native artifacts ship (sh/notices.sh).
+          # Keep .github/actions/cargo-about's version in step.
+          cargo-about
         ];
 
         # Tools needed to regenerate and sign the apt/rpm repositories.
@@ -397,6 +401,8 @@
           uniffi-bindgen-go
           # `just go audit`, nightly.
           pkgs.govulncheck
+          # sh/go/stage.sh stages the library's THIRD-PARTY-NOTICES, as a release does.
+          pkgs.cargo-about
         ];
 
         # uniffi-bindgen-cpp renders rs/moq-ffi for the CMake builds of cpp/moq and,

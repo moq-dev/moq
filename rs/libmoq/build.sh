@@ -133,12 +133,17 @@ for cmake_file in moq-config.cmake moq-config-version.cmake; do
     fi
 done
 
-# The workspace's dual license, plus the notices of Opus (kodecs-opus, through
-# moq-audio) and jpeg-encoder's IJG code (through moq-video) that libmoq links,
-# which binary redistributions must carry.
-for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE LICENSE-OPUS:LICENSE-OPUS LICENSE-IJG:LICENSE-IJG; do
-    cp "$WORKSPACE_DIR/${license%%:*}" "$PACKAGE_DIR/${license##*:}"
+# The workspace's dual license, plus the notices of the third-party code libmoq
+# links, which binary redistributions must carry: nix installs its build's.
+for license in LICENSE-MIT LICENSE-APACHE; do
+    cp "$WORKSPACE_DIR/$license" "$PACKAGE_DIR/$license"
 done
+if [[ "$TARGET" == *"-windows-"* ]]; then
+    "$WORKSPACE_DIR/sh/notices.sh" generate --crate libmoq --features openh264 --target "$TARGET" \
+        --output "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+else
+    cp "$RESULT_LINK/share/doc/libmoq/THIRD-PARTY-NOTICES" "$PACKAGE_DIR/THIRD-PARTY-NOTICES"
+fi
 
 # Create archive
 cd "$OUTPUT_DIR"

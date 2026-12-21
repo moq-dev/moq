@@ -56,6 +56,10 @@ command -v cargo >/dev/null 2>&1 || {
     echo "go stage: no cargo on PATH" >&2
     exit 1
 }
+command -v cargo-about >/dev/null 2>&1 || {
+    echo "go stage: no cargo-about on PATH" >&2
+    exit 1
+}
 command -v uniffi-bindgen-go >/dev/null 2>&1 || {
     echo "go stage: uniffi-bindgen-go not on PATH" >&2
     echo "  install: cargo install uniffi-bindgen-go --git https://github.com/kixelated/uniffi-bindgen-go --rev v0.10.0-kixelated.3+v0.32.0 --locked" >&2
@@ -152,6 +156,9 @@ rm -rf "$STAGE_LIBS" "$STAGE_BINDINGS" "$STAGE_FFI" "$STAGE_WRAPPER"
 mkdir -p "$STAGE_LIBS" "$STAGE_BINDINGS"
 
 cp "$STATICLIB" "$STAGE_LIBS/"
+# The notices of what the library links, as rs/moq-ffi/build.sh stages a release's.
+"$WORKSPACE_DIR/sh/notices.sh" generate --crate moq-ffi --features openh264 --target "$BUILD_TARGET" \
+    --output "$STAGE_LIBS/THIRD-PARTY-NOTICES"
 
 echo "go stage: generating bindings..." >&2
 uniffi-bindgen-go --library "$CDYLIB" --out-dir "$STAGE_BINDINGS" >&2

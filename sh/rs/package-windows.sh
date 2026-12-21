@@ -96,11 +96,8 @@ trap 'rm -rf "$STAGING"' EXIT
 cp "$BIN_FILE" "$STAGING/$BIN.exe"
 cp "$WORKSPACE_DIR/LICENSE-MIT" "$STAGING/"
 cp "$WORKSPACE_DIR/LICENSE-APACHE" "$STAGING/"
-# moq-cli links Opus (kodecs-opus) and jpeg-encoder's IJG code, whose notices binary
-# redistributions must carry.
-if [[ "$CRATE" == moq-cli ]]; then
-    cp "$WORKSPACE_DIR/LICENSE-OPUS" "$WORKSPACE_DIR/LICENSE-IJG" "$STAGING/"
-fi
+# Binary redistributions must carry the notices of the third-party code it links.
+"$WORKSPACE_DIR/sh/notices.sh" generate --crate "$CRATE" --target "$TARGET" --output "$STAGING/THIRD-PARTY-NOTICES"
 if [[ -f "$CRATE_DIR/README.md" ]]; then
     cp "$CRATE_DIR/README.md" "$STAGING/"
 fi
