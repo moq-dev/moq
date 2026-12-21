@@ -618,7 +618,7 @@ here, rather than as a separate quest):
 Public API: report any relay configuration added, such as a warm cost per
 link. Wire, originally targeting the first wip version after lite-07 as decided
 2026-11-20, and retargeted 2026-12-06 (maintainer, `/quest-plan` on
-[kixel-net](/quest/0.23/kixel-net/moq-service.md)) to `kixel-00-wip` since
+[kixel-net](/quest/0.22.x/kixel-net/moq-service.md)) to `kixel-00-wip` since
 `moq-lite-08-wip` strips relay routing:
 an opt-in multicast-demand advert on Kixel's Route Stream carrying an Instance's
 offer, path, mark, and rank, and its withdrawal, in order with the route messages
@@ -638,7 +638,7 @@ Decided 2026-12-08 (maintainer, /quest-run): accept the warm discount and build 
 
 ## Required
 
-- [MoQ service](/quest/0.23/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
+- [MoQ service](/quest/0.22.x/kixel-net/moq-service.md) - defines the `kixel-00-wip` MoQ service framing that the rank on `SUBSCRIBE` extends
 
 ## Related
 

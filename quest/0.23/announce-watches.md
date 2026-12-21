@@ -21,7 +21,7 @@ lite-07 readiness fix took 80 ms. These local prototypes covered opens
 only. Reproduce the comparison with the landed fix and the repository
 benchmarks before relying on those figures.
 
-- Apply the new framing to `moq-lite-08-wip` edge sessions (routing was already stripped from `moq-lite-08-wip` by [MoQ over Kixel](/quest/0.23/kixel-net/moq-service.md), while `moq-lite-07` keeps its existing edits and route batches). Never mix routing floors with watch IDs.
+- Apply the new framing to `moq-lite-08-wip` edge sessions (routing was already stripped from `moq-lite-08-wip` by [moq-lite-08-wip and kixel-00-wip defaults](/quest/0.23/kixel-net/lite-08-and-defaults.md), while `moq-lite-07` keeps its existing edits and route batches). Never mix routing floors with watch IDs.
 - On the edge, one request opens one `(prefix, Hidden)` watch. Keep
   lite-07's implicit, increasing IDs in request order.
   Cancel by watch ID. Replace prefix-set edits, `More`, `ANNOUNCE_OK`
@@ -73,4 +73,4 @@ Public API stays unchanged. Only the unpublished lite-08 wire changes.
 
 ## Required
 
-- [MoQ over Kixel](/quest/0.23/kixel-net/moq-service.md) - re-adds `moq-lite-08-wip` without relay routing and owns the mixed-cluster bridge
+- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - re-adds `moq-lite-08-wip` without relay routing and owns the mixed-cluster bridge

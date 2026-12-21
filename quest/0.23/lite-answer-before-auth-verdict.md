@@ -28,4 +28,4 @@ Public API: none. Wire: `moq-lite-08-wip` and its draft (`drafts/draft-lcurley-m
 
 ## Required
 
-- [MoQ over Kixel](/quest/0.23/kixel-net/moq-service.md) - re-adds `moq-lite-08-wip` version and ALPN plumbing after the `0.22.0` revert
+- [Add moq-lite-08-wip and enable kixel-00-wip by default](/quest/0.23/kixel-net/lite-08-and-defaults.md) - re-adds `moq-lite-08-wip` version and ALPN plumbing after the `0.22.0` revert

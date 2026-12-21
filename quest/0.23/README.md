@@ -4,8 +4,10 @@
 
 All semver-breaking changes for `0.23`: breaking public API, CLI flag, config
 key, environment variable, and binding changes together with wire-changing and
-combined API+wire work (`kixel-00-wip`, `moq-lite-08-wip`, catalog or container
-format breaks, cache-aware routing, and in-place MPEG-TS descriptor updates).
+combined API+wire work (`moq-lite-08-wip`, `kixel-00-wip` default promotion +
+`@kixel/net` JS + `Service::Datagram`, MoQ `LISTEN`/`PUBLISH` push fan-out,
+catalog or container format breaks, cache-aware routing, and in-place MPEG-TS
+descriptor updates).
 
 ## Plan
 

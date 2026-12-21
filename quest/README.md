@@ -39,13 +39,14 @@ order, digits before letters), so finished version directories retire with
 - [0.22.x](/quest/0.22.x/README.md) (patch-safe additive): additive features,
   scale, telemetry, peripherals, and remaining hardening, parser fuzzing,
   secondary verification waves, video quality, agent guardrails, recurring
-  audits, and relay/transport performance with no public API break and no wire
-  change.
+  audits, relay/transport performance, and strictly additive opt-in
+  default-off unpublished `-wip` wire foundations (such as the Rust
+  `kixel-00-wip` MVP) with no public API break and no frozen wire change.
 - [0.23](/quest/0.23/README.md) (breaking API and wire): all semver-breaking
   changes for `0.23` (public API, CLI, config, env-var, binding, and wire or
-  catalog/container format breaks including `kixel-00-wip` and
-  `moq-lite-08-wip`), plus the recurring breaking-phase `audit-api.md` and
-  `remove-deprecated-apis.md`. Blocked on `0.22.0` and `0.22.x` and parked while
+  catalog/container format breaks including `moq-lite-08-wip`, `kixel-00-wip`
+  default promotion + JS/datagram completion, and MoQ `LISTEN`/`PUBLISH`), plus
+  the recurring breaking-phase `audit-api.md` and `remove-deprecated-apis.md`. Blocked on `0.22.0` and `0.22.x` and parked while
   `version.json` `phase = "additive"`; opens when the maintainer finishes or
   defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
   sets `version.json` `phase = "breaking"`, and removes the phase item
