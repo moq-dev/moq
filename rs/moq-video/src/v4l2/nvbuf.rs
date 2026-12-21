@@ -56,6 +56,23 @@ const NV12_FORMATS: [c_int; 5] = [
 	COLOR_FORMAT_NV12_709_ER,
 	COLOR_FORMAT_NV12_2020,
 ];
+
+/// The same five at 10 bits: `NVBUF_COLOR_FORMAT_NV12_10LE`, `_10LE_ER`, `_10LE_709`,
+/// `_10LE_709_ER` and `_10LE_2020`, in the order of [`NV12_FORMATS`].
+const NV12_10_FORMATS: [c_int; 5] = [29, 37, 38, 39, 40];
+/// The same five at 12 bits: `NVBUF_COLOR_FORMAT_NV12_12LE`, `_12LE_ER`, `_12LE_709`,
+/// `_12LE_709_ER` and `_12LE_2020`.
+const NV12_12_FORMATS: [c_int; 5] = [30, 85, 86, 87, 49];
+
+/// The member of [`NV12_FORMATS`] declaring the colorimetry `format` declares, for an NV12
+/// format of any depth.
+fn eight_bit(format: c_int) -> Option<c_int> {
+	[NV12_FORMATS, NV12_10_FORMATS, NV12_12_FORMATS]
+		.iter()
+		.find_map(|formats| formats.iter().position(|&known| known == format))
+		.map(|at| NV12_FORMATS[at])
+}
+
 /// `NVBUF_LAYOUT_PITCH`, rows the CPU can read.
 const LAYOUT_PITCH: c_int = 0;
 /// `NVBUF_MEM_SURFACE_ARRAY`, the Jetson's native memory, which `NvBufSurfaceMap` can map and
@@ -380,13 +397,14 @@ impl Lib {
 	///
 	/// `libnvv4l2` tags a decoder's buffers with the colorimetry it read from the stream, and
 	/// `00_video_decode` (`video_decode_main.cpp`, `query_and_set_capture`) allocates its
-	/// pitch-linear target in the matching format for the same reason. A source outside the 8-bit
-	/// NV12 family keeps the plain NV12 the pool always used, converted to on the way.
+	/// pitch-linear target in the matching format for the same reason. A 10- or 12-bit source
+	/// takes the 8-bit format of the same colorimetry, so the copy only drops the extra bits.
+	/// Anything else keeps the plain NV12 the pool always used, converted to on the way.
 	pub(crate) fn pooled_format(&self, fd: c_int) -> io::Result<c_int> {
 		let format = color_format(self.surface_of(fd)?);
-		Ok(match NV12_FORMATS.contains(&format) {
-			true => format,
-			false => {
+		Ok(match eight_bit(format) {
+			Some(format) => format,
+			None => {
 				tracing::debug!(format, "a Jetson surface outside the NV12 formats; pooling it as NV12");
 				COLOR_FORMAT_NV12
 			}
@@ -560,7 +578,8 @@ const IDLE_LIMIT: usize = 8;
 
 /// Pitch-linear NV12 surfaces of one size and colour format, which the VIC copies Jetson pictures
 /// into: decoded frames out of the decoder's block-linear buffers, and scaled frames out of other
-/// surfaces. The format is the source's (see [`Lib::pooled_format`]), so neither copy converts.
+/// surfaces. The format is the source's (see [`Lib::pooled_format`]), so neither copy converts
+/// colour.
 ///
 /// Each surface is mapped for reading once, when allocated, so a frame read back on the CPU pays
 /// a cache sync rather than a map.
