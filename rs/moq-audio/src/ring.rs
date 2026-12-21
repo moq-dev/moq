@@ -21,7 +21,7 @@
 // tests below cover both in every build.
 #![cfg_attr(
 	not(feature = "playback"),
-	allow(dead_code, reason = "only playback flushes a ring or reads its depth")
+	expect(dead_code, reason = "only playback flushes a ring or reads its depth")
 )]
 
 pub(crate) mod fade;

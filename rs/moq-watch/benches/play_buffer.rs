@@ -2,7 +2,7 @@
 //!
 //! Run with `cargo bench -p moq-watch --bench play_buffer`.
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]

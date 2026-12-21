@@ -1,7 +1,5 @@
 //! Reading what a side wrote on its lite-07 Announce Stream.
 
-#![allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
-
 /// The first byte of a lite-07 Announce Stream, and its ANNOUNCE_START and
 /// ANNOUNCE_REQUEST messages.
 pub const ANNOUNCE_STREAM: u8 = 3;

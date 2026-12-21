@@ -214,7 +214,6 @@ impl Ledger {
 	/// Stop counting `key` as accounted for: a group that left before it was whole, which a
 	/// later feed sends again. The gap it leaves is as late as `now`, and so is any gap it
 	/// joins, since a gap keeps one age. Returns whether `key` was counted.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn forget(&mut self, key: u64, now: Instant) -> bool {
 		let Some((&start, run)) = self.runs.range(..=key).next_back() else {
 			return false;
@@ -359,7 +358,7 @@ impl Ledger {
 }
 
 // What only a subscription tail and its track's live arrivals use: gap timing, and a proven tail.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Ledger {
 	/// A lite-07 ledger, whose publisher names every start: no gap ever folds, whatever the
 	/// grace or pool pressure, so it never claims a group it did not account for.

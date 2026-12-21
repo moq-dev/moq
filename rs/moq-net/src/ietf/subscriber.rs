@@ -3544,10 +3544,9 @@ struct RunSubscribe {
 	group_fetches: TaskSet,
 	step: RunStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum RunStep {
 	/// Waiting for the gate to admit the request. Nobody wanting the track any more ends a
@@ -3860,11 +3859,6 @@ struct Serving {
 	req: OnceRequest,
 	live: Established,
 }
-
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
-)]
 enum OnceStep {
 	/// Waiting for a listed track's paused subscription to be handed over.
 	Adopt {
@@ -4139,7 +4133,7 @@ impl SubscribeOnce {
 	}
 
 	/// Wait for a listed track's paused subscription to be handed over, and resume it.
-	#[allow(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
+	#[expect(clippy::too_many_arguments, reason = "one step state uses each input directly")]
 	fn adopt(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -4232,7 +4226,7 @@ impl SubscribeOnce {
 	}
 
 	/// Open a fresh request stream and register the request under its ID.
-	#[allow(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
+	#[expect(clippy::too_many_arguments, reason = "one step state uses each input directly")]
 	fn open(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -4320,7 +4314,6 @@ impl SubscribeOnce {
 
 	/// Write the SUBSCRIBE, or the update resuming a held subscription, and park the origin
 	/// request where a session abort can reject it.
-	#[allow(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
 	fn write(
 		&mut self,
 		this: &Subscriber,
@@ -4565,7 +4558,7 @@ impl SubscribeOnce {
 	/// alias releases any data stream that arrived ahead of this control response.
 	/// `unanswered` when a local terminal ended the wait, so the peer still holds the request,
 	/// and `flate` when the peer's SETUP negotiated compressed properties.
-	#[expect(clippy::too_many_arguments, reason = "one step's state, split from the machine")]
+	#[expect(clippy::too_many_arguments, reason = "one step state uses each input directly")]
 	fn accept(
 		&mut self,
 		this: &Subscriber,
@@ -5809,10 +5802,9 @@ struct TrackStatus {
 	timing: crate::util::Learning<Option<Timescale>>,
 	step: StatusStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum StatusStep {
 	Learn(LearnTrackStatus),
@@ -5888,11 +5880,6 @@ impl Asked {
 		Poll::Ready(Err(err))
 	}
 }
-
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
-)]
 enum LearnStep {
 	/// Opening the request stream.
 	Open {
@@ -7140,10 +7127,9 @@ struct RunFill {
 	ended: bool,
 	step: FillStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum FillStep {
 	/// Reading the next object's header.
@@ -7417,10 +7403,9 @@ struct ServeFill {
 	last: Option<std::ops::Range<u64>>,
 	step: ServeStep,
 }
-
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum ServeStep {
 	/// Picking the next run.
@@ -8250,9 +8235,9 @@ struct GroupFetchObjects {
 }
 
 /// Where a fetch object's payload goes.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	reason = "state machine storage keeps its working state inline"
 )]
 enum FetchPayloadRead {
 	Write(FetchPayloadRecv),

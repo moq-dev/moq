@@ -96,7 +96,7 @@ struct Sample {
 }
 
 /// How a segment's samples get their decode durations.
-#[allow(clippy::large_enum_variant, reason = "one per segment cut")]
+#[expect(clippy::large_enum_variant, reason = "one per segment cut")]
 enum Timing {
 	/// From the frames' own presentation times.
 	Inferred {
@@ -141,7 +141,6 @@ enum Fed {
 }
 
 impl Parts {
-	#[allow(clippy::too_many_arguments, reason = "built only by Muxer::parts")]
 	pub(super) fn new(
 		info: super::FragmentInfo,
 		segment: u64,

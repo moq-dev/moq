@@ -249,7 +249,7 @@ impl kio::Task for DatagramOpening {
 }
 
 /// Lifecycle of a datagram consumer, opening through a binding until accepted.
-#[allow(clippy::large_enum_variant, reason = "one per consumer, opening only until accepted")]
+#[expect(clippy::large_enum_variant, reason = "one per consumer, opening only until accepted")]
 enum Datagrams {
 	Opening {
 		name: String,

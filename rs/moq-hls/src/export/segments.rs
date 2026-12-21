@@ -225,10 +225,6 @@ pub(crate) struct Row {
 }
 
 /// A consistent read of the window, for rendering one playlist (the serve path only).
-#[cfg_attr(
-	not(feature = "server"),
-	allow(dead_code, reason = "only the `server` feature uses it")
-)]
 pub(crate) struct Window {
 	/// The `EXT-X-MEDIA-SEQUENCE` of the first listed segment.
 	pub sequence: u64,
@@ -328,10 +324,6 @@ enum Next {
 
 impl State {
 	/// Snapshot the current window. Every row is a complete segment, so all are listed.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	fn window(&self) -> Window {
 		Window {
 			sequence: self.sequence,
@@ -567,10 +559,6 @@ impl Producer {
 	}
 
 	/// Snapshot the current window (serve path).
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub fn window(&self) -> Window {
 		let state = self.state.read();
 		Window {
@@ -766,10 +754,6 @@ impl Producer {
 	}
 
 	/// Poll until the window fails.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub fn poll_failed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		match self.state.poll_ref(waiter, |state| match state.phase {
 			Phase::Failed(_) => Poll::Ready(()),

@@ -512,7 +512,7 @@ impl MediaFoundation {
 				buffer
 			},
 			Surface::I420(_) => self.upload_nv12(frame)?,
-			#[allow(
+			#[expect(
 				unreachable_patterns,
 				reason = "the other surfaces exist only on some platforms and features"
 			)]

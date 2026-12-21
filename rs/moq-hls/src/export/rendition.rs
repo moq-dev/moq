@@ -121,10 +121,6 @@ struct Run {
 /// The rendition's normalized catalog config: what its [tag](segments::tag) hashes and every
 /// [`Muxer`] it builds reads, so a segment URL names the same bytes on every edge, whenever the
 /// edge built the rendition. The publisher's live estimates never reach the bytes.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "one per rendition, so the variant sizes never add up to an allocation's worth; only large when extra features grow the video config"
-)]
 enum Config {
 	Video(VideoConfig),
 	Audio(AudioConfig),
@@ -150,7 +146,7 @@ struct Handle {
 }
 
 /// A rendition's query on its track.
-#[allow(clippy::large_enum_variant, reason = "one per rendition, held in place")]
+#[expect(clippy::large_enum_variant, reason = "one per rendition, held in place")]
 enum Capture {
 	/// Nothing asked yet, a lazy rendition released it, or the lookup failed: the next read
 	/// looks the track up again.
@@ -1584,10 +1580,6 @@ impl Rendition {
 	/// Poll until the broadcast serving this rendition's media settles: `true` once it resolved,
 	/// `false` if it failed, however. A listing advertises only a resolved rendition, so never
 	/// one whose authorization is pending or whose media can't be read.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub(crate) fn poll_resolved(&self, waiter: &kio::Waiter) -> Poll<bool> {
 		self.poll_media(waiter)
 			.poll_broadcast(waiter)
@@ -1596,10 +1588,6 @@ impl Rendition {
 
 	/// Poll until listings of this rendition refuse (see [`check`](Self::check)), waking when its
 	/// media is denied or its media track fails.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub(crate) fn poll_refused(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.poll_media(waiter);
 		let _ = self.live.poll_failed(waiter);
@@ -2096,7 +2084,7 @@ pub(crate) enum Cutting {
 	/// The next part, in order.
 	Part(moq_mux::container::fmp4::Part),
 	/// Every part is cut: back to back, they are the segment, joined once for every reader.
-	Whole(#[cfg_attr(not(feature = "server"), allow(dead_code, reason = "ranges slice it"))] Bytes),
+	Whole(#[cfg_attr(not(feature = "server"), expect(dead_code, reason = "ranges slice it"))] Bytes),
 	/// No more of the segment can be served: it is a stop, a group is gone, or an open segment
 	/// was never listed under its tag. The parts already cut stay valid.
 	Unavailable,
@@ -2191,7 +2179,7 @@ struct Size {
 	bytes: usize,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per segment request, and the reading variant is the working state"
 )]
@@ -2746,7 +2734,7 @@ impl Cut {
 pub(crate) struct LoadInit(Loading);
 
 #[derive(Default)]
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per init load, and the reading variant is the working state"
 )]
@@ -3086,10 +3074,6 @@ struct Recovery {
 }
 
 /// Where a [`WatchMedia`] is.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "one per watched rendition, and the subscribing variant is short-lived"
-)]
 enum Step {
 	Start,
 	/// Waiting for the predecessor to list all it will.
@@ -4508,7 +4492,7 @@ impl InitRead {
 }
 
 /// A subscription to a row's span of groups, read oldest first.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per segment request, and the reading variant is the working state"
 )]

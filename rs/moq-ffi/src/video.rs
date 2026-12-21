@@ -1124,7 +1124,6 @@ impl MoqVideoDecodedFrame {
 			moq_video::Surface::PixelBuffer(pixels) => Some(MoqVideoSurface::PixelBuffer {
 				pointer: pixels.buffer().addr().get() as u64,
 			}),
-			#[allow(unreachable_patterns, reason = "a platform whose every surface has a variant")]
 			_ => Some(MoqVideoSurface::Unknown),
 		})
 	}

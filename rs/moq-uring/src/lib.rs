@@ -37,7 +37,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(
 	not(target_os = "linux"),
-	allow(
+	expect(
 		rustdoc::broken_intra_doc_links,
 		reason = "off Linux the crate compiles to nothing, so these doc links have no target"
 	)

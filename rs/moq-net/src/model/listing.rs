@@ -137,7 +137,7 @@ pub(crate) enum TracksUpdate {
 
 impl Owner {
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn new() -> Self {
 		static NEXT: AtomicU64 = AtomicU64::new(0);
 		Self(NEXT.fetch_add(1, Ordering::Relaxed))
@@ -656,7 +656,7 @@ impl Consumer {
 	/// [`Self::tracks`] for `owner`, ending its older listing of this broadcast with
 	/// `Error::Stream(StreamError::Cancel)`.
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn tracks_as(&self, owner: Owner) -> Result<Tracks, Error> {
 		self.list(Some(owner))
 	}

@@ -586,7 +586,7 @@ impl SessionLimits {
 }
 
 /// Every setting `moq auth serve` merges from its file, declared for the merge's registry.
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
@@ -616,7 +616,7 @@ struct ServeSettings {
 	limits: LimitSettings,
 }
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
@@ -629,7 +629,7 @@ struct PublicSettings {
 	subscribe: Option<Vec<String>>,
 }
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
@@ -644,7 +644,7 @@ struct MtlsSettings {
 	link: Option<String>,
 }
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]

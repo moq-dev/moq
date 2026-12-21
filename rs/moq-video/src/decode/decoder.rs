@@ -573,7 +573,7 @@ fn is_supported_vp9(vp9: &VP9) -> bool {
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use moq_net::Timestamp;

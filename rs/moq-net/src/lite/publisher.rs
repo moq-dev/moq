@@ -3246,7 +3246,7 @@ impl SubscribeServe {
 
 /// Answers a lite-05/06 FETCH stream: one group, or a slice of its frames, streamed in
 /// order and closed with a bare FIN.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -3525,10 +3525,6 @@ mod announce_test;
 /// model layer (`group::Producer::create_frame`) already converted a timed frame into
 /// the track timescale, so its raw value goes straight onto the wire. Mirrors the
 /// decode in the subscriber's `run_group`.
-#[allow(
-	clippy::too_many_arguments,
-	reason = "one FRAME header's fields, each from its own source"
-)]
 fn buffer_frame_info<W: crate::transport::poll::SendStream>(
 	writer: &mut Writer<W, Version>,
 	version: Version,
@@ -3634,10 +3630,6 @@ impl Stamp {
 /// What [`recv_next`] pulled from the one subscriber: the next group to serve, the track
 /// declaring its exclusive final key, or the track finishing (the live edge having
 /// reached that boundary).
-#[allow(
-	clippy::large_enum_variant,
-	reason = "returned and matched at once, never stored, so boxing would only add an allocation per group"
-)]
 enum Recv {
 	Group(group::Consumer),
 	Boundary(lite::SubscribeEnd),
@@ -4483,7 +4475,7 @@ enum Answer {
 }
 
 /// A lite-05/06 subscription's one SUBSCRIBE_START.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per subscription, held in its run loop, so boxing would only add an allocation"
 )]
@@ -7672,11 +7664,6 @@ impl GroupServe {
 	fn serving(&self) -> bool {
 		matches!(self.state, GroupState::Serve { .. })
 	}
-
-	#[allow(
-		clippy::too_many_arguments,
-		reason = "one group stream's header fields and how it is ranked, each from its own source"
-	)]
 	fn new(
 		ctx: GroupContext,
 		key: u64,

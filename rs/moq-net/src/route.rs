@@ -2,7 +2,7 @@
 
 #![cfg_attr(
 	not(feature = "async"),
-	allow(dead_code, unused_imports, reason = "only the async session drives it")
+	expect(dead_code, reason = "only the async session drives it")
 )]
 
 pub(crate) use kixel_net::route::*;

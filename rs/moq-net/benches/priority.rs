@@ -7,7 +7,7 @@ use swole::bench;
 // Compiled straight from source so the queue stays private to the crate; a `pub` re-export
 // just for the bench would widen the crate's surface.
 #[path = "../src/priority.rs"]
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]

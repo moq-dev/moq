@@ -168,7 +168,7 @@ impl Frontier {
 		});
 	}
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn ack(&self, group: u64, time: Timestamp) {
 		let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 		let Some(state) = state.as_mut() else { return };

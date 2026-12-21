@@ -84,11 +84,11 @@
 //! Run with `cargo bench -p moq-net --features _fuzz --bench session`, which runs each case
 //! once, or time them with swole.
 
-#![allow(
+#![expect(
 	dead_code,
 	reason = "the model and relay entry points use different scenario subsets"
 )]
-#![allow(
+#![expect(
 	clippy::disallowed_types,
 	reason = "benchmarks time work independently of the protocol clock"
 )]

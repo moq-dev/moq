@@ -108,7 +108,10 @@ impl Publisher {
 
 	/// The group past the largest published while a subscriber asks for one, which the next
 	/// frame should open with a keyframe, or `None` while the largest serves.
-	#[cfg_attr(not(feature = "capture"), allow(dead_code, reason = "only capture forces keyframes"))]
+	#[cfg_attr(
+		not(feature = "capture"),
+		expect(dead_code, reason = "only capture forces keyframes")
+	)]
 	pub(crate) fn wanted(&self) -> Option<u64> {
 		let track = self.track();
 		let asked = track.demand().poll_refresh(&kio::Waiter::noop());
@@ -171,7 +174,7 @@ impl Publisher {
 	}
 
 	/// Report capture frames the encoder never saw, in the catalog's stats.
-	#[cfg_attr(not(feature = "capture"), allow(dead_code, reason = "only capture skips frames"))]
+	#[cfg_attr(not(feature = "capture"), expect(dead_code, reason = "only capture skips frames"))]
 	pub(crate) fn report_skipped(&self, frames: u64) {
 		match &self.codecs {
 			Codecs::H264 { import, .. } => import.report_skipped(frames),

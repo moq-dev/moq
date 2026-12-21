@@ -105,8 +105,8 @@ impl Log {
 /// one as a global `error`. A span or field filter is an error: `Targets` would read
 /// some forms as a target name that matches nothing.
 #[cfg_attr(
-	feature = "env-filter",
-	allow(dead_code, reason = "only the build without env-filter logs through it")
+	all(feature = "env-filter", not(test)),
+	expect(dead_code, reason = "only the build without env-filter logs through it")
 )]
 fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_subscriber::filter::Targets> {
 	use tracing_subscriber::filter::Targets;

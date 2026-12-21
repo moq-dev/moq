@@ -1663,7 +1663,7 @@ impl Link {
 
 	/// Whether the scope set for the peer leaves out no path in either direction, as when
 	/// none was set and only the origin handles bound it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn admits_whole(&self) -> bool {
 		[Direction::Publish, Direction::Subscribe]
 			.into_iter()

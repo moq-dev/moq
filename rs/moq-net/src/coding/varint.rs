@@ -162,7 +162,7 @@ fn write_leading_ones(value: u64, out: &mut Vec<u8>) {
 
 /// Decode a varint in `form` from the front of `buf`, returning it and the rest of `buf`.
 #[inline(always)]
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(super) fn read(buf: &[u8], form: Form) -> Result<(u64, &[u8]), DecodeError> {
 	match form {
 		Form::Quic => read_quic(buf),
@@ -192,7 +192,7 @@ fn read_quic(buf: &[u8]) -> Result<(u64, &[u8]), DecodeError> {
 }
 
 #[inline(always)]
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 fn read_leading_ones(buf: &[u8]) -> Result<(u64, &[u8]), DecodeError> {
 	let Some((&first, rest)) = buf.split_first() else {
 		return Err(DecodeError::Short);
@@ -278,13 +278,13 @@ pub fn encode_quic<W: bytes::BufMut>(value: u64, w: &mut W) -> Result<(), Encode
 /// Map a signed value onto the unsigned range: `(n << 1) ^ (n >> 63)`.
 ///
 /// Small magnitudes stay small (-1 -> 1, 1 -> 2, -2 -> 3, ...), and all of `i64` fits.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) const fn zigzag(signed: i64) -> u64 {
 	((signed << 1) ^ (signed >> 63)) as u64
 }
 
 /// The inverse of [`zigzag`].
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) const fn unzigzag(value: u64) -> i64 {
 	((value >> 1) as i64) ^ -((value & 1) as i64)
 }

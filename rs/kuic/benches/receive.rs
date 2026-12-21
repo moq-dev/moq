@@ -6,7 +6,7 @@ use bytes::Bytes;
 use kuic::{VarInt, recv, stream::Dir};
 use swole::{Iterations, bench};
 
-#[allow(
+#[expect(
 	dead_code,
 	reason = "a harness shared by several benches, each using only part of it"
 )]

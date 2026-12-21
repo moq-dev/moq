@@ -39,7 +39,6 @@ pub(crate) mod probe;
 mod vpx;
 
 #[cfg(any(apple, test))]
-#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
 mod reorder;
 
 #[cfg(apple)]
@@ -104,10 +103,6 @@ pub(crate) struct Stream {
 	/// Field coding declared by the catalog.
 	pub interlaced: bool,
 	/// The H.264 `profile_idc` the codec string declares.
-	#[cfg_attr(
-		not(all(target_os = "linux", feature = "vaapi")),
-		allow(dead_code, reason = "only VA-API asks its driver by profile")
-	)]
 	pub h264_profile: Option<u8>,
 	/// The catalog's coded size, when the description's SPS pins it. It may be
 	/// the cropped picture size, so the macroblock-aligned size a decoder
@@ -116,19 +111,19 @@ pub(crate) struct Stream {
 	/// could refuse.
 	#[cfg_attr(
 		not(all(target_os = "linux", feature = "nvidia")),
-		allow(dead_code, reason = "only NVDEC checks a size before the first keyframe")
+		expect(dead_code, reason = "only NVDEC checks a size before the first keyframe")
 	)]
 	pub size: Option<Size>,
 	/// Annex-B parameter sets from the description, for a track that carries
 	/// them out of band.
 	#[cfg_attr(
-		not(apple),
-		allow(dead_code, reason = "only VideoToolbox builds its session from them")
+		not(any(apple, test)),
+		expect(dead_code, reason = "only VideoToolbox builds its session from them")
 	)]
 	pub parameter_sets: Option<Bytes>,
 	/// The catalog's `reorder`: the most pictures the publisher declares any
 	/// picture follows in decode order and precedes in presentation order.
-	#[cfg_attr(not(apple), allow(dead_code, reason = "only VideoToolbox reorders its output"))]
+	#[cfg_attr(not(apple), expect(dead_code, reason = "only VideoToolbox reorders its output"))]
 	pub reorder: Option<u8>,
 }
 
@@ -206,7 +201,15 @@ pub(crate) trait Backend {
 
 	/// Flush and collect the tail.
 	#[cfg(test)]
-	#[allow(dead_code, reason = "only the platform backends' tests use it")]
+	#[cfg_attr(
+		not(any(
+			apple,
+			feature = "openh264",
+			feature = "vpx",
+			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
+		)),
+		expect(dead_code, reason = "only backend tests that drain delayed frames use this helper")
+	)]
 	fn flush_all(&mut self) -> Result<Vec<Frame>, Error> {
 		self.flush()?;
 		self.receive_all()

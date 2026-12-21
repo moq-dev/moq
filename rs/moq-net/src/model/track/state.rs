@@ -4694,7 +4694,6 @@ impl TrackState {
 
 	/// The upstream subscription ended with the copy still held: what it cached may go
 	/// stale, so readers get nothing from it until the route answers again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn set_idle(&mut self) {
 		self.data.ingest.stop();
 		let newest = self
@@ -4765,7 +4764,7 @@ impl TrackState {
 	/// read as the live edge, though the route already holds a newer one.
 	///
 	/// [`Error::MalformedTrack`] when the answer is behind the cache; see [`Self::judge`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn set_live(
 		&mut self,
 		largest: Option<Position>,
@@ -4782,7 +4781,7 @@ impl TrackState {
 	/// bounded subscription of history: the cache can never show that group, so the answer
 	/// alone makes it current, and live joins measure from that group. `None` for an answer
 	/// that did not know the largest, which says nothing to judge the cache against.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn set_live_ahead(
 		&mut self,
 		largest: Option<Position>,
@@ -4802,7 +4801,7 @@ impl TrackState {
 	/// take the frames that arrived ahead of the answer as the largest, and read the rest
 	/// of that group as newer. `finished` is `None` for a largest whose frame is not a frame
 	/// ordinal, such as an IETF Object ID, which the cache never records.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn report_answer(&self, largest: Option<Position>, finished: Option<bool>) {
 		if let (Some(largest), Some(finished)) = (largest, finished) {
 			self.cache
@@ -4813,7 +4812,7 @@ impl TrackState {
 	/// [`Self::set_live`] for an answer with no Largest, where the first group the feed
 	/// sent, `first`, stands in for it. A group says nothing of how far the route's feed
 	/// reaches, so the cache is not judged against it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn set_live_from(&mut self, first: Position, start: Option<u64>) {
 		self.answered(Some(first), start, true);
 	}
@@ -4822,7 +4821,7 @@ impl TrackState {
 	/// Largest while the copy held an object, or a Largest before the newest one it held.
 	/// The cache is likely another track, so it is dropped rather than served while the
 	/// copy fails.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn judge(&mut self, largest: Option<Position>) -> Result<()> {
 		let Feed::Idle { held: Some(held), .. } = self.data.upstream.feed else {
 			return Ok(());
@@ -4849,7 +4848,7 @@ impl TrackState {
 
 	/// The newest group an idle copy still shows from its ended feed. Judged by what
 	/// survived: the cancel that idled the copy resets the group in flight.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn idle_cached(&self) -> Option<u64> {
 		let Feed::Idle { newest, .. } = self.data.upstream.feed else {
 			return None;
@@ -4864,7 +4863,7 @@ impl TrackState {
 
 	/// The route answered with `largest`. With `reaches`, its feed reaches that group, so
 	/// readers wait until the cache shows it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn answered(&mut self, largest: Option<Position>, start: Option<u64>, reaches: bool) {
 		if !matches!(self.data.upstream.feed, Feed::Idle { .. }) {
 			return;
@@ -4892,13 +4891,13 @@ impl TrackState {
 	}
 
 	/// Whether readers can already see content at or past `key`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn shows(&self, key: u64) -> bool {
 		self.data.lookup.range(key..).any(|(_, slot)| slot.is_shown())
 	}
 
 	/// The newest live group the cache holds, and the number of frames it has so far.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn newest(&self) -> Option<(u64, u64)> {
 		let (key, slot) = self.live(..).rev().find(|(_, slot)| slot.group.is_started())?;
 		Some((*key, slot.group.frame_count() as u64))
@@ -4906,7 +4905,7 @@ impl TrackState {
 
 	/// The largest position the cache holds: the newest live group's last frame (its head,
 	/// while it has none).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn largest(&self) -> Option<Position> {
 		self.newest().map(|(group, frames)| Position {
 			group,
@@ -5155,7 +5154,7 @@ impl TrackState {
 	}
 
 	/// Abort shared track state without extending its publisher lifetime.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort(producer: &kio::Producer<Self>, err: Error) -> Result<()> {
 		commit_abort(Self::modify(producer)?, err, None).abort();
 		Ok(())

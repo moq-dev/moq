@@ -472,7 +472,7 @@ impl Timestamp {
 
 	/// A received frame's time: the `timestamp` its wire carried, or on a scale-less track,
 	/// which carries none, its group's `key`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn received(timestamp: Option<Self>, key: u64) -> Self {
 		match timestamp {
 			Some(timestamp) => timestamp,

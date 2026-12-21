@@ -169,7 +169,7 @@ type Held = (Option<moq_net::path::Relative>, String);
 /// A publisher that measures its join interval does so from media, and an on-demand one produces
 /// media only for a subscriber: without this, an export that subscribes only once the interval
 /// is declared would never see one.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per track a catalog lists before its join interval, held in place until dropped"
 )]
@@ -371,17 +371,13 @@ impl Producer {
 	/// Whether the current catalog contains no servable renditions (serve path).
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
+		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub fn is_empty(&self) -> bool {
 		self.state.read().listed().0.is_empty()
 	}
 
 	/// Whether the root still has tracks awaiting its interval or a rendition it can list.
-	#[cfg_attr(
-		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
-	)]
 	pub fn listable(&self) -> bool {
 		let current = self.state.read();
 		!current.waiting.is_empty()
@@ -639,7 +635,7 @@ impl Producer {
 	/// nothing to read from yet starts on the wake that indexes its media.
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
+		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	#[cfg_attr(test, kio::wrapper)]
 	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {

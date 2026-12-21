@@ -517,7 +517,7 @@ impl<R: Route> Conn<R> {
 	/// needs no gates of its own.
 	#[cfg_attr(
 		not(feature = "_quiesce"),
-		allow(dead_code, reason = "only the _quiesce feature calls it")
+		expect(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_poll(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
 		if let Some(err) = self.streams.waits.lost() {
@@ -557,7 +557,7 @@ impl<R: Route> Conn<R> {
 	/// The body of `abandon_quiesce`; see [`Self::quiesce_poll`].
 	#[cfg_attr(
 		not(feature = "_quiesce"),
-		allow(dead_code, reason = "only the _quiesce feature calls it")
+		expect(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
 		self.streams.begin_quiesce(code);

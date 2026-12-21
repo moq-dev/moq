@@ -829,7 +829,9 @@ pub fn update_route(dynamic: &crate::origin::Claim, route: crate::origin::RouteI
 
 /// A session's snapshot of its peer's initial announcements, for the synced bench.
 /// Drop it to land the snapshot.
-pub struct Snapshot(#[allow(dead_code, reason = "held for its drop, which lands the snapshot")] crate::model::Snapshot);
+pub struct Snapshot(
+	#[expect(dead_code, reason = "held for its drop, which lands the snapshot")] crate::model::Snapshot,
+);
 
 /// Start a snapshot under `prefix`, as a session requesting announcements there does.
 pub fn snapshot(origin: &crate::origin::Producer, prefix: &str) -> Snapshot {
@@ -951,7 +953,7 @@ pub struct RouteRelay {
 	// Dropped first: a stream disconnects from its node on drop.
 	receive: Vec<crate::route::node::Stream>,
 	answer: Vec<crate::route::node::Stream>,
-	#[allow(dead_code, reason = "held so the streams keep a node to talk to")]
+	#[expect(dead_code, reason = "held so the streams keep a node to talk to")]
 	node: crate::route::Node,
 	identity: crate::Identity,
 	claims: usize,
@@ -1127,7 +1129,7 @@ impl RouteRelay {
 /// A lite-07 route node asking one peer for many prefixes, as a viewer session holding
 /// many announce prefixes does, for the routes bench.
 pub struct RouteFollower {
-	#[allow(dead_code, reason = "held so the stream keeps a node to talk to")]
+	#[expect(dead_code, reason = "held so the stream keeps a node to talk to")]
 	node: crate::route::Node,
 	stream: crate::route::node::Stream,
 	identity: crate::Identity,

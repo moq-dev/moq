@@ -33,7 +33,7 @@ impl Device {
 			target_os = "linux",
 			any(feature = "vaapi", feature = "nvidia", feature = "vulkan-video")
 		)),
-		allow(dead_code, reason = "only Linux GPU backends use the render node")
+		expect(dead_code, reason = "only Linux GPU backends use the render node")
 	)]
 	pub(crate) fn render(&self) -> Option<&Path> {
 		match self {
@@ -45,7 +45,7 @@ impl Device {
 	/// The named V4L2 codec node, if any.
 	#[cfg_attr(
 		not(all(target_os = "linux", feature = "v4l2")),
-		allow(dead_code, reason = "only the V4L2 backends open one")
+		expect(dead_code, reason = "only the V4L2 backends open one")
 	)]
 	pub(crate) fn video(&self) -> Option<&Path> {
 		match self {
@@ -80,7 +80,21 @@ impl std::fmt::Display for Device {
 
 /// The kind of [`Device`] a backend opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "a build without a backend of some kind never names that kind")]
+#[cfg_attr(
+	not(any(
+		test,
+		all(
+			target_os = "linux",
+			feature = "nvidia",
+			feature = "v4l2",
+			any(feature = "vaapi", feature = "vulkan-video")
+		)
+	)),
+	expect(
+		dead_code,
+		reason = "backend variants are selected only by platform-specific device code"
+	)
+)]
 pub(crate) enum Drives {
 	/// None a [`Device`] names: software, or a platform API that picks its own.
 	Own,

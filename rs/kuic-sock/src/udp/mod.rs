@@ -61,7 +61,7 @@ pub mod fuzz;
 #[path = "windows.rs"]
 mod imp;
 
-#[allow(
+#[expect(
 	unused_imports,
 	reason = "kuic-sock always logs through `tracing`, so quinn-udp's `log` and no-op backends are not carried"
 )]

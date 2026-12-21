@@ -93,7 +93,7 @@ pub(crate) trait Backend {
 
 	/// Flush and collect the tail.
 	#[cfg(test)]
-	#[allow(dead_code, reason = "only the platform backends' tests use it")]
+	#[expect(dead_code, reason = "only the platform backends' tests use it")]
 	fn flush_all(&mut self) -> Result<Vec<Encoded>, Error> {
 		self.flush()?;
 		self.receive_all()
@@ -210,7 +210,7 @@ pub const NAMES: &[&str] = &[
 /// Whether the backend called `name` reads, in place, the GPU surface this
 /// platform's render export hands over: a Vulkan image on Linux, a pixel buffer
 /// on Apple platforms, a Direct3D11 texture on Windows.
-#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
 pub(crate) fn reads_export(name: &str) -> bool {
 	HARDWARE.iter().any(|candidate| {
 		#[cfg(target_os = "linux")]
@@ -230,8 +230,8 @@ struct Candidate {
 	/// Whether every encoder this opens honors a cut ([`Backend::can_cut`]), known before
 	/// opening one. V4L2 learns it from the driver at open, so it cannot promise.
 	#[cfg_attr(
-		not(feature = "capture"),
-		allow(dead_code, reason = "only the `capture` feature uses it")
+		not(any(feature = "capture", test)),
+		expect(dead_code, reason = "only the `capture` feature uses it")
 	)]
 	cuts: bool,
 	/// The kind of [`Device`](crate::Device) it opens, which a named one steers selection by.
@@ -413,8 +413,8 @@ pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 /// Whether whichever backend [`open`] picks for `codec` + `kind` honors a cut, answered
 /// before opening one: every candidate it may fall to must promise it.
 #[cfg_attr(
-	not(feature = "capture"),
-	allow(dead_code, reason = "only the `capture` feature uses it")
+	not(any(feature = "capture", test)),
+	expect(dead_code, reason = "only the `capture` feature uses it")
 )]
 pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 	let attempts = attempts(codec, kind);
@@ -423,7 +423,7 @@ pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 
 /// The encoders [`open`] tries for `codec` + `kind`, in order: each name, and
 /// whether it is hardware.
-#[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
+#[cfg_attr(not(feature = "render"), expect(dead_code, reason = "only the render export asks"))]
 pub(crate) fn candidates(codec: Codec, kind: &Choice) -> Vec<(&'static str, bool)> {
 	attempts(codec, kind)
 		.iter()
@@ -559,7 +559,7 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		all(target_os = "android", feature = "mediacodec"),
 		all(target_os = "linux", feature = "v4l2")
 	)),
-	allow(dead_code, reason = "only the backends that cannot confirm it refuse")
+	expect(dead_code, reason = "only the backends that cannot confirm it refuse")
 )]
 pub(crate) fn refuse_frame_drops(name: &str, why: &str) -> Error {
 	Error::Unsupported(format!("{name} cannot rule out frame drops: {why}"))
@@ -596,7 +596,7 @@ fn available_names(codec: Codec) -> Vec<&'static str> {
 #[cfg(test)]
 #[cfg_attr(
 	not(feature = "openh264"),
-	allow(dead_code, reason = "only the `openh264` feature uses it")
+	expect(dead_code, reason = "only the `openh264` feature uses it")
 )]
 pub(crate) mod test_util {
 	/// What a scene cost an encoder held to `config.bitrate`, its cap.
@@ -864,7 +864,7 @@ pub(crate) mod test_util {
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use super::*;

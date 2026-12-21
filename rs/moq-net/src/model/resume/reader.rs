@@ -818,7 +818,6 @@ impl Reader {
 	/// one may hold back the serving copy's drops. Folds in only the runs added since the last
 	/// poll, or every one once the bounds or the ranges take in more, or `record` forgot what
 	/// it reported.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_skip(
 		&mut self,
 		record: &mut Record,
@@ -1839,7 +1838,6 @@ impl Reader {
 	/// another route may still deliver the group, and a failed group it buffered continues
 	/// through its [`Recover`]. A copy it replaced may still deliver what is under its bound,
 	/// so a run there waits until that copy no longer feeds.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_drop(
 		&mut self,
 		record: &mut Record,
@@ -1853,7 +1851,6 @@ impl Reader {
 
 	/// Queue what the serving copy gave up since the last look, judging its live edge first
 	/// only when `probe`, for a key-order reader when `key_order`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn collect_drops(&mut self, key_order: bool, probe: bool, waiter: &kio::Waiter) {
 		let mut given_up = Vec::new();
 		let mut superseded = Vec::new();
@@ -1906,7 +1903,6 @@ impl Reader {
 
 	/// The copies that may still deliver a run the serving copy gave up: each one replaced
 	/// that still feeds, over the keys under its bound.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn feeding(&self) -> RangeSet<u64> {
 		let serving = self.generation;
 		let (start, _) = self.groups;
@@ -1927,7 +1923,6 @@ impl Reader {
 	/// Take every queued run below `below` that `delivered` lacks and no other copy may still
 	/// deliver, before an ordered read hands out the group at `below`: passing it counts every
 	/// key under it as handed out, so a run queued there would never be reported.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn take_drops_below(
 		&mut self,
 		below: u64,
@@ -1999,7 +1994,6 @@ impl Reader {
 	/// The next queued run that `record` has not delivered and no other copy may still
 	/// deliver. A drop of keys the reader already handed out or passed goes unreported (see
 	/// [`Self::passes`]).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn next_drop(
 		&mut self,
 		record: &mut Record,
@@ -2072,7 +2066,7 @@ impl Reader {
 	/// reader has not been handed, as [`Self::poll_skip`] and [`Self::poll_drop`] would report
 	/// it: a skip this reader kept from a copy it let go, or the serving copy's drop. Pending,
 	/// parking `waiter`, until the serving route answers.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn next_settled_drop(
 		&mut self,
 		run: std::ops::Range<u64>,
@@ -2244,7 +2238,6 @@ impl Reader {
 
 	/// Record a queued copy drop, marking `stale_drops` and invalidating `rejudged` if a stale
 	/// drop enters narrower than the last rejudged budget.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn insert_drop(&mut self, run: std::ops::Range<u64>, hole: track::Hole, received: bool) {
 		match received {
 			true => self.received.insert(run.clone()),
@@ -2338,7 +2331,6 @@ impl Reader {
 
 	/// The serving copy's subscription, once it answered; `None` once the track ended
 	/// without one.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_serving(&mut self, waiter: &kio::Waiter) -> Poll<Option<&mut track::Subscriber>> {
 		loop {
 			self.sync(waiter);
@@ -2636,7 +2628,7 @@ impl Reader {
 		}
 	}
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn latest(&self) -> Option<u64> {
 		self.copies.iter().filter_map(|copy| copy.track.latest_key()).max()
 	}

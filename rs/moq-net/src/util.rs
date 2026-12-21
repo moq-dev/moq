@@ -51,7 +51,7 @@ impl Tasks {
 	///
 	/// A task submitted after the set is gone is dropped: the driver has torn down,
 	/// so the task would have been cancelled anyway.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn push(&self, mut task: impl kio::Task<Output = ()> + Send + 'static) {
 		let mut state = self.state.lock();
 		if !state.closed {
@@ -146,7 +146,7 @@ impl TaskSet {
 	}
 
 	/// Queue a task for polling by this set.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn push(&mut self, mut task: impl kio::Task<Output = ()> + Send + 'static) {
 		self.active
 			.push(Box::new(move |waiter: &kio::Waiter| task.poll(waiter)));

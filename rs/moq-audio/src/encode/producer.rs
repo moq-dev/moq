@@ -166,7 +166,7 @@ impl Recording {
 	/// Count a packet of `bytes` stamped `timestamp`, just written to the track.
 	#[cfg_attr(
 		not(feature = "capture"),
-		allow(unused_variables, reason = "only a capture publication records")
+		expect(unused_variables, reason = "only a capture publication records")
 	)]
 	fn wrote(&self, bytes: usize, timestamp: Timestamp) {
 		#[cfg(feature = "capture")]
@@ -185,7 +185,7 @@ impl Recording {
 	/// Count `samples` interleaved input samples discarded before encoding.
 	#[cfg_attr(
 		not(feature = "capture"),
-		allow(unused_variables, reason = "only a capture publication records")
+		expect(unused_variables, reason = "only a capture publication records")
 	)]
 	fn discarded(&self, samples: u64) {
 		#[cfg(feature = "capture")]

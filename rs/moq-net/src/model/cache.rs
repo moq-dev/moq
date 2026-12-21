@@ -1143,7 +1143,7 @@ type TakenKey = (EdgeKey, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "sessions set it"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "sessions set it"))]
 	pub(crate) fn new(limit: Option<u64>) -> Self {
 		let budget = limit.map(|limit| {
 			Arc::new(EdgesInner {

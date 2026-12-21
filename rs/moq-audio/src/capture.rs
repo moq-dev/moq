@@ -40,7 +40,10 @@ mod channel;
 mod permission;
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(feature = "pipewire"), allow(dead_code, reason = "used by the PipeWire backend"))]
+#[cfg_attr(
+	not(feature = "pipewire"),
+	expect(dead_code, reason = "used by the PipeWire backend")
+)]
 mod linux;
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod pipewire;
@@ -508,10 +511,10 @@ impl Producer {
 	/// Open the selected device once and fix the layout for all consumers.
 	pub async fn open(config: Config) -> Result<Self, Error> {
 		let stream = open(&config).await?;
-		let inputs = match &stream {
-			Stream::Microphone(_) => None,
-			#[allow(unreachable_patterns, reason = "some targets capture only microphones")]
-			_ => config.inputs,
+		let inputs = if matches!(stream, Stream::Microphone(_)) {
+			None
+		} else {
+			config.inputs
 		};
 		Self::from_stream(
 			stream,
@@ -615,7 +618,7 @@ impl Producer {
 }
 
 /// Native device futures must remain spawnable on every backend.
-#[allow(dead_code, reason = "compile-time Send assertions, never called")]
+#[expect(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_capture_send(config: Config, producer: Producer) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&Producer::open(config));

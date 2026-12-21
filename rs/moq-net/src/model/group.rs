@@ -486,7 +486,6 @@ pub(super) enum Abort {
 	Evicted,
 	/// The peer reset the stream with this code. A policy code there is the upstream's
 	/// cache policy, not this node's, so the copy is abandoned and lends its frames on.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	Received(Error),
 	/// An untyped subscription drop ended this delivery before any stream reset.
 	LegacyDrop,
@@ -1087,7 +1086,7 @@ enum Source {
 }
 
 /// The IETF header state that cannot be inferred from a plain frame list.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 #[derive(Clone, Debug)]
 pub(crate) struct Wire {
 	/// Object IDs differ from the public frame ordinals, so ordinal recovery cannot stitch.
@@ -1104,7 +1103,7 @@ pub(crate) struct Wire {
 	pub last: Option<u64>,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 impl Wire {
 	/// Whether every Object ID this copy lacks is accounted for, so a FETCH of any part of it
 	/// gets what upstream would answer.
@@ -2626,7 +2625,6 @@ impl Producer {
 	/// [`Self::new`] for a metadata copy, which holds each frame's header alone, written with
 	/// [`Self::write_header`]. It stores no compressed stream whatever its track declares,
 	/// since it holds no payload to compress.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn new_meta(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Self {
 		Self::create(info, track, cache, true)
 	}
@@ -2734,7 +2732,7 @@ impl Producer {
 
 	/// Whether the parent track compresses and this is no metadata copy, so a received frame
 	/// arrives as a stored slice with its inflated size ([`frame::Header::inflated`]).
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn compressed(&self) -> bool {
 		self.handle.compressed()
 	}
@@ -2824,7 +2822,7 @@ impl Producer {
 	/// Write the `header` of a frame of `header.info.size` plain bytes into a metadata copy
 	/// (see [`Self::new_meta`]), as a metadata subscription delivers it: no payload, and no
 	/// frame or byte billed. Its object fields are kept for a relay to forward.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn write_header(&mut self, header: frame::Header) -> Result<()> {
 		if !self.handle.alive.meta {
 			return Err(Error::Stream(StreamError::NotSupported));
@@ -3109,7 +3107,6 @@ impl Producer {
 	}
 
 	/// [`Self::create_frame`] with the moq-transport object fields a relay forwards.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn create_object(mut self, frame: frame::Header) -> Result<frame::Producer> {
 		let scratch = self.handle.track.compressed() && frame.inflated.is_none();
 		// A metadata copy holds no payload, so nothing streams one into it.
@@ -3374,7 +3371,7 @@ impl Producer {
 		self.handle.abandon();
 	}
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(super) fn frame_abort_received(&mut self, err: Error) {
 		let _ = self.handle.abort_received(err);
 	}
@@ -3567,7 +3564,7 @@ impl Producer {
 	/// How many more bytes the writer, `partial` bytes into a frame it has not committed, may
 	/// take before [`Self::poll_paced`] holds it at `window`, or `None` once nothing would;
 	/// see [`super::pace::Pace::room`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn room(&self, partial: u64, window: u64) -> Option<u64> {
 		if self.handle.state.is_closed() {
 			return None;
@@ -3870,7 +3867,7 @@ impl Handle {
 	/// Abort the group with the error its stream was reset with, as [`Abort::Received`]. A
 	/// reset with [`StreamError::Skip`] is the publisher's word that the group will never
 	/// exist, so the track records it skipped, as [`Producer::skip`] does.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_received(&self, err: Error) -> Result<()> {
 		let skipped = matches!(err, Error::Stream(StreamError::Skip));
 		self.close_aborted(Abort::Received(err))?;
@@ -3906,7 +3903,7 @@ impl Handle {
 	/// Abort the group with `err` unless it already holds every frame: the publisher gave
 	/// up a group still arriving, while one that finished here stays whole.
 	// Sessions cancel an unfinished FETCH while its writer belongs to its data stream.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_open(&self, err: Error) {
 		self.abort_unfinished(err);
 	}
@@ -4297,13 +4294,13 @@ impl Handle {
 	}
 
 	/// Whether this copy stores compressed slices; see [`Producer::compressed`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn compressed(&self) -> bool {
 		self.track.compressed() && !self.alive.meta
 	}
 
 	/// Whether this is a metadata copy, holding each frame's header alone.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_meta(&self) -> bool {
 		self.alive.meta
 	}
@@ -4333,7 +4330,7 @@ impl Handle {
 	/// Abort with `err` only while nothing consumes the group, returning whether it is
 	/// closed. Consumer creation and the check share a lock, so a reader arriving after
 	/// [`poll_unwanted`](Self::poll_unwanted) keeps the group alive instead of reading the abort.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_unwanted(&self, err: Error) -> bool {
 		match self.state.write_unwanted() {
 			kio::Unwanted::Idle(guard) if guard.returned.get().is_some_and(kio::Producer::wanted) => false,
@@ -4525,7 +4522,6 @@ impl Handle {
 	}
 
 	/// Whether `other` is a handle to this same group.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn is_clone(&self, other: &Self) -> bool {
 		self.state.is_clone(&other.state)
 	}
@@ -4945,7 +4941,7 @@ impl Handle {
 	/// Ready once the group's outcome is final, finished included, or no reader is owed the
 	/// rest of it (see [`Self::poll_unowed`]): a cursor that admits it but has not picked it up
 	/// yet counts as one.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_released(&self, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_closed(waiter).is_ready() {
 			return Poll::Ready(());
@@ -5251,7 +5247,7 @@ pub(super) trait Expiry: Send + Sync + std::panic::UnwindSafe + std::panic::RefU
 	/// Whether the group has aged past `budget`, held to the publisher's max age, as
 	/// [`Self::is_expired`] judges its own, registering `waiter` for anything that could change
 	/// the answer while it has not.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	fn aged(&self, budget: std::time::Duration, recover: Option<&super::resume::Recover>, waiter: &kio::Waiter)
 	-> bool;
 
@@ -5639,7 +5635,7 @@ impl Consumer {
 
 	/// Hand this consumer's payload counts, and its clones' made after, to a wire writer that
 	/// bills them as the transport delivers them. See [`stats::Meter::delegate`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn delegate(&mut self) -> stats::Meter {
 		// Which cache account each session is served from, which `test/mixed-cache` reads to
 		// tell a track's role and a joiner's first group.
@@ -5943,7 +5939,7 @@ impl Consumer {
 	/// Whether the group has aged past `budget` under the subscription it was handed out
 	/// under, waking once it does: a range wanting it for that long stops wanting it then,
 	/// though another may still. `false` for a group handed out under none.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_aged(&self, budget: std::time::Duration, waiter: &kio::Waiter) -> bool {
 		(self.expiry.as_ref()).is_some_and(|expiry| expiry.aged(budget, self.recover(), waiter))
 	}
@@ -6036,7 +6032,7 @@ impl Consumer {
 
 	/// The budget this group was judged stale under, `Duration::MAX` for the publisher's max
 	/// age, or `None` while it was not.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn expired_under(&self) -> Option<std::time::Duration> {
 		self.delivery.stale_under.get().copied()
 	}

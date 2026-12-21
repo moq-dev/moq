@@ -1648,7 +1648,7 @@ mod tests {
 	/// session, and the broadcast with it.
 	struct CatalogRun(
 		super::super::MoqSink,
-		#[allow(dead_code, reason = "held so the dial hangs")] std::net::TcpListener,
+		#[expect(dead_code, reason = "held so the dial hangs")] std::net::TcpListener,
 	);
 
 	impl CatalogRun {

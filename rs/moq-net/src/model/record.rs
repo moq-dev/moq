@@ -111,7 +111,6 @@ impl Record {
 
 	/// The lowest pending run's first part nothing reported already, now reported, with why;
 	/// the rest of that run waits its turn.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn next_pending(&mut self, withdrawable: bool) -> Option<(Range<u64>, Hole)> {
 		while let Some((range, pending)) = self
 			.pending
@@ -132,7 +131,7 @@ impl Record {
 }
 
 /// What a publisher told the wire about a reader's keys.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 impl Record {
 	/// Whether the wire was told of `key`: served, or given up.
 	pub fn told(&self, key: u64) -> bool {

@@ -5,7 +5,7 @@
 //!
 //! Run with `cargo bench -p kuic-sock --bench demux`.
 
-#![allow(
+#![expect(
 	clippy::disallowed_methods,
 	clippy::disallowed_types,
 	reason = "a benchmark times itself on the host clock"

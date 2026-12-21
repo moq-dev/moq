@@ -204,7 +204,7 @@ impl std::fmt::Debug for Driver {
 // The exhaustive pattern fails to compile when a field is added without being checked.
 const _: () = {
 	fn assert_send<T: Send>(_: &T) {}
-	#[allow(dead_code, reason = "only type-checked, never called")]
+	#[expect(dead_code, reason = "only type-checked, never called")]
 	fn fields(driver: &Driver) {
 		let Driver {
 			not_sync,

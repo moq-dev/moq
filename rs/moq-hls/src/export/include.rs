@@ -74,7 +74,7 @@ enum Current {
 	Failed(
 		#[cfg_attr(
 			not(feature = "server"),
-			allow(dead_code, reason = "only the `server` feature answers a lookup")
+			expect(dead_code, reason = "only the `server` feature answers a lookup")
 		)]
 		crate::Error,
 	),

@@ -94,7 +94,7 @@ impl Runtime {
 	fn new(
 		#[cfg_attr(
 			not(any(test, feature = "testing")),
-			allow(unused_variables, reason = "only the `testing` feature uses it")
+			expect(unused_variables, reason = "only the `testing` feature uses it")
 		)]
 		test_clock: bool,
 	) -> Self {

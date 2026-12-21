@@ -67,7 +67,7 @@ pub struct Handles {
 impl Handles {
 	#[cfg_attr(
 		not(any(feature = "nvidia", feature = "vulkan-video", all(test, feature = "render"))),
-		allow(dead_code, reason = "only Vulkan importers use it")
+		expect(dead_code, reason = "only Vulkan importers use it")
 	)]
 	fn try_clone(&self) -> Result<Self, Error> {
 		Ok(Self {
@@ -158,7 +158,7 @@ impl Timeline {
 
 #[cfg_attr(
 	not(any(feature = "nvidia", feature = "vulkan-video")),
-	allow(dead_code, reason = "only Vulkan importers use it")
+	expect(dead_code, reason = "only Vulkan importers use it")
 )]
 struct Allocation {
 	handles: Handles,
@@ -369,7 +369,7 @@ impl Frame {
 pub(crate) trait Reader: Send + Sync {
 	#[cfg_attr(
 		not(any(feature = "nvidia", feature = "vulkan-video")),
-		allow(dead_code, reason = "only Vulkan importers use it")
+		expect(dead_code, reason = "only Vulkan importers use it")
 	)]
 	fn wait(&self, value: u64) -> Result<(), Error>;
 	fn finish(self: Arc<Self>, value: u64, completion: Box<dyn Complete>);

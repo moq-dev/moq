@@ -35,8 +35,8 @@ pub(crate) mod backend;
 #[cfg(feature = "capture")]
 mod capture;
 #[cfg_attr(
-	not(feature = "capture"),
-	allow(
+	not(any(feature = "capture", test)),
+	expect(
 		dead_code,
 		reason = "compiled without `capture` so its tests stay in the default merge gate"
 	)

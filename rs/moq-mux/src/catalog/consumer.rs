@@ -28,7 +28,7 @@ pub struct Consumer<E: CatalogExt = ()> {
 	inner: State<E>,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per catalog subscription, and the live variant is the working state; it is only large when a workspace build unifies extra features"
 )]

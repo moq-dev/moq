@@ -29,7 +29,7 @@
 #![cfg_attr(not(test), warn(clippy::panic))]
 #![cfg_attr(
 	not(feature = "async"),
-	allow(
+	expect(
 		rustdoc::broken_intra_doc_links,
 		reason = "the docs link the gateways, which a poll-only build leaves out"
 	)

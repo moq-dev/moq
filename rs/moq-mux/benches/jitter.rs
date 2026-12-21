@@ -10,7 +10,7 @@ use moq_net::Timestamp;
 use swole::bench;
 
 #[path = "../src/jitter.rs"]
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]

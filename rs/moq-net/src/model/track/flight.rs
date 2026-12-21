@@ -423,7 +423,7 @@ pub(super) enum Admit {
 	/// Leave it and create nothing: the first writer wins.
 	Claim,
 	/// A received copy from this frame: refused once the holder settled, else held on it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	Received(u64),
 }
 
@@ -433,20 +433,19 @@ pub(crate) enum Received {
 	Group(group::Producer),
 	/// Another copy of the key that is still arriving: whether this one is needed
 	/// depends on how that one settles.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	Held(Hold),
 }
 
 /// A received copy waiting on another copy of its key still arriving. While it waits,
 /// a reader of that copy that fails waits for this one to take the group instead of failing.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(crate) struct Hold {
 	pub(super) arriving: group::Handle,
 	pub(super) track: kio::Weak<TrackState>,
 	pub(super) key: u64,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Hold {
 	/// The copy still arriving.
 	pub(crate) fn arriving(&self) -> &group::Handle {

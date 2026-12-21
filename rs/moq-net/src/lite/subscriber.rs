@@ -1,3 +1,8 @@
+#![expect(
+	clippy::large_enum_variant,
+	reason = "stream state machines keep working state inline and variant sizes vary by build"
+)]
+
 use crate::driver::Transport;
 use crate::transport::poll::Session as _;
 use crate::{datagram, frame, group, origin, track};
@@ -336,7 +341,7 @@ enum Open {
 	Duplicate(Duplicate),
 }
 
-#[allow(clippy::large_enum_variant, reason = "transient return value matching Open")]
+#[expect(clippy::large_enum_variant, reason = "transient return value matching Open")]
 enum ReadyOpen {
 	Group(Opened),
 	Fill(Reading),
@@ -1586,7 +1591,6 @@ struct UniServe {
 	subscriber: Subscriber,
 	state: UniState,
 }
-
 enum UniState {
 	/// Reading the stream's type.
 	Start {
@@ -2654,11 +2658,6 @@ struct RecvBandwidth {
 	/// The target last read from it.
 	wanted: bandwidth::Rate,
 }
-
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum BandwidthState {
 	/// lite-05+ negotiates probing: only open a PROBE stream if the peer
 	/// advertised it (Report or higher) in its SETUP. Older versions have no
@@ -5551,10 +5550,6 @@ impl TrackServe {
 }
 
 /// What a demand change asks the serve loop to do next.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum Begin {
 	/// Nothing further: the update (if any) sits in the active stream's write
 	/// buffer, flushed by the loop.
@@ -5769,11 +5764,6 @@ struct Pipelined {
 	state: PipelinedState,
 }
 
-// `allow`, not `expect`: whether the gap crosses clippy's threshold depends on the target.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum PipelinedState {
 	Opening(Establish),
 	Open(SubStream),

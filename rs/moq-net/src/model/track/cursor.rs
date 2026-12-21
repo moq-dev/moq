@@ -924,7 +924,7 @@ thread_local! { pub(super) static JUDGED: Cell<usize> = const { Cell::new(0) }; 
 
 /// Which of the groups it holds unread an arrival read hands out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) enum Pick {
 	/// The first in the subscription's order.
 	Next,
@@ -957,7 +957,7 @@ impl Scan {
 }
 
 /// What one walk of a cursor's read came to.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "returned once per walk and taken apart at once, so boxing would only allocate"
 )]
@@ -1016,14 +1016,12 @@ type ScanKey = (ops::Range<u64>, u64, Option<(Budget, Coverage)>);
 
 /// What a wire publisher's cursor gave up, found as it changes rather than by rescanning
 /// the cache on every poll.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 pub(super) struct DropCursor {
 	track: kio::Watch<TrackState>,
 	scan: DropScan,
 }
 
 #[derive(Default)]
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 struct DropScan {
 	/// What [`Record::pending`] last folded in; see [`ScanKey`].
 	scanned: Option<ScanKey>,
@@ -1039,7 +1037,6 @@ struct DropScan {
 	drift: Option<(Budget, Coverage)>,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl DropCursor {
 	fn new(state: &kio::Consumer<TrackState>) -> Self {
 		Self {
@@ -1058,7 +1055,6 @@ impl DropCursor {
 	}
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl DropScan {
 	fn matches(&self, within: &Within<'_>) -> bool {
 		self.scanned.as_ref().is_some_and(|(span, revision, drift)| {
@@ -1424,7 +1420,6 @@ impl Cursor {
 	}
 
 	/// The next run given up, judging the live edge first only when `probe`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn poll_drop(&mut self, probe: bool, waiter: &kio::Waiter) -> Poll<(ops::Range<u64>, Hole)> {
 		// What the group read walks, which this poll may move outside that read.
 		let walks = (self.filter.revision, self.fill_view());

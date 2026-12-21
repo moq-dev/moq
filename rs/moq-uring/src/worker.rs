@@ -747,9 +747,9 @@ pub(crate) struct Owner {
 	/// Held directly: a timer on a dropped worker still has to exist, since
 	/// the driver that owns it is torn down by the same drop that would need
 	/// it.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	deadlines: kio::clock::Deadlines,
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	metrics: std::sync::Arc<crate::metrics::Counters>,
 }
 
@@ -773,7 +773,7 @@ impl Owner {
 	}
 
 	/// The worker's time: the current turn's instant, or the clock's between turns.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn now(&self) -> Instant {
 		self.shared
 			.upgrade()
@@ -782,7 +782,7 @@ impl Owner {
 
 	/// The worker's clock read now, mid-turn, rather than the turn's instant: for pairing with a
 	/// wall clock read at the same moment.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn read_clock(&self) -> Instant {
 		self.shared
 			.upgrade()
@@ -808,7 +808,7 @@ impl Owner {
 	}
 
 	/// Run a `!Send` future on the worker, or drop it if the worker is gone.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn spawn(&self, future: impl Future<Output = ()> + 'static) {
 		if let Some(handle) = self.handle() {
 			handle.spawn(future);
@@ -817,14 +817,14 @@ impl Owner {
 
 	/// The worker's turn count, so a task can budget its work per turn. Zero
 	/// once the worker is gone.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn turn(&self) -> u64 {
 		self.shared.upgrade().map_or(0, |shared| shared.turn.get())
 	}
 
 	/// Wake `waker` once this turn's passes are done, so the task runs again
 	/// after the next reap rather than in a later pass of this turn.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn yield_turn(&self, waker: &Waker) {
 		if let Some(shared) = self.shared.upgrade() {
 			shared.yields.borrow_mut().push(waker.clone());
@@ -832,13 +832,13 @@ impl Owner {
 	}
 
 	/// A disarmed timer on the worker.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn timer(&self) -> crate::Timer {
 		crate::Timer::from_queue(&self.deadlines, self.metrics.clone())
 	}
 
 	/// A timer that expires after `duration`.
-	#[cfg_attr(not(feature = "quic"), allow(dead_code, reason = "only the `quic` feature uses it"))]
+	#[cfg_attr(not(feature = "quic"), expect(dead_code, reason = "only the `quic` feature uses it"))]
 	pub fn after(&self, duration: Duration) -> crate::Timer {
 		let mut timer = self.timer();
 		timer.set(self.now().checked_add(duration));

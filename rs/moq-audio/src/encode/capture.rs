@@ -359,7 +359,7 @@ impl Publication {
 }
 
 /// Publishing a consumer can be spawned independently of the device's platform affinity.
-#[allow(dead_code, reason = "a compile-time `Send` assertion, never called")]
+#[expect(dead_code, reason = "a compile-time `Send` assertion, never called")]
 fn assert_driver_send(driver: Driver) {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&driver.run());

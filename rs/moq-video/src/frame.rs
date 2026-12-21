@@ -170,7 +170,7 @@ pub struct DmaBufExport {
 	fd: OwnedFd,
 	#[cfg_attr(
 		not(feature = "render"),
-		allow(
+		expect(
 			dead_code,
 			reason = "the producer's lease, held so its buffer outlives the descriptor. Only the renderer ever reads it back out, through `into_parts`, so without that feature the field is pure keepalive rather than dead"
 		)
@@ -673,10 +673,7 @@ impl Surface {
 					}
 				}
 			}
-			#[allow(
-				unreachable_patterns,
-				reason = "the other surfaces exist only on some platforms and features"
-			)]
+			#[cfg(any(target_os = "linux", all(target_os = "android", feature = "mediacodec")))]
 			other => Surface::I420(other.to_i420()?.into_owned().resize(size)?),
 		};
 		resized.label(implied);
@@ -693,10 +690,12 @@ impl Surface {
 	pub fn into_i420(self) -> Result<I420, Error> {
 		match self {
 			Surface::I420(i420) => Ok(i420),
-			#[allow(
-				unreachable_patterns,
-				reason = "the other surfaces exist only on some platforms and features"
-			)]
+			#[cfg(any(
+				apple,
+				target_os = "windows",
+				target_os = "linux",
+				all(target_os = "android", feature = "mediacodec")
+			))]
 			other => Ok(other.to_i420()?.into_owned()),
 		}
 	}

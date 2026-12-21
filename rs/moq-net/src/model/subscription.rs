@@ -81,7 +81,7 @@ pub(crate) struct JoinAsk {
 
 impl JoinAsk {
 	/// The widest [`Start::Live`] `max` among the readers waiting.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn max(&self) -> Option<Duration> {
 		max_of(self.budget)
 	}
@@ -439,7 +439,7 @@ impl Range {
 	};
 
 	/// Whether this range asks for every group the publisher holds, whatever its policy.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_all(&self) -> bool {
 		self.start == Start::Oldest && self.end.is_none()
 	}
@@ -604,7 +604,7 @@ impl Default for Subscription {
 impl Subscription {
 	/// The one `Subscriber Max Age` a wire before lite-07 carries for this subscription: no
 	/// limit while a history range is asked for, and otherwise the largest live join's `max`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn max_age(&self) -> Option<Duration> {
 		max_of(self.widest())
 	}
@@ -616,7 +616,7 @@ impl Subscription {
 	}
 
 	/// The narrowest staleness budget any live join asks, `Duration::MAX` when none does.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn narrowest(&self) -> Duration {
 		(self.ranges.iter())
 			.filter_map(|range| match range.start {
@@ -722,7 +722,7 @@ impl Subscription {
 
 	/// These preferences with every range sent in `order`: what a wire carrying one order
 	/// per subscription asks.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn ordered(mut self, order: Order) -> Self {
 		for range in &mut self.ranges {
 			range.order = order;
@@ -732,7 +732,7 @@ impl Subscription {
 
 	/// These preferences with every range sent at `priority`: what a wire carrying one
 	/// priority per subscription asks.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn prioritized(mut self, priority: i8) -> Self {
 		for range in &mut self.ranges {
 			range.priority = priority;
@@ -743,7 +743,7 @@ impl Subscription {
 	/// The priority and order these ranges ask as a whole: see [`Policy::top`]. What a wire
 	/// carrying one policy per subscription carries, and the order a reader hands its groups
 	/// out in.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn policy(&self) -> Policy {
 		Policy::of(&self.ranges)
 	}

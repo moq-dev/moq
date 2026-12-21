@@ -187,14 +187,6 @@ impl Applied {
 	}
 
 	/// A report that `preset` took effect through `controls`.
-	#[cfg_attr(
-		not(any(
-			feature = "openh264",
-			apple,
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
-		)),
-		allow(dead_code, reason = "only the encoder backends report a preset")
-	)]
 	pub(crate) fn new(preset: Preset, controls: impl Into<String>) -> Self {
 		Self {
 			preset: Some(preset),
@@ -222,14 +214,6 @@ impl Applied {
 	}
 
 	/// The same report, stating whether rate control may drop a frame.
-	#[cfg_attr(
-		not(any(
-			feature = "openh264",
-			apple,
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi", feature = "v4l2"))
-		)),
-		allow(dead_code, reason = "only these backends rule frame drops out")
-	)]
 	pub(crate) fn with_frame_drops(self, frame_drops: FrameDrops) -> Self {
 		Self { frame_drops, ..self }
 	}
@@ -354,7 +338,7 @@ impl Qp {
 			target_os = "windows",
 			all(target_os = "linux", feature = "vaapi")
 		)),
-		allow(dead_code, reason = "only the backends with a floor of their own resolve one")
+		expect(dead_code, reason = "only the backends with a floor of their own resolve one")
 	)]
 	pub(crate) fn resolve(&self, floor: u8) -> (u8, u8) {
 		let max = self.max.unwrap_or(Self::LIMIT).min(Self::LIMIT);
@@ -985,7 +969,7 @@ impl Join {
 mod tests {
 	#![cfg_attr(
 		not(feature = "openh264"),
-		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+		expect(dead_code, reason = "only the `openh264` feature uses it")
 	)]
 
 	use std::collections::VecDeque;

@@ -71,7 +71,7 @@ pub use fill::FillGroups;
 use fill::FillState;
 pub(crate) use hole::Hole;
 
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(unused_imports, reason = "async-only"))]
 pub(crate) use fill::{GroupFill, Readers as FillReaders};
 
 use std::{
@@ -281,7 +281,6 @@ pub struct Info {
 	///
 	/// Relay-only: moq-lite carries them only between relays, with the `ietf` extension.
 	/// Shared, since every group holds a copy of the info.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) properties: Option<Arc<crate::model::object::TrackProperties>>,
 }
 
@@ -479,7 +478,7 @@ enum Feed {
 	},
 	/// The upstream subscription ended with the copy still held, so how stale the cache
 	/// is cannot be told until the route answers again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Idle {
 		/// The newest group cached when the track went idle: what the route's answer is
 		/// judged against, whatever lands before it.
@@ -490,7 +489,7 @@ enum Feed {
 	},
 	/// The route answered that its feed reaches group `from`, which the cache cannot show
 	/// yet: until it can, the newest group cached would read as the live edge.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Answered { from: u64 },
 }
 
@@ -610,7 +609,7 @@ impl Refusal {
 	}
 
 	/// How long the upstream refusing the request asked to wait before asking again.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn retry(&self) -> Option<Duration> {
 		match self {
 			Self::Absent => None,
@@ -619,14 +618,14 @@ impl Refusal {
 	}
 
 	/// Whether the source has no track of the name.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_absent(&self) -> bool {
 		matches!(self, Self::Absent)
 	}
 
 	/// The refusal of a lookup answered `err`. One inviting a retry after `retry` is a failure,
 	/// since the name may yet resolve.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn new(err: Error, retry: Option<Duration>) -> Self {
 		match retry {
 			None => err.into(),
@@ -801,13 +800,13 @@ pub(crate) enum Fed {
 	All,
 	/// Only these groups. None when its session holds no subscription for it, so nothing
 	/// reaches it but what fills answer.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	Groups(RangeSet<u64>),
 }
 
 impl Fed {
 	/// No subscription feeds the copy.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn none() -> Self {
 		Self::Groups(RangeSet::new())
 	}

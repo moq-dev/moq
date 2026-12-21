@@ -1109,7 +1109,7 @@ impl Drop for Serve {
 
 /// The snapshot a joining FETCH inherits from its subscription.
 #[derive(Clone)]
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per live subscription, and the small variants refuse at once; an allow, since the size gap varies by feature set"
 )]
@@ -1181,7 +1181,7 @@ impl<G> Drop for Join<G> {
 
 /// Serves a SUBSCRIBE on its bidi stream, from the checks on its first poll to the last
 /// message the request carries.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -1613,7 +1613,7 @@ struct Serving {
 	step: ServingStep,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one per subscription, boxed in its request; an allow, since the size gap varies by target"
 )]
@@ -1631,7 +1631,7 @@ struct Resolved {
 	step: ResolvedStep,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one per subscription, boxed in its request; an allow, since the size gap varies by target"
 )]
@@ -4704,7 +4704,7 @@ impl Admitted {
 /// Its highest group is read before replying: FETCH_OK names where the response ends, which
 /// a range running past the track only learns by reading it, and a refusal can still replace
 /// it until then.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -4745,7 +4745,7 @@ enum FetchEnd {
 	Answered(track::Consumer),
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -5517,7 +5517,7 @@ impl FetchRespond {
 }
 
 /// Answer a TRACK_STATUS: see [`Publisher::serve_track_status_stream`].
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]
@@ -6402,7 +6402,7 @@ impl PublishNamespaces {
 /// All the announce state is local to this task (mirroring `lite::Publisher`'s announce
 /// handling): whatever this subscription advertised is withdrawn when its stream ends. Every
 /// match is a NAMESPACE on this stream, whatever the peer's SETUP said.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
 )]

@@ -605,7 +605,7 @@ fn decode_hvcc(hvcc: &[u8]) -> Result<mp4_atom::Hvcc> {
 #[cfg(any(test, feature = "_fuzz"))]
 #[cfg_attr(
 	not(test),
-	allow(dead_code, reason = "the fuzz seeds use only the Main parameter sets")
+	expect(dead_code, reason = "the fuzz seeds use only the Main parameter sets")
 )]
 pub(crate) mod fixtures {
 	use bytes::Bytes;

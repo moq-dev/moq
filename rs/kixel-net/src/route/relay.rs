@@ -3762,7 +3762,7 @@ impl<N: Key, I: Ord + Clone + fmt::Debug, A: Item> Router<N, I, A> {
 	}
 
 	/// Count `count` visits.
-	#[cfg_attr(not(test), allow(unused_variables, reason = "only tests count work"))]
+	#[cfg_attr(not(test), expect(unused_variables, reason = "only tests count work"))]
 	fn count(&self, count: usize) {
 		#[cfg(test)]
 		self.work.set(self.work.get() + count);

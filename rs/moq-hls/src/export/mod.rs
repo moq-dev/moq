@@ -299,7 +299,7 @@ impl Drop for Guard {
 /// already accepted or still opening at the probe deadline so publisher demand is not dropped.
 #[cfg_attr(
 	not(feature = "server"),
-	allow(dead_code, reason = "only `server` probes the catalog")
+	expect(dead_code, reason = "only `server` probes the catalog")
 )]
 pub(crate) enum InitialCatalog {
 	Subscribing(catalog::Subscribing<()>),
@@ -453,7 +453,7 @@ impl Broadcaster {
 	/// The identity token every listed URL is under (`@{token}/{kind}/{rendition}/...`).
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature routes by identity")
+		expect(dead_code, reason = "only the `server` feature routes by identity")
 	)]
 	pub(crate) fn token(&self) -> &Arc<str> {
 		&self.token
@@ -731,7 +731,7 @@ impl Broadcaster {
 	/// enough to render at once. Bounding the wait is the caller's policy.
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
+		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	#[cfg_attr(any(test, feature = "server"), kio::wrapper)]
 	pub(crate) fn poll_video_init(&self, waiter: &kio::Waiter) -> Poll<()> {
@@ -744,7 +744,7 @@ impl Broadcaster {
 	/// stands in for the broadcast's. Bounding the wait is the caller's policy.
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
+		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub(crate) async fn represented(&self) {
 		if let Some(rendition) = self.renditions.snapshot().into_iter().next() {
@@ -760,7 +760,7 @@ impl Broadcaster {
 	/// Whether the current catalog contains no servable renditions (serve path).
 	#[cfg_attr(
 		not(feature = "server"),
-		allow(dead_code, reason = "only the `server` feature uses it")
+		expect(dead_code, reason = "only the `server` feature uses it")
 	)]
 	pub(crate) fn is_empty(&self) -> bool {
 		self.renditions.is_empty()
@@ -855,7 +855,7 @@ struct WatchCatalog {
 	state: Watch,
 }
 
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per catalog watcher, and the reading variant is the working state"
 )]

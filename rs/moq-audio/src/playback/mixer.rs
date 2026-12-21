@@ -147,7 +147,7 @@ pub(super) struct Entry {
 ///
 /// Nothing reads these payloads, which is the point: they exist so the driver
 /// thread is the one that drops them.
-#[allow(
+#[expect(
 	dead_code,
 	reason = "nothing reads the payloads; they exist so the driver thread drops them"
 )]

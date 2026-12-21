@@ -7,7 +7,7 @@
 
 #![cfg_attr(
 	not(feature = "play"),
-	allow(
+	expect(
 		dead_code,
 		reason = "with `play` off the event loop is gone and nothing calls the modules below. They are still compiled and tested, which is the point"
 	)

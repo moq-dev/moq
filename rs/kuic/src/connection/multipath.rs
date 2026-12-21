@@ -97,10 +97,6 @@ impl Default for ManyState {
 /// path API adds them to [`FrameStats`](super::FrameStats)
 /// (`quest/0.23/quic-multipath/path-api.md`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-	not(any(test, feature = "_fuzz")),
-	allow(dead_code, reason = "read only by tests until the public path API lands")
-)]
 pub(crate) struct PathFrameStats {
 	pub(crate) path_abandon: u64,
 	pub(crate) path_status: u64,
@@ -451,7 +447,7 @@ pub(crate) struct Multipath {
 	/// paths from
 	#[cfg_attr(
 		not(any(test, feature = "_fuzz")),
-		allow(dead_code, reason = "crate-private until the public path API lands")
+		expect(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	handshake_remote: SocketAddr,
 	/// How long each connection ID this end issues lives
@@ -510,7 +506,7 @@ impl Multipath {
 /// API lands (`quest/0.23/quic-multipath/path-api.md`)
 #[cfg_attr(
 	not(any(test, feature = "_fuzz")),
-	allow(dead_code, reason = "crate-private until the public path API lands")
+	expect(dead_code, reason = "crate-private until the public path API lands")
 )]
 impl Conn<Many> {
 	/// Open a path from `open.local` to `open.remote`, which carries data once failover ranks it
@@ -1983,7 +1979,7 @@ impl<R: Route> Conn<R> {
 	/// path
 	#[cfg_attr(
 		not(any(test, feature = "_fuzz")),
-		allow(dead_code, reason = "crate-private until the public path API lands")
+		expect(dead_code, reason = "crate-private until the public path API lands")
 	)]
 	pub(crate) fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<path::Event, Error>> {
 		match R::many(self) {

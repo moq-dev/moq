@@ -1575,7 +1575,7 @@ mod tests {
 
 	/// Kept-alive handles from [`feed`]: dropping them closes the subscription and
 	/// announce, bumping the `_closed` counters.
-	#[allow(dead_code, reason = "held for their drop, never read")]
+	#[expect(dead_code, reason = "held for their drop, never read")]
 	struct Feed {
 		announced: origin::Routes,
 		source: origin::Route,
@@ -1668,7 +1668,6 @@ mod tests {
 	/// carries one identity per node name, so a new one at the same path is that
 	/// node returning.
 	/// Dropping it unannounces the node.
-	#[allow(dead_code, reason = "held for their drop, never read")]
 	struct NodeBroadcast {
 		source: origin::Route,
 		/// The bucket track and its writer, dropped to fail the node's reader.

@@ -387,7 +387,10 @@ pub(crate) struct Rotation(std::sync::atomic::AtomicU8);
 impl Rotation {
 	/// Follow a clockwise turn in degrees, rounded to the nearest quarter. A
 	/// non-finite angle, which no system reports, is ignored.
-	#[cfg_attr(not(ios_capture), allow(dead_code, reason = "only iOS backends report a turn"))]
+	#[cfg_attr(
+		not(any(ios_capture, test)),
+		expect(dead_code, reason = "only iOS backends report a turn")
+	)]
 	pub(crate) fn set(&self, degrees: f64) {
 		if !degrees.is_finite() {
 			return;
@@ -429,7 +432,10 @@ impl Stream {
 	}
 
 	/// Report the turn `rotation` follows.
-	#[cfg_attr(not(apple_capture), allow(dead_code, reason = "only Apple backends report a turn"))]
+	#[cfg_attr(
+		not(any(apple_capture, test)),
+		expect(dead_code, reason = "only Apple backends report a turn")
+	)]
 	fn with_rotation(mut self, rotation: Arc<Rotation>) -> Self {
 		self.rotation = Some(rotation);
 		self
@@ -810,7 +816,7 @@ fn assert_capture_send(config: &Config, stream: Stream) {
 }
 
 /// Listing futures must stay spawnable on a multi-threaded runtime on every backend.
-#[allow(dead_code, reason = "compile-time Send assertions, never called")]
+#[expect(dead_code, reason = "compile-time Send assertions, never called")]
 fn assert_listing_send() {
 	fn is_send<T: Send>(_: &T) {}
 	is_send(&cameras());

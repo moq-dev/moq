@@ -763,7 +763,6 @@ impl poll::Session for MockSession {
 	}
 }
 
-#[allow(dead_code, reason = "only some test binaries steer delivery")]
 impl MockSession {
 	/// Stop saving bytes and stream types for new streams in either direction.
 	pub fn stop_recording(&self) {

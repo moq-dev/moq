@@ -279,7 +279,7 @@ pub struct MoqJsonSnapshotConsumer {
 }
 
 /// A snapshot track's reader, once its subscription answers.
-#[allow(
+#[expect(
 	clippy::large_enum_variant,
 	reason = "one per consumer, opening only until its first read answers"
 )]

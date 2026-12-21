@@ -10,7 +10,7 @@ use kio::clock::Instant;
 use swole::bench;
 
 #[path = "../src/container/decode.rs"]
-#[allow(
+#[expect(
 	dead_code,
 	reason = "the bench compiles the private module from source and uses only part of it"
 )]

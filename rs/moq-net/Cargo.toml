@@ -303,6 +303,7 @@ required-features = ["_fuzz"]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)", "cfg(verus_only)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
 
 [lints.clippy]
+allow_attributes = "warn"
 # Every suppression says why, so the next lint audit can judge it.
 allow_attributes_without_reason = "warn"
 # A guard held across an `.await` blocks every other task on its lock while this one sleeps,

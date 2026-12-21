@@ -42,7 +42,7 @@ impl Metrics {
 #[cfg(feature = "test-support")]
 pub mod driver;
 #[cfg(not(feature = "test-support"))]
-#[allow(
+#[expect(
 	dead_code,
 	unused_imports,
 	reason = "parts serve only the tests the `test-support` feature publishes it for"
@@ -52,7 +52,7 @@ pub(crate) mod driver;
 #[cfg(feature = "test-support")]
 pub mod web;
 #[cfg(not(feature = "test-support"))]
-#[allow(
+#[expect(
 	dead_code,
 	unused_imports,
 	reason = "parts serve only the tests the `test-support` feature publishes it for"

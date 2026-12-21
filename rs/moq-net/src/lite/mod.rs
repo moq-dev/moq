@@ -6,7 +6,7 @@
 
 #![cfg_attr(
 	not(feature = "async"),
-	allow(
+	expect(
 		dead_code,
 		unused_imports,
 		reason = "private codec entry points remain testable when their session callers are absent"

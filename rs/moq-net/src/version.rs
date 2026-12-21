@@ -75,7 +75,7 @@ impl Version {
 	/// [`Versions::default`] leaves out.
 	pub const ALL: &'static [Version] = &ALL;
 
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn session_code(self, error: &crate::SessionError) -> u32 {
 		match self.0 {
 			Draft::Lite(_) => crate::lite::error::to_session_code(error),
@@ -142,7 +142,7 @@ impl Version {
 
 	/// The version a transport's ALPN pins, or `None` for an unknown ALPN and for `moql`,
 	/// whose versions negotiate in a bidi SETUP.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn pinned(alpn: &str) -> Option<Self> {
 		ALL.iter()
 			.copied()
@@ -151,7 +151,7 @@ impl Version {
 
 	/// Whether SETUP selecting this version ends the SETUP stream, the session continuing
 	/// as this version's ALPN would rather than on that stream.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn hands_off(self) -> bool {
 		matches!(self.0, Draft::Lite(v) if !matches!(v, lite::Version::Lite01 | lite::Version::Lite02))
 	}
@@ -241,7 +241,7 @@ impl Versions {
 	/// The moq-lite versions in this set, which a session without a versioned ALPN (`moql`,
 	/// or WebTransport with no subprotocol) negotiates in the bidi SETUP, or `None` if there
 	/// are none. moq-transport negotiates only by ALPN.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn lite(&self) -> Option<Versions> {
 		let lite: Vec<Version> = self.0.iter().filter(|v| v.is_lite()).copied().collect();
 		(!lite.is_empty()).then_some(Versions(lite))

@@ -1,3 +1,8 @@
+#![expect(
+    dead_code,
+    reason = "WebRTC's unit macros generate conversions only some units use"
+)]
+
 mod data_rate;
 mod data_size;
 mod frequency;

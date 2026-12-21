@@ -573,7 +573,7 @@ impl Ordered {
 	/// read in key order never goes back, so lowering the floor below a group it already
 	/// returned offers nothing.
 	#[cfg(test)]
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn with_range(mut self, groups: impl RangeBounds<u64>) -> Self {
 		self.set_range(groups);
 		self

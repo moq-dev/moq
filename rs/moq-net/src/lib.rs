@@ -103,7 +103,7 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![cfg_attr(
 	test,
-	allow(
+	expect(
 		clippy::redundant_closure,
 		reason = "`Decode`'s buffer lifetime is a trait parameter, so `T::decode` names one lifetime, and only a closure passes where a test helper takes any"
 	)
@@ -114,7 +114,7 @@
 #[cfg(feature = "async")]
 pub mod auth;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, unused_imports, reason = "async-only")]
 mod auth;
 #[cfg(feature = "async")]
 mod client;
@@ -129,9 +129,8 @@ pub mod fuzz;
 #[cfg(feature = "async")]
 pub mod goaway;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, reason = "async-only")]
 mod goaway;
-#[cfg_attr(not(feature = "async"), allow(unused_imports, reason = "async-only"))]
 pub(crate) use kixel_net::identity::wire as identity;
 mod ietf;
 mod ledger;
@@ -146,7 +145,7 @@ mod route;
 #[cfg(feature = "async")]
 pub mod setup;
 #[cfg(not(feature = "async"))]
-#[allow(dead_code, unused_imports, reason = "async-only")]
+#[expect(dead_code, unused_imports, reason = "async-only")]
 mod setup;
 #[cfg(feature = "async")]
 mod tail;

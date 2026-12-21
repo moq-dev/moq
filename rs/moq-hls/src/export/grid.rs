@@ -669,7 +669,7 @@ mod test {
 	/// Each case: segment length, group starts, content end, and the segments listed.
 	#[test]
 	fn segmentation() {
-		#[allow(clippy::type_complexity, reason = "a table of plain tuples reads best inline")]
+		#[expect(clippy::type_complexity, reason = "a table of plain tuples reads best inline")]
 		let cases: &[(&str, u64, &[u64], u64, &[Listed])] = &[
 			(
 				"regular GOPs on the grid",

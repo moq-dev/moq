@@ -1208,7 +1208,7 @@ impl FillState {
 	}
 
 	/// Whether a join of fill `id` still reads any of `groups`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	fn wants_any(&self, id: u64, groups: &ops::Range<u64>) -> bool {
 		self.pending
 			.get(&id)
@@ -1464,7 +1464,7 @@ impl FillGroups {
 
 	/// Whether this fill asks for a separate flight copy of one group rather than the shared
 	/// cache slot.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_flight(&self) -> bool {
 		self.inner.flight
 	}
@@ -1546,7 +1546,7 @@ impl FillGroups {
 
 	/// Name `groups` as never produced, as the source answered a request for them: readers
 	/// pass over them, as over a skip the track recorded, however soon the cache forgets it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn skip_groups(&self, groups: ops::Range<u64>) {
 		let owed = self.inner.owed(groups);
 		self.inner
@@ -1554,7 +1554,7 @@ impl FillGroups {
 	}
 
 	/// Poll until no reader waits on this fill: it is withdrawn, so stop serving it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_withdrawn(&self, waiter: &kio::Waiter) -> Poll<()> {
 		self.inner.result.poll_wanted_changed(waiter, true).map(drop)
 	}
@@ -1697,7 +1697,7 @@ impl FillGroups {
 
 	/// Poll until every group this fill answered reached a reader, or nobody waits on the
 	/// fill, as [`Self::poll_wanted_changed`] paces.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_paced(&self, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_withdrawn(waiter).is_ready() {
 			return Poll::Ready(());
@@ -1714,7 +1714,7 @@ impl FillGroups {
 
 	/// Poll until a reader took every group this fill answered, or nobody waits on the fill:
 	/// the cache holds what a reader has yet to take only while the fill lives.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_taken(&self, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_withdrawn(waiter).is_ready() {
 			return Poll::Ready(());
@@ -1733,28 +1733,28 @@ impl FillGroups {
 
 	/// What this fill held that a debt evicted with no room to hold it again, answered or
 	/// still landing: asking for it again would see it evicted the same way.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn unfit(&self) -> RangeSet<u64> {
 		self.inner.result.read().unfit.clone()
 	}
 
 	/// Whether a group this fill answered has yet to reach a reader, so it asks for nothing
 	/// more for now.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_paced(&self) -> bool {
 		self.inner.is_unseen()
 	}
 
 	/// Whether a reader has yet to take a group this fill answered, which the cache holds
 	/// only while the fill lives.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn is_holding(&self) -> bool {
 		self.inner.untaken_front().is_some()
 	}
 
 	/// Refuse every group still owed with `err`, which says nothing about whether the source
 	/// has them, so nothing is recorded dropped.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn refuse(&self, err: Error) {
 		let unresolved = self.inner.unresolved(self.inner.start.group..self.inner.end);
 		self.inner.refuse(&unresolved, err);
@@ -1763,7 +1763,7 @@ impl FillGroups {
 	/// The next run of groups still owed, in the fill's order: [`Self::wanted`]'s group,
 	/// extended over the owed groups beside it up to the nearest one the cache holds, so a
 	/// session asks its source for the whole run at once.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn next_run(&self) -> Option<ops::Range<u64>> {
 		let key = self.wanted()?;
 		Some(self.run_from(key, self.inner.owed_around(key)))
@@ -1771,7 +1771,7 @@ impl FillGroups {
 
 	/// [`Self::next_run`], passing over `skip`: a group another request is already bringing,
 	/// so the groups around it are served while it waits. `None` once nothing else is owed.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn next_run_except(&self, skip: u64) -> Option<ops::Range<u64>> {
 		let key = self.wanted_except(Some(skip))?;
 		let owed = self.inner.owed_around(key);
@@ -1784,7 +1784,7 @@ impl FillGroups {
 
 	/// The first group of `run` in the fill's order that a reader asked for alone, as a fetch
 	/// or a lone missed group does, rather than as part of a wider run.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn first_alone(&self, run: ops::Range<u64>) -> Option<u64> {
 		let fills = self.inner.fills.read();
 		let mut alone = fills.pending.get(&self.inner.id)?.alone.range(run);
@@ -1797,7 +1797,6 @@ impl FillGroups {
 
 	/// The run from `key` over the `owed` groups beside it, in the fill's order, up to
 	/// the nearest one the cache holds.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn run_from(&self, key: u64, owed: ops::Range<u64>) -> ops::Range<u64> {
 		let state = self.inner.state.read();
 		let held = |(_, slot): &(&u64, &super::Slot)| !slot.is_aborted();
@@ -1826,7 +1825,7 @@ impl FillGroups {
 
 	/// The newest group the track's live feed produced, while a feed still writes the track:
 	/// its source may still be writing that group, so a fetch including it would cut it short.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn live_group(&self) -> Option<u64> {
 		let state = self.inner.state.read();
 		match state.data.upstream.feed.is_live() && !state.is_complete() {
@@ -1836,7 +1835,7 @@ impl FillGroups {
 	}
 
 	/// Poll until no reader waits for any group in `groups` from this fill.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_unwanted_groups(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> Poll<()> {
 		if self.poll_withdrawn(waiter).is_ready() {
 			return Poll::Ready(());
@@ -1852,13 +1851,13 @@ impl FillGroups {
 	}
 
 	/// Poll until the track is aborted, with its abort error.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll_aborted(&self, waiter: &kio::Waiter) -> Poll<Error> {
 		TrackState::poll_aborted(&self.inner.state, waiter)
 	}
 
 	/// The track the fill serves.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn track(&self) -> kio::Producer<TrackState> {
 		self.inner.state.clone()
 	}
@@ -1872,7 +1871,7 @@ impl FillGroups {
 	/// Refuse `groups` with the source's answer to a request for them: only `Error::Stream(StreamError::Old)`
 	/// under the publisher's max age (with every older group of the fill) is recorded, as a
 	/// stale verdict under that age.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_groups(&self, groups: ops::Range<u64>, err: Error) {
 		self.inner.reject(groups, err);
 	}
@@ -1880,7 +1879,7 @@ impl FillGroups {
 	/// Refuse a request for `run` with the source's answer, as [`Self::reject_groups`] does,
 	/// except a group of a wider run some reader asked for alone: a publisher refusing the
 	/// run may still serve that group asked alone, so it stays owed. Returns whether any did.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_run(&self, run: ops::Range<u64>, err: Error) -> bool {
 		if run.end - run.start <= 1 {
 			self.inner.reject(run, err);
@@ -1891,7 +1890,7 @@ impl FillGroups {
 
 	/// Declare the track's exclusive final key, as the source answering a request
 	/// reported it. A no-op once the track declared an end, or holds a later group.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn finish_track_at(&self, final_key: u64) {
 		if let Ok(mut state) = TrackState::modify(&self.inner.state)
 			&& state.declared().is_none()
@@ -1902,7 +1901,7 @@ impl FillGroups {
 
 	/// A handle on group `key` alone, for a session serving the fill one group at a time.
 	/// It keeps what the readers ask now, which is what its source gets asked.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn group(&self, key: u64) -> GroupFill {
 		GroupFill {
 			inner: self.inner.clone(),
@@ -2181,7 +2180,7 @@ impl Inner {
 	}
 
 	/// Refuse `groups` with `err`, as their source answered a request for them.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	fn reject(&self, groups: ops::Range<u64>, err: Error) {
 		// Drop the read guard before recording the verdict.
 		let bound = self.state.read().max_age_bound();
@@ -2202,7 +2201,7 @@ impl Inner {
 	/// [`Self::reject`] over a wider run, sparing the groups a reader asked for alone. Under
 	/// the fills lock, so a reader joining to ask for one alone either is spared or, once
 	/// the refused groups are no longer routed here, asks afresh.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	fn reject_except_alone(&self, run: ops::Range<u64>, err: Error) -> bool {
 		// A stale verdict under the publisher's max age binds a group asked alone too.
 		if super::is_stale(&err) && self.state.read().max_age_bound().is_some() {
@@ -2234,7 +2233,6 @@ impl Inner {
 	}
 
 	/// The run of owed keys around `key`: read by a reader and unanswered.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn owed_around(&self, key: u64) -> ops::Range<u64> {
 		let wanted = self.wanted();
 		let outcome = self.result.read();
@@ -2347,7 +2345,7 @@ impl TrackState {
 }
 
 /// The readers of one group of a fill, outliving its [`GroupFill`].
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Readers {
 	fills: kio::Shared<FillState>,
 	id: u64,
@@ -2355,7 +2353,7 @@ pub(crate) struct Readers {
 	outcome: kio::Producer<Outcome>,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Readers {
 	/// Poll until no reader waits on the group. Once the fill ends its per-group demand goes
 	/// with it, so then until none of its readers is left.
@@ -2374,7 +2372,7 @@ impl Readers {
 
 /// One group of a [`FillGroups`], for a session serving it a group at a time. Answering it answers
 /// that group of the fill; dropping it unanswered leaves the group to the fill.
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) struct GroupFill {
 	inner: Arc<SendCell<Inner>>,
 	key: u64,
@@ -2383,7 +2381,7 @@ pub(crate) struct GroupFill {
 	priority: i8,
 }
 
-#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl GroupFill {
 	/// The group key to fetch.
 	pub(crate) fn key(&self) -> u64 {
@@ -2442,7 +2440,7 @@ impl GroupFill {
 	}
 
 	/// Record SUBSCRIBE_OLD for the group this subscription asked for, at most the age it names.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn reject_old(self, max_age: Duration) {
 		let bound = self.inner.state.read().max_age_bound();
 		let age = bound.map_or(max_age, |bound| bound.min(max_age));
@@ -2456,7 +2454,7 @@ impl GroupFill {
 	/// nowhere, since a drop speaks for its subscription alone: a later reader asks again. One
 	/// asking the frames of a slice says nothing of the rest of that group, so only this
 	/// request is refused for it.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn drop_groups(self, groups: ops::Range<u64>) {
 		let mut whole = self.inner.owed(groups);
 		for key in [self.inner.start.group, self.inner.end.saturating_sub(1)] {

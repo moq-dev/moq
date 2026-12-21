@@ -13,7 +13,7 @@ pub async fn request_device(
 	adapter: &wgpu::Adapter,
 	descriptor: &wgpu::DeviceDescriptor<'_>,
 ) -> Result<(wgpu::Device, wgpu::Queue), Error> {
-	#[cfg_attr(not(target_os = "linux"), allow(unused_mut, reason = "only Linux adds to it"))]
+	#[cfg_attr(not(target_os = "linux"), expect(unused_mut, reason = "only Linux adds to it"))]
 	let mut descriptor = descriptor.clone();
 	#[cfg(target_os = "linux")]
 	{

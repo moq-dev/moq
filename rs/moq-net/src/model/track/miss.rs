@@ -586,7 +586,7 @@ impl Misses {
 	}
 
 	/// The groups in `keys` a fill answered and not handed out yet, lowest first.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub fn filled_in(&self, keys: std::ops::RangeInclusive<u64>) -> impl DoubleEndedIterator<Item = u64> + '_ {
 		self.filled.range(keys).copied()
 	}
