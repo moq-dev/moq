@@ -1751,6 +1751,26 @@ async fn announced_holds_the_start_while_any_guard_does() {
 }
 
 #[test]
+fn retrieval_bank_is_node_wide_and_off_when_disabled() {
+	for stats in [Registry::aggregate(Config::new()), Registry::new(Config::new())] {
+		assert!(stats.snapshot().retrieval().unwrap().all(|(_, value)| value == 0));
+		let tenant = Path::from_static("tenant/a");
+		let session = stats
+			.tier(Tier::new(tenant.clone()))
+			.session(SessionInfo::new(tenant.clone()).with_root(tenant));
+		session.retrieval(RetrievalEvent::FillJoined, 2);
+		let events: std::collections::HashMap<_, _> = stats.snapshot().retrieval().unwrap().collect();
+		assert_eq!(events.len(), 12);
+		assert_eq!(events["fill_joined"], 2);
+	}
+	let off = Registry::disabled();
+	off.tier(Tier::default())
+		.session(SessionInfo::new(Path::empty()))
+		.retrieval(RetrievalEvent::FillJoined, 1);
+	assert!(off.snapshot().retrieval().is_none());
+}
+
+#[test]
 fn aggregate_reclaims_churn_without_a_scrape() {
 	let registry = Registry::aggregate(Config::new().with_exclude(".stats".parse().unwrap()));
 	let Storage::Aggregate(total) = &registry.storage else {

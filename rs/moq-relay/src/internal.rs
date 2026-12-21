@@ -685,6 +685,14 @@ impl Scrape {
 
 	fn encode(&self, encoder: &mut DescriptorEncoder) -> std::fmt::Result {
 		self.encode_traffic(encoder)?;
+		if let Some(events) = self.stats.retrieval() {
+			counter(
+				encoder,
+				"moq_relay_retrieval_events",
+				"Local fill decisions, completed native control flushes, and returned-reader outcomes; not payload completion.",
+				events.map(|(event, value)| ([("event", event)], value)),
+			)?;
+		}
 		self.encode_sessions(encoder)?;
 		encode_accepts(encoder, &self.listeners)?;
 		if !self.tokio.is_empty() {
@@ -1946,6 +1954,9 @@ mod tests {
 		assert!(!body.contains("region/sjc"));
 		assert!(body.contains("moq_relay_bytes_total{tier=\"\",role=\"subscriber\"} 56"));
 		assert!(body.contains("moq_relay_sessions_opened_total{tier=\"\"} 2"));
+		assert!(body.contains("moq_relay_retrieval_events_total{event=\"frame_range_flushed\"} 0"));
+		let off = render_metrics(&moq_net::stats::Registry::disabled().snapshot(), &[], &[]);
+		assert!(!off.contains("moq_relay_retrieval_events"));
 	}
 
 	async fn media_exposition(stats: moq_net::stats::Registry) -> String {
@@ -2245,6 +2256,7 @@ mod tests {
 # TYPE moq_relay_pacing_blocked_microseconds_total counter
 # TYPE moq_relay_panics_total counter
 # TYPE moq_relay_requests_total counter
+# TYPE moq_relay_retrieval_events_total counter
 # TYPE moq_relay_route_changes_total counter
 # TYPE moq_relay_route_refusals_total counter
 # TYPE moq_relay_route_rewrites_total counter
@@ -2291,6 +2303,18 @@ counter moq_relay_inflated_bytes_total{role="publisher",tier="edge"} 0
 counter moq_relay_inflated_bytes_total{role="subscriber",tier="edge"} 0
 counter moq_relay_pacing_blocked_microseconds_total{tier="edge"} 0
 counter moq_relay_requests_total{tier="edge"} 1
+counter moq_relay_retrieval_events_total{event="cache_rejected"} 0
+counter moq_relay_retrieval_events_total{event="cache_selected"} 0
+counter moq_relay_retrieval_events_total{event="fill_joined"} 0
+counter moq_relay_retrieval_events_total{event="fill_queued"} 0
+counter moq_relay_retrieval_events_total{event="fill_unavailable"} 0
+counter moq_relay_retrieval_events_total{event="frame_range_flushed"} 0
+counter moq_relay_retrieval_events_total{event="reader_failed"} 0
+counter moq_relay_retrieval_events_total{event="reader_returned"} 0
+counter moq_relay_retrieval_events_total{event="shared_open_flushed"} 0
+counter moq_relay_retrieval_events_total{event="shared_update_flushed"} 0
+counter moq_relay_retrieval_events_total{event="time_probe_flushed"} 0
+counter moq_relay_retrieval_events_total{event="whole_range_flushed"} 0
 counter moq_relay_route_changes_total{tier="edge"} 0
 counter moq_relay_route_refusals_total{reason="looped",tier="edge"} 0
 counter moq_relay_route_refusals_total{reason="path",tier="edge"} 0

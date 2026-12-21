@@ -1096,9 +1096,17 @@ pub struct Snapshot {
 	/// Connected-session activity per tier; read via [`Self::activity`].
 	activity: HashMap<Tier, Activity>,
 	control: HashMap<Tier, [Totals; Message::ALL.len()]>,
+	retrieval: Option<[u64; RetrievalEvent::NAMES.len()]>,
 }
 
 impl Snapshot {
+	/// The fixed `(event, count)` retrieval series, absent for a disabled registry.
+	pub fn retrieval(&self) -> Option<impl Iterator<Item = (&'static str, u64)> + '_> {
+		self.retrieval
+			.as_ref()
+			.map(|counts| RetrievalEvent::NAMES.iter().copied().zip(counts.iter().copied()))
+	}
+
 	/// The `(tier, class, totals)` control-message rows with any traffic, sorted by tier and class.
 	/// Includes prefixes inside complete codec values, but excludes separately coded type selectors,
 	/// media payload, and transport framing, acknowledgements, and retransmissions.
@@ -1346,6 +1354,73 @@ impl Config {
 	}
 }
 
+/// Retrieval observations. Local decisions, completed control flushes
+/// and returned readers are distinct events; none implies completed payload.
+#[derive(Clone, Copy)]
+#[cfg_attr(
+	not(feature = "async"),
+	expect(dead_code, reason = "only the async lite subscriber counts flushes")
+)]
+pub(crate) enum RetrievalEvent {
+	CacheSelected,
+	CacheRejected,
+	FillQueued,
+	FillJoined,
+	FillUnavailable,
+	FrameRangeFlushed,
+	WholeRangeFlushed,
+	TimeProbeFlushed,
+	SharedOpenFlushed,
+	SharedUpdateFlushed,
+	ReaderReturned,
+	ReaderFailed,
+}
+
+impl RetrievalEvent {
+	const NAMES: [&'static str; 12] = [
+		"cache_selected",
+		"cache_rejected",
+		"fill_queued",
+		"fill_joined",
+		"fill_unavailable",
+		"frame_range_flushed",
+		"whole_range_flushed",
+		"time_probe_flushed",
+		"shared_open_flushed",
+		"shared_update_flushed",
+		"reader_returned",
+		"reader_failed",
+	];
+}
+
+/// Decision-only handle passed through a logical front to its serving copy.
+/// Carries no session, path, payload meter, grant or route. Empty for a disabled registry.
+#[derive(Clone, Default)]
+pub(crate) struct RetrievalObserver(Option<Arc<[AtomicU64; RetrievalEvent::NAMES.len()]>>);
+
+impl RetrievalObserver {
+	pub(crate) fn is_active(&self) -> bool {
+		self.0.is_some()
+	}
+
+	pub(crate) fn record(&self, event: RetrievalEvent) {
+		self.add(event, 1);
+	}
+
+	fn add(&self, event: RetrievalEvent, count: u64) {
+		if count != 0
+			&& let Some(counters) = &self.0
+		{
+			counters[event as usize].fetch_add(count, Ordering::Relaxed);
+		}
+	}
+
+	fn counts(&self) -> Option<[u64; RetrievalEvent::NAMES.len()]> {
+		let counters = self.0.as_ref()?;
+		Some(std::array::from_fn(|i| counters[i].load(Ordering::Relaxed)))
+	}
+}
+
 /// Counter collection registry. Cheap to clone (`Arc` inside for the shared
 /// state). One instance per relay; sessions get tier-scoped handles via
 /// [`Registry::tier`]. The `moq-stats` crate drains it with
@@ -1354,6 +1429,8 @@ impl Config {
 pub struct Registry {
 	config: Config,
 	storage: Storage,
+	// One node-wide bank in aggregate and full modes, independent of tier and path.
+	retrieval: RetrievalObserver,
 }
 
 type Sources = Lock<HashMap<usize, Weak<WireInner>>>;
@@ -1445,7 +1522,15 @@ impl Registry {
 		for (prefix, ..) in &config.excluded_egress {
 			config.exclude.insert(prefix.clone());
 		}
-		Self { config, storage }
+		let retrieval = match storage {
+			Storage::Disabled => RetrievalObserver::default(),
+			_ => RetrievalObserver(Some(Arc::default())),
+		};
+		Self {
+			config,
+			storage,
+			retrieval,
+		}
 	}
 
 	/// Collect node totals under the default tier without retaining path, label or tier history.
@@ -1474,6 +1559,7 @@ impl Registry {
 		Self {
 			config: Config::default(),
 			storage: Storage::Disabled,
+			retrieval: RetrievalObserver::default(),
 		}
 	}
 
@@ -1608,12 +1694,14 @@ impl Registry {
 				let traffic = snap.traffic.entry(Tier::default()).or_default();
 				traffic[Role::Publisher.idx()] = total.traffic.publisher.snapshot();
 				traffic[Role::Subscriber.idx()] = total.traffic.subscriber.snapshot();
+				snap.retrieval = self.retrieval.counts();
 				return snap;
 			}
 			Storage::Full(shared) => shared,
 		};
 		let retired = shared.retired.lock();
 		let mut snap = retired.clone();
+		snap.retrieval = self.retrieval.counts();
 		{
 			let entries = shared.entries.lock();
 			for entry in entries.values() {
@@ -2371,6 +2459,22 @@ impl Session {
 	pub(crate) fn with_wire(mut self, wire: Option<crate::transport::Wire>) -> Self {
 		self.connection_bytes = Some(wire.is_some_and(|wire| wire.counts_bytes()));
 		self
+	}
+
+	/// Whether this context counts retrieval decisions and control flushes.
+	#[cfg(feature = "async")]
+	pub(crate) fn counts_retrieval(&self) -> bool {
+		self.inner
+			.as_ref()
+			.is_some_and(|inner| inner.registry.retrieval.is_active())
+	}
+
+	/// Add `n` to the registry's node-wide retrieval bank.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn retrieval(&self, event: RetrievalEvent, n: u64) {
+		if let Some(inner) = &self.inner {
+			inner.registry.retrieval.add(event, n);
+		}
 	}
 
 	/// This context with the subscriptions read through it counted in `audience`.
@@ -3545,6 +3649,15 @@ impl Scope {
 			observed: self.reader().inspect(Reader::open),
 			_track: Reading::open(self.carried()),
 		}
+	}
+
+	/// The registry's retrieval bank, empty for an untagged scope or a disabled registry.
+	pub(crate) fn retrieval_observer(&self) -> RetrievalObserver {
+		self.session
+			.inner
+			.as_ref()
+			.map(|inner| inner.registry.retrieval.clone())
+			.unwrap_or_default()
 	}
 
 	/// Bump the `fetches` counter once (a coalesced group fetch served).

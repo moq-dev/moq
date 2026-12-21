@@ -69,6 +69,13 @@ excluded. The shared runtime reports `worker="0"`.
 [compressed tracks](/concept/compression) for readers that cannot carry
 compression, once per group however many share the copy.
 
+`moq_relay_retrieval_events_total{event}` counts past-group retrieval by a fixed
+set of events, node-wide and without a `tier`: cache hits and rejections, fills
+queued, joined or unavailable, native range, probe and shared-subscription
+control messages flushed upstream, and readers returned or failed. A flush means
+the local writer completed, not that the peer received it or that payload
+arrived. Collected in aggregate and full modes.
+
 `moq_relay_wire_tx_bytes_total` and `moq_relay_wire_rx_bytes_total` sum the
 per-session [transport counters](/concept/stats#presence) by `tier`, including
 internal sessions and the stats feed. Compare them with payload to spot

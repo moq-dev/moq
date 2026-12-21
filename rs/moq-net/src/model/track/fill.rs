@@ -754,6 +754,18 @@ impl FillState {
 			&& self.unrouted.values().all(BTreeSet::is_empty)
 	}
 
+	/// [`Self::join`] for a one-group fetch, and whether its first join queued a new fill
+	/// rather than joining one already pending.
+	pub(super) fn join_fetch(&mut self, shared: &kio::Shared<FillState>, ask: &Ask) -> (Vec<Join>, bool) {
+		let next = self.next;
+		let (joins, _) = self.join(shared, ask);
+		// A fetch asks one group. An existing join has an older id; a newly
+		// queued fill receives the current next id. Return all joins, so none
+		// is dropped while the fill lock is held.
+		let queued = joins.first().is_some_and(|join| join.id == next);
+		(joins, queued)
+	}
+
 	/// Join every fill covering `ask`, queueing a new one for each run none covers. Returns
 	/// the joins, and the runs nobody can fill: no handler is alive to take a new fill.
 	pub(super) fn join(&mut self, shared: &kio::Shared<FillState>, ask: &Ask) -> (Vec<Join>, Vec<ops::Range<u64>>) {

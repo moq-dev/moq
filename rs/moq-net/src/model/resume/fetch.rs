@@ -6,6 +6,7 @@ pub(in super::super) struct Fetching {
 	pub(in super::super) key: u64,
 	pub(super) options: track::FetchOptions,
 	pub(super) logical: kio::Consumer<track::RoutedState>,
+	pub(super) observer: stats::RetrievalObserver,
 	/// The fetch in flight, and the copy it went to.
 	pub(super) pending: Option<Asked>,
 	/// The generation of a finished track's last copy that failed this fetch, which leaves
@@ -150,7 +151,7 @@ impl kio::Task for Fetching {
 			if self.pending.as_ref().is_none_or(stale) {
 				self.pending = Some(Asked {
 					target,
-					fetch: copy.fetch_range(self.key, self.options.clone()),
+					fetch: copy.fetch_range_observed(self.key, self.options.clone(), self.observer.clone()),
 					answer: None,
 					news,
 				});
