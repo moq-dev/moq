@@ -2110,13 +2110,16 @@ impl Changes {
 	}
 }
 
+#[cfg(feature = "_relay")]
+type Stream = (Path, Option<crate::origin::Incarnation>);
+
 // Separate from metered viewers: excluded and datagram subscriptions must not
 // change the lifetime of a metered broadcast, including across tier changes.
 #[cfg(feature = "_relay")]
 pub(crate) struct Observation {
 	pub(crate) id: std::sync::OnceLock<u64>,
 	changes: Changes,
-	paths: Mutex<HashMap<Path, usize>>,
+	streams: Mutex<HashMap<Stream, usize>>,
 }
 
 #[cfg(feature = "_relay")]
@@ -2126,13 +2129,13 @@ impl Observation {
 		Self {
 			id: Default::default(),
 			changes,
-			paths: Default::default(),
+			streams: Default::default(),
 		}
 	}
 
 	#[cfg(feature = "async")]
-	pub(crate) fn subscriptions(&self) -> Vec<Path> {
-		self.paths
+	pub(crate) fn streams(&self) -> Vec<Stream> {
+		self.streams
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner)
 			.keys()
@@ -2144,29 +2147,29 @@ impl Observation {
 #[cfg(feature = "_relay")]
 struct Reader {
 	observation: Arc<Observation>,
-	path: Path,
+	stream: Stream,
 }
 
 #[cfg(feature = "_relay")]
 impl Reader {
 	fn open(&self) {
-		let mut paths = self.observation.paths.lock().unwrap_or_else(PoisonError::into_inner);
-		let count = paths.entry(self.path.clone()).or_default();
+		let mut streams = self.observation.streams.lock().unwrap_or_else(PoisonError::into_inner);
+		let count = streams.entry(self.stream.clone()).or_default();
 		*count += 1;
 		if *count == 1 {
-			drop(paths);
+			drop(streams);
 			self.observation.changes.notify();
 		}
 	}
 
 	fn close(&self) {
-		let mut paths = self.observation.paths.lock().unwrap_or_else(PoisonError::into_inner);
-		let count = paths.get_mut(&self.path).expect("opened reader");
+		let mut streams = self.observation.streams.lock().unwrap_or_else(PoisonError::into_inner);
+		let count = streams.get_mut(&self.stream).expect("opened reader");
 		*count -= 1;
 		if *count == 0 {
-			paths.remove(&self.path);
-			shrink(&mut *paths);
-			drop(paths);
+			streams.remove(&self.stream);
+			shrink(&mut *streams);
+			drop(streams);
 			self.observation.changes.notify();
 		}
 	}
@@ -2623,6 +2626,8 @@ impl Session {
 			})),
 			side,
 			path,
+			#[cfg(feature = "_relay")]
+			incarnation: None,
 			billed: false,
 		}
 	}
@@ -3291,6 +3296,10 @@ pub(crate) struct Scope {
 	/// Absolute broadcast path, used to key the viewer refcount and as the
 	/// `announced_bytes` length.
 	path: Path,
+	/// Resolved before either track or datagram readers open. A replacement
+	/// gets a new scope and cannot relabel readers on the old one.
+	#[cfg(feature = "_relay")]
+	incarnation: Option<Arc<crate::origin::Incarnation>>,
 	/// Whether a [`Bill`] counts the payload instead, so the meters handed out count none.
 	billed: bool,
 }
@@ -3328,6 +3337,8 @@ impl Clone for Scope {
 			}),
 			side: self.side,
 			path: self.path.clone(),
+			#[cfg(feature = "_relay")]
+			incarnation: self.incarnation.clone(),
 			billed: self.billed,
 		}
 	}
@@ -3427,13 +3438,20 @@ impl Scope {
 	}
 
 	#[cfg(feature = "_relay")]
+	pub(crate) fn bind(&mut self, incarnation: &crate::origin::Incarnation) {
+		if self.session.observation.is_some() {
+			self.incarnation = Some(Arc::new(incarnation.clone()));
+		}
+	}
+
+	#[cfg(feature = "_relay")]
 	fn reader(&self) -> Option<Reader> {
 		if !matches!(self.side, Side::Publisher) {
 			return None;
 		}
 		Some(Reader {
 			observation: self.session.observation.clone()?,
-			path: self.path.clone(),
+			stream: (self.path.clone(), self.incarnation.as_deref().cloned()),
 		})
 	}
 

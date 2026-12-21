@@ -1957,3 +1957,45 @@ async fn activity_windows_align_overlapping_nodes_at_different_sample_times() {
 	assert_eq!(a_end.checked_duration_since(b_start), Some(Duration::from_secs(1)));
 	assert_eq!(b_end.checked_duration_since(a_start), Some(Duration::from_secs(5)));
 }
+
+#[cfg(all(feature = "_relay", feature = "async"))]
+#[test]
+fn observed_streams_distinguish_unknown_readers_and_restarts() {
+	let changes = Changes::new();
+	let revision = changes.subscribe();
+	let observation = Arc::new(Observation::new(changes));
+	let session = Session {
+		observation: Some(observation.clone()),
+		..Default::default()
+	};
+	let path = Path::from_static("room/one");
+	let scope = session.egress(&path);
+	let before = *revision.read();
+	let audio = scope.track("audio").subscribe();
+	let video = scope.track("video").subscribe();
+	assert_ne!(*revision.read(), before);
+	drop(audio);
+	assert_eq!(observation.streams(), [(path.clone(), None)]);
+
+	let open = |epoch| {
+		let incarnation = crate::origin::RouteInfo::new()
+			.with_identity("live".parse().unwrap(), epoch)
+			.incarnation();
+		let mut resolved = scope.clone();
+		resolved.bind(&incarnation);
+		let before = *revision.read();
+		let reader = resolved.track("audio").subscribe();
+		assert_ne!(*revision.read(), before);
+		assert!(observation.streams().contains(&(path.clone(), Some(incarnation))));
+		reader
+	};
+	let first = open(1);
+	let second = open(2);
+	assert_eq!(observation.streams().len(), 3);
+	let active = *revision.read();
+	drop((first, second));
+	assert_ne!(*revision.read(), active);
+	assert_eq!(observation.streams(), [(path, None)]);
+	drop(video);
+	assert!(observation.streams().is_empty());
+}

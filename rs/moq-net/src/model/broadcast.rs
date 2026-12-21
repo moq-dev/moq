@@ -1354,7 +1354,11 @@ impl Consumer {
 	}
 
 	/// Stamp the route that answered this request, overriding [`Info::identity`].
-	pub(super) fn with_incarnation(mut self, Incarnation(identity, epoch): Incarnation) -> Self {
+	pub(super) fn with_incarnation(mut self, incarnation: Incarnation, stats: stats::Scope) -> Self {
+		self.stats = stats;
+		#[cfg(feature = "_relay")]
+		self.stats.bind(&incarnation);
+		let Incarnation(identity, epoch) = incarnation;
 		if self.info.identity.as_ref() != Some(&identity) {
 			Arc::make_mut(&mut self.info).identity = Some(identity);
 		}

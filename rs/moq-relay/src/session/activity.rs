@@ -37,7 +37,20 @@ pub struct Connection {
 	/// Current session-wide permissions relative to the root, including in-band changes.
 	pub grant: Grant,
 	/// Absolute broadcast paths with active track subscriptions, once per path.
+	#[deprecated(note = "use streams to distinguish serving incarnations")]
 	pub subscriptions: Vec<Path>,
+	/// Active subscriptions, once per absolute path and serving incarnation.
+	pub streams: Vec<Stream>,
+}
+
+/// A distinct broadcast stream serving active subscriptions on one connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stream {
+	/// Absolute broadcast path requested by the reader.
+	pub path: Path,
+	/// Route at resolution, if known. A new winner does not relabel existing readers.
+	pub incarnation: Option<origin::Incarnation>,
 }
 
 /// The live permissions issued to a session. Individual credentials can expire independently.
@@ -178,6 +191,18 @@ impl Handle {
 					},
 					None => live.admission.clone(),
 				};
+				let streams: Vec<_> = session
+					.streams()
+					.into_iter()
+					.map(|(path, incarnation)| Stream { path, incarnation })
+					.collect();
+				let mut seen = std::collections::HashSet::new();
+				let subscriptions = streams
+					.iter()
+					.filter(|stream| streams.len() == 1 || seen.insert(&stream.path))
+					.map(|stream| stream.path.clone())
+					.collect();
+				#[expect(deprecated, reason = "derive both views from the same session snapshot")]
 				Some(Connection {
 					id,
 					role,
@@ -185,7 +210,8 @@ impl Handle {
 					root: live.root.clone(),
 					link: live.link,
 					grant,
-					subscriptions: session.subscriptions(),
+					subscriptions,
+					streams,
 				})
 			})
 			.collect();

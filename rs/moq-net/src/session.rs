@@ -424,12 +424,12 @@ impl Session {
 		self.link.observe(changes);
 	}
 
-	/// Absolute paths with accepted egress subscriptions on this connection.
+	/// Distinct paths and serving incarnations of accepted egress subscriptions.
 	#[cfg(feature = "_relay")]
-	pub fn subscriptions(&self) -> Vec<crate::Path> {
+	pub fn streams(&self) -> Vec<(crate::Path, Option<crate::origin::Incarnation>)> {
 		self.observation
 			.as_ref()
-			.map(|observation| observation.subscriptions())
+			.map(|observation| observation.streams())
 			.unwrap_or_default()
 	}
 

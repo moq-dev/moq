@@ -10986,8 +10986,7 @@ impl Lookup {
 	fn hand_out(&self, broadcast: broadcast::Consumer, incarnation: Incarnation) -> broadcast::Consumer {
 		broadcast
 			.with_path(self.path.clone())
-			.with_stats(self.stats.clone())
-			.with_incarnation(incarnation)
+			.with_incarnation(incarnation, self.stats.clone())
 	}
 
 	/// Poll for the requested broadcast without blocking.
@@ -11480,9 +11479,8 @@ impl Admission {
 		self.source = Source::Selected(Box::new(
 			answer
 				.broadcast
-				.with_incarnation(Incarnation(answer.identity, 0))
 				.with_path(miss.path.clone())
-				.with_stats(miss.stats.clone()),
+				.with_incarnation(Incarnation(answer.identity, 0), miss.stats.clone()),
 		));
 		Poll::Ready(Ok(()))
 	}
