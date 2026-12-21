@@ -459,8 +459,8 @@ export function decodeDataSegment(segment: Uint8Array, init: InitSegment, timest
 			const sampleFlags =
 				i === 0 && firstSampleFlags !== undefined ? firstSampleFlags : (entryFlags ?? defaultFlags);
 
-			// Extract sample data
-			const data = new Uint8Array(mdatData.slice(dataOffset, dataOffset + sampleSize));
+			// One copy, so a held sample doesn't pin the whole segment.
+			const data = mdatData.slice(dataOffset, dataOffset + sampleSize);
 			dataOffset += sampleSize;
 
 			ptss.push(decodeTime + compositionOffset);

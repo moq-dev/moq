@@ -56,7 +56,7 @@ Decided 2026-12-08 (maintainer, triggered by
 above). PRs run exact Callgrind instruction counts (`just bench-kuic count`,
 on any x86-64 Linux host); hardware benchmarks (`just bench-kuic compare
 --hardware`) are planned nightly ([kuic hardware series](/quest/m4/perf/kuic-series.md))
-and run before releases ([Performance audit](/quest/0.22.x/audit-perf.md) and
+and run before releases ([Performance audit](/quest/0.24/audit-perf.md) and
 `RELEASE.md`), with pre-release runs providing hardware coverage until the
 dedicated nightly runner is active (rejected: requiring `just bench-kuic
 compare` on `g14` for every change).
@@ -196,4 +196,4 @@ What remains is [counting each landing against its parent](/quest/0.22.0/kuic-pe
 ## Related
 
 - [QUIC multipath](/quest/0.23/quic-multipath/README.md) - the first consumer; its plan points to `rs/kuic/AGENTS.md` and keeps only its multipath-only notes
-- [Performance audit](/quest/0.22.x/audit-perf.md) - each release's audit, which reads what this records
+- [Performance audit](/quest/0.24/audit-perf.md) - each release's audit, which reads what this records

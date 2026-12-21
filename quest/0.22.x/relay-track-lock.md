@@ -21,7 +21,10 @@ median futex instructions per frame at 16 workers fell 22% for chat and
 for all six comparisons. The
 [maintainer decision](https://github.com/moq-dev/moq/pull/11546#issuecomment-7679693069)
 keeps release as the CPU ceiling. The November release lacked fills and
-drop forwarding.
+drop forwarding. On a 64-core shared runtime, the gap from that release is far
+larger: the [0.22.0 recheck](/.github/release-perf.md#0220-recheck) read
+`fanout` +128 to 154% and `chat` +43% relay CPU per frame, and today's `main`
+is at parity with today's release.
 
 The remaining work applies to live and bounded subscriptions alike.
 
@@ -56,4 +59,4 @@ against release. Check the default shared runtime separately with
 
 ## Related
 
-- [Performance audit](/quest/0.22.x/audit-perf.md) - reruns the release pairing after the cut
+- [Performance audit](/quest/0.24/audit-perf.md) - reruns the release pairing after the cut

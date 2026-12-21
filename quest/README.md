@@ -50,7 +50,7 @@ order, digits before letters), so finished version directories retire with
   defers selected `0.22` work (moving deferred items to `0.24` or `parked`),
   sets `version.json` `phase = "breaking"`, and removes the phase item
   under `## Waiting` and `## Required` (leaving `0.22.0` and `0.22.x` open for `release` backport
-  ports, the recurring on-demand `release/cut.md`, `audit-perf.md`,
+  ports, the recurring on-demand `release/cut.md`, `0.22.x`'s recurring audits,
   and signal-only flakes until `0.23` publishes).
 - [0.24](/quest/0.24/README.md) (next cycle and low-priority work): benchmarks,
   speculative optimizations, tooling, and features nobody waits on yet

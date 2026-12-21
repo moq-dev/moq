@@ -11,7 +11,7 @@ past a series' own noise files a regression, and its bisect runs on the
 same host.
 
 This is the hardware-benchmark half of measuring kuic, paired with pre-release
-hardware comparisons ([Performance audit](/quest/0.22.x/audit-perf.md) and
+hardware comparisons ([Performance audit](/quest/0.24/audit-perf.md) and
 `RELEASE.md`). Per-PR instruction counts stay in
 [its own epic](/quest/0.22.0/kuic-perf/README.md).
 
@@ -30,7 +30,7 @@ Decided 2026-12-08 (maintainer, triggered by
 [moq-dev/moq#11074](https://github.com/moq-dev/moq/pull/11074)):
 ✅ hardware benchmarks are no longer required per PR; run them nightly (this
 quest, once its dedicated runner is active) and before releases
-([Performance audit](/quest/0.22.x/audit-perf.md) and `RELEASE.md`) instead
+([Performance audit](/quest/0.24/audit-perf.md) and `RELEASE.md`) instead
 (superseding the 2026-11-30 PR-time hardware rule in
 [kuic-perf](/quest/0.22.0/kuic-perf/README.md)). Until the dedicated nightly runner
 exists, pre-release runs on the quiet measurement host provide kuic's hardware
@@ -114,5 +114,5 @@ Public API: none. Wire: none.
 ## Related
 
 - [kuic's cost is measured before a change merges](/quest/0.22.0/kuic-perf/README.md) - the per-PR instruction-count rule and epic
-- [Performance audit](/quest/0.22.x/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
+- [Performance audit](/quest/0.24/audit-perf.md) - each release's audit, which runs pre-release hardware comparisons and reads these series once active
 - [The instruction bench rejects cells measured on a busy host](/quest/m4/perf/bench-loaded-cells.md) - the rule for refusing a disturbed run

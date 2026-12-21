@@ -24,4 +24,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Performance audit](/quest/0.22.x/audit-perf.md) - finds the next round of these
+- [Performance audit](/quest/0.24/audit-perf.md) - finds the next round of these
