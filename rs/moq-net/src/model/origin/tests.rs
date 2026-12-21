@@ -6440,12 +6440,19 @@ async fn a_request_pinned_to_the_claim_is_refused_once_its_job_announces() {
 	let claim = producer.claim("room", RouteOptions::default()).unwrap();
 	let routing = claim.identity();
 
+	// Even on a wire without identities, a peer starts on the claim. Check both
+	// creating the front and joining it while the answer is still pending.
+	let first = consumer.lookup(Path::from_static("room/alice"), None);
+	let joined = consumer.lookup(Path::from_static("room/alice"), None);
 	let pinned = consumer.request("room/alice", routing.clone());
 	let unpinned = consumer.request("room/alice", None);
 	let job = queued(&claim).await.route(RouteOptions::hidden()).unwrap();
 	let identity = job.identity();
 	job.announce().unwrap();
 	assert_eq!(job.identity(), identity, "announcing changed the job's identity");
+	for peer in [first, joined] {
+		assert!(matches!(peer.await, Err(Error::Stream(crate::StreamError::Unroutable))));
+	}
 	assert!(matches!(
 		pinned.await,
 		Err(Error::Stream(crate::StreamError::Unroutable))

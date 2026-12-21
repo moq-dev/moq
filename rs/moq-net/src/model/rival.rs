@@ -34,7 +34,6 @@
 
 use std::collections::HashSet;
 use std::hash::Hash;
-use std::task::Poll;
 use std::time::Duration;
 
 use super::standby::{Feed, MAX_DOUBLINGS};
@@ -90,36 +89,23 @@ pub(super) fn patience(widest: Duration, doublings: u32) -> Duration {
 }
 
 /// The serving identity's progress on one probe as last seen.
+#[derive(Clone, Copy)]
 pub(super) struct Seen {
 	progress: Option<(u64, usize)>,
-	/// How many groups had arrived at the copy.
-	arrived: usize,
 }
 
 impl Seen {
 	/// Seeing `copy` as it stands.
-	pub(super) fn new(copy: Option<&track::Consumer>) -> Self {
+	pub(super) fn new(copy: Option<&track::Consumer>, waiter: &kio::Waiter) -> Self {
 		Self {
-			progress: copy.and_then(track::Consumer::progress),
-			arrived: copy.map_or(0, track::Consumer::arrived),
+			progress: copy.and_then(|copy| copy.progress(waiter)),
 		}
 	}
 
-	/// Whether the serving identity showed progress on the probe since last asked: `copy`
-	/// committed a frame, or its standby `owes` one.
-	pub(super) fn heard(&mut self, copy: Option<&track::Consumer>, owes: bool) -> bool {
-		let seen = copy.and_then(track::Consumer::progress);
-		let moved = seen != self.progress;
-		self.progress = seen;
-		self.arrived = copy.map_or(0, track::Consumer::arrived);
-		moved || owes
-	}
-
-	/// Ready once a group arrived at `copy` since last asked; registers `waiter` for one otherwise.
-	/// What a judge whose patience doubled wakes on, so the serving identity's return brings it back
-	/// to one budget at once.
-	pub(super) fn poll_arrived(&self, copy: Option<&track::Consumer>, waiter: &kio::Waiter) -> Poll<()> {
-		copy.map_or(Poll::Pending, |copy| copy.poll_arrived(self.arrived, waiter))
+	/// A commit must restart the window when it arrives. Sampling only at a rival report
+	/// or the quiet deadline charges a whole extra budget if the last commit came second.
+	pub(super) fn heard(self, previous: Option<Self>, owes: bool) -> bool {
+		owes || self.progress.is_some() && previous.is_some_and(|old| self.progress != old.progress)
 	}
 }
 

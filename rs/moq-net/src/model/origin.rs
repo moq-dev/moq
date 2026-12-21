@@ -5889,8 +5889,6 @@ enum Judged {
 	Quiet,
 	/// The rival's route is to be asked.
 	Ask(u64),
-	/// Something changed while it looked: look again.
-	Again,
 	Waiting,
 }
 
@@ -6124,7 +6122,6 @@ impl JudgeTask {
 				self.watch_rival(next);
 				Poll::Ready(())
 			}
-			Judged::Again => Poll::Ready(()),
 			Judged::Waiting => Poll::Pending,
 		}
 	}
@@ -6165,9 +6162,6 @@ impl Judge<'_> {
 			.map(|(_, _, budget)| *budget)
 			.max()
 			.unwrap_or(super::standby::DEFAULT_BUDGET);
-		for (_, probe, _) in active {
-			(self.heard.entry(probe.id)).or_insert_with(|| super::rival::Seen::new(probe.copy.as_ref()));
-		}
 		let mut reported = false;
 		let mut ready = false;
 		match &rival.reach {
@@ -6203,30 +6197,14 @@ impl Judge<'_> {
 			}
 			_ => rival.watches.clear(),
 		}
-		let mut arrived = false;
-		if *self.doublings > 0 {
-			for (_, probe, _) in active {
-				if let Some(seen) = self.heard.get(&probe.id)
-					&& seen.poll_arrived(probe.copy.as_ref(), waiter).is_ready()
-				{
-					arrived = true;
-				}
-			}
-		}
-		let quiet = rival
-			.silence
-			.quiet(now, super::rival::patience(widest, *self.doublings));
 		let mut progress = false;
-		if reported || arrived || quiet {
-			for (_, probe, _) in active {
-				if let Some(seen) = self.heard.get_mut(&probe.id) {
-					progress |= seen.heard(probe.copy.as_ref(), probe.owes);
-				}
-			}
-			if progress {
-				rival.silence.hear(now);
-				end_sweep(&mut self.sweep.0, active);
-			}
+		for (_, probe, _) in active {
+			let seen = super::rival::Seen::new(probe.copy.as_ref(), waiter);
+			progress |= seen.heard(self.heard.insert(probe.id, seen), probe.owes);
+		}
+		if progress {
+			rival.silence.hear(now);
+			end_sweep(&mut self.sweep.0, active);
 		}
 		if progress || reported {
 			*self.doublings = 0;
@@ -6253,9 +6231,6 @@ impl Judge<'_> {
 					}
 				}
 			}
-		}
-		if arrived {
-			return Judged::Again;
 		}
 		let patience = super::rival::patience(widest, *self.doublings);
 		if rival.silence.quiet(now, patience) {
@@ -11140,7 +11115,7 @@ impl Requesting {
 					self.watch = Some((watch, seen));
 					self.request = Some(
 						self.consumer
-							.lookup(self.path.clone(), self.identity.as_ref())
+							.lookup_inner(self.path.clone(), self.identity.as_ref(), false)
 							.into_inner(),
 					);
 				}
@@ -12345,7 +12320,7 @@ impl Consumer {
 					drop(table);
 					routing.watch = Some((watch, seen));
 				}
-				routing.request = Some(self.lookup(path, routing.identity.as_ref()).into_inner());
+				routing.request = Some(self.lookup_inner(path, routing.identity.as_ref(), false).into_inner());
 			}
 			Ok(discovery) => routing.discovery = Some(discovery),
 			Err(err) => routing.request = Some(Lookup::failed(err)),
@@ -12354,10 +12329,16 @@ impl Consumer {
 	}
 
 	/// The routes as they stand now, without discovery or retry: what a session answers a
-	/// peer's request with. Refused with [`StreamError::Unroutable`] unless the winning route serves
-	/// `identity`: a peer asking for one stream must not be handed another.
-	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
+	/// peer's request with. Even on a wire without identities, the peer associates
+	/// the answer with the claim. A job's bytes must never race its announcement
+	/// onto that subscription.
+	#[cfg(any(test, feature = "async"))]
 	pub(crate) fn lookup(&self, path: Path, identity: Option<&Identity>) -> kio::Pending<Lookup> {
+		self.lookup_inner(path, identity, true)
+	}
+
+	#[expect(deprecated, reason = "Preserve the legacy cache duration ceiling until removal")]
+	fn lookup_inner(&self, path: Path, identity: Option<&Identity>, pin_selected: bool) -> kio::Pending<Lookup> {
 		// The path as this handle names it, absolute: what its scope authorizes and
 		// what its egress is counted under, so a read through a mount bills where
 		// the reader asked.
@@ -12421,6 +12402,10 @@ impl Consumer {
 			},
 		};
 
+		// Pin the answer, not the shared front: a local requester on the same
+		// front can still follow a claim onto its job.
+		let answer = (pin_selected || identity.is_some()).then(|| best.clone());
+
 		// Join the live front for this path and horizon, if any: its watcher
 		// resolves (or already resolved) the request channel with its verdict, so
 		// repeat requests share one upstream subscription. A front resolved on
@@ -12448,7 +12433,7 @@ impl Consumer {
 				let pending = Lookup::queued(front.request.consume(), held)
 					.with_path(requested)
 					.with_stats(scope)
-					.with_identity(identity.cloned());
+					.with_identity(answer);
 				return kio::Pending::new(pending);
 			}
 			state.fronts.remove(&key);
@@ -12499,7 +12484,7 @@ impl Consumer {
 			Lookup::queued(consumer, held)
 				.with_path(requested)
 				.with_stats(scope)
-				.with_identity(identity.cloned()),
+				.with_identity(answer),
 		)
 	}
 

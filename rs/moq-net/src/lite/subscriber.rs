@@ -4284,6 +4284,42 @@ impl SubStream {
 		!self.fill_ids.contains(&id) && !self.probe_ids.contains(&id)
 	}
 
+	/// Readers switch routes independently. A reader draining the old route places its
+	/// join and caps it, but until the last reader switches the same live range can
+	/// still cover it. Only an upstream answer proves where that live range starts.
+	fn coalesce_joins(&self, ranges: &mut Vec<lite::Range>) {
+		if ranges.len() < 2
+			|| !ranges
+				.iter()
+				.any(|range| matches!(range.start, Some(lite::Anchor::Joined { .. })))
+		{
+			return;
+		}
+		let wanted: std::collections::HashSet<_> = ranges.iter().copied().collect();
+		let mut covered = std::collections::HashSet::new();
+		for (id, range) in self.live.iter() {
+			if let Some(lite::Anchor::Live { max, .. }) = range.start
+				&& range.end.is_none()
+				&& self.feeds(id)
+				&& wanted.contains(range)
+				&& let Some(&Some(group)) = self.starts.get(&id)
+				&& self
+					.join_budgets
+					.get(&id)
+					.is_none_or(|asked| *asked >= track::budget(max))
+			{
+				covered.insert(lite::Range {
+					start: Some(lite::Anchor::Joined {
+						at: Position::group(group),
+						max,
+					}),
+					..*range
+				});
+			}
+		}
+		ranges.retain(|range| !covered.contains(&lite::Range { end: None, ..*range }));
+	}
+
 	/// Edit the live ranges into `ranges`, the demand's then `probes` probes, then the last
 	/// `fills` of which are the held fills', forgetting the starts of those retired. A fill or
 	/// probe asking for what a demand range does still takes a range of its own, so each Range
@@ -5050,7 +5086,7 @@ impl TrackServe {
 				let count = demand_ranges.len() + asks.len() + joins.len() + fills.groups.iter().count();
 				let fields = self.subscribe_fields(demand.as_ref().unwrap_or(&FillAsk::subscription()));
 				let budget = fit::Budget::new(self.subscriber.version, fields, next, count);
-				let (demand_ranges, groups) = fit::fit(demand_ranges, &fills.groups, &range_fills.avoid(), budget)?;
+				let (mut demand_ranges, groups) = fit::fit(demand_ranges, &fills.groups, &range_fills.avoid(), budget)?;
 				// A fill's range starting past its run speaks only while that run is asked whole.
 				range_fills.retire_skipped(&groups);
 				// The probes the readers' asks need, as many as fit beside the rest: those left out
@@ -5059,6 +5095,9 @@ impl TrackServe {
 					Sub::Active(active) => Some(active),
 					Sub::None => None,
 				};
+				if let Some(active) = active {
+					active.coalesce_joins(&mut demand_ranges);
+				}
 				let (probes, reasked) = wanted_probes(active, asks, joins, &demand_ranges);
 				// A probe asks on behalf of the demand's readers, at what the demand asks as a whole.
 				let policy = demand.as_ref().map(Subscription::policy).unwrap_or_default();

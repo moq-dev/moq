@@ -210,17 +210,21 @@ pub(super) type Delivery = (u64, moq_net::Result<(Timestamp, Vec<u8>)>);
 
 /// Read every group in full, one after another, reporting each frame as it arrives.
 pub(super) fn read(sub: track::Subscriber) -> mpsc::UnboundedReceiver<Delivery> {
-	read_groups(sub, false)
+	read_groups(sub, false, None)
 }
 
 /// [`read`], reading each group in its own task so the reader keeps up: a newest-first
 /// subscription hands a sequential reader only the live edge once it lands, leaving a
 /// backlog behind it to age out.
 pub(super) fn read_concurrently(sub: track::Subscriber) -> mpsc::UnboundedReceiver<Delivery> {
-	read_groups(sub, true)
+	read_groups(sub, true, None)
 }
 
-fn read_groups(mut sub: track::Subscriber, concurrently: bool) -> mpsc::UnboundedReceiver<Delivery> {
+pub(super) fn read_groups(
+	mut sub: track::Subscriber,
+	concurrently: bool,
+	mut first: Option<mpsc::UnboundedSender<group::Consumer>>,
+) -> mpsc::UnboundedReceiver<Delivery> {
 	let (tx, rx) = mpsc::unbounded();
 	kio::clock::sim::spawn(async move {
 		loop {
@@ -235,6 +239,9 @@ fn read_groups(mut sub: track::Subscriber, concurrently: bool) -> mpsc::Unbounde
 			};
 			if tx.is_closed() {
 				return;
+			}
+			if let Some(first) = first.take() {
+				first.unbounded_send(group.clone()).unwrap();
 			}
 			let forward = forward_group(group, tx.clone());
 			if concurrently {

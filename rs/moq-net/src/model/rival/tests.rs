@@ -45,7 +45,7 @@ impl Track {
 	fn new(budget: Duration) -> Self {
 		let copy = Copy::new();
 		let rival = Copy::new();
-		let seen = Seen::new(Some(&copy.track.consume()));
+		let seen = Seen::new(Some(&copy.track.consume()), &kio::Waiter::noop());
 		let watch = Watch::new(Ok(rival.track.consume()), budget);
 		Self {
 			copy,
@@ -100,7 +100,9 @@ impl Fixture {
 	fn hear(&mut self) {
 		let mut heard = false;
 		for track in &mut self.tracks {
-			heard |= track.seen.heard(Some(&track.copy.track.consume()), track.owes);
+			let seen = Seen::new(Some(&track.copy.track.consume()), &kio::Waiter::noop());
+			heard |= seen.heard(Some(track.seen), track.owes);
+			track.seen = seen;
 		}
 		if heard {
 			self.silence.hear(self.now);

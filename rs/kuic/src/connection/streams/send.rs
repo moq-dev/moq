@@ -89,7 +89,7 @@ impl Send {
 	}
 
 	/// Queue as much of `data` as `limit` and the stream's flow control allow, or `None` when
-	/// neither has room.
+	/// either has no room.
 	///
 	/// Each chunk is taken with [`Buf::copy_to_bytes`], which a [`Bytes`](bytes::Bytes) source
 	/// splits off without copying.
@@ -545,6 +545,13 @@ impl<'a> Stream<'a> {
 			}
 		};
 		let Some(written) = written else {
+			// Report both limits before sleeping. Either can rise without waking the writer
+			// while the other still blocks it.
+			if stream.offset() == stream.max_data && stream.data_blocked_limit != Some(stream.max_data) {
+				stream.data_blocked_limit = Some(stream.max_data);
+				self.pending.stream_data_blocked.insert(self.id);
+				self.state.waits.wake_transmit();
+			}
 			if limit == 0 {
 				trace!(
 					stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
@@ -576,10 +583,6 @@ impl<'a> Stream<'a> {
 						self.state.waits.wake_transmit();
 					}
 				}
-			} else if stream.data_blocked_limit != Some(stream.max_data) {
-				stream.data_blocked_limit = Some(stream.max_data);
-				self.pending.stream_data_blocked.insert(self.id);
-				self.state.waits.wake_transmit();
 			}
 			return Ok(None);
 		};

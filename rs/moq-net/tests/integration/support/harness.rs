@@ -38,7 +38,7 @@ pub fn spawn<D: moq_net::clock::Driver + Send + Unpin + 'static>(mut driver: D) 
 /// woken polls keeps the probe out of the numbers while every timer or channel wake still counts.
 #[derive(Clone, Default)]
 pub struct DriverWork {
-	polls: Arc<AtomicUsize>,
+	polls: kio::Shared<usize>,
 	stats_reads: Arc<AtomicUsize>,
 	// Set by a wake and taken by the next task poll.
 	woken: Arc<AtomicBool>,
@@ -49,7 +49,21 @@ pub struct DriverWork {
 impl DriverWork {
 	/// Driver polls a wake caused.
 	pub fn polls(&self) -> usize {
-		self.polls.load(Ordering::Relaxed)
+		*self.polls.read()
+	}
+
+	/// Wait for a driver poll to make a condition true, without advancing simulated time.
+	pub async fn at_this_instant(&self, ready: impl Fn() -> bool) {
+		let at = now();
+		drop(
+			self.polls
+				.wait(|_| {
+					let done = ready();
+					assert_eq!(now(), at, "driver missed the deadline");
+					if done { Poll::Ready(()) } else { Poll::Pending }
+				})
+				.await,
+		);
 	}
 
 	/// Transport stats reads made inside those polls.
@@ -132,9 +146,9 @@ impl<D: moq_net::clock::Driver> moq_net::clock::Driver for Controlled<D> {
 		else {
 			return self.driver.poll(now, waiter);
 		};
-		work.polls.fetch_add(1, Ordering::Relaxed);
 		let reads = transport.stats_reads();
 		let result = self.driver.poll(now, waiter);
+		*work.polls.lock() += 1;
 		work.stats_reads
 			.fetch_add(transport.stats_reads() - reads, Ordering::Relaxed);
 		result

@@ -916,6 +916,11 @@ async fn a_demoted_publisher_that_announces_again_serves_again() {
 	settle().await;
 	route.announce().unwrap();
 	let announced = kio::clock::now();
+	// The announcement wakes the follower. Let it switch before B can publish another
+	// frame at the same instant, and require the handover itself to take no time.
+	let handed = futures::StreamExt::next(&mut follower.rx).await.unwrap();
+	assert_eq!(handed, (announced, Seen::Handed));
+	follower.seen.push(handed);
 	run(Duration::from_secs(2), &mut [&mut a, &mut b]).await;
 	let names: Vec<&str> = (follower.read_since(announced).iter()).map(|(name, _)| *name).collect();
 	assert_eq!(names, ["A"], "A serves again");

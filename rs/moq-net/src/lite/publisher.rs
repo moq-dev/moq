@@ -7823,7 +7823,7 @@ impl GroupServe {
 			},
 			Rank::Queue(handle) => SendOptions {
 				group: None,
-				priority: handle.send_order().into(),
+				priority: PriorityHandle::send_order_of(handle.watch(waiter)).into(),
 			},
 		};
 		// A higher-priority open waiting for credit can reset this stream: the reader fell too

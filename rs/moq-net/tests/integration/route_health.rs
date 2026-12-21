@@ -904,7 +904,12 @@ impl Hop {
 
 const BUDGET: Duration = Duration::from_secs(2);
 
-async fn readers(edge: &origin::Producer, name: &str, count: usize) -> Vec<mpsc::UnboundedReceiver<Delivery>> {
+async fn readers(
+	edge: &origin::Producer,
+	name: &str,
+	count: usize,
+	first: Option<&mpsc::UnboundedSender<moq_net::group::Consumer>>,
+) -> Vec<mpsc::UnboundedReceiver<Delivery>> {
 	let remote = edge
 		.consume()
 		.follow("live", None)
@@ -916,11 +921,13 @@ async fn readers(edge: &origin::Producer, name: &str, count: usize) -> Vec<mpsc:
 	let track = remote.track(name).unwrap();
 	let mut readers = Vec::new();
 	for _ in 0..count {
-		readers.push(read_concurrently(
+		readers.push(super::route_change::read_groups(
 			track
 				.subscribe(track::Subscription::default().with_max(BUDGET))
 				.await
 				.unwrap(),
+			true,
+			first.cloned(),
 		));
 	}
 	readers
@@ -933,14 +940,16 @@ fn video_frame(tick: u64, index: usize) -> Vec<u8> {
 
 /// One frame per new group. The mock's unit of queuing and tail drop is a group stream,
 /// so a blocked one-group FIFO overflows on the second write. Existing streams keep flowing.
-async fn publish(tracks: &[track::Producer], tick: u64) {
+fn publish(tracks: &[track::Producer], tick: u64, at: Timestamp) {
 	for (index, track) in tracks.iter().enumerate() {
 		let mut group = crate::support::LazyGroup::append(track);
-		group
-			.write_frame(Timestamp::from_millis(tick * 1000).unwrap(), video_frame(tick, index))
-			.unwrap();
+		group.write_frame(at, video_frame(tick, index)).unwrap();
 		group.finish().unwrap();
 	}
+}
+
+async fn publish_tick(tracks: &[track::Producer], tick: u64) {
+	publish(tracks, tick, Timestamp::from_millis(tick * 1000).unwrap());
 	kio::clock::sleep(Duration::from_secs(1)).await;
 }
 
@@ -966,6 +975,17 @@ async fn only_stalled_tracks_move_and_stay_on_the_working_route() {
 
 async fn outage(tracks: usize, candidates: u64, count: usize) -> (usize, usize) {
 	const STALL: std::ops::Range<u64> = 1..5;
+	// Keep the four-second outage and the same deadlines. Publish the frame due
+	// at handover one frame interval early: racing it against the cap at the
+	// very same instant legitimately sends it down either one or both paths.
+	let at = |tick| {
+		let time = Duration::from_secs(tick);
+		if time == Duration::from_secs(STALL.start) + BUDGET {
+			time - STEP
+		} else {
+			time
+		}
+	};
 	let p = relay(1, false);
 	let e = relay(2, true);
 	let broadcast = p.route("live", origin::RouteOptions::hidden()).unwrap();
@@ -985,10 +1005,13 @@ async fn outage(tracks: usize, candidates: u64, count: usize) -> (usize, usize) 
 		hops.push(Hop::new(&mid, &e, 1 + i * 1000).await);
 	}
 	settle().await;
-	let mut listeners = readers(&e, "audio", count).await;
+	// Keep the first group leased through handover. Otherwise an immediate
+	// cancellation can overtake the cap, legitimately saving an update.
+	let (hold, mut held) = mpsc::unbounded();
+	let mut listeners = readers(&e, "audio", count, None).await;
 	let mut viewers = Vec::new();
 	for name in &names {
-		viewers.extend(readers(&e, name, count).await);
+		viewers.extend(readers(&e, name, count, Some(&hold)).await);
 	}
 	let active = &hops[0].pair.server_transport;
 	let mut dropped = 0;
@@ -1008,10 +1031,15 @@ async fn outage(tracks: usize, candidates: u64, count: usize) -> (usize, usize) 
 		if tick == STALL.end {
 			active.release_unis();
 		}
-		sound
-			.write_frame(Timestamp::from_millis(tick * 1000).unwrap(), payload(0, tick))
-			.unwrap();
-		publish(&videos, tick).await;
+		let timestamp = Timestamp::from_millis(at(tick).as_millis() as u64).unwrap();
+		sound.write_frame(timestamp, payload(0, tick)).unwrap();
+		publish(&videos, tick, timestamp);
+		kio::clock::sleep(at(tick + 1) - at(tick)).await;
+		if tick == 3 {
+			for _ in &viewers {
+				drop(held.try_recv().unwrap());
+			}
+		}
 		if STALL.contains(&tick) {
 			dropped += active.trim_unis(tracks);
 		}
@@ -1020,6 +1048,9 @@ async fn outage(tracks: usize, candidates: u64, count: usize) -> (usize, usize) 
 		}
 		assert!(hops[0].serves("audio") && hops[1..].iter().all(|hop| !hop.serves("audio")));
 		for (i, name) in names.iter().enumerate() {
+			if tick == 4 {
+				hops[0].work.at_this_instant(|| !hops[0].serves(name)).await;
+			}
 			let serving: Vec<_> = hops
 				.iter()
 				.enumerate()
@@ -1035,7 +1066,11 @@ async fn outage(tracks: usize, candidates: u64, count: usize) -> (usize, usize) 
 				assert_eq!(serving, [0]);
 			}
 			if tick >= 4 {
-				assert_eq!(serving, [1]);
+				assert_eq!(
+					serving,
+					[1],
+					"tick={tick} count={count} tracks={tracks} candidates={candidates} {name}"
+				);
 			}
 		}
 		for (i, viewer) in viewers.iter_mut().enumerate() {
@@ -1107,10 +1142,10 @@ async fn simultaneous_decisions_escape_a_shared_bottleneck_without_swapping() {
 	let cross = [Hop::new(&a, &b, 100).await, Hop::new(&b, &a, 100).await];
 	settle().await;
 	let mut viewers = [
-		readers(&a, "video", 1).await.pop().unwrap(),
-		readers(&b, "video", 1).await.pop().unwrap(),
+		readers(&a, "video", 1, None).await.pop().unwrap(),
+		readers(&b, "video", 1, None).await.pop().unwrap(),
 	];
-	publish(&tracks, 0).await;
+	publish_tick(&tracks, 0).await;
 	for viewer in &mut viewers {
 		assert_eq!(viewer.try_recv().unwrap().1.unwrap().1, video_frame(0, 0));
 	}
@@ -1121,7 +1156,7 @@ async fn simultaneous_decisions_escape_a_shared_bottleneck_without_swapping() {
 	assert!(primary.iter().all(|hop| hop.serves("video")));
 	assert!(cross.iter().all(|hop| !hop.serves("video")));
 	// Reset the quiet backoff with progress on both routes before adding the third.
-	publish(&tracks, 1).await;
+	publish_tick(&tracks, 1).await;
 	let third = [Hop::new(&m, &a, 1000).await, Hop::new(&m, &b, 1000).await];
 	settle().await;
 	// The cheaper cross link must still be the standby to exercise quiet rotation.
@@ -1133,9 +1168,15 @@ async fn simultaneous_decisions_escape_a_shared_bottleneck_without_swapping() {
 	trunk.server_transport.hold_unis();
 	let mut dropped = 0;
 	for tick in 2..12 {
-		publish(&tracks, tick).await;
+		publish_tick(&tracks, tick).await;
 		dropped += trunk.server_transport.trim_unis(2);
 		assert!(cross.iter().all(|hop| !hop.serves("video")));
+		// The two drivers can run on opposite sides of this poll at the very same instant.
+		if third.iter().any(|hop| hop.serves("video")) {
+			for hop in &third {
+				hop.work.at_this_instant(|| hop.serves("video")).await;
+			}
+		}
 		assert_eq!(third[0].serves("video"), third[1].serves("video"), "tick {tick}");
 	}
 	assert!(dropped > 0);

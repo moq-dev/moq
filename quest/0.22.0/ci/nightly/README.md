@@ -841,8 +841,8 @@ Filed (no owner):
   ([moq-dev/moq#12368](https://github.com/moq-dev/moq/issues/12368)).
 
 Owned elsewhere:
-- `Tests (rs sweep)`: the lane widened by [moq-dev/moq#11648](https://github.com/moq-dev/moq/pull/11648) fails by
-  design until [sim sweep findings](/quest/0.22.0/sim-sweep-findings/README.md) land; `quic_sim::one_relay` was
+- `Tests (rs sweep)`: the lane widened by [moq-dev/moq#11648](https://github.com/moq-dev/moq/pull/11648)
+  passed both schedules in [moq-dev/moq#12780](https://github.com/moq-dev/moq/pull/12780). `quic_sim::one_relay` was
   added to [moq-dev/moq#12052](https://github.com/moq-dev/moq/issues/12052).
 - `Tests (rs quic-sim)`: `competing_cubic`, [moq-dev/moq#12060](https://github.com/moq-dev/moq/issues/12060) and
   its quest.
@@ -879,7 +879,3 @@ no cancellations and six release-check failures.
 - moq-dev/moq: Recheck scheduled results on `main` after the five issue-tracked failures above clear.
   Resume when the latest executed result for each release-check member passes, carrying forward
   earlier results for skipped members. Never dispatch Nightly.
-
-## Required
-
-- [Sim sweep findings](/quest/0.22.0/sim-sweep-findings/README.md) - clear the scheduled sweep failures.

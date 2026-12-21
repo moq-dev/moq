@@ -8656,6 +8656,56 @@ async fn a_refresh_before_the_upstream_edge_stays_unsent() {
 	);
 }
 
+/// One reader caps its old copy before the other. The still-live range covers it
+/// until both have moved, so only the final cap should reach the wire.
+#[kio::test]
+async fn a_handover_sends_one_cap_even_when_readers_move_separately() {
+	let mut h = Harness::new(Version::Lite07);
+	let mut sub = Sub::None;
+	let mut demand = Subscription::default().with_max(Duration::from_secs(2));
+	h.serve
+		.handle_subscription(&mut h.producer, &mut sub, Some(demand.clone()), true)
+		.await
+		.unwrap();
+	let established = h.wire().len();
+	let Sub::Active(active) = &mut sub else {
+		panic!("missing subscription")
+	};
+	active.starts.insert(0, Some(5));
+	let capped = demand.ranges[0].with_end(5);
+	demand.ranges.push(capped);
+	demand.placed.insert(1, 5);
+	h.serve
+		.handle_subscription(&mut h.producer, &mut sub, Some(demand), true)
+		.await
+		.unwrap();
+	assert_eq!(h.wire().len(), established);
+
+	let final_cap = Subscription {
+		ranges: vec![capped],
+		placed: [(0, 5)].into(),
+		cap: Some(Position::new(5, 1)),
+		..Default::default()
+	};
+	h.serve
+		.handle_subscription(&mut h.producer, &mut sub, Some(final_cap.clone()), true)
+		.await
+		.unwrap();
+	let bytes = h.wire();
+	let mut wire = &bytes[established..];
+	let update =
+		crate::coding::decode_buf(&mut wire, Version::Lite07, |r, v| lite::SubscribeUpdate::decode(r, v)).unwrap();
+	assert_eq!(
+		update.ranges,
+		lite::RangeEdit::Edit {
+			remove: vec![0],
+			add: wire_ranges(&final_cap, true).unwrap(),
+			retune: vec![],
+		}
+	);
+	assert!(wire.is_empty());
+}
+
 /// The copy records the narrowest live join's max age its SUBSCRIBE and each update asked,
 /// before either reaches the wire, so a group its publisher resets as too old under any of
 /// them stands only for a reader no wider (see `resume::Recover::outgrows_judging`).

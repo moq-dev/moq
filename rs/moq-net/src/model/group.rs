@@ -3826,6 +3826,16 @@ impl Handle {
 		self.state.read().committed()
 	}
 
+	/// Watch the live edge inside an open group, where commits do not wake the track.
+	pub(super) fn watch_committed(&self, waiter: &kio::Waiter) -> usize {
+		let mut committed = 0;
+		let _ = self.state.poll_ref(waiter, |state| {
+			committed = state.committed();
+			Poll::<()>::Pending
+		});
+		committed
+	}
+
 	/// Whether `reader` reads this copy.
 	pub(super) fn is_read_by(&self, reader: &Consumer) -> bool {
 		Arc::ptr_eq(&self.alive, &reader.cursor.alive)

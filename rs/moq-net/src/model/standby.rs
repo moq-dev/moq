@@ -308,7 +308,7 @@ impl Standby {
 		}
 		loop {
 			let now = self.observe(copy, budget, waiter);
-			let seen = (copy.and_then(track::Consumer::progress), self.evidence.reports);
+			let seen = (copy.and_then(|copy| copy.progress(waiter)), self.evidence.reports);
 			// Payload progress or a full budget without debt ends the carried stall.
 			if seen.0.is_some() && seen.0 != self.progress.1
 				|| matches!(self.stall, Stall::Gap { cleared, .. } if self.evidence.due(cleared) <= now)

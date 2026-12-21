@@ -58,7 +58,3 @@ Agent's choices, for the implementer to revisit:
   schedule. Use fixed certificate material and simulated TLS time.
 
 Public API: none. Wire: none.
-
-## Waiting
-
-- moq-dev/moq: Clear the [simulation sweep findings](https://github.com/moq-dev/moq/issues/12057) and verify both schedules pass before extending the oracles.

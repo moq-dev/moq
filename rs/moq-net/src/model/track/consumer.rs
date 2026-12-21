@@ -175,15 +175,22 @@ impl Consumer {
 	/// while that group has none: whether it moved, for a standby telling a quiet track from a
 	/// stalled one. A group opened without a frame is no progress, so a route delivering only
 	/// group headers stays stalled.
-	pub(in super::super) fn progress(&self) -> Option<(u64, usize)> {
+	pub(in super::super) fn progress(&self, waiter: &kio::Waiter) -> Option<(u64, usize)> {
 		if let Some(serving) = self.serving() {
-			return serving.progress();
+			return serving.progress(waiter);
 		}
 		self.with_state(|state| {
-			let state = state?.read();
-			let key = state.data.latest_group?;
-			let committed = state.cached_handle(key).map_or(0, |group| group.committed());
-			(committed != 0).then_some((key, committed))
+			let mut progress = None;
+			let _ = state?.poll(waiter, |state| {
+				if let Some(key) = state.data.latest_group
+					&& let Some(group) = state.cached_handle(key)
+				{
+					let committed = group.watch_committed(waiter);
+					progress = (committed != 0).then_some((key, committed));
+				}
+				Poll::<()>::Pending
+			});
+			progress
 		})
 	}
 

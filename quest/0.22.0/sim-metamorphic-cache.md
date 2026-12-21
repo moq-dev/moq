@@ -32,10 +32,6 @@ Implementation steps:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- moq-dev/moq: Clear the [simulation sweep findings](https://github.com/moq-dev/moq/issues/12057) and verify both schedules pass before extending the oracles.
-
 ## Related
 
 - [Cluster fault schedules](/quest/0.22.0/cluster-fault-schedules.md) - multi-relay failover and partition schedules that benefit from `sim_sometimes!`
