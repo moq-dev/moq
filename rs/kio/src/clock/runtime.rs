@@ -1,17 +1,17 @@
 //! The runtime backend: tokio's clock, paused tokio included. The only module, with
 //! the simulator, that reads a host clock.
 //!
-//! Without the `runtime` feature there are no tokio timers, and reads fall back to std.
+//! On wasm or without the `runtime` feature there are no tokio timers, and reads fall back to std.
 #![expect(clippy::disallowed_methods, reason = "this backend is where the host clock is read")]
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 use std::{future::Future, pin::Pin};
 use std::{
 	sync::OnceLock,
 	task::{Context, Poll},
 };
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 use tokio::time as host;
 
 use crate::clock::{Instant, Wall};
@@ -25,9 +25,9 @@ const LEAD: std::time::Duration = std::time::Duration::from_secs(1 << 32);
 
 /// Where every unpaused clock counts from, so instants read on any thread, in any
 /// runtime or none, stay comparable.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 static ORIGIN: OnceLock<host::Instant> = OnceLock::new();
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 static ANCHOR: OnceLock<(Instant, Wall)> = OnceLock::new();
 
 /// The origin this context counts from, and a reading of its clock.
@@ -36,7 +36,7 @@ static ANCHOR: OnceLock<(Instant, Wall)> = OnceLock::new();
 /// never reads below it. A paused tokio runtime's clock starts at the runtime's
 /// build, which can precede the origin; that runtime counts from its own first
 /// reading instead (see [`paused`]).
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 fn read() -> (host::Instant, host::Instant) {
 	let origin = *ORIGIN.get_or_init(|| host::Instant::from_std(std::time::Instant::now()));
 	let reading = host::Instant::now();
@@ -44,7 +44,7 @@ fn read() -> (host::Instant, host::Instant) {
 	(origin, reading)
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 pub(crate) fn now() -> Instant {
 	let (origin, reading) = read();
 	Instant::from_origin(LEAD + reading.duration_since(origin))
@@ -93,7 +93,7 @@ pub(crate) fn suspended() -> std::time::Duration {
 /// The wall time on the current runtime's clock: the host's, moved by however far a paused
 /// runtime's clock has left the host's, so it advances with the runtime's instants as the host's
 /// wall time advances with the host's.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 pub(crate) fn runtime_wall() -> Wall {
 	// Before the anchor: a resumed runtime counting from its own origin follows the host's too.
 	guard::wall_read(WALL_READ);
@@ -109,7 +109,7 @@ pub(crate) fn runtime_wall() -> Wall {
 	}
 }
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 pub(crate) fn runtime_wall() -> Wall {
 	host_wall()
 }
@@ -131,7 +131,7 @@ const ORIGIN_READ: &str = "the clock's origin was read from the host clock";
 ///
 /// Guarded as a wall read: a paused runtime's origin starts from the host's wall time but its
 /// instants move only when told.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 pub(crate) fn anchor() -> (Instant, Wall) {
 	guard::wall_read(ORIGIN_READ);
 	if let Some(anchor) = paused::anchor() {
@@ -142,44 +142,44 @@ pub(crate) fn anchor() -> (Instant, Wall) {
 
 /// [`now`] from the host's real clock, so an advanced paused runtime sharing the
 /// origin cannot skew the anchor every unpaused caller maps through.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 fn real_now() -> Instant {
 	let origin = ORIGIN.get_or_init(|| host::Instant::from_std(std::time::Instant::now()));
 	Instant::from_origin(LEAD + std::time::Instant::now().saturating_duration_since(origin.into_std()))
 }
 
 /// The host clock every unpaused runtime and plain thread shares, whichever runtime reads it.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 pub(crate) fn host_now() -> Instant {
 	real_now()
 }
 
 /// Without the runtime there are no paused runtimes, so the clock is the host's.
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 pub(crate) fn host_now() -> Instant {
 	now()
 }
 
 /// The host origin even when the surrounding runtime is paused.
 pub(super) fn host_anchor() -> (Instant, Wall) {
-	#[cfg(feature = "runtime")]
+	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	{
 		guard::host_wall_read(ORIGIN_READ);
 		*ANCHOR.get_or_init(|| (real_now(), wall()))
 	}
-	#[cfg(not(feature = "runtime"))]
+	#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 	anchor()
 }
 
 pub(super) use guard::live_fired;
 
 /// The std instant the runtime clock counts from, as [`read`] picks it.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 fn std_base() -> std::time::Instant {
 	read().0.into_std()
 }
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 fn std_base() -> std::time::Instant {
 	std_origin().0
 }
@@ -204,7 +204,7 @@ pub(crate) fn from_std(at: std::time::Instant) -> Instant {
 }
 
 /// A host timer for `at`, on the origin it was created with.
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 pub(crate) struct Timer {
 	origin: host::Instant,
 	sleep: Pin<Box<host::Sleep>>,
@@ -212,7 +212,7 @@ pub(crate) struct Timer {
 	armed: host::Instant,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 impl Timer {
 	pub(crate) fn new(at: Instant) -> Self {
 		let (origin, armed) = read();
@@ -297,7 +297,7 @@ mod guard {
 	/// no more than std's bracket around them. A paused clock moves only when an advance jumps
 	/// it to a timer deadline, which another thread reading a captured clock can observe
 	/// mid-read; such a jump is a whole timer tick, far wider than the bracket.
-	#[cfg(feature = "runtime")]
+	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	fn running() -> bool {
 		let start = std::time::Instant::now();
 		let first = super::host::Instant::now();
@@ -336,7 +336,7 @@ mod guard {
 	}
 
 	/// A host timer that waited `waited` fired.
-	#[cfg(feature = "runtime")]
+	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	pub(super) fn fired(waited: std::time::Duration) {
 		if timers_denied() && running() {
 			exit(
@@ -348,7 +348,7 @@ mod guard {
 	}
 
 	/// The ambient wall time was read, which is the host's unless the runtime is paused.
-	#[cfg(feature = "runtime")]
+	#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 	pub(super) fn wall_read(what: &str) {
 		if wall_denied() && running() {
 			wall_exit(what);
@@ -391,29 +391,29 @@ mod guard {
 	}
 }
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 static STD_ORIGIN: OnceLock<(std::time::Instant, Wall)> = OnceLock::new();
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 fn std_origin() -> (std::time::Instant, Wall) {
 	*STD_ORIGIN.get_or_init(|| (std::time::Instant::now(), wall()))
 }
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 pub(crate) fn now() -> Instant {
 	Instant::from_origin(LEAD + std_origin().0.elapsed())
 }
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 pub(crate) fn anchor() -> (Instant, Wall) {
 	guard::host_wall_read(ORIGIN_READ);
 	(Instant::from_origin(LEAD), std_origin().1)
 }
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 pub(crate) struct Timer;
 
-#[cfg(not(feature = "runtime"))]
+#[cfg(any(not(feature = "runtime"), target_family = "wasm"))]
 impl Timer {
 	pub(crate) fn new(_: Instant) -> Self {
 		panic!("the kio `runtime` feature is disabled")
@@ -428,7 +428,7 @@ impl Timer {
 	}
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 mod paused {
 	use std::{
 		collections::HashMap,
@@ -496,7 +496,7 @@ mod paused {
 	}
 }
 
-#[cfg(all(test, feature = "runtime"))]
+#[cfg(all(test, feature = "runtime", not(target_family = "wasm")))]
 pub(super) mod tests {
 	use std::time::Duration;
 

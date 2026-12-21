@@ -435,6 +435,14 @@ case "$action" in
         fi
         ;;
     platform | cross)
+        # Select WASI before filtering out crates without native platform code.
+        wasm=(qmux moq-stats moq-net hang moq-json moq-msf)
+        if [[ "$action" != cross ]] || ! wants "$(
+            IFS='|'
+            echo "${wasm[*]}"
+        )"; then
+            wasm=()
+        fi
         # A local cross lint covers only the selected crates that name a
         # platform, where a macOS- or Windows-only error can hide. `just ci`
         # (CI_STRICT), which the merge queue runs, lints every selected crate.
@@ -457,6 +465,10 @@ case "$action" in
             packages=${kept[*]-}
             names=$(id_names <<<"$packages")
             echo "rs: cross-linting the crates that name a platform: ${names:-none}"
+        fi
+        # The browser crates build for wasm32-wasip1 free of browser bindings and native I/O.
+        if ((${#wasm[@]})); then
+            sh/rs/cross-lint.sh --wasm "${wasm[@]}"
         fi
         # moq-gst links GStreamer via pkg-config, which neither the runners nor
         # a cross build have.

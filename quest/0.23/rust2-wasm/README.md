@@ -18,13 +18,9 @@ Settled decisions carried forward from deleted `quest/parked/rs2ts-js.md`:
 Decided 2026-12-17 (maintainer, `kixel-ai/rust2` `quest/m0/web/README.md` and [moq-dev/moq#12466](https://github.com/moq-dev/moq/issues/12466), superseding the earlier three-way translation gate for Phase 1):
 
 - ✅ Retire `moq`'s hand-written JS protocol/model port in Phase 1 via `rust2`'s `wasm32-wasip1` Web Platform suite (`rust2-web-host`, `rust2-web-streams`, `rust2-web-transport`) and `rust2-ffi` `web/` shared-`.wasm` crate family (one `.wasm` module backing per-crate npm entrypoints sharing one linear memory and handle space), with zero `wasm-bindgen` and zero `JsValue`/Reflection (rejected: keeping the hand-written JS protocol port; a temporary TS transport trait bridge in `moq`; a monolithic `@moq/wasm` with hand-written re-export wrappers; standalone `.wasm` per crate).
-- ✅ Replace `quest/parked/rs2ts-js.md` with this `0.23` epic and split unblocked additive `wasm32-wasip1` crate preparation into [wasm32-wasip1-crate-prep](/quest/0.22.x/wasm32-wasip1-crate-prep.md) in `0.22.x` so `rust2`'s `quest/m0/web/moq-browser.md` gate can advance immediately.
+- ✅ Replace `quest/parked/rs2ts-js.md` with this `0.23` epic and split unblocked additive `wasm32-wasip1` crate preparation into [the six-crate guard](https://github.com/moq-dev/moq/pull/12760) and [the moq-auth follow-up](https://github.com/moq-dev/moq/issues/12796) in `0.22.x` so `rust2`'s `quest/m0/web/moq-browser.md` gate can advance immediately.
 
 Note on `moq-e2ee` and `js/clock`: [delete-e2ee](/quest/0.23/delete-e2ee.md) (decided 2026-12-10, maintainer) deletes `rs/moq-e2ee` and private `js/e2ee` in `0.23`, so `@moq/e2ee` is not ported or published here. `js/clock` (`@moq/clock`) stays in the workspace until remaining Phase 2 packages (`js/watch`, `js/publish`, `js/signals`, etc.) no longer depend on it.
-
-## Required
-
-- [Prepare Phase 1 moq crates for wasm32-wasip1](/quest/0.22.x/wasm32-wasip1-crate-prep.md) - Phase 1 Rust crates compile cleanly on `wasm32-wasip1` without `wasm-bindgen`
 
 ## Related
 

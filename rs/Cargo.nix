@@ -15409,6 +15409,7 @@ rec {
             name = "tokio";
             packageId = "tokio";
             optional = true;
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
             features = [
               "rt"
               "time"
@@ -20760,6 +20761,7 @@ rec {
             name = "qmux";
             packageId = "qmux 0.8.3";
             usesDefaultFeatures = false;
+            features = [ "native" ];
           }
           {
             name = "rand";
@@ -21563,11 +21565,6 @@ rec {
             packageId = "thiserror 2.0.21";
           }
           {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "rt" ];
-          }
-          {
             name = "tracing";
             packageId = "tracing";
           }
@@ -21725,6 +21722,7 @@ rec {
             name = "qmux";
             packageId = "qmux 0.8.3";
             usesDefaultFeatures = false;
+            features = [ "native" ];
           }
           {
             name = "rand";
@@ -42083,12 +42081,12 @@ rec {
           {
             name = "futures";
             packageId = "futures";
+            optional = true;
           }
           {
             name = "kio";
             packageId = "kio";
             usesDefaultFeatures = false;
-            features = [ "runtime" ];
           }
           {
             name = "kuic";
@@ -42098,13 +42096,14 @@ rec {
           {
             name = "libc";
             packageId = "libc";
+            optional = true;
             target = { target, features }: (target."unix" or false);
           }
           {
             name = "moq-crypto";
             packageId = "moq-crypto";
+            optional = true;
             usesDefaultFeatures = false;
-            features = [ "provider" ];
           }
           {
             name = "moq-net";
@@ -42113,15 +42112,18 @@ rec {
           {
             name = "rustls";
             packageId = "rustls";
+            optional = true;
             usesDefaultFeatures = false;
           }
           {
             name = "rustls-platform-verifier";
             packageId = "rustls-platform-verifier";
+            optional = true;
           }
           {
             name = "socket2";
             packageId = "socket2 0.6.7";
+            optional = true;
           }
           {
             name = "thiserror";
@@ -42130,16 +42132,19 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
+            optional = true;
             features = [ "net" ];
           }
           {
             name = "tokio-rustls";
             packageId = "tokio-rustls";
+            optional = true;
             usesDefaultFeatures = false;
           }
           {
             name = "tokio-tungstenite";
             packageId = "tokio-tungstenite";
+            optional = true;
             usesDefaultFeatures = false;
             features = [
               "connect"
@@ -42150,6 +42155,7 @@ rec {
           {
             name = "tokio-util";
             packageId = "tokio-util";
+            optional = true;
             features = [ "io" ];
           }
           {
@@ -42216,11 +42222,31 @@ rec {
         ];
         features = {
           "_fuzz" = [
+            "native"
             "kio/sim"
             "tokio/io-util"
           ];
+          "default" = [ "native" ];
+          "native" = [
+            "kio/runtime"
+            "moq-crypto/provider"
+            "dep:futures"
+            "dep:libc"
+            "dep:moq-crypto"
+            "dep:rustls"
+            "dep:rustls-platform-verifier"
+            "dep:socket2"
+            "dep:tokio"
+            "dep:tokio-rustls"
+            "dep:tokio-tungstenite"
+            "dep:tokio-util"
+          ];
         };
-        resolvedDefaultFeatures = [ "_fuzz" ];
+        resolvedDefaultFeatures = [
+          "_fuzz"
+          "default"
+          "native"
+        ];
       };
       "quick-xml 0.41.0" = rec {
         crateName = "quick-xml";
@@ -63799,6 +63825,15 @@ rec {
             ];
           }
           {
+            name = "tungstenite";
+            packageId = "tungstenite";
+            usesDefaultFeatures = false;
+            features = [
+              "__rustls-tls"
+              "handshake"
+            ];
+          }
+          {
             name = "url";
             packageId = "url";
             features = [ "serde" ];
@@ -65344,6 +65379,15 @@ rec {
             features = [
               "env-filter"
               "local-time"
+            ];
+          }
+          {
+            name = "tungstenite";
+            packageId = "tungstenite";
+            usesDefaultFeatures = false;
+            features = [
+              "__rustls-tls"
+              "handshake"
             ];
           }
           {

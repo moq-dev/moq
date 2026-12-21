@@ -957,9 +957,12 @@ impl Scan {
 }
 
 /// What one walk of a cursor's read came to.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "returned once per walk and taken apart at once, so boxing would only allocate"
+#[cfg_attr(
+	not(target_arch = "wasm32"),
+	expect(
+		clippy::large_enum_variant,
+		reason = "returned once per walk and taken apart at once, so boxing would only allocate"
+	)
 )]
 pub(super) enum Walked {
 	Found(Peeked),

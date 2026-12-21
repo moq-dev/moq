@@ -63,7 +63,7 @@ moq-stats = { workspace = true, features = ["async"] }
 moq-tokio = { workspace = true, features = ["_relay", "env-filter", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
 prometheus-client = "0.26.0"
-qmux = { workspace = true }
+qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 reqwest-middleware = "0.5"

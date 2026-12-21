@@ -14,7 +14,8 @@ Every constructor returns the session with its `Driver`: one future that owns th
 socket, reads and writes it, and runs the session's timers. Spawn it on any
 executor, such as `tokio::spawn`; qmux spawns nothing and needs no Tokio runtime.
 
-Every transport is always compiled in; the `unix` module exists only on a Unix host.
+The default `native` feature enables the built-in transports, including `unix` on Unix hosts.
+Set `default-features = false` to supply your own `transport::Transport` and clock.
 
 See the [API reference](https://docs.rs/qmux) and the
 [client and server examples](https://github.com/moq-dev/moq/tree/main/rs/qmux/examples).

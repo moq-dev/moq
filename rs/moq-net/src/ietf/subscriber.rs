@@ -2339,7 +2339,10 @@ struct LiveAnnounce {
 	step: LiveStep,
 }
 
-#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
+#[cfg_attr(
+	target_pointer_width = "64",
+	expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")
+)]
 enum LiveStep {
 	/// Attaching the route and answering.
 	Attach,

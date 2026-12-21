@@ -18,7 +18,7 @@ Implementation:
    - Keep `rs/moq-net/src/reconnect.rs` strictly sans-IO (`Reconnect` stays a pure poll state machine with no `rust2-web-transport` dependency).
    - Build the browser connection/dialer layer (alongside the adapters above, outside `rs/moq-net`) that drives `Reconnect`'s `Attempt`s via `rust2-web-transport`'s `fetch` (for certificate-hash retrieval) and WebTransport/WebSocket dial fallback, reporting results back via `Reconnect::connected` / `Reconnect::failed` / `Reconnect::fallback` just as `moq-tokio` does on native targets.
 4. **Verification:**
-   - Verify the browser adapter compiles cleanly under the `wasm32-wasip1` check added in [wasm32-wasip1-crate-prep](/quest/0.22.x/wasm32-wasip1-crate-prep.md) while `rs/moq-net` stays transport- and runtime-free.
+   - Verify the browser adapter compiles cleanly under the `wasm32-wasip1` check in `sh/rs/cross-lint.sh` while `rs/moq-net` stays transport- and runtime-free.
    - Prove WebTransport, WebSocket/QMux, certificate-hash `fetch`, and reconnect/GOAWAY flows end-to-end against a native `moq-relay` in headless Chromium and Firefox.
 
 Public API: additive browser transport/dialer adapter crate or module (`wasm32-wasip1`), leaving `rs/moq-net` sans-IO. Wire: none.
@@ -26,10 +26,6 @@ Public API: additive browser transport/dialer adapter crate or module (`wasm32-w
 ## Waiting
 
 - kixel-ai/rust2: `quest/m0/web/host-transport.md` ships `rust2-web-transport` (poll-native `WebTransport`, `WebSocket`, and `fetch` over `rust2-web-host`). Check that `quest/m0/web/host-transport.md` is deleted in `kixel-ai/rust2` and the crate is available at the pinned revision/release.
-
-## Required
-
-- [Prepare Phase 1 moq crates for wasm32-wasip1](/quest/0.22.x/wasm32-wasip1-crate-prep.md) - Phase 1 crates and pluggable `qmux::transport::Transport` build on `wasm32-wasip1`
 
 ## Related
 

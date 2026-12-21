@@ -111,6 +111,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "util"]
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
+tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
 url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }
@@ -209,6 +210,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "util"]
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
+tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
 url = { version = "2", features = ["serde"] }
 usage-argv = { version = "7", default-features = false, features = ["complete", "diagnostics", "help-advanced"] }
 usage-rs = { version = "7", features = ["completions", "config"] }

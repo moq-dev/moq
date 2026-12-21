@@ -6062,6 +6062,10 @@ impl Drop for SharedDatagrams {
 	}
 }
 
+#[cfg_attr(
+	target_pointer_width = "32",
+	expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")
+)]
 enum TrackRunState {
 	/// Lite05+ learns the track's immutable properties once, up front, via a
 	/// TRACK stream. A SUBSCRIBE and any lite-07 fills go out alongside, rather

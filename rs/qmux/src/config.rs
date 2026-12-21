@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+#[cfg(feature = "native")]
 use kio::clock::Instant;
 use kuic::{Limits, VarInt, connection::mux};
 
@@ -119,6 +120,7 @@ impl Config {
 	}
 
 	/// This config with the out-of-band negotiation's outcome applied.
+	#[cfg(feature = "native")]
 	pub(crate) fn with_negotiated(self, version: Version, protocol: Option<String>) -> Self {
 		Self {
 			version,
@@ -143,6 +145,7 @@ impl Config {
 	///
 	/// Refuses a zero timeout here, before the transport's own handshake starts, as
 	/// [`to_mux`](Self::to_mux) does for the wait on the peer's parameters.
+	#[cfg(feature = "native")]
 	pub(crate) fn handshake_deadline(&self) -> Result<Option<Instant>, crate::Error> {
 		match self.handshake_timeout {
 			Some(timeout) if timeout.is_zero() => Err(crate::Error::InvalidConfig("zero handshake_timeout")),
@@ -152,6 +155,7 @@ impl Config {
 
 	/// This config with only what is left of `deadline` to wait for the peer's parameters,
 	/// failing as [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once none is left
+	#[cfg(feature = "native")]
 	pub(crate) fn until(mut self, deadline: Option<Instant>) -> Result<Self, crate::Error> {
 		if let Some(deadline) = deadline {
 			let left = deadline.saturating_duration_since(kio::clock::now());
@@ -165,6 +169,7 @@ impl Config {
 
 	/// Refuse this config if any of the `offered` wire-format ALPNs would, before the peer
 	/// picks one
+	#[cfg(feature = "native")]
 	pub(crate) fn check_offered(&self, offered: &[String]) -> Result<(), crate::Error> {
 		for alpn in offered {
 			let (version, _) = crate::alpn::parse(Some(alpn))?;
@@ -238,6 +243,7 @@ pub(crate) fn check_limits(limits: &Limits) -> Result<(), crate::Error> {
 
 /// Run one step of a handshake bounded by `deadline`, failing as
 /// [`Error::HandshakeTimeout`](crate::Error::HandshakeTimeout) once it passes
+#[cfg(feature = "native")]
 pub(crate) async fn within<F: IntoFuture>(deadline: Option<Instant>, step: F) -> Result<F::Output, crate::Error> {
 	match deadline {
 		Some(deadline) => kio::clock::timeout_at(deadline, step)

@@ -14,7 +14,8 @@
 # natively, but never run clippy on them, so a lint in platform-gated test or
 # bench code goes unchecked.
 #
-# Usage: sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
+# Usage: sh/rs/cross-lint.sh --wasm PACKAGE...
+#        sh/rs/cross-lint.sh [--lib] CARGO_ARGS...
 #   Pass `--lib` when a selected crate has a library: cargo rejects it for a
 #   selection of bin-only crates, so select.sh decides.
 set -euo pipefail
@@ -56,6 +57,30 @@ export CARGO_UNSTABLE_TRIM_PATHS=true CARGO_PROFILE_DEV_BUILD_OVERRIDE_TRIM_PATH
 # Only Cargo needs unstable options. Keep rustc and build scripts on stable.
 export RUSTC_BOOTSTRAP=1
 clippy=(cargo clippy --config 'env.RUSTC_BOOTSTRAP.value="-1"' --config env.RUSTC_BOOTSTRAP.force=true --locked --target-dir "$target_dir")
+
+if [[ "${1:-}" == --wasm ]]; then
+    shift
+    # Select by path to disambiguate the older qmux used by interop tests.
+    for package in "$@"; do
+        modes=(minimal)
+        case "$package" in
+            moq-net) modes+=(async default-async) ;;
+            hang | moq-json | moq-stats) modes+=(async) ;;
+        esac
+        for mode in "${modes[@]}"; do
+            args=(--target wasm32-wasip1 --manifest-path "rs/$package/Cargo.toml")
+            if [[ "$mode" != default-async ]]; then args+=(--no-default-features); fi
+            if [[ "$mode" != minimal ]]; then args+=(--features async); fi
+            tree=$(cargo tree --locked "${args[@]}" -e normal --prefix none)
+            if grep -E '^(wasm-bindgen|js-sys|web-sys|tokio|tokio-tungstenite|tokio-rustls|rustls-platform-verifier|reqwest|socket2|mio) ' <<<"$tree"; then
+                echo "$package ($mode) pulls browser bindings or native I/O on wasm32-wasip1" >&2
+                exit 1
+            fi
+            "${clippy[@]}" "${args[@]}" --lib -- -D warnings
+        done
+    done
+    exit 0
+fi
 
 # Both targets in one build share its host build scripts and proc macros.
 "${clippy[@]}" "${targets[@]/#/--target=}" --bins --examples "$@" -- -D warnings

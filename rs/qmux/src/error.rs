@@ -193,7 +193,14 @@ impl From<std::io::Error> for Error {
 
 /// A WebSocket failure, opaque so the WebSocket implementation is not part of this API.
 #[derive(Clone, Debug)]
-pub struct WebSocketError(Arc<tokio_tungstenite::tungstenite::Error>);
+pub struct WebSocketError(Arc<dyn std::error::Error + Send + Sync>);
+
+impl WebSocketError {
+	/// Wrap a WebSocket adapter's error, preserving its message and source chain.
+	pub fn new(err: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self(Arc::new(err))
+	}
+}
 
 impl std::fmt::Display for WebSocketError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -207,6 +214,7 @@ impl std::error::Error for WebSocketError {
 	}
 }
 
+#[cfg(feature = "native")]
 impl Error {
 	/// Classify a WebSocket failure.
 	pub(crate) fn websocket(err: tokio_tungstenite::tungstenite::Error) -> Self {
@@ -216,7 +224,7 @@ impl Error {
 		if let tokio_tungstenite::tungstenite::Error::Http(response) = &err {
 			return Self::Http(response.status().as_u16());
 		}
-		Self::WebSocket(WebSocketError(Arc::new(err)))
+		Self::WebSocket(WebSocketError::new(err))
 	}
 }
 
@@ -246,23 +254,4 @@ impl moq_net::transport::Error for Error {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-	use tokio_tungstenite::tungstenite::{self, http};
-
-	#[test]
-	fn preserves_http_status() {
-		let response = http::Response::builder()
-			.status(http::StatusCode::UNAUTHORIZED)
-			.body(None::<Vec<u8>>)
-			.unwrap();
-		let err = Error::websocket(tungstenite::Error::Http(Box::new(response)));
-		assert!(matches!(err, Error::Http(401)));
-	}
-
-	#[test]
-	fn non_http_preserves_source() {
-		let err = Error::websocket(tungstenite::Error::ConnectionClosed);
-		assert!(matches!(err, Error::WebSocket(_)));
-	}
-}
+mod test;

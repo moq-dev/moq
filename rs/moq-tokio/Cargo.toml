@@ -65,7 +65,7 @@ mdns-sd = { workspace = true }
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider", "tls"] }
 moq-net = { workspace = true, features = ["async"] }
-qmux = { workspace = true }
+qmux = { workspace = true, features = ["native"] }
 rand = { workspace = true }
 reqwest = { workspace = true }
 rind = { workspace = true }

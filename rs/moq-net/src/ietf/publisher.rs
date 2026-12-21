@@ -5146,9 +5146,12 @@ enum FetchEnd {
 	Answered(track::Consumer),
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+#[cfg_attr(
+	not(target_arch = "wasm32"),
+	expect(
+		clippy::large_enum_variant,
+		reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+	)
 )]
 enum FetchState {
 	Start {
@@ -8576,12 +8579,9 @@ struct GroupServe {
 	budget: kio::coop::Budget,
 }
 
-#[cfg_attr(
-	target_pointer_width = "64",
-	expect(
-		clippy::large_enum_variant,
-		reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-	)
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
 )]
 enum GroupState {
 	/// Waiting for stream credit on this machine's own session handle.

@@ -4482,9 +4482,12 @@ enum Answer {
 }
 
 /// A lite-05/06 subscription's one SUBSCRIBE_START.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "one per subscription, held in its run loop, so boxing would only add an allocation"
+#[cfg_attr(
+	not(target_arch = "wasm32"),
+	expect(
+		clippy::large_enum_variant,
+		reason = "one per subscription, held in its run loop, so boxing would only add an allocation"
+	)
 )]
 enum Single {
 	/// Not yet reported.
@@ -7620,12 +7623,9 @@ struct GroupServe {
 	meter: crate::stats::Meter,
 }
 
-#[cfg_attr(
-	target_pointer_width = "64",
-	expect(
-		clippy::large_enum_variant,
-		reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-	)
+#[expect(
+	clippy::large_enum_variant,
+	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
 )]
 enum GroupState {
 	/// Waiting for stream credit on the subscription's session handle.

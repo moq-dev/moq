@@ -32,7 +32,7 @@ unsafe = ["dep:crossbeam-epoch", "dep:libc"]
 # the `wait` predicates, `Interval::tick`) or has none (`clock::drive`). Off by
 # default: enable it where you `.await`.
 async = ["macros"]
-# Host timers on tokio's clock.
+# Native host timers on tokio's clock. WebAssembly uses the embedding's deadline queue.
 runtime = ["dep:tokio"]
 # The deterministic single-threaded executor, `#[kio::test]`, and per-task Ready
 # poll accounting. Meant for dev-dependencies, so production builds never compile it.
@@ -65,13 +65,15 @@ serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
 smallvec = { version = "1.15", features = ["const_new", "union"] }
 tempfile = { workspace = true, optional = true }
-# The host timers, and the runtime handle that keeps a paused runtime's clock on its own origin.
-tokio = { workspace = true, features = ["rt", "time"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 libc = { workspace = true, optional = true }
 # Reads the clocks that count the host's sleep, which std's `Instant` does not.
 nix = { workspace = true, features = ["time"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# The host timers, and the runtime handle that keeps a paused runtime's clock on its own origin.
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
 
 [dev-dependencies]
 # Bench-only: the FuturesUnordered comparison in benches/tasks.rs.

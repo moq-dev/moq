@@ -1438,12 +1438,9 @@ impl Producer {
 	/// means the track is closed, including when it was already closed. The abort is the same
 	/// as [`Self::abort`]. A reader still in a group it was handed counts as a consumer until
 	/// it reads the group's end.
-	#[cfg_attr(
-		target_pointer_width = "64",
-		expect(
-			clippy::result_large_err,
-			reason = "return the owned producer without allocating on an idle check"
-		)
+	#[expect(
+		clippy::result_large_err,
+		reason = "return the owned producer without allocating on an idle check"
 	)]
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn abort_unwanted(self, err: Error) -> std::result::Result<(), Self> {

@@ -7,9 +7,9 @@ use crate::{Config, Error};
 /// Record I/O over a reliable transport, polled by a session's [`Driver`](crate::Driver).
 ///
 /// Each record is one complete QMux record, or one frame on draft-00: a WebSocket message
-/// carries one, and a byte stream delimits them itself. Use [`Stream`] for an
-/// [`AsyncRead`](tokio::io::AsyncRead) + [`AsyncWrite`](tokio::io::AsyncWrite) byte stream,
-/// and implement this trait for a transport with its own message boundaries or lifecycle.
+/// carries one, and a byte stream delimits them itself. The `native` feature supplies
+/// `Stream` for Tokio byte streams. Implement this trait for a transport with its own
+/// message boundaries or lifecycle.
 ///
 /// The driver polls receiving and sending from one task, so a write blocked on the
 /// transport never stalls reads, and the session sheds unreliable datagrams rather than
@@ -78,19 +78,26 @@ pub trait Transport {
 /// The size of each read buffer: one default record with its size field, or one draft-00
 /// frame. Records are sliced out of it, and the session counts every slice as pinning a whole
 /// buffer of this size. A larger record gets a buffer of its own size.
+#[cfg(feature = "native")]
 pub(crate) const READ_BUFFER: usize = crate::MAX_FRAME_SIZE;
 
+#[cfg(feature = "native")]
 mod stream;
+#[cfg(feature = "native")]
 pub use stream::Stream;
+#[cfg(feature = "native")]
 pub(crate) use stream::build as build_stream_session;
 
+#[cfg(feature = "native")]
 mod websocket;
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 pub(crate) use websocket::Ping;
+#[cfg(feature = "native")]
 pub(crate) use websocket::WsTransport;
 
 /// Implement [`Transport`] for a newtype by forwarding every method to its only field, so a
 /// transport module can name its driver without exposing the third-party types inside it.
+#[cfg(feature = "native")]
 macro_rules! forward {
 	($wrapper:ident) => {
 		$crate::transport::forward!(@impl [] $wrapper);
@@ -138,4 +145,5 @@ macro_rules! forward {
 		}
 	};
 }
+#[cfg(feature = "native")]
 pub(crate) use forward;

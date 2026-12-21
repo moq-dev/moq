@@ -9,15 +9,7 @@ use kio::clock::{self, Instant};
 use moq_net::bandwidth::{Cap, Limit};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// Live byte-stream limits shared with the session driver.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct Pacer {
-	/// Limit on bytes arriving from the peer, including framing.
-	pub receive: Limit,
-	/// Limit on bytes sent to the peer, including framing.
-	pub send: Limit,
-}
+use crate::Pacer;
 
 /// Limit each I/O before either record framing or tungstenite can buffer a message.
 pub(crate) struct Paced<S> {

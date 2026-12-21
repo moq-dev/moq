@@ -16,49 +16,59 @@
 //! and writes the transport and runs the session's timers; spawn it on whatever executor
 //! owns the socket. qmux spawns nothing itself and needs no tokio runtime.
 //!
-//! Everything tied to a specific transport lives in that transport's module:
-//!
-//! | Module | Entry point |
-//! | --- | --- |
-//! | [`tcp`] | [`tcp::connect`], [`tcp::accept`] |
-//! | `unix` (Unix only) | `unix::connect`, `unix::accept` |
-//! | [`tls`] | [`tls::Client`], [`tls::Server`] |
-//! | [`ws`] | [`ws::Client`], [`ws::Server`], [`ws::Upgraded`] |
-//! | [`transport`] | [`transport::Transport`] |
-//!
-//! For anything the built-in modules don't cover, wrap an
-//! [`AsyncRead`](tokio::io::AsyncRead) + [`AsyncWrite`](tokio::io::AsyncWrite) byte stream
-//! in `transport::Stream`, or implement [`transport::Transport`] yourself, and pass it to
-//! [`Session::connect`] / [`Session::accept`].
+//! Disable the default `native` feature to supply your own transport and clock.
+//! Implement [`transport::Transport`] and pass it to [`Session::connect`] or [`Session::accept`].
+#![cfg_attr(
+	feature = "native",
+	doc = r#"
+The default `native` feature includes these transports:
+
+| Module | Entry point |
+| --- | --- |
+| [`tcp`] | [`tcp::connect`], [`tcp::accept`] |
+| `unix` (Unix only) | `unix::connect`, `unix::accept` |
+| [`tls`] | [`tls::Client`], [`tls::Server`] |
+| [`ws`] | [`ws::Client`], [`ws::Server`], [`ws::Upgraded`] |
+
+For other byte streams, wrap an [`AsyncRead`](tokio::io::AsyncRead) +
+[`AsyncWrite`](tokio::io::AsyncWrite) in [`transport::Stream`].
+"#
+)]
 
 // ALPN/subprotocol negotiation is only used by the TLS and WebSocket transports.
+#[cfg(feature = "native")]
 mod alpn;
 mod config;
 mod driver;
 mod error;
+#[cfg(feature = "native")]
 mod pacing;
+#[cfg(feature = "native")]
 mod protocol;
 mod session;
 mod socket;
 
 /// Test support for the `fuzz/` harness: the target body and its seeds.
-#[cfg(any(test, feature = "_fuzz"))]
+#[cfg(any(all(test, feature = "native"), feature = "_fuzz"))]
 pub mod fuzz;
 
 /// The transport abstraction, and the byte-stream implementation.
 pub mod transport;
 
 /// Plain TCP transport.
+#[cfg(feature = "native")]
 pub mod tcp;
 
 /// Unix domain socket transport.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 pub mod unix;
 
 /// TLS over TCP transport.
+#[cfg(feature = "native")]
 pub mod tls;
 
 /// WebSocket transport.
+#[cfg(feature = "native")]
 pub mod ws;
 
 pub use config::{Config, Protocol};
@@ -67,9 +77,18 @@ pub use error::Error;
 pub use error::WebSocketError;
 pub use kuic::connection::mux::Version;
 pub use kuic::{Limits, LimitsError};
-pub use pacing::Pacer;
+/// Live byte-stream limits shared with the session driver.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Pacer {
+	/// Limit on bytes arriving from the peer, including framing.
+	pub receive: moq_net::bandwidth::Limit,
+	/// Limit on bytes sent to the peer, including framing.
+	pub send: moq_net::bandwidth::Limit,
+}
 pub use session::{RecvStream, SendGroup, SendStream, Session};
 pub use socket::{SharedSocketStats, SocketBytes, SocketStats};
 
 /// The largest frame draft-00 accepts, header included
+#[cfg(feature = "native")]
 const MAX_FRAME_SIZE: usize = 16384;

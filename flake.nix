@@ -799,6 +799,7 @@
               "aarch64-apple-darwin"
               "aarch64-apple-ios"
               "x86_64-pc-windows-msvc"
+              "wasm32-wasip1"
             ];
           };
         };
