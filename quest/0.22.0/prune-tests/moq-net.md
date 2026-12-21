@@ -27,4 +27,6 @@ Decided 2026-12-11 (maintainer, /quest-run): Give each seeded integration sweep 
 
 Report before/after test compile time, test CPU, test count, test lines, and production line coverage in `## Validation`, as the [epic](/quest/0.22.0/prune-tests/README.md) requires, using `cargo llvm-cov nextest` with the timed runs' features (`_fuzz` enables `async` in `moq-net`). If route unit tests change, report these measurements for `kixel-net` too. A campaign over a 1,000-mutant module took about four hours on a shared 20-core host: run campaigns in parallel and resumably.
 
+Progress in this PR: converted the two genuinely seeded integration sweeps, `route_audit::failures::failures_at_one_instant` and `catalog_churn`, to `MOQ_ROUTE_SEED` and `MOQ_ROUTE_CASES`, and added them to `test/route-sweep.sh` at 1/20 scale under the `sweep` profile. The route sweep keeps 500 cases for the existing fast mesh and anycast checks and runs the new full-session sweeps with 25 cases by default. `route_failover::live_mesh_link_failure_keeps_presence_p*` remains five fixed PR checks because it tests fixed publishers on the 34-relay production topology. The remaining module slices still require the mutation and coverage campaign described above.
+
 Public API: none. Wire: none.

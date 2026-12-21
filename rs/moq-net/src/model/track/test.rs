@@ -15804,20 +15804,16 @@ async fn pressure_evicts_a_headed_slot(abort_live: bool) -> bool {
 	consumer.peek_group(0).is_none()
 }
 
-/// A head left alone in its slot still joins the pool's access average when the
-/// slot is demoted, so memory pressure can evict it.
+/// A slot yields to memory pressure whether its head is live or has two copies.
 #[kio::test]
 #[cfg(feature = "async")]
-async fn a_head_only_slot_yields_to_memory_pressure() {
-	assert!(pressure_evicts_a_headed_slot(true).await);
-}
-
-/// A slot weighs its copies the way the pool's average samples them, so two copies
-/// with different access stamps can't keep it above the average on their own.
-#[kio::test]
-#[cfg(feature = "async")]
-async fn a_two_copy_slot_yields_to_memory_pressure() {
-	assert!(pressure_evicts_a_headed_slot(false).await);
+async fn a_slot_yields_to_memory_pressure() {
+	for abort_live in [true, false] {
+		assert!(
+			pressure_evicts_a_headed_slot(abort_live).await,
+			"abort_live={abort_live}"
+		);
+	}
 }
 
 /// A fetch of a group's later frames reads what it would alone though a wider fill
@@ -15908,14 +15904,10 @@ fn a_suffix_fetch_keeps_its_start(fetch_first: bool) {
 
 #[test]
 #[cfg(feature = "async")]
-fn a_suffix_fetch_joining_a_wider_fill_keeps_its_start() {
-	a_suffix_fetch_keeps_its_start(false);
-}
-
-#[test]
-#[cfg(feature = "async")]
-fn a_wider_fill_joining_a_suffix_fetch_keeps_its_start() {
-	a_suffix_fetch_keeps_its_start(true);
+fn a_suffix_fetch_and_wider_fill_keep_their_starts() {
+	for fetch_first in [false, true] {
+		a_suffix_fetch_keeps_its_start(fetch_first);
+	}
 }
 
 /// A lite-07 drop answering a fill of a group's later frames refuses that fetch alone: it
@@ -21374,20 +21366,15 @@ fn holds_past_the_capacity_are_evicted() {
 #[test]
 #[cfg(feature = "async")]
 fn a_refill_too_big_to_hold_is_not_asked_again() {
-	refill_too_big_to_hold(false);
+	for forget in [false, true] {
+		refill_too_big_to_hold(forget);
+	}
 }
 
 /// The verdict that a refill does not fit stays with the fill that held it, so a debt or
 /// a grace forgetting what the pool evicted cannot send the reader back to asking again.
-#[test]
-#[cfg(feature = "async")]
-fn a_refill_too_big_to_hold_is_not_asked_again_once_its_eviction_is_forgotten() {
-	refill_too_big_to_hold(true);
-}
-
-/// A reader of a 100 KB refill with 1 KB of room for a hold, its answer evicted for debt
-/// each time it lands held, and the track's record of each eviction forgotten before the
-/// reader looks if `forget`: it asks for the group once, then gives it up and reads on.
+/// A reader of a 100 KB refill with 1 KB of room for a hold asks for the group once,
+/// then gives it up and reads on, including when the eviction record is forgotten.
 #[cfg(feature = "async")]
 fn refill_too_big_to_hold(forget: bool) {
 	const SIZE: usize = 100_000;

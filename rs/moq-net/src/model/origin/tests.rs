@@ -7896,14 +7896,10 @@ async fn held_request_across_an_identity_change(answer_first: bool) {
 
 #[kio::test]
 #[cfg(feature = "async")]
-async fn a_request_held_across_an_identity_change_is_asked_again() {
-	held_request_across_an_identity_change(false).await;
-}
-
-#[kio::test]
-#[cfg(feature = "async")]
-async fn an_answer_before_an_identity_change_is_asked_again() {
-	held_request_across_an_identity_change(true).await;
+async fn an_identity_change_asks_a_held_request_again() {
+	for answer_first in [false, true] {
+		held_request_across_an_identity_change(answer_first).await;
+	}
 }
 
 /// A refusal that lands just before an identity change, before the front takes it,
