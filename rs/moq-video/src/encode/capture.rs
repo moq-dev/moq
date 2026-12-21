@@ -1,7 +1,8 @@
 //! Capture a source, encode it, and publish it as a moq video track.
 //!
-//! The track and its catalog rendition are advertised immediately (the rendition is probed from
-//! the encoder, since nothing has been encoded yet). Capture opens its camera at startup to learn
+//! The track and its catalog rendition are advertised once the camera opens and the encoder probes
+//! succeed (before any frame is encoded), holding the initial catalog so concurrent audio joins the
+//! first publish with `sync.interval`. Capture opens its camera at startup to learn
 //! the mode it negotiates, then keeps it open and encodes whether or not anyone is watching, so a
 //! late subscriber can reach the recent past within its `max_delay`. With
 //! `Capture::on_demand` it instead closes the camera between viewers, encoding only while
@@ -228,6 +229,10 @@ fn publish_status(state: &kio::Producer<Published>, status: Status) {
 /// rendition is exact before a frame is published, then captures and encodes
 /// whether or not anyone is watching. Set [`Capture::on_demand`] to capture only
 /// while a subscriber is watching instead.
+///
+/// The driver holds the catalog's first publish (a [`Reserved`](moq_mux::catalog::Reserved)) from
+/// here until the probe registers its renditions, so they and any track the caller reserves
+/// meanwhile open it together, with a join interval declared from their hints at once.
 pub fn publish_capture<E: CatalogExt>(
 	broadcast: moq_net::broadcast::Producer,
 	catalog: moq_mux::catalog::Producer<E>,
@@ -255,7 +260,10 @@ pub fn publish_capture<E: CatalogExt>(
 		observed: 0,
 	};
 	let driver = Driver {
-		owned: Owned::Tracks(tracks),
+		owned: Owned::Tracks {
+			tracks,
+			_gate: Box::new(catalog.reserve()),
+		},
 		catalog,
 		broadcast: options.thumbnail.then_some(broadcast),
 		options,
@@ -344,7 +352,7 @@ impl Publication {
 /// Dropping it, or its [`run`](Self::run) future, stops the capture, which also
 /// abandons a camera open or permission prompt still in flight.
 pub struct Driver<E: CatalogExt = ()> {
-	owned: Owned,
+	owned: Owned<E>,
 	catalog: moq_mux::catalog::Producer<E>,
 	broadcast: Option<moq_net::broadcast::Producer>,
 	options: Capture,
@@ -355,21 +363,27 @@ pub struct Driver<E: CatalogExt = ()> {
 /// What a [`Driver`] owns of its tracks, one phase at a time, held in the driver so a
 /// dropped [`run`](Driver::run) future still cancels them. Each phase holds one per rendition, in
 /// ladder order.
-enum Owned {
+enum Owned<E: CatalogExt> {
 	/// Registered, until the probe knows their renditions.
-	Tracks(Vec<moq_net::track::Producer>),
+	Tracks {
+		tracks: Vec<moq_net::track::Producer>,
+		/// Holds the catalog's first publish from [`publish_capture`] until the probe registers
+		/// every rendition, so those renditions, and any other track reserved meanwhile, open it
+		/// together. Leaving this phase, by registering, failing, or cancelling, releases it.
+		_gate: Box<moq_mux::catalog::Reserved<E>>,
+	},
 	/// Probed, and wrapped in the producers that encode and publish them.
 	Producers(Vec<Producer>),
 	/// Ended or cancelled, so nothing is left to end.
 	Done,
 }
 
-impl Owned {
+impl<E: CatalogExt> Owned<E> {
 	/// End the tracks cleanly, best effort: they are usually already going away.
 	async fn finish(self) {
 		let ended: Vec<Result<(), Error>> = match self {
 			// The caller is done with the tracks, so the finished handles go with them.
-			Self::Tracks(tracks) => tracks
+			Self::Tracks { tracks, .. } => tracks
 				.into_iter()
 				.map(|track| track.finish().map(drop).map_err(Error::from))
 				.collect(),
@@ -475,7 +489,7 @@ impl<E: CatalogExt> Driver<E> {
 
 		// Each producer takes a clone, so a setup failure leaves the registered tracks for `run`
 		// to drop, and success drops ours so they never outlive the producers'.
-		let Owned::Tracks(tracks) = &self.owned else {
+		let Owned::Tracks { tracks, .. } = &self.owned else {
 			unreachable!("a driver runs once")
 		};
 		let mut producers: Vec<Producer> = Vec::with_capacity(tracks.len());
@@ -491,6 +505,8 @@ impl<E: CatalogExt> Driver<E> {
 				lower,
 			)?);
 		}
+		// Every rendition is registered: leaving the registered phase releases the catalog before
+		// waiting for a viewer.
 		let thumbnail = self
 			.broadcast
 			.take()

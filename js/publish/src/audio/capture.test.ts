@@ -4,7 +4,6 @@ import { Manual } from "@moq/clock/test";
 import * as Moq from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import * as MediaClock from "../media-clock.ts";
-import { Order } from "../order.ts";
 import { FakeAudioData, FakeEncodedAudioChunk, samplesOf } from "./webcodecs.test-util.ts";
 
 let clock: Manual;
@@ -678,7 +677,6 @@ test("a failed encoder stays failed until the capture source changes", async () 
 	const encoder = new Encoder("audio", {
 		broadcast: {
 			audio: () => rendition,
-			order: new Order(),
 			in: { maxAge: new Signal(undefined), onDemand: new Signal("off") },
 		} as never,
 		capture,

@@ -2492,6 +2492,7 @@ it("waits for video support before allowing audio-only startup", async () => {
 	});
 	const source = new VideoSource({
 		broadcast: {
+			in: { name: new Signal(Moq.Path.from("live")) },
 			out: {
 				active: new Signal(undefined),
 				catalog: new Signal({

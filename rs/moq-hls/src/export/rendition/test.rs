@@ -51,6 +51,32 @@ fn ordered_span_yields() {
 	});
 }
 
+/// An undeclared rendition advertises the peak rate of the whole segments served: a smaller segment,
+/// served again, never lowers it, and one a break cut short counts over the whole segment length.
+#[tokio::test(start_paused = true)]
+async fn an_undeclared_bandwidth_floors_at_the_peak_segment_served() {
+	let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let source = moq_mux::Source::new(origin.consume(), broadcast.consume());
+	let renditions = renditions::Producer::spawned(Duration::from_secs(30));
+	let config = AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+	let interval = Duration::from_secs(1);
+	let rendition = Rendition::audio("audio".into(), &config, &source, interval, None, renditions.fanout()).unwrap();
+	assert_eq!(rendition.segment, interval);
+	assert_eq!(rendition.bandwidth(), DEFAULT_AUDIO_BITRATE, "nothing served yet");
+
+	// 1 Mb/s, then 4 Mb/s, then the 1 Mb/s segment again.
+	for bytes in [125_000, 500_000, 125_000] {
+		rendition.serve(bytes, interval);
+	}
+	assert_eq!(rendition.bandwidth(), 4_000_000);
+
+	// 600 kB in a tenth of a segment counts as 4.8 Mb/s, not 48.
+	rendition.serve(600_000, interval / 10);
+	assert_eq!(rendition.bandwidth(), 4_800_000);
+	drop(driver);
+}
+
 #[kio::test]
 async fn fetch_group_retry_given_up() {
 	let broadcast = moq_net::broadcast::Info::new().produce();

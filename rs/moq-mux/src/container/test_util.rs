@@ -222,6 +222,8 @@ impl Moving {
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		config.framerate = Some(30.0);
+		// Its pictures present in decode order, which the SPS leaves undeclared.
+		config.reorder = Some(0);
 		config.container = Container::Legacy;
 		config.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(sps)], &[Bytes::from_static(PPS)]).unwrap());

@@ -225,7 +225,7 @@ impl Import {
 	}
 
 	/// Write split frames to the track, resolving the config from the first
-	/// keyframe's inline sequence header and refining the catalog jitter.
+	/// keyframe's inline sequence header.
 	fn write_frames(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		for mut frame in frames {
 			self.configure(&frame)?;
@@ -280,7 +280,7 @@ impl Import {
 	}
 
 	/// Publish split frames, resolving the config from the first keyframe's inline
-	/// sequence header and refining the catalog jitter.
+	/// sequence header.
 	pub fn decode(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<()> {
 		self.write_frames(frames)
 	}

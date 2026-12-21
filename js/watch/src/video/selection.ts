@@ -100,32 +100,47 @@ function byDimensions(width: number | undefined, height: number | undefined, rot
 }
 
 /**
- * Filter and rank renditions by a maximum bitrate budget.
- * Returns renditions within budget (highest bitrate first for best quality).
- * Over-budget and unknown-bitrate renditions are excluded.
+ * What selection pays for a rendition, in bits per second: the bitrate it declares, else the larger
+ * of what its coded size typically costs ({@link Catalog.Video.expectedBitrate}) and the rate its
+ * media was `observed` to need, so a transcoder's unlabelled source is priced before it plays and
+ * never below what it sends once it has. Undefined for an unsized rendition never observed.
+ */
+export function price(config: Catalog.VideoConfig, observed: number | undefined): number | undefined {
+	if (config.bitrate !== undefined) return config.bitrate;
+	const expected = Catalog.Video.expectedBitrate(config);
+	if (expected === undefined || observed === undefined) return expected ?? observed;
+	return Math.max(expected, observed);
+}
+
+/**
+ * Filter and rank renditions by a maximum bitrate budget, each at its {@link price} given the rates
+ * `observed` by rendition name.
+ * Returns renditions within budget, best first as {@link Catalog.Video.ranked} orders them (largest
+ * picture, then highest bitrate), so a wider budget never trades a larger picture for a smaller one
+ * that costs more, such as an AV1 source for an H.264 rung.
+ * Over-budget renditions, and unpriced ones, are excluded.
  * When `budget.hold` is set, that rendition fits up to its hold limit while replacements must fit `budget.limit`.
  * If nothing is within budget, falls back to the single lowest-bitrate rendition.
  */
-function byBitrate(budget: BitrateBudget): RenditionFilter {
+function byBitrate(budget: BitrateBudget, observed: ReadonlyMap<string, number>): RenditionFilter {
 	return (entries) => {
-		const within: { name: string; bitrate: number }[] = [];
+		const within: [string, Catalog.VideoConfig][] = [];
 		const rest: { name: string; bitrate: number }[] = [];
 
 		for (const [name, config] of entries) {
-			if (config.bitrate == null) continue;
+			const bitrate = price(config, observed.get(name));
+			if (bitrate === undefined) continue;
 			const limit = budget.hold?.name === name ? budget.hold.limit : budget.limit;
-			if (config.bitrate <= limit) {
-				within.push({ name, bitrate: config.bitrate });
+			if (bitrate <= limit) {
+				within.push([name, config]);
 			} else {
-				rest.push({ name, bitrate: config.bitrate });
+				rest.push({ name, bitrate });
 			}
 		}
 
 		// Best quality within budget
-		within.sort((a, b) => b.bitrate - a.bitrate);
-
 		if (within.length > 0) {
-			return within.map((e) => e.name);
+			return Catalog.Video.ranked(Object.fromEntries(within)).map(([name]) => name);
 		}
 
 		// Degrade to lowest over-budget bitrate.
@@ -134,8 +149,8 @@ function byBitrate(budget: BitrateBudget): RenditionFilter {
 			return [rest[0].name];
 		}
 
-		// No entries had bitrate metadata, so return all names unranked.
-		return entries.map(([name]) => name);
+		// No entry is priced, so rank them as with no cap.
+		return Catalog.Video.ranked(Object.fromEntries(entries)).map(([name]) => name);
 	};
 }
 
@@ -179,12 +194,14 @@ export function steers(available: Record<string, Catalog.VideoConfig>, target: T
 	return !(target?.name && Object.hasOwn(available, target.name)) && target?.bitrate === undefined;
 }
 
-// Pick among the enabled renditions, given the receive rate and currently playing rendition if known.
+// Pick among the enabled renditions, given the receive rate, the rates each rendition's media was
+// observed to need, and the currently playing rendition if known.
 export function choose(
 	section: Catalog.Video | undefined,
 	available: Record<string, Catalog.VideoConfig>,
 	target: Target | undefined,
 	rate: number | undefined,
+	observed: ReadonlyMap<string, number>,
 	current?: string,
 ): string | undefined {
 	if (target?.name && Object.hasOwn(available, target.name)) return target.name;
@@ -207,56 +224,54 @@ export function choose(
 		target,
 		bitrate,
 		section?.rotation,
+		observed,
 	);
 }
 
 /**
- * Select the best rendition using a generic filter system.
+ * Select the best rendition: the picture caps first, then the bitrate budget among what they keep.
  *
- * Each enabled filter returns matching renditions sorted by preference.
- * The first rendition present in every filter's output is selected.
- * If the rankings conflict, the first ranking's best rendition is selected.
+ * Each picture cap keeps the renditions that fit it (or its single fallback), and a rendition must
+ * pass every cap; if the caps keep nothing in common, the first cap's best rendition stands. The
+ * bitrate budget then takes the best of those it affords, or the cheapest priced one. Capping the
+ * picture before the price means a wider budget never selects a smaller picture: a rendition the
+ * caps exclude can't push the choice down to a cheaper one they keep.
  */
 function select(
 	renditions: Record<string, Catalog.VideoConfig>,
 	target: Target | undefined,
 	bitrate: BitrateBudget | undefined,
 	rotation: number | undefined,
+	observed: ReadonlyMap<string, number>,
 ): string | undefined {
 	const entries = Object.entries(renditions);
 	if (entries.length === 0) return undefined;
 	if (entries.length === 1) return entries[0][0];
 
-	// Build enabled filters based on the target.
-	const filters: RenditionFilter[] = [];
-
+	const caps: RenditionFilter[] = [];
 	if (target?.pixels != null) {
-		filters.push(byPixels(target.pixels));
+		caps.push(byPixels(target.pixels));
 	}
 	if (target?.width != null || target?.height != null) {
-		filters.push(byDimensions(target.width, target.height, rotation));
-	}
-	if (bitrate != null) {
-		filters.push(byBitrate(bitrate));
+		caps.push(byDimensions(target.width, target.height, rotation));
 	}
 
-	// No cap: the same rank as Rust's single-rendition egresses.
-	if (filters.length === 0) {
-		return Catalog.Video.ranked(renditions)[0][0];
-	}
-
-	// Run each filter to get ranked preference lists.
-	const rankings = filters.map((f) => f(entries));
-
-	// Select the first rendition (in the first ranking's order) present in all rankings.
-	const sets = rankings.map((r) => new Set(r));
-
-	for (const name of rankings[0]) {
-		if (sets.every((s) => s.has(name))) {
-			return name;
+	let eligible = entries;
+	if (caps.length > 0) {
+		const rankings = caps.map((cap) => cap(entries));
+		const sets = rankings.map((ranking) => new Set(ranking));
+		let kept = rankings[0].filter((name) => sets.every((set) => set.has(name)));
+		if (kept.length === 0) {
+			console.warn("conflicting rendition filters, using the first ranking's preferred rendition");
+			kept = [rankings[0][0]];
 		}
+		const names = new Set(kept);
+		eligible = entries.filter(([name]) => names.has(name));
 	}
 
-	console.warn("conflicting rendition filters, using the first ranking's preferred rendition");
-	return rankings[0][0];
+	if (bitrate != null) {
+		return byBitrate(bitrate, observed)(eligible)[0];
+	}
+	// No budget: the same rank as Rust's single-rendition egresses.
+	return Catalog.Video.ranked(Object.fromEntries(eligible))[0][0];
 }

@@ -289,6 +289,13 @@ leave the connection's estimate unclaimed. Without a claim, video selects the be
 `video.target` allows. To stop the relay probing while still adapting, keep the claim and call
 `connection.viewers.setTarget(0)`.
 
+Selection prices a video rendition at its catalog `bitrate`. One that declares
+none, such as a transcoder's copy of its source, costs what its coded size
+typically does (about 6 Mb/s for 1080p30 H.264) until it plays, then never less
+than the rate its media was measured to need, so a source sending more than its
+size's cost steps down on a link that can't carry it and the ceiling rises to
+afford it.
+
 ### Custom rendering
 
 For a compositor with its own canvas, pass `video: { visible: "always" }` to

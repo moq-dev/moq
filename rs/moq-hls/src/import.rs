@@ -1406,6 +1406,7 @@ pub(crate) mod fuzz;
 
 #[cfg(test)]
 mod tests {
+	mod bitrate;
 	mod languages;
 	use super::fuzz::fmp4_parts;
 	use super::*;

@@ -125,6 +125,15 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		})));
 	}
 
+	/// [`Engine::await_held`] for the acquiring replacement's own engine, leaving the active
+	/// engine's wait to the program still feeding it. Nothing once the replacement is committed
+	/// (its engine is then the active one) or rejected.
+	pub fn await_pending_held(&mut self, keys: Vec<K>, span: Duration) {
+		if let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut() {
+			pending.engine.await_held(keys, span);
+		}
+	}
+
 	pub fn expect_pending(&mut self, keys: impl IntoIterator<Item = K>, expect: impl IntoIterator<Item = K>) {
 		if let Some(Handoff::Pending(pending)) = self.handoff.as_deref_mut() {
 			pending.keys = keys.into_iter().collect();
@@ -470,6 +479,11 @@ impl Decode {
 	fn as_nanos(self) -> i128 {
 		self.0
 	}
+
+	/// This instant moved by `ticks` of a 90 kHz clock, rounded down.
+	pub(crate) fn add_ticks(self, ticks: i128) -> Self {
+		Self(self.0 + Self::from_ticks(ticks).0)
+	}
 }
 
 impl TryFrom<Timestamp> for Decode {
@@ -564,7 +578,9 @@ pub(crate) enum Push {
 /// order, so it is dropped and counted.
 ///
 /// The clock is acquired before anything goes out: frames are held until every expected
-/// track has delivered (two delays at most) and a track starts a new group, or for a delay
+/// track has delivered (two delays at most, or the longer of those and the span
+/// [`Engine::await_held`] gives while a decode clock holds a track's first frame) and a track
+/// starts a new group, or for a delay
 /// at most once all have. Each track's freshest frame, the one that arrived least behind its
 /// decode time, shows how far ahead of its decode time the source sends it; the clock is
 /// anchored on the track sent latest, so its freshest frame is due a delay after it arrived
@@ -662,7 +678,8 @@ pub(crate) enum Push {
 /// plays.
 ///
 /// A zero delay holds nothing and drops nothing: each frame goes out as soon as it is
-/// read, ordered only among the frames read together.
+/// read, ordered only among the frames read together, unless the caller holds it behind a
+/// track whose decode times are not yet known ([`Engine::hold_behind`]).
 ///
 /// A caller reads a track only while it is not [`Buffer::full`], so a backlog stays in the
 /// source and goes out as it falls due, rather than being queued here whole first.
@@ -719,6 +736,18 @@ pub(crate) struct Engine<K, T> {
 	/// Why the next [`Self::push`] fails, once an acquisition found a lag the clock's last
 	/// re-acquisition did not fix.
 	failed: Option<Error>,
+	/// The tracks every other frame waits behind ([`Self::hold_behind`]).
+	hold: Option<Hold<K>>,
+	/// The tracks an acquisition waits for past two delays, up to their span ([`Self::await_held`]).
+	awaited: Option<Hold<K>>,
+}
+
+/// Tracks whose next frames may decode before what the others queued after their last
+/// ([`Engine::hold_behind`]).
+struct Hold<K> {
+	keys: Vec<K>,
+	/// How far a track's queue spans past a held front before that front goes out anyway.
+	span: Duration,
 }
 
 /// What the clock knows of a feed past [`CLOCK`], until its timeline moves.
@@ -1224,12 +1253,76 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			margin_epoch: 0,
 			spare: None,
 			failed: None,
+			hold: None,
+			awaited: None,
 		}
 	}
 
 	/// How long past its decode time each frame is held.
 	pub fn delay(&self) -> Duration {
 		self.delay
+	}
+
+	/// Hold every track's frames that decode after the last frame of any other track in `keys`,
+	/// tracks whose next frames may decode before them, until those push frames decoding no earlier; all of
+	/// a generation they have yet to push to. Held frames wait while their track reads on
+	/// within its budget ([`Self::full`]). Once
+	/// any track's queue spans more than `span` of decode time, every front goes anyway, in decode
+	/// order across the tracks, so one that stalls holds the others back only so far while they
+	/// keep reading, and none passes an earlier frame queued on a sparser track. The bound is in media
+	/// time, not wall time: a shorter queue waits for the held track however long it pauses. Without `keys`, frames go out in order.
+	pub fn hold_behind(&mut self, keys: Vec<K>, span: Duration) {
+		self.hold = (!keys.is_empty()).then_some(Hold { keys, span });
+	}
+
+	/// Tracks whose decode clock still holds their first frame, so they may be the latest sent by
+	/// as long as the clock holds it: while one is unheard, an acquisition waits the longer of two
+	/// delays and `span` after it began, rather than anchoring on the other tracks and judging the
+	/// held frame late once its clock releases it. Without `keys`, it waits two delays. Set it
+	/// after each read, before polling, so it names what the clocks hold as the engine judges.
+	pub fn await_held(&mut self, keys: Vec<K>, span: Duration) {
+		self.awaited = (!keys.is_empty()).then_some(Hold { keys, span });
+	}
+
+	/// Whether the hold keeps back a frame of `key` on `generation` decoding at `decode`.
+	fn held_back(&self, key: &K, generation: u64, decode: Decode) -> bool {
+		let Some(hold) = &self.hold else {
+			return false;
+		};
+		// A held track waits behind the others too, never itself, so clocks settling at different
+		// depths go out in decode order. Each waits only on a track whose last frame decodes before
+		// its front, which can't be mutual.
+		hold.keys.iter().filter(|behind| *behind != key).any(|behind| {
+			self.tracks.get(behind).is_none_or(|last| {
+				last.generation < generation || (last.generation == generation && last.decode < decode)
+			})
+		})
+	}
+
+	/// Whether the hold keeps back the front of `key`'s queue: it decodes past what the hold lets
+	/// through, and no queue has outlasted the hold ([`Self::escaped`]).
+	fn front_held(&self, key: &K, track: &Track<T>) -> bool {
+		let Some((generation, front, ..)) = track.queue.front() else {
+			return false;
+		};
+		!self.escaped() && self.held_back(key, *generation, *front)
+	}
+
+	/// Whether some track's queue spans more than the hold's span of decode time, so the hold lets
+	/// every front go: in decode order across the tracks, so a track still within the span is not
+	/// passed by later frames of the one that outlasted it.
+	fn escaped(&self) -> bool {
+		let Some(hold) = &self.hold else {
+			return false;
+		};
+		self.tracks
+			.values()
+			.any(|track| match (track.queue.front(), track.queue.back()) {
+				(Some((_, front, ..)), Some((_, back, ..))) => {
+					back.as_nanos() - front.as_nanos() > hold.span.as_nanos() as i128
+				}
+				_ => false,
+			})
 	}
 
 	/// The tracks an acquisition waits to hear from, two delays at most, before it anchors: any
@@ -2125,6 +2218,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		self.tracks
 			.iter()
 			.filter(|(key, _)| held.is_none_or(|held| !held.contains_key(*key)))
+			.filter(|(key, track)| !self.front_held(key, track))
 			.filter_map(|(key, track)| {
 				let (generation, decode, deadline, ..) = track.queue.front()?;
 				Some(((*generation, decode.as_nanos(), key), *deadline))
@@ -2148,8 +2242,10 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// run, has a lead from it that says how much later than the others it is sent.
 	fn heard(&self, acquire: &Acquire<K, T>) -> bool {
 		let known = |key: &K| self.clock.is_some() && self.leads.contains_key(key);
+		let awaited = self.awaited.iter().flat_map(|awaited| &awaited.keys);
 		self.expect
 			.iter()
+			.chain(awaited)
 			.all(|key| acquire.tracks.contains_key(key) || known(key))
 	}
 
@@ -2179,7 +2275,9 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	}
 
 	/// When `acquire` ends: a track not yet heard from may be the one sent latest, so until
-	/// every expected track has delivered it waits, two delays at most.
+	/// every expected track has delivered it waits, two delays at most, or the longer of those
+	/// and the awaited span while a track whose clock holds its first frame is unheard
+	/// ([`Self::await_held`]).
 	///
 	/// One opened on a late frame waits for the backlog a stall would release behind it, whose
 	/// fresher frames land back on the clock: it ends as the first frame it holds that is on
@@ -2196,10 +2294,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 				.min()
 				.expect("an end");
 		}
-		match self.heard(acquire) {
-			true => acquire.end(self.delay),
-			false => acquire.since.saturating_add(2 * self.delay),
+		if self.heard(acquire) {
+			return acquire.end(self.delay);
 		}
+		let unheard = |key: &K| !acquire.tracks.contains_key(key);
+		let wait = match &self.awaited {
+			Some(awaited) if awaited.keys.iter().any(unheard) => awaited.span.max(2 * self.delay),
+			_ => 2 * self.delay,
+		};
+		acquire.since.saturating_add(wait)
 	}
 
 	/// The next frame whose deadline has come, in [`Self::front`] order. With none due, fails
@@ -2423,6 +2526,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let Some((_, _, first, ..)) = track.queue.front() else {
 			return false;
 		};
+		// Nothing of it is due while the hold keeps its front back, so it reads ahead within its
+		// budget until the hold's span releases that front.
+		if self.front_held(stored, track) {
+			return acquiring + track.bytes >= self.max_bytes;
+		}
 		let now = kio::clock::now();
 		if self.delay.is_zero() || *first <= now || acquiring + track.bytes >= self.max_bytes {
 			return true;

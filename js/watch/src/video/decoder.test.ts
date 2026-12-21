@@ -202,14 +202,14 @@ function manualAt(ms: number) {
 		[Symbol.dispose]() {},
 	};
 }
-function sample(group: bigint, timestamp: number, keyframe = true): Read {
+function sample(group: bigint, timestamp: number, keyframe = true, bytes = 1): Read {
 	return {
 		kind: "frame",
 		group,
 		frame: {
 			arrival: now(),
 			timestamp: Duration.micros(timestamp),
-			payload: new Uint8Array([1]),
+			payload: new Uint8Array(bytes).fill(1),
 			keyframe,
 		},
 	};
@@ -931,6 +931,27 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		}
 	});
 
+	// A declared restart may reuse the last timeline's timestamps, so its media is measured on its own.
+	it(`${kind} measures a restarted timeline apart from the one it replaced`, async () => {
+		// 10 kB pictures every 500 ms, a group each second: 160 kb/s.
+		const picture = (group: bigint, ms: number, keyframe = true) => sample(group, ms * 1000, keyframe, 10_000);
+		const playback = await guardedPlayback(kind, [
+			picture(1n, 0),
+			picture(1n, 500, false),
+			marker(1n, 1_000_000),
+			picture(2n, 0),
+			picture(2n, 500, false),
+			picture(3n, 1000),
+		]);
+		const ceiling = playback.decoder.source.out.ceiling;
+		try {
+			await waitFor(ceiling, (value) => value !== undefined && value > 100_000);
+			expect(ceiling.peek()).toBe(Math.ceil(160_000 / 0.8));
+		} finally {
+			playback.close();
+		}
+	});
+
 	// A hole may resume below a picture still inside the codec, which would late-reject the keyframe.
 	it(`${kind} drops codec-queued pictures when a hole rewinds below them`, async () => {
 		const queued = 60_000_000;
@@ -1325,9 +1346,9 @@ for (const kind of ["legacy", "cmaf"] as const) {
 }
 
 // A legacy container frame: the media timestamp, then one payload byte.
-function legacyFrame(media: Duration): Moq.Group.Frame {
+function legacyFrame(media: Duration, bytes = 1): Moq.Group.Frame {
 	const timestamp = Moq.Varint.encode(media.asMicros());
-	const payload = new Uint8Array(timestamp.byteLength + 1);
+	const payload = new Uint8Array(timestamp.byteLength + bytes);
 	payload.set(timestamp, 0);
 	return { payload, timestamp: Moq.Time.Timestamp.fromMicros(media.asMicros()) };
 }
@@ -1835,6 +1856,151 @@ it("buffered video holds its poster until its own span reaches the floor", async
 		effect.close();
 		group.finish();
 		playback.close();
+		clock.installed.close();
+	}
+});
+
+// A rendition that declares no bitrate is priced at what its size typically costs until it plays,
+// then never below what its media was measured to need, so the viewer's ceiling rises to afford it.
+it("video tells its source the rate an unlabelled rendition's media needs", async () => {
+	const clock = manualAt(0);
+	const playback = await guardedPlayback("legacy", [], [], true);
+	const track = defined(playback.track);
+	const ceiling = playback.decoder.source.out.ceiling;
+	try {
+		// A 16x16 picture typically costs a few kb/s.
+		const sized = defined(ceiling.peek());
+		expect(sized).toBeLessThan(10_000);
+		// A 10 kB picture every 100 ms, each its own group: 800 kb/s.
+		for (let ms = 0; ms <= 1000; ms += 100) {
+			const group = hooks.createEmpty(track, BigInt(ms / 100));
+			group.writeFrame(legacyFrame(Duration.millis(ms), 10_000));
+			group.finish();
+			await clock.advance(100);
+		}
+		await waitFor(ceiling, (value) => value !== sized);
+		expect(ceiling.peek()).toBe(Math.ceil(800_000 / 0.8));
+	} finally {
+		playback.close();
+		clock.installed.close();
+	}
+});
+
+// Switching off a referenced rendition releases its broadcast consumer, closing that logical
+// handle while the publisher stays live; selection must keep the measured rate so it doesn't
+// immediately reprice at its size estimate and bounce back.
+it("switching away from a referenced rendition keeps its measured bitrate", async () => {
+	const clock = manualAt(0);
+	const prevDecoder = Object.getOwnPropertyDescriptor(globalThis, "VideoDecoder");
+	const prevChunk = Object.getOwnPropertyDescriptor(globalThis, "EncodedVideoChunk");
+	const pictures: Picture[] = [];
+	Object.defineProperty(globalThis, "VideoDecoder", {
+		configurable: true,
+		value: class {
+			static async isConfigSupported(config: VideoDecoderConfig) {
+				return { supported: true, config };
+			}
+			state = "unconfigured";
+			readonly callbacks: VideoDecoderInit;
+			constructor(callbacks: VideoDecoderInit) {
+				this.callbacks = callbacks;
+			}
+			configure() {
+				this.state = "configured";
+			}
+			decode(chunk: EncodedVideoChunk) {
+				void this.callbacks.output(new Picture(chunk.timestamp, pictures) as unknown as VideoFrame);
+			}
+			async flush() {}
+			reset() {
+				this.state = "unconfigured";
+			}
+			close() {
+				this.state = "closed";
+			}
+		},
+	});
+	Object.defineProperty(globalThis, "EncodedVideoChunk", {
+		configurable: true,
+		value: class {
+			timestamp: number;
+			type: EncodedVideoChunkType;
+			data: Uint8Array;
+			constructor(init: EncodedVideoChunkInit) {
+				this.timestamp = init.timestamp;
+				this.type = init.type;
+				this.data = new Uint8Array(init.data as Uint8Array);
+			}
+		},
+	});
+	const rawProducer = new Moq.Broadcast.Producer();
+	const ladderProducer = new Moq.Broadcast.Producer();
+	const rawTrack = defined(
+		rawProducer.createTrack("source", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
+	);
+	const rungTrack = defined(
+		ladderProducer.createTrack("720p", { timescale: Moq.Time.Timescale.MILLI, maxAge: Container.MAX_AGE }),
+	);
+	const ladderConsumer = ladderProducer.consume();
+	const rawClosed = new Signal<null | undefined>(undefined);
+	const catalog = new Signal<Catalog.Root>({
+		video: {
+			renditions: {
+				source: config({ codedWidth: 1920, codedHeight: 1080, broadcast: "../raw" }),
+				"720p": config({ codedWidth: 1280, codedHeight: 720, bitrate: 2_500_000 }),
+			},
+		},
+	});
+	const broadcast = new Signal<Broadcast | undefined>({
+		in: { name: new Signal(Moq.Path.from("room/ladder")) },
+		out: { catalog, active: new Signal<Moq.Broadcast.Consumer | undefined>(ladderConsumer) },
+		relativeBroadcast: (effect: Effect, rel?: Moq.Path.Relative) => {
+			if (!rel) return ladderConsumer;
+			const consumer = rawProducer.consume();
+			// Like a broadcast consumed from a session, releasing the last handle settles `closed`
+			// even while the remote publisher stays live.
+			Object.defineProperty(consumer, "closed", { get: () => rawClosed });
+			effect.cleanup(() => {
+				consumer.close();
+				rawClosed.set(null);
+			});
+			return consumer;
+		},
+		origin: new Signal(undefined),
+		snapshot: new Signal(undefined),
+	} as unknown as Broadcast);
+	const source = new Source({ broadcast, rate: 10_000_000 });
+	const sync = new Sync({ delay: "instant" });
+	const decoder = new Decoder({ source, sync });
+	try {
+		await waitFor(source.out.track, (value) => value === "source");
+		await waitFor(rawTrack.demand().wanted, Boolean);
+
+		// 187.5 kB every 100 ms, each its own group: 15 Mb/s, above the 10 Mb/s budget.
+		for (let ms = 0; ms <= 1000; ms += 100) {
+			const group = hooks.createEmpty(rawTrack, BigInt(ms / 100));
+			group.writeFrame(legacyFrame(Duration.millis(ms), 187_500));
+			group.finish();
+			await clock.advance(100);
+		}
+		await waitFor(source.out.track, (value) => value === "720p");
+		await waitFor(rungTrack.demand().wanted, Boolean);
+		// Releasing the referenced rendition closed its consumer handle, yet selection stays on 720p.
+		expect(rawClosed.peek()).toBeNull();
+		await yieldNow();
+		expect(source.out.track.peek()).toBe("720p");
+		expect(source.out.ceiling.peek()).toBe(Math.ceil(15_000_000 / 0.8));
+	} finally {
+		decoder.close();
+		sync.close();
+		source.close();
+		ladderConsumer.close();
+		rawProducer.close();
+		ladderProducer.close();
+		if (prevDecoder) Object.defineProperty(globalThis, "VideoDecoder", prevDecoder);
+		else delete (globalThis as Record<string, unknown>).VideoDecoder;
+		if (prevChunk) Object.defineProperty(globalThis, "EncodedVideoChunk", prevChunk);
+		else delete (globalThis as Record<string, unknown>).EncodedVideoChunk;
 		clock.installed.close();
 	}
 });

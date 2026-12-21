@@ -1085,8 +1085,8 @@ impl Outranked {
 type AudioCandidate = (String, hang::catalog::AudioConfig, Track);
 
 /// Whether two picks try the same renditions in the same order. A rendition is its name and
-/// track, which always carry the same content, so a newer snapshot that only updates its hints,
-/// such as a measured bitrate or jitter, keeps the opening rather than starting it over.
+/// track, which always carry the same content, so a newer snapshot that only updates metadata
+/// (such as a label or display size) keeps the opening rather than starting it over.
 fn same_renditions<C>(left: &[(String, C, Track)], right: &[(String, C, Track)]) -> bool {
 	left.len() == right.len()
 		&& left

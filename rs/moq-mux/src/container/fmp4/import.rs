@@ -103,22 +103,11 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	deferred: Deferred,
 }
 
-/// The catalog entry for one passthrough track, whichever section it lives in.
-///
-/// Both arms own the private catalog entry, so publishing what the estimator measured and retiring
-/// the entry on drop is the same code either way.
+/// The catalog entry for one passthrough track, whichever section it lives in, retired on drop.
+#[expect(dead_code, reason = "held only to retire the entry on drop")]
 enum Rendition<E: crate::catalog::hang::CatalogExt> {
 	Video(crate::catalog::VideoTrack<E>),
 	Audio(crate::catalog::AudioTrack<E>),
-}
-
-impl<E: crate::catalog::hang::CatalogExt> Rendition<E> {
-	fn estimate(&mut self, reading: crate::catalog::Reading) -> crate::Result<()> {
-		match self {
-			Self::Video(rendition) => rendition.estimate(reading),
-			Self::Audio(rendition) => rendition.estimate(reading),
-		}
-	}
 }
 
 struct Fmp4Track<E: crate::catalog::hang::CatalogExt> {
@@ -173,8 +162,8 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 
 /// A track republishing its source fragments whole, writing groups by hand.
 struct Passthrough<E: crate::catalog::hang::CatalogExt> {
-	/// The catalog entry, which owns the published bitrate and jitter and removes itself on drop.
-	rendition: Rendition<E>,
+	/// The catalog entry, which removes itself on drop.
+	_rendition: Rendition<E>,
 
 	track: moq_net::track::Producer,
 	group: Group,
@@ -184,8 +173,8 @@ struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	// `container::Producer`), so it reports what its estimator measured itself.
 	member: Option<crate::catalog::interval::Member>,
 
-	// Measures the track's catalog jitter and bitrate from the fragments; the descriptor's own
-	// bitrate, when it declares one, still wins over what this measures.
+	// Measures the track's bitrate, for its bandwidth claim, and its join interval from the
+	// fragments.
 	estimator: Estimator,
 
 	/// Peak-hold claim on the connection allocator. Passthrough writes groups by
@@ -236,18 +225,18 @@ struct Plan {
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
-	fn publish_estimate(&mut self) -> crate::Result<()> {
-		let reading = self.estimator.reading();
-		self.claim.update(&self.track.demand(), reading.estimate.bitrate);
+	/// Claim the measured bitrate and report the longest group into the join interval.
+	fn report(&mut self) {
+		self.claim
+			.update(&self.track.demand(), self.estimator.estimate().bitrate);
 		if let Some(member) = self.member.as_mut() {
-			member.report(reading.interval);
+			member.report(self.estimator.interval());
 		}
-		self.rendition.estimate(reading)
 	}
 
 	/// Stop appending to this group and wait to see where its successor starts.
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
-		self.cut_estimate(end)?;
+		self.cut_estimate(end);
 		self.plan.open = false;
 		self.seal();
 		Ok(())
@@ -263,7 +252,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 
 	/// A rejoin can leave a partial group, so only an earlier cut can attest it was whole.
 	fn rejoin(&mut self) -> crate::Result<()> {
-		self.cut_estimate(None)?;
+		self.cut_estimate(None);
 		self.plan.open = false;
 		self.group = match std::mem::take(&mut self.group) {
 			Group::Open { group, .. } => {
@@ -275,9 +264,9 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		Ok(())
 	}
 
-	fn cut_estimate(&mut self, end: Option<Timestamp>) -> crate::Result<()> {
+	fn cut_estimate(&mut self, end: Option<Timestamp>) {
 		self.estimator.cut(end);
-		self.publish_estimate()
+		self.report();
 	}
 
 	fn abort_writing(&mut self) {
@@ -294,7 +283,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	fn finish(&mut self) -> crate::Result<()> {
 		self.abort_writing();
 		let result: crate::Result<()> = (|| {
-			self.cut_estimate(None)?;
+			self.cut_estimate(None);
 			match std::mem::take(&mut self.group) {
 				Group::Open { group, end } | Group::Closed { group, end } => {
 					finish_group(group, end, None)?;
@@ -822,8 +811,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Join the broadcast's join interval, measured: an fMP4 declares no GOP.
 		let member = Some(self.catalog.join(None));
 
-		// Whatever the descriptor declared (a bitrate) is authoritative; the rest is filled by
-		// `estimate` as fragments arrive.
+		// Only what the descriptor declares (a bitrate) reaches the catalog.
 		let rendition = match kind {
 			Kind::Video => {
 				let config = self.init_video(trak, moov)?;
@@ -841,7 +829,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 		Ok(Passthrough {
 			sent: self.catalog.counters(track.name()),
-			rendition,
+			_rendition: rendition,
 			track,
 			group: Group::Empty,
 			plan: Plan::default(),
@@ -1249,10 +1237,6 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							if complete {
 								media!(output, producer => {
 									producer.commit(pending.writer.take().expect("opened writer"))?;
-									if last {
-										let span = pending.run.end.checked_sub(pending.run.earliest)?;
-										producer.burst(span.try_into()?)?;
-									}
 								}, _ => unreachable!());
 							}
 						}
@@ -1783,7 +1767,6 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		let run = &pending.run;
 		let timestamp = pending.placement.offset.apply(run.earliest)?;
 		let end = pending.placement.offset.apply(run.end)?;
-		let burst = end.checked_sub(timestamp)?.try_into()?;
 
 		let Group::Writing { frame, end: exact } = std::mem::take(&mut self.group) else {
 			unreachable!("opened fragment");
@@ -1799,9 +1782,8 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		self.estimator.write(timestamp, pending.size);
 		let bytes = run.samples.iter().map(|sample| sample.range.len()).sum();
 		self.sent.add(run.samples.len() as u64, bytes, keyframes);
-		self.estimator.burst(burst);
 		self.estimator.reach(end);
-		self.publish_estimate()?;
+		self.report();
 		Ok(())
 	}
 }

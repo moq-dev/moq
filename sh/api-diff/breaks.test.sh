@@ -114,6 +114,66 @@ new='export const AudioConfigSchema: ZodMiniObject<{
 }>;'
 check additions js "an optional zod field added to a schema"
 
+old='export const Video: {
+	ranked: (renditions: Record<string, VideoConfig>) => [string, VideoConfig][];
+};'
+new='export const Video: {
+	expectedBitrate: (config: VideoConfig) => number | undefined;
+	ranked: (renditions: Record<string, VideoConfig>) => [string, VideoConfig][];
+};'
+check additions js "a function property added to an exported const object"
+
+new='export const Video: {
+	expectedBitrate: (config: VideoConfig) => number | undefined;
+};'
+check break js "a property removed from an exported const object"
+
+old='export const Subscription: {
+	default(): Track.Subscription;
+};'
+new='export const Subscription: {
+	default(): Track.Subscription;
+	from(id: number): Track.Subscription;
+};'
+check additions js "a method added to an exported const object"
+
+old='export const MissedTickBehavior: {
+	readonly Burst: "burst";
+	readonly Delay: "delay";
+	readonly Skip: "skip";
+};
+export type MissedTickBehavior = typeof MissedTickBehavior[keyof typeof MissedTickBehavior];'
+new='export const MissedTickBehavior: {
+	readonly Burst: "burst";
+	readonly Delay: "delay";
+	readonly Pause: "pause";
+	readonly Skip: "skip";
+};
+export type MissedTickBehavior = typeof MissedTickBehavior[keyof typeof MissedTickBehavior];'
+check break js "a literal property added to an exported const enum object"
+
+old='export namespace Paths {
+	export const KIND: {
+		readonly camera: "camera";
+		readonly screen: "screen";
+	};
+	export type Kind = typeof Paths.KIND[keyof typeof Paths.KIND];
+}'
+new='export namespace Paths {
+	export const KIND: {
+		readonly audio: "audio";
+		readonly camera: "camera";
+		readonly screen: "screen";
+	};
+	export type Kind = typeof Paths.KIND[keyof typeof Paths.KIND];
+}'
+check break js "a literal property added to a namespaced const enum object"
+
+old='export const AudioConfigSchema: ZodMiniObject<{
+	label: ZodMiniOptional<ZodMiniString<string>>;
+	sampleRate: ZodMiniNumber<number>;
+}>;'
+
 new='export const AudioConfigSchema: ZodMiniObject<{
 	label: ZodMiniOptional<ZodMiniString<string>>;
 	lang: ZodMiniString<string>;

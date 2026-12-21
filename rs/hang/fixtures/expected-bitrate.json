@@ -1,0 +1,136 @@
+[
+	{
+		"name": "a declared bitrate stands",
+		"config": {
+			"codec": "avc1.64001f",
+			"codedWidth": 1920,
+			"codedHeight": 1080,
+			"bitrate": 3000000,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 3000000
+	},
+	{
+		"name": "720p H.264 at an undeclared rate counts 30 fps",
+		"config": {
+			"codec": "avc1.64001f",
+			"codedWidth": 1280,
+			"codedHeight": 720,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 3978544
+	},
+	{
+		"name": "1080p H.264 at 30 fps",
+		"config": {
+			"codec": "avc1.640028",
+			"codedWidth": 1920,
+			"codedHeight": 1080,
+			"framerate": 30,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 5965742
+	},
+	{
+		"name": "1080p H.264 at 60 fps costs half again",
+		"config": {
+			"codec": "avc1.640028",
+			"codedWidth": 1920,
+			"codedHeight": 1080,
+			"framerate": 60,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 8948614
+	},
+	{
+		"name": "a zero frame rate counts 30 fps",
+		"config": {
+			"codec": "avc1.64001f",
+			"codedWidth": 1280,
+			"codedHeight": 720,
+			"framerate": 0,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 3978544
+	},
+	{
+		"name": "1080p H.265",
+		"config": {
+			"codec": "hvc1.1.6.L120.B0",
+			"codedWidth": 1920,
+			"codedHeight": 1080,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 4176020
+	},
+	{
+		"name": "1080p VP9",
+		"config": {
+			"codec": "vp09.00.40.08",
+			"codedWidth": 1920,
+			"codedHeight": 1080,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 4772594
+	},
+	{
+		"name": "1080p AV1",
+		"config": {
+			"codec": "av01.0.08M.08",
+			"codedWidth": 1920,
+			"codedHeight": 1080,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 3579445
+	},
+	{
+		"name": "360p VP8",
+		"config": {
+			"codec": "vp8",
+			"codedWidth": 640,
+			"codedHeight": 360,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 1563698
+	},
+	{
+		"name": "an unknown codec counts as H.264",
+		"config": {
+			"codec": "x-custom",
+			"codedWidth": 640,
+			"codedHeight": 360,
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": 1421543
+	},
+	{
+		"name": "no coded size estimates nothing",
+		"config": {
+			"codec": "avc1.64001f",
+			"container": {
+				"kind": "legacy"
+			}
+		},
+		"bitrate": null
+	}
+]

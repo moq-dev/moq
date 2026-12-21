@@ -21,8 +21,16 @@ export * as Opus from "./opus.ts";
 export const Audio = { ranked: audio.ranked };
 /** The catalog audio section. */
 export type Audio = z.infer<typeof audio.AudioSchema>;
-/** Video quality ordering, and the orientation a rendition is shown in. */
-export const Video = { ranked: video.ranked, orientation: video.orientation };
+/**
+ * Video quality ordering, the orientation a rendition is shown in, and the bitrate a rendition
+ * declares or typically costs for its size.
+ */
+export const Video = {
+	ranked: video.ranked,
+	orientation: video.orientation,
+	expectedBitrate: video.expectedBitrate,
+	typicalBitrate: video.typicalBitrate,
+};
 /** The catalog video section. */
 export type Video = z.infer<typeof video.VideoSchema>;
 /** Which way a picture or viewport is longer. */

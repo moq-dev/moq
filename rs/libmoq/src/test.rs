@@ -10589,8 +10589,8 @@ fn write_opus(media: u32, start_us: u64, count: u64, size: usize) {
 	}
 }
 
-/// A supplied audio bitrate is published as given and never estimated: writes that measure a
-/// different one leave the rendition unchanged, while an unhinted track still measures its own.
+/// A supplied audio bitrate is published as given and never estimated: writes at a different rate
+/// leave the rendition unchanged, and an unhinted track advertises none.
 #[test]
 fn audio_hint_is_authoritative() {
 	let origin = id(moq_origin_create());
@@ -10636,40 +10636,12 @@ fn audio_hint_is_authoritative() {
 	);
 	assert_eq!(
 		audio_rendition(broadcast, &before[0]).bitrate,
-		Some(400_000),
-		"an unhinted track still measures its bitrate"
+		None,
+		"writes never republish a measured bitrate"
 	);
 
 	assert_eq!(moq_publish_media_finish(hinted), 0);
 	assert_eq!(moq_publish_media_finish(free), 0);
-	assert_eq!(moq_publish_close(broadcast), 0);
-	assert_eq!(moq_origin_close(origin), 0);
-}
-
-/// A zeroed audio hint behaves as before: the bitrate is measured.
-#[test]
-fn zeroed_audio_hint_measures() {
-	let origin = id(moq_origin_create());
-	let broadcast = publish_broadcast(origin, b"audio-hint-zeroed");
-	let media = id(publish_audio(
-		broadcast,
-		moq_audio_format::MOQ_AUDIO_FORMAT_OPUS,
-		&opus_head(),
-		None,
-	));
-	let name = published_catalog(broadcast)
-		.audio
-		.renditions
-		.keys()
-		.next()
-		.unwrap()
-		.clone();
-	assert_eq!(audio_rendition(broadcast, &name).bitrate, None);
-
-	write_opus(media, 0, 75, 1000);
-	assert_eq!(audio_rendition(broadcast, &name).bitrate, Some(400_000));
-
-	assert_eq!(moq_publish_media_finish(media), 0);
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }

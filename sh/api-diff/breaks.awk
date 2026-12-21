@@ -7,7 +7,9 @@
 # added line inside a declaration the baseline has is judged by that declaration;
 # a whole new declaration only adds. Inside an existing declaration, an optional
 # TypeScript property or method (`name?: T`, `name?(): T`) adds, since no caller must pass it. For JS, so
-# does a new declaration in a namespace, a new member of a class other than an
+# does a new declaration in a namespace, a new function-valued property or method on an exported `const`
+# object literal (`export const X: { ... }`, leaving literal-valued enum objects like `MissedTickBehavior`
+# guarded against union widening), a new member of a class other than an
 # abstract one, which every subclass must implement, and a zod `ZodOptional` field
 # in a zod object. A new overload of a JS function the baseline declares in the
 # same namespace breaks, since `Parameters` and `ReturnType` read the last one. For
@@ -125,6 +127,8 @@ function adds(owner, member) {
         member !~ /\([[:space:]]*\*|[[:space:]](eq|ne|hash|cmp|to_string|to_debug_string)\(/
     if (lang != "js") return 0
     if (owner ~ /(^|[[:space:]])namespace[[:space:]]/) return 1
+    if (owner ~ /^[[:space:]]*(export[[:space:]]+)?(declare[[:space:]]+)?const[[:space:]]+[A-Za-z_$][A-Za-z0-9_$]*:[[:space:]]*\{$/)
+        return member ~ /^[[:space:]]*(readonly[[:space:]]+)?[A-Za-z_$][A-Za-z0-9_$]*([[:space:]]*(<[^>]*>)?\(.*\)[[:space:]]*:|[[:space:]]*:[[:space:]]*(<[^>]*>)?\((.*=>|[A-Za-z_$][A-Za-z0-9_$]*\??:[[:space:]]*\{$))/
     if (owner ~ /(^|[[:space:]])class([[:space:]]|$)/) return member !~ /(^|[[:space:]])abstract[[:space:]]/
     if (owner ~ /Zod(Mini)?Object<\{$/) return member ~ /^[[:space:]]*[A-Za-z_$][A-Za-z0-9_$]*:[[:space:]]*Zod(Mini)?Optional</
     return 0

@@ -193,8 +193,9 @@ pub struct moq_audio_init {
 /// Optional catalog fields for [moq_audio_init::hint].
 ///
 /// Zero the struct and set only the `has_*` flags you want. A supplied field is
-/// published as given and is never re-estimated. An absent one is measured from
-/// the frames, as without a hint. A flag set with a 0 value is an invalid config.
+/// published as given. An absent bitrate is left out of the catalog, and an
+/// absent join is measured from the frames. A flag set with a 0 value is an
+/// invalid config.
 ///
 /// New optional fields are appended so existing initializers keep their meaning.
 #[repr(C)]
@@ -287,8 +288,8 @@ pub struct moq_video_init {
 ///
 /// Zero the struct and set only the `has_*` flags you want. Hints fill gaps the
 /// bitstream leaves (especially bitrate); a value the stream detects later wins
-/// for dimensions. The MSF catalog declares a bitrate or frame rate only when
-/// it is hinted here.
+/// for dimensions. The catalog declares a bitrate only when it is hinted here,
+/// since nothing measures one.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct moq_video_hint {

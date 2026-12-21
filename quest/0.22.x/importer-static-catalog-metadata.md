@@ -8,7 +8,7 @@
 
 Decided 2026-12-17 (maintainer, `/quest-import` of [moq-dev/moq#12341](https://github.com/moq-dev/moq/issues/12341)): ✅ declare static container/bitstream `jitter`, `framerate`, and `bitrate` on initial catalog publish by default (zero startup delay), PLUS an opt-in wait-for-estimate mode that buffers initial catalog publish until `Estimator`'s 1 s window settles with flush-on-close/timeout (rejected: static-only without opt-in wait, always-blocking 1 s on unhinted streams, `framerate`/`bitrate`-only, Close).
 
-Follows [static-hang-catalog-interval](/quest/0.22.x/static-hang-catalog-interval.md) (open PR #12313), which stops continuous runtime catalog republishes. Once live republishes are gone, importer-fed jitter bursts (`rs/moq-mux/src/container/ts/import.rs`, `rs/moq-mux/src/container/fmp4/import.rs`, reorder `PTS - DTS`) no longer reach the catalog, and `moq-transcode` renames unhinted source rungs ~1 s after the first viewer arrives if `framerate`/`bitrate` are missing on initial publish.
+Follows [moq-dev/moq#12313](https://github.com/moq-dev/moq/pull/12313) (static Hang catalogs and eager hinted `sync.interval`), which stops continuous runtime catalog republishes. Once live republishes are gone, importer-fed jitter bursts (`rs/moq-mux/src/container/ts/import.rs`, `rs/moq-mux/src/container/fmp4/import.rs`, reorder `PTS - DTS`) no longer reach the catalog, and `moq-transcode` renames unhinted source rungs ~1 s after the first viewer arrives if `framerate`/`bitrate` are missing on initial publish.
 
 Implementation guidance:
 - **Static container/bitstream extraction (default, zero startup delay)**:
@@ -30,4 +30,4 @@ Public API: additive opt-in wait-for-estimate configuration in `moq-mux`. Wire: 
 
 ## Related
 
-- [Static Hang catalogs and eager hinted sync.interval](/quest/0.22.x/static-hang-catalog-interval.md) - removes live estimate republishes that this builds on (open PR #12313, non-blocking)
+- [moq-dev/moq#12313](https://github.com/moq-dev/moq/pull/12313) - static Hang catalogs; removes live estimate republishes that this builds on

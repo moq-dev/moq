@@ -3,7 +3,7 @@ use moq_net::track;
 
 /// A passthrough track's standing claim on an [`Allocator`].
 ///
-/// The ceiling is the peak-hold catalog bitrate: taken on the first estimate,
+/// The ceiling is the track's locally measured peak bitrate: taken on the first estimate,
 /// raised when a later window exceeds it, never walked back. Nobody chose this
 /// track's bitrate, so a grant is nothing it can act on.
 pub(crate) struct Claim {
