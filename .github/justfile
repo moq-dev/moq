@@ -135,7 +135,7 @@ nightly group:
 benchmark-report *args:
     python3 sh/gh/bench-report.py "$@"
 
-# Select shared native artifacts or check an upstream FFI publisher.
+# Select and stage shared native artifacts for the FFI publishers.
 [positional-arguments]
 ffi *args:
     python3 sh/gh/ffi.py "$@"

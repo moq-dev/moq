@@ -49,6 +49,19 @@ jobs:
       reuse-native: true
     secrets: inherit
 
+  go-wrapper:
+    name: Release Go wrapper
+    needs: [go]
+    # Explicit status check avoids implicit success(), which would skip this job
+    # if an unrelated native target failed even though `go` published cleanly.
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.go.result == 'success' }}
+    uses: ./.github/workflows/release-go.yml
+    permissions:
+      contents: read
+    with:
+      ffi-published: true
+    secrets: inherit
+
   # Publishes to maven.moq.dev from the tag's push run only, never from a
   # Nightly that calls this coordinator, whatever ref that Nightly runs on.
   kotlin:
@@ -78,6 +91,19 @@ jobs:
       reuse-native: true
     permissions:
       contents: write
+    secrets: inherit
+
+  swift-wrapper:
+    name: Release Swift wrapper
+    needs: [swift]
+    # Explicit status check avoids implicit success(), which would skip this job
+    # if an unrelated native target failed even though `swift` published cleanly.
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.swift.result == 'success' }}
+    uses: ./.github/workflows/release-swift-lib.yml
+    permissions:
+      contents: read
+    with:
+      ffi-published: true
     secrets: inherit
 
   cpp-native:

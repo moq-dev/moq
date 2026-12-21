@@ -17,16 +17,14 @@ builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
 - A target failure must not suppress a package that does not consume it. The
   build and binding matrices do not fail fast; packaging refuses missing
   artifacts.
-- Wrapper workflows (`release-go.yml`, `release-swift-lib.yml`) accept only the
-  trusted owner/push/tag inputs. Their preflight asks the
-  [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
-  whether the coordinator's own language publisher succeeded, so another
-  language's failure does not block them.
-- A publisher counts only if it ran in the triggering attempt. A partial rerun
-  copies earlier successes with their original start time, so rerunning one
-  language on an old tag cannot re-cut another's wrapper from old sources
-  ([#5573](https://github.com/moq-dev/moq/pull/5573)).
-- Missing publisher names or an API error fail loudly. No publication is polled.
+- Wrapper workflows (`release-go.yml`, `release-swift-lib.yml`) are called by
+  `release-shared-ffi.yml` only after their corresponding Go or Swift FFI
+  publisher succeeds on a `moq-ffi-v*` tag push (using an explicit `!cancelled()`
+  status check so an unrelated native target failure never skips them). Those
+  calls retain the `moq-ffi-v*` tag ref and pass `ffi-published`; Nightly skips
+  them inside `release-shared-ffi.yml` and calls `release-swift-lib.yml`
+  directly without `ffi-published` for its Swift wrapper dry-run. No
+  publication is polled.
 
 `sh/size/release.py` reads the shared staticlibs under the existing Go size
 history keys and excludes the Android/iOS ones already counted inside their

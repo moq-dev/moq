@@ -178,11 +178,8 @@ jobs:
   release-swift-lib:
     name: Release Swift Lib
     uses: ./.github/workflows/release-swift-lib.yml
-    # Its publisher check reads upstream run jobs; a called workflow can't
-    # exceed the permissions granted here.
     permissions:
       contents: read
-      actions: read
 
   release-shared-ffi:
     name: Release FFI
