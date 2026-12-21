@@ -6,8 +6,9 @@ on Linux. This standalone package builds the production sources with the unsafe 
 Only the verifier resolves `vstd`. The attribute syntax and erased proof macros follow
 [kio's log](../../kio/verify/README.md).
 
-[Model time](../src/model/time.rs) and [lite groups](../src/lite/group.rs) prove timestamp
-rescaling, bounds and delta arithmetic.
+[Model time](../src/model/time.rs), [cache accounting](../src/model/cache.rs), and
+[lite groups](../src/lite/group.rs) prove timestamp rescaling, bounds, accounting,
+and delta arithmetic.
 
 ## Frame storage
 
@@ -38,6 +39,24 @@ rescaling, bounds and delta arithmetic.
 - `FrameContent::slice` checks the chain index, sealed lengths, open tail and segment
   base against a previous observation and the locked state. `share` checks both a
   retained owner's length and the initialized range of a fresh owner.
+
+## Cache accounting
+
+[`cache.rs`](../src/model/cache.rs) and
+[`cache/accounting.rs`](../src/model/cache/accounting.rs) prove the pure arithmetic
+used by the shared byte pool. The contracts cover wrapping counter deltas, checked
+access means, debt accrual against a sampled target, reclaimable-byte saturation,
+carried debt, and the access-moment frontier. Ghost lemmas model owner replacement
+and signed atomic publication modulo the counter width. Production-backed `klaw`
+histories exercise the corresponding charge, pin, floor, live-edge, expiry, and
+spare-encoder paths.
+
+The boundary is deliberate. Verus checks only the arithmetic functions. The capacity
+target, byte classification, Rust atomics, lock ordering, sequential call histories,
+and ownership plumbing are covered by `klaw` and the safe Rust implementation. Concurrent
+footprint races remain outside this model. Relaxed snapshots
+of access moments remain intentionally approximate, so eviction uses them only as
+a frontier.
 
 ## Trust boundaries
 

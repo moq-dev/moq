@@ -76,6 +76,9 @@ macro_rules! proof {
 	($($proof:tt)*) => {};
 }
 
+mod accounting;
+pub(super) use accounting::{carry, counter_delta, remaining};
+
 use super::origin::Link;
 use super::track::{self, Position, TrackState};
 use super::{expiry, flate, group};
@@ -117,6 +120,7 @@ const SPARE_ENCODERS: usize = 8;
 /// ticks (6.3e9) times a 64 GiB target's worst case of ~70M groups is ~1.8e18 after
 /// that encoding, a tenth of `u64::MAX`. A byte-weighted mean would overflow u64
 /// even at whole-second ticks, which is why the mean is count-weighted.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 const TICK_MS: u64 = 100;
 
 /// The arithmetic behind eviction debt, kept separate from atomics for verification.
@@ -149,6 +153,20 @@ fn debt_product(written: u64, used: u64, target: u64) -> u128 {
 fn accrue_amount(written: u64, used: u64, target: u64) -> u64 {
 	let debt = debt_product(written, used, target);
 	if debt > u64::MAX as u128 { u64::MAX } else { debt as u64 }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+	ensures
+		r.is_none() == (used <= target),
+		used > target ==> r.unwrap() as int == vstd::math::min(u64::MAX as int,
+			written * used / (if target == 0 { 1int } else { target as int })),
+))]
+fn accrue(written: u64, used: u64, target: u64) -> Option<u64> {
+	if used <= target {
+		return None;
+	}
+	Some(accrue_amount(written, used, target.max(1)))
 }
 
 /// Default idle window for standalone origins and relays.
@@ -236,6 +254,19 @@ pub struct Pool {
 	// Every track and handoff registry reaches back into group state, so the cell
 	// proves `Send` once here instead of inside every origin and broadcast handle.
 	inner: Arc<SendCell<Inner>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct RawCounters {
+	pub used: u64,
+	pub pinned: i64,
+	pub pins: i64,
+	pub floating: i64,
+	pub fill_held: i64,
+	pub recorded: u64,
+	pub access_sum: u64,
+	pub access_count: u64,
 }
 
 impl Default for Pool {
@@ -393,6 +424,20 @@ impl Pool {
 		self.inner.used.load(Ordering::Relaxed)
 	}
 
+	#[cfg(test)]
+	pub(super) fn raw_counters(&self) -> RawCounters {
+		RawCounters {
+			used: self.inner.used.load(Ordering::Relaxed),
+			pinned: self.inner.pinned.load(Ordering::Relaxed),
+			pins: self.inner.pins.load(Ordering::Relaxed),
+			floating: self.inner.floating.load(Ordering::Relaxed),
+			fill_held: self.inner.fill_held.load(Ordering::Relaxed),
+			recorded: self.inner.recorded.load(Ordering::Relaxed),
+			access_sum: self.inner.access_sum.load(Ordering::Relaxed),
+			access_count: self.inner.access_count.load(Ordering::Relaxed),
+		}
+	}
+
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
 	/// track's fixed edge costs, finished non-reflyable edges, unread reflyable windows,
 	/// spare encoders, floors while they are protected, and
@@ -444,10 +489,7 @@ impl Pool {
 	}
 
 	fn bump(counter: &AtomicI64, n: u64, add: bool) {
-		match add {
-			true => counter.fetch_add(n.cast_signed(), Ordering::Relaxed),
-			false => counter.fetch_sub(n.cast_signed(), Ordering::Relaxed),
-		};
+		counter.fetch_add(counter_delta(n, add).cast_signed(), Ordering::Relaxed);
 	}
 
 	/// Whether the floors of sessions with no live-edge budget fit the capacity beside what
@@ -505,7 +547,7 @@ impl Pool {
 
 	/// What eviction could ever free: everything it does not spare.
 	pub(super) fn reclaimable(&self) -> u64 {
-		self.used().saturating_sub(self.spared())
+		remaining(self.used(), self.spared())
 	}
 
 	/// How far readers' records and tails, beside what eviction spares, are past the target:
@@ -513,7 +555,7 @@ impl Pool {
 	/// fresh, which their tracks pay by evicting as they age, never by ending a reader.
 	fn records_over(&self) -> u64 {
 		let recorded = self.inner.recorded.load(Ordering::Relaxed);
-		self.spared().saturating_add(recorded).saturating_sub(self.target())
+		remaining(self.spared().saturating_add(recorded), self.target())
 	}
 
 	/// What readers' records and tails bill in all.
@@ -918,30 +960,28 @@ impl Pool {
 	/// under concurrent updates; eviction only needs a rough frontier.
 	pub(super) fn average(&self) -> Option<u64> {
 		let count = self.inner.access_count.load(Ordering::Relaxed);
-		if count == 0 {
-			return None;
+		accounting::mean(self.inner.access_sum.load(Ordering::Relaxed), count)
+	}
+
+	/// Change one evictable group's contribution. A refresh only updates the sum.
+	fn access_delta(&self, old: Option<u64>, new: Option<u64>) {
+		let (sum, count) = accounting::sample(old, new);
+		self.inner.access_sum.fetch_add(sum, Ordering::Relaxed);
+		if count != 0 {
+			self.inner.access_count.fetch_add(count, Ordering::Relaxed);
 		}
-		Some(self.inner.access_sum.load(Ordering::Relaxed) / count)
 	}
 
-	/// A group with last-access tick `ts` joined the evictable population.
-	pub(super) fn access_insert(&self, ts: u64) {
-		self.inner.access_sum.fetch_add(ts, Ordering::Relaxed);
-		self.inner.access_count.fetch_add(1, Ordering::Relaxed);
+	pub(super) fn access_insert(&self, new: u64) {
+		self.access_delta(None, Some(new));
 	}
 
-	/// A group with last-access tick `ts` left the evictable population.
-	pub(super) fn access_remove(&self, ts: u64) {
-		self.inner.access_sum.fetch_sub(ts, Ordering::Relaxed);
-		self.inner.access_count.fetch_sub(1, Ordering::Relaxed);
+	pub(super) fn access_remove(&self, old: u64) {
+		self.access_delta(Some(old), None);
 	}
 
-	/// An evictable group's last-access tick moved from `old` to `new` (a FETCH hit).
-	pub(super) fn access_refresh(&self, old: u64, new: u64) {
-		// A single wrapping add keeps the sum exact even under racing refreshes.
-		self.inner
-			.access_sum
-			.fetch_add(new.wrapping_sub(old), Ordering::Relaxed);
+	fn access_refresh(&self, old: u64, new: u64) {
+		self.access_delta(Some(old), Some(new));
 	}
 
 	/// The eviction debt a track takes on by writing `written` bytes, or `None` while
@@ -953,12 +993,7 @@ impl Pool {
 	/// it when their oldest content is staler than [`Self::average`]. Saturates: a
 	/// tiny capacity must not wrap a huge debt into a small one.
 	pub(super) fn accrue(&self, written: u64) -> Option<u64> {
-		let used = self.used();
-		let target = self.target();
-		if used <= target {
-			return None;
-		}
-		Some(accrue_amount(written, used, target.max(1)))
+		accrue(written, self.used(), self.target())
 	}
 }
 
@@ -1201,15 +1236,22 @@ impl Edges {
 			.map_or(0, |inner| inner.used.load(Ordering::Relaxed).max(0).unsigned_abs())
 	}
 
+	#[cfg(test)]
+	pub(super) fn raw_used(&self) -> i64 {
+		self.budget
+			.as_ref()
+			.map_or(0, |inner| inner.used.load(Ordering::Relaxed))
+	}
+
 	fn add(&self, n: u64) {
 		if let Some(inner) = &self.budget {
-			inner.used.fetch_add(n.cast_signed(), Ordering::Relaxed);
+			Pool::bump(&inner.used, n, true);
 		}
 	}
 
 	fn sub(&self, n: u64) {
 		if let Some(inner) = &self.budget {
-			inner.used.fetch_sub(n.cast_signed(), Ordering::Relaxed);
+			Pool::bump(&inner.used, n, false);
 		}
 	}
 

@@ -5,6 +5,7 @@ use crate::test_tracing::count_drop_warnings;
 use std::time::Duration;
 
 mod kept;
+mod pool_model;
 #[cfg(feature = "async")]
 mod ranked;
 
