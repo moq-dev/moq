@@ -46,15 +46,17 @@ mod encoded;
 mod encoder;
 mod producer;
 mod publisher;
+mod rendition;
 mod sink;
 
 pub use backend::NAMES;
 #[cfg(feature = "capture")]
-pub use capture::{Capture, Driver, Publication, Rendition, State, Status, publish_capture};
+pub use capture::{Capture, Driver, Publication, State, Status, publish_capture};
 pub use encoded::Encoded;
 pub use encoder::{Applied, Backend, Codec, Config, Encoder, FrameDrops, Preset, Qp};
 pub use producer::{Opened, Options, Producer, Rung};
 pub use publisher::{Finished, Publisher};
+pub use rendition::Rendition;
 pub use sink::Sink;
 
 #[cfg(test)]

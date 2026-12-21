@@ -45,6 +45,13 @@ pub struct Options {
 	/// the track priority one below the lower rendition's, so the allocator fills that one first.
 	/// Needs a [`bandwidth`](Self::bandwidth) to follow, and a ceiling above the lower one's.
 	pub lower: Option<Rung>,
+	/// Encode frames written while nobody watches, so a late viewer or fetch finds the recent
+	/// past in the track's cache, as an always-on capture does.
+	///
+	/// Off by default: an unwatched rendition with no [`lower`](Self::lower) one drops what is
+	/// written and closes its encoder until the next viewer. A simulcast rung ignores this: it
+	/// encodes what is written to it, watched or not, while its grant funds it.
+	pub retain: bool,
 }
 
 impl Options {
@@ -55,6 +62,7 @@ impl Options {
 			config,
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			lower: None,
+			retain: false,
 		}
 	}
 }
@@ -148,6 +156,8 @@ pub struct Producer {
 	/// Whether the grant is being followed with nothing written, so a resume re-enables the rung
 	/// without opening an encoder nobody would feed.
 	unwritten: bool,
+	/// [`Options::retain`].
+	retain: bool,
 }
 
 /// An encoder opened for a track not yet published: the slow, fallible half of
@@ -166,6 +176,7 @@ pub struct Opened {
 	sink: Sink,
 	bandwidth: moq_net::bandwidth::Allocator,
 	lower: Option<Rung>,
+	retain: bool,
 }
 
 impl Opened {
@@ -177,6 +188,7 @@ impl Opened {
 			config,
 			bandwidth,
 			lower,
+			retain,
 		} = options;
 		let ceiling = config.resolved_bitrate();
 		if let Some(below) = lower.as_ref().and_then(|lower| lower.ceiling(&kio::Waiter::noop()))
@@ -200,6 +212,7 @@ impl Opened {
 			sink,
 			bandwidth,
 			lower,
+			retain,
 		})
 	}
 
@@ -259,6 +272,7 @@ impl Opened {
 		let track = create(catalog.track_info(priority))?;
 		let mut producer =
 			Producer::with_track(track, &catalog, self.config, self.rendition, self.bandwidth, self.lower)?;
+		producer.retain = self.retain;
 		producer.encoding = Encoding::Open(self.sink);
 		Ok(producer)
 	}
@@ -350,6 +364,7 @@ impl Producer {
 			ceiling_only: false,
 			resume_retry: None,
 			unwritten: false,
+			retain: false,
 		})
 	}
 
@@ -358,6 +373,15 @@ impl Producer {
 	/// rendition to a newly named track, so read this again after [`write`](Self::write).
 	pub fn demand(&self) -> moq_net::track::Demand {
 		self.publisher.demand()
+	}
+
+	/// The open encoder's backend name, such as `kodecs-h264` or `vaapi`, or `None` while no
+	/// encoder is open.
+	pub fn name(&self) -> Option<&str> {
+		match &self.encoding {
+			Encoding::Open(sink) => Some(sink.name()),
+			Encoding::Idle | Encoding::Disabled => None,
+		}
 	}
 
 	/// This rendition's place in a simulcast ladder, for the next rendition up to take as its
@@ -395,6 +419,9 @@ impl Producer {
 	/// Takes the frame as anything that can become an [`Arc`], like [`Sink::encode`], so a
 	/// source fanning one frame out to a ladder hands each rung a clone of the handle.
 	pub async fn write(&mut self, frame: impl Into<Arc<Frame>>) -> Result<(), Error> {
+		if self.retain {
+			return self.write_captured(frame.into()).await;
+		}
 		if self.lower.is_none() && !self.demand.wanted() {
 			// Construction already opened an encoder, even before the first viewer. Only a
 			// viewer leaving a running stream needs a break in the timeline.
@@ -404,6 +431,18 @@ impl Producer {
 				self.mark()?;
 			}
 			return drained;
+		}
+		self.write_watched(frame).await
+	}
+
+	/// Capture selects its own frames, retaining the always-on source's recent past even
+	/// without viewers. Only that retained history is encoded at the ceiling.
+	pub(super) async fn write_captured(&mut self, frame: Arc<Frame>) -> Result<(), Error> {
+		if self.lower.is_none() && !self.demand.wanted() {
+			if self.watched {
+				self.rest().await;
+			}
+			return self.encode(frame).await;
 		}
 		self.write_watched(frame).await
 	}
@@ -577,14 +616,6 @@ impl Producer {
 		self.mark()
 	}
 
-	/// The open encoder's backend name.
-	pub(crate) fn name(&self) -> Option<&str> {
-		match &self.encoding {
-			Encoding::Open(sink) => Some(sink.name()),
-			Encoding::Idle | Encoding::Disabled => None,
-		}
-	}
-
 	/// What the open encoder's backend applied.
 	pub(crate) fn applied(&self) -> Option<super::Applied> {
 		match &self.encoding {
@@ -596,18 +627,6 @@ impl Producer {
 	/// The group a subscriber wants past the largest published; see [`Publisher::wanted`].
 	pub(crate) fn wanted(&self) -> Option<u64> {
 		self.publisher.wanted()
-	}
-
-	/// Capture selects its own frames, retaining the always-on source's recent past even
-	/// without viewers. Only that retained history is encoded at the ceiling.
-	pub(super) async fn write_captured(&mut self, frame: Arc<Frame>) -> Result<(), Error> {
-		if self.lower.is_none() && !self.demand.wanted() {
-			if self.watched {
-				self.rest().await;
-			}
-			return self.encode(frame).await;
-		}
-		self.write_watched(frame).await
 	}
 
 	/// Follow the grant with nothing written, for a rung nobody watches.

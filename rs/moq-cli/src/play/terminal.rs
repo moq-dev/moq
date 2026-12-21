@@ -48,7 +48,7 @@ pub(super) async fn run(
 	let display = Display::enter(stdout, pane, kitty)?;
 
 	// The terminal draws from system memory.
-	let (mut player, _speaker) = start.player(moq_video::Output::Cpu)?;
+	let (mut player, _speaker) = start.speaker(moq_video::Output::Cpu)?;
 	player.set_video_target(moq_watch::video::Target::new(pane.orientation()));
 	let frames = player.frames();
 	let mut playback = Playback {

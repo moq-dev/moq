@@ -14,6 +14,7 @@
 )]
 
 mod args;
+mod file;
 mod layout;
 
 #[cfg(feature = "play")]
@@ -25,43 +26,78 @@ mod terminal;
 #[cfg(feature = "play")]
 mod window;
 
-#[cfg(feature = "play")]
 pub use args::Args;
 
-/// Play a broadcast in a window, in a terminal, or through a speaker alone.
-///
-/// `viewers` is the connection's, when one was dialed, so video plays what its slice of
-/// the receive estimate funds.
-#[cfg(feature = "play")]
+/// What playback runs over: the connection's state and its tasks.
+pub struct Connection {
+	/// The dialed connection's state, to report what it negotiated. `None` when playing from
+	/// a local origin.
+	pub monitor: Option<moq_tokio::connection::Monitor>,
+	/// The connection's tasks: their end ends playback.
+	pub network: tokio::task::JoinSet<anyhow::Result<()>>,
+	/// The connection's, when one was dialed, so video plays what its slice of the receive
+	/// estimate funds.
+	pub viewers: Option<moq_net::bandwidth::Viewers>,
+}
+
+/// Play a broadcast in a window, in a terminal, through a speaker alone, or into files.
 pub async fn run(
 	origin: moq_net::origin::Consumer,
 	broadcast: String,
 	args: Args,
 	echo: Option<crate::report::EchoTarget>,
-	network: tokio::task::JoinSet<anyhow::Result<()>>,
-	viewers: Option<moq_net::bandwidth::Viewers>,
+	connection: Connection,
 ) -> anyhow::Result<()> {
 	let path = moq_net::Path::new(&broadcast)?;
 	let mut feedback = Feedback::new(echo, args.catalog_format(&broadcast));
+	let Connection {
+		monitor,
+		network,
+		viewers,
+	} = connection;
 	let start = Start {
 		origin,
 		path,
 		args,
 		viewers,
 	};
-	let result = if start.args.select.video == Some(crate::subscribe::Mode::Off) {
-		headless::run(start, &mut feedback, network).await
-	} else if start.args.terminal() {
-		terminal::run(start, &mut feedback, network).await
+	let result = if start.args.files() {
+		file::run(start, monitor, &mut feedback, network).await
 	} else {
-		window::run(start, broadcast, &mut feedback, network)
+		devices(start, broadcast, &mut feedback, network).await
 	};
 	feedback.finish().await;
 	result
 }
 
-/// What a shell starts its player with.
 #[cfg(feature = "play")]
+async fn devices(
+	start: Start,
+	broadcast: String,
+	feedback: &mut Feedback,
+	network: tokio::task::JoinSet<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+	if start.args.select.video == Some(crate::subscribe::Mode::Off) {
+		headless::run(start, feedback, network).await
+	} else if start.args.terminal() {
+		terminal::run(start, feedback, network).await
+	} else {
+		window::run(start, broadcast, feedback, network)
+	}
+}
+
+#[cfg(not(feature = "play"))]
+async fn devices(
+	start: Start,
+	_broadcast: String,
+	_feedback: &mut Feedback,
+	_network: tokio::task::JoinSet<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+	start.args.supported()?;
+	anyhow::bail!("native playback needs the `play` feature")
+}
+
+/// What a shell starts its player with.
 struct Start {
 	origin: moq_net::origin::Consumer,
 	path: moq_net::Path,
@@ -69,21 +105,26 @@ struct Start {
 	viewers: Option<moq_net::bandwidth::Viewers>,
 }
 
-#[cfg(feature = "play")]
 impl Start {
-	/// Start playing through the default speaker, decoding video as `output` asks.
-	fn player(self, output: moq_video::Output) -> anyhow::Result<(moq_watch::Player, moq_watch::audio::Speaker)> {
-		let speaker = moq_watch::audio::Speaker::new(Default::default());
-		let config = self.args.config(output, speaker.clone(), self.viewers);
+	/// Start playing audio to `audio`, decoding video as `output` asks.
+	fn player(self, output: moq_video::Output, audio: moq_watch::audio::Output) -> anyhow::Result<moq_watch::Player> {
+		let config = self.args.config(output, audio, self.viewers);
 		let (player, driver) = moq_watch::Player::new(self.origin, self.path, config)?;
 		// Ends on its own once the player is dropped.
 		tokio::spawn(driver.run());
+		Ok(player)
+	}
+
+	/// Start playing through the default speaker, decoding video as `output` asks.
+	#[cfg(feature = "play")]
+	fn speaker(self, output: moq_video::Output) -> anyhow::Result<(moq_watch::Player, moq_watch::audio::Speaker)> {
+		let speaker = moq_watch::audio::Speaker::new(Default::default());
+		let player = self.player(output, moq_watch::audio::Output::Speaker(speaker.clone()))?;
 		Ok((player, speaker))
 	}
 }
 
 /// The playback's end, once its status says so: `Ok` once it ended, the error once it failed.
-#[cfg(feature = "play")]
 fn over(status: &moq_watch::Status) -> Option<anyhow::Result<()>> {
 	match status {
 		moq_watch::Status::Failed(err) => Some(Err(err.clone().into())),
@@ -93,7 +134,6 @@ fn over(status: &moq_watch::Status) -> Option<anyhow::Result<()>> {
 }
 
 /// `--echo` feedback for each identity the player plays, read through its source.
-#[cfg(feature = "play")]
 struct Feedback {
 	target: Option<crate::report::EchoTarget>,
 	format: moq_mux::catalog::CatalogFormat,
@@ -105,7 +145,6 @@ struct Feedback {
 	)>,
 }
 
-#[cfg(feature = "play")]
 impl Feedback {
 	fn new(target: Option<crate::report::EchoTarget>, format: moq_mux::catalog::CatalogFormat) -> Self {
 		Self {

@@ -58,4 +58,5 @@ pub mod video;
 mod fake;
 
 pub use error::Error;
+pub use output::Playing;
 pub use player::{Config, Delay, Driver, Online, Player, Stats, Status};

@@ -178,7 +178,7 @@ impl App<'_> {
 		let Some(start) = self.start.take() else {
 			return Ok(());
 		};
-		let (player, _speaker) = start.player(moq_video::render::output(&display.device))?;
+		let (player, _speaker) = start.speaker(moq_video::render::output(&display.device))?;
 		let frames = player.frames();
 		let mut wake = frames.wake();
 		let proxy = self.proxy.clone();

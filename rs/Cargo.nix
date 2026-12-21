@@ -18746,7 +18746,6 @@ rec {
           {
             name = "moq-audio";
             packageId = "moq-audio";
-            optional = true;
             usesDefaultFeatures = false;
           }
           {
@@ -18773,6 +18772,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+            features = [ "_relay" ];
           }
           {
             name = "moq-relay";
@@ -18810,13 +18810,11 @@ rec {
           {
             name = "moq-video";
             packageId = "moq-video";
-            optional = true;
             usesDefaultFeatures = false;
           }
           {
             name = "moq-watch";
             packageId = "moq-watch";
-            optional = true;
             usesDefaultFeatures = false;
           }
           {
@@ -18942,11 +18940,6 @@ rec {
             packageId = "ctor";
           }
           {
-            name = "moq-audio";
-            packageId = "moq-audio";
-            usesDefaultFeatures = false;
-          }
-          {
             name = "moq-msf";
             packageId = "moq-msf";
           }
@@ -19002,8 +18995,6 @@ rec {
             "dep:rind-object-store"
           ];
           "capture" = [
-            "dep:moq-video"
-            "dep:moq-audio"
             "moq-video/capture"
             "moq-audio/capture"
           ];
@@ -19022,55 +19013,48 @@ rec {
           ];
           "jemalloc" = [ "moq-tokio/jemalloc" ];
           "nvidia" = [
-            "moq-video?/nvidia"
+            "moq-video/nvidia"
             "moq-transcode?/nvidia"
-            "moq-watch?/nvidia"
+            "moq-watch/nvidia"
           ];
           "openh264" = [
-            "moq-video?/openh264"
+            "moq-video/openh264"
             "moq-transcode?/openh264"
-            "moq-watch?/openh264"
+            "moq-watch/openh264"
           ];
           "pipewire" = [
-            "moq-video?/pipewire"
-            "moq-audio?/pipewire"
+            "moq-video/pipewire"
+            "moq-audio/pipewire"
           ];
           "play" = [
-            "dep:moq-video"
             "moq-video/render"
-            "dep:moq-audio"
             "moq-audio/playback"
-            "dep:moq-watch"
             "moq-watch/speaker"
             "dep:pollster"
             "dep:wgpu"
             "dep:winit"
             "dep:windows"
           ];
-          "pulseaudio" = [ "moq-audio?/pulseaudio" ];
+          "pulseaudio" = [ "moq-audio/pulseaudio" ];
           "s3" = [
             "object_store/aws-base"
             "object_store/reqwest"
             "dep:rind-object-store"
           ];
-          "transcode" = [
-            "dep:moq-transcode"
-            "dep:moq-video"
-            "dep:moq-audio"
-          ];
+          "transcode" = [ "dep:moq-transcode" ];
           "v4l2" = [
-            "moq-video?/v4l2"
+            "moq-video/v4l2"
             "moq-transcode?/v4l2"
-            "moq-watch?/v4l2"
+            "moq-watch/v4l2"
           ];
           "vaapi" = [
-            "moq-video?/vaapi"
+            "moq-video/vaapi"
             "moq-transcode?/vaapi"
-            "moq-watch?/vaapi"
+            "moq-watch/vaapi"
           ];
           "vpx" = [
-            "moq-video?/vpx"
-            "moq-watch?/vpx"
+            "moq-video/vpx"
+            "moq-watch/vpx"
           ];
         };
         resolvedDefaultFeatures = [

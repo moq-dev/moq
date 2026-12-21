@@ -625,6 +625,17 @@ impl Session {
 		self.work.poll_idle(waiter)
 	}
 
+	/// Ready with whether the session is [idle](Self::poll_idle) once that differs from `idle`.
+	///
+	/// For a sender that counts a session only while it carries something, such as a
+	/// listener following the estimates of the sessions that read its tracks.
+	// TODO(#12781): delete once a dynamic `Allocator::lowest` lets a listener drop it.
+	#[cfg(feature = "_relay")]
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
+		self.work.poll_idle_changed(waiter, idle)
+	}
+
 	/// Whether the peer was heard lately, or `None` on a transport that can't probe it, such as
 	/// browser WebTransport or qmux draft-00; see [`Liveness`].
 	pub fn liveness(&self) -> Option<Liveness> {
@@ -1463,12 +1474,19 @@ impl Work {
 	}
 
 	fn poll_idle(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.poll_idle_changed(waiter, false).map(|_| ())
+	}
+
+	fn poll_idle_changed(&self, waiter: &kio::Waiter, idle: bool) -> Poll<bool> {
 		self.0
-			.poll(
-				waiter,
-				|count| if **count == 0 { Poll::Ready(()) } else { Poll::Pending },
-			)
-			.map(|_| ())
+			.poll(waiter, |count| {
+				if (**count == 0) != idle {
+					Poll::Ready(())
+				} else {
+					Poll::Pending
+				}
+			})
+			.map(|count| *count == 0)
 	}
 }
 

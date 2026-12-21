@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `server::Handshake::with_allocator` shares an allocator's registry with an accepted session, so reservations made before the session arrived probe and gate on it.
 - `auth::Watch::read` reads a grant snapshot and establishes the change baseline.
 - `Reconnect::direct` walks non-URL targets and ignores redirect URIs. `Reconnect::with_retry_from_startup` enables retries before the first session is established.
 - `server::Handshake::without_publisher` and `without_subscriber` clear an origin the `Server` builder set, for a session admitted for only one direction.

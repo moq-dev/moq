@@ -335,7 +335,6 @@ impl Invocation {
 		}
 
 		for command in &self.stages {
-			#[cfg(feature = "capture")]
 			if let Command::Import(import) = command
 				&& let ImportSource::Capture(capture) = &import.source
 			{
@@ -710,7 +709,6 @@ pub enum Command {
 	/// Finish a recording that a crash or second signal left unfinished.
 	Repair(crate::repair::Args),
 	/// Play a broadcast in a window, in a terminal, or as audio only.
-	#[cfg(feature = "play")]
 	Play(crate::play::Args),
 	/// Re-encode `--broadcast` into a lower ladder, published next to it and
 	/// only encoded while watched (just-in-time).
@@ -769,7 +767,6 @@ impl Command {
 			Self::Announced(_) => "announced",
 			Self::Fetch(_) => "fetch",
 			Self::Repair(_) => "repair",
-			#[cfg(feature = "play")]
 			Self::Play(_) => "play",
 			#[cfg(feature = "transcode")]
 			Self::Transcode(_) => "transcode",
@@ -839,7 +836,8 @@ pub struct Import {
 	/// Subscribers already reading get the tail either way; this serves one that arrives after
 	/// the end, such as a player that read the final catalog late. A clean end is stdin EOF, an
 	/// RTMP unpublish or completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
-	/// peer close, or an HLS playlist's `EXT-X-ENDLIST`. A failure or Ctrl-C closes it at once.
+	/// peer close, an HLS playlist's `EXT-X-ENDLIST`, or the end of `import capture`'s
+	/// `--video-file`/`--audio-file`. A failure or Ctrl-C closes it at once.
 	#[usage(long)]
 	pub linger: Option<moq_tokio::cli::Duration>,
 
@@ -875,7 +873,6 @@ impl Import {
 		if let ImportSource::Rtc(_) = &self.source {
 			found.flag("import rtc", None, "import webrtc");
 		}
-		#[cfg(feature = "capture")]
 		if let ImportSource::Capture(capture) = &self.source {
 			found.extend(capture.deprecated());
 		}
@@ -913,9 +910,8 @@ pub enum ImportSource {
 	Rtc(crate::webrtc::Args),
 	/// Replay a recording from an object store, serving its groups on demand.
 	Archive(crate::archive::ImportArgs),
-	/// Capture a local source (camera, display, window, app, microphone) and
-	/// encode natively. Run `moq devices` to list them.
-	#[cfg(feature = "capture")]
+	/// Capture a local source (camera, display, window, app, microphone, or Y4M/WAV
+	/// files) and encode natively. Run `moq devices` to list them.
 	Capture(crate::publish::CaptureArgs),
 }
 
@@ -938,11 +934,7 @@ impl ImportSource {
 	}
 
 	pub(crate) fn is_capture(&self) -> bool {
-		#[cfg(feature = "capture")]
-		if matches!(self, Self::Capture(_)) {
-			return true;
-		}
-		false
+		matches!(self, Self::Capture(_))
 	}
 
 	/// Why this source cannot add a section to its published catalog.
@@ -964,8 +956,9 @@ impl ImportSource {
 			// the end of the content, and its finished catalog would tell readers to stop.
 			Self::Rtsp(_) => Some("`import rtsp` redials after every session, so a run's end is not the content's"),
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
-			#[cfg(feature = "capture")]
-			Self::Capture(_) => Some("`import capture` has no clean end"),
+			Self::Capture(capture) if !capture.files() => Some("`import capture` of a device has no clean end"),
+			Self::Capture(capture) if capture.looping => Some("`import capture --loop` has no clean end"),
+			Self::Capture(_) => None,
 			Self::H264
 			| Self::Fmp4(_)
 			| Self::Mp4
@@ -1962,13 +1955,11 @@ mod tests {
 	fn media_modes_are_command_specific() {
 		// Each command and the arguments that follow its flags: export's selection flags
 		// come before the sink.
-		let mut commands = vec![(vec!["export"], vec!["fmp4"])];
-		if cfg!(feature = "play") {
-			commands.push((vec!["play"], vec![]));
-		}
-		if cfg!(feature = "capture") {
-			commands.push((vec!["import", "capture"], vec![]));
-		}
+		let commands = vec![
+			(vec!["export"], vec!["fmp4"]),
+			(vec!["play"], vec![]),
+			(vec!["import", "capture"], vec![]),
+		];
 		for (command, rest) in commands {
 			let argv = |flags: &[&'static str]| [vec!["moq"], command.clone(), flags.to_vec(), rest.clone()].concat();
 			for flag in ["--video", "--audio"] {
@@ -1994,7 +1985,6 @@ mod tests {
 		}
 	}
 
-	/// Capture's released `--no-*` spellings name their replacement instead of an unknown flag.
 	#[cfg(feature = "transcode")]
 	#[test]
 	fn transcode_thumbnail_is_opt_out() {
@@ -2010,7 +2000,7 @@ mod tests {
 		}
 	}
 
-	#[cfg(feature = "capture")]
+	/// Capture's released `--no-*` spellings name their replacement instead of an unknown flag.
 	#[test]
 	fn capture_names_the_released_spellings() {
 		for (old, new) in [("--no-video", "--video off"), ("--no-audio", "--audio off")] {
@@ -2718,7 +2708,6 @@ mod tests {
 		assert!(cli.unserved().unwrap_err().to_string().contains("--drain-timeout"));
 	}
 
-	#[cfg(feature = "play")]
 	#[test]
 	fn listening_lifecycle_settings_do_not_apply_to_playback() {
 		let cli = Invocation::try_parse_from([
@@ -3571,7 +3560,6 @@ mod tests {
 		assert!(cli.moq.validate().is_ok());
 	}
 
-	#[cfg(feature = "play")]
 	#[test]
 	fn play_verb() {
 		let cli = Invocation::try_parse_from([
@@ -3598,7 +3586,6 @@ mod tests {
 
 	/// The selection flags are shared with exports, which pass every codec
 	/// through. Playback validates them against the codecs it can decode.
-	#[cfg(feature = "play")]
 	#[test]
 	fn play_rejects_undecodable_codecs() {
 		for codec in ["vp8", "vp9"] {

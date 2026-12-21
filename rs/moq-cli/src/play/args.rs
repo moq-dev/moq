@@ -91,15 +91,33 @@ pub struct Args {
 	#[usage(flatten)]
 	pub select: SelectArgs,
 
-	/// Write what the speaker played to this file, one JSON sample per line every 250ms.
+	/// Write what played to this file as NDJSON.
 	///
-	/// Each line has the playhead, the playout target, the render quanta the speaker played
-	/// and how many were quiet, the received audio trimmed and accelerated away, and the gaps
-	/// and stalls since the line before, in the metric schema of `test/audio-quality`, whose
-	/// analyzer reduces it to underruns, trims, and silence. Audio only, so it needs
-	/// `--video off`.
+	/// Through the speaker, one JSON sample every 250ms: the playhead, the playout target, the
+	/// render quanta the speaker played and how many were quiet, the received audio trimmed
+	/// and accelerated away, and the gaps and stalls since the line before, in the metric
+	/// schema of `test/audio-quality`, whose analyzer reduces it to underruns, trims, and
+	/// silence. Audio only, so it needs `--video off`.
+	///
+	/// With `--output-video` or `--output-audio`, one `frame` line per picture written (its
+	/// index, PTS, and presentation wall time) and a final `manifest` line: the transport and
+	/// version, the catalog's clock, and each medium's rendition, codec, decoder, and counts.
 	#[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath, extensions("ndjson"))]
 	pub metrics: Option<PathBuf>,
+
+	/// Write every picture to this YUV4MPEG2 file as it is presented, instead of showing it.
+	///
+	/// Needs no display. The file holds one size, so pick one rendition with `--video-name` if
+	/// the broadcast has several. Without it, video is not played.
+	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
+	pub output_video: Option<PathBuf>,
+
+	/// Write the audio to this 48 kHz 16-bit stereo WAV file as it plays, instead of a speaker.
+	///
+	/// Needs no audio device. The file runs from the player's start, silence included, so its
+	/// timeline is the player's clock. Without it alongside `--output-video`, audio is not played.
+	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
+	pub output_audio: Option<PathBuf>,
 
 	/// The render node the decoder opens, such as `/dev/dri/renderD129`: VA-API
 	/// opens it, and NVDEC the NVIDIA GPU behind it. Defaults to the first that
@@ -129,23 +147,37 @@ impl Args {
 		}
 	}
 
-	/// The player these flags ask for, decoding video as `output` asks and playing audio
-	/// through `speaker`, within `viewers`' slice of the receive estimate.
-	#[cfg(feature = "play")]
+	/// Whether playback writes files rather than opening devices.
+	pub(crate) fn files(&self) -> bool {
+		self.output_video.is_some() || self.output_audio.is_some()
+	}
+
+	/// The player these flags ask for, decoding video as `output` asks and playing audio to
+	/// `audio`, within `viewers`' slice of the receive estimate.
 	pub(super) fn config(
 		&self,
 		output: moq_video::Output,
-		speaker: moq_watch::audio::Speaker,
+		audio: moq_watch::audio::Output,
 		viewers: Option<moq_net::bandwidth::Viewers>,
 	) -> moq_watch::Config {
-		let mut config = moq_watch::Config::new(moq_watch::audio::Output::Speaker(speaker));
+		let mut config = moq_watch::Config::new(audio);
 		config.delay = match self.delay {
 			Delay::Auto => moq_watch::Delay::Auto,
 			Delay::Fixed(delay) => moq_watch::Delay::Fixed(delay),
 		};
 		config.stretch = self.stretch.into();
 		config.catalog = self.catalog_format.map(Into::into);
-		config.select = self.select.selection(None);
+		let mut select = self.select.clone();
+		// Playing into files plays only what is written.
+		if self.files() {
+			if self.output_video.is_none() {
+				select.video = Some(Mode::Off);
+			}
+			if self.output_audio.is_none() {
+				select.audio = Some(Mode::Off);
+			}
+		}
+		config.select = select.selection(None);
 		// A renderer refuses a GPU surface it cannot import, so the decoder downloads
 		// those instead, all of them on a device that imports none.
 		config.video.output = output;
@@ -156,6 +188,15 @@ impl Args {
 
 	pub(crate) fn terminal(&self) -> bool {
 		self.render != Render::Window && self.select.video != Some(Mode::Off)
+	}
+
+	/// Refuse playback this build has no device for.
+	pub(crate) fn supported(&self) -> anyhow::Result<()> {
+		anyhow::ensure!(
+			cfg!(feature = "play") || self.files(),
+			"this `moq` was built without native playback (the `play` feature): pass --output-video or --output-audio"
+		);
+		Ok(())
 	}
 
 	/// Reject a codec the local decoders can't open.
@@ -173,8 +214,20 @@ impl Args {
 			"terminal rendering conflicts with --video off"
 		);
 		anyhow::ensure!(
-			self.metrics.is_none() || self.select.video == Some(Mode::Off),
-			"--metrics needs audio-only playback: pass --video off"
+			self.metrics.is_none() || self.files() || self.select.video == Some(Mode::Off),
+			"--metrics needs audio-only playback (pass --video off) or file output (--output-video, --output-audio)"
+		);
+		anyhow::ensure!(
+			!self.files() || self.render == Render::Window,
+			"--render conflicts with --output-video and --output-audio"
+		);
+		anyhow::ensure!(
+			self.output_video.is_none() || self.select.video != Some(Mode::Off),
+			"--output-video conflicts with --video off"
+		);
+		anyhow::ensure!(
+			self.output_audio.is_none() || self.select.audio != Some(Mode::Off),
+			"--output-audio conflicts with --audio off"
 		);
 
 		anyhow::ensure!(

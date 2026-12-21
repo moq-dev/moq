@@ -1545,6 +1545,13 @@ impl Request {
 		self
 	}
 
+	/// Share `allocator`'s reservations with the session; see
+	/// [`moq_net::server::Handshake::with_allocator`].
+	pub fn with_allocator(mut self, allocator: moq_net::bandwidth::Allocator) -> Self {
+		*self.handshake = (*self.handshake).with_allocator(allocator);
+		self
+	}
+
 	/// A handle that changes this connection's QUIC limits while the session runs, such as
 	/// bitrate caps that change after acceptance. `None` on a transport kuic does not
 	/// drive (qmux streams).

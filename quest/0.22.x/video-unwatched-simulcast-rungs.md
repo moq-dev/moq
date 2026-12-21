@@ -41,7 +41,3 @@ Public API: none (behavior change only on `Producer::write` and its FFI/C wrappe
 ## Closes
 
 - [#12782](https://github.com/moq-dev/moq/issues/12782)
-
-## Related
-
-- [Add device-independent headless Y4M/WAV I/O and listener bandwidth adaptation to moq CLI](/quest/0.22.x/media-transport-bench/cli-headless-av-io.md) - open PR [#12736](https://github.com/moq-dev/moq/pull/12736) hit this gap on multi-rendition `--video-file` capture and proposes `Options::retain`; non-blocking

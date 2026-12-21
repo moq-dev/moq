@@ -1,0 +1,472 @@
+//! `play --output-video` / `--output-audio`: plays a broadcast into files rather than devices,
+//! paced on the player's clock as a window and speaker would present it.
+//!
+//! The Y4M file gets every picture presented, and the WAV file every sample frame the player
+//! mixed from its start, silence included, so sample `n` sounded `n / 48000` seconds after
+//! the start the manifest records. `--metrics` writes one NDJSON line per presented picture
+//! and a final manifest line saying what played and over what, for a benchmark to check that
+//! nothing fell back silently and to measure latency and lip sync.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use kio::clock::{Instant, Wall};
+use serde::Serialize;
+
+use super::{Feedback, Start, over};
+use crate::{wav, y4m};
+
+/// Microseconds since the Unix epoch.
+fn unix_micros(wall: Wall) -> u64 {
+	wall.saturating_duration_since(Wall::UNIX_EPOCH).as_micros() as u64
+}
+
+/// When `at` happened on the wall clock, read against now.
+fn wall_at(at: Instant) -> Wall {
+	let (now, wall) = (Instant::now(), kio::clock::wall());
+	match now.checked_duration_since(at) {
+		Some(ago) => wall.checked_sub(ago).unwrap_or(Wall::UNIX_EPOCH),
+		None => wall.saturating_add(at.saturating_duration_since(now)),
+	}
+}
+
+/// One `--metrics` line.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Record {
+	/// A picture written to the Y4M file as it was presented.
+	Frame {
+		/// Its position in the file, from 0.
+		index: u64,
+		/// Its presentation timestamp on the broadcast's timeline, in microseconds.
+		pts: u64,
+		/// When it was presented, in microseconds since the Unix epoch.
+		wall: u64,
+	},
+	/// What played, written once playback ends.
+	Manifest(Box<Manifest>),
+}
+
+#[derive(Serialize, Default)]
+struct Manifest {
+	/// This binary's version.
+	moq: &'static str,
+	/// The MoQ implementation it speaks as.
+	implementation: &'static str,
+	/// The session the broadcast arrived over, when this process dialed one.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	transport: Option<&'static str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	version: Option<String>,
+	/// The wall-clock time of the broadcast's PTS zero, in microseconds since the Unix epoch,
+	/// when its catalog says: a picture's publisher wall time is this plus its PTS.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	clock: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	video: Option<VideoManifest>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	audio: Option<AudioManifest>,
+}
+
+#[derive(Serialize, Default)]
+struct VideoManifest {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	rendition: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	codec: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	decoder: Option<String>,
+	frames: u64,
+}
+
+#[derive(Serialize, Default)]
+struct AudioManifest {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	rendition: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	codec: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	decoder: Option<String>,
+	sample_rate: u32,
+	channels: u32,
+	/// When the file's first sample frame sounded, in microseconds since the Unix epoch.
+	start: u64,
+	/// Sample frames written, silence included.
+	frames: u64,
+}
+
+fn create(path: &Path) -> anyhow::Result<BufWriter<File>> {
+	let file = File::create(path).with_context(|| format!("failed to create {}", path.display()))?;
+	Ok(BufWriter::new(file))
+}
+
+/// How many presented pictures or mixed blocks may wait for the disk before presenting does.
+const QUEUE: usize = 256;
+
+/// What the presenting loop hands the writer thread.
+enum Queued {
+	/// A picture presented at `wall`, in microseconds since the Unix epoch.
+	Picture {
+		frame: moq_video::Frame,
+		wall: u64,
+		/// The playing rendition's declared rate, for the Y4M header.
+		framerate: Option<moq_video::FrameRate>,
+	},
+	Block(moq_audio::bus::Block),
+}
+
+/// The files, written on a thread of their own: a write that blocks the presenting loop past
+/// a picture's turn would make the player present a later one in its place.
+struct Writers {
+	video: Option<Video>,
+	audio: Option<AudioFile>,
+	metrics: Option<BufWriter<File>>,
+}
+
+enum Video {
+	/// Created on the first picture, once the catalog says the framerate.
+	Pending(PathBuf),
+	Writing(y4m::Writer<BufWriter<File>>),
+}
+
+struct AudioFile {
+	writer: wav::Writer<BufWriter<File>>,
+	/// The next block's position, to pad a skip with silence.
+	next: u64,
+	/// When position 0 sounded.
+	start: Wall,
+}
+
+pub(super) async fn run(
+	start: Start,
+	monitor: Option<moq_tokio::connection::Monitor>,
+	feedback: &mut Feedback,
+	mut network: tokio::task::JoinSet<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+	let (video, audio, metrics) = (
+		start.args.output_video.clone(),
+		start.args.output_audio.clone(),
+		start.args.metrics.clone(),
+	);
+	let format = moq_watch::audio::Format::default();
+	let player = start.player(moq_video::Output::Cpu, moq_watch::audio::Output::Pcm(format))?;
+	let mut frames = video.is_some().then(|| player.frames());
+	let (mut pcm, audio) = match (&audio, player.pcm()) {
+		(Some(path), Some(pcm)) => {
+			let channels = u16::try_from(format.layout.channels()).context("too many channels")?;
+			let file = AudioFile {
+				writer: wav::Writer::new(create(path)?, channels)?,
+				next: 0,
+				start: wall_at(pcm.start()),
+			};
+			(Some(pcm), Some(file))
+		}
+		(Some(_), None) => anyhow::bail!("--output-audio needs audio in the selection"),
+		(None, _) => (None, None),
+	};
+	let writers = Writers {
+		video: video.map(Video::Pending),
+		audio,
+		metrics: metrics.as_deref().map(create).transpose()?,
+	};
+	let (writes, queued) = tokio::sync::mpsc::channel(QUEUE);
+	let writing = tokio::task::spawn_blocking(move || writers.run(queued));
+
+	let mut manifest = Manifest {
+		moq: env!("CARGO_PKG_VERSION"),
+		implementation: moq_net::IMPLEMENTATION,
+		..Default::default()
+	};
+	let mut presenting = Presenting {
+		player: Some(player),
+		frames: frames.take(),
+		pcm: pcm.take(),
+		writes,
+		framerate: None,
+	};
+	let result = presenting.run(&mut manifest, feedback, &mut network).await;
+
+	if let Some(monitor) = &monitor
+		&& let moq_tokio::connection::Phase::Connected { transport, version, .. } = monitor.state().phase
+	{
+		manifest.transport = Some(transport.as_str());
+		manifest.version = Some(version.to_string());
+	}
+	// Ending the player ends its queues once they are read, so the files get everything it
+	// had decoded.
+	let drained = match result {
+		Ok(()) => presenting.drain().await,
+		Err(_) => Ok(()),
+	};
+	drop(presenting);
+	network.shutdown().await;
+	let (writers, written) = writing.await.context("the file writer panicked")?;
+	// A failed playback still finishes what it wrote, so the files say how far it got.
+	let finished = tokio::task::spawn_blocking(move || writers.finish(manifest))
+		.await
+		.context("the file writer panicked")?;
+	// The writer's own error says why a write was refused.
+	written.and(result).and(drained).and(finished)
+}
+
+/// The player and what it hands the writer thread.
+struct Presenting {
+	/// Taken to end playback, which ends the queues once they are read.
+	player: Option<moq_watch::Player>,
+	frames: Option<moq_watch::video::Frames>,
+	pcm: Option<moq_watch::audio::Pcm>,
+	writes: tokio::sync::mpsc::Sender<Queued>,
+	framerate: Option<moq_video::FrameRate>,
+}
+
+impl Presenting {
+	/// Play until the broadcast finishes, playback fails, or a signal stops it.
+	async fn run(
+		&mut self,
+		manifest: &mut Manifest,
+		feedback: &mut Feedback,
+		network: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+	) -> anyhow::Result<()> {
+		let mut signals = moq_relay::shutdown::Signals::new()?;
+		// The identity playing, and whether its catalog finished. Only that ends playback: a
+		// publisher that drops without finishing may come back, as the player waits for it to.
+		let mut identity: Option<moq_watch::Online> = None;
+		let mut finished = false;
+		let mut finishing: Option<tokio::task::JoinHandle<bool>> = None;
+		let Self {
+			player,
+			frames,
+			pcm,
+			writes,
+			framerate: rate,
+		} = self;
+		let player = player.as_mut().expect("playing");
+		let result = loop {
+			tokio::select! {
+				() = player.changed() => {
+					let status = player.status();
+					feedback.follow(&status);
+					describe(manifest, player);
+					*rate = rate.or_else(|| framerate(player));
+					if let Some(result) = over(&status) {
+						break result;
+					}
+					match status {
+						moq_watch::Status::Online(online) if identity.as_ref() != Some(&online) => {
+							finished = false;
+							if let Some(task) = finishing.replace(tokio::spawn(finishes(online.clone(), feedback.format))) {
+								task.abort();
+							}
+							identity = Some(online);
+						}
+						// The identity that finished has played out what it sent.
+						moq_watch::Status::Offline if finished => break Ok(()),
+						_ => {}
+					}
+				}
+				done = async { finishing.as_mut().expect("guarded").await }, if finishing.is_some() => {
+					finishing = None;
+					finished = done.unwrap_or(false);
+					if finished && matches!(player.status(), moq_watch::Status::Offline) {
+						break Ok(());
+					}
+				}
+				frame = async { frames.as_mut().expect("guarded").next().await }, if frames.is_some() => match frame {
+					Some(frame) => {
+						let wall = unix_micros(kio::clock::wall());
+						let framerate = *rate;
+						if writes.send(Queued::Picture { frame, wall, framerate }).await.is_err() {
+							break Ok(());
+						}
+					}
+					None => break Ok(()),
+				},
+				block = async { pcm.as_mut().expect("guarded").read().await }, if pcm.is_some() => {
+					if let Some(block) = block && writes.send(Queued::Block(block)).await.is_err() {
+						break Ok(());
+					}
+				}
+				result = network.join_next(), if !network.is_empty() => {
+					break match result {
+						Some(Ok(result)) => result.context("MoQ transport failed"),
+						Some(Err(error)) => Err(error).context("MoQ transport task failed"),
+						None => Ok(()),
+					};
+				},
+				() = signals.recv() => break Ok(()),
+			}
+		};
+		if let Some(task) = finishing {
+			task.abort();
+		}
+		describe(manifest, player);
+		result
+	}
+
+	/// End the player, and hand over everything it still had queued.
+	async fn drain(&mut self) -> anyhow::Result<()> {
+		drop(self.player.take());
+		if let Some(frames) = &mut self.frames {
+			while let Some(frame) = frames.next().await {
+				let wall = unix_micros(kio::clock::wall());
+				let framerate = self.framerate;
+				if self
+					.writes
+					.send(Queued::Picture { frame, wall, framerate })
+					.await
+					.is_err()
+				{
+					return Ok(());
+				}
+			}
+		}
+		if let Some(pcm) = &mut self.pcm {
+			while let Some(block) = pcm.read().await {
+				if self.writes.send(Queued::Block(block)).await.is_err() {
+					return Ok(());
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
+/// `true` once `online`'s catalog finishes, which is how a publisher ends its broadcast, or
+/// `false` once it ends any other way.
+async fn finishes(online: moq_watch::Online, format: moq_mux::catalog::CatalogFormat) -> bool {
+	let broadcast = online.source().broadcast();
+	let Ok(mut catalog) = moq_mux::catalog::Consumer::<()>::new(&broadcast, format).await else {
+		return false;
+	};
+	loop {
+		match kio::wait(|waiter| moq_mux::catalog::Stream::poll_next(&mut catalog, waiter)).await {
+			Ok(Some(_)) => {}
+			Ok(None) => return true,
+			Err(_) => return false,
+		}
+	}
+}
+
+/// The playing video rendition's declared framerate.
+fn framerate(player: &moq_watch::Player) -> Option<moq_video::FrameRate> {
+	let (catalog, video) = player.catalog().zip(player.stats().video)?;
+	let rate = catalog.video.renditions.get(&video.rendition)?.framerate?;
+	moq_video::FrameRate::from_f64(rate).ok()
+}
+
+/// Note what plays now in `manifest`, keeping what played before once nothing does.
+fn describe(manifest: &mut Manifest, player: &moq_watch::Player) {
+	let stats = player.stats();
+	let Some(catalog) = player.catalog() else {
+		return;
+	};
+	if let Some(clock) = catalog.sync.clock
+		&& let Ok(micros) = clock.wall().as_micros()
+	{
+		manifest.clock = Some(unix_micros(moq_net::clock::EPOCH).saturating_add(micros as u64));
+	}
+	if let Some(playing) = stats.video {
+		let video = manifest.video.get_or_insert_default();
+		if let Some(config) = catalog.video.renditions.get(&playing.rendition) {
+			video.codec = Some(config.codec.to_string());
+		}
+		video.rendition = Some(playing.rendition);
+		video.decoder = Some(playing.decoder);
+	}
+	if let Some(playing) = stats.audio {
+		let audio = manifest.audio.get_or_insert_default();
+		if let Some(config) = catalog.audio.renditions.get(&playing.rendition) {
+			audio.codec = Some(config.codec.to_string());
+		}
+		audio.rendition = Some(playing.rendition);
+		audio.decoder = Some(playing.decoder);
+	}
+}
+
+impl Writers {
+	/// Write everything sent until the sender is dropped or a write fails, handing the files
+	/// back to be finished either way.
+	fn run(mut self, mut queued: tokio::sync::mpsc::Receiver<Queued>) -> (Self, anyhow::Result<()>) {
+		while let Some(write) = queued.blocking_recv() {
+			let written = match write {
+				Queued::Picture { frame, wall, framerate } => self.picture(frame, wall, framerate),
+				Queued::Block(block) => self.block(block),
+			};
+			if written.is_err() {
+				return (self, written);
+			}
+		}
+		(self, Ok(()))
+	}
+
+	/// Write a presented picture, and its metrics line.
+	fn picture(
+		&mut self,
+		frame: moq_video::Frame,
+		wall: u64,
+		framerate: Option<moq_video::FrameRate>,
+	) -> anyhow::Result<()> {
+		let pts = frame.timestamp.as_micros().map_err(anyhow::Error::from)? as u64;
+		let mut writer = match self.video.take().context("no video file")? {
+			Video::Writing(writer) => writer,
+			Video::Pending(path) => {
+				let framerate = match framerate {
+					Some(framerate) => framerate,
+					None => {
+						tracing::warn!("the catalog declares no framerate; the Y4M header says 30");
+						moq_video::FrameRate::new(30, 1)?
+					}
+				};
+				y4m::Writer::new(create(&path)?, framerate)
+			}
+		};
+		let written = writer.write(&frame.surface.into_i420()?);
+		let index = writer.frames().saturating_sub(1);
+		self.video = Some(Video::Writing(writer));
+		written?;
+		self.record(&Record::Frame { index, pts, wall })
+	}
+
+	/// Write a mixed block, padding any skip before it with silence.
+	fn block(&mut self, block: moq_audio::bus::Block) -> anyhow::Result<()> {
+		let audio = self.audio.as_mut().context("no audio file")?;
+		let skipped = block.position.saturating_sub(audio.next);
+		audio.next = block.position + block.frames() as u64;
+		audio.writer.silence(skipped)?;
+		audio.writer.write(&block.data)
+	}
+
+	fn record(&mut self, record: &Record) -> anyhow::Result<()> {
+		if let Some(metrics) = &mut self.metrics {
+			serde_json::to_writer(&mut *metrics, record)?;
+			metrics.write_all(b"\n")?;
+		}
+		Ok(())
+	}
+
+	/// Finish every file, ending the metrics with the manifest.
+	fn finish(mut self, mut manifest: Manifest) -> anyhow::Result<()> {
+		if let Some(Video::Writing(writer)) = self.video.take() {
+			manifest.video.get_or_insert_default().frames = writer.frames();
+			writer.finish()?;
+		}
+		if let Some(audio) = self.audio.take() {
+			let entry = manifest.audio.get_or_insert_default();
+			entry.frames = audio.writer.frames();
+			entry.sample_rate = wav::SAMPLE_RATE;
+			entry.start = unix_micros(audio.start);
+			entry.channels = moq_watch::audio::Format::default().layout.channels();
+			audio.writer.finish()?;
+		}
+		self.record(&Record::Manifest(Box::new(manifest)))?;
+		if let Some(mut metrics) = self.metrics.take() {
+			metrics.flush()?;
+		}
+		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod test;

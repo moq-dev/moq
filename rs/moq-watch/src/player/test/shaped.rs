@@ -144,7 +144,7 @@ async fn a_bufferbloated_downlink_switches_down_and_back_up() {
 			() = player.changed() => {
 				let elapsed = start.elapsed();
 				let stats = player.stats();
-				if let Some(video) = stats.video.filter(|video| switches.last().is_none_or(|(_, last)| last != video)) {
+				if let Some(video) = stats.video.map(|video| video.rendition).filter(|video| switches.last().is_none_or(|(_, last)| last != video)) {
 					println!("{elapsed:?}: plays {video} on a grant of {:?}", stats.grant);
 					switches.push((elapsed, video));
 				}

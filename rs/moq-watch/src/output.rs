@@ -5,6 +5,16 @@
 
 use std::sync::Arc;
 
+/// A rendition playing, and the decoder backend decoding it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Playing {
+	/// The rendition, by its catalog name.
+	pub rendition: String,
+	/// The backend decoding it, such as `openh264`, `vaapi`, or `opus`.
+	pub decoder: String,
+}
+
 /// What the media task tells whoever presents it.
 #[derive(Clone)]
 pub(crate) enum Event {
@@ -18,10 +28,10 @@ pub(crate) enum Event {
 	Offline,
 	/// The newest catalog snapshot of the identity playing.
 	Catalog(Box<moq_mux::catalog::hang::Catalog>),
-	/// The rendition a half plays, or `None` once it plays none.
+	/// What a half plays, or `None` once it plays none.
 	Rendition {
 		kind: crate::playback::Kind,
-		name: Option<String>,
+		playing: Option<Playing>,
 	},
 	/// This player's slice of the connection's receive estimate changed.
 	Grant(Option<moq_net::bandwidth::Rate>),

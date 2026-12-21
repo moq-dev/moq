@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `quic::demux::WebRtc::local_addr` reports the shared port's address, so a WebRTC stack fed from it can advertise that port.
 - `server::Request::qmux_pacer` returns live send and receive limits for QMux sessions.
+- `server::Request::with_allocator` hands an accepted session the allocator its publishers reserve on.
 - Congestion control per connection: `server::Request::with_congestion` switches an accepted QUIC connection's controller before SETUP is answered, `Client::with_congestion` picks the controller every QUIC dial of that client starts on, and `quic::CongestionControl::custom` builds an application's own controller from a closure, which can capture per-session state.
 - A QUIC session offers moq-net a probe target according to the controller running it when the session starts, not the one its handshake started with.
 

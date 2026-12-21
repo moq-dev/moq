@@ -10,7 +10,7 @@ use hang::catalog::Orientation;
 use moq_mux::catalog::CatalogFormat;
 
 use crate::media::{Controls, Media};
-use crate::output::{Event, Output};
+use crate::output::{Event, Output, Playing};
 use crate::playback::Kind;
 use crate::timeline::Playhead;
 use crate::{Error, audio, video};
@@ -196,10 +196,10 @@ impl std::fmt::Debug for Online {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
-	/// The video rendition playing, by its catalog name.
-	pub video: Option<String>,
-	/// The audio rendition playing, by its catalog name.
-	pub audio: Option<String>,
+	/// The video rendition playing.
+	pub video: Option<Playing>,
+	/// The audio rendition playing.
+	pub audio: Option<Playing>,
 	/// This player's slice of the connection's receive estimate, with
 	/// [`Config::viewers`] and while the connection has an estimate.
 	pub grant: Option<moq_net::bandwidth::Rate>,
@@ -285,9 +285,9 @@ impl Shared {
 				state.forget();
 			}),
 			Event::Catalog(catalog) => self.update(|state| state.catalog = Some(Arc::new(*catalog))),
-			Event::Rendition { kind, name } => self.update(|state| match kind {
-				Kind::Video => state.stats.video = name,
-				Kind::Audio => state.stats.audio = name,
+			Event::Rendition { kind, playing } => self.update(|state| match kind {
+				Kind::Video => state.stats.video = playing,
+				Kind::Audio => state.stats.audio = playing,
 			}),
 			Event::Grant(grant) => self.update(|state| state.stats.grant = grant),
 			Event::Ended => self.update(|state| {

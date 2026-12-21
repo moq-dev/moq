@@ -22,40 +22,6 @@ async fn producer(
 	Producer::with_track(track, catalog, config, rendition, bandwidth, None).unwrap()
 }
 
-/// A rendition takes a fraction strictly between nothing and the whole picture, under a name
-/// that is one track segment.
-#[test]
-fn a_rendition_refuses_what_it_cannot_publish() {
-	for (name, scale) in [
-		("sd", 0.0),
-		("sd", 1.0),
-		("sd", -0.5),
-		("sd", f64::NAN),
-		("", 0.5),
-		("a/b", 0.5),
-	] {
-		assert!(Rendition::new(name, scale).is_err(), "{name:?} at {scale}");
-	}
-	let parsed: Rendition = "sd=0.25".parse().unwrap();
-	assert_eq!(parsed, Rendition::new("sd", 0.25).unwrap());
-	assert_eq!(parsed.track(), "video/sd");
-	for arg in ["sd", "sd=", "sd=quarter", "=0.25", "sd=2"] {
-		assert!(arg.parse::<Rendition>().is_err(), "{arg}");
-	}
-}
-
-/// A scale is a fraction of the pixels, so each side takes its square root, rounded down to
-/// even, and a source too small to scale is refused rather than encoded at nothing.
-#[test]
-fn a_rendition_scales_its_pixels() {
-	let quarter = Rendition::new("sd", 0.25).unwrap();
-	assert_eq!(quarter.size(Size::new(1920, 1080)).unwrap(), Size::new(960, 540));
-	assert_eq!(quarter.size(Size::new(1279, 721)).unwrap(), Size::new(638, 360));
-	let half = Rendition::new("hd", 0.5).unwrap();
-	assert_eq!(half.size(Size::new(1920, 1080)).unwrap(), Size::new(1356, 762));
-	assert!(Rendition::new("tiny", 0.01).unwrap().size(Size::new(10, 10)).is_err());
-}
-
 /// The ladder's encoders run smallest first with the captured size last, each scaled one at
 /// its own default bitrate in the source's color space, and a captured ceiling that a scaled
 /// one reaches is refused.
@@ -106,7 +72,7 @@ async fn the_ladder_registers_smallest_first() {
 		renditions: vec![Rendition::new("sd", 0.25).unwrap(), Rendition::new("ld", 0.1).unwrap()],
 		..Capture::default()
 	};
-	options.renditions.sort_by(|a, b| a.scale.total_cmp(&b.scale));
+	options.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
 	let tracks = capture_tracks(broadcast, &catalog, &options).unwrap();
 	let names: Vec<_> = tracks.iter().map(|track| track.name().to_string()).collect();
 	assert_eq!(&names[..2], ["video/ld", "video/sd"]);

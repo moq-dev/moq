@@ -64,24 +64,67 @@ fn metrics_need_audio_only_playback() {
 }
 
 /// The flags reach the player: a fixed delay, the stretch, and the selection.
-#[cfg(feature = "play")]
 #[test]
 fn the_flags_configure_the_player() {
+	let pcm = || moq_watch::audio::Output::Pcm(Default::default());
 	let args = parse(&["--delay", "500ms", "--stretch", "0", "--video", "off"]);
-	let speaker = moq_watch::audio::Speaker::new(Default::default());
-	let config = args.config(moq_video::Output::Cpu, speaker, None);
+	let config = args.config(moq_video::Output::Cpu, pcm(), None);
 	assert_eq!(config.delay, moq_watch::Delay::Fixed(Duration::from_millis(500)));
 	assert_eq!(config.stretch, Duration::ZERO);
 	assert!(!config.select.has_video());
 	assert!(config.select.has_audio());
 
-	let config = parse(&[]).config(
-		moq_video::Output::Cpu,
-		moq_watch::audio::Speaker::new(Default::default()),
-		None,
-	);
+	let config = parse(&[]).config(moq_video::Output::Cpu, pcm(), None);
 	assert_eq!(config.delay, moq_watch::Delay::Auto);
 	assert_eq!(config.stretch, moq_audio::playout::DEFAULT_STRETCH);
+	assert!(config.select.has_video());
+	assert!(config.select.has_audio());
+}
+
+/// Playing into files plays only the media that has a file.
+#[test]
+fn file_output_plays_what_it_writes() {
+	let pcm = || moq_watch::audio::Output::Pcm(Default::default());
+	let config = parse(&["--output-video", "out.y4m"]).config(moq_video::Output::Cpu, pcm(), None);
+	assert!(config.select.has_video());
+	assert!(!config.select.has_audio());
+
+	let config = parse(&["--output-audio", "out.wav"]).config(moq_video::Output::Cpu, pcm(), None);
+	assert!(!config.select.has_video());
+	assert!(config.select.has_audio());
+
+	let config =
+		parse(&["--output-video", "out.y4m", "--output-audio", "out.wav"]).config(moq_video::Output::Cpu, pcm(), None);
+	assert!(config.select.has_video());
+	assert!(config.select.has_audio());
+}
+
+/// File output takes video metrics, and refuses what would leave a file empty.
+#[test]
+fn file_output_validates() {
+	let args = parse(&[
+		"--output-video",
+		"out.y4m",
+		"--output-audio",
+		"out.wav",
+		"--metrics",
+		"m.ndjson",
+	]);
+	assert!(args.files());
+	args.validate().unwrap();
+	args.supported().unwrap();
+	parse(&["--output-audio", "out.wav", "--video", "off"])
+		.validate()
+		.unwrap();
+	for flags in [
+		["--output-video", "out.y4m", "--video", "off"].as_slice(),
+		&["--output-audio", "out.wav", "--audio", "off"],
+		&["--output-video", "out.y4m", "--render", "kitty"],
+	] {
+		assert!(parse(flags).validate().is_err(), "{flags:?}");
+	}
+	// Device playback is what a build without `play` lacks.
+	assert_eq!(parse(&[]).supported().is_ok(), cfg!(feature = "play"));
 }
 
 /// The default measures the delay and skips audio past the library's default stretch

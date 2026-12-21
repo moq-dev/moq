@@ -529,7 +529,10 @@ async fn congested_join_restart_and_resume_open_sd_first() {
 		assert_eq!(player.stats().grant, low);
 
 		estimate.set(Some(Rate::from_mbps(10))).unwrap();
-		until(&mut player, |p| p.stats().video.as_deref() == Some("hd")).await;
+		until(&mut player, |p| {
+			p.stats().video.map(|video| video.rendition).as_deref() == Some("hd")
+		})
+		.await;
 		assert_eq!(std::mem::take(&mut *opens.0.lock().unwrap()), [720]);
 		player.set_paused(true);
 		until(&mut player, |p| p.stats().grant.is_none() && p.stats().video.is_none()).await;
@@ -555,12 +558,18 @@ async fn resizing_a_live_claim_switches_to_the_newly_funded_rendition() {
 	config.select = moq_mux::select::Broadcast::default().video(Default::default());
 	config.viewers = Some(Viewers::new(estimate.weak()));
 	let mut player = play(&origin, config);
-	until(&mut player, |p| p.stats().video.as_deref() == Some("sd")).await;
+	until(&mut player, |p| {
+		p.stats().video.map(|video| video.rendition).as_deref() == Some("sd")
+	})
+	.await;
 	assert_eq!(player.stats().grant, Some(Rate::from_kbps(625)));
 
 	let mut hd = video(&route, &catalog, "hd", 720, Some(2_000_000));
 	hd.write(picture(0)).unwrap();
-	until(&mut player, |p| p.stats().video.as_deref() == Some("hd")).await;
+	until(&mut player, |p| {
+		p.stats().video.map(|video| video.rendition).as_deref() == Some("hd")
+	})
+	.await;
 	assert_eq!(player.stats().grant, Some(Rate::from_kbps(2500)));
 }
 
@@ -581,7 +590,9 @@ async fn the_grant_switches_video_down_and_back_up() {
 	let mut player = play(&origin, config);
 	let mut frames = player.frames();
 	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
-	let playing = |name: &'static str| move |player: &Player| player.stats().video.as_deref() == Some(name);
+	let playing = |name: &'static str| {
+		move |player: &Player| player.stats().video.map(|video| video.rendition).as_deref() == Some(name)
+	};
 
 	until(&mut player, playing("hd")).await;
 	// Claimed up to what the best rendition needs over the margin.
@@ -647,7 +658,9 @@ async fn a_switch_taken_back_switches_down_again() {
 	let mut player = play(&origin, config);
 	let mut frames = player.frames();
 	let presenter = tokio::spawn(async move { while frames.next().await.is_some() {} });
-	let playing = |name: &'static str| move |player: &Player| player.stats().video.as_deref() == Some(name);
+	let playing = |name: &'static str| {
+		move |player: &Player| player.stats().video.map(|video| video.rendition).as_deref() == Some(name)
+	};
 	until(&mut player, playing("hd")).await;
 
 	// The switch down waits on a rendition that never answers, until the grant takes it back.

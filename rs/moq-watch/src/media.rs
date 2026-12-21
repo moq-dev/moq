@@ -14,7 +14,7 @@ use moq_mux::estimate::{Mode, Target};
 use moq_mux::sync::Producer as Presentation;
 
 use crate::Config;
-use crate::output::{Event, Output, Sink};
+use crate::output::{Event, Output, Playing, Sink};
 use crate::playback::{Half, Kind, Playback, Running, Switch, Track};
 use crate::select::{Bandwidth, Candidate as VideoCandidate, arrange, turned_away};
 use crate::timeline::Playhead;
@@ -193,7 +193,7 @@ impl<O: Output> Media<O> {
 		// rendition starts or the budget takes the switch back.
 		let mut steered: Option<Track> = None;
 		// The renditions last reported playing.
-		let mut reported: (Option<String>, Option<String>) = (None, None);
+		let mut reported: (Option<Playing>, Option<Playing>) = (None, None);
 		// Why nothing started, so a catalog this build can't play reports the
 		// reason instead of leaving a blank window up forever. The decoders are
 		// gated by platform and cargo feature (no AV1 without `nvidia`, say), so
@@ -306,7 +306,8 @@ impl<O: Output> Media<O> {
 							Some(ready) => {
 								spawned += 1;
 								let task = spawned;
-								tracing::info!(track = ready.name, decoder = ready.decoder.name(), "playing video rendition");
+								let decoder_name = ready.decoder.name().to_string();
+								tracing::info!(track = ready.name, decoder = decoder_name, "playing video rendition");
 								let (delay, held) = tokio::sync::watch::channel(None);
 								let player = Video {
 									report: Some(source.received(&ready.name)),
@@ -346,7 +347,7 @@ impl<O: Output> Media<O> {
 									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
 								});
 								// Stops the rendition it replaces, which played until now.
-								let showing = Showing { demand, shape: ready.shape, outranked };
+								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, outranked };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
 								steered = None;
 							}
@@ -398,7 +399,8 @@ impl<O: Output> Media<O> {
 								}
 							}
 							Some(ready) => {
-								tracing::info!(track = ready.name, decoder = ready.consumer.name(), "playing audio rendition");
+								let decoder_name = ready.consumer.name().to_string();
+								tracing::info!(track = ready.name, decoder = decoder_name, "playing audio rendition");
 								if speaker.is_none() {
 									// The device belongs to the player. Another broadcast
 									// identity cannot fix a failed local speaker.
@@ -452,7 +454,7 @@ impl<O: Output> Media<O> {
 									let result = until_stopped(playing.run(), stopped).await;
 									(Kind::Audio, task, result.map(|(finished, tail)| (finished, tail.map(|tail| (tail, track)))))
 								});
-								let listening = Listening { demand, control, outranked };
+								let listening = Listening { demand, decoder: decoder_name, control, outranked };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
 							}
 							None => audio.give_up(),
@@ -627,19 +629,25 @@ impl<O: Output> Media<O> {
 			}
 
 			let playing = (
-				video.running().map(|running| running.data.demand.name.clone()),
-				audio.running().map(|running| running.data.demand.name.clone()),
+				video.running().map(|running| Playing {
+					rendition: running.data.demand.name.clone(),
+					decoder: running.data.decoder.clone(),
+				}),
+				audio.running().map(|running| Playing {
+					rendition: running.data.demand.name.clone(),
+					decoder: running.data.decoder.clone(),
+				}),
 			);
 			if playing.0 != reported.0 {
 				self.output.send(Event::Rendition {
 					kind: Kind::Video,
-					name: playing.0.clone(),
+					playing: playing.0.clone(),
 				});
 			}
 			if playing.1 != reported.1 {
 				self.output.send(Event::Rendition {
 					kind: Kind::Audio,
-					name: playing.1.clone(),
+					playing: playing.1.clone(),
 				});
 			}
 			reported = playing;
@@ -1199,6 +1207,8 @@ impl Demand {
 /// finished, playing out what its sink holds, once the catalog moves it.
 struct Listening {
 	demand: Demand,
+	/// The backend decoding it.
+	decoder: String,
 	/// Retires it once the catalog moves it.
 	control: moq_audio::playout::Control,
 	/// Better-ranked renditions whose broadcasts were still pending when this one was picked.
@@ -1209,6 +1219,8 @@ struct Listening {
 /// snapshot drops its entry.
 struct Showing {
 	demand: Demand,
+	/// The backend decoding it.
+	decoder: String,
 	shape: Option<Orientation>,
 	/// Better-ranked renditions whose broadcasts were still pending when this one was picked.
 	outranked: Option<Outranked>,

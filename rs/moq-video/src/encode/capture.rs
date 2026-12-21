@@ -24,6 +24,7 @@ use moq_net::Timestamp;
 
 use crate::{Color, Error, FrameRate, Size, capture, thumbnail};
 
+use super::Rendition;
 use super::cuts::Cuts;
 use super::encoder::{self, Codec};
 use super::producer::{Producer, suffix};
@@ -104,84 +105,6 @@ pub struct Capture {
 	pub thumbnail: bool,
 }
 
-/// A smaller rendition a [`Capture`] scales from its frames, published as `video/<name>`.
-///
-/// Its bitrate is the default for its size, frame rate, and codec, which must come out below
-/// the next larger rendition's, or the capture fails once it learns the source's size.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Rendition {
-	name: String,
-	scale: f64,
-}
-
-impl Rendition {
-	/// A rendition named `name` holding `scale` of the captured pixels, such as 0.25 for half
-	/// the width and half the height.
-	///
-	/// Refuses a scale outside (0, 1), and a name that is empty or holds a `/`.
-	pub fn new(name: impl Into<String>, scale: f64) -> Result<Self, Error> {
-		let name = name.into();
-		if name.is_empty() || name.contains('/') {
-			return Err(Error::UnsupportedConfig(format!(
-				"rendition name `{name}` must be non-empty without a `/`"
-			)));
-		}
-		// Written so NaN fails too.
-		if !(scale > 0.0 && scale < 1.0) {
-			return Err(Error::UnsupportedConfig(format!(
-				"rendition `{name}` scale {scale} is not between 0 and 1"
-			)));
-		}
-		Ok(Self { name, scale })
-	}
-
-	/// The name, which publishes as `video/<name>`.
-	pub fn name(&self) -> &str {
-		&self.name
-	}
-
-	/// The fraction of the captured pixels it holds.
-	pub fn scale(&self) -> f64 {
-		self.scale
-	}
-
-	/// The track it publishes on.
-	fn track(&self) -> String {
-		format!("video/{}", self.name)
-	}
-
-	/// Its size for a `source` frame: each side scaled by the square root, rounded down to even
-	/// for 4:2:0 chroma.
-	fn size(&self, source: Size) -> Result<Size, Error> {
-		let ratio = self.scale.sqrt();
-		// Truncating is the rounding down; the product never exceeds the source side.
-		let side = |pixels: u32| (f64::from(pixels) * ratio) as u32 & !1;
-		let size = Size::new(side(source.width), side(source.height));
-		if size.width == 0 || size.height == 0 {
-			return Err(Error::UnsupportedConfig(format!(
-				"rendition `{}` scales a {source} source to nothing",
-				self.name
-			)));
-		}
-		Ok(size)
-	}
-}
-
-/// Parses `name=scale`, as the `moq` CLI's `--rendition` takes it.
-impl std::str::FromStr for Rendition {
-	type Err = Error;
-
-	fn from_str(arg: &str) -> Result<Self, Error> {
-		let (name, scale) = arg
-			.split_once('=')
-			.ok_or_else(|| Error::UnsupportedConfig(format!("expected NAME=SCALE, got `{arg}`")))?;
-		let scale = scale
-			.parse()
-			.map_err(|err| Error::UnsupportedConfig(format!("invalid rendition scale `{scale}`: {err}")))?;
-		Self::new(name, scale)
-	}
-}
-
 impl Capture {
 	/// The encoder for a `width` x `height` source at `framerate`, with these options.
 	fn encoder(&self, width: u32, height: u32, framerate: FrameRate) -> encoder::Config {
@@ -205,19 +128,11 @@ impl Capture {
 		color: Option<Color>,
 	) -> Result<Vec<encoder::Config>, Error> {
 		let mut configs = Vec::with_capacity(self.renditions.len() + 1);
-		for rendition in &self.renditions {
-			let size = rendition.size(source)?;
-			let mut config = self.encoder(size.width, size.height, framerate);
-			// Derived from the scaled size: the caller's bitrate is the captured rendition's.
-			config.bitrate = None;
-			// The encoder scales each frame on its own thread or device.
-			config.resize = Some(crate::resize::Config::default());
-			// A scaled frame keeps its source's space, which the scaled size could infer otherwise.
-			config.color = Some(color.unwrap_or_else(|| Color::infer(source)));
-			configs.push(config);
-		}
 		let mut captured = self.encoder(source.width, source.height, framerate);
 		captured.color = color;
+		for rendition in &self.renditions {
+			configs.push(rendition.config(&captured)?);
+		}
 		configs.push(captured);
 
 		let names = self.renditions.iter().map(Rendition::track);
@@ -330,7 +245,7 @@ pub fn publish_capture<E: CatalogExt>(
 		)));
 	}
 	// Ladder order, which every later step follows.
-	options.renditions.sort_by(|a, b| a.scale.total_cmp(&b.scale));
+	options.renditions.sort_by(|a, b| a.scale().total_cmp(&b.scale()));
 	let tracks = capture_tracks(broadcast.clone(), &catalog, &options)?;
 	let state = starting();
 	let finish = moq_mux::Stop::default();

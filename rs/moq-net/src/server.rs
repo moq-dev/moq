@@ -1069,6 +1069,13 @@ impl Handshake {
 		self.configure(|server| server.limits = limits)
 	}
 
+	/// Share `allocator`'s reservations with this session; see [`Server::with_allocator`].
+	/// Overrides any value from the [`Server`] builder, so a server can share one only with
+	/// the sessions it publishes to.
+	pub fn with_allocator(self, allocator: crate::bandwidth::Allocator) -> Self {
+		self.configure(|server| server.allocator = Some(allocator))
+	}
+
 	/// Price this session's link; see [`Server::with_cost`]. Overrides any value from the
 	/// [`Server`] builder, so a server can price a peer once it knows who it is.
 	pub fn with_cost(self, cost: impl Into<crate::origin::Cost>) -> Self {

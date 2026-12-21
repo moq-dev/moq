@@ -12,7 +12,7 @@ pub(super) async fn run(
 ) -> anyhow::Result<()> {
 	let path = start.args.metrics.clone();
 	// Audio only, so nothing decodes video.
-	let (mut player, speaker) = start.player(moq_video::Output::Cpu)?;
+	let (mut player, speaker) = start.speaker(moq_video::Output::Cpu)?;
 	let (mut metrics, observe) = match &path {
 		Some(path) => {
 			let (metrics, observe) = Metrics::create(path, player.clock(), player.playhead())?;
@@ -83,6 +83,14 @@ pub(super) async fn run(
 mod tests {
 	use super::super::Args;
 
+	fn connection(network: tokio::task::JoinSet<anyhow::Result<()>>) -> super::super::Connection {
+		super::super::Connection {
+			monitor: None,
+			network,
+			viewers: None,
+		}
+	}
+
 	#[tokio::test]
 	async fn audio_only_needs_no_display_event_loop() {
 		let producer = moq_tokio::origin::spawn();
@@ -90,6 +98,8 @@ mod tests {
 			echo: None,
 			catalog_format: None,
 			metrics: None,
+			output_video: None,
+			output_audio: None,
 			render: Default::default(),
 			vaapi_device: None,
 			v4l2_decoder: None,
@@ -102,7 +112,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { Ok(()) });
-		super::super::run(producer.consume(), "audio".into(), args, None, network, None)
+		super::super::run(producer.consume(), "audio".into(), args, None, connection(network))
 			.await
 			.unwrap();
 	}
@@ -118,6 +128,8 @@ mod tests {
 			echo: None,
 			catalog_format: None,
 			metrics: Some(path.clone()),
+			output_video: None,
+			output_audio: None,
 			render: Default::default(),
 			vaapi_device: None,
 			v4l2_decoder: None,
@@ -130,7 +142,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { Ok(()) });
-		super::super::run(producer.consume(), "audio".into(), args, None, network, None)
+		super::super::run(producer.consume(), "audio".into(), args, None, connection(network))
 			.await
 			.unwrap();
 
@@ -149,6 +161,8 @@ mod tests {
 			echo: None,
 			catalog_format: None,
 			metrics: None,
+			output_video: None,
+			output_audio: None,
 			render: Default::default(),
 			vaapi_device: None,
 			v4l2_decoder: None,
@@ -161,7 +175,7 @@ mod tests {
 		};
 		let mut network = tokio::task::JoinSet::new();
 		network.spawn(async { anyhow::bail!("transport test failure") });
-		let error = super::super::run(producer.consume(), "audio".into(), args, None, network, None)
+		let error = super::super::run(producer.consume(), "audio".into(), args, None, connection(network))
 			.await
 			.unwrap_err();
 		assert!(format!("{error:#}").contains("transport test failure"));

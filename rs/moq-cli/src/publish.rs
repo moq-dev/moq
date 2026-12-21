@@ -1,6 +1,8 @@
 use anyhow::Context;
 use moq_mux::container::{flv, fmp4, mp4, ts};
 
+mod file;
+
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
 pub enum PublishFormat {
@@ -19,7 +21,6 @@ pub enum PublishFormat {
 }
 
 /// Command-line adapter for [`moq_video::encode::Codec`].
-#[cfg(feature = "capture")]
 #[derive(usage_rs::ValueEnum, Clone, Copy, Default)]
 pub enum VideoCodec {
 	/// H.264 / AVC (the default; widest support).
@@ -29,7 +30,6 @@ pub enum VideoCodec {
 	H265,
 }
 
-#[cfg(feature = "capture")]
 impl From<VideoCodec> for moq_video::encode::Codec {
 	fn from(codec: VideoCodec) -> Self {
 		match codec {
@@ -40,7 +40,6 @@ impl From<VideoCodec> for moq_video::encode::Codec {
 }
 
 /// When a captured medium produces a track.
-#[cfg(feature = "capture")]
 #[derive(usage_rs::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
 	/// Capture and encode for the whole publish.
@@ -52,24 +51,25 @@ pub enum Mode {
 	Off,
 }
 
-/// Device capture options. Video (camera/screen -> H.264/H.265) maps to
-/// `moq-video`; audio (microphone/system -> Opus) to `moq-audio`. Both are
+/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265) maps to
+/// `moq-video`; audio (microphone/system/WAV file -> Opus) to `moq-audio`. Both are
 /// captured by default; use `--video off` / `--audio off` to publish only one.
 ///
-/// The video source is one of `--camera` / `--display` / `--window` / `--app`,
-/// and the audio source one of `--microphone` / `--system-audio` / `--app-audio`, defaulting to
-/// the default camera and microphone. Run `moq devices` to list the ids each one
-/// takes.
-#[cfg(feature = "capture")]
+/// The video source is one of `--camera` / `--display` / `--window` / `--app` / `--video-file`,
+/// and the audio source one of `--microphone` / `--system-audio` / `--app-audio` / `--audio-file`,
+/// defaulting to the default camera and microphone. Run `moq devices` to list the ids each one
+/// takes. Device sources need a build with the `capture` feature; files need none.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
-#[usage(group("video-source"))]
-#[usage(group("audio-source"))]
+// Without device sources a file is each medium's only one, which needs no group.
+#[cfg_attr(feature = "capture", usage(group("video-source")))]
+#[cfg_attr(feature = "capture", usage(group("audio-source")))]
 pub struct CaptureArgs {
 	/// Capture a camera, by the id `moq devices` reports (an AVFoundation
 	/// `uniqueID`, `/dev/videoN` path, `pipewire:` node, or Media Foundation
 	/// symbolic link).
 	/// Bare `--camera`, or no source flag at all, opens the default camera.
+	#[cfg(feature = "capture")]
 	#[usage(long, group = "video-source")]
 	pub camera: Option<Option<String>>,
 
@@ -78,6 +78,7 @@ pub struct CaptureArgs {
 	/// portal picker (requires the `pipewire` feature), which a source picked
 	/// earlier skips until its grant in `$XDG_STATE_HOME/moq/portal/` is
 	/// deleted. Wayland accepts only the XWayland `x11:` ids it lists.
+	#[cfg(feature = "capture")]
 	#[usage(long, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
@@ -86,15 +87,24 @@ pub struct CaptureArgs {
 	/// (requires the `pipewire` feature); no window id is needed. A window
 	/// picked earlier skips it until its grant in `$XDG_STATE_HOME/moq/portal/`
 	/// is deleted.
+	#[cfg(feature = "capture")]
 	#[usage(long, group = "video-source")]
 	pub window: Option<Option<String>>,
 
 	/// Capture every window of an application, by the bundle id `moq devices`
 	/// reports. Windows opened later are included. macOS only.
+	#[cfg(feature = "capture")]
 	#[usage(long, group = "video-source")]
 	pub app: Option<String>,
 
+	/// Read video from a YUV4MPEG2 file (progressive 8-bit 4:2:0), paced at its header's
+	/// framerate as a camera would deliver it. Needs no device support.
+	#[usage(long, value_name = "Y4M", value_hint = usage_rs::ValueHint::FilePath, extensions("y4m"))]
+	#[cfg_attr(feature = "capture", usage(group = "video-source"))]
+	pub video_file: Option<std::path::PathBuf>,
+
 	/// Hide the mouse cursor. Display/window/app capture only.
+	#[cfg(feature = "capture")]
 	#[usage(long)]
 	pub no_cursor: bool,
 
@@ -103,14 +113,17 @@ pub struct CaptureArgs {
 	pub no_thumbnail: bool,
 
 	/// Requested capture width. The source snaps to its nearest supported mode.
+	#[cfg(feature = "capture")]
 	#[usage(long)]
 	pub width: Option<u32>,
 
 	/// Requested capture height.
+	#[cfg(feature = "capture")]
 	#[usage(long)]
 	pub height: Option<u32>,
 
 	/// Capture/encode framerate. Omit to use the source's reported rate.
+	#[cfg(feature = "capture")]
 	#[usage(long)]
 	pub fps: Option<u32>,
 
@@ -142,6 +155,7 @@ pub struct CaptureArgs {
 	/// Capture a microphone, by the id `moq devices` reports. Bare
 	/// `--microphone`, or no audio source flag, opens the default input. It is
 	/// encoded as voice, which sends nothing while its talker is silent.
+	#[cfg(feature = "capture")]
 	#[usage(long, group = "audio-source")]
 	pub microphone: Option<Option<String>>,
 
@@ -149,6 +163,7 @@ pub struct CaptureArgs {
 	/// machine is playing. macOS and Windows leave out this process, and macOS
 	/// needs the Screen Recording permission. Linux records the default output's
 	/// monitor and needs the `pipewire` feature. It is encoded as music.
+	#[cfg(feature = "capture")]
 	#[usage(long, group = "audio-source")]
 	pub system_audio: bool,
 
@@ -160,8 +175,20 @@ pub struct CaptureArgs {
 	/// reopens like any device, so an app restarted within the retry window is
 	/// picked back up. Windows, and Linux with the `pipewire` feature. It is
 	/// encoded as music.
+	#[cfg(feature = "capture")]
 	#[usage(long, group = "audio-source")]
 	pub app_audio: Option<String>,
+
+	/// Read audio from a 48 kHz mono or stereo WAV file (16-bit PCM or 32-bit float), paced in
+	/// real time and encoded as music. Needs no device support.
+	#[usage(long, value_name = "WAV", value_hint = usage_rs::ValueHint::FilePath, extensions("wav"))]
+	#[cfg_attr(feature = "capture", usage(group = "audio-source"))]
+	pub audio_file: Option<std::path::PathBuf>,
+
+	/// Start `--video-file` and `--audio-file` over at their end rather than finishing the
+	/// broadcast, publishing until stopped.
+	#[usage(long = "loop")]
+	pub looping: bool,
 
 	/// Target audio bitrate in bits per second (Opus). Omit for the codec default.
 	#[usage(long)]
@@ -408,12 +435,9 @@ type Grant = crate::portal::Grant;
 #[cfg(all(feature = "capture", not(all(target_os = "linux", feature = "pipewire"))))]
 type Grant = std::convert::Infallible;
 
-#[cfg_attr(
-	feature = "capture",
-	expect(
-		clippy::large_enum_variant,
-		reason = "exactly one Source exists per process, so the gap between Stream and the larger Capture config is irrelevant"
-	)
+#[expect(
+	clippy::large_enum_variant,
+	reason = "exactly one Source exists per process, so the gap between its variants is irrelevant"
 )]
 enum Source {
 	/// Decode a container read from stdin.
@@ -435,6 +459,15 @@ enum Source {
 		audio: Option<(moq_audio::capture::Config, moq_audio::encode::Options, bool)>,
 		/// Withholds the catalog until [`Publish::run`] starts the encoders, so the `stats` and
 		/// `echo` sections set before then ride the first catalog rather than an empty one.
+		gate: moq_mux::catalog::Reserved,
+	},
+	/// Pace Y4M and WAV files into the encoders, as [`Self::Capture`] does a camera and
+	/// microphone.
+	Files {
+		broadcast: moq_net::broadcast::Producer,
+		catalog: moq_mux::catalog::Producer,
+		files: Box<file::Files>,
+		/// As [`Self::Capture`]'s.
 		gate: moq_mux::catalog::Reserved,
 	},
 }
@@ -639,7 +672,6 @@ impl Publish {
 	///
 	/// Audio and video share one allocator, so the video encoder targets what's
 	/// left after audio's reservation rather than the whole uplink.
-	#[cfg(feature = "capture")]
 	pub fn capture(
 		route: moq_net::origin::Route,
 		args: &CaptureArgs,
@@ -649,7 +681,47 @@ impl Publish {
 		let mut broadcast = route.broadcast().clone();
 		let config = moq_mux::catalog::Config::default().with_max_age(max_age);
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
+		if args.files() {
+			let files = Box::new(file::Files::open(args, bandwidth)?);
+			return Ok(Self::capturing(
+				route,
+				broadcast.clone(),
+				Source::Files {
+					broadcast,
+					gate: catalog.reserve(),
+					catalog,
+					files,
+				},
+			));
+		}
+		#[cfg(feature = "capture")]
+		return Self::devices(route, broadcast, catalog, args, bandwidth);
+		#[cfg(not(feature = "capture"))]
+		anyhow::bail!("this `moq` was built without device capture; pass --video-file and --audio-file")
+	}
 
+	/// A capture publishing `source` onto `broadcast`.
+	fn capturing(route: moq_net::origin::Route, broadcast: moq_net::broadcast::Producer, source: Source) -> Self {
+		Self {
+			source,
+			broadcast: Some(broadcast),
+			route: Some(route),
+			announce: false,
+			report: None,
+			linger: moq_mux::Linger::DEFAULT,
+			sections: Sections::default(),
+		}
+	}
+
+	/// [`capture`](Self::capture) from devices.
+	#[cfg(feature = "capture")]
+	fn devices(
+		route: moq_net::origin::Route,
+		broadcast: moq_net::broadcast::Producer,
+		catalog: moq_mux::catalog::Producer,
+		args: &CaptureArgs,
+		bandwidth: moq_net::bandwidth::Allocator,
+	) -> anyhow::Result<Self> {
 		let video = if args.video == Mode::Off {
 			None
 		} else {
@@ -670,22 +742,18 @@ impl Publish {
 		let audio = (args.audio != Mode::Off).then(|| args.audio_capture(bandwidth));
 		anyhow::ensure!(video.is_some() || audio.is_some(), "nothing to capture");
 
-		Ok(Self {
-			source: Source::Capture {
-				broadcast: broadcast.clone(),
+		Ok(Self::capturing(
+			route,
+			broadcast.clone(),
+			Source::Capture {
+				broadcast,
 				gate: catalog.reserve(),
 				catalog,
 				video,
 				grant,
 				audio,
 			},
-			broadcast: Some(broadcast),
-			route: Some(route),
-			announce: false,
-			report: None,
-			linger: moq_mux::Linger::DEFAULT,
-			sections: Sections::default(),
-		})
+		))
 	}
 
 	/// Name a media report track in the catalog's `stats` section and write it beside the
@@ -710,6 +778,9 @@ impl Publish {
 			},
 			#[cfg(feature = "capture")]
 			Source::Capture { broadcast, catalog, .. } => {
+				crate::report::Stats::new(&mut broadcast.clone(), catalog, connection)?
+			}
+			Source::Files { broadcast, catalog, .. } => {
 				crate::report::Stats::new(&mut broadcast.clone(), catalog, connection)?
 			}
 		};
@@ -738,6 +809,7 @@ impl Publish {
 			},
 			#[cfg(feature = "capture")]
 			Source::Capture { catalog, .. } => catalog.mutate(|catalog| catalog.echo = Some(echo), None)?,
+			Source::Files { catalog, .. } => catalog.mutate(|catalog| catalog.echo = Some(echo), None)?,
 		}
 		Ok(self)
 	}
@@ -759,6 +831,7 @@ impl Publish {
 			(Source::Stream { .. }, Some(_)) => self.announce = true,
 			#[cfg(feature = "capture")]
 			(Source::Capture { .. }, Some(route)) => route.announce().context("failed to announce broadcast")?,
+			(Source::Files { .. }, Some(route)) => route.announce().context("failed to announce broadcast")?,
 		}
 		Ok(())
 	}
@@ -793,7 +866,67 @@ impl Publish {
 				audio,
 				gate,
 			} => crate::boxed(|| capture(broadcast, catalog, (video, grant), audio, gate, self.report, stop)).await,
+			Source::Files {
+				broadcast,
+				catalog,
+				files,
+				gate,
+			} => {
+				let publish = Files {
+					broadcast,
+					catalog,
+					report: self.report,
+					linger: self.linger,
+				};
+				crate::boxed(|| publish.run(*files, gate, stop)).await
+			}
 		}
+	}
+}
+
+/// What a file capture publishes onto, and how it ends.
+struct Files {
+	broadcast: moq_net::broadcast::Producer,
+	catalog: moq_mux::catalog::Producer,
+	report: Option<crate::report::Stats>,
+	linger: std::time::Duration,
+}
+
+impl Files {
+	/// Pace `files` into the encoders, writing the report beside them, then serve the finished
+	/// broadcast for the linger once they end. A failure drops every track unfinished.
+	async fn run(
+		self,
+		files: file::Files,
+		gate: moq_mux::catalog::Reserved,
+		stop: moq_mux::Stop,
+	) -> anyhow::Result<()> {
+		let Self {
+			broadcast,
+			mut catalog,
+			mut report,
+			linger,
+		} = self;
+		// Held until the encoders have registered their renditions, so the first catalog lists them.
+		let publish = crate::boxed(|| files.run(&broadcast, &catalog, &stop, gate));
+		let finished = match report.as_mut() {
+			Some(report) => tokio::select! {
+				finished = publish => finished,
+				never = report.run() => match never {},
+			},
+			None => publish.await,
+		}?;
+		if let Some(report) = &mut report {
+			report.finish();
+		}
+		catalog.finish()?;
+		if stop.is_stopped() {
+			return Ok(());
+		}
+		tracing::info!(?linger, "files ended; serving the finished broadcast");
+		let tail = moq_mux::Linger::new([broadcast], (finished, catalog, report), linger);
+		crate::moq::until_stopped(&stop, tail.wait()).await;
+		Ok(())
 	}
 }
 
@@ -1337,7 +1470,6 @@ fn feed(
 	Ok(None)
 }
 
-#[cfg(feature = "capture")]
 impl CaptureArgs {
 	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		let mut found = moq_tokio::cli::Deprecated::default();
@@ -1350,24 +1482,78 @@ impl CaptureArgs {
 		found
 	}
 
-	/// Refuse disabled sources and an invocation with nothing to capture before publishing.
+	/// Refuse disabled sources, mixed file and device sources, and an invocation with nothing
+	/// to capture before publishing.
 	pub(crate) fn validate(&self) -> anyhow::Result<()> {
 		anyhow::ensure!(
 			self.video != Mode::Off || self.audio != Mode::Off,
 			"--video off and --audio off leave nothing to capture"
 		);
 		anyhow::ensure!(
-			self.video != Mode::Off
-				|| (self.camera.is_none() && self.display.is_none() && self.window.is_none() && self.app.is_none()),
-			"--video off conflicts with --camera, --display, --window, and --app"
+			self.video != Mode::Off || !self.video_device_named() && self.video_file.is_none(),
+			"--video off conflicts with --camera, --display, --window, --app, and --video-file"
 		);
 		anyhow::ensure!(
-			self.audio != Mode::Off || (self.microphone.is_none() && !self.system_audio && self.app_audio.is_none()),
-			"--audio off conflicts with --microphone, --system-audio, and --app-audio"
+			self.audio != Mode::Off || !self.audio_device_named() && self.audio_file.is_none(),
+			"--audio off conflicts with --microphone, --system-audio, --app-audio, and --audio-file"
+		);
+		// The files pace on their own clock and end, which a live device does neither of.
+		let video_file = self.video != Mode::Off && self.video_file.is_some();
+		let audio_file = self.audio != Mode::Off && self.audio_file.is_some();
+		let video_device = self.video != Mode::Off && self.video_file.is_none();
+		let audio_device = self.audio != Mode::Off && self.audio_file.is_none();
+		anyhow::ensure!(
+			!(video_file && audio_device || audio_file && video_device),
+			"a file source can't be mixed with a device source: pass --video-file and --audio-file together, or --video off / --audio off"
+		);
+		if !self.files() {
+			anyhow::ensure!(!self.looping, "--loop needs --video-file or --audio-file");
+			anyhow::ensure!(
+				cfg!(feature = "capture"),
+				"this `moq` was built without device capture (the `capture` feature): pass --video-file and --audio-file, or --video off / --audio off"
+			);
+		}
+		#[cfg(feature = "capture")]
+		anyhow::ensure!(
+			!video_file || self.width.is_none() && self.height.is_none() && self.fps.is_none() && !self.no_cursor,
+			"--width, --height, --fps, and --no-cursor configure a device, not --video-file"
 		);
 		Ok(())
 	}
 
+	/// Whether every captured medium comes from a file.
+	pub(crate) fn files(&self) -> bool {
+		(self.video == Mode::Off || self.video_file.is_some()) && (self.audio == Mode::Off || self.audio_file.is_some())
+	}
+
+	/// Whether a flag names a video device.
+	fn video_device_named(&self) -> bool {
+		#[cfg(feature = "capture")]
+		return self.camera.is_some() || self.display.is_some() || self.window.is_some() || self.app.is_some();
+		#[cfg(not(feature = "capture"))]
+		false
+	}
+
+	/// Whether a flag names an audio device.
+	fn audio_device_named(&self) -> bool {
+		#[cfg(feature = "capture")]
+		return self.microphone.is_some() || self.system_audio || self.app_audio.is_some();
+		#[cfg(not(feature = "capture"))]
+		false
+	}
+
+	/// The encoder implementation `--software` / `--hardware` ask for.
+	pub(crate) fn backend(&self) -> moq_video::encode::Backend {
+		if self.software {
+			moq_video::encode::Backend::Software
+		} else if self.hardware {
+			moq_video::encode::Backend::Hardware
+		} else {
+			moq_video::encode::Backend::Auto
+		}
+	}
+
+	#[cfg(feature = "capture")]
 	/// The video source named by the flags, defaulting to the default camera.
 	/// The `video-source` arg group makes these mutually exclusive, so the order
 	/// here only decides the default.
@@ -1401,7 +1587,7 @@ impl CaptureArgs {
 	/// The kind of source the system portal picks for these flags: bare
 	/// `--window`, or bare `--display` on Wayland, which has no main display to
 	/// name.
-	#[cfg(all(target_os = "linux", feature = "pipewire"))]
+	#[cfg(all(feature = "capture", target_os = "linux", feature = "pipewire"))]
 	fn portal(&self) -> Option<moq_video::capture::portal::Kind> {
 		use moq_video::capture::portal::Kind;
 
@@ -1412,6 +1598,7 @@ impl CaptureArgs {
 		}
 	}
 
+	#[cfg(feature = "capture")]
 	fn video_config(&self) -> anyhow::Result<moq_video::capture::Config> {
 		let mut config = moq_video::capture::Config::default();
 		config.source = self.video_source()?;
@@ -1429,18 +1616,13 @@ impl CaptureArgs {
 		Ok(config)
 	}
 
+	#[cfg(feature = "capture")]
 	fn video_capture(&self, bandwidth: moq_net::bandwidth::Allocator) -> anyhow::Result<moq_video::encode::Capture> {
 		let mut options = moq_video::encode::Capture::default();
 		options.capture = self.video_config()?;
 		options.bitrate = self.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		options.codec = self.codec.into();
-		options.backend = if self.software {
-			moq_video::encode::Backend::Software
-		} else if self.hardware {
-			moq_video::encode::Backend::Hardware
-		} else {
-			moq_video::encode::Backend::Auto
-		};
+		options.backend = self.backend();
 		options.bandwidth = bandwidth;
 		options.on_demand = self.video == Mode::Demand;
 		options.device = crate::device(&self.vaapi_device, &self.v4l2_encoder);
@@ -1449,6 +1631,7 @@ impl CaptureArgs {
 		Ok(options)
 	}
 
+	#[cfg(feature = "capture")]
 	/// The audio source named by the flags, defaulting to the default
 	/// microphone. The `audio-source` arg group makes these mutually exclusive.
 	fn audio_source(&self) -> moq_audio::capture::Source {
@@ -1463,12 +1646,14 @@ impl CaptureArgs {
 		}
 	}
 
+	#[cfg(feature = "capture")]
 	fn audio_config(&self) -> moq_audio::capture::Config {
 		let mut config = moq_audio::capture::Config::default();
 		config.source = self.audio_source();
 		config
 	}
 
+	#[cfg(feature = "capture")]
 	/// The audio encode settings. `track` is left unset so the name derives
 	/// from the codec, the way the video side names its track; consumers find
 	/// it through the catalog either way. The source sets the kind, as
@@ -1488,6 +1673,7 @@ impl CaptureArgs {
 		options
 	}
 
+	#[cfg(feature = "capture")]
 	/// The audio counterpart to [`video_capture`](Self::video_capture).
 	fn audio_capture(
 		&self,
@@ -1937,13 +2123,6 @@ pub(crate) mod tests {
 			Default::default(),
 		)
 		.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { mut decoder, .. } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2018,13 +2197,6 @@ pub(crate) mod tests {
 			Default::default(),
 		)
 		.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { mut decoder, .. } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2156,13 +2328,6 @@ pub(crate) mod tests {
 
 			let origin = moq_tokio::origin::spawn();
 			let publish = publish_passthrough(&origin);
-			#[cfg_attr(
-				not(feature = "capture"),
-				expect(
-					irrefutable_let_patterns,
-					reason = "`Source::Capture` exists only with the capture feature"
-				)
-			)]
 			let Source::Stream { mut decoder, .. } = publish.source else {
 				panic!("expected a stream source");
 			};
@@ -2311,13 +2476,6 @@ pub(crate) mod tests {
 		let _upstream = passthrough_link(version, &publisher, &relay).await;
 		let _downstream = passthrough_link(version, &relay, &viewer).await;
 		let publish = publish_passthrough(&publisher);
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { mut decoder, .. } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2391,13 +2549,6 @@ pub(crate) mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn ts_import_anchors_the_catalog_clock_on_arrival() {
 		let (publish, consumer) = ts_stdin();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { mut decoder, .. } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2451,13 +2602,6 @@ pub(crate) mod tests {
 		};
 		assert!(!published(), "a catalog went out before the input declared a track");
 
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { mut decoder, .. } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2499,13 +2643,6 @@ pub(crate) mod tests {
 		}
 
 		let (publish, _) = ts_stdin();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2545,13 +2682,6 @@ pub(crate) mod tests {
 			file.flush().unwrap();
 			let input = tokio::fs::File::open(file.path()).await.unwrap();
 			let (publish, _) = ts_stdin();
-			#[cfg_attr(
-				not(feature = "capture"),
-				expect(
-					irrefutable_let_patterns,
-					reason = "`Source::Capture` exists only with the capture feature"
-				)
-			)]
 			let Source::Stream { decoder, catalog } = publish.source else {
 				panic!("expected a stream source");
 			};
@@ -2570,13 +2700,6 @@ pub(crate) mod tests {
 		let (publish, consumer) = ts_stdin();
 		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
 
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2603,10 +2726,6 @@ pub(crate) mod tests {
 		use tokio::io::AsyncWriteExt;
 		let (publish, consumer) = ts_stdin();
 		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(irrefutable_let_patterns, reason = "capture is disabled")
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected stdin");
 		};
@@ -2655,7 +2774,10 @@ pub(crate) mod tests {
 				source: Source::Stream { decoder, catalog },
 				broadcast,
 				..
-			} = publish;
+			} = publish
+			else {
+				panic!("expected a stream source");
+			};
 			let stop = moq_mux::Stop::default();
 			stop.stop();
 			let publication = Publication {
@@ -2692,7 +2814,10 @@ pub(crate) mod tests {
 				source: Source::Stream { decoder, catalog },
 				broadcast,
 				..
-			} = publish;
+			} = publish
+			else {
+				panic!("expected a stream source");
+			};
 			let stop = moq_mux::Stop::default();
 			let (mut stdin, input) = tokio::io::duplex(bytes.len());
 			stdin.write_all(bytes).await.unwrap();
@@ -2726,7 +2851,10 @@ pub(crate) mod tests {
 			source: Source::Stream { decoder, catalog },
 			broadcast,
 			..
-		} = publish;
+		} = publish
+		else {
+			panic!("expected a stream source");
+		};
 		let stop = moq_mux::Stop::default();
 		let (mut stdin, input) = tokio::io::duplex(data.len());
 		stdin.write_all(&data[..data.len() * 3 / 4]).await.unwrap();
@@ -2755,13 +2883,6 @@ pub(crate) mod tests {
 		)
 		.unwrap();
 		let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&consumer).await.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2881,13 +3002,6 @@ pub(crate) mod tests {
 		let consumer = broadcast.consume();
 		let publish = Publish::new(broadcast, &PublishFormat::Fmp4 { cmaf: false }, Default::default()).unwrap();
 		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -2931,13 +3045,6 @@ pub(crate) mod tests {
 				moq_net::Path::from_static("event.hang"),
 				Default::default(),
 			);
-			#[cfg_attr(
-				not(feature = "capture"),
-				expect(
-					irrefutable_let_patterns,
-					reason = "`Source::Capture` exists only with the capture feature"
-				)
-			)]
 			let Source::Stream { decoder, catalog } = publish.source else {
 				panic!("expected a stream source");
 			};
@@ -2988,13 +3095,6 @@ pub(crate) mod tests {
 		let consumer = broadcast.consume();
 		let publish = Publish::new(broadcast, &PublishFormat::H264, Default::default()).unwrap();
 		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -3057,13 +3157,6 @@ pub(crate) mod tests {
 		let decode_frames = |stop_early: bool| async move {
 			let (publish, consumer) = ts_stdin();
 			let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
-			#[cfg_attr(
-				not(feature = "capture"),
-				expect(
-					irrefutable_let_patterns,
-					reason = "`Source::Capture` exists only with the capture feature"
-				)
-			)]
 			let Source::Stream { decoder, catalog } = publish.source else {
 				panic!("expected a stream source");
 			};
@@ -3134,13 +3227,6 @@ pub(crate) mod tests {
 		let (publish, consumer) = ts_stdin();
 		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
 
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -3252,13 +3338,6 @@ pub(crate) mod tests {
 			Default::default(),
 		)
 		.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -3299,13 +3378,6 @@ pub(crate) mod tests {
 			.unwrap();
 			// A TS import announces through its own route.
 			let pending = publish.route.clone().map(|route| Pending::new(route).unwrap());
-			#[cfg_attr(
-				not(feature = "capture"),
-				expect(
-					irrefutable_let_patterns,
-					reason = "`Source::Capture` exists only with the capture feature"
-				)
-			)]
 			let Source::Stream { decoder, catalog } = publish.source else {
 				panic!("expected a stream source");
 			};
@@ -3368,13 +3440,6 @@ pub(crate) mod tests {
 			.subscribe(None)
 			.await
 			.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("stream source");
 		};
@@ -3414,13 +3479,6 @@ pub(crate) mod tests {
 			moq_net::path::Relative::new("viewer").unwrap(),
 		))
 		.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("expected a stream source");
 		};
@@ -3505,10 +3563,6 @@ pub(crate) mod tests {
 			Default::default(),
 		)
 		.unwrap();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(irrefutable_let_patterns, reason = "capture is disabled")
-		)]
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("a stream source");
 		};
@@ -3651,13 +3705,6 @@ pub(crate) mod tests {
 			.unwrap();
 			// A TS import announces through its own route.
 			let pending = publish.route.clone().map(|route| Pending::new(route).unwrap());
-			#[cfg_attr(
-				not(feature = "capture"),
-				expect(
-					irrefutable_let_patterns,
-					reason = "`Source::Capture` exists only with the capture feature"
-				)
-			)]
 			let Source::Stream { decoder, catalog } = publish.source else {
 				panic!("expected a stream source");
 			};
@@ -3772,13 +3819,6 @@ pub(crate) mod tests {
 		let _clock =
 			kio::clock::Deadlines::with_wall(kio::clock::Instant::ZERO, kio::clock::Manual::WALL_START).enter();
 		let (mut publish, _) = ts_stdin();
-		#[cfg_attr(
-			not(feature = "capture"),
-			expect(
-				irrefutable_let_patterns,
-				reason = "`Source::Capture` exists only with the capture feature"
-			)
-		)]
 		let Source::Stream { decoder, .. } = &mut publish.source else {
 			panic!("expected a stream source");
 		};

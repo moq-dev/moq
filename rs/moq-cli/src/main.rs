@@ -14,6 +14,7 @@ mod devices;
 mod fetch;
 mod follow;
 mod hls;
+mod inbound;
 #[cfg(test)]
 mod integration;
 mod moq;
@@ -29,8 +30,10 @@ mod srt;
 mod subscribe;
 #[cfg(feature = "transcode")]
 mod transcode;
+mod wav;
 mod web;
 mod webrtc;
+mod y4m;
 
 use args::{Command, Export, ExportSink, Import, ImportSource, Invocation, MoqSide, TsImport, TsProgram};
 use publish::Publish;
@@ -47,7 +50,6 @@ static ALLOC: moq_tokio::jemalloc::Allocator = moq_tokio::jemalloc::Allocator;
 
 /// The device a render node flag (`--vaapi-device`) and a V4L2 node flag name.
 /// Each command declares the two in conflict, so at most one is set.
-#[cfg(any(feature = "capture", feature = "transcode", feature = "play"))]
 fn device(render: &Option<std::path::PathBuf>, video: &Option<std::path::PathBuf>) -> moq_video::Device {
 	match (render, video) {
 		(Some(node), _) => moq_video::Device::Render(node.clone()),
@@ -92,6 +94,7 @@ async fn spawn_server(
 	cluster: &moq_relay::cluster::Cluster,
 	net: &Net,
 	directions: Directions,
+	inbound: Option<inbound::Inbound>,
 ) -> anyhow::Result<(moq_relay::cluster::Started, Option<Shutdown>)> {
 	if !moq.serves() {
 		let started = boxed(|| cluster.clone().start())
@@ -140,6 +143,7 @@ async fn spawn_server(
 			shutdown: shutdown.clone(),
 			lan: moq.lan(),
 			public_quic: moq.server.bind.is_some(),
+			inbound,
 		},
 	);
 
@@ -189,6 +193,8 @@ struct Serving {
 	shutdown: moq_relay::shutdown::Observer,
 	lan: bool,
 	public_quic: bool,
+	/// The estimate the local publishers follow, from the sessions they publish to.
+	inbound: Option<inbound::Inbound>,
 }
 
 /// Admit one ordinary client through its lease and serve it until it closes.
@@ -231,11 +237,17 @@ impl Serving {
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
 		}
 
+		// Only a session this endpoint publishes to carries the encoders' media, so only its
+		// estimate bounds them and only it probes for their reservations.
+		let inbound = self.inbound.as_ref().filter(|_| publish.is_some());
 		if let Some(publish) = publish {
 			request = request.with_publisher(publish.consume());
 		}
 		if let Some(subscribe) = subscribe {
 			request = request.with_subscriber(subscribe);
+		}
+		if let Some(inbound) = inbound {
+			request = request.with_allocator(inbound.allocator());
 		}
 		let serving = self.shutdown.serve();
 		let session = self
@@ -244,7 +256,14 @@ impl Serving {
 			.await
 			.ok_or_else(|| anyhow::anyhow!("the SETUP reply was still pending at the drain deadline"))??;
 
-		moq_relay::supervise(session, lease, serving, None).await
+		let supervised = moq_relay::supervise(session.clone(), lease, serving, None);
+		match inbound {
+			Some(inbound) => tokio::select! {
+				result = supervised => result,
+				() = inbound.follow(session) => unreachable!("follows until dropped"),
+			},
+			None => supervised.await,
+		}
 	}
 }
 
@@ -382,11 +401,8 @@ async fn run() -> anyhow::Result<()> {
 
 	let mut cli = boxed(Invocation::parse).await;
 	// Tracing into the alternate screen corrupts both image placement and the cell diff.
-	#[cfg(feature = "play")]
-	let drawing = matches!(cli.stages.as_slice(), [Command::Play(args)] if args.terminal())
+	let drawing = matches!(cli.stages.as_slice(), [Command::Play(args)] if args.terminal() && !args.files())
 		&& std::io::IsTerminal::is_terminal(&std::io::stderr());
-	#[cfg(not(feature = "play"))]
-	let drawing = false;
 	if !drawing {
 		cli.log.init()?;
 	}
@@ -449,7 +465,6 @@ async fn run() -> anyhow::Result<()> {
 			match stages.remove(0) {
 				Command::Fetch(args) => return boxed(|| fetch::run(cli.moq, args, net)).await,
 				Command::Announced(args) => return boxed(|| announced::run(cli.moq, args, net)).await,
-				#[cfg(feature = "play")]
 				Command::Play(args) => return boxed(|| run_play(cli.moq, args, net)).await,
 				#[cfg(feature = "transcode")]
 				Command::Transcode(args) => return boxed(|| transcode::run(cli.moq, args, net)).await,
@@ -505,11 +520,12 @@ impl Directions {
 /// Returns the dial's [`Connecting`](moq_tokio::Connecting), if any, which may still be
 /// dialing, for a graceful close, and an allocator over the uplink's bandwidth estimate, for the sources that
 /// share it. Capture encoders follow their slice; passthrough imports reserve
-/// their peak-hold bitrate so the encoder sees what is left. Only an outbound
-/// client has an estimate: a `--listen` publisher's sessions are inbound and
-/// never surfaced here, so it gets an
-/// [`unlimited`](moq_net::bandwidth::Allocator::unlimited) allocator and those
-/// sources encode at their configured rate.
+/// their peak-hold bitrate so the encoder sees what is left. A `--listen`
+/// publisher follows the lowest send estimate among the inbound sessions it
+/// publishes to (see [`inbound`]), and one that also dials follows the lower of
+/// that and the uplink's. With neither, the allocator is
+/// [`unlimited`](moq_net::bandwidth::Allocator::unlimited) and those sources encode
+/// at their configured rate.
 ///
 /// One allocator per connection, minted here rather than per stage, since dividing
 /// the estimate is only meaningful across everything sharing it. A stage that built
@@ -534,11 +550,16 @@ async fn spawn_moq(
 		None => None,
 	};
 
-	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions)).await?;
+	// Only a listener that publishes has encoders to follow its subscribers.
+	let inbound = (moq.serves() && directions.publish).then(inbound::Inbound::new);
+	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions, inbound.clone())).await?;
 	// Even standalone: it is what reports a panic in a critical task.
 	tasks.spawn(boxed(|| started.run()));
 
-	let mut bandwidth = moq_net::bandwidth::Allocator::unlimited();
+	let mut bandwidth = match &inbound {
+		Some(inbound) => inbound.allocator(),
+		None => moq_net::bandwidth::Allocator::unlimited(),
+	};
 	let mut connection = None;
 	let mut client = None;
 	if let Some((url, mut dialer)) = dialer {
@@ -554,8 +575,12 @@ async fn spawn_moq(
 		let reconnect = dialer.connect(url);
 		// Read before the handle moves into the task. This allocator is persistent: it
 		// survives reconnects, granting `None` while down, so it can be wired up before
-		// anything connects, and every session probes for its reservations.
-		bandwidth = reconnect.allocator();
+		// anything connects, and every session probes for its reservations. Publishing both ways,
+		// the encoders follow the lower of the uplink and the listener's subscribers.
+		bandwidth = match &inbound {
+			Some(inbound) => moq_net::bandwidth::Allocator::lowest([reconnect.allocator(), inbound.allocator()]),
+			None => reconnect.allocator(),
+		};
 		let closed = reconnect.clone();
 		tasks.spawn(boxed(|| async move { Ok(closed.await?.closed().await?) }));
 		connection = Some(reconnect);
@@ -586,10 +611,10 @@ struct Attached {
 /// The playback event loop runs on this task's thread rather than a spawned one:
 /// winit can only build an event loop on the process main thread, which is where
 /// the runtime polls this future.
-#[cfg(feature = "play")]
 async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()> {
 	// Before anything dials: a codec we can't decode is a blank window otherwise.
 	args.validate()?;
+	args.supported()?;
 	anyhow::ensure!(
 		!args.terminal() || std::io::IsTerminal::is_terminal(&std::io::stdout()),
 		"terminal rendering requires a TTY on stdout"
@@ -621,8 +646,12 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		name,
 		connection: connection.as_ref().map(moq_tokio::Connecting::monitor),
 	});
-	let viewers = connection.as_ref().map(moq_tokio::Connecting::viewers);
-	let result = play::run(origin.consume(), name, args, echo, tasks, viewers).await;
+	let playing = play::Connection {
+		monitor: connection.as_ref().map(moq_tokio::Connecting::monitor),
+		network: tasks,
+		viewers: connection.as_ref().map(moq_tokio::Connecting::viewers),
+	};
+	let result = play::run(origin.consume(), name, args, echo, playing).await;
 	detach(connection, client, &cluster).await;
 	result
 }
@@ -945,7 +974,6 @@ fn spawn_import(
 				);
 				tasks.spawn(archive::import(origin.clone(), name, args, identity));
 			}
-			#[cfg(feature = "capture")]
 			ImportSource::Capture(capture) => {
 				warn_if_missing_format(&name);
 				let route = origin
@@ -954,7 +982,8 @@ fn spawn_import(
 						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
 					)
 					.context("failed to create broadcast")?;
-				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?;
+				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?
+					.with_linger(ingest.linger);
 				publish.announce()?;
 				local = Some(publish);
 			}
@@ -1576,6 +1605,7 @@ mod tests {
 					shutdown: observer.clone(),
 					lan: false,
 					public_quic: false,
+					inbound: None,
 				};
 				let mut tasks = JoinSet::new();
 				spawn_serve(&mut tasks, listener, serving);
@@ -1864,6 +1894,7 @@ mod tests {
 				publish: true,
 				consume: false,
 			},
+			None,
 		)
 		.await
 		{
@@ -1903,6 +1934,7 @@ mod tests {
 				publish: true,
 				consume: false,
 			},
+			None,
 		)
 		.await
 		{

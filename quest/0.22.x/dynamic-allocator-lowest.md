@@ -56,10 +56,6 @@ All additions are additive under `version.json` `phase = "additive"` (`RELEASE.m
 
 Public API: additive `moq_net::bandwidth::{Lowest, Member}`. Wire: none.
 
-## Required
-
-- [Add device-independent headless Y4M/WAV I/O and listener bandwidth adaptation to moq CLI](/quest/0.22.x/media-transport-bench/cli-headless-av-io.md) - introduces `rs/moq-cli/src/inbound.rs`, the temporary `Session::poll_idle_changed` shim (`TODO(#12781)`), and the headless `--listen` adaptation harness that this quest replaces and deletes
-
 ## Closes
 
 - [#12781](https://github.com/moq-dev/moq/issues/12781)

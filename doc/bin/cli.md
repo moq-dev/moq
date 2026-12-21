@@ -24,7 +24,7 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 | Verb | Endpoint | |
 | --- | --- | --- |
 | `import` | `ts`, `fmp4`, `mp4`, `flv`, `h264` | Read a container from stdin (usually FFmpeg). |
-| `import` | `capture` | Capture a camera, display, window, or app plus a microphone, and encode natively. |
+| `import` | `capture` | Capture a camera, display, window, or app plus a microphone, or pace Y4M and WAV files, and encode natively. |
 | `import` | `hls <url>` | Follow a remote live HLS playlist. |
 | `import` | `rtmp`, `srt`, `webrtc` | Accept pushes (`--listen`) or pull from a remote (`--connect`). |
 | `import` | `rtsp --connect <url>` | Pull an IP camera's stream. |
@@ -34,7 +34,7 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 | `export` | `hls --hls-listen`, `hls --output <dir>` | Serve the broadcast as HLS over HTTP, record it to a directory, or both. |
 | `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--listen`) or push to a remote (`--connect`). |
 | `export` | `archive <url>` | Record every broadcast under the prefix into an object store. |
-| `play` | | Decode and play with sound, in a native window or the terminal. |
+| `play` | | Decode and play with sound, in a native window or the terminal, or into Y4M and WAV files. |
 | `transcode` | | Publish a just-in-time rendition ladder next to a broadcast. |
 | `announced` | `[prefix]` | Follow the broadcasts announced on a relay. |
 | `fetch` | `<track>` | Write one group of a track to stdout. |
@@ -59,7 +59,10 @@ presents a token (repeat it to present several, see
 broadcast. A `?jwt=` in the URL still works, and is how a token reaches a
 relay that predates `--connect-token`. A process can
 instead host sessions with `--listen`, or both at once, admitting clients the
-way the relay does (see [Authentication](/bin/relay/auth)). Listening imports and
+way the relay does (see [Authentication](/bin/relay/auth)). A listening publisher's
+encoders follow the lowest send estimate among the sessions it publishes to, as a
+`--connect` publisher's follow its uplink, so they back off for the most congested
+subscriber and recover once it clears. Listening imports and
 exports share the relay's shutdown behavior: SIGINT or SIGTERM sends accepted
 sessions a reconnect-to-me GOAWAY and waits up to `--drain-timeout` (default
 `10s`), exiting once they have all left. Sessions still open when the window
@@ -244,6 +247,7 @@ moq ... play --stretch 500ms        # let audio trail the clock by up to 500 ms 
 moq ... play --render terminal --audio off   # video in an SSH session
 moq ... play --video off            # audio only, without a window
 moq ... play --video off --metrics play.ndjson   # log what the speaker played
+moq ... play --output-video out.y4m --output-audio out.wav --metrics play.ndjson   # headless, into files
 ```
 
 Choose the video output with `--render <window|terminal|kitty|halfblock>`.
@@ -299,6 +303,23 @@ audio-device dependencies:
 cargo install moq-cli --no-default-features --features play,openh264
 ```
 
+`--output-video <Y4M>` and `--output-audio <WAV>` play into files instead of a
+window and speaker, and need neither the `play` feature nor any device: every
+default build has them. The player paces them as it would present them, so the
+Y4M file gets each picture when it would show, and the WAV file (48 kHz, 16-bit
+stereo) every sample frame from the player's start, silence included. A medium
+without a file is not played. A Y4M file holds one size, so pick one rendition
+with `--video-name` if the broadcast has several; a size change ends playback
+with an error. Playback ends once the broadcast's media ends. With file output,
+`--metrics` takes video too, and writes one `frame` line per picture written
+(`index`, `pts` in microseconds, and the presentation `wall` time in
+microseconds since the Unix epoch), then a final `manifest` line: the `moq`
+version and MoQ `implementation`, the `transport` and `version` negotiated, the
+catalog's `clock` (the wall time of PTS zero), and for each medium its
+`rendition`, `codec`, `decoder` backend, and counts, with audio's `start` wall
+time, `sample_rate`, and `channels`. A benchmark reads it to check nothing fell
+back silently and to measure glass-to-glass latency and lip sync.
+
 `moq play` skips disabled renditions. If none are enabled, it waits for a later catalog. Disabling the current rendition stops it and selects an enabled replacement.
 
 ## Capture
@@ -314,6 +335,8 @@ moq ... import capture --camera 0 --width 1280 --height 720 --fps 30 --bitrate 3
 moq ... import capture --video demand                    # also gate video on demand
 moq ... import capture --rendition sd=0.25              # add a quarter-size simulcast rendition
 moq ... import capture --audio on                        # encode audio continuously
+moq ... import capture --video-file in.y4m --audio-file in.wav   # pace files instead of devices
+moq ... import capture --video-file in.y4m --audio off --loop    # publish a clip forever
 ```
 
 Video goes through the platform hardware encoder, with an H.264 software
@@ -371,7 +394,23 @@ ends the capture when the last one exits. Wine and Proton run every Windows
 program through one preloader executable, so all of them share one id. Both
 need the `pipewire` feature and a session manager such as WirePlumber.
 
-Requires the `capture` feature, plus `openh264` on a host without a hardware
+`--video-file <Y4M>` and `--audio-file <WAV>` replace the camera and microphone
+with files, read in real time as the devices would deliver them, and need
+neither the `capture` feature nor any device: every default build has them,
+encoding H.264 in software when no hardware encoder opens. Both start at one
+instant, so the files' own alignment reaches the wire. Y4M must be progressive
+8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or
+stereo; anything else is refused at startup. A file can't be mixed with a device
+source, so give both files, or turn the other medium off with `--video off` or
+`--audio off`. `--bitrate`,
+`--audio-bitrate`, `--codec`, `--software`, `--hardware`, and `--rendition`
+apply as they do to devices, and the encoders follow the connection's estimate
+the same way. At the end of the files the import finishes its tracks and exits
+after `--linger` (default 30 s); `--loop` starts them over instead, so it never
+ends and takes no `--linger`. `--video demand` or `--audio demand` waits
+for the first subscriber before reading either file.
+
+Device capture requires the `capture` feature, plus `openh264` on a host without a hardware
 encoder. On Linux the microphone needs the ALSA
 headers, and Portal screen/window capture and `pipewire:` cameras also need the `pipewire`
 feature (links libpipewire).
@@ -622,12 +661,13 @@ as a player that read the final catalog after the end, still gets the tail;
 `--linger 0s` closes it at once, and Ctrl-C ends the wait early. A gateway
 import does the same at a clean end: an RTMP unpublish (`deleteStream`) or
 completed play, the end of an SRT stream, a WHIP `DELETE`, a clean WebRTC
-peer close, or an HLS playlist ending with `EXT-X-ENDLIST`. A dropped connection or an error closes the
+peer close, an HLS playlist ending with `EXT-X-ENDLIST`, or the end of
+`import capture`'s files. A dropped connection or an error closes the
 broadcast at once. A reconnect publishes a new
 [identity](/concept/moq-lite#publisher-identities) at the same path, which takes over
 the path while the old broadcast finishes its linger. `import rtsp` redials
 after every session, so it closes each run at once and refuses `--linger`, as
-do `import archive` and `import capture`.
+do `import archive` and `import capture` from a device or with `--loop`.
 
 The first Ctrl-C or SIGTERM skips the linger. Stdin, capture, HLS, RTSP,
 RTMP, SRT, and WebRTC imports finish their media and catalog tracks before
