@@ -115,6 +115,7 @@ export namespace Broadcast {
 		get path(): Path.Valid;
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
+		tracksWith(_options: Broadcast.TracksOptions): Broadcast.TracksUpdateCursor;
 	}
 	export type Kind = "datagrams" | "track";
 	export type Listed = {
@@ -160,6 +161,17 @@ export namespace Broadcast {
 	} | {
 		kind: "synced";
 	};
+	export type TracksOptions = {
+		resync: true;
+	};
+	export type TracksUpdate = Broadcast.TracksEvent | {
+		kind: "incomplete";
+	};
+	export class TracksUpdateCursor {
+		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksUpdate, void, undefined>;
+		close(): void;
+		next(): Promise<Broadcast.TracksUpdate | undefined>;
+	}
 }
 
 export * as Clock from "@moq/clock";

@@ -94,17 +94,17 @@ impl Machine for Listing {
 					state.synced = false;
 				}
 				Event::Read => match reader.poll_next_update(&kio::Waiter::noop()) {
-					Poll::Ready(Ok(Some(TracksUpdate::Event(TracksEvent::Added { name, .. })))) => {
+					Poll::Ready(Ok(Some(TracksEvent::Added { name, .. }))) => {
 						assert!(!std::mem::replace(&mut state.seen[index(&name)], true));
 					}
-					Poll::Ready(Ok(Some(TracksUpdate::Event(TracksEvent::Removed { name, .. })))) => {
+					Poll::Ready(Ok(Some(TracksEvent::Removed { name, .. }))) => {
 						assert!(std::mem::take(&mut state.seen[index(&name)]));
 					}
-					Poll::Ready(Ok(Some(TracksUpdate::Event(TracksEvent::Synced)))) => {
+					Poll::Ready(Ok(Some(TracksEvent::Synced))) => {
 						assert!(state.synced && !state.reported);
 						state.reported = true;
 					}
-					Poll::Ready(Ok(Some(TracksUpdate::Incomplete))) => assert!(std::mem::take(&mut state.reported)),
+					Poll::Ready(Ok(Some(TracksEvent::Incomplete))) => assert!(std::mem::take(&mut state.reported)),
 					other => panic!("unexpected update {other:?}"),
 				},
 			}

@@ -6655,7 +6655,7 @@ enum FrontStep {
 	Listing,
 	/// Nobody lists the broadcast any more.
 	Unlisted,
-	Listed(Result<Option<broadcast::TracksUpdate>, Error>),
+	Listed(Result<Option<broadcast::TracksEvent>, Error>),
 	/// The request through an alternate route resolved.
 	AlternateResolved(u64, Result<broadcast::Consumer, Error>),
 	/// A track's standby concluded.
@@ -8108,7 +8108,7 @@ impl kio::Task for FrontServe {
 					};
 					// The lister refuses only once the broadcast ended, which ends the front too.
 					match result {
-						Ok(Some(broadcast::TracksUpdate::Event(broadcast::TracksEvent::Added { name, info }))) => {
+						Ok(Some(broadcast::TracksEvent::Added { name, info })) => {
 							let key = (info.kind(), name);
 							let added = match partial {
 								Some(answer) => answer.names.insert(key.clone()) && !state.listed.contains(&key),
@@ -8118,17 +8118,17 @@ impl kio::Task for FrontServe {
 								let _ = self.lister.add(key.1, info);
 							}
 						}
-						Ok(Some(broadcast::TracksUpdate::Event(broadcast::TracksEvent::Removed { kind, name }))) => {
+						Ok(Some(broadcast::TracksEvent::Removed { kind, name })) => {
 							state.unlist(kind, name.clone());
 							let _ = self.lister.remove(kind, name);
 						}
-						Ok(Some(broadcast::TracksUpdate::Event(broadcast::TracksEvent::Finished { kind, name }))) => {
+						Ok(Some(broadcast::TracksEvent::Finished { kind, name })) => {
 							state.unlist(kind, name.clone());
 							let _ = self.lister.finish(kind, name);
 						}
 						// This stream keeps its names and sends deltas through recovery.
-						Ok(Some(broadcast::TracksUpdate::Incomplete)) => self.lister.unsync(),
-						Ok(Some(broadcast::TracksUpdate::Event(broadcast::TracksEvent::Synced))) => {
+						Ok(Some(broadcast::TracksEvent::Incomplete)) => self.lister.unsync(),
+						Ok(Some(broadcast::TracksEvent::Synced)) => {
 							if let Some(answer) = partial.take() {
 								for (kind, name) in state.listed.difference(&answer.names) {
 									let _ = self.lister.remove(*kind, name.clone());

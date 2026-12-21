@@ -12,7 +12,15 @@ import type { Consumer as GroupConsumer } from "./group.ts";
 import { type Incarnation, incarnation } from "./hop.ts";
 import type * as Identity from "./identity.ts";
 import { holeError, hooks, type KeptRead } from "./internal.ts";
-import { Listing, listTracks, makeLister, type Tracks } from "./listing.ts";
+import {
+	Listing,
+	listTracks,
+	listUpdates,
+	makeLister,
+	type Tracks,
+	type TracksOptions,
+	type TracksUpdateCursor,
+} from "./listing.ts";
 import * as Meta from "./meta.ts";
 import * as Path from "./path.ts";
 import type { Timescale } from "./time.ts";
@@ -29,7 +37,15 @@ import {
 	wireOf,
 } from "./wire.ts";
 
-export { type Kind, type Listed, Tracks, type TracksEvent } from "./listing.ts";
+export {
+	type Kind,
+	type Listed,
+	Tracks,
+	type TracksEvent,
+	type TracksOptions,
+	type TracksUpdate,
+	TracksUpdateCursor,
+} from "./listing.ts";
 
 let stampProducer: (producer: Producer, path: Path.Valid) => void;
 
@@ -941,6 +957,11 @@ export class Consumer {
 	 */
 	tracks(): Tracks {
 		return this.#tracks();
+	}
+
+	/** List tracks with completeness loss and recovery events enabled. */
+	tracksWith(_options: TracksOptions): TracksUpdateCursor {
+		return listUpdates(this.#tracks());
 	}
 
 	#tracks(owner?: object): Tracks {

@@ -74,6 +74,9 @@ type Key = (Kind, Arc<str>);
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum TracksEvent {
+	/// The listing became incomplete. An opted-in reader receives this before the next
+	/// [`Self::Synced`] after recovery.
+	Incomplete,
 	/// A track the broadcast lists, with its kind and fixed properties.
 	#[non_exhaustive]
 	Added {
@@ -127,13 +130,6 @@ struct Entry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 // Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 pub(crate) struct Owner(u64);
-
-/// A listing update including the internal recovery marker.
-#[derive(Debug)]
-pub(crate) enum TracksUpdate {
-	Event(TracksEvent),
-	Incomplete,
-}
 
 impl Owner {
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
@@ -528,7 +524,7 @@ impl Queue {
 			|| matches!(self.sync, SyncPhase::Owed(_) | SyncPhase::Incomplete(_))
 	}
 
-	fn next(&mut self) -> Result<Option<TracksUpdate>, Error> {
+	fn next(&mut self) -> Result<Option<TracksEvent>, Error> {
 		match &self.end {
 			Some(Err(err)) => return Err(err.clone()),
 			// A clean end still reports each track that left before it, and how; an add the
@@ -538,7 +534,7 @@ impl Queue {
 					match pending {
 						Pending::Add(_) => {}
 						Pending::Remove { finished } | Pending::Readd { finished, .. } => {
-							return Ok(Some(TracksUpdate::Event(removal(key, finished))));
+							return Ok(Some(removal(key, finished)));
 						}
 					}
 				}
@@ -548,16 +544,16 @@ impl Queue {
 		}
 		if let SyncPhase::Incomplete(recovery) = &mut self.sync {
 			self.sync = recovery.take().map_or(SyncPhase::Waiting, SyncPhase::Owed);
-			return Ok(Some(TracksUpdate::Incomplete));
+			return Ok(Some(TracksEvent::Incomplete));
 		}
 		if let SyncPhase::Owed(owed) = &self.sync
 			&& owed.is_empty()
 		{
 			self.sync = SyncPhase::Sent;
-			return Ok(Some(TracksUpdate::Event(TracksEvent::Synced)));
+			return Ok(Some(TracksEvent::Synced));
 		}
 		let (key, pending) = self.pending.pop_front().expect("a ready queue has a pending change");
-		Ok(Some(TracksUpdate::Event(match pending {
+		Ok(Some(match pending {
 			// Its add stays queued in place, so SYNCED still waits on it if it did.
 			Pending::Readd { finished, info } => {
 				self.pending.insert_front(key.clone(), Pending::Add(info));
@@ -571,7 +567,7 @@ impl Queue {
 				self.dequeued(&key);
 				removal(key, finished)
 			}
-		})))
+		}))
 	}
 }
 
@@ -595,6 +591,15 @@ pub struct Tracks {
 	key: u64,
 	owner: Option<Owner>,
 	synced_once: bool,
+	resync: bool,
+}
+
+/// Options for creating a track-listing cursor.
+#[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
+pub struct TracksOptions {
+	/// Report loss and recovery of listing completeness.
+	pub resync: bool,
 }
 
 impl Tracks {
@@ -605,9 +610,10 @@ impl Tracks {
 		loop {
 			let synced = self.synced_once;
 			match ready!(self.poll_next_update(waiter))? {
-				Some(TracksUpdate::Incomplete) => continue,
-				Some(TracksUpdate::Event(TracksEvent::Synced)) if synced => continue,
-				Some(TracksUpdate::Event(event)) => return Poll::Ready(Ok(Some(event))),
+				Some(TracksEvent::Incomplete) if self.resync => return Poll::Ready(Ok(Some(TracksEvent::Incomplete))),
+				Some(TracksEvent::Incomplete) => continue,
+				Some(TracksEvent::Synced) if synced && !self.resync => continue,
+				Some(event) => return Poll::Ready(Ok(Some(event))),
 				None => return Poll::Ready(Ok(None)),
 			}
 		}
@@ -618,13 +624,13 @@ impl Tracks {
 	/// This is an internal recovery reader. Public readers use [`Self::poll_next`].
 	/// Only hops negotiating track resync can report a loss upstream of them.
 	#[cfg_attr(feature = "async", kio::wrapper)]
-	pub(crate) fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksUpdate>, Error>> {
+	pub(crate) fn poll_next_update(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<TracksEvent>, Error>> {
 		let mut queue = ready!(self.queue.poll(waiter, |queue| match queue.is_ready() {
 			true => Poll::Ready(()),
 			false => Poll::Pending,
 		}));
 		let event = queue.next()?;
-		self.synced_once |= matches!(event, Some(TracksUpdate::Event(TracksEvent::Synced)));
+		self.synced_once |= matches!(event, Some(TracksEvent::Synced));
 		Poll::Ready(Ok(event))
 	}
 
@@ -650,7 +656,12 @@ impl Consumer {
 	/// request is never listed, and listing never requests one. Fails with
 	/// [`StreamError::Unroutable`](crate::StreamError::Unroutable) once the broadcast has ended.
 	pub fn tracks(&self) -> Result<Tracks, Error> {
-		self.list(None)
+		self.tracks_with(TracksOptions::default())
+	}
+
+	/// List the broadcast's tracks with explicit cursor options.
+	pub fn tracks_with(&self, options: TracksOptions) -> Result<Tracks, Error> {
+		self.list(None, options)
 	}
 
 	/// [`Self::tracks`] for `owner`, ending its older listing of this broadcast with
@@ -658,10 +669,10 @@ impl Consumer {
 	// Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn tracks_as(&self, owner: Owner) -> Result<Tracks, Error> {
-		self.list(Some(owner))
+		self.list(Some(owner), TracksOptions::default())
 	}
 
-	fn list(&self, owner: Option<Owner>) -> Result<Tracks, Error> {
+	fn list(&self, owner: Option<Owner>, options: TracksOptions) -> Result<Tracks, Error> {
 		let mut state = self.state.lock();
 		if state.closing {
 			return Err(Error::Stream(crate::StreamError::Unroutable));
@@ -674,6 +685,7 @@ impl Consumer {
 			key,
 			owner,
 			synced_once: false,
+			resync: options.resync,
 		})
 	}
 }

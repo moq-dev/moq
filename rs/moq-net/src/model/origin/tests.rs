@@ -3291,6 +3291,7 @@ async fn listed(tracks: &mut broadcast::Tracks) -> String {
 		Ok(Some(broadcast::TracksEvent::Added { name, info })) => format!("+{}", named(info.kind(), name)),
 		Ok(Some(broadcast::TracksEvent::Removed { kind, name })) => format!("-{}", named(kind, name)),
 		Ok(Some(broadcast::TracksEvent::Finished { kind, name })) => format!("~{}", named(kind, name)),
+		Ok(Some(broadcast::TracksEvent::Incomplete)) => "incomplete".into(),
 		Ok(Some(broadcast::TracksEvent::Synced)) => "synced".into(),
 		Ok(None) => "end".into(),
 		Err(err) => format!("error: {err}"),

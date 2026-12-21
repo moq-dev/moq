@@ -101,6 +101,12 @@ export type TracksUpdate =
 			kind: "incomplete";
 	  };
 
+/** Options for creating a track-listing cursor. */
+export type TracksOptions = {
+	/** Report completeness loss and recovery. */
+	resync: true;
+};
+
 /** A producer whose track the listing lists. */
 type Own = { type: "track"; producer: track.Producer } | { type: "datagrams"; producer: datagram.Producer };
 
@@ -478,7 +484,8 @@ export class Listing {
  * @internal
  */
 export let listTracks: (listing: Listing, owner?: object) => Tracks;
-let nextTracksUpdate: (tracks: Tracks) => Promise<TracksUpdate | undefined>;
+/** @internal */
+export let listUpdates: (tracks: Tracks) => TracksUpdateCursor;
 
 /**
  * The tracks a broadcast lists, from its consumer's `tracks()`.
@@ -504,8 +511,7 @@ export class Tracks {
 
 	static {
 		listTracks = (listing, owner) => new Tracks(listing, owner);
-		nextTracksUpdate = (tracks) => tracks.#nextUpdate();
-		hooks.nextTracksUpdate = nextTracksUpdate;
+		hooks.nextTracksUpdate = (tracks) => tracks.#nextUpdate();
 	}
 
 	/**
@@ -550,6 +556,42 @@ export class Tracks {
 	/** Stop listing. Idempotent. */
 	close(): void {
 		this.#listing.release(this.#queue, this.#owner);
+	}
+}
+
+/** A track listing cursor that reports completeness loss and recovery. */
+export class TracksUpdateCursor {
+	readonly #tracks: Tracks;
+
+	private constructor(tracks: Tracks) {
+		this.#tracks = tracks;
+	}
+
+	static {
+		listUpdates = (tracks) => new TracksUpdateCursor(tracks);
+	}
+
+	/** Keep the listed names on `incomplete` and apply changes until the next `synced`. */
+	next(): Promise<TracksUpdate | undefined> {
+		return hooks.nextTracksUpdate(this.#tracks);
+	}
+
+	/** Iterate listing events until the broadcast ends. */
+	async *[Symbol.asyncIterator](): AsyncGenerator<TracksUpdate, void, undefined> {
+		try {
+			for (;;) {
+				const event = await this.next();
+				if (!event) return;
+				yield event;
+			}
+		} finally {
+			this.close();
+		}
+	}
+
+	/** Stop listing. */
+	close(): void {
+		this.#tracks.close();
 	}
 }
 

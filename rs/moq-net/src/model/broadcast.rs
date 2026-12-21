@@ -28,8 +28,7 @@ mod listing;
 // Sessions dedup a peer's listings per broadcast; a custom session has no public owner yet.
 #[cfg(feature = "async")]
 pub(crate) use listing::Owner;
-pub(crate) use listing::TracksUpdate;
-pub use listing::{Kind, Listed, Lister, Tracks, TracksEvent};
+pub use listing::{Kind, Listed, Lister, Tracks, TracksEvent, TracksOptions};
 pub(super) use listing::{ListOnAccept, Unlist};
 
 /// A collection of media tracks that can be published and subscribed to.

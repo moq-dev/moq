@@ -588,3 +588,22 @@ test("a stalled listing reports one loss before the reconciled names and sync", 
 	tracks.close();
 	broadcast.close();
 });
+
+test("an opted-in listing reports loss and recovery through one cursor", async () => {
+	const broadcast = new BroadcastProducer();
+	const lister = wireOf(broadcast).lister();
+	const tracks = broadcast.consume().tracksWith({ resync: true });
+	lister.synced();
+	expect(await tracks.next()).toEqual({ kind: "synced" });
+	lister.unsync();
+	lister.synced();
+	expect(await tracks.next()).toEqual({ kind: "incomplete" });
+	expect(await tracks.next()).toEqual({ kind: "synced" });
+	// Recovery stays observable when the inventory itself is unchanged.
+	lister.unsync();
+	expect(await tracks.next()).toEqual({ kind: "incomplete" });
+	lister.synced();
+	expect(await tracks.next()).toEqual({ kind: "synced" });
+	tracks.close();
+	broadcast.close();
+});
