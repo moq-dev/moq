@@ -172,10 +172,12 @@ impl History for Case {
 						finished_group(track, 10_000);
 						track.modify().unwrap().charge_debt();
 					}
+					finished_group(&mut c, 50_000);
+					finished_group(&mut c, 10_000);
+					let pin = c.consume().pin(0..1).ok_or(Disabled)?;
 					let capacity = pool.used();
 					pool.resize(capacity);
 					let bills = tracks.each_ref().map(|p| p.state.read().cache.extra());
-
 					for &op in ops {
 						pool.step(Duration::from_secs(1));
 						match op {
@@ -204,6 +206,7 @@ impl History for Case {
 								let target = capacity.max(pinned);
 								let size = slot.cache_size();
 								let fresh = slot.cache_accessed() > raw.access_sum / raw.access_count;
+								assert_eq!(pool.reclaimable(), raw.used.saturating_sub(pinned));
 								let owed = state.data.eviction.debt;
 								let rate = if fresh { 1 } else { 2 };
 								let payable = raw.used > target && {
@@ -211,6 +214,7 @@ impl History for Case {
 									(owed + rate * due).min(raw.used - pinned) >= size
 								};
 								state.charge_debt();
+								assert!(state.data.eviction.debt <= pool.reclaimable());
 								let gone = !state.data.lookup.contains_key(&0);
 								assert_eq!(gone, payable && !fresh, "EvictionProgressAndFrontier {ops:?}");
 
@@ -222,6 +226,7 @@ impl History for Case {
 							_ => unreachable!(),
 						}
 					}
+					drop(pin);
 				}
 				Self::Session => {
 					finished_group(&mut a, 10_000);
