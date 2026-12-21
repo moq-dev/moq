@@ -248,6 +248,12 @@ impl V4l2 {
 		let key = Duration::from_micros(self.submitted.key(timestamp)?);
 		let deadline = Instant::now().saturating_add(BUFFER_TIMEOUT);
 		let index = loop {
+			// A source change stops the decoder at the old format, and the access units queued
+			// behind it stay on OUTPUT until CAPTURE is renegotiated, so the change is followed
+			// here rather than waited out. Before the first negotiation `decode` takes it.
+			if let Phase::Decoding(_) = self.phase {
+				self.follow_source_change()?;
+			}
 			self.reclaim_coded()?;
 			// A decoder whose CAPTURE queue is full stops taking input, so the pictures go
 			// out while the wait for an input buffer lasts.
