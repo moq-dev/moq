@@ -20984,6 +20984,52 @@ fn history_below_a_resumed_live_floor_is_refilled_after_a_live_arrival() {
 	);
 }
 
+/// A drop poll that sees the next live group leaves no eviction work behind.
+/// If it disappears before delivery the next read still owes a fill.
+#[test]
+#[cfg(feature = "async")]
+fn a_caught_up_reader_needs_no_eviction_notifications() {
+	let producer = track_producer("test", Info::timed());
+	let dynamic = producer.requests();
+	let mut reader = producer.subscribe(replay().with_range(0..));
+	let (flag, waiter) = Flag::waiter();
+	write_group(&producer, 0);
+	assert!(reader.poll_drop(&waiter).is_pending());
+	assert_eq!(producer.state.read().data.eviction.inboxes.lock().unwrap().len(), 0);
+	flag.take();
+	evict(&producer, 0);
+	assert!(flag.take());
+	assert!(reader.poll_recv_group(&waiter).is_pending());
+	let Poll::Ready(Ok(Some(fill))) = dynamic.poll_requested_fill(&waiter) else {
+		panic!("the evicted group is still owed");
+	};
+	assert_eq!((fill.start().group, fill.end()), (0, 1));
+	write_filled(fill.accept(0, None), 0);
+	drop(fill);
+	assert_eq!(drain_groups(&mut reader), [0]);
+	assert!(drained_drops(&mut reader).is_empty());
+}
+
+/// A caught-up read still notices a sparse drop above the newest produced group and
+/// an empty track's first drop, since either can be the only future event.
+#[test]
+fn caught_up_checks_drops_past_the_live_edge() {
+	let producer = track_producer("test", Info::timed());
+	write_group(&producer, 0);
+	producer.drop_groups(1_001..1_002);
+	{
+		let state = producer.state.read();
+		assert!(!state.caught_up(0, None, &Delivered::default()));
+	}
+
+	let empty = track_producer("empty", Info::timed());
+	empty.drop_groups(1_001..1_002);
+	{
+		let state = empty.state.read();
+		assert!(!state.caught_up(0, None, &Delivered::default()));
+	}
+}
+
 /// An eviction waits only for a reader that judged the evicted group cached: a reader
 /// that judged once and stalled holds no more than what was cached then, however many
 /// groups the feed caches and evicts after, late lower ones included. A reader that

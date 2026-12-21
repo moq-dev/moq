@@ -2794,6 +2794,25 @@ impl Inboxes {
 }
 
 impl TrackState {
+	/// Prove the reader is caught up or has just one live group left to walk.
+	/// With no remembered judgements, an eviction before the next poll is found
+	/// by judging from scratch. Backfill still needs the fill machinery.
+	pub(super) fn caught_up(&self, from: u64, end: Option<u64>, taken: &Delivered) -> bool {
+		if !self.data.drops.map.is_empty() || !self.data.eviction.lost.dropped.is_empty() {
+			return false;
+		}
+		let mut newest = self.data.newest_produced;
+		if self.is_complete() {
+			newest = newest.max(self.cache.largest().map(|position| position.group));
+		}
+		let Some(last) = end.map_or(newest, |end| end.checked_sub(1)) else {
+			return true;
+		};
+		last < from
+			|| (taken.covers(from..last)
+				&& (taken.contains(last) || self.data.lookup.get(&last).is_some_and(|slot| slot.is_walked())))
+	}
+
 	/// For a window ending at `bound`, the last key whose hole is a miss at once however far
 	/// the feed got, and the groups below it a subscription still feeds above the newest
 	/// group, awaited instead. A copy's holes in the history it reached that no subscription

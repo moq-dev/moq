@@ -366,8 +366,8 @@ impl Copy {
 		groups: (u64, Option<u64>),
 		waiter: &kio::Waiter,
 	) -> Poll<Result<&mut track::Subscriber>> {
-		if let Sub::Pending(pending) = &self.sub {
-			let sub = ready!(pending.poll_ok(waiter))?;
+		if let Sub::Pending(pending) = &mut self.sub {
+			let sub = ready!(pending.poll_reader(waiter))?;
 			// An anchor the wire kept may resolve below where the reader got to.
 			// The routes judge where the reader ends, not each copy.
 			let sub = sub

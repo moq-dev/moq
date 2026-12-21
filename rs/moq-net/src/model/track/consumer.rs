@@ -1387,14 +1387,6 @@ impl Subscribing {
 		self.audience = audience;
 	}
 
-	/// The relay front whose reader this subscription counts for, if one's.
-	pub(super) fn front(&self) -> Option<Front> {
-		match self.admits.as_deref()? {
-			Placeholder::Reader(counted) => counted.front(),
-			Placeholder::StandIn(_) => None,
-		}
-	}
-
 	/// Lend `head` to group `key` of the subscribed copy; see [`Consumer::lend_head`].
 	pub(in super::super) fn lend_head(&self, key: u64, head: Arc<group::Head>) {
 		let Backend::Cached(copy) = &self.state else { return };
@@ -1428,6 +1420,20 @@ impl Subscribing {
 	/// Errors if the track is aborted or not found.
 	pub fn poll_ok(&self, waiter: &kio::Waiter) -> Poll<Result<Subscriber>> {
 		let info = ready!(self.state.poll_info(waiter))?;
+		Poll::Ready(Ok(self.subscriber(info, None)))
+	}
+
+	/// Resolve a route copy once, transferring its reader's count straight to the cursor.
+	pub(in super::super) fn poll_reader(&mut self, waiter: &kio::Waiter) -> Poll<Result<Subscriber>> {
+		let info = ready!(self.state.poll_info(waiter))?;
+		let counted = match self.admits.take().map(|placeholder| *placeholder) {
+			Some(Placeholder::Reader(counted)) => Some(counted),
+			_ => None,
+		};
+		Poll::Ready(Ok(self.subscriber(info, counted)))
+	}
+
+	fn subscriber(&self, info: Info, counted: Option<admits::Counted>) -> Subscriber {
 		let inner = match &self.state {
 			Backend::Routed(front) => {
 				let routes = front.read().data.clone();
@@ -1448,7 +1454,7 @@ impl Subscribing {
 			Backend::Cached(copy) => {
 				self.subscription
 					.settle(|subscription| copy.read().reached(subscription));
-				Inner::Plain(Cursor::new(copy.clone(), self.subscription.clone(), self.front()))
+				Inner::Plain(Cursor::new(copy.clone(), self.subscription.clone(), counted))
 			}
 		};
 		let seat = (self.audience).map(|audience| {
@@ -1476,7 +1482,7 @@ impl Subscribing {
 		{
 			resume.follow(Some(&frontier));
 		}
-		Poll::Ready(Ok(subscriber))
+		subscriber
 	}
 
 	/// Change the subscription preferences before (or after) it resolves.

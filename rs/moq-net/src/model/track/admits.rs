@@ -184,11 +184,6 @@ impl Counted {
 		Self { cache, admitted, front }
 	}
 
-	/// The relay front whose reader this is, if one's.
-	pub(super) fn front(&self) -> Option<Front> {
-		self.front
-	}
-
 	/// Count `admitted` in place of what this counted, unless it is the same.
 	pub(super) fn set(&mut self, admitted: Admitted) {
 		if admitted == self.admitted {

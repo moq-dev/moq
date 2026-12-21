@@ -677,8 +677,8 @@ pub(super) struct Cursor {
 	/// What this cursor handed out, skipped, gave up, and reported.
 	pub(super) record: Record,
 	/// The drops a wire publisher forwards, once it first polls for one.
-	pub(super) drops: Option<Box<DropCursor>>,
-	/// What this cursor misses and asks fills for, once it first reads.
+	pub(super) drops: Option<Forwarding>,
+	/// What this cursor misses and asks fills for, once a probe needs to judge a gap or a backlog.
 	pub(super) misses: Option<Box<miss::Misses>>,
 	/// The keys a bounded window owes that the local floor or cap keeps out and the track
 	/// cannot prove skipped, asked of fills; see [`Self::ask_kept_out`].
@@ -1014,6 +1014,13 @@ struct Within<'a> {
 /// it folds in only the runs that changed, and what the window gained.
 type ScanKey = (ops::Range<u64>, u64, Option<(Budget, Coverage)>);
 
+/// Forwarding starts before the first drop: a read can queue a stale verdict meanwhile.
+#[derive(Default)]
+pub(super) struct Forwarding {
+	drift: Option<(Budget, Coverage)>,
+	cursor: Option<Box<DropCursor>>,
+}
+
 /// What a wire publisher's cursor gave up, found as it changes rather than by rescanning
 /// the cache on every poll.
 pub(super) struct DropCursor {
@@ -1335,8 +1342,12 @@ pub(super) struct Filter {
 }
 
 impl Cursor {
-	/// A cursor reading `state` by `subscription`, counted for a reader of `front` if one's.
-	pub(super) fn new(state: kio::Consumer<TrackState>, subscription: Preferences, front: Option<Front>) -> Self {
+	/// A cursor reading `state` by `subscription`, inheriting a pending reader’s admission until its local bounds are applied.
+	pub(super) fn new(
+		state: kio::Consumer<TrackState>,
+		subscription: Preferences,
+		counted: Option<admits::Counted>,
+	) -> Self {
 		// The ranges floor the cursor, raised for a live join by its lag, and the budget
 		// picks where above it to start, timed or not: delivery skips the cached groups it
 		// already judges stale, on whichever clock convicts them.
@@ -1379,11 +1390,13 @@ impl Cursor {
 			filter.resolved,
 			None,
 		);
-		let counted = admits::Counted::new(
-			cache.clone(),
-			Admitted::pacing(&filter.window, filter.window.floor().unwrap_or(0), None),
-			front,
-		);
+		let counted = counted.unwrap_or_else(|| {
+			admits::Counted::new(
+				cache.clone(),
+				Admitted::pacing(&filter.window, filter.window.floor().unwrap_or(0), None),
+				None,
+			)
+		});
 		let mut cursor = Self {
 			state,
 			cache,
@@ -1425,7 +1438,7 @@ impl Cursor {
 		let walks = (self.filter.revision, self.fill_view());
 		self.sync();
 		if self.drops.is_none() {
-			self.drops = Some(Box::new(DropCursor::new(&self.state)));
+			self.drops = Some(Forwarding::default());
 			if let Some(misses) = &self.misses {
 				for run in misses.given_up().iter() {
 					for skipped in misses.skipped().overlapping(run) {
@@ -1436,6 +1449,45 @@ impl Cursor {
 						DropCursor::give_up(&mut self.record, missed, Hole::missed(None));
 					}
 				}
+			}
+		}
+		// A settled reader with no outstanding work can judge both the drop map and
+		// the next arrival under the guard that parks it. A fill, lookup or deadline
+		// can wake independently of the track, so keep probing those every time.
+		if self.misses.is_none()
+			&& self.filter.window.is_settled()
+			&& self.filter.lookups.is_empty()
+			&& self.filter.refused.is_none()
+			&& self.record.pending.is_empty()
+			&& self.drops.as_ref().is_some_and(|drops| drops.cursor.is_none())
+		{
+			let from = self.next_key.max(self.floor());
+			if probe {
+				let _ = self.subscription.poll_ref(waiter, |_| Poll::<()>::Pending);
+				self.let_go_kept_out();
+			}
+			let budget = probe.then(|| self.filter.window.budget());
+			let mut judged = None;
+			let mut empty = false;
+			let _ = self.state.poll(waiter, |state| {
+				empty = if probe {
+					state.caught_up(from, self.filter.window.end(), &self.record.delivered)
+				} else {
+					state.data.drops.map.is_empty()
+				};
+				if empty && let Some(budget) = budget {
+					judged = Some((budget.clamped(state.max_age_bound()), self.coverage()));
+				}
+				Poll::<()>::Pending
+			});
+			if empty {
+				if let Some(drift) = judged {
+					self.drops.get_or_insert_default().drift = Some(drift);
+				}
+				if (self.filter.revision, self.fill_view()) != walks {
+					idle::Idle::reopen(&mut self.idle);
+				}
+				return Poll::Pending;
 			}
 		}
 		if probe && self.filter.refused.is_none() {
@@ -1459,7 +1511,11 @@ impl Cursor {
 			window: &self.filter.window,
 			revision: self.filter.revision,
 		};
-		let drops = self.drops.get_or_insert_with(|| Box::new(DropCursor::new(&self.state)));
+		let forwarding = self.drops.get_or_insert_default();
+		let drops = forwarding
+			.cursor
+			.get_or_insert_with(|| Box::new(DropCursor::new(&self.state)));
+		drops.scan.drift = forwarding.drift.clone();
 		let record = &mut self.record;
 		let withdrawable = self.withdrawn.is_some();
 		// Only the final scan is versioned. A probe may still hear a lookup, a fill
@@ -3170,9 +3226,16 @@ impl Cursor {
 			(drift, None)
 		};
 		if let Some(drops) = &mut self.drops {
-			drops.scan.drift = Some((drift.budget.clone(), drift.coverage.clone()));
+			drops.drift = Some((drift.budget.clone(), drift.coverage.clone()));
 		}
 		let (window, cap, revision) = (&self.filter.window, self.end_key, self.filter.revision);
+		if self.misses.is_none()
+			&& state
+				.as_ref()
+				.is_some_and(|state| state.caught_up(from, window.end(), &self.record.delivered))
+		{
+			return (drift, false);
+		}
 		let misses = self.misses.get_or_insert_with(Box::default);
 		Self::rejudge(misses, &mut self.record, &mut self.withdrawn, &drift);
 		misses.retain((from, revision, cap), window.missable_groups(), || {
