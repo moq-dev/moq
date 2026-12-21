@@ -218,11 +218,11 @@ impl Session {
 				// writes, which could otherwise stay ready and starve it; it completes once.
 				ended = async {
 					match &mut self.catalog {
-						Catalog::Following(end) => end.await,
+						Catalog::Following(end) => end.join().await,
 						_ => std::future::pending().await,
 					}
 				} => {
-					if let Ok(Err(err)) = ended {
+					if let Some(Err(err)) = ended {
 						return Err(err);
 					}
 					self.catalog = Catalog::Ended;
@@ -512,7 +512,7 @@ impl Session {
 /// Where an egress source's catalog stands.
 enum Catalog {
 	/// Followed until it stops, for why.
-	Following(tokio::task::JoinHandle<Result<()>>),
+	Following(crate::task::Task<Result<()>>),
 	/// Ended cleanly, with the source still opening lines until the peer connects.
 	Ended,
 	/// Opening no more lines: an ingest, or an egress whose catalog ended.

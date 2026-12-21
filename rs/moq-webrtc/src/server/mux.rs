@@ -111,7 +111,7 @@ pub(crate) struct Mux {
 	/// bound address if none).
 	candidates: Vec<SocketAddr>,
 	/// The task reading the socket or feed, which holds it open until aborted.
-	demux: tokio::task::JoinHandle<()>,
+	demux: crate::task::Task<()>,
 }
 
 impl Drop for Mux {
@@ -371,6 +371,18 @@ impl Mux {
 		Self::fed(Arc::new(webrtc), local, ice_candidates)
 	}
 
+	#[cfg(feature = "test-support")]
+	pub(crate) fn simulated(socket: kuic::sim::udp::Socket) -> Result<Self> {
+		let addr = socket.local_addr();
+		Self::fed(Arc::new(socket), addr, &[])
+	}
+
+	#[cfg(feature = "test-support")]
+	pub(crate) fn assert_idle(&self) {
+		let registry = self.registry.lock().unwrap();
+		assert!(registry.by_ufrag.is_empty() && registry.by_addr.is_empty() && registry.claims.is_empty());
+	}
+
 	/// Serve the datagrams `feed` delivers, sending through it, on a port bound at `local`.
 	fn fed<F: Feed>(feed: Arc<F>, local: SocketAddr, ice_candidates: &[SocketAddr]) -> Result<Self> {
 		let candidates = advertised_candidates(ice_candidates, local)?;
@@ -390,7 +402,7 @@ impl Mux {
 		reader: impl FnOnce(Arc<Mutex<Registry>>) -> R,
 	) -> Self {
 		let registry = Arc::new(Mutex::new(Registry::new()));
-		let demux = tokio::spawn(reader(registry.clone()));
+		let demux = crate::task::Task::spawn(reader(registry.clone()));
 		Self {
 			link,
 			local,
@@ -509,6 +521,14 @@ type Fed = (Bytes, SocketAddr, Option<IpAddr>);
 trait Feed: Transmit {
 	/// The next datagram, or `None` once nothing more will arrive.
 	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>>;
+}
+
+#[cfg(feature = "test-support")]
+impl Feed for kuic::sim::udp::Socket {
+	fn poll_recv(&self, waiter: &kio::Waiter) -> Poll<Option<Fed>> {
+		self.poll_recv(waiter)
+			.map(|d| Some((d.contents.into(), d.from, Some(self.local_addr().ip()))))
+	}
 }
 
 impl Feed for WebRtc {

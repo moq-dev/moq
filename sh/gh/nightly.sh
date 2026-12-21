@@ -197,6 +197,7 @@ case "$1" in
     rust-gateways)
         swole hls -p moq-hls --bench hls_export
         swole srt -p moq-srt --bench srt_gateway
+        swole webrtc -p moq-webrtc --bench webrtc_gateway
         swole rtmp -p moq-rtmp --bench rtmp_gateway
         swole rtsp -p moq-rtsp --bench rtsp_ingest
         ;;

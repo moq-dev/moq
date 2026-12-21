@@ -76,7 +76,7 @@ async fn handle(
 			if let Some(loc) = crate::server::session_location(&uri, &resource_id) {
 				response_headers.insert(header::LOCATION, loc);
 			}
-			tokio::spawn(async move {
+			crate::task::detach(async move {
 				let _active = active;
 				let _ = session.run().await;
 			});

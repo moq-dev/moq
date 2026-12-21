@@ -249,12 +249,15 @@ impl Socket {
 				"no host candidate to receive on",
 			));
 		}
-		// ICE on a real socket races the network on the host clock: pacing, checks, and
-		// retransmits fire whenever the scheduler lets them.
-		kio::clock::host_time();
+		let link = link.into();
+		// Shared ports opt into host time at their own bind site. A simulated
+		// feed must leave kio's guard against host clock reads in place.
+		if matches!(link, Link::Udp { .. }) {
+			kio::clock::host_time();
+		}
 		Ok(Self {
 			policy: Default::default(),
-			sender: Sender::new(link.into(), inbound.route),
+			sender: Sender::new(link, inbound.route),
 			locals,
 			packets: inbound.packets,
 			failure: inbound.failure,
@@ -302,17 +305,26 @@ pub struct Inbound {
 	pub(crate) failure: Option<oneshot::Receiver<std::io::Error>>,
 }
 
-/// Pump every datagram from a socket the caller owns 1:1 into a queue for
-/// an agent, until the queue's receiver is dropped or the socket fails to receive,
-/// which ends the queue with that error.
-pub fn reader(socket: Arc<UdpSocket>) -> Inbound {
+/// A client socket, with one reader per ICE agent.
+pub(crate) trait Receive: Send + Sync + 'static {
+	fn receive(&self, buf: &mut [u8]) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send;
+}
+
+impl Receive for UdpSocket {
+	async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+		self.recv_from(buf).await
+	}
+}
+
+/// Drive a private client socket until its agent drops.
+pub fn reader(socket: Arc<impl Receive>) -> Inbound {
 	let (tx, rx) = mpsc::channel(INBOX);
 	let (failed, failure) = oneshot::channel();
-	tokio::spawn(async move {
+	crate::task::detach(async move {
 		let mut buf = vec![0u8; 65_535];
 		loop {
 			tokio::select! {
-				res = socket.recv_from(&mut buf) => match res {
+				res = socket.receive(&mut buf) => match res {
 					Ok((len, src)) => {
 						// Bounded like a socket buffer: drop on full.
 						if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(Packet::new(buf[..len].to_vec(), canonical(src))) {

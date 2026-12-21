@@ -207,6 +207,19 @@ impl Server {
 		Ok(Self::new(mux))
 	}
 
+	#[cfg(feature = "test-support")]
+	/// Run a shared WebRTC mux on a simulated socket.
+	pub fn simulated(socket: kuic::sim::udp::Socket) -> Result<Self> {
+		Ok(Self::new(Mux::simulated(socket)?))
+	}
+
+	#[cfg(feature = "test-support")]
+	/// Assert that all simulated sessions and mux routes have been released.
+	pub fn assert_idle(&self) {
+		assert!(self.inner.sessions.lock().unwrap().is_empty());
+		self.inner.mux.assert_idle();
+	}
+
 	fn new(mux: Mux) -> Self {
 		Self {
 			inner: Arc::new(Inner {

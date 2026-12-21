@@ -367,7 +367,7 @@ impl Agent {
 		self.driver.close();
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	pub async fn next(&mut self) -> Result<Event, Error> {
 		loop {
 			if let Some(event) = self.drive().await? {

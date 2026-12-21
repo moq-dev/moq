@@ -330,12 +330,13 @@ class NightlyTest(unittest.TestCase):
                     BENCH_JOBS=workload(gateway),
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual([base for base, _ in self.swole], [expected] * 4)
+                self.assertEqual([base for base, _ in self.swole], [expected] * 5)
                 self.assertEqual(
                     self.swole_cargo(calls),
                     [
                         ["--locked", "-p", "moq-hls", "--bench", "hls_export"],
                         ["--locked", "-p", "moq-srt", "--bench", "srt_gateway"],
+                        ["--locked", "-p", "moq-webrtc", "--bench", "webrtc_gateway"],
                         ["--locked", "-p", "moq-rtmp", "--bench", "rtmp_gateway"],
                         ["--locked", "-p", "moq-rtsp", "--bench", "rtsp_ingest"],
                     ],

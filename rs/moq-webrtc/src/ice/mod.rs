@@ -18,6 +18,8 @@
 mod agent;
 mod answer;
 mod wire;
+#[cfg(feature = "test-support")]
+pub(crate) use wire::Receive;
 
 /// str0m 0.26 debug-logs raw events with their entire plaintext payload before
 /// returning them. Scope suppression to the synchronous poll, including the

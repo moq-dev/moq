@@ -23123,6 +23123,12 @@ rec {
             packageId = "kongest";
           }
           {
+            name = "kuic";
+            packageId = "kuic";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "kuic-sock";
             packageId = "kuic-sock";
           }
@@ -23202,8 +23208,22 @@ rec {
         ];
         devDependencies = [
           {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+          {
             name = "klaw";
             packageId = "klaw";
+          }
+          {
+            name = "kuic";
+            packageId = "kuic";
+            features = [ "sim" ];
           }
           {
             name = "moq-mux";
@@ -23211,9 +23231,19 @@ rec {
             features = [ "_fuzz" ];
           }
           {
+            name = "moq-webrtc";
+            packageId = "moq-webrtc";
+            usesDefaultFeatures = false;
+            features = [ "test-support" ];
+          }
+          {
             name = "rind";
             packageId = "rind";
             usesDefaultFeatures = false;
+          }
+          {
+            name = "swole";
+            packageId = "swole";
           }
           {
             name = "tokio";
@@ -23233,11 +23263,18 @@ rec {
           "_fuzz" = [ "moq-mux/_fuzz" ];
           "default" = [ "server" ];
           "server" = [ "dep:axum" ];
+          "test-support" = [
+            "dep:kuic"
+            "kuic/sim"
+            "kio/sim"
+            "moq-tokio/test-support"
+          ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
           "default"
           "server"
+          "test-support"
         ];
       };
       "mp4-atom" = rec {

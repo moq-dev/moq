@@ -56,8 +56,4 @@ rs/moq-uring/src/worker.rs 1 moq-uring is a runtime: the endpoint's driver and `
 rs/moq-video/src/capture/mod.rs 1 blocking capture setup on the blocking pool
 rs/moq-video/src/capture/pipewire.rs 1 Linux PipeWire `capture::open`: the ashpd portal session task closes the session after the returned stream drops (settled 2026-11-08)
 rs/moq-video/src/capture/screencapture.rs 1 blocking capture setup on the blocking pool
-rs/moq-webrtc/src/egress.rs 2 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
-rs/moq-webrtc/src/ice/wire.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
-rs/moq-webrtc/src/server/mux.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
-rs/moq-webrtc/src/server/whep.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
-rs/moq-webrtc/src/server/whip.rs 1 moq-webrtc runs on tokio as a whole (settled 2026-11-08; see its crate docs)
+rs/moq-webrtc/src/task.rs 2 tokio runtime boundary for host WebRTC sessions and detached tasks (settled 2026-11-08)

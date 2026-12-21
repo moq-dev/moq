@@ -208,7 +208,7 @@ impl Harness {
 
 /// A fed session completes ICE and DTLS through the shared port, pins the remote its
 /// ICE selected, moves the pin when ICE moves to a better pair, and releases it on close.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fed_session_pins_the_pair_ice_selected() {
 	let mut fed = Harness::new();
 	*fed.net.blocked.lock().unwrap() = Some(PREFERRED);
@@ -229,7 +229,7 @@ async fn a_fed_session_pins_the_pair_ice_selected() {
 }
 
 /// A feed that ends closes its live sessions, releasing their pins, and refuses new ones.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_ended_feed_closes_every_session() {
 	let mut fed = Harness::new();
 	fed.until(|fed| fed.session.rtc().is_connected() && fed.session.pinned().is_some())

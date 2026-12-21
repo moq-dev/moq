@@ -50,6 +50,9 @@ pub mod client;
 pub mod fuzz;
 mod rate;
 pub mod server;
+#[cfg(feature = "test-support")]
+pub mod sim;
+mod task;
 
 // Implementation detail modules: these carry the WebRTC/str0m plumbing (str0m
 // `Rtc`, `Mid`/`Pt`, tokio channels, raw packet buffers) and are deliberately

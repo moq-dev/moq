@@ -13,6 +13,7 @@ keywords = ["webrtc", "whip", "whep", "moq", "media"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
+test-support = ["dep:kuic", "kuic/sim", "kio/sim", "moq-tokio/test-support"]
 default = ["server"]
 # The bundled axum routers. An embedder that owns its HTTP
 # stack and calls `whip::accept` / `whep::accept` drops them with
@@ -31,6 +32,7 @@ hang = { workspace = true }
 # Drives each WebRTC connection over its UDP socket.
 kio = { workspace = true, features = ["runtime"] }
 kongest = { workspace = true }
+kuic = { workspace = true, optional = true }
 kuic-sock = { workspace = true }
 # Gives the WHIP/WHEP client rind's rustls provider.
 moq-crypto = { workspace = true, features = ["provider"] }
@@ -55,14 +57,23 @@ uuid = { workspace = true, features = ["v4"] }
 windows-sys = { version = "0.101", features = ["Win32_System_IO", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+futures = { workspace = true }
+kio = { path = "../kio", features = ["sim"] }
 klaw = { workspace = true }
+kuic = { path = "../kuic", features = ["sim"] }
 # The fuzz tests replay each target under its heap bound.
 moq-mux = { path = "../moq-mux", features = ["_fuzz"] }
+moq-webrtc = { path = ".", default-features = false, features = ["test-support"] }
 # Signs the tests' STUN requests as str0m does.
 rind = { workspace = true }
+swole = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-test = { workspace = true }
 workspace-hack = { path = "../workspace-hack" }
+
+[[bench]]
+name = "webrtc_gateway"
+harness = false
 
 # Writes the generated fuzzer corpus to disk. Needs the `_fuzz` feature, so a default
 # build skips it.
