@@ -137,7 +137,7 @@ rose at most 5.9%. Recheck only if they grow with a sweep:
   H.265, AV1, TS passthrough, MKV export copies). Ingest benches are
   [moq-dev/moq#12711](https://github.com/moq-dev/moq/issues/12711), kuic
   congestion control under bufferbloat is
-  [kuic CC sim](/quest/0.22.x/kuic-cc-sim/README.md), and `js/qmux`'s
+  kuic CC sim, and `js/qmux`'s
   `TransformStream` and `Array.shift()` are
   [JS qmux perf](/quest/m4/js-qmux-perf.md).
 - Settled, do not recheck: per-keyframe copies in `find_sps` /
