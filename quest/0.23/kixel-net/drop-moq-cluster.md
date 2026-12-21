@@ -22,7 +22,3 @@ Public API: removes any first-party `moq-cluster`-specific options if exposed. W
 ## Required
 
 - [MoQ over kixel-00-wip](/quest/0.23/kixel-net/moq-service.md) - replaces the IETF gossip wire with `kixel-00-wip` mesh routing before removing `moq-cluster`
-
-## Related
-
-- [Range FETCH](/quest/0.22.x/ietf-range-fetch.md) - `moq-transport` upstream range `FETCH` proxying remains for edge-to-relay links once relay-to-relay `moq-transport` clustering is removed

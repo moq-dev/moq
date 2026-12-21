@@ -2524,6 +2524,102 @@ async fn a_resubscribe_keeps_driving_the_lingering_fetches() {
 	serving.abort();
 }
 
+/// A lingering copy serves a history read spanning several groups with one range FETCH, as
+/// it does one group, without resuming its subscription.
+#[kio::test]
+async fn a_lingering_copy_fetches_a_multi_group_history_read() {
+	let version = Version::Draft22;
+	let status_ok = message(
+		ietf::TrackStatusOk::ID,
+		&ietf::TrackStatusOk {
+			largest: Some(ietf::Location { group: 3, object: 42 }),
+			properties: Default::default(),
+		},
+		version,
+	);
+	for end in [0, 2] {
+		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![status_ok.clone()]);
+		let log = session.log.clone();
+		let (tasks, _task_set) = crate::util::TaskSet::new();
+		let mut subscriber = Subscriber::new(
+			crate::clock::sim(),
+			crate::driver::Transport::new(session.clone()),
+			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			Control::new(false),
+			crate::NodeId::TEST_PEER,
+			peer::PeerSetup::declared(peer::Peer::default()),
+			crate::Hop::new(1).unwrap(),
+			None,
+			version,
+			tasks,
+			Default::default(),
+		);
+		let producer = crate::broadcast::Info::default().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+		let track = consumer.track("video").unwrap();
+		let mut query = std::pin::pin!(track.info());
+		assert!(futures::poll!(query.as_mut()).is_pending());
+		let request = dynamic.requested_track().await.expect("no track requested");
+		let serving = kio::clock::sim::spawn(async move {
+			subscriber
+				.run_subscribe(Path::from_static("broadcast"), dynamic, None, request)
+				.await;
+		});
+		settle().await;
+
+		let reader = track.clone();
+		let reading = kio::clock::sim::spawn(async move {
+			let subscription = reader.subscribe(track::Subscription {
+				history: true,
+				placed: [(0, 0)].into(),
+				ranges: vec![track::Range {
+					start: track::Start::Time(0),
+					end: Some(end),
+					..Default::default()
+				}],
+				..Default::default()
+			});
+			let mut ordered = subscription.await.expect("the history read opens").ordered();
+			let _ = kio::wait(|waiter| ordered.poll_next_group(waiter)).await;
+		});
+		settle().await;
+		let writes = log.writes.lock().unwrap().clone();
+		let mut buf = Decoder::new(&writes, version.into());
+		let mut sent = Vec::new();
+		while !buf.is_empty() {
+			let type_id = buf.varint().unwrap();
+			let size = ietf::message::decode_length(&mut buf, version).unwrap();
+			let body = buf.slice(size).unwrap();
+			if type_id == ietf::Fetch::ID {
+				let mut body = Decoder::new(body, version.into());
+				sent.push(ietf::Fetch::decode_msg(&mut body, version).unwrap().fetch_type);
+			}
+			assert_ne!(
+				type_id,
+				ietf::Subscribe::ID,
+				"a history read through group {end} subscribed"
+			);
+		}
+		let [FetchType::Filtered { filter, .. }] = sent.as_slice() else {
+			panic!("a history read through group {end} sent {sent:?}");
+		};
+		assert_eq!(
+			*filter,
+			Filter::Absolute {
+				start: ietf::Location { group: 0, object: 0 },
+				end: Some(ietf::EndLocation {
+					group: end,
+					object: None
+				}),
+			},
+			"a history read through group {end} asks its range in one FETCH"
+		);
+		reading.abort();
+		serving.abort();
+	}
+}
+
 /// The publisher opens no fetch stream for an empty range, so a fill against a track
 /// with no content is owed nothing. Leaving it outstanding would withhold every later
 /// group behind a head that is never coming.

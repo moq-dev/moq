@@ -195,12 +195,15 @@ impl FetchRange {
 	}
 }
 
-/// A FETCH resolved against its track, with the group it answers from, none of it read.
+/// A FETCH resolved against its track, with the group it ends with, none of it read.
 struct PreparedFetch {
 	range: FetchRange,
 	/// The track's info, which FETCH_OK describes and whose units stamp the objects.
 	info: track::Info,
-	group: group::Consumer,
+	/// The range's last group, settled: FETCH_OK says where the answer ends.
+	last: group::Consumer,
+	/// Where the groups below the last come from, read only once the stream reaches them.
+	below: Option<RangeSource>,
 	settled: FetchSettle,
 }
 
@@ -240,7 +243,7 @@ impl PrepareFetch {
 		priority: i8,
 		compression: bool,
 	) -> Self {
-		let ahead = largest_filter.is_none().then(|| {
+		let ahead = (largest_filter.is_none() && range.start.group == range.end.group).then(|| {
 			Ahead::Fetching(track.fetch_group(
 				range.start.group,
 				group::Fetch {
@@ -269,38 +272,64 @@ impl PrepareFetch {
 			self.info.poll_ok(waiter)
 		});
 		resolved.map_err(with_reason)?;
-		let range: FetchRange = self.judge(track)?;
-		let mut find: FindFetch = FindFetch::new(
-			track,
-			range.start.group,
-			range.start.object,
-			self.priority,
-			self.compression,
-			self.ahead.take(),
-		);
-		let found: (track::Info, group::Consumer) = wait!(Find => find.poll(waiter, track)).map_err(with_reason)?;
+		let judged: FetchRange = self.judge(track)?;
+		let mut find: FindLast =
+			FindLast::new(track, judged, self.priority, self.compression, self.ahead.take()).map_err(with_reason)?;
+		let (info, range, below, found): (track::Info, FetchRange, Option<RangeSource>, group::Consumer) =
+			wait!(Find => find.poll(waiter, track).map(|found| self.found(track, found))).map_err(with_reason)?;
 		// Parked past every frame, so the group's paced ingest runs on while this waits for
 		// its end rather than stalling on a reader that takes nothing.
-		let mut past: group::Consumer = found.1.clone().with_range(u64::MAX..);
+		let mut past: group::Consumer = found.clone().with_range(u64::MAX..);
 		let settled = wait!(Settle => {
 			let _ = past.poll_next_frame(waiter);
-			poll_settle(waiter, track, range, &found.1, self.joined, self.largest_filter.is_some())
+			poll_settle(waiter, track, range, found, self.joined, self.largest_filter.is_some())
 		})?;
-		let (info, group) = found;
 		Poll::Ready(Ok(PreparedFetch {
 			range,
 			info,
-			group,
+			last: found.clone(),
+			below,
 			settled,
 		}))
+	}
+
+	/// The range as its last group ends it, and where the groups below that one come from.
+	fn found(
+		&self,
+		track: &track::Consumer,
+		found: Result<(track::Info, u64, group::Consumer), Error>,
+	) -> Result<(track::Info, FetchRange, Option<RangeSource>, group::Consumer), Error> {
+		let (info, last, group) = found?;
+		// `judge` left the range it judged here. One ending in keys never produced ends with
+		// its last group, read whole.
+		let range = match last < self.range.end.group {
+			true => FetchRange {
+				start: self.range.start,
+				end: Location { group: last, object: 0 },
+			},
+			false => self.range,
+		};
+		let below = RangeSource::new(track, range.start.group..last, self.priority, self.compression)?;
+		Ok((info, range, below, group))
 	}
 
 	/// Judge the range against the track, now that its info resolved.
 	fn judge(&mut self, track: &track::Consumer) -> Result<FetchRange, (Error, String)> {
 		let range = &mut self.range;
+		if self.joined && range.start.group != range.end.group {
+			return Err(with_reason(Error::Stream(StreamError::NotSupported)));
+		}
 		let largest = fetch_largest(track, self.joined);
 		let reported = self.largest_filter.and_then(|_| track.reported_frame());
 		if let Some(filter) = self.largest_filter {
+			// A moq-transport upstream's Largest Object moves past what this copy holds without
+			// saying so, so only a track ended at its newest group fixes it here.
+			if track.is_moq_transport_upstream() && !ends_at_latest(track) {
+				return Err((
+					Error::Stream(StreamError::NotSupported),
+					"FETCH relative to Largest Object of a live moq-transport upstream".into(),
+				));
+			}
 			let Some(largest) = largest else {
 				return Err((
 					Error::Stream(StreamError::NotSupported),
@@ -342,13 +371,6 @@ impl PrepareFetch {
 				object: 0,
 			};
 		}
-		if range.start.group != range.end.group {
-			return Err((
-				Error::Stream(StreamError::NotSupported),
-				"FETCH spans more than one group".into(),
-			));
-		}
-
 		if let Some(largest) = largest {
 			// A start past Largest Object in a group the cache holds is refused INVALID_RANGE
 			// (draft-22 section 9.11), rather than waiting on the live group. A group past every
@@ -393,13 +415,19 @@ impl PrepareFetch {
 /// newest group. A fetch-only copy retains its publisher's report independently. A joining
 /// FETCH ends where its subscription starts instead.
 fn fetch_largest(track: &track::Consumer, joined: bool) -> Option<Location> {
-	let finished = track.final_key();
-	let known = track.is_live() || finished.is_some_and(|end| Some(end) == track.latest_key().map(|latest| latest + 1));
+	let known = track.is_live() || ends_at_latest(track);
 	let has_reported = track.reported_object().is_some();
 	match !joined && (known || has_reported) {
 		true => live_edge(track).largest,
 		false => None,
 	}
+}
+
+/// Whether the track ended just past its newest group, so nothing newer can arrive.
+fn ends_at_latest(track: &track::Consumer) -> bool {
+	track
+		.final_key()
+		.is_some_and(|end| Some(end) == track.latest_key().map(|latest| latest + 1))
 }
 
 /// Whether every group in `after + 1..=upto` is proven to hold no objects: a whole group this
@@ -454,7 +482,7 @@ fn poll_settle(
 	joined: bool,
 	largest_filter: bool,
 ) -> Poll<Result<FetchSettle, (Error, String)>> {
-	let key = range.start.group;
+	let key = range.end.group;
 	match group.poll_closed(waiter) {
 		// FETCH objects carry no status, so a status object only bounds the frames before it.
 		Poll::Ready(Ok(())) => {
@@ -642,6 +670,339 @@ impl FindFetch {
 				#[expect(clippy::panic, reason = "the caller must stop polling after Ready")]
 				FindFetchState::Done => panic!("polled after it resolved"),
 			}
+		}
+	}
+}
+
+/// Finds the group a range FETCH ends with, which FETCH_OK settles on before any group is
+/// written: the newest group the range reaches, past which its keys were never produced.
+#[expect(clippy::large_enum_variant, reason = "a machine's enum is its storage")]
+enum FindLast {
+	/// A one-group range, found as a one-group FETCH is.
+	Single(FindFetch),
+	/// Held already.
+	Held(track::Resolving, u64, group::Consumer),
+	/// One group fetched whole, as a fill joining the current group reads it.
+	Whole {
+		info: track::Resolving,
+		key: u64,
+		fetching: kio::Pending<track::Fetching>,
+		compression: bool,
+	},
+	/// Asking the serving copy for the range newest first, keeping the newest group it
+	/// gives, which starts as the newest one held.
+	Opening {
+		open: track::Subscribing,
+		range: FetchRange,
+		compression: bool,
+		best: Option<(u64, group::Consumer)>,
+	},
+	Reading {
+		reader: crate::util::SendBox<track::Subscriber>,
+		range: FetchRange,
+		compression: bool,
+		best: Option<(u64, group::Consumer)>,
+		/// The best group parked past every frame, so its paced ingest runs on while a
+		/// newer group behind it on the same stream is awaited.
+		past: Option<group::Consumer>,
+	},
+}
+
+impl FindLast {
+	fn new(
+		track: &track::Consumer,
+		range: FetchRange,
+		priority: i8,
+		compression: bool,
+		ahead: Option<Ahead>,
+	) -> Result<Self, Error> {
+		let (start, end) = (range.start.group, range.end.group);
+		if start == end {
+			return Ok(Self::Single(FindFetch::new(
+				track,
+				start,
+				range.start.object,
+				priority,
+				compression,
+				ahead,
+			)));
+		}
+		if start > end {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		let held = |key: u64| {
+			track
+				.peek_group(key)
+				.filter(|group| group.first_frame() == 0)
+				.map(|group| match compression {
+					true => group.compressed(),
+					false => group,
+				})
+		};
+		// The newest group held, once every key past it through the end is proven never
+		// produced. Only the newest is judged: an older one has that group past it.
+		let newest = track
+			.cached_groups(start..end + 1)
+			.last()
+			.and_then(|key| Some((*key, held(*key)?)));
+		if let Some((key, group)) = &newest
+			&& tail_skipped(track, key + 1, end)
+		{
+			return Ok(Self::Held(track.info().into_inner(), *key, group.clone()));
+		}
+		if !track.has_range_source() {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		// Only keys past the newest group held can hold a newer one.
+		let from = newest.as_ref().map_or(start, |(key, _)| key + 1);
+		let subscription = track::Subscription {
+			history: true,
+			placed: [(0, from)].into(),
+			ranges: vec![track::Range {
+				start: track::Start::Time(from),
+				end: Some(end),
+				priority,
+				order: Order::Descending,
+			}],
+			..Default::default()
+		};
+		Ok(Self::Opening {
+			open: track.subscribe(subscription).into_inner(),
+			range,
+			compression,
+			best: newest,
+		})
+	}
+
+	/// Group `key` alone, fetched whole.
+	fn whole(track: &track::Consumer, key: u64, priority: i8, compression: bool) -> Self {
+		Self::Whole {
+			info: track.info().into_inner(),
+			key,
+			fetching: track.fetch_group(
+				key,
+				group::Fetch {
+					priority,
+					..Default::default()
+				},
+			),
+			compression,
+		}
+	}
+
+	fn poll(
+		&mut self,
+		waiter: &kio::Waiter,
+		track: &track::Consumer,
+	) -> Poll<Result<(track::Info, u64, group::Consumer), Error>> {
+		loop {
+			match self {
+				Self::Whole {
+					info,
+					key,
+					fetching,
+					compression,
+				} => {
+					let group = ready!(kio::Task::poll(&mut **fetching, waiter))?;
+					let group = match compression {
+						true => group.compressed(),
+						false => group,
+					};
+					return Poll::Ready(Ok((ready!(info.poll_ok(waiter))?, *key, group)));
+				}
+				Self::Single(find) => {
+					let (info, group) = ready!(find.poll(waiter, track))?;
+					return Poll::Ready(Ok((info, find.key, group)));
+				}
+				Self::Held(info, key, group) => {
+					return Poll::Ready(Ok((ready!(info.poll_ok(waiter))?, *key, group.clone())));
+				}
+				Self::Opening {
+					open,
+					range,
+					compression,
+					best,
+				} => {
+					let reader = ready!(open.poll_ok(waiter))?;
+					let best = best.take();
+					*self = Self::Reading {
+						reader: crate::util::SendBox::new(reader),
+						range: *range,
+						compression: *compression,
+						past: best.as_ref().map(|(_, group)| group.clone().with_range(u64::MAX..)),
+						best,
+					};
+				}
+				Self::Reading {
+					reader,
+					range,
+					compression,
+					best,
+					past,
+				} => {
+					// Groups arrive in any order: the newest one given is the range's last once
+					// the keys past it are proven never produced, which the read ending settles.
+					let ended = loop {
+						if let Some(past) = past {
+							let _ = past.poll_next_frame(waiter);
+						}
+						match ready!(reader.poll_recv_group(waiter))? {
+							Some(group) => {
+								let key = group.start;
+								if (range.start.group..=range.end.group).contains(&key)
+									&& best.as_ref().is_none_or(|(newest, _)| key > *newest)
+								{
+									*past = Some(group.clone().with_range(u64::MAX..));
+									*best = Some((key, group));
+								}
+								if best
+									.as_ref()
+									.is_some_and(|(key, _)| tail_skipped(track, key + 1, range.end.group))
+								{
+									break false;
+								}
+							}
+							None => break true,
+						}
+					};
+					let (key, group) = match best.take() {
+						Some((key, group)) if !ended || tail_skipped(track, key + 1, range.end.group) => (key, group),
+						_ => return Poll::Ready(Err(Error::Stream(StreamError::NotFound))),
+					};
+					let group = match compression {
+						true => group.compressed(),
+						false => group,
+					};
+					return Poll::Ready(Ok((reader.info().clone(), key, group)));
+				}
+			}
+		}
+	}
+}
+
+/// Whether the keys from `next` through `end` were never produced: the track ended at
+/// `next`, or a declared skip run through `end` reaches back over them.
+fn tail_skipped(track: &track::Consumer, next: u64, end: u64) -> bool {
+	next > end
+		|| track.final_key().is_some_and(|last| last <= next)
+		|| end
+			.checked_add(1)
+			.is_some_and(|after| after - next <= track.skipped_below(after))
+}
+
+/// Where a range FETCH's groups below its last come from. Each is read only once the stream
+/// wrote the one before it, so a FETCH holds one group at a time however wide its range.
+enum RangeSource {
+	/// The cache held every group of the range when it was answered, each peeked as the
+	/// stream reaches it: an idle copy's history read waits on a resume this does not need.
+	Cached {
+		track: track::Consumer,
+		compression: bool,
+	},
+	/// A history read asking the serving copy for the groups it misses.
+	Opening(track::Subscribing, bool),
+	Reading(crate::util::SendBox<track::Ordered>, bool),
+}
+
+impl RangeSource {
+	/// The source of the groups in `groups`, or `None` when there are none to read. A copy
+	/// with no source to fill a miss from answers only a range it holds whole.
+	fn new(
+		track: &track::Consumer,
+		groups: std::ops::Range<u64>,
+		priority: i8,
+		compression: bool,
+	) -> Result<Option<Self>, Error> {
+		if groups.is_empty() {
+			return Ok(None);
+		}
+		let mut next = groups.start;
+		let mut whole = true;
+		for key in track.cached_groups(groups.clone()) {
+			if key - next > track.skipped_below(key)
+				|| track.peek_group(key).is_none_or(|group| group.first_frame() != 0)
+			{
+				whole = false;
+				break;
+			}
+			next = key + 1;
+		}
+		if whole && groups.end - next <= track.skipped_below(groups.end) {
+			return Ok(Some(Self::Cached {
+				track: track.clone(),
+				compression,
+			}));
+		}
+		if !track.has_range_source() {
+			return Err(Error::Stream(StreamError::NotSupported));
+		}
+		let subscription = track::Subscription {
+			history: true,
+			placed: [(0, groups.start)].into(),
+			ranges: vec![track::Range {
+				start: track::Start::Time(groups.start),
+				end: Some(groups.end - 1),
+				priority,
+				order: Order::Ascending,
+			}],
+			..Default::default()
+		};
+		Ok(Some(Self::Opening(
+			track.subscribe(subscription).into_inner(),
+			compression,
+		)))
+	}
+
+	/// The next group from `next` below `end`, or `None` once there is none.
+	fn poll_next(
+		&mut self,
+		waiter: &kio::Waiter,
+		next: u64,
+		end: u64,
+	) -> Poll<Result<Option<(u64, group::Consumer)>, Error>> {
+		loop {
+			let (key, group, compression) = match self {
+				Self::Cached { track, compression } => {
+					// One evicted since is left out, for the stream to mark unknown.
+					let mut from = next;
+					let found = loop {
+						let Some(key) = track.key_from(from).filter(|key| *key < end) else {
+							break None;
+						};
+						match track.peek_group(key).filter(|group| group.first_frame() == 0) {
+							Some(group) => break Some((key, group)),
+							None => from = key + 1,
+						}
+					};
+					let Some((key, group)) = found else {
+						return Poll::Ready(Ok(None));
+					};
+					(key, group, *compression)
+				}
+				Self::Opening(open, compression) => {
+					let reader = ready!(open.poll_ok(waiter))?.ordered();
+					*self = Self::Reading(crate::util::SendBox::new(reader), *compression);
+					continue;
+				}
+				Self::Reading(reader, compression) => {
+					let Some(group) = ready!(reader.poll_next_group(waiter))? else {
+						return Poll::Ready(Ok(None));
+					};
+					let key = group.start;
+					if key < next {
+						continue;
+					}
+					if key >= end {
+						return Poll::Ready(Ok(None));
+					}
+					(key, group, *compression)
+				}
+			};
+			let group = match compression {
+				true => group.compressed(),
+				false => group,
+			};
+			return Poll::Ready(Ok(Some((key, group))));
 		}
 	}
 }
@@ -2721,10 +3082,7 @@ impl RunFill {
 		let priority: i8 = *ranking.priority.read();
 		let mut rank: Option<Rank<GroupOf<Transport>>> = match self.fill {
 			FillServe::Empty => return Poll::Ready(()),
-			FillServe::Group { key, skip, .. } => Some(ranking.rank(Location {
-				group: key,
-				object: skip,
-			})),
+			FillServe::Range { start, .. } => Some(ranking.rank(start)),
 			// Only the refusal goes out on its stream, so it competes with nothing.
 			FillServe::Unsupported => None,
 		};
@@ -2766,27 +3124,68 @@ impl RunFill {
 			Ok(info) => super::priority::to_wire(info.priority),
 			Err(err) => return self.fail(writer, err),
 		};
-		let FillServe::Group { key, skip, until } = self.fill else {
+		let FillServe::Range { start, last, until } = self.fill else {
 			return self.fail(writer, Error::Stream(StreamError::NotSupported));
 		};
-		let fetching: kio::Pending<track::Fetching> = self.track.fetch_group(
-			key,
-			group::Fetch {
-				priority,
-				..Default::default()
+		let start: Location = start;
+		let last: u64 = last;
+		let until: Option<u64> = until;
+		let setup = wait!(Setup => publisher.peer_setup.poll_get(waiter));
+		let flate: bool = setup.flate;
+		// The last group is found first, as a range FETCH's is, and the ones below it read
+		// as the stream reaches them.
+		let asked: FetchRange = FetchRange {
+			start,
+			end: Location {
+				group: last,
+				object: until.unwrap_or(0),
 			},
-		);
-		let filled: u64 = key;
-		let slice: GroupSlice = GroupSlice { skip, until };
-		let fetched = wait!(Fetch => kio::Task::poll(&mut **fetching, waiter));
-		let group: group::Consumer = match fetched {
-			Ok(group) => group,
+		};
+		// A fill capped inside its last group, as at Largest Object, or within one group reads
+		// that group whole, while a wider whole-group fill ends where a range does: with the
+		// last group it reaches.
+		let found_last = match start.group == last || until.is_some() {
+			true => Ok(FindLast::whole(&self.track, last, priority, flate)),
+			false => FindLast::new(&self.track, asked, priority, flate, None),
+		};
+		let mut find: FindLast = match found_last {
+			Ok(find) => find,
 			Err(err) => return self.fail(writer, err),
 		};
-		let setup = wait!(Setup => publisher.peer_setup.poll_get(waiter));
-		let compressed = if setup.flate { group.compressed() } else { group };
-		let started = FetchGroupWrite::new(compressed, filled, slice, publisher.version, publisher_priority);
-		let mut write: FetchGroupWrite = match started {
+		let found = wait!(Fetch => find.poll(waiter, &self.track));
+		let (last, compressed): (u64, group::Consumer) = match found {
+			Ok((_, key, group)) => (key, group),
+			Err(err) => return self.fail(writer, err),
+		};
+		// Keys past the last group reached were never produced, so it is read whole.
+		let until = until.filter(|_| last == asked.end.group);
+		let range: FetchRange = FetchRange {
+			start,
+			end: Location {
+				group: last,
+				object: until.unwrap_or(0),
+			},
+		};
+		let slice = GroupSlice {
+			skip: range.skip(last),
+			until,
+		};
+		// A whole group read to its end is known to end there (draft-23 section 3.2.2).
+		let tail = (ietf::FetchObject::has_group_end(publisher.version) && until.is_none())
+			.then_some(ietf::FetchObject::EndOfGroup { track: false });
+		let started =
+			FetchGroupWrite::new(compressed, last, slice, publisher.version, publisher_priority).and_then(|write| {
+				let below = RangeSource::new(&self.track, start.group..last, priority, flate)?;
+				Ok(FetchRangeWrite::new(
+					&self.track,
+					range,
+					below,
+					write.ending(tail),
+					publisher.version,
+					publisher_priority,
+				))
+			});
+		let mut write: FetchRangeWrite = match started {
 			Ok(write) => write,
 			Err(err) => return self.fail(writer, err),
 		};
@@ -4728,6 +5127,8 @@ struct FetchOpen {
 	request_id: RequestId,
 	priority: i8,
 	properties_wanted: bool,
+	/// Whether the requester asked for groups newest first, which a range is not served in.
+	descending: bool,
 	/// Whether the requester finished its side, kept across every phase that watches it for a
 	/// cancel.
 	finished: bool,
@@ -4798,7 +5199,7 @@ enum FetchState {
 		ok: Option<ietf::FetchOk>,
 		/// Where the response starts, which ranks its stream.
 		start: Location,
-		write: FetchGroupWrite,
+		write: FetchRangeWrite,
 	},
 	/// The response on its own stream. Cancellation releases the buffered answer even while
 	/// its stream is flow controlled, and a joining one no longer ends with its subscription.
@@ -4824,6 +5225,7 @@ impl FetchServe {
 			request_id: msg.request_id,
 			priority: super::priority::from_wire(msg.subscriber_priority),
 			properties_wanted: msg.properties_wanted,
+			descending: msg.group_order == ietf::GroupOrder::Descending,
 			publisher,
 			stream,
 			finished: false,
@@ -5022,13 +5424,6 @@ impl FetchOpen {
 			return self.reject(&Error::InvalidRange, "empty range");
 		}
 
-		if largest_filter.is_none() && start.group != end.group {
-			return self.reject(
-				&Error::Stream(StreamError::NotSupported),
-				"FETCH spans more than one group",
-			);
-		}
-
 		let resolve = Resolve::new(
 			self.publisher.session.clone(),
 			request.namespace.clone(),
@@ -5052,10 +5447,14 @@ impl FetchOpen {
 		let PreparedFetch {
 			range,
 			info,
-			group,
+			last: group,
+			below,
 			settled,
 		} = prepared;
-		let key = range.start.group;
+		let key = range.end.group;
+		if self.descending && range.start.group != key {
+			return self.reject(&Error::Stream(StreamError::NotSupported), "descending range");
+		}
 		let (skip, until) = (range.skip(key), range.until(key));
 		let properties = match track_properties(&info, self.properties_wanted, version, compression) {
 			Ok(properties) => properties,
@@ -5118,19 +5517,20 @@ impl FetchOpen {
 
 		// Capped only where the range ends inside the group: a finished group read to its end
 		// has nothing missing.
-		let slice = GroupSlice {
-			skip,
-			until: until.filter(|until| end.is_none_or(|end| *until < end)),
-		};
 		let priority = super::priority::to_wire(info.priority);
 		// Draft-23 has no End Of Track in the answer: the fetch stream says where the Track
 		// or the Group ends, after the last object (section 3.2.2).
 		let tail = (ietf::FetchObject::has_group_end(version) && complete)
 			.then_some(ietf::FetchObject::EndOfGroup { track: end_of_track });
-		let write = match FetchGroupWrite::new(group, key, slice, version, priority) {
+		let slice = GroupSlice {
+			skip,
+			until: until.filter(|until| end.is_none_or(|end| *until < end)),
+		};
+		let last = match FetchGroupWrite::new(group, key, slice, version, priority) {
 			Ok(write) => write.ending(tail),
 			Err(err) => return self.reject(&err, &err.to_string()),
 		};
+		let write = FetchRangeWrite::new(&track, range, below, last, version, priority);
 
 		// FETCH_OK through draft-22, never REQUEST_OK: section 5.2 allows exactly one FETCH_OK
 		// or REQUEST_ERROR in answer to a FETCH, and REQUEST_OK's own definition lists the
@@ -5450,8 +5850,144 @@ struct FetchRespond {
 	/// Taken by the stream once it opens.
 	rank: Option<Rank<GroupOf<Transport>>>,
 	open: crate::transport::open::Open,
-	write: FetchGroupWrite,
+	write: FetchRangeWrite,
 	state: FetchRespondState,
+}
+
+/// Writes a range's groups in order on its one FETCH stream, reading each from its source
+/// only once the one before it is written, and the settled last group after them. Keys
+/// between two groups are marked with an End of Range: never produced when the track
+/// proves it, else unknown.
+struct FetchRangeWrite {
+	track: track::Consumer,
+	range: FetchRange,
+	version: Version,
+	priority: u8,
+	below: Option<RangeSource>,
+	/// The first key the stream has not accounted for.
+	next: u64,
+	/// The range's last group, written once every group below it is.
+	last: Option<FetchGroupWrite>,
+	last_key: u64,
+	/// The group being written, or once the range is written, the last.
+	current: Option<FetchGroupWrite>,
+	/// The group of the stream's prior entry, which the next one's Group ID counts from.
+	prior: Option<u64>,
+}
+
+impl FetchRangeWrite {
+	/// An End of Range's Object ID through the end of its group: the largest a varint spells.
+	const WHOLE_GROUP: u64 = (1 << 62) - 1;
+
+	fn new(
+		track: &track::Consumer,
+		range: FetchRange,
+		below: Option<RangeSource>,
+		last: FetchGroupWrite,
+		version: Version,
+		priority: u8,
+	) -> Self {
+		Self {
+			track: track.clone(),
+			range,
+			version,
+			priority,
+			below,
+			next: range.start.group,
+			last_key: last.key,
+			last: Some(last),
+			current: None,
+			prior: None,
+		}
+	}
+
+	/// Whether the group being written, or before the first, the last, expired.
+	fn poll_stale(&mut self, waiter: &kio::Waiter) -> bool {
+		self.current
+			.as_mut()
+			.or(self.last.as_mut())
+			.is_some_and(|write| write.poll_stale(waiter))
+	}
+
+	/// Mark the keys from `next` up to group `key` with an End of Range, if any lie between.
+	fn mark(
+		&mut self,
+		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,
+		key: u64,
+	) -> Result<(), Error> {
+		if key <= self.next {
+			return Ok(());
+		}
+		let reason = match key - self.next <= self.track.skipped_below(key) {
+			true => ietf::FetchObject::END_OF_NON_EXISTENT_RANGE,
+			false => ietf::FetchObject::END_OF_UNKNOWN_RANGE,
+		};
+		let group = key - 1;
+		// Draft-23 spells it against the prior entry (section 11.4.2.1).
+		let wire = match self.prior.filter(|_| ietf::FetchObject::has_group_end(self.version)) {
+			Some(prior) => group - prior,
+			None => group,
+		};
+		stream.buffer(&ietf::FetchObject::EndOfRange {
+			reason,
+			group: wire,
+			object: Self::WHOLE_GROUP,
+		})?;
+		self.prior = Some(group);
+		self.next = key;
+		Ok(())
+	}
+
+	fn poll(
+		&mut self,
+		waiter: &kio::Waiter,
+		stream: &mut Writer<Ranked<crate::transport::boxed::SendStream>, Version>,
+	) -> Poll<Result<(), Error>> {
+		loop {
+			if let Some(write) = &mut self.current {
+				ready!(write.poll(waiter, stream))?;
+				if self.last.is_none() {
+					return Poll::Ready(Ok(()));
+				}
+				// A group that wrote no object leaves the prior entry where it was.
+				if write.prior.is_some() {
+					self.prior = Some(write.key);
+				}
+				self.current = None;
+			}
+			let found = match &mut self.below {
+				Some(below) => {
+					// Waiting on a group still arriving, a requester that cancels stops the read.
+					if stream.poll_closed(waiter).is_ready() {
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
+					}
+					ready!(below.poll_next(waiter, self.next, self.last_key))?
+				}
+				None => None,
+			};
+			let mut write = match found {
+				Some((key, group)) => {
+					let slice = GroupSlice {
+						skip: self.range.skip(key),
+						until: None,
+					};
+					let tail = ietf::FetchObject::has_group_end(self.version)
+						.then_some(ietf::FetchObject::EndOfGroup { track: false });
+					self.mark(stream, key)?;
+					self.next = key + 1;
+					FetchGroupWrite::new(group, key, slice, self.version, self.priority)?.ending(tail)
+				}
+				None => {
+					self.below = None;
+					self.mark(stream, self.last_key)?;
+					self.next = self.last_key + 1;
+					self.last.take().expect("the last group is written once")
+				}
+			};
+			write.previous_group = self.prior;
+			self.current = Some(write);
+		}
+	}
 }
 
 #[kio::machine(self.state: FetchRespondState)]
@@ -5461,7 +5997,7 @@ impl FetchRespond {
 		admitted: &Admitted,
 		start: Location,
 		request_id: RequestId,
-		write: FetchGroupWrite,
+		write: FetchRangeWrite,
 	) -> Self {
 		Self {
 			session: publisher.session.clone(),
@@ -7434,6 +7970,7 @@ impl<T: crate::transport::poll::SendStream> crate::transport::poll::SendStream f
 /// object's properties and the payload go on the wire. A fetch object has no status
 /// field.
 struct FetchGroupWrite {
+	previous_group: Option<u64>,
 	group: group::Consumer,
 	key: u64,
 	slice: GroupSlice,
@@ -7506,6 +8043,7 @@ impl FetchGroupWrite {
 			false => (TimedIds::new(key), group.index()),
 		};
 		Ok(Self {
+			previous_group: None,
 			meter: Some(group.delegate()),
 			index,
 			group,
@@ -7571,9 +8109,15 @@ impl FetchGroupWrite {
 		})
 	}
 
+	/// The Group ID a group's first object carries: absolute on the stream's first object,
+	/// else the delta past the prior group written, less one (ascending order).
+	fn wire_group(&self) -> u64 {
+		self.previous_group.map_or(self.key, |prior| self.key - prior - 1)
+	}
+
 	fn object<'a>(&self, frame: &'a frame::Object, tie: Option<Option<u64>>) -> Result<FetchObjectInfo<'a>, Error> {
 		Ok(FetchObjectInfo {
-			key: self.key,
+			key: self.wire_group(),
 			object: self.index,
 			prior: fetch_prior(self.prior, self.index)?,
 			priority: self.priority,
@@ -7682,7 +8226,7 @@ impl FetchGroupWrite {
 								continue;
 							}
 							let header = FetchObjectInfo {
-								key: self.key,
+								key: self.wire_group(),
 								object: self.index,
 								prior: fetch_prior(self.prior, self.index)?,
 								priority: self.priority,
@@ -7706,7 +8250,7 @@ impl FetchGroupWrite {
 									Publisher::buffer_fetch_object(
 										stream,
 										FetchObjectInfo {
-											key: self.key,
+											key: self.wire_group(),
 											object: fin.id,
 											prior: fetch_prior(self.prior, fin.id)?,
 											priority: self.priority,
@@ -9077,13 +9621,10 @@ impl ServeRange {
 			return None;
 		}
 		let (start, end) = match fill? {
-			FillServe::Group { key, skip, until } => (
-				Location {
-					group: key,
-					object: skip,
-				},
+			FillServe::Range { start, last, until } => (
+				start,
 				EndLocation {
-					group: key,
+					group: last,
 					object: until.and_then(|until| until.checked_sub(1)),
 				},
 			),
@@ -9225,10 +9766,14 @@ fn filter_range(filter: Filter, edge: LiveEdge) -> Result<ServeRange, Error> {
 enum FillServe {
 	/// The range is empty, so no fetch stream is opened at all.
 	Empty,
-	/// A single group served from the cache: `skip` frames dropped from the front, and
-	/// delivery stopping before `until` when set (the current group is capped at the
-	/// Largest Object snapshot; a whole past group reads to its end).
-	Group { key: u64, skip: u64, until: Option<u64> },
+	/// The groups from `start` through `last`, oldest first: delivery in `last` stops before
+	/// `until` when set (the current group is capped at the Largest Object snapshot; a whole
+	/// past group reads to its end).
+	Range {
+		start: Location,
+		last: u64,
+		until: Option<u64>,
+	},
 	/// Object filters that this publisher cannot serve.
 	Unsupported,
 }
@@ -9280,13 +9825,14 @@ fn fill_range(fill: ietf::Fill, subscription: Filter, largest: Option<Location>)
 	if start.group > end.group || (start.group == end.group && end.object.is_some_and(|object| object < start.object)) {
 		return FillServe::Empty;
 	}
-	if start.group != largest.group || end.group != largest.group {
+	// Groups go out oldest first, as a range FETCH serves them.
+	if start.group != end.group && fill.group_order == Some(ietf::GroupOrder::Descending) {
 		return FillServe::Unsupported;
 	}
 
-	FillServe::Group {
-		key: start.group,
-		skip: start.object,
+	FillServe::Range {
+		start,
+		last: end.group,
 		until: end.object.map(|object| object.saturating_add(1)),
 	}
 }

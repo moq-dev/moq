@@ -522,7 +522,13 @@ pub enum FetchObject {
 
 impl FetchObject {
 	/// The Serialization Flags values that mark an End of Range instead of an Object.
-	const END_OF_RANGE: &'static [u64] = &[0x8C, 0x10C, 0x20C];
+	const END_OF_RANGE: &'static [u64] = &[Self::END_OF_NON_EXISTENT_RANGE, Self::END_OF_UNKNOWN_RANGE, 0x20C];
+
+	/// End of Non-Existent Range: the Locations it closes were never produced.
+	pub(super) const END_OF_NON_EXISTENT_RANGE: u64 = 0x8C;
+
+	/// End of Unknown Range: whether the Locations it closes were produced is not known here.
+	pub(super) const END_OF_UNKNOWN_RANGE: u64 = 0x10C;
 
 	/// End of Gone Range, which draft-23 adds to [`Self::END_OF_RANGE`].
 	const END_OF_GONE_RANGE: u64 = 0x40C;

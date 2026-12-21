@@ -1426,24 +1426,19 @@ async fn cross_cluster(lane: ClusterLane, link: PeerLink) {
 		.resolve()
 		.idle_timeout
 		.expect("the relay has an idle timeout");
-	// The gap FETCHes need history, which a moq-lite-05/06 copy never serves, so every
-	// session runs moq-lite-07, except that a moq-transport peer link carries the
-	// subscriber's session on moq-transport too.
-	// TODO: a moq-lite-07 subscriber recovers a gap as one range, which a moq-transport
-	// peer link refuses (it serves history one group per FETCH), so the gap fails rather
-	// than arriving. Run it on lite-07 once quest/m3/ietf-range-fetch.md serves ranges;
-	// tests/integration/transport_peer_history.rs guards that it never hangs meanwhile.
+	// Gap FETCHes need history, so the viewer and publisher run moq-lite-07. A
+	// moq-transport peer link carries the viewer's gap ranges as range FETCHes.
 	let lite07: moq_net::Version = "moq-lite-07".parse().expect("parse version");
 	let transport: moq_net::Version = "moq-transport-22".parse().expect("parse version");
-	let downstream = match link {
-		PeerLink::Transport => transport,
-		PeerLink::Steady | PeerLink::Flapping => lite07,
-	};
+	let downstream = lite07;
 	let mut connect = peer_dial();
 	// Cutting a slow impaired handshake short mid-flap adds a redial wait the
 	// drill's budget does not cover. A stall still fails the drill.
 	connect.backoff.timeout = Some((Duration::from_secs(10)).into());
-	connect.version = vec![downstream];
+	connect.version = vec![match link {
+		PeerLink::Transport => transport,
+		PeerLink::Steady | PeerLink::Flapping => lite07,
+	}];
 	let cluster = Cluster::start(
 		lane,
 		Relays {

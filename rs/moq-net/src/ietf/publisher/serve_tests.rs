@@ -3213,8 +3213,8 @@ async fn an_update_reopening_a_drained_subscription_serves_its_tail() {
 	assert_eq!(occurrences(&h.log, b"tail"), 1, "the update's tail is served");
 }
 
-/// A fill-only update keeps a live join's floor, so a fill short of the live edge does not
-/// also hand the groups below that floor to the live cursor.
+/// A fill-only update keeps a live join's floor, so a fill short of the live edge serves
+/// the groups below that floor alone, never also through the live cursor.
 #[kio::test]
 async fn a_fill_only_update_keeps_the_live_join_floor() {
 	let version = Version::Draft22;
@@ -3271,7 +3271,11 @@ async fn a_fill_only_update_keeps_the_live_join_floor() {
 	group.finish().unwrap();
 	h.track.finish_shared().unwrap();
 	serving.await.unwrap();
-	assert_eq!(occurrences(&h.log, b"history"), 0, "the historical fill is refused");
+	assert_eq!(
+		occurrences(&h.log, b"history"),
+		1,
+		"the historical fill serves the group the live cursor does not"
+	);
 	assert_eq!(occurrences(&h.log, b"live"), 1, "the live group is not repeated");
 }
 
@@ -3589,9 +3593,9 @@ async fn a_fill_ranks_as_the_group_it_fills() {
 	let _groups = [5, 3].map(|group| ranking.rank(Location { group, object: 0 }));
 
 	let opened = AtomicU64::new(0);
-	let fill = FillServe::Group {
-		key: 4,
-		skip: 0,
+	let fill = FillServe::Range {
+		start: Location { group: 4, object: 0 },
+		last: 4,
 		until: None,
 	};
 	let mut fill = std::pin::pin!(
@@ -3628,6 +3632,91 @@ async fn a_fill_ranks_as_the_group_it_fills() {
 	assert!(h.log.resets().is_empty(), "a served fill must not reset");
 }
 
+/// A fill spanning past groups up to the live one writes them oldest first on its one
+/// stream: each past group whole, the live one capped at Largest Object.
+#[kio::test]
+async fn a_multi_group_fill_writes_its_groups_in_order() {
+	let h = serve(Version::Draft22);
+	for key in 0..2 {
+		let mut group = h.track.create_empty(group::Info { start: key }).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), format!("past-{key}").into_bytes()))
+			.unwrap();
+		group.finish().unwrap();
+	}
+	let mut live = h.track.create_empty(group::Info { start: 2 }).unwrap();
+	live.write_frame(Frame::new(live.key_time(), b"head".as_slice()))
+		.unwrap();
+	let ranking = Ranking {
+		queue: h.publisher.priority.clone(),
+		group: None,
+		request_id: RequestId(REQUEST_ID),
+		priority: kio::Producer::new(PRIORITY).consume(),
+		publisher: 0,
+		order: Order::Descending,
+	};
+	let opened = AtomicU64::new(0);
+	let fill = FillServe::Range {
+		start: Location { group: 0, object: 0 },
+		last: 2,
+		until: Some(1),
+	};
+	h.publisher
+		.run_fill(fill, &ranking, h.track.consume(), &opened, ranking.request_id)
+		.await;
+	let writes = h.log.writes.lock().unwrap().clone();
+	let at = |needle: &[u8]| writes.windows(needle.len()).position(|window| window == needle);
+	let (first, second, head) = (at(b"past-0"), at(b"past-1"), at(b"head"));
+	assert!(
+		first.is_some() && first < second && second < head,
+		"{first:?} {second:?} {head:?}"
+	);
+	assert!(h.log.resets().is_empty(), "a served fill must not reset");
+	drop(live);
+}
+
+/// A fill whose last key was never produced ends with the last group it reaches, as a
+/// range FETCH does, rather than failing on that key.
+#[kio::test]
+async fn a_multi_group_fill_ends_with_the_last_group_it_reaches() {
+	let h = serve(Version::Draft22);
+	for key in 0..2 {
+		let mut group = h.track.create_empty(group::Info { start: key }).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), format!("past-{key}").into_bytes()))
+			.unwrap();
+		group.finish().unwrap();
+	}
+	h.track.skip_groups(2..4);
+	let mut live = h.track.create_empty(group::Info { start: 4 }).unwrap();
+	live.write_frame(Frame::new(live.key_time(), b"head".as_slice()))
+		.unwrap();
+	let ranking = Ranking {
+		queue: h.publisher.priority.clone(),
+		group: None,
+		request_id: RequestId(REQUEST_ID),
+		priority: kio::Producer::new(PRIORITY).consume(),
+		publisher: 0,
+		order: Order::Descending,
+	};
+	let opened = AtomicU64::new(0);
+	let fill = FillServe::Range {
+		start: Location { group: 0, object: 0 },
+		last: 3,
+		until: None,
+	};
+	h.publisher
+		.run_fill(fill, &ranking, h.track.consume(), &opened, ranking.request_id)
+		.await;
+	let writes = h.log.writes.lock().unwrap().clone();
+	let at = |needle: &[u8]| writes.windows(needle.len()).position(|window| window == needle);
+	let (first, second) = (at(b"past-0"), at(b"past-1"));
+	assert!(first.is_some() && first < second, "{first:?} {second:?}");
+	assert_eq!(at(b"head"), None, "the fill ends below the live group");
+	assert!(h.log.resets().is_empty(), "a served fill must not reset");
+	drop(live);
+}
+
 /// A fill of the current group outranks the live stream carrying the rest of that group,
 /// which the subscriber cannot use without the fill's objects first.
 #[kio::test]
@@ -3653,9 +3742,9 @@ async fn a_fill_outranks_the_rest_of_its_group() {
 	assert_eq!(live.handle.send_order(), 255);
 
 	let opened = AtomicU64::new(0);
-	let fill = FillServe::Group {
-		key: 4,
-		skip: 0,
+	let fill = FillServe::Range {
+		start: Location { group: 4, object: 0 },
+		last: 4,
 		until: Some(1),
 	};
 	h.publisher
@@ -4940,11 +5029,24 @@ fn fetch_answer_tail(
 			let (group, object) = match ietf::FetchObject::decode(&mut buf, version).unwrap() {
 				ietf::FetchObject::Object { group, object, .. } => (group, object),
 				ietf::FetchObject::EndOfGroup { track } => {
-					assert!(buf.is_empty(), "{version}: objects after the group's end");
+					// End of Track ends the stream; End of Group only its group.
+					assert!(!track || buf.is_empty(), "{version}: entries after the track's end");
 					tail = Some(track);
-					break;
+					continue;
 				}
-				ietf::FetchObject::EndOfRange { .. } => panic!("{version}: unexpected End of Range"),
+				// Recorded as an entry of its own, its payload naming its reason. Draft-23 spells
+				// it against the prior entry.
+				ietf::FetchObject::EndOfRange { reason, group, object } => {
+					let delta = ietf::FetchObject::has_group_end(version);
+					let (group, object) = match prior.filter(|_| delta) {
+						Some((prior, id)) if group == 0 => (prior, id + 1 + object),
+						Some((prior, _)) => (prior + group, object),
+						None => (group, object),
+					};
+					objects.push((group, object, format!("end of range {reason:#x}")));
+					prior = Some((group, object));
+					continue;
+				}
 			};
 			match (prior, group) {
 				(None, group) => (group.unwrap(), object.unwrap()),
@@ -5006,6 +5108,248 @@ async fn a_standalone_fetch_serves_one_whole_group() {
 		assert_eq!(objects, pairs([2]), "{version}");
 		assert!(h.log.resets().is_empty(), "{version}");
 	}
+}
+
+/// A standalone FETCH spanning finished groups writes them in ascending order.
+#[kio::test]
+async fn a_standalone_fetch_serves_a_range_of_groups() {
+	for version in FETCH_DRAFTS {
+		let mut h = serve(version);
+		publish_pairs(&mut h, 3, None);
+		settle().await;
+		let buf = standalone_fetch(
+			&h,
+			Location { group: 0, object: 0 },
+			Location { group: 2, object: 0 },
+			GroupOrder::Ascending,
+		)
+		.await;
+		let (_, objects) = fetch_answer(buf, version);
+		assert_eq!(objects, pairs([0, 1, 2]), "{version}");
+	}
+}
+
+/// A range whose last group's first object is still arriving streams it as it lands, with
+/// that group's Group ID still a delta past the group before it.
+#[kio::test]
+async fn a_range_fetch_streams_a_half_written_last_object_under_its_group_id() {
+	for version in FETCH_DRAFTS {
+		let mut h = serve(version);
+		publish_pairs(&mut h, 4, None);
+		let live = h.track.create_empty(group::Info { start: 4 }).unwrap();
+		let timestamp = live.key_time();
+		let mut frame = live.create_frame(frame::Info { timestamp, size: 3 }).unwrap();
+		frame.write(b"4-".as_slice()).unwrap();
+		settle().await;
+		let fetch = standalone_fetch(
+			&h,
+			Location { group: 3, object: 0 },
+			Location { group: 4, object: 1 },
+			GroupOrder::Ascending,
+		);
+		let finish = async {
+			settle().await;
+			frame.write(b"0".as_slice()).unwrap();
+			// The group stays open, live past the range.
+			frame.finish().unwrap()
+		};
+		let (buf, _live) = futures::join!(fetch, finish);
+		let (_, objects) = fetch_answer(buf, version);
+		let mut want = pairs([3]);
+		want.push((4, 0, "4-0".into()));
+		assert_eq!(objects, want, "{version}");
+	}
+}
+
+/// A range is served in ascending order only: a descending one is refused before FETCH_OK.
+#[kio::test]
+async fn a_descending_range_fetch_is_refused() {
+	for version in FETCH_DRAFTS {
+		let mut h = serve(version);
+		publish_pairs(&mut h, 3, None);
+		settle().await;
+		let buf = standalone_fetch(
+			&h,
+			Location { group: 0, object: 0 },
+			Location { group: 2, object: 0 },
+			GroupOrder::Descending,
+		)
+		.await;
+		assert_eq!(fetch_refusal(buf, version), request::NOT_SUPPORTED, "{version}");
+	}
+}
+
+/// Timed groups keyed by their start leave the keys inside each group's span unproduced, so
+/// a range starting or ending there is answered with the groups it reaches, the keys before
+/// each marked never produced.
+#[kio::test]
+async fn a_range_fetch_bounded_inside_group_spans_serves_the_groups_it_reaches() {
+	for version in FETCH_DRAFTS {
+		let h = serve(version);
+		// Appended, so the keys between group starts are declared never produced.
+		for key in [0, 10, 20, 30] {
+			let mut group = h
+				.track
+				.append_empty(crate::Timestamp::from_millis(key).unwrap())
+				.unwrap();
+			for object in 0..2 {
+				group
+					.write_frame(Frame::new(group.key_time(), format!("{key}-{object}").into_bytes()))
+					.unwrap();
+			}
+			group.finish().unwrap();
+		}
+		settle().await;
+		let buf = standalone_fetch(
+			&h,
+			Location { group: 5, object: 0 },
+			Location { group: 25, object: 0 },
+			GroupOrder::Ascending,
+		)
+		.await;
+		let (_, objects) = fetch_answer(buf, version);
+		let mut want = vec![nonexistent(9)];
+		want.extend(pairs([10]));
+		want.push(nonexistent(19));
+		want.extend(pairs([20]));
+		assert_eq!(objects, want, "{version}");
+	}
+}
+
+/// A key skipped between two groups is marked never produced, while one the cache simply
+/// lacks, as when it was never received, leaves a copy with nowhere to fill it from no
+/// way to answer the range: an origin, or a copy from a moq-lite-05/06 upstream.
+#[kio::test]
+async fn a_range_fetch_marks_a_skipped_key_and_refuses_a_missing_one() {
+	for version in FETCH_DRAFTS {
+		for (skipped, received) in [(true, false), (false, false), (false, true)] {
+			let mut h = serve(version);
+			if received {
+				h.track.received();
+			}
+			publish_pairs(&mut h, 4, Some(2));
+			if skipped {
+				h.track.skip_groups(2..3);
+			}
+			settle().await;
+			let buf = standalone_fetch(
+				&h,
+				Location { group: 1, object: 0 },
+				Location { group: 3, object: 0 },
+				GroupOrder::Ascending,
+			)
+			.await;
+			if !skipped {
+				assert_eq!(fetch_refusal(buf, version), request::NOT_SUPPORTED, "{version}");
+				continue;
+			}
+			let (_, objects) = fetch_answer(buf, version);
+			let mut want = pairs([1]);
+			want.push(nonexistent(2));
+			want.extend(pairs([3]));
+			assert_eq!(objects, want, "{version}");
+		}
+	}
+}
+
+/// A track that can fill history answers a range whose newest groups it lacks: it waits
+/// for them however they arrive, newest last, then serves the range in order.
+#[kio::test]
+async fn a_range_fetch_waits_for_its_missing_newest_groups() {
+	for version in FETCH_DRAFTS {
+		let mut h = serve(version);
+		let dynamic = h.track.requests();
+		publish_pairs(&mut h, 1, None);
+		settle().await;
+		let fetch = standalone_fetch(
+			&h,
+			Location { group: 0, object: 0 },
+			Location { group: 2, object: 0 },
+			GroupOrder::Ascending,
+		);
+		let fill = async {
+			let fill = kio::wait(|waiter| dynamic.poll_requested_fill(waiter))
+				.await
+				.unwrap()
+				.expect("the range asks a fill");
+			// Newest last: the range's last group is known only once it lands.
+			for key in [1, 2] {
+				let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
+				for object in 0..2 {
+					group
+						.write_frame(Frame::new(group.key_time(), format!("{key}-{object}").into_bytes()))
+						.unwrap();
+				}
+				group.finish().unwrap();
+				settle().await;
+			}
+		};
+		let (buf, ()) = futures::join!(fetch, fill);
+		let (_, objects) = fetch_answer(buf, version);
+		assert_eq!(objects, pairs([0, 1, 2]), "{version}");
+	}
+}
+
+/// Keys past the newest group declared never produced end the range at that group, even
+/// with no group after them yet.
+#[kio::test]
+async fn a_range_fetch_ends_before_a_trailing_skip() {
+	for version in FETCH_DRAFTS {
+		let mut h = serve(version);
+		publish_pairs(&mut h, 2, None);
+		h.track.skip_groups(2..4);
+		settle().await;
+		let buf = standalone_fetch(
+			&h,
+			Location { group: 0, object: 0 },
+			Location { group: 3, object: 0 },
+			GroupOrder::Ascending,
+		)
+		.await;
+		let (_, objects) = fetch_answer(buf, version);
+		assert_eq!(objects, pairs([0, 1]), "{version}");
+	}
+}
+
+/// A group below the range's last that is still arriving is streamed as it lands, and the
+/// range goes on once it ends, rather than the FETCH being refused or that group sent cut.
+#[kio::test]
+async fn a_range_fetch_streams_an_older_group_still_arriving() {
+	for version in FETCH_DRAFTS {
+		let h = serve(version);
+		let mut arriving = h.track.create_empty(group::Info { start: 0 }).unwrap();
+		arriving
+			.write_frame(Frame::new(arriving.key_time(), b"0-0".to_vec()))
+			.unwrap();
+		let mut last = h.track.create_empty(group::Info { start: 1 }).unwrap();
+		for object in 0..2 {
+			last.write_frame(Frame::new(last.key_time(), format!("1-{object}").into_bytes()))
+				.unwrap();
+		}
+		last.finish().unwrap();
+		settle().await;
+		let fetch = standalone_fetch(
+			&h,
+			Location { group: 0, object: 0 },
+			Location { group: 1, object: 0 },
+			GroupOrder::Ascending,
+		);
+		let finish = async {
+			settle().await;
+			arriving
+				.write_frame(Frame::new(arriving.key_time(), b"0-1".to_vec()))
+				.unwrap();
+			arriving.finish().unwrap();
+		};
+		let (buf, ()) = futures::join!(fetch, finish);
+		let (_, objects) = fetch_answer(buf, version);
+		assert_eq!(objects, pairs([0, 1]), "{version}");
+	}
+}
+
+/// The entry `fetch_answer` decodes an End of Non-Existent Range closing group `key` as.
+fn nonexistent(key: u64) -> (u64, u64, String) {
+	(key, (1 << 62) - 1, "end of range 0x8c".into())
 }
 
 /// Draft-23 answers with REQUEST_OK, which has no End Location and no End Of Track. A
@@ -5247,9 +5591,9 @@ async fn a_fill_states_the_track_priority() {
 		order: Order::Descending,
 	};
 	let opened = AtomicU64::new(0);
-	let fill = FillServe::Group {
-		key: 4,
-		skip: 0,
+	let fill = FillServe::Range {
+		start: Location { group: 4, object: 0 },
+		last: 4,
 		until: None,
 	};
 	h.publisher
@@ -5317,9 +5661,9 @@ async fn a_fill_through_the_terminal_object_is_served_whole() {
 		super::live_edge(&h.track.consume()).largest,
 		Some(Location { group: 4, object: 1 })
 	);
-	let fill = FillServe::Group {
-		key: 4,
-		skip: 0,
+	let fill = FillServe::Range {
+		start: Location { group: 4, object: 0 },
+		last: 4,
 		until: Some(2),
 	};
 	h.publisher
@@ -5364,9 +5708,9 @@ async fn stale_fill(acked: bool) {
 		order: Order::Descending,
 	};
 	let opened = AtomicU64::new(0);
-	let fill = FillServe::Group {
-		key: 4,
-		skip: 0,
+	let fill = FillServe::Range {
+		start: Location { group: 4, object: 0 },
+		last: 4,
 		until: None,
 	};
 	let mut run = std::pin::pin!(
@@ -6160,7 +6504,7 @@ async fn a_draft22_fetch_relative_to_largest_object_resolves_against_it() {
 					(None, false) => {
 						assert_eq!(fetch_refusal(buf, version), INVALID_RANGE, "{version}: {filter:?}")
 					}
-					(Some(groups), false) if groups.len() > 1 => {
+					(Some(_), false) if filter == Filter::Relative(2) => {
 						assert_eq!(fetch_refusal(buf, version), 0x3, "{version}: {filter:?}");
 					}
 					(Some(groups), false) => {
@@ -6243,6 +6587,38 @@ async fn an_implicit_largest_fetch_caps_the_open_group() {
 	}
 }
 
+/// A moq-transport upstream's Largest Object can move past a finished group this copy holds
+/// without saying so, so an implicit Largest FETCH is refused until the track ends there.
+#[kio::test]
+async fn an_implicit_largest_fetch_of_a_moq_transport_copy_needs_its_end() {
+	for version in [Version::Draft20, Version::Draft22, Version::Draft23] {
+		for ended in [false, true] {
+			let h = serve_track(version, track::Info::timed());
+			h.track.received_moq_transport();
+			let mut group = h.track.create_empty(0u64.into()).unwrap();
+			for payload in [b"0-0", b"0-1"] {
+				group
+					.write_frame(Frame::new(group.key_time(), payload.as_slice()))
+					.unwrap();
+			}
+			group.finish().unwrap();
+			if ended {
+				h.track.finish_shared().unwrap();
+			}
+			settle().await;
+
+			let buf = run_fetch(&h, largest_fetch(Filter::Relative(1)), GroupOrder::Ascending, true).await;
+			if !ended {
+				assert_eq!(fetch_refusal(buf, version), request::NOT_SUPPORTED, "{version}");
+				continue;
+			}
+			let (ok, objects, _) = fetch_answer_tail(buf, version, GroupOrder::Ascending);
+			assert_eq!(objects, pairs([0]), "{version}");
+			assert!(ok.end_of_track || !names_its_end(version), "{version}");
+		}
+	}
+}
+
 #[kio::test]
 async fn a_draft23_live_fetch_uses_the_settled_largest_object() {
 	let version = Version::Draft23;
@@ -6273,6 +6649,7 @@ async fn a_draft23_live_fetch_uses_the_settled_largest_object() {
 		request_id: FETCH_ID,
 		priority: 0,
 		properties_wanted: true,
+		descending: false,
 		finished: false,
 		messages: super::super::request_stream::Messages::new(session.clone()),
 		state: FetchState::Done,

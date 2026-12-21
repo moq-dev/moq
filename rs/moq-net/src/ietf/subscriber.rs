@@ -574,6 +574,32 @@ impl RangeWriter {
 		}
 	}
 
+	/// Take an End of Range through Object `at` of group `key`. The entry after it names a
+	/// later group, since nothing can continue the range's own, so the range's Locations
+	/// end every group they reach: those never produced when `nonexistent`, else refused
+	/// for now. A group already being written ends whole at a suffix never produced, and
+	/// fails at any other.
+	fn end_range(&mut self, key: u64, at: u64, nonexistent: bool) -> Result<(), Error> {
+		let current = self.key() == Some(key);
+		if (key < self.next && !current) || key > self.fetch.last || self.bound(key).is_some_and(|end| at >= end) {
+			tracing::warn!(key, "an End of Range is out of order or past FETCH_OK's End Location");
+			return Err(Error::ProtocolViolation);
+		}
+		if current && !nonexistent {
+			return Err(Error::Stream(crate::StreamError::NotFound));
+		}
+		self.finish()?;
+		if !current {
+			let fill = &self.fetch.fill;
+			match nonexistent {
+				true => fill.skip_groups(self.next..key + 1),
+				false => fill.refuse_groups(self.next..key + 1, Error::Stream(crate::StreamError::NotFound)),
+			}
+			self.next = key + 1;
+		}
+		Ok(())
+	}
+
 	/// The group being written.
 	fn key(&self) -> Option<u64> {
 		self.current.as_ref().map(|(key, _)| *key)
@@ -903,8 +929,7 @@ fn largest_group(track: &track::Producer, answer: Option<ietf::Location>) -> Opt
 /// its ranges is open, counts back from the live edge, or reaches the group the publisher
 /// may still be writing. Ranges wholly below it read only history, which fills serve when
 /// each names one key. A wider one subscribes instead: its fill would FETCH every key in it,
-/// spanning groups the copy cannot tell apart, and our publishers answer only a one-group
-/// FETCH.
+/// which a previous release answers only for one group.
 fn wants_feed(subscription: &track::Subscription, edge: Option<u64>) -> bool {
 	if subscription.ranges.is_empty() {
 		return false;
@@ -4700,13 +4725,15 @@ impl SubscribeOnce {
 		}
 		// A live join starts at the publisher's edge; an absolute one where it asked. With
 		// no Largest the join skips nothing, so every group is owed: a lower one's stream
-		// may still arrive after a higher one's. This resolves the pending start. The publisher
-		// placed a live join at its edge, so the groups below stay fillable for whatever each
-		// reader's budget reaches, even one from the oldest group, which names none of them.
-		let _ = match (plan.live, largest) {
-			(true, Some(largest)) => track.start_resolved(largest.group),
-			(true, None) => track.start_at(0),
-			(false, _) => track.start_at(plan.start),
+		// may still arrive after a higher one's. This resolves the pending start. A join
+		// from the oldest group leaves the groups below the edge fillable, since its readers
+		// want the backlog. A join at the live edge leaves them to readers naming them:
+		// moq-transport carries no max age to judge them by.
+		let _ = match (plan.live, plan.start, largest) {
+			(true, Some(0), Some(largest)) => track.start_resolved(largest.group),
+			(true, _, Some(largest)) => track.start_at(largest.group),
+			(true, _, None) => track.start_at(0),
+			(false, start, _) => track.start_at(start),
 		};
 		let shared = match (this.session.max_datagram_size() > 0, &self.source) {
 			(true, Some(source)) => Shared::new(this, source, self.key.clone(), &track),
@@ -7211,6 +7238,10 @@ impl RunFill {
 							self.step = FillStep::Pace;
 							continue;
 						}
+						Some(Fetched::Range { .. }) => {
+							tracing::warn!("a fill with an End of Range cannot be stitched");
+							return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
+						}
 						Some(Fetched::Object(object)) => object,
 					};
 					// Past an End of Group only an object that names another group can follow.
@@ -8260,6 +8291,35 @@ impl GroupFetchObjects {
 		}
 	}
 
+	/// Take an End of Range, its IDs as the wire spells them: the Locations from the prior
+	/// entry through it are missing. Draft-23 spells them against the prior entry (section
+	/// 11.4.2.1); earlier drafts spell them whole.
+	fn end_range(&mut self, writer: &mut RangeWriter, nonexistent: bool, group: u64, object: u64) -> Result<(), Error> {
+		let delta = ietf::FetchObject::has_group_end(self.version);
+		let (group, at) = match self.prior_group.filter(|_| delta) {
+			Some(prior) => {
+				let key = prior.checked_add(group).ok_or(Error::ProtocolViolation)?;
+				let at = match group {
+					0 => self.next.checked_add(object).ok_or(Error::ProtocolViolation)?,
+					_ => object,
+				};
+				(key, at)
+			}
+			None => (group, object),
+		};
+		if std::mem::take(&mut self.ended) && writer.key() == Some(group) {
+			tracing::warn!("an End of Range continues a group past its End of Group");
+			return Err(Error::ProtocolViolation);
+		}
+		writer.end_range(group, at, nonexistent)?;
+		self.prior_group = Some(group);
+		self.next = at.checked_add(1).ok_or(Error::ProtocolViolation)?;
+		// Nothing of the range's last Location carries over, so the next object names its
+		// group, which is a later one: the range's own group took its last entry.
+		self.first = true;
+		Ok(())
+	}
+
 	fn poll(
 		&mut self,
 		waiter: &kio::Waiter,
@@ -8303,6 +8363,14 @@ impl GroupFetchObjects {
 					// The group is whole now, so a stream that stalls or resets after this keeps it.
 					writer.finish()?;
 					self.ended = true;
+					continue;
+				}
+				Some(Fetched::Range {
+					nonexistent,
+					group,
+					object,
+				}) => {
+					self.end_range(writer, nonexistent, group, object)?;
 					continue;
 				}
 				Some(Fetched::Object(object)) => object,
@@ -8533,6 +8601,14 @@ struct FetchedObject {
 /// One entry on a fetch stream, as its readers act on it.
 enum Fetched {
 	Object(FetchedObject),
+	/// An End of Range: every Location after the prior entry, through this one, is missing,
+	/// proven never produced when `nonexistent`. The IDs are as the wire spells them, which
+	/// from draft-23 is against the prior entry.
+	Range {
+		nonexistent: bool,
+		group: u64,
+		object: u64,
+	},
 	/// Draft-23's End of Group, or with `track` its End of Track: the prior Object is the
 	/// last in its Group, or in the Track.
 	End {
@@ -8553,10 +8629,11 @@ fn poll_fetch_object<R: crate::transport::poll::RecvStream>(
 	Poll::Ready(Ok(
 		match ready!(stream.poll_decode_maybe::<ietf::FetchObject>(waiter))? {
 			None => None,
-			Some(ietf::FetchObject::EndOfRange { .. }) => {
-				tracing::warn!("a fill with an End of Range cannot be stitched");
-				return Poll::Ready(Err(Error::Stream(crate::StreamError::NotSupported)));
-			}
+			Some(ietf::FetchObject::EndOfRange { reason, group, object }) => Some(Fetched::Range {
+				nonexistent: reason == ietf::FetchObject::END_OF_NON_EXISTENT_RANGE,
+				group,
+				object,
+			}),
 			Some(ietf::FetchObject::EndOfGroup { track }) => {
 				if first {
 					tracing::warn!("a fetch stream starts with an End of Group");

@@ -414,6 +414,21 @@ impl Consumer {
 		self.with_state(|state| state?.read().cache.reported_largest())
 	}
 
+	/// Whether this copy can request history across a gap in its cache.
+	#[cfg(feature = "async")]
+	pub(crate) fn has_range_source(&self) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.has_range_source();
+		}
+		self.with_state(|state| {
+			state.is_some_and(|state| {
+				let state = state.read();
+				let upstream = &state.data.upstream;
+				upstream.moq_transport || upstream.proven || state.fills_fetches()
+			})
+		})
+	}
+
 	/// Whether the serving copy received this track directly over moq-transport.
 	#[cfg(feature = "async")]
 	pub(crate) fn is_moq_transport_upstream(&self) -> bool {
@@ -1023,6 +1038,18 @@ impl Consumer {
 			return serving.landed(keys);
 		}
 		self.with_state(|state| state.and_then(|state| state.read().landed(keys)))
+	}
+
+	/// The first key cached at or past `key`, evicted or not.
+	#[cfg(feature = "async")]
+	pub(crate) fn key_from(&self, key: u64) -> Option<u64> {
+		if let Some(serving) = self.serving() {
+			return serving.key_from(key);
+		}
+		self.with_state(|state| {
+			let state = state?.read();
+			state.data.lookup.range(key..).next().map(|(&key, _)| key)
+		})
 	}
 
 	/// The first key cached past `key`; see [`TrackState::key_after`].

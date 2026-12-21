@@ -26,8 +26,13 @@ const GROUPS: u64 = 10;
 /// Reaches every group, however long the readers take.
 const BUDGET: Duration = Duration::from_secs(100);
 
-/// Moq-transport publishers refuse multi-group history; the live subscription still works.
-const VERSIONS: &[&str] = &["moq-lite-07"];
+const VERSIONS: &[&str] = &[
+	"moq-lite-07",
+	"moq-transport-18",
+	"moq-transport-20",
+	"moq-transport-22",
+	"moq-transport-23",
+];
 
 fn origin(hop: u64) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -103,10 +108,16 @@ async fn a_newcomer_on_a_warm_relay_gets_the_backfill() {
 	}
 }
 
-/// A refused history fill or FETCH never ends its live subscription.
+/// A moq-transport backfill arrives as one range FETCH beside its live subscription,
+/// which keeps delivering after it.
 #[kio::test]
-async fn a_refused_transport_backfill_keeps_delivering_live() {
-	for version in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
+async fn a_transport_backfill_keeps_delivering_live() {
+	for version in [
+		"moq-transport-18",
+		"moq-transport-20",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
 		let publisher = origin(1);
 		let relay = origin(2);
 		let _link = peer(version.parse::<Version>().unwrap(), &publisher, &relay).await;
@@ -126,7 +137,7 @@ async fn a_refused_transport_backfill_keeps_delivering_live() {
 		broadcast.announce().unwrap();
 		let mut subscriber = kio::clock::timeout(TIMEOUT, subscribe(&relay)).await.unwrap();
 		let got = kio::clock::timeout(TIMEOUT, received(&mut subscriber)).await.unwrap();
-		assert_eq!(got, BTreeSet::from([GROUPS - 1]), "{version}: only the live edge");
+		assert_eq!(got, (0..GROUPS).collect::<BTreeSet<_>>(), "{version}: the backlog");
 		let group = source
 			.append_group(Frame::new(Timestamp::from_millis(GROUPS).unwrap(), &b"live"[..]))
 			.unwrap();
@@ -136,6 +147,6 @@ async fn a_refused_transport_backfill_keeps_delivering_live() {
 			.unwrap()
 			.unwrap()
 			.unwrap();
-		assert_eq!(got.start, GROUPS, "{version}: still live after the refused backfill");
+		assert_eq!(got.start, GROUPS, "{version}: still live after the backfill");
 	}
 }
