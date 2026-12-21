@@ -23,23 +23,37 @@ const DECODE_AHEAD: Duration = Duration::from_millis(100);
 
 /// The display keeps the poster texture. Its queue entry still follows the shared clock.
 pub(crate) enum Picture {
-	First(moq_video::Frame),
-	Next(moq_video::Frame),
+	First { frame: moq_video::Frame, restart: bool },
+	Next { frame: moq_video::Frame, restart: bool },
 	Poster(moq_net::Timestamp),
 }
 
 impl Picture {
 	pub fn into_frame(self) -> Option<moq_video::Frame> {
 		match self {
-			Self::First(frame) | Self::Next(frame) => Some(frame),
+			Self::First { frame, .. } | Self::Next { frame, .. } => Some(frame),
 			Self::Poster(_) => None,
 		}
 	}
 
 	pub fn timestamp(&self) -> moq_net::Timestamp {
 		match self {
-			Self::First(frame) | Self::Next(frame) => frame.timestamp,
+			Self::First { frame, .. } | Self::Next { frame, .. } => frame.timestamp,
 			Self::Poster(at) => *at,
+		}
+	}
+
+	pub(crate) fn restart(&self) -> bool {
+		matches!(
+			self,
+			Self::First { restart: true, .. } | Self::Next { restart: true, .. }
+		)
+	}
+
+	fn mark_restart(&mut self) {
+		match self {
+			Self::First { restart, .. } | Self::Next { restart, .. } => *restart = true,
+			Self::Poster(_) => {}
 		}
 	}
 }
@@ -124,6 +138,7 @@ struct Segment {
 	media: Buffer,
 	/// When its first picture arrived.
 	arrived: Option<Instant>,
+	restart: bool,
 }
 
 impl std::ops::Deref for Segment {
@@ -324,7 +339,10 @@ impl<O: Output> Video<O> {
 									buffers.remove(index);
 								}
 							}
+							let generation = buffers.back().unwrap().generation.saturating_add(1);
 							buffers.push_back(Segment::default());
+							buffers.back_mut().unwrap().generation = generation;
+							buffers.back_mut().unwrap().restart = true;
 							// Another timeline: its arrivals stop holding the clock until this one.
 							role.reset();
 						}
@@ -346,10 +364,13 @@ impl<O: Output> Video<O> {
 					// before the loss still holds, as on the audio side: a later group comes
 					// from the replacement encoder.
 					Some(Read::Gap { .. }) => {
+						let restart = buffers.iter().any(|buffer| buffer.restart)
+							|| self.frames.lock().unwrap().iter().any(Picture::restart);
 						buffers.clear();
 						buffers.push_back(Segment::default());
 						let front = buffers.front_mut().unwrap();
 						front.generation = before + 1;
+						front.restart = restart;
 						front.ended = end.is_some();
 						role.reset();
 						false
@@ -388,6 +409,7 @@ impl<O: Output> Video<O> {
 			let mut between_segments = false;
 			// Loss and eviction keep the current timeline. Only a new encoder gets a new poster.
 			let mut first = true;
+			let mut restart_pending = false;
 			let on_error = |_: &anyhow::Error| {
 				if let Some(report) = &self.report {
 					report.error();
@@ -420,6 +442,7 @@ impl<O: Output> Video<O> {
 					generation = None;
 					held.clear();
 					pending.clear();
+					restart_pending = buffers.lock().unwrap().front().unwrap().restart;
 				}
 				let step = {
 					let mut queue = self.frames.lock().unwrap();
@@ -429,6 +452,11 @@ impl<O: Output> Video<O> {
 					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
 						if queue.len() >= MAX_FRAMES {
 							let skipped = queue.pop_front();
+							if skipped.as_ref().is_some_and(Picture::restart)
+								&& let Some(next) = queue.front_mut()
+							{
+								next.mark_restart();
+							}
 							if let Some(report) = &self.report
 								&& !matches!(skipped, Some(Picture::Poster(_)))
 							{
@@ -437,10 +465,15 @@ impl<O: Output> Video<O> {
 						}
 						let frame: moq_video::Frame = pending.pop_front().expect("checked by the loop");
 						let index = queue.partition_point(|queued| queued.timestamp() <= frame.timestamp);
+						let restart = restart_pending;
+						restart_pending = false;
+						if restart {
+							buffers.lock().unwrap().front_mut().unwrap().restart = false;
+						}
 						let picture = if first && queue.is_empty() {
-							Picture::First(frame)
+							Picture::First { frame, restart }
 						} else {
-							Picture::Next(frame)
+							Picture::Next { frame, restart }
 						};
 						first = false;
 						queue.insert(index, picture);
@@ -520,6 +553,7 @@ impl<O: Output> Video<O> {
 						};
 						if next {
 							first = true;
+							restart_pending = buffers.lock().unwrap().front().unwrap().restart;
 							if between_segments && let Some(report) = &self.report {
 								self.output.send(Event::VideoReport(Some(report.clone())));
 							}

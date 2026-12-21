@@ -41,6 +41,12 @@ function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start
 
 // The rendition #runPending chose, or the failure that stopped its source until another is selected.
 // A selected rendition is pending until it replaces the active one, and stays selected on screen.
+type Stream = {
+	origin?: number;
+	path: Moq.Path.Valid;
+	identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
+};
+
 type Selection = { kind: "none" } | { kind: "selected"; rendition: Rendition } | { kind: "failed"; failure: Failure };
 
 // One run of the active rendition's playback. A poster may show while it starts, and only a picture
@@ -198,11 +204,10 @@ export class Decoder {
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
 	#selection = new Signal<Selection>({ kind: "none" });
-	// The path of the media the last rendition read, and its identity. Every handle to one identity
-	// shares `closed`, so it identifies the identity where the handle itself does not.
-	#stream?: { origin?: number; path: Moq.Path.Valid; closed: unknown };
-	// The picture can outlive its rendition and even a selection that hasn't produced a frame yet.
-	#pictureOwner?: Moq.Broadcast.Consumer["closed"];
+	// A routed stream can return through a new session after its old handle closes.
+	// Standalone broadcasts have no route identity, but their clones share closed.
+	#stream?: Stream;
+	#picture?: { stream: Stream; timestamp: Duration };
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
@@ -226,7 +231,6 @@ export class Decoder {
 	}
 
 	#clearCurrentFrame(): void {
-		this.#pictureOwner = undefined;
 		this.#out.paced.set(false);
 		this.#out.frame.update((prev) => {
 			prev?.close();
@@ -414,13 +418,16 @@ export class Decoder {
 		// it to catch up to the old picture would freeze video until it passed the old timestamps,
 		// so switch at once and re-anchor the clock. A rendition switch within one identity, or a
 		// switch to another path, still waits.
+		const identity = active.identity ?? active.closed;
 		const republished =
-			this.#stream !== undefined && this.#stream.path === active.path && this.#stream.closed !== active.closed;
+			this.#stream !== undefined && this.#stream.path === active.path && this.#stream.identity !== identity;
 		// A seek or mode change already reset the shared clock, which audio may have anchored since, as
 		// while video was hidden. Nothing of the timeline it left carries over, but the playhead does.
 		// Live playback has no origin, so a mode change always moves it.
 		const moved = this.#stream !== undefined && this.#stream.origin !== origin?.id;
-		this.#stream = { path: active.path, closed: active.closed, origin: origin?.id };
+		const stream = { path: active.path, identity, origin: origin?.id };
+		this.#stream = stream;
+		const picture = this.#picture;
 		if (republished) this.sync.reset();
 		const fresh = republished || moved;
 
@@ -451,10 +458,14 @@ export class Decoder {
 			catalog: broadcast.out.catalog,
 			priority: this.in.priority,
 			predecessor,
-			// A selection may change again before the resumed rendition produces its first picture.
+			stream,
+			// Going offline clears the canvas but does not erase presentation history.
 			resume:
-				!fresh && !outgoing?.frame.peek() && this.#pictureOwner === active.closed
-					? this.#out.timestamp.peek()
+				picture &&
+				picture.stream.path === stream.path &&
+				picture.stream.identity === identity &&
+				picture.stream.origin === stream.origin
+					? picture.timestamp
 					: undefined,
 			// History presents from the playhead, or from a seek's target before anything anchored it.
 			playhead: origin
@@ -550,7 +561,7 @@ export class Decoder {
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
-			this.#pictureOwner = active.broadcast.closed;
+			this.#picture = { stream: active.stream, timestamp: Duration.micros(frame.timestamp) };
 			this.#out.timestamp.set(Duration.micros(frame.timestamp));
 			this.#out.interlaced.set(active.config.interlaced);
 			this.#out.frame.update((prev) => {
@@ -661,6 +672,7 @@ export class Decoder {
 }
 
 interface RenditionProps {
+	stream: Stream;
 	onFrame: (track: Rendition, frame: VideoFrame) => void;
 	sync: Sync;
 	// Video's hold on the clock, shared by every rendition: their frames are one timeline.
@@ -694,6 +706,7 @@ interface RenditionProps {
 
 /** One rendition's playback through one WebCodecs decoder. */
 class Rendition {
+	readonly stream: Stream;
 	readonly #onFrame: RenditionProps["onFrame"];
 	readonly #observe: RenditionProps["observe"];
 	// Measures what the accepted media needs, for selection to price it.
@@ -793,6 +806,7 @@ class Rendition {
 	#signals = new Effect();
 
 	constructor(props: RenditionProps) {
+		this.stream = props.stream;
 		this.#onFrame = props.onFrame;
 		this.#observe = props.observe;
 		this.sync = props.sync;
@@ -1407,7 +1421,7 @@ class Rendition {
 	// Whether a picture at `timestamp` is behind the one already rendered.
 	#late(timestamp: Duration): boolean {
 		const rendered = this.timestamp.peek() ?? this.#resume;
-		return rendered !== undefined && timestamp.lt(rendered);
+		return rendered !== undefined && timestamp.le(rendered);
 	}
 
 	#configure(decoder: VideoDecoder): void {

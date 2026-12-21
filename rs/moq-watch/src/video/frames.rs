@@ -17,14 +17,13 @@ use crate::player::{Shared, State};
 /// Under a display's frame interval, so it can't be seen, but enough that timer
 /// slop doesn't push every frame a whole refresh late.
 const VIDEO_EARLY_TOLERANCE: Duration = Duration::from_millis(2);
-
 /// What a successful present will show, preserved across surface retries.
 #[derive(Default)]
 enum Paint {
 	#[default]
 	Repeat,
-	Poster,
-	Scheduled,
+	Poster(moq_net::Timestamp),
+	Scheduled(moq_net::Timestamp),
 }
 
 /// Decoded pictures, each handed out once the shared clock says it is due.
@@ -46,6 +45,10 @@ pub struct Frames {
 	wake: Wake,
 	report: Option<Screen>,
 	paint: Paint,
+	/// The last timestamp handed to the screen on this continuous timeline.
+	floor: Option<moq_net::Timestamp>,
+	/// The broadcast identity generation whose timeline the floor belongs to.
+	identity_generation: u64,
 	next: Option<Instant>,
 	/// Armed by [`poll_next`](Self::poll_next) for the next picture or stall.
 	sleep: Option<kio::clock::Sleep>,
@@ -67,6 +70,8 @@ impl Frames {
 			wake,
 			report: None,
 			paint: Paint::Repeat,
+			floor: None,
+			identity_generation: 0,
 			next: None,
 			sleep: None,
 		}
@@ -100,12 +105,23 @@ impl Frames {
 	pub fn select(&mut self) -> Option<moq_video::Frame> {
 		self.follow_report();
 		let mut video = self.video.lock().unwrap();
+		while let Some(front) = video.front() {
+			if front.restart() {
+				self.floor = None;
+			}
+			let Some(floor) = self.floor else { break };
+			if matches!(front, Picture::Poster(_)) || front.timestamp() > floor {
+				break;
+			}
+			video.pop_front();
+			self.drained.notify_one();
+		}
 		self.next = None;
 		let front = video.front()?;
 		let now = Instant::now();
 		let cutoff = match front {
-			Picture::First(_) | Picture::Poster(_) => now,
-			Picture::Next(_) => now.saturating_add(VIDEO_EARLY_TOLERANCE),
+			Picture::First { .. } | Picture::Poster(_) => now,
+			Picture::Next { .. } => now.saturating_add(VIDEO_EARLY_TOLERANCE),
 		};
 		let frame = if let Some(index) = self.presentation.present(video.iter().map(Picture::timestamp), cutoff) {
 			if let Some(screen) = &self.report
@@ -115,13 +131,15 @@ impl Frames {
 				let skipped = index - usize::from(matches!(front, Picture::Poster(_)));
 				screen.report.late(skipped as u64);
 			}
-			self.paint = Paint::Scheduled;
 			let due = video.drain(..=index).next_back();
 			self.drained.notify_one();
-			due.and_then(Picture::into_frame)
-		} else if let Some(first @ Picture::First(_)) = video.front_mut() {
+			due.and_then(|picture| {
+				self.paint = Paint::Scheduled(picture.timestamp());
+				picture.into_frame()
+			})
+		} else if let Some(first @ Picture::First { .. }) = video.front_mut() {
 			let at = first.timestamp();
-			self.paint = Paint::Poster;
+			self.paint = Paint::Poster(at);
 			std::mem::replace(first, Picture::Poster(at)).into_frame()
 		} else {
 			None
@@ -133,15 +151,19 @@ impl Frames {
 	/// The picture [`select`](Self::select) handed out reached the screen.
 	pub fn shown(&mut self) {
 		let paint = std::mem::take(&mut self.paint);
+		match paint {
+			Paint::Poster(at) | Paint::Scheduled(at) => self.floor = Some(at),
+			Paint::Repeat => {}
+		}
 		if let Some(screen) = &mut self.report {
 			match paint {
 				Paint::Repeat => {}
-				Paint::Poster => {
+				Paint::Poster(_) => {
 					// A fresh encoder can start in the same rendition.
 					screen.report.resume();
 					screen.state = ScreenState::Starting;
 				}
-				Paint::Scheduled => screen.shown(Instant::now()),
+				Paint::Scheduled(_) => screen.shown(Instant::now()),
 			}
 		}
 	}
@@ -187,6 +209,11 @@ impl Frames {
 
 	/// The rendition whose pictures this presents, as the player last reported it.
 	fn follow_report(&mut self) {
+		let identity = self.wake.state.read().identity_generation;
+		if identity != self.identity_generation {
+			self.identity_generation = identity;
+			self.floor = None;
+		}
 		let report = self.shared.report.lock().unwrap().clone();
 		let same = match (&report, &self.report) {
 			(Some(report), Some(screen)) => Arc::ptr_eq(report, &screen.report),

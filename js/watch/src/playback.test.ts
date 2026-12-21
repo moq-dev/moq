@@ -355,6 +355,7 @@ type Scenario = {
 	arrivals?: Arrival[];
 	schedule?: RateStep[];
 	animationHold?: { from: number; to: number };
+	early?: boolean;
 	fault?: "goaway" | "drop" | "restart";
 };
 const FAULT = START + GOP + 15 * FRAME;
@@ -373,6 +374,7 @@ async function replay({
 	arrivals = paced(duration),
 	schedule = [],
 	fault,
+	early,
 	animationHold,
 }: Scenario) {
 	// Bun can move to the next test while advance() is still suspended.
@@ -410,7 +412,7 @@ async function replay({
 				latency,
 				stats: { estimatedSendRate: 2 * TOP },
 			});
-			if (fault === "drop" && links.length) server.hold();
+			if ((fault === "drop" || early) && links.length) server.hold();
 			links.push(server);
 			void Connection.accept({ transport: server, url, publish: source }).then(
 				(session) => {
@@ -516,6 +518,15 @@ async function replay({
 	const disrupt = async () => {
 		if (!fault) return;
 		await until(FAULT);
+		if (early) {
+			if (fault === "goaway") wireOf(sessions[0]).leave();
+			else sessions[0].abort();
+			await until(FAULT + FRAME);
+			sessions[0].abort();
+			await until(FAULT + 2 * FRAME);
+			links[1].release();
+			return;
+		}
 		if (fault === "goaway") {
 			wireOf(sessions[0]).leave();
 			// Give the replacement a GOP to take over, then take the old relay
@@ -555,6 +566,13 @@ async function replay({
 	for (const result of results) if (result.status === "rejected") throw result.reason;
 	expect(failures).toEqual([]);
 	expect(sessions.length).toBe(links.length);
+	if (early) {
+		expect(device.draws.at(-1)).toBeGreaterThan(2 * GOP * 1000);
+		const painted = device.draws.filter((timestamp, index) => index === 0 || timestamp !== device.draws[index - 1]);
+		expect(painted.every((timestamp, index) => index === 0 || timestamp > painted[index - 1])).toBe(true);
+		expect(device.inputs[1]?.[1]).toBe((GOP + FRAME) * 1000);
+		expect(device.inputs[1]?.[0]).toBe(GOP * 1000);
+	}
 	if (fault === "goaway") expect(sessions[0].closed.peek()).toBeDefined();
 	if (schedule.length) expect(reload.viewers.target.peek()).toBe(2 * TOP);
 	expect(player.renderer.out.error.peek()).toBeUndefined();
@@ -857,4 +875,8 @@ test("a video-only stall trips the freeze budget and a stuck live UI fails Never
 	neverFrozenSilently(row.display);
 	const stuck = row.display.map((sample) => ({ ...sample, ui: { ...sample.ui, buffering: false } }));
 	expect(() => neverFrozenSilently(stuck)).toThrow();
+});
+
+test.each(["goaway", "drop"] as const)("%s mid-GOP recovery", async (fault) => {
+	await replay({ duration: 3 * GOP, fault, early: true });
 });

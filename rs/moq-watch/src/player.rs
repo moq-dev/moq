@@ -220,6 +220,10 @@ pub(crate) struct State {
 	pub(crate) revision: u64,
 	/// Bumped each time media is queued for a presenter or the clock moves.
 	pub(crate) woken: u64,
+	/// Increments for each new broadcast identity, while transient reconnects keep it stable.
+	pub(crate) identity_generation: u64,
+	/// The route identity currently being played, if it has one.
+	pub(crate) broadcast_identity: Option<moq_net::Identity>,
 }
 
 impl State {
@@ -275,6 +279,11 @@ impl Shared {
 				self.apply(Event::Wake);
 			}
 			Event::Online(source) => self.update(|state| {
+				let identity = source.broadcast().info().identity.clone();
+				if identity != state.broadcast_identity {
+					state.identity_generation += 1;
+					state.broadcast_identity = identity;
+				}
 				state.status = Status::Online(Online { source });
 				state.forget();
 			}),

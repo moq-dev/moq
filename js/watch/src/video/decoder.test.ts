@@ -1497,7 +1497,8 @@ it.each(["keyframe", "group"])("holds the picture when the cached %s arrives bef
 			await clock.advance(0);
 		}
 		expect(frame.peek()?.timestamp).toBe(1_122_000);
-		expect(Math.min(...presented)).toBeGreaterThanOrEqual(retained.timestamp);
+		expect(presented.every((timestamp) => timestamp > retained.timestamp)).toBe(true);
+		expect(presented.every((timestamp, index) => index === 0 || timestamp > presented[index - 1])).toBe(true);
 	} finally {
 		remove();
 		playback.close();

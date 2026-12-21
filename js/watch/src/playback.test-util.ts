@@ -130,6 +130,8 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 	let decoded: Instant | undefined;
 	let readings = 0;
 	let painted: Picture | undefined;
+	const draws: number[] = [];
+	const inputs: number[][] = [];
 
 	class FakeWorklet {
 		readonly channels: Float32Array[];
@@ -174,10 +176,12 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			return { supported: true, config };
 		}
 		readonly init: VideoDecoderInit;
+		readonly inputs: number[] = [];
 		state: CodecState = "unconfigured";
 		#pending = new AbortController();
 		#publisher?: number;
 		constructor(init: VideoDecoderInit) {
+			inputs.push(this.inputs);
 			this.init = init;
 		}
 		configure() {
@@ -202,6 +206,7 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			if (this.state !== "configured" || (type === "key") !== !!key || (!key && this.#publisher !== publisher))
 				throw new Error("unprimed video decoder");
 			this.#publisher = publisher;
+			this.inputs.push(timestamp);
 			submitted ??= now();
 			const { signal } = this.#pending;
 			this.#last = sleep(Duration.millis(DECODE), { signal }).then(
@@ -226,6 +231,7 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			},
 			drawImage(frame: Picture) {
 				painted = frame;
+				draws.push(frame.timestamp);
 			},
 		}),
 	};
@@ -271,6 +277,8 @@ export function browser(transport: unknown, audioDelay?: Duration) {
 			for (const fn of pending) fn(now().since(Instant.ZERO).asMillis());
 			return painted;
 		},
+		draws,
+		inputs,
 		get painted() {
 			return painted;
 		},

@@ -61,6 +61,33 @@ async fn poster_precedes_scheduled_playback() {
 	assert_eq!(report.stats().stalls, 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn same_timeline_reconnect_drops_a_replayed_poster() {
+	let (media, task) = poster_burst(Duration::from_secs(1)).await;
+	let shared = Arc::new(Shared::new());
+	let mut pictures = Frames::new(
+		media.video.clone(),
+		media.presentation.consume(),
+		media.drained.clone(),
+		shared,
+	);
+	pictures.select().unwrap();
+	pictures.shown();
+	task.await.unwrap().unwrap();
+	tokio::time::advance(Duration::from_millis(920)).await;
+	pictures.select().unwrap();
+	pictures.shown();
+	let replay = moq_video::Frame::new(
+		moq_net::Timestamp::ZERO,
+		moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap(),
+	);
+	media.video.lock().unwrap().push_front(Picture::First {
+		frame: replay,
+		restart: false,
+	});
+	assert!(pictures.select().is_none(), "a reconnect must not replay the poster");
+}
+
 /// A consumer without a refresh of its own pulls each picture once it is due: a poster at once,
 /// what it fell behind on skipped and counted late, a stall timed from its deadline, and the
 /// tail handed out after playback ended.
@@ -75,11 +102,26 @@ async fn pulled_pictures_pace_skip_report_and_drain_the_tail() {
 		moq_video::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), surface)
 	};
 	let video = Arc::new(Mutex::new(VecDeque::from([
-		Picture::First(picture(0)),
-		Picture::Next(picture(20)),
-		Picture::Next(picture(40)),
-		Picture::Next(picture(60)),
-		Picture::Next(picture(1000)),
+		Picture::First {
+			frame: picture(0),
+			restart: false,
+		},
+		Picture::Next {
+			frame: picture(20),
+			restart: false,
+		},
+		Picture::Next {
+			frame: picture(20),
+			restart: false,
+		},
+		Picture::Next {
+			frame: picture(60),
+			restart: false,
+		},
+		Picture::Next {
+			frame: picture(1000),
+			restart: false,
+		},
 	])));
 	let shared = Arc::new(Shared::new());
 	let report = Arc::new(moq_mux::report::Received::default());
@@ -108,4 +150,34 @@ async fn pulled_pictures_pace_skip_report_and_drain_the_tail() {
 	assert!(video.lock().unwrap().is_empty());
 	assert_eq!(report.stats().stalls, 1);
 	assert_eq!(report.stats().stalled, Duration::from_millis(430));
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_marker_survives_a_queued_old_segment_tail() {
+	let schedule = moq_mux::sync::Producer::new(Duration::ZERO);
+	let track = schedule.track(moq_mux::container::Kind::Video);
+	track.received(moq_net::Timestamp::ZERO, Instant::now());
+	let picture = |ms: u64| {
+		let surface = moq_video::Surface::rgba(&[128; 4 * 4 * 4], moq_video::Size::new(4, 4)).unwrap();
+		moq_video::Frame::new(moq_net::Timestamp::from_millis(ms).unwrap(), surface)
+	};
+	let video = Arc::new(Mutex::new(VecDeque::from([
+		Picture::First {
+			frame: picture(0),
+			restart: false,
+		},
+		Picture::Next {
+			frame: picture(40),
+			restart: false,
+		},
+	])));
+	let shared = Arc::new(Shared::new());
+	let mut frames = Frames::new(video.clone(), schedule.consume(), Default::default(), shared);
+	frames.floor = Some(moq_net::Timestamp::from_millis(40).unwrap());
+	video.lock().unwrap().push_back(Picture::Next {
+		frame: picture(0),
+		restart: true,
+	});
+	frames.select();
+	assert_eq!(frames.floor, None, "the marker resets the floor after old tails drain");
 }
