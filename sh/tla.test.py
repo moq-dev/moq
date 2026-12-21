@@ -130,6 +130,21 @@ class Cache(unittest.TestCase):
         self.assertIn("Finding.cfg", ran)
         self.assertIn("its finding is fixed", result.stderr)
 
+    def test_negative_control_requires_an_invariant_violation(self):
+        self.write("Negative.cfg", "\\* Negative control: deliberately broken")
+        self.exits("Finding.cfg", 11)
+        for status in (0, 1, 11, 13, 14):
+            with self.subTest(status=status):
+                self.exits("Negative.cfg", status)
+                result, _ = self.run_tla()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Negative.cfg:", result.stderr)
+                self.assertIn("ineffective" if status == 0 else "expected an invariant violation", result.stderr)
+
+        self.exits("Negative.cfg", 12)
+        result, _ = self.run_tla()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_markers_of_deleted_configs_are_removed(self):
         self.exits("Finding.cfg", 11)
         self.run_tla()
