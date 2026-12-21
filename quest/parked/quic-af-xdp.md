@@ -33,5 +33,5 @@ Public API: opt-in relay listener config for `AF_XDP` QUIC. Wire: none.
 
 ## Related
 
-- [Shard the relay by default](/quest/parked/shard-default.md) - thread-per-core worker and RSS/CID steering alignment
+- [Shard the relay by default](/quest/0.22.x/shard-default.md) - thread-per-core worker and RSS/CID steering alignment
 - [A physical-NIC peer for the zero-copy sweep](/quest/parked/zero-copy-peer.md) - physical NIC hardware for real zero-copy measurements
