@@ -35,3 +35,6 @@ jobs:
       pages: write
     with:
       bench-base: ${{ inputs.bench-base || '' }}
+    # The called workflow reads the github-pages and corpus environment secrets.
+    # A same-repository caller passes those environments through inheritance.
+    secrets: inherit
