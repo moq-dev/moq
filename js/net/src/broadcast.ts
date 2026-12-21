@@ -258,7 +258,7 @@ function requestsOf(state: BroadcastState, meta: boolean): Map<string, track.Pro
 function logical(
 	state: BroadcastState,
 	name: string,
-	meta = false,
+	meta: boolean,
 	read?: KeptRead,
 ): { producer: track.Producer; requested: boolean } {
 	if (state.closed.peek() !== undefined) {
@@ -296,8 +296,8 @@ function logical(
 function subscribe(
 	state: BroadcastState,
 	name: string,
-	options?: track.Subscription,
-	meta = false,
+	options: track.Subscription | undefined,
+	meta: boolean,
 	audience?: Audience,
 	// Omitted ranges join live, as the subscription will; an explicit empty list reads nothing.
 	read: KeptRead = {

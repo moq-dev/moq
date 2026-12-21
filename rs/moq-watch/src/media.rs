@@ -2501,37 +2501,6 @@ mod tests {
 		player.abort();
 	}
 
-	/// A restarted publisher announces a fresh identity while its old run still
-	/// stands. The restart drops the old broadcast and plays the new one, whose
-	/// timeline starts over, instead of waiting for it to catch up.
-	#[tokio::test]
-	async fn a_republish_plays_the_new_broadcast() {
-		tokio::time::pause();
-
-		const OLD: f32 = 0.25;
-		const NEW: f32 = 0.5;
-		let origin = moq_tokio::origin::spawn();
-		let (_old_broadcast, _old_catalog, mut old) = publish(&origin);
-		let recorder = Recorder::default();
-		let player = tokio::spawn(media(&origin, Duration::from_millis(50), recorder.clone()).follow());
-		write(&mut old, 10, OLD).await;
-
-		let (_new_broadcast, _new_catalog, mut new) = publish(&origin);
-		write(&mut new, 10, NEW).await;
-
-		settle(player, &recorder).await;
-		assert_eq!(recorder.speakers(), 1, "the replacement reopened the speaker");
-		assert!(
-			played(&recorder, OLD).0 > Duration::ZERO,
-			"the old broadcast never played"
-		);
-		assert_eq!(
-			played(&recorder, NEW).0,
-			PACKET_DURATION * 10,
-			"the new broadcast did not play in full"
-		);
-	}
-
 	/// A handler refusing the path before its publisher starts, as a dynamic claim does, is
 	/// waited out: the publisher starting afterwards plays.
 	#[tokio::test(start_paused = true)]

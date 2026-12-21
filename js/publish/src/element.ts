@@ -89,11 +89,11 @@ export type Visible = "always" | "never";
 export type IdleMode = "hold" | "release";
 
 /**
- * Parse a boolean attribute: absent uses `defaultValue`, bare presence is true, and an explicit
+ * Parse a boolean attribute: absent is false, bare presence is true, and an explicit
  * `"false"`/`"0"` is false. Matches `<moq-watch>`.
  */
-function parseBoolean(value: string | null, defaultValue: boolean): boolean {
-	if (value === null) return defaultValue;
+function parseBoolean(value: string | null): boolean {
+	if (value === null) return false;
 	const normalized = value.trim().toLowerCase();
 	return normalized !== "false" && normalized !== "0";
 }
@@ -540,14 +540,14 @@ export default class MoqPublish extends HTMLElement {
 			else if (name === "name") this.name = newValue ?? "";
 			else if (name === "source") this.source = parseSource(newValue);
 			else if (name === "announce") this.announce = parseAnnounce(newValue);
-			else if (name === "muted") this.muted = parseBoolean(newValue, false);
+			else if (name === "muted") this.muted = parseBoolean(newValue);
 			else if (name === "visible") this.visible = parseVisible(newValue);
 			else if (name === "invisible" && newValue !== null)
 				throw new Error('moq-publish: `invisible` was replaced by `visible="never"`');
 			else if (name === "invisible") this.#accept("invisible");
 			else if (name === "preview") this.preview = parsePreview(newValue);
 			else if (name === "backend") this.backend = parseBackend(newValue);
-			else if (name === "stats") this.stats = parseBoolean(newValue, false);
+			else if (name === "stats") this.stats = parseBoolean(newValue);
 			else if (name === "echo-path") this.echoPath = parseEchoPath(newValue);
 			else if (name === "idle") this.idle = parseIdle(newValue);
 			else {

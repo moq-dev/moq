@@ -23,7 +23,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#10752](https://github.com/moq-dev/moq/issues/10752)
-
-## Related
-
-- [Audit code hygiene](/quest/0.22.x/audit-code.md) - recurring lint and suppression audit

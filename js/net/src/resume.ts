@@ -236,8 +236,8 @@ function compatible(a: track.Info, b: track.Info): boolean {
 }
 
 /** {@link lookup}, refusing a name the source has no track of with `NotFound`. */
-async function ask(source: Source, name: string, retired: AbortSignal, hold?: AbortSignal): Promise<track.Info> {
-	const info = await lookup(source, name, retired, hold);
+async function ask(source: Source, name: string, retired: AbortSignal): Promise<track.Info> {
+	const info = await lookup(source, name, retired);
 	if (info === undefined) throw new NotFound(`track ${name}`);
 	return info;
 }

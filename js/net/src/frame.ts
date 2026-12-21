@@ -208,7 +208,6 @@ export class Producer {
 	 * Give the frame and its group up for now, as {@link GroupProducer.abort} does. A no-op once the
 	 * frame finished or aborted. Mirrors the Rust `frame::Producer::abort`.
 	 */
-	// fallow-ignore-next-line unused-class-member
 	abort(): void {
 		this.#fail(new StreamError(StreamCode.Cancel, { message: "frame aborted" }));
 	}

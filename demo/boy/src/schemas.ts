@@ -9,7 +9,6 @@ const GameStatsSchema = z.object({
 });
 
 /** One component of a viewer's latency, exported so `Game`'s declaration can name it. */
-// fallow-ignore-next-line unused-type
 export interface LatencyEntry {
 	/** The component's name. */
 	label: string;

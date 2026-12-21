@@ -298,14 +298,12 @@ impl DmaBuf {
 	///
 	/// Clones share the descriptor and guard; exports duplicate the FD as needed.
 	/// External buffers refuse CPU download, including linear allocations.
-	#[cfg_attr(
-		not(test),
-		allow(dead_code, reason = "only tests build one until an external producer needs it")
-	)]
+	#[cfg(test)]
 	pub(crate) fn new<T: Send + Sync + 'static>(fd: OwnedFd, layout: DmaBufLayout, owner: T) -> Result<Self, Error> {
 		Self::adopt(layout, Arc::new(ExternalDmaBuf { fd, _owner: owner }))
 	}
 
+	#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
 	pub(crate) fn adopt(layout: DmaBufLayout, inner: Arc<dyn DmaBufFrame>) -> Result<Self, Error> {
 		let DmaBufLayout {
 			format,
@@ -382,7 +380,7 @@ impl DmaBuf {
 }
 
 /// The format, tiling, and plane layout of an external DMA-BUF.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(test, feature = "vaapi", feature = "pipewire")))]
 #[derive(Clone, Debug)]
 pub(crate) struct DmaBufLayout {
 	/// DRM fourcc describing the pixel format.
@@ -397,10 +395,9 @@ pub(crate) struct DmaBufLayout {
 	pub(crate) color: Option<Color>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl DmaBufLayout {
 	/// Describe linear planes and set optional tiling and color fields afterward.
-	#[cfg(test)]
 	pub(crate) fn new(format: DrmFormat, size: Size, planes: Vec<DmaBufPlane>) -> Self {
 		Self {
 			format,
@@ -412,13 +409,13 @@ impl DmaBufLayout {
 	}
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 struct ExternalDmaBuf<T: Send + Sync + 'static> {
 	fd: OwnedFd,
 	_owner: T,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 impl<T: Send + Sync + 'static> DmaBufFrame for ExternalDmaBuf<T> {
 	fn export(&self) -> std::io::Result<OwnedFd> {
 		self.fd.try_clone()
@@ -1033,10 +1030,7 @@ impl I420 {
 	/// strides, which a decoder may pad wider than the visible width. Used by the
 	/// software H.264 decode backend, whose `DecodedYUV` exposes strided planes.
 	/// Width and height must be even (4:2:0 chroma).
-	#[cfg_attr(
-		not(feature = "openh264"),
-		allow(dead_code, reason = "only the `openh264` feature uses it")
-	)]
+	#[cfg(any(test, feature = "openh264"))]
 	pub(crate) fn from_planes(
 		y: &[u8],
 		u: &[u8],

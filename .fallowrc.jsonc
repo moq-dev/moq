@@ -53,7 +53,7 @@
 		"typedoc-plugin-markdown"
 	],
 	// Installed by the Nix dev shell or the OS.
-	"ignoreBinaries": ["nix", "parec", "safaridriver", "top"],
+	"ignoreBinaries": ["just", "nix", "parec", "safaridriver", "top"],
 	"usedClassMembers": [
 		// Called implicitly by coercion and JSON.stringify.
 		"valueOf",
@@ -68,6 +68,8 @@
 		// fallow only warns on these by default.
 		"unused-dev-dependencies": "error",
 		"unused-optional-dependencies": "error",
+		"stale-suppressions": "error",
+		"unlisted-binaries": "error",
 		// `export * as Track from "./track.ts"` namespaces reuse short names on purpose,
 		// and error.ts aliases its classes for the modules that would shadow them.
 		"duplicate-exports": "off",

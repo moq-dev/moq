@@ -226,8 +226,8 @@ export function arrival(ref: object): number {
 /**
  * The best of the most specific claims among `filed`, which all cover `path`: a claim shown above
  * its own prefix counts for the shallower prefix it is really at, and claims of one prefix rank
- * against each other wherever each is filed. Only an identity's highest epoch among them (and
- * `others`, of the same claim when `exact`) is eligible; one that `serves` `path` ranks ahead, then
+ * against each other wherever each is filed. Only an identity's highest epoch among them is eligible.
+ * One that `serves` `path` ranks ahead, then
  * {@link compareTier}, then {@link compareTie}. Mirrors `RouteTable::best_route` in rs/moq-net,
  * and with `serves`, `RouteTable::best_at_root`.
  */
@@ -235,18 +235,20 @@ export function bestOfTier<T>(
 	path: Path.Valid,
 	filed: readonly Filed<T>[],
 	options: {
-		others?: (specificity: number) => readonly WireRoute[];
 		serves?: (entry: Filed<T>) => boolean;
 	} = {},
 ): Filed<T> | undefined {
-	const { others = () => [], serves = () => true } = options;
+	const { serves = () => true } = options;
 	const specificity = (entry: Filed<T>) => entry.depth - Number(entry.route.above ?? 0n);
 	// A loop, not a spread: a table may hold more candidates than a call takes arguments.
 	let most = Number.NEGATIVE_INFINITY;
 	for (const entry of filed) most = Math.max(most, specificity(entry));
 	const tier = filed.filter((entry) => specificity(entry) === most);
 	// One claim prefix: an identity's epochs compare across the whole tier.
-	const epochs = new Epochs([...tier.map((entry) => entry.route), ...others(most)], () => 0n);
+	const epochs = new Epochs(
+		tier.map((entry) => entry.route),
+		() => 0n,
+	);
 	let best: Filed<T> | undefined;
 	for (const entry of tier) {
 		if (epochs.supersedes(entry.route)) continue;
@@ -2196,27 +2198,14 @@ function rendezvousHash(path: string, identity: string): bigint {
 	return fnv(path, new TextEncoder().encode(identity), 0xcbf29ce484222325n);
 }
 
-/**
- * The best claim covering `path`, as `RouteTable::best_route` in rs/moq-net picks it: only the
- * most specific claims compete, a claim shown above its own prefix counting for the shallower
- * prefix it is really at, and they rank against each other wherever each is filed. Of those, only
- * an identity's highest epoch is eligible, an exact claim's `others` (which never win) included,
- * and the rest order by {@link compareTier}, then {@link compareTie}: a claim is new when it
- * starts or restarts (another identity or epoch), and keeps its place through a re-price.
- * `candidates` lists each
- * covering prefix's, newest first, and `advertised` names each one's ref and route. Every
- * selector ranks through this, so the announcements and the consumes of one session never pick
- * apart.
- */
+/** Rank the candidates filed at each covering prefix, newest first, through {@link bestOfTier}. */
 export function mostSpecific<T>(
 	path: Path.Valid,
 	candidates: (prefix: Path.Valid) => Iterable<T>,
 	advertised: (candidate: T) => Advertised,
-	others: readonly WireRoute[] = [],
 ): T | undefined {
 	const filed: Filed<T>[] = [];
 	let depth = Path.parts(path).length;
-	const exact = depth;
 	for (const prefix of coveringPrefixes(path)) {
 		let order = 0;
 		for (const candidate of candidates(prefix)) {
@@ -2225,7 +2214,7 @@ export function mostSpecific<T>(
 		}
 		depth--;
 	}
-	return bestOfTier(path, filed, { others: (specificity) => (specificity === exact ? others : []) })?.candidate;
+	return bestOfTier(path, filed)?.candidate;
 }
 
 /** Covering prefixes, most specific first, including the empty root. */
