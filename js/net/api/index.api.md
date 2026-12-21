@@ -132,7 +132,14 @@ export namespace Broadcast {
 		createDatagrams(name: string, info?: Partial<Datagram.Info>): Datagram.Producer | undefined;
 		createTrack(name: string, info?: Track.InfoInit): Track.Producer | undefined;
 		removeTrack(name: string): void;
+		requests(): Broadcast.Requests;
+		serveMeta(): void;
 		track(name: string): Track.Consumer;
+	}
+	export class Requests {
+		[Symbol.dispose](): void;
+		close(): void;
+		requestedTrack(): Promise<Track.Request | undefined>;
 	}
 	export class Tracks {
 		[Symbol.asyncIterator](): AsyncGenerator<Broadcast.TracksEvent, void, undefined>;
@@ -503,6 +510,7 @@ export namespace Group {
 		skip(): void;
 		readonly start: bigint;
 		writeFrame(frame: Group.Frame): void;
+		writeHeader(info: Frame.Info): void;
 	}
 	export interface ReadOptions {
 		from?: number;
@@ -888,6 +896,7 @@ export namespace Track {
 		constructor(name: string, info: Track.InfoInit);
 		appendFrame(info: Frame.Info): Frame.Producer;
 		appendGroup(frame: Group.Frame): Group.Producer;
+		appendHeader(info: Frame.Info): Group.Producer;
 		close(): void;
 		get closed(): GetPromise<Error | null>;
 		demand(): Track.Demand;
@@ -916,11 +925,22 @@ export namespace Track {
 	export interface RefreshOptions {
 		signal?: AbortSignal;
 	}
+	export class Request {
+		accept(info?: Track.InfoInit): Track.Producer;
+		demand(): Track.Demand;
+		readonly meta: boolean;
+		readonly name: string;
+		get priority(): number;
+		reject(err: Error): void;
+		requests(): Track.Requests;
+		get subscription(): Readonly<Track.Subscription>;
+	}
 	export class Requests {
 		[Symbol.dispose](): void;
 		close(): void;
 		createFrame(info: Frame.Info): Frame.Producer;
 		createGroup(frame: Group.Frame): Group.Producer;
+		createHeader(info: Frame.Info): Group.Producer;
 		dropGroups(start: bigint, end: bigint): void;
 		get name(): string;
 		requestedFill(): Promise<Track.FillGroups | undefined>;

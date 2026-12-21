@@ -32,7 +32,7 @@ import {
 } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
-import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
+import { checkHeaderSize, type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import {
 	type Ask,
@@ -354,6 +354,20 @@ export function authoredInfo(init: InfoInit = {}): Info {
 	};
 }
 
+function sameInfo(a: Info, b: Info): boolean {
+	return (
+		a.compression === b.compression &&
+		a.timescale === b.timescale &&
+		a.priority === b.priority &&
+		(a.maxAge === null ? b.maxAge === null : b.maxAge !== null && a.maxAge.eq(b.maxAge)) &&
+		a.refresh.ratio === b.refresh.ratio &&
+		(a.refresh.interval === null
+			? b.refresh.interval === null
+			: b.refresh.interval !== null && a.refresh.interval.eq(b.refresh.interval)) &&
+		a.ietf === b.ietf
+	);
+}
+
 function priorityValue(value: number): number {
 	if (!Number.isInteger(value) || value < -128 || value > 127) {
 		throw new RangeError(`priority must be an integer in -128..=127: ${value}`);
@@ -576,21 +590,23 @@ function subscriptionDefaults(subscription: Subscription = Subscription.default(
 }
 
 /**
- * A request for a track the peer wants, delivered to the publishing wire layer.
+ * A request for a track, delivered to the publisher by its broadcast.
  *
  * Created internally by the broadcast when a subscription (or info lookup) needs a track
  * served; answer it with {@link accept} or {@link reject}.
- *
- * @internal
  */
 export class Request {
 	/** The requested track name. */
 	readonly name: string;
-	/** Whether it asks for the track's metadata copy, each frame's header alone, rather than its payload. @internal */
+	/** Whether it asks for the track's metadata copy, each frame's header alone, rather than its payload. */
 	readonly meta: boolean;
 
 	#producer: Producer;
 	#pending: Set<Request>;
+	#renew?: () => boolean;
+	#handlers = new Set<Requests>();
+	// Count a handler across renewal, so outgoing handlers never settle unclaimed history.
+	#bridge?: Requests;
 	#lookups?: TrackRequestOptions["lookups"];
 
 	private constructor(options: TrackRequestOptions) {
@@ -598,16 +614,36 @@ export class Request {
 		this.meta = options.meta ?? false;
 		this.#producer = options.producer;
 		this.#pending = options.pending;
+		this.#renew = options.renew;
+		if (this.#renew && hooks.acceptedInfo(this.#producer)) this.#bridge = this.#producer.requests();
 		this.#lookups = options.lookups;
 		this.#pending.add(this);
 	}
 
 	static {
+		hooks.failRequest = (request, err) => request.#fail(err);
+		hooks.dropRequest = (request) => request.#drop();
+		hooks.queuedRequestProducer = (request) => request.#producer;
 		hooks.makeRequest = (options) => new Request(options);
+		hooks.claimRequest = (request, application) => {
+			hooks.onTrackIdle(request.#producer);
+			if (application && request.#lookups) request.#lookups.opened = false;
+			if (!application) request.#renew = undefined;
+		};
 		hooks.stageRequest = (request, info) => request.#stage(info);
+		hooks.requestConflicts = (request, info) => {
+			const accepted = hooks.acceptedInfo(request.#producer);
+			return accepted !== undefined && !sameInfo(accepted, info);
+		};
 		hooks.keepRequest = (request) => {
 			if (request.#lookups) request.#lookups.opened = false;
 		};
+	}
+
+	/** Open fill service before accepting, keeping unresolved history and queued fills across renewal. */
+	requests(): Requests {
+		if (!this.#pending.has(this)) throw new Error("track request already answered");
+		return hooks.requestFills(this.#producer, this.#handlers);
 	}
 
 	/** Watch the subscribers and info lookups waiting for this request. */
@@ -625,7 +661,7 @@ export class Request {
 
 	/** The subscriber's priority for this track: the highest any range asks. */
 	get priority(): number {
-		return rangesPolicy(this.subscription.ranges ?? []).priority;
+		return rangesPolicy(this.subscription?.ranges ?? []).priority;
 	}
 
 	/**
@@ -637,17 +673,29 @@ export class Request {
 	}
 
 	#stage(info: InfoInit): StagedTrack {
-		this.#pending.delete(this);
+		if (!this.#pending.delete(this) && hooks.trackReleased(this.#producer).peek() === undefined)
+			throw new Error("track request already answered");
 		const producer = this.#producer;
 		return {
 			producer,
 			commit: () => {
 				try {
-					return producer.accept(info);
+					const resolved = authoredInfo(info);
+					const accepted = hooks.acceptedInfo(producer);
+					if (accepted !== undefined && !sameInfo(accepted, resolved)) {
+						throw new StreamError(StreamCode.MalformedTrack, {
+							message: `track ${this.name} info changed on renewal`,
+						});
+					}
+					if (accepted === undefined) producer.accept(resolved);
+					return this.#renew ? hooks.serveTrack(producer, this.#renew, this.#handlers) : producer;
 				} catch (err) {
 					// Refused, so its subscribers see the error instead of waiting on an open request.
-					hooks.abortTrack(producer, err instanceof Error ? err : new Error(String(err)));
+					this.#fail(err instanceof Error ? err : new Error(String(err)));
 					throw err;
+				} finally {
+					this.#bridge?.close();
+					this.#bridge = undefined;
 				}
 			},
 		};
@@ -659,11 +707,27 @@ export class Request {
 	 * track, may answer with that instead.
 	 */
 	reject(err: Error): void {
+		if (this.#pending.has(this)) this.#fail(err);
+	}
+
+	#fail(err: Error): void {
 		this.#pending.delete(this);
 		// The one place a refusal's error is read, so every lookup, local or relayed, reports
 		// absence the same way.
 		if (err instanceof StreamError && err.code === StreamCode.NotFound) hooks.absentTrack(this.#producer, err);
 		else hooks.abortTrack(this.#producer, err);
+		this.#bridge?.close();
+		this.#bridge = undefined;
+		for (const handler of this.#handlers) handler.close();
+	}
+
+	#drop(): void {
+		if (!this.#pending.delete(this)) return;
+		hooks.onTrackIdle(this.#producer);
+		this.#bridge?.close();
+		this.#bridge = undefined;
+		for (const handler of this.#handlers) handler.close();
+		this.#producer.close();
 	}
 }
 
@@ -1956,6 +2020,9 @@ export class Producer {
 	// A metadata copy, whose groups hold each frame's header alone: a broadcast entry apart from
 	// the payload copy, which no payload reader is ever handed. Fixed before any group.
 	#meta = false;
+	#withdrawQueued?: () => void;
+	// A returning reader replenishes one retry. A failed handler cannot spin forever.
+	#renewed = false;
 
 	/**
 	 * An in-process track named `name`, committing its immutable {@link Info} from `info`; an
@@ -2018,6 +2085,14 @@ export class Producer {
 			closed: () => this.#fillsEnded.peek() !== undefined,
 			released: this.#fillsEnded,
 			createGroup: (frame) => this.#create(frame),
+			createHeader: (info) => {
+				this.#checkFirst(info.size, true);
+				const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true, first: true });
+				return opened(group, () => {
+					group.writeHeader(info);
+					return group;
+				});
+			},
 			createFrame: (info) => {
 				this.#checkFirst(info.size);
 				const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true, first: true });
@@ -2567,6 +2642,11 @@ export class Producer {
 		};
 		provenOf = (producer) => producer.#proven;
 		absentOf = (producer) => producer.#state.absent;
+		hooks.onTrackIdle = (producer, withdraw) => {
+			producer.#withdrawQueued = withdraw;
+		};
+		hooks.requestFills = (producer, handlers) => requestsOf(producer.#fills, handlers);
+		hooks.serveTrack = (producer, renew, handlers) => producer.#serve(renew, handlers);
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
 		hooks.abortTrack = (producer, error) => producer.#close(error);
 		hooks.absentTrack = (producer, error) => {
@@ -2683,6 +2763,7 @@ export class Producer {
 		};
 		hooks.acceptedInfo = (producer) => producer.#state.info.peek();
 		hooks.holdTrack = (producer) => {
+			producer.#renewed = false;
 			producer.#holds++;
 			producer.#reportWanted();
 			return () => {
@@ -3261,6 +3342,10 @@ export class Producer {
 		// sees one.
 		const reading = this.#copy && this.#apart.size > 0;
 		this.#wanted.set(open && (subscribed || reading || this.#holds > 0));
+		if (open && this.#sinks.size === 0 && !this.#holds && this.#withdrawQueued) {
+			this.#withdrawQueued();
+			return;
+		}
 		// Only a subscriber reads the group a refresh asks for.
 		const refreshing = subscribed && asked !== undefined;
 		// A request due in the batch that ended the last one leaves the level unchanged, so it
@@ -3323,6 +3408,7 @@ export class Producer {
 			if (joinsLive(ranges)) this.#ask("join");
 			// Seated before it counts as wanted, so an allocator never sees it wanted by nobody's.
 			if (audience) this.#seat(sink, audience);
+			this.#renewed = false;
 			this.#sinks.add(sink);
 			this.#reportWanted();
 
@@ -4093,6 +4179,19 @@ export class Producer {
 	}
 
 	/**
+	 * Append a group to a metadata copy, writing its first header without any payload.
+	 * The timestamp and plain byte length must match the corresponding payload frame.
+	 */
+	appendHeader(info: FrameInfo): GroupProducer {
+		this.#checkFirst(info.size, true);
+		const group = this.#appendAt(this.#keyOf(info.timestamp), true);
+		return opened(group, () => {
+			group.writeHeader(info);
+			return group;
+		});
+	}
+
+	/**
 	 * {@link appendGroup} with its first frame streamed: the group exists once this returns, and
 	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `append_frame`.
 	 */
@@ -4104,9 +4203,10 @@ export class Producer {
 
 	// Refuse a first frame of `size` bytes its group would refuse, before the group exists and
 	// skips what it leaves below, as Rust's `first_frame` does: the caller can retry at its time.
-	#checkFirst(size: number): void {
-		if (this.#meta) throw new Error("a metadata group holds no payload");
-		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
+	#checkFirst(size: number, meta = false): void {
+		if (this.#meta !== meta) throw new Error("frame does not match the track subscription mode");
+		if (meta) checkHeaderSize(size);
+		else if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
 	}
 
 	// Append a group at `key`, past every group held, skipping what it leaves below. With `first`,
@@ -4660,6 +4760,42 @@ export class Producer {
 			if (last) return min(last.end, run.end);
 		}
 		return undefined;
+	}
+
+	// Readers and completed groups belong to the logical track. Each acceptance owns
+	// one writer, so a stale close (even a method saved before renewal) cannot retire its successor.
+	#serve(renew: () => boolean, handlers: Set<Requests>): Producer {
+		let released = false;
+		const close = () => {
+			if (released) return;
+			released = true;
+			const open = this.#state.closed.peek() === undefined;
+			const wanted = this.#state.end.peek() === undefined && this.#wanted.peek();
+			// Enqueue before the last old handler closes. The new request holds
+			// the history open until its publisher can take over its fills.
+			const renewing = open && wanted && !this.#renewed && this.#broadcastClosed?.peek() !== null && renew();
+			if (renewing) {
+				for (const handler of handlers) handler.close();
+				this.#renewed = true;
+				for (const { group } of this.#cache) {
+					if (group.closed.peek() === undefined) hooks.abortGroup(group, new StreamError(StreamCode.Old));
+				}
+				return;
+			}
+			this.close();
+		};
+		return new Proxy(this, {
+			get: (producer, key) => {
+				if (key === "close") return close;
+				const value = Reflect.get(producer, key, producer);
+				if (typeof value !== "function") return value;
+				return (...args: unknown[]) => {
+					if (released) throw new Error("track producer closed");
+					if (key === "requests") return requestsOf(this.#fills, handlers);
+					return Reflect.apply(value, producer, args);
+				};
+			},
+		});
 	}
 
 	/**

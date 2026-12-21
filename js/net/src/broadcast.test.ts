@@ -1169,3 +1169,118 @@ test("a track name with a lone surrogate is refused where it is named, since UTF
 	}
 	broadcast.close();
 });
+
+test("closing the last request handle refuses only unclaimed requests", async () => {
+	const broadcast = new BroadcastProducer();
+	using first = broadcast.requests();
+	using last = broadcast.requests();
+	const waiting = first.requestedTrack();
+	first.close();
+	expect(await waiting).toBeUndefined();
+	const subscriber = broadcast.track("first").subscribe();
+	const claimed = defined(await last.requestedTrack());
+	const queued = broadcast.track("queued").subscribe();
+	last.close();
+	await expect(queued.info()).rejects.toBeInstanceOf(Dropped);
+	await expect(broadcast.track("late").info()).rejects.toBeInstanceOf(NotFound);
+	claimed.accept({ priority: 3 });
+	expect((await subscriber.info()).priority).toBe(3);
+	subscriber.close();
+	broadcast.close();
+});
+
+test("abandoned requests leave the queue without consuming a pull", async () => {
+	const broadcast = new BroadcastProducer();
+	using handler = broadcast.requests();
+	const subscriber = broadcast.track("cancelled").subscribe();
+	subscriber.close();
+	const held = new AbortController();
+	const lookup = wireOf(broadcast).resolveTrackInfo("lookup", held.signal);
+	held.abort();
+	await expect(lookup).rejects.toThrow();
+	await yieldNow();
+	const real = broadcast.track("actual").info();
+	const request = defined(await handler.requestedTrack());
+	expect(request.name).toBe("actual");
+	expect(request.subscription).toBeDefined();
+	request.accept();
+	await real;
+	const pending = handler.requestedTrack();
+	handler.close();
+	expect(await pending).toBeUndefined();
+	broadcast.close();
+});
+
+test("a returning reader renews its metadata writer once, keeping completed groups and info", async () => {
+	const broadcast = new BroadcastProducer();
+	broadcast.serveMeta();
+	using handler = broadcast.requests();
+	const track = broadcast.consume().meta("video");
+	const first = track.subscribe();
+	const request = defined(await handler.requestedTrack());
+	const writer = request.accept({ timescale: Timescale.MILLI });
+	const history = writer.requests();
+	history.createHeader({ timestamp: Timestamp.fromMillis(20), size: 4 }).finish();
+	history.createHeader({ timestamp: Timestamp.fromMillis(10), size: 2 }).finish();
+	first.close();
+	await unwanted(writer.demand());
+	const next = track.subscribe();
+	writer.close();
+	const renewal = defined(await handler.requestedTrack());
+	expect(renewal.meta).toBeTrue();
+	const replacement = renewal.requests();
+	const renewed = renewal.accept({ timescale: Timescale.MILLI });
+	replacement.createHeader({ timestamp: Timestamp.fromMillis(5), size: 1 }).finish();
+	writer.close();
+	expect(() => history.createHeader({ timestamp: Timestamp.fromMillis(0), size: 1 })).toThrow();
+	expect(() => writer.appendHeader({ timestamp: Timestamp.fromMillis(30), size: 5 })).toThrow();
+	expect((await defined(await next.recvGroup()).nextHeader())?.size).toBe(4);
+	renewed.appendHeader({ timestamp: Timestamp.fromMillis(30), size: 5 }).finish();
+	expect((await defined(await next.recvGroup()).nextHeader())?.size).toBe(5);
+	renewed.close();
+	await expect(next.recvGroup()).rejects.toBeInstanceOf(Error);
+	broadcast.close();
+});
+
+test("a pending historical fill passes to a renewing handler", async () => {
+	const broadcast = new BroadcastProducer();
+	using handler = broadcast.requests();
+	const track = broadcast.track("history");
+	const viewer = track.subscribe();
+	const request = defined(await handler.requestedTrack());
+	const initial = request.requests();
+	const writer = request.accept({ timescale: Timescale.MILLI, maxAge: null });
+	initial.createGroup(textFrame("edge", Timestamp.fromMillis(20))).finish();
+	const read = track.fetchGroup(10n);
+	await yieldNow();
+	writer.close();
+	const renewal = defined(await handler.requestedTrack());
+	const history = renewal.requests();
+	const next = renewal.accept({ timescale: Timescale.MILLI, maxAge: null });
+	const fill = defined(await history.requestedFill());
+	expect(fill.start).toBe(10n);
+	const group = defined(fill.accept(10n));
+	group.writeFrame(textFrame("earlier", Timestamp.fromMillis(10)));
+	group.finish();
+	fill.close();
+	expect(frameText(await (await read).readFrame())).toBe("earlier");
+	viewer.close();
+	next.close();
+	broadcast.close();
+});
+
+test("a wire failure reaches accepted and staged readers with its original cause", async () => {
+	for (const staged of [true, false]) {
+		const consumer = new TestConsumer();
+		const reader = consumer.track("media").subscribe();
+		const request = defined(await wireOf(consumer).requested());
+		if (staged) hooks.stageRequest(request, {}).commit();
+		else request.accept();
+		request.reject(new Error("late public answer"));
+		expect(reader.closed.peek()).toBeUndefined();
+		const cause = new Error("subscription refused");
+		hooks.failRequest(request, cause);
+		expect(await reader.closed).toBe(cause);
+		consumer.close();
+	}
+});

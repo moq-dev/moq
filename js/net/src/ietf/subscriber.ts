@@ -908,20 +908,20 @@ export class Subscriber {
 				if (ready !== false) break;
 				// Demand returning before we commit is not abandonment, matching the serving loop.
 				if (!isAbandoned(request.demand())) continue;
-				request.reject(new Error("subscribe abandoned before it was authorized"));
+				hooks.failRequest(request, new Error("subscribe abandoned before it was authorized"));
 				return;
 			}
 		} catch (err) {
-			request.reject(error(err));
+			hooks.failRequest(request, error(err));
 			return;
 		}
 		if (this.#denied(broadcast)) {
-			request.reject(refused);
+			hooks.failRequest(request, refused);
 			return;
 		}
 
 		// An info lookup alone reads no groups, so it asks for the track's status rather than subscribing.
-		if (!known && (bounded(request.subscription.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
+		if (!known && (bounded(request.subscription?.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
 			await this.#runHistory(broadcast, request, valid);
 			return;
 		}
@@ -932,11 +932,11 @@ export class Subscriber {
 			// The allocator cancels its own wait.
 			requestId = await this.#session.nextRequestId(valid);
 		} catch (err) {
-			request.reject(error(err));
+			hooks.failRequest(request, error(err));
 			return;
 		}
 		if (requestId === undefined) {
-			request.reject(await this.#closedSession());
+			hooks.failRequest(request, await this.#closedSession());
 			return;
 		}
 
@@ -993,7 +993,7 @@ export class Subscriber {
 			// Local abandonment must commit without yielding after the demand check.
 			const e = err === abandoned ? abandoned : await sessionCause(this.#quic, err);
 			if (known) hooks.refuseLive(known.producer, known.edge, e);
-			else request.reject(e);
+			else hooks.failRequest(request, e);
 			console.warn(
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
@@ -1262,7 +1262,7 @@ export class Subscriber {
 		} catch (cause) {
 			const err = await sessionCause(this.#quic, cause);
 			stream?.abort(err);
-			request.reject(err);
+			hooks.failRequest(request, err);
 		} finally {
 			stop.abort();
 			revoked?.();
@@ -1740,7 +1740,7 @@ export class Subscriber {
 
 		this.#aliases.resubscribe({ broadcast, name: request.name });
 		// A live join already placed starts at its group, as a time start would.
-		const held = wireHeld(request.subscription);
+		const held = wireHeld(request.subscription ?? {});
 		const ranges = placedAsTimes(held.ranges, held.placed);
 		const bounds = wireSpan(ranges);
 		const start = wireStart(ranges);
@@ -1751,7 +1751,7 @@ export class Subscriber {
 			// Read now, since a subscriber can join while the stream opened. Updates follow it.
 			subscriberPriority: toWire(request.priority),
 			// Fixed for the subscription's life: no REQUEST_UPDATE parameter carries it.
-			groupOrder: rangesPolicy(request.subscription.ranges ?? []).order,
+			groupOrder: rangesPolicy(request.subscription?.ranges ?? []).order,
 			// A known start is absolute, except group 0, which joins live with no filter. A Next
 			// Object join recovers its head through a fetch stream (see {@link Join}). Fixed for
 			// the subscription's life.
