@@ -47,6 +47,15 @@ static FAIL_OPENS: Mutex<u32> = Mutex::new(0);
 /// Whether the next flush fails, standing in for a codec that loses its tail.
 static LOSE_TAIL: Mutex<bool> = Mutex::new(false);
 
+/// Fail one input wait after draining the preceding picture.
+#[cfg(feature = "openh264")]
+static FAIL_INPUT: Mutex<bool> = Mutex::new(false);
+
+#[cfg(feature = "openh264")]
+pub(crate) fn fail_input() {
+	*FAIL_INPUT.lock().unwrap() = true;
+}
+
 /// How many [`Pipelined`] encoders opened.
 #[cfg(feature = "openh264")]
 static PIPELINED_OPENS: Mutex<u32> = Mutex::new(0);
@@ -67,6 +76,7 @@ pub(crate) fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 	#[cfg(feature = "openh264")]
 	{
 		*PIPELINED_OPENS.lock().unwrap() = 0;
+		*FAIL_INPUT.lock().unwrap() = false;
 	}
 	guard
 }
@@ -263,6 +273,10 @@ impl Pipelined {
 #[cfg(feature = "openh264")]
 impl Backend for Pipelined {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+		if std::mem::take(&mut *FAIL_INPUT.lock().unwrap()) {
+			self.ready.extend(self.held.take());
+			return Err(Error::codec(anyhow::anyhow!("the probe timed out waiting for input")));
+		}
 		self.inner.encode(frame, cut)?;
 		self.hold()
 	}

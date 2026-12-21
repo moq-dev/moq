@@ -775,6 +775,39 @@ async fn a_failed_disable_leaves_the_catalog_and_encoder_agreeing() {
 	);
 }
 
+/// A failed input wait can still deliver the previous frame. It must reach
+/// the subscriber before the caller sees the error and drops the producer.
+#[cfg(feature = "openh264")]
+#[tokio::test(start_paused = true)]
+#[expect(
+	clippy::await_holding_lock,
+	reason = "serialize the process-wide probe on this single-threaded runtime"
+)]
+async fn a_failed_input_wait_publishes_the_previous_frame() {
+	let _probe = probe::exclusive();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let backend = encoder::Backend::Named(probe::PIPELINED.into());
+	let mut options = Options::new(config(backend, Rate::from_mbps(1)));
+	options.track = Some("video".into());
+	let mut producer = Producer::new(&broadcast, catalog, options).await.unwrap();
+	let mut consumer = subscribe(&broadcast).await;
+	let mut micros = 0;
+
+	producer.write(frame(&mut micros)).await.unwrap();
+	let waiter = kio::Waiter::noop();
+	assert!(consumer.poll_recv_group(&waiter).is_pending());
+	probe::fail_input();
+	assert!(producer.write(frame(&mut micros)).await.is_err());
+	let std::task::Poll::Ready(Ok(Some(mut group))) = consumer.poll_recv_group(&waiter) else {
+		panic!("the drained group should already be published");
+	};
+	assert!(matches!(
+		group.poll_next_frame(&waiter),
+		std::task::Poll::Ready(Ok(Some(_)))
+	));
+}
+
 /// A lost tail must reach the subscriber as a dropped track: finishing the track anyway would
 /// report a truncated stream as a complete one, and only the publisher would ever know.
 #[tokio::test(start_paused = true)]

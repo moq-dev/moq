@@ -30,6 +30,7 @@ macro_rules! registry {
 registry! {
 	video::round_trip_through_mediacodec,
 	video::keyframe_carries_parameter_sets,
+	video::burst_preserves_frames_and_cut,
 	video::encodes_again_after_a_flush,
 	video::qp_ceiling_is_requested,
 	video::ruling_out_frame_drops_falls_past_mediacodec,

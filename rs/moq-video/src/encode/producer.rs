@@ -463,8 +463,9 @@ impl Producer {
 		let Encoding::Open(sink) = &mut self.encoding else {
 			return Ok(());
 		};
-		sink.encode(frame).await?;
-		self.publish_ready()
+		// Publish earlier frames drained during a failed input wait before returning the error.
+		let encoded = sink.encode(frame).await;
+		encoded.and(self.publish_ready())
 	}
 
 	/// Cut a new group at the next written frame.
