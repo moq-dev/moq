@@ -1587,10 +1587,6 @@ struct UniServe {
 	state: UniState,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum UniState {
 	/// Reading the stream's type.
 	Start {
@@ -1604,7 +1600,7 @@ enum UniState {
 	SetupTrailing {
 		reader: Reader<crate::transport::boxed::RecvStream, Version>,
 	},
-	Group(GroupRecv),
+	Group(Box<GroupRecv>),
 	Done,
 }
 
@@ -1662,7 +1658,9 @@ impl UniServe {
 						unreachable!()
 					};
 					self.state = match kind {
-						lite::DataType::Group => UniState::Group(GroupRecv::new(self.subscriber.clone(), reader)),
+						lite::DataType::Group => {
+							UniState::Group(Box::new(GroupRecv::new(self.subscriber.clone(), reader)))
+						}
 						lite::DataType::Setup => {
 							let mut reader = reader;
 							reader.set_priority(crate::priority::RECV_CONTROL);

@@ -38,7 +38,7 @@ The largest remaining sites, by profile, in KiB per connection (21 of the 44.8):
 | `moq_relay::connection::supervise` joined with the driver, boxed | 3.1 | 2,640 bytes, just over the 2.5 KiB class: the select's `Lease::outcome` future is 576 bytes of kio waits (`Lease::gateway_ended`, `Refresh::ended`), and `lease.reported()` holds a 224-byte `kio::Pending` from the start |
 | `lite::subscriber::route_stream::Running` (lite-07) | 2.9 | 3,056 bytes: `Routed` 1.4 KiB and `Answer` 1.2 KiB |
 | `Box<lite::session::Driver>` | 2.9 | 2,728 bytes, over the 2.5 KiB class: six `kio::Tasks` at 152 bytes inline each, `SendGoaway` 552 |
-| `lite::subscriber::SubscriberDriver` uni slab | 2.5 | two 1,088-byte `UniServe` slots kept after their streams; `UniState::Group` sizes every slot |
+| `lite::subscriber::SubscriberDriver` uni slab | 2.5 | addressed in this pass by boxing `UniState::Group`, so idle SETUP and route slots no longer reserve `GroupRecv` |
 | `lite::publisher` control slab | 2.0 | one 1,736-byte `Control` occupant |
 | `moq_tokio::quic::web::session::Web` | 1.7 | 1,688 bytes: `SessionAccept` 0.6 KiB, `Settings` 0.5 KiB |
 | `transport::boxed` stream boxes | 2.5 | one per open stream |
@@ -53,8 +53,10 @@ teardown order, and measure idle savings and active-stream churn before
 changing `kio::Tasks` storage generally.
 
 The first cut landed in `lite::subscriber::SubscriberDriver` with a
-`DiscoveryTasks` enum. The required 2,000-connection idle heap profile remains for
-the next pass.
+`DiscoveryTasks` enum. This pass boxes `UniState::Group`, so idle SETUP and route
+streams no longer reserve the full `GroupRecv` state in every `UniServe` slot. The
+remaining work is the required 2,000-connection idle heap profile and any further
+reductions it identifies in the table above.
 
 Method notes: an `async fn` stores each argument twice (as a capture and a
 local), and an `async` block that awaits a captured future stores it twice too,
