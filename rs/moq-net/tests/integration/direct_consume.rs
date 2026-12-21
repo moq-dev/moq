@@ -404,3 +404,301 @@ async fn unlisted_selection_lasts_for_one_sessions_active_reads() {
 		assert_eq!(next(&mut independent).await, b"still live", "{version}");
 	}
 }
+
+#[kio::test]
+async fn selected_sessions_share_and_resume() {
+	use std::sync::{Arc, Mutex};
+	enum Switch {
+		Live,
+		Closed,
+		StaleDirectory,
+	}
+	for version in ["moq-lite-07", "moq-lite-06", "moq-transport-22"] {
+		for switch in [Switch::Live, Switch::Closed, Switch::StaleDirectory] {
+			let id = moq_net::Identity::random();
+			let mut replicas = Vec::new();
+			for _ in 0..2 {
+				let publisher = spawn_origin();
+				let route = publisher
+					.route("cam", origin::RouteOptions::hidden().with_identity(id.clone(), 0))
+					.unwrap();
+				let live = route.broadcast().create_track("live", timed()).unwrap();
+				route.announce().unwrap();
+				let mut opts = MockConnectOptions::new(version.parse().unwrap());
+				opts.server_publish = Some(publisher.consume());
+				opts.client_subscribe = None;
+				opts.client_discovers_all = false;
+				let pair = connect_mock(opts).await;
+				replicas.push((publisher, route, live, pair));
+			}
+			let next = Arc::new(Mutex::new(replicas[0].3.client.clone()));
+			let choice = next.clone();
+			let calls = kio::Queue::new();
+			let lookups = calls.clone();
+			let expected = id.clone();
+			let mut config = origin::Config::default();
+			config.proxy = true;
+			config.resolver = Some(origin::Resolver::new(move |request| {
+				if !request.local() {
+					assert!(request.exclude().is_none());
+					lookups.try_push(request.identity().cloned()).unwrap();
+				}
+				assert_eq!(request.path().as_str(), "cam");
+				request.forward(&choice.lock().unwrap(), moq_net::Path::from_static("cam"), id.clone());
+			}));
+			let (relay, driver) = origin::Producer::new(config);
+			support::harness::spawn(driver);
+			let reader = relay.consume();
+			assert!(reader.clone().local().request("cam", None).await.is_err());
+			let mut viewers = Vec::new();
+			for _ in 0..2 {
+				let mut opts = MockConnectOptions::new(version.parse().unwrap());
+				opts.server_publish = Some(reader.clone());
+				viewers.push(connect_mock(opts).await);
+			}
+			let a = viewers[0].client.consume_broadcast("cam").unwrap();
+			let b = viewers[1].client.consume_broadcast("cam").unwrap();
+			let mut first = a
+				.track("live")
+				.unwrap()
+				.subscribe(track::Subscription::default())
+				.await
+				.unwrap();
+			let mut second = b
+				.track("live")
+				.unwrap()
+				.subscribe(track::Subscription::default())
+				.await
+				.unwrap();
+			support::harness::subscribed(&replicas[0].2).await;
+			for (_, _, live, _) in &replicas {
+				live.append_next(b"before".to_vec()).unwrap().finish().unwrap();
+			}
+			assert_eq!(read_newest(&mut first).await, b"before");
+			assert_eq!(read_newest(&mut second).await, b"before");
+			assert_eq!(calls.try_pop().unwrap(), Some(None));
+			assert_eq!(calls.try_pop().unwrap(), None);
+			let disconnect = || {
+				replicas[0]
+					.3
+					.client
+					.abort(Error::Session(moq_net::SessionError::Cancel))
+			};
+			if matches!(switch, Switch::StaleDirectory) {
+				let held = reader.request("cam", None).await.unwrap();
+				// The front can see the close before the directory removes the session.
+				disconnect();
+				assert_eq!(calls.pop().await.unwrap().as_ref(), Some(&expected));
+				assert_eq!(calls.try_pop().unwrap(), None);
+				assert!(!held.is_closed());
+			}
+			*next.lock().unwrap() = replicas[1].3.client.clone();
+			match switch {
+				Switch::Closed => disconnect(),
+				Switch::Live | Switch::StaleDirectory => relay.reroute("cam").unwrap(),
+			}
+			support::harness::subscribed(&replicas[1].2).await;
+			replicas[1].2.append_next(b"after".to_vec()).unwrap().finish().unwrap();
+			assert_eq!(read_newest(&mut first).await, b"after");
+			assert_eq!(read_newest(&mut second).await, b"after");
+			assert_eq!(calls.try_pop().unwrap(), Some(Some(expected)));
+			assert_eq!(calls.try_pop().unwrap(), None);
+		}
+	}
+}
+
+#[kio::test]
+async fn resolver_misses_are_private_and_pinned() {
+	let source = broadcast::Info::new().produce();
+	let id = moq_net::Identity::random();
+	let local = source.consume();
+	let selection = id.clone();
+	let mut config = origin::Config::default();
+	config.standby = true;
+	let calls = std::sync::atomic::AtomicUsize::new(0);
+	config.resolver = Some(origin::Resolver::new(move |request| {
+		if request.identity().is_none_or(|pin| *pin == selection) && request.path().as_str() == "cam" {
+			assert_eq!(calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed), 0);
+		}
+		if request.path().as_str() == "cam" {
+			request.serve_local(&local, selection.clone());
+		} else {
+			request.reject(Error::Stream(StreamError::NotFound));
+		}
+	}));
+	let (relay, driver) = origin::Producer::new(config);
+	support::harness::spawn(driver);
+	let consumer = relay.consume().local();
+	let mut announcements = consumer.clone().with_hidden(true).announced();
+	let mut following = consumer.follow("cam", None).unwrap();
+	let held = following.available().await.unwrap().unwrap();
+	assert_eq!(held.info().identity.as_ref(), Some(&id));
+	assert!(consumer.request("cam", moq_net::Identity::random()).await.is_err());
+	assert!(matches!(
+		consumer.request("absent", None).await,
+		Err(Error::Stream(StreamError::NotFound))
+	));
+	assert!(announcements.try_next().is_none());
+	let explicit = relay.route("cam", origin::RouteOptions::default()).unwrap();
+	let routed = consumer.request("cam", None).await.unwrap();
+	assert_eq!(routed.info().identity, Some(explicit.identity()));
+	assert_ne!(routed.info().identity, held.info().identity);
+}
+
+#[kio::test]
+async fn resolver_serves_unannounced_wire_requests() {
+	use moq_net::{Timestamp, datagram};
+	for version in ["moq-lite-07", "moq-lite-06", "moq-transport-22"] {
+		let upstream = spawn_origin();
+		let route = upstream.route("cam", origin::RouteOptions::default()).unwrap();
+		let live = route.broadcast();
+		let history = live.create_track("history", timed()).unwrap();
+		history.append_next(b"frame".to_vec()).unwrap().finish().unwrap();
+		let _finished = history.finish().unwrap();
+		let mut packets = live.create_datagrams("events", datagram::Info::default()).unwrap();
+		let mut opts = MockConnectOptions::new(version.parse().unwrap());
+		opts.server_publish = Some(upstream.consume());
+		opts.client_subscribe = None;
+		opts.client_discovers_all = false;
+		let pair = connect_mock(opts).await;
+		let selected = pair.client.clone();
+		let id = route.identity();
+		let mut config = origin::Config::default();
+		config.proxy = true;
+		config.resolver = Some(origin::Resolver::new(move |request| {
+			assert!(request.exclude().is_none());
+			request.forward(&selected, moq_net::Path::from_static("cam"), id.clone());
+		}));
+		let (relay, driver) = origin::Producer::new(config);
+		support::harness::spawn(driver);
+		let mut opts = MockConnectOptions::new(version.parse().unwrap());
+		opts.server_publish = Some(relay.consume());
+		let viewer = connect_mock(opts).await;
+		let remote = viewer.client.consume_broadcast("cam").unwrap();
+		let mut group = remote.track("history").unwrap().fetch_group(0, None).await.unwrap();
+		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"frame");
+		if version != "moq-lite-07" {
+			// Only lite-07 supports inventory and datagram tracks.
+			continue;
+		}
+		let mut listing = remote.tracks().unwrap();
+		let mut found = false;
+		while let Some(event) = listing.next().await.unwrap() {
+			match event {
+				broadcast::TracksEvent::Added { name, .. } if name.as_ref() == "history" => found = true,
+				broadcast::TracksEvent::Synced => break,
+				_ => {}
+			}
+		}
+		assert!(found);
+
+		let mut events = remote.datagrams("events").unwrap();
+		events.info().await.unwrap();
+		packets
+			.write(datagram::Datagram::new(Timestamp::unscaled(0), &b"packet"[..]))
+			.unwrap();
+		assert_eq!(&events.recv().await.unwrap().unwrap().payload[..], b"packet");
+	}
+}
+
+#[kio::test]
+async fn resolver_cannot_forward_to_ingress() {
+	use std::sync::{Arc, OnceLock};
+	for version in ["moq-lite-07", "moq-lite-06", "moq-transport-22"] {
+		for link in [origin::Link::Local, origin::Link::Peer, origin::Link::Upstream] {
+			let publisher = spawn_origin();
+			let id = moq_net::Identity::random();
+			let route = publisher
+				.route("echo", origin::RouteOptions::default().with_identity(id.clone(), 0))
+				.unwrap();
+			let _track = route.broadcast().create_track("live", timed()).unwrap();
+			let ingress = Arc::new(OnceLock::<moq_net::Session>::new());
+			let selected = ingress.clone();
+			let mut config = origin::Config::default();
+			config.resolver = Some(origin::Resolver::new(move |request| {
+				assert_eq!(request.upstream(), link == origin::Link::Upstream);
+				assert_eq!(request.exclude().is_some(), link != origin::Link::Local);
+				request.forward(selected.get().unwrap(), moq_net::Path::from_static("echo"), id.clone());
+			}));
+			let (relay, driver) = origin::Producer::new(config);
+			support::harness::spawn(driver);
+
+			let mut opts = MockConnectOptions::new(version.parse().unwrap());
+			opts.server_publish = Some(relay.clone().with_link(link).consume());
+			opts.client_publish = Some(publisher.consume());
+			let pair = connect_mock(opts).await;
+			// A second connection from the same declared peer must also be excluded.
+			let other = if link == origin::Link::Peer && version != "moq-lite-07" {
+				let mut opts = MockConnectOptions::new(version.parse().unwrap());
+				opts.client_publish = Some(publisher.consume());
+				Some(connect_mock(opts).await)
+			} else {
+				None
+			};
+			ingress.set(other.as_ref().unwrap_or(&pair).server.clone()).unwrap();
+			let remote = pair.client.consume_broadcast("cam").unwrap();
+			assert!(
+				remote
+					.track("live")
+					.unwrap()
+					.subscribe(track::Subscription::default())
+					.await
+					.is_err()
+			);
+			pair.client.abort(Error::Session(moq_net::SessionError::Cancel));
+		}
+	}
+}
+
+#[test]
+fn resolver_waits_for_a_real_change() {
+	use std::sync::{Arc, Mutex};
+	let pending = Arc::new(Mutex::new(Vec::new()));
+	let queue = pending.clone();
+	let mut config = origin::Config::default();
+	config.standby = true;
+	config.resolver = Some(origin::Resolver::new(move |request| {
+		queue.lock().unwrap().push(request)
+	}));
+	let (relay, mut driver) = origin::Producer::new(config);
+	let waiter = kio::Waiter::noop();
+	let mut drive = || driver.poll(moq_net::clock::Instant::ZERO, &waiter).unwrap();
+	let mut lookup = relay.consume().local().request("site/cam", None).into_inner();
+	drive();
+	let id = moq_net::Identity::random();
+	let source = broadcast::Info::new().produce();
+	pending.lock().unwrap().pop().unwrap().serve_local(&source, id.clone());
+	drive();
+	let std::task::Poll::Ready(Ok(held)) = lookup.poll_ok(&waiter) else {
+		panic!("expected the local source")
+	};
+	let peer = relay.clone().with_link(origin::Link::Peer);
+	let ancestor = peer.route("site", origin::RouteOptions::default()).unwrap();
+	drive();
+	let hidden = peer.route("site/cam", origin::RouteOptions::default()).unwrap();
+	drive();
+	assert!(!held.is_closed());
+	assert!(pending.lock().unwrap().is_empty());
+	drop((ancestor, hidden));
+	relay.reroute("site/cam").unwrap();
+	drive();
+	let replacement = pending.lock().unwrap().pop().unwrap();
+	source.close();
+	drive();
+	assert!(replacement.poll_unwanted(&waiter).is_pending());
+	assert!(pending.lock().unwrap().is_empty());
+	let next = broadcast::Info::new().produce();
+	replacement.serve_local(&next, id.clone());
+	drive();
+	let explicit = relay
+		.route("site/cam", origin::RouteOptions::default().with_identity(id.clone(), 0))
+		.unwrap();
+	drive();
+	explicit.withdraw();
+	drive();
+	let resumed = pending.lock().unwrap().pop().unwrap();
+	assert_eq!(resumed.identity(), Some(&id));
+	resumed.serve_local(&next, id);
+	drive();
+	assert!(!held.is_closed());
+}

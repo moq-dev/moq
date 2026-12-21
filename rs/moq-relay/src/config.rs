@@ -148,6 +148,11 @@ pub struct Config {
 	#[serde(skip)]
 	pub cluster_shutdown: Option<crate::shutdown::Observer>,
 
+	/// Select upstream or local sources on misses without changing mesh forwarding.
+	#[usage(skip)]
+	#[serde(skip)]
+	pub resolver: Option<moq_net::origin::Resolver>,
+
 	/// If provided, load the configuration from this file.
 	#[serde(default)]
 	#[usage(value_hint = usage_rs::ValueHint::FilePath, extensions("toml"))]
@@ -415,6 +420,7 @@ impl Config {
 
 /// The settings only an embedder can set, which no file or flag spells.
 struct Programmatic {
+	routing: Option<moq_net::origin::Resolver>,
 	cluster_shutdown: Option<crate::shutdown::Observer>,
 	stats_registry: moq_net::stats::Config,
 	listen_provider: Option<moq_tokio::crypto::Provider>,
@@ -444,6 +450,7 @@ impl Programmatic {
 	fn of(config: &Config) -> Self {
 		let tls = &config.listen.tls;
 		Self {
+			routing: config.resolver.clone(),
 			cluster_shutdown: config.cluster_shutdown.clone(),
 			stats_registry: config.stats.registry.clone(),
 			listen_provider: config.listen.tls.provider.clone(),
@@ -473,6 +480,7 @@ impl Programmatic {
 	}
 
 	fn restore(self, config: &mut Config) {
+		config.resolver = self.routing;
 		config.cluster_shutdown = self.cluster_shutdown;
 		config.stats.registry = self.stats_registry;
 		config.listen.tls.provider = self.listen_provider;

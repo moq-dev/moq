@@ -84,11 +84,11 @@ pub mod origin {
 	pub(crate) use super::origin_impl::{Admission, Lookup};
 	pub(crate) use super::origin_impl::{Binding, Bindings};
 	pub use super::origin_impl::{
-		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Priority, Producer, Request, Requester,
-		Requesting, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
+		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Missing, Priority, Producer, Request,
+		Requester, Requesting, Resolver, Route, RouteInfo, RouteOptions, Unlisted, UnlistedClaim,
 	};
 	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, validate_direct_path};
+	pub(crate) use super::origin_impl::{DirectParams, Lane, NodeFilter, OriginId, validate_direct_path};
 	#[cfg(feature = "_relay")]
 	pub use super::origin_impl::{Inspection, Provenance};
 

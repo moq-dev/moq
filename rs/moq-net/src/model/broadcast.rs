@@ -748,13 +748,22 @@ impl Producer {
 	}
 }
 
+/// The reason carried by the liveness token when it closes. A resolver follower
+/// needs another lookup only when the source ended, not when it let go itself.
+#[derive(Default)]
+enum CloseReason {
+	#[default]
+	Offline,
+	Retired,
+}
+
 /// Ends the broadcast on [`Producer::close`] or when the last [`Producer`] or
 /// [`Requests`] drops, closing the liveness channel every [`Consumer`] watches.
 ///
 /// A refcount rather than a "am I the last one?" check inside `Drop`: that answer is
 /// a snapshot, and acting on it is exactly what invalidates it.
 struct Alive {
-	token: kio::Producer<()>,
+	token: kio::Producer<CloseReason>,
 	state: SharedBroadcast,
 	// Run once the broadcast ends: on close or the last producer-side handle dropping.
 	// The route owning the broadcast retracts through it. `None` for a standalone broadcast.
@@ -799,7 +808,7 @@ impl Alive {
 
 	/// See [`Producer::close_unheld`].
 	fn close_unheld(&self) -> bool {
-		let (token, listings) = {
+		let (mut token, listings) = {
 			let mut state = self.state.lock();
 			if state.closing {
 				return true;
@@ -822,6 +831,7 @@ impl Alive {
 			(token, listings)
 		};
 		drop(listings);
+		*token = CloseReason::Retired;
 		token.close();
 		self.retract();
 		true
@@ -1328,7 +1338,7 @@ pub struct Consumer {
 	info: Arc<Info>,
 	epoch: Option<u64>,
 	// Broadcast liveness (read-only): watched for close.
-	alive: kio::Consumer<()>,
+	alive: kio::Consumer<CloseReason>,
 	// Track registry plus request queue; a track handle's requests read the registry and enqueue.
 	state: SharedBroadcast,
 	// Egress stats scope, set by a tagged `origin::Consumer` at the broadcast
@@ -1688,11 +1698,16 @@ impl Consumer {
 #[derive(Clone)]
 pub(crate) struct WeakConsumer {
 	info: Arc<Info>,
-	alive: kio::ConsumerPassive<()>,
+	alive: kio::ConsumerPassive<CloseReason>,
 	state: SharedBroadcast,
 }
 
 impl WeakConsumer {
+	/// Whether the front closed solely because no reader held it.
+	pub(super) fn retired(&self) -> bool {
+		matches!(*self.alive.read(), CloseReason::Retired)
+	}
+
 	/// Wait for the broadcast to close without signalling fresh demand.
 	pub(super) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<&Info> {
 		self.alive.poll_closed(waiter).map(|()| self.info.as_ref())
@@ -1729,7 +1744,7 @@ impl super::WeakEntry for WeakConsumer {
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	alive: kio::ConsumerPassive<()>,
+	alive: kio::ConsumerPassive<CloseReason>,
 	state: SharedBroadcast,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: u64,
@@ -1748,7 +1763,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(alive: kio::ConsumerPassive<()>, state: SharedBroadcast) -> Self {
+	fn new(alive: kio::ConsumerPassive<CloseReason>, state: SharedBroadcast) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state

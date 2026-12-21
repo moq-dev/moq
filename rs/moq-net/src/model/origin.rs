@@ -1,3 +1,8 @@
+#[path = "origin/resolver.rs"]
+mod resolver;
+use resolver::{Answer, Fallback};
+pub use resolver::{Missing, Resolver};
+
 use crate::path::Rejoin as _;
 use crate::{broadcast, cache, stats, track};
 use kio::Task;
@@ -97,6 +102,8 @@ impl Hop {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
+	/// Resolve paths without a table route. No answers are announced or forwarded as claims.
+	pub resolver: Option<Resolver>,
 	/// The origin's Node ID: its identity on every wire, appended to broadcast hop chains
 	/// for loop detection and declared as the Relay ID on moq-lite-07, which also names it
 	/// in the hops of each route it forwards there. `None` mints a random one as each
@@ -266,6 +273,7 @@ impl Default for Config {
 	fn default() -> Self {
 		let pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 		Self {
+			resolver: None,
 			node: None,
 			max_hops: MAX_HOP_LIMIT,
 			pool,
@@ -2222,6 +2230,8 @@ type FrontKey = (Path, Horizon, Option<Identity>);
 /// Which routes a reader sees: the split-horizon exclusion and the local-only view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Horizon {
+	ingress: Option<crate::NodeId>,
+	pin: Option<crate::route::NodeName>,
 	/// Routes whose hop chain or announcing session (`via`) is this peer are
 	/// hidden. `Some(UNKNOWN)` marks an anonymous peer: no hop is excluded, but
 	/// local-only broadcasts are not advertised. `None` is a local reader.
@@ -3239,7 +3249,9 @@ impl Producer {
 		let (tasks, set) = TaskSet::new();
 		let scope = OriginScope::default();
 		let timers = Deadlines::new(Instant::ZERO);
-		let shared = kio::Shared::new(SendCell::new(OriginState::new(config.update_hold, config.standby)));
+		let mut state = OriginState::new(config.update_hold, config.standby);
+		state.resolver = config.resolver;
+		let shared = kio::Shared::new(SendCell::new(state));
 		let pool = config.pool.clone();
 		let producer = Self {
 			node: config.node.unwrap_or_else(|| crate::NodeId::random().into()),
@@ -3362,6 +3374,7 @@ impl Producer {
 	pub fn config(&self) -> Config {
 		let shared = self.shared.lock();
 		Config {
+			resolver: shared.resolver.clone(),
 			node: None,
 			max_hops: self.max_hops,
 			pool: self.pool.clone(),
@@ -5480,7 +5493,7 @@ impl DriverState {
 		// was cancelled above and will never resolve them.
 		for producer in fronts {
 			if let Ok(mut request) = producer.write()
-				&& matches!(*request, PendingFront::Selected(_))
+				&& matches!(*request, PendingFront::Resolving | PendingFront::Selected(_))
 			{
 				*request = PendingFront::Failed {
 					error: Error::Closed,
@@ -5526,6 +5539,7 @@ impl Drop for DriverState {
 
 /// Everything [`FrontServeRun`] owns, queued by [`Consumer::request`].
 struct FrontTask {
+	fallback: bool,
 	/// The route table the front selects from.
 	shared: kio::Shared<SendCell<OriginState>>,
 	/// The broadcast the front serves.
@@ -6624,6 +6638,7 @@ fn pick<'a>(
 
 /// What [`FrontServe::poll_step`] returns: one thing that happened.
 enum FrontStep {
+	Answer(Answer),
 	/// Boxed, as it dwarfs every other step.
 	Assigned(Box<(track::RouteRequest, super::resume::Producer)>),
 	Resolved(Result<broadcast::Consumer, Error>),
@@ -6766,6 +6781,8 @@ struct FrontUpstream {
 /// Declared in drop order: the state the front builds goes before the task's handles it
 /// is built from, the newest first.
 struct FrontServe {
+	reroute: u64,
+	fallback: Fallback,
 	/// The current wait's waiter. Each wait gets a fresh one: a reused waiter keeps the
 	/// registrations an earlier wait left, which wake the front spuriously.
 	park: kio::Park,
@@ -6824,6 +6841,7 @@ fn source_track(source: &broadcast::Consumer, key: &track::Key) -> Result<track:
 impl FrontServe {
 	fn new(task: FrontTask, tasks: TasksWeak) -> Self {
 		let FrontTask {
+			fallback,
 			shared,
 			broadcast,
 			path,
@@ -6841,6 +6859,8 @@ impl FrontServe {
 		let standby = shared.read().standby;
 		broadcast.serve_datagrams_from(None);
 		let mut serve = Self {
+			reroute: 0,
+			fallback: if fallback { Fallback::Idle } else { Fallback::TableOnly },
 			park: kio::Park::default(),
 			discovered: None,
 			events: VecDeque::new(),
@@ -6911,9 +6931,14 @@ impl FrontServe {
 		// refusal reaches it. A reader no route ever brings the winner to, such as an upstream
 		// when the winner came from another, still gets the claim's refusal: nothing else of the
 		// claim's identity will answer, so it ends rather than parks.
+		let horizon = if matches!(self.fallback, Fallback::TableOnly) {
+			Horizon::default()
+		} else {
+			self.horizon
+		};
 		let superseded = (self.resolved.as_ref().or(self.pin.as_ref())).is_some_and(|identity| {
 			table
-				.best_route(&self.path, Horizon::default(), &HashSet::new(), |_| true)
+				.best_route(&self.path, horizon, &HashSet::new(), |_| true)
 				.is_some_and(|winner| winner.identity != *identity)
 		});
 		// Only a received route carries a hop chain or a claiming node: a local one needs
@@ -6935,7 +6960,45 @@ impl FrontServe {
 				self.alternates.1 = Some(alternates);
 			}
 		}
-		let best = best.map(candidate);
+		let mut best = best.map(candidate);
+		// A new answer must have a fresh route key, even when replacing a closed
+		// session on the same path. No fallback ever enters the advertised table.
+		let mut previous = None;
+		let reroute = self.watch.signal.read().reroute;
+		if !matches!(self.fallback, Fallback::TableOnly) {
+			if best.is_none()
+				&& !superseded
+				&& table
+					.best_route(&self.path, self.horizon, &HashSet::new(), |_| true)
+					.is_none()
+			{
+				// A table wake or standby scan is not a directory change. In particular
+				// keep a pending replacement when the old source closes.
+				let route = match &self.fallback {
+					Fallback::Pending { route, .. } | Fallback::Waiting(route) if reroute == self.reroute => *route,
+					Fallback::Selected(route)
+						if reroute == self.reroute && self.front.serving_route() == Some(*route) =>
+					{
+						*route
+					}
+					_ => {
+						let route = table.next_route;
+						table.next_route += 1;
+						previous = Some(std::mem::replace(&mut self.fallback, Fallback::Selected(route)));
+						route
+					}
+				};
+				best = Some(Candidate {
+					route,
+					local: self.horizon.local,
+					carried: true,
+					claim: false,
+				});
+			} else {
+				previous = Some(std::mem::replace(&mut self.fallback, Fallback::Idle));
+			}
+			self.reroute = reroute;
+		}
 		// No candidate irreversibly ends this front, unless it waits on a claim. Leave the
 		// cache under the same lock a lookup takes, before a route can return and a newcomer
 		// join the broadcast the end actions are about to close. Existing requesters keep
@@ -6953,6 +7016,7 @@ impl FrontServe {
 			.and_then(|id| self.sources.get(&id))
 			.is_some_and(|source| source.is_closing());
 		drop(table);
+		drop(previous);
 		if received && self.discovered.is_none() {
 			let mut table = self.shared.lock();
 			self.discovered = Some(Interest::new(&mut table, &self.shared, self.path.clone()));
@@ -7099,6 +7163,19 @@ impl FrontServe {
 
 	/// Wait for the next thing to happen, the one place the front parks.
 	fn poll_step(&mut self, waiter: &kio::Waiter) -> Poll<FrontStep> {
+		if let Fallback::Pending { answer, .. } = &self.fallback {
+			if self.watch.poll_changed(waiter, self.seen).is_ready() {
+				return Poll::Ready(FrontStep::Table);
+			}
+			if let Poll::Ready(answer) = answer.poll(waiter, |state| match &**state {
+				Some(result) => Poll::Ready(result.clone()),
+				None => Poll::Pending,
+			}) {
+				return Poll::Ready(FrontStep::Answer(
+					answer.unwrap_or(Answer::Rejected(Error::Stream(crate::StreamError::Unroutable))),
+				));
+			}
+		}
 		if let Poll::Ready(Ok(request)) = self.dynamic.poll_routed(waiter) {
 			return Poll::Ready(FrontStep::Assigned(Box::new(request)));
 		}
@@ -7367,10 +7444,11 @@ impl kio::Task for FrontServe {
 						.serve_datagrams_from(serving.and_then(|id| self.sources.get(&id)).cloned());
 					if self.resolved.is_some()
 						&& let Ok(mut pending) = self.request.write()
-						&& let PendingFront::Serving(last) | PendingFront::Detached(last) = &*pending
+						&& let PendingFront::Serving(last) | PendingFront::Fallback(last) | PendingFront::Detached(last) =
+							&*pending
 					{
 						*pending = match serving.and_then(|id| self.identities.get(&id)) {
-							Some((_, epoch)) => PendingFront::Serving(Incarnation(last.0.clone(), *epoch)),
+							Some((_, epoch)) => self.fallback.serving(Incarnation(last.0.clone(), *epoch)),
 							None => PendingFront::Detached(last.clone()),
 						};
 					}
@@ -7400,6 +7478,11 @@ impl kio::Task for FrontServe {
 							self.events.push_back(event);
 						}
 						Action::Request { route } => {
+							self.upstream = None;
+							if matches!(self.fallback, Fallback::Selected(id) if id == route) {
+								self.resolve_missing(route);
+								continue;
+							}
 							let event = match self.ask(route) {
 								Ask::Source(source, identity) => Event::Resolved {
 									route,
@@ -7490,9 +7573,9 @@ impl kio::Task for FrontServe {
 							};
 							self.resolved = Some(identity.clone());
 							if let Ok(mut pending) = self.request.write()
-								&& matches!(*pending, PendingFront::Selected(_))
+								&& matches!(*pending, PendingFront::Resolving | PendingFront::Selected(_))
 							{
-								*pending = PendingFront::Serving(Incarnation(identity, epoch));
+								*pending = self.fallback.serving(Incarnation(identity, epoch));
 							}
 							// The identity names the routes standbys watch, which a selection
 							// before it could not: read them now, not on the table's next change.
@@ -7660,7 +7743,7 @@ impl kio::Task for FrontServe {
 									front.request.is_clone(&self.request)
 								});
 							if let Ok(mut pending) = self.request.write()
-								&& matches!(*pending, PendingFront::Selected(_))
+								&& matches!(*pending, PendingFront::Resolving | PendingFront::Selected(_))
 							{
 								*pending = PendingFront::Failed {
 									error: err.clone(),
@@ -7782,6 +7865,30 @@ impl kio::Task for FrontServe {
 						track: name,
 						now: self.timers.now(),
 					}
+				}
+				FrontStep::Answer(answer) => {
+					let Fallback::Pending { route, .. } = std::mem::replace(&mut self.fallback, Fallback::Idle) else {
+						unreachable!("only pending resolvers answer")
+					};
+					self.fallback = Fallback::Selected(route);
+					let result = match answer {
+						Answer::Source(source, identity) if !source.is_closed() => {
+							Ok(self.register(source, (identity, 0)))
+						}
+						Answer::Rejected(err) => Err(err),
+						// A replacement can disconnect before the directory catches up,
+						// including between the callback and this poll. Only existing
+						// readers have a stream to resume on the next directory change.
+						_ if self.resolved.is_some() => {
+							self.fallback = Fallback::Waiting(route);
+							continue;
+						}
+						Answer::Source(..) => Err(Error::Stream(crate::StreamError::Unroutable)),
+						#[cfg(feature = "async")]
+						Answer::Disconnected(err) => Err(err),
+					}
+					.map_err(|err| Refusal { err, standing: true });
+					Event::Resolved { route, result }
 				}
 				FrontStep::Resolved(result) => {
 					let Some(FrontUpstream {
@@ -8719,6 +8826,7 @@ fn wins<'a>(
 /// path (a broadcast published here is one) and by the origin's teardown.
 #[derive(Default)]
 struct Watched {
+	reroute: u64,
 	generation: u64,
 }
 
@@ -8824,7 +8932,7 @@ impl Drop for Selection {
 /// only the fronts and requesters it can affect rather than every one of them.
 /// Dropping it unregisters, which takes the table lock: never drop one while
 /// holding it.
-struct Watch {
+pub(super) struct Watch {
 	shared: kio::Shared<SendCell<OriginState>>,
 	path: Path,
 	id: u64,
@@ -8832,15 +8940,27 @@ struct Watch {
 }
 
 impl Watch {
+	pub(super) fn poll_reroute(&self, waiter: &kio::Waiter, seen: &mut u64) -> Poll<()> {
+		self.signal
+			.poll(waiter, |state| {
+				if state.reroute == *seen {
+					return Poll::Pending;
+				}
+				*seen = state.reroute;
+				Poll::Ready(())
+			})
+			.map(|_| ())
+	}
+
 	/// The generation to wait past with [`Self::poll_changed`]. Read under the
 	/// table lock, alongside the decision it guards, so a poke between the two
 	/// cannot be missed: a poke takes that same lock first.
-	fn seen(&self) -> u64 {
+	pub(super) fn seen(&self) -> u64 {
 		self.signal.read().generation
 	}
 
 	/// Ready once the routes covering the path moved past `seen`.
-	fn poll_changed(&self, waiter: &kio::Waiter, seen: u64) -> Poll<()> {
+	pub(super) fn poll_changed(&self, waiter: &kio::Waiter, seen: u64) -> Poll<()> {
 		self.signal
 			.poll(waiter, |watched| match watched.generation != seen {
 				true => Poll::Ready(()),
@@ -9913,6 +10033,10 @@ enum Changed<'a> {
 	Removed(&'a RouteEntry),
 }
 
+#[cfg(feature = "async")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OriginId(u64);
+
 /// The origin's shared state: the route table, the announce cursors observing
 /// it, and the remotely-served fronts.
 ///
@@ -9920,6 +10044,9 @@ enum Changed<'a> {
 /// under one lock. Broadcasts published here are route table entries like the
 /// routes announced from elsewhere; this holds everything that serves a path.
 struct OriginState {
+	#[cfg(feature = "async")]
+	id: OriginId,
+	resolver: Option<Resolver>,
 	// See [`Config::update_hold`]. No `Default`: every origin takes it from its
 	// config, so no path silently disables the hold.
 	update_hold: Duration,
@@ -9973,8 +10100,13 @@ struct OriginState {
 
 impl OriginState {
 	fn new(update_hold: Duration, standby: bool) -> Self {
+		#[cfg(feature = "async")]
+		static NEXT: AtomicU64 = AtomicU64::new(0);
 		Self {
+			#[cfg(feature = "async")]
+			id: OriginId(NEXT.fetch_add(1, Ordering::Relaxed)),
 			standby,
+			resolver: None,
 			update_hold,
 			routes: RouteTable::default(),
 			#[cfg(feature = "_relay")]
@@ -10506,9 +10638,12 @@ struct PendingBroadcast {
 /// selected does. Each requester holds the front's broadcast from the moment it joins, so
 /// this carries no handle that would keep the front held.
 enum PendingFront {
+	Resolving,
 	/// Selected under the table lock so a requester never joins a beaten route.
 	Selected(Incarnation),
 	Serving(Incarnation),
+	/// Serving a resolver answer, joinable only while the table still misses.
+	Fallback(Incarnation),
 	/// Existing requesters still get the last answer, but nobody can join between sources.
 	Detached(Incarnation),
 	Failed {
@@ -10967,8 +11102,9 @@ impl Lookup {
 			RequestState::Refused => Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable))),
 			RequestState::Pending { front, broadcast } => Poll::Ready(
 				match ready!(front.poll(waiter, |state| match &**state {
-					PendingFront::Selected(_) => Poll::Pending,
-					PendingFront::Serving(token) | PendingFront::Detached(token) => Poll::Ready(Ok(token.clone())),
+					PendingFront::Resolving | PendingFront::Selected(_) => Poll::Pending,
+					PendingFront::Serving(token) | PendingFront::Fallback(token) | PendingFront::Detached(token) =>
+						Poll::Ready(Ok(token.clone())),
 					PendingFront::Failed { error, .. } => Poll::Ready(Err(error.clone())),
 				})) {
 					// Another identity than the one named: never hand it out.
@@ -11041,7 +11177,7 @@ impl Requesting {
 				}
 				// The winner says nothing of a pinned identity, which follows its own routes: a pinned
 				// request concludes only from a lookup the routes have not moved since.
-				let absent = self.identity.is_none() && !self.routed;
+				let absent = self.identity.is_none() && !self.routed && !self.consumer.has_resolver();
 				if self.request.is_none()
 					&& synced && (absent || self.watch.as_ref().is_some_and(|(watch, seen)| watch.seen() == *seen))
 				{
@@ -11458,6 +11594,40 @@ impl Admission {
 }
 
 impl Consumer {
+	pub(super) fn resolver_watch(&self, path: &Path) -> Option<(Watch, u64)> {
+		let mut table = self.shared.lock();
+		table.resolver.as_ref()?;
+		let watch = table.watch(&self.shared, &self.resolve(path)?);
+		let seen = watch.signal.read().reroute;
+		Some((watch, seen))
+	}
+
+	fn has_resolver(&self) -> bool {
+		self.shared.read().resolver.is_some()
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn local_publish(&self) -> Option<OriginId> {
+		(self.link == Link::Local).then(|| self.shared.read().id)
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn ingress(mut self, peer: crate::NodeId) -> Self {
+		if self.has_resolver() {
+			self.horizon.ingress = Some(peer);
+		}
+		self
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn pin_node(mut self, node: crate::route::NodeName) -> Option<Self> {
+		if !self.has_resolver() {
+			return None;
+		}
+		self.horizon.pin = Some(node);
+		Some(self.with_node(NodeFilter::Route { node }))
+	}
+
 	/// Handle session requests on a table miss without creating any advertisement.
 	/// The consumer's static scope must cover both names. The live session
 	/// subscribe limit must cover the selected source. The peer must allow
@@ -11799,7 +11969,6 @@ impl Consumer {
 
 	/// Where `path`, relative to this handle's root, lies on the origin: past its mount,
 	/// if any. `None` when it does not fit the wire limits there.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn resolve(&self, path: &Path) -> Option<Path> {
 		self.scope.resolve(&self.root.join(path).ok()?)
 	}
@@ -12187,6 +12356,10 @@ impl Consumer {
 	/// its tracks end with an error once its routes go. Another route of the same identity,
 	/// or another epoch of it, is not a change.
 	///
+	/// With a [Resolver], an unpinned follower looks up a replacement after an
+	/// end even without an announcement. A resolver refusal reaches the next call
+	/// as an error, then the follower waits for a route change or [Producer::reroute].
+	///
 	/// Pass an owned [`Identity`] to follow only that stream: another one taking over ends
 	/// it, and the identity is handed out again when it serves the path again. Fails with
 	/// `Error::Stream(StreamError::Unauthorized)` when this consumer's scope can never cover the path, and with
@@ -12366,41 +12539,66 @@ impl Consumer {
 			return kio::Pending::new(Lookup::failed(Error::Closed));
 		}
 
-		let horizon = self.horizon.effective(&state.routes, &absolute);
+		let fallback = state.resolver.is_some() && (self.horizon.node == NodeFilter::Any || self.horizon.pin.is_some());
+		// Even a table hit can later switch to a resolver target. Preserve peer
+		// exclusions for that switch, while ordinary viewers still share a front.
+		let horizon = if fallback && self.link != Link::Local {
+			Horizon {
+				max_hops: None,
+				..self.horizon
+			}
+		} else {
+			Horizon {
+				ingress: None,
+				..self.horizon.effective(&state.routes, &absolute)
+			}
+		};
 
 		// Nothing serves the path: no announced broadcast and no served route.
 		// Checked before joining a front, so a front still draining after its
 		// route retracted takes no newcomers.
-		let Some((winner, winning)) = state
+		let winner = state
 			.best_route(&absolute, horizon, &HashSet::new(), |_| true)
-			.map(|best| (best.identity.clone(), best.epoch))
-		else {
+			.map(|best| (best.identity.clone(), best.epoch));
+		let (pin, selection) = if let Some((winner, winning)) = winner {
+			// A request naming another identity than the winner follows that identity's own
+			// routes: every hop resolves the identity the first one chose.
+			let pin = identity.filter(|identity| **identity != winner).cloned();
+			let (best, epoch) = match &pin {
+				None => (winner, winning),
+				Some(pin) => match state.routes.best_of(&absolute, horizon, &HashSet::new(), pin) {
+					// An application claim refuses a pin to it while a broadcast this origin publishes
+					// wins the path origin-wide, whatever this consumer's horizon shows (see
+					// [`Claim::poll_requested`]), so the request joins no front still holding an answer
+					// the claim gave before. That refusal is the claim's verdict, not a route miss.
+					Some(entry)
+						if entry.server.as_ref().is_some_and(|server| server.lock().publishing)
+							&& publishes(&state, &absolute, pin) =>
+					{
+						return kio::Pending::new(Lookup::refused());
+					}
+					Some(entry) => (pin.clone(), entry.epoch),
+					None => return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable))),
+				},
+			};
+
+			(pin, Some(Incarnation(best, epoch)))
+		} else if fallback {
+			(identity.cloned(), None)
+		} else {
 			return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable)));
-		};
-		// A request naming another identity than the winner follows that identity's own
-		// routes: every hop resolves the identity the first one chose.
-		let pin = identity.filter(|identity| **identity != winner).cloned();
-		let (best, epoch) = match &pin {
-			None => (winner, winning),
-			Some(pin) => match state.routes.best_of(&absolute, horizon, &HashSet::new(), pin) {
-				// An application claim refuses a pin to it while a broadcast this origin publishes
-				// wins the path origin-wide, whatever this consumer's horizon shows (see
-				// [`Claim::poll_requested`]), so the request joins no front still holding an answer
-				// the claim gave before. That refusal is the claim's verdict, not a route miss.
-				Some(entry)
-					if entry.server.as_ref().is_some_and(|server| server.lock().publishing)
-						&& publishes(&state, &absolute, pin) =>
-				{
-					return kio::Pending::new(Lookup::refused());
-				}
-				Some(entry) => (pin.clone(), entry.epoch),
-				None => return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable))),
-			},
 		};
 
 		// Pin the answer, not the shared front: a local requester on the same
 		// front can still follow a claim onto its job.
-		let answer = (pin_selected || identity.is_some()).then(|| best.clone());
+		let answer = if pin_selected || identity.is_some() {
+			selection
+				.as_ref()
+				.map(|selected| selected.0.clone())
+				.or_else(|| identity.cloned())
+		} else {
+			None
+		};
 
 		// Join the live front for this path and horizon, if any: its watcher
 		// resolves (or already resolved) the request channel with its verdict, so
@@ -12416,7 +12614,8 @@ impl Consumer {
 		let key = (absolute.clone(), horizon, pin.clone());
 		if let Some(front) = state.fronts.get(&key) {
 			let current = match &*front.request.read() {
-				PendingFront::Selected(token) | PendingFront::Serving(token) => token.0 == best && token.1 == epoch,
+				PendingFront::Resolving | PendingFront::Fallback(_) => selection.is_none(),
+				PendingFront::Selected(token) | PendingFront::Serving(token) => selection.as_ref() == Some(token),
 				PendingFront::Detached(_) | PendingFront::Failed { .. } => false,
 			};
 			// Held from here on, so the front cannot retire under this requester. A
@@ -12448,7 +12647,7 @@ impl Consumer {
 			frames: Default::default(),
 			edges: Default::default(),
 		});
-		let request = kio::Producer::new(PendingFront::Selected(Incarnation(best, epoch)));
+		let request = kio::Producer::new(selection.map_or(PendingFront::Resolving, PendingFront::Selected));
 		let consumer = request.consume();
 		// The front starts held by this request; see [`Front::new`].
 		let held = broadcast.consume();
@@ -12465,6 +12664,7 @@ impl Consumer {
 		drop(state);
 		self.tasks.push(FrontServeRun::new(
 			FrontTask {
+				fallback,
 				shared: self.shared.clone(),
 				broadcast,
 				path: absolute,

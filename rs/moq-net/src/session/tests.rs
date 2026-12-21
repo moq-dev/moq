@@ -117,6 +117,44 @@ async fn connect(
 	}
 }
 
+#[kio::test]
+async fn resolver_requires_a_known_different_peer() {
+	let mut driver = None;
+	let pair = connect("moq-lite-06", &origin(1), &origin(2), |server| driver = Some(server)).await;
+	let target = pair.client.clone();
+	let mut config = crate::origin::Config::default();
+	let identity = crate::Identity::random();
+	config.resolver = Some(crate::origin::Resolver::new(move |request| {
+		request.forward(&target, crate::Path::from_static("cam"), identity.clone());
+	}));
+	let relay = config.produce().with_link(crate::origin::Link::Peer);
+	let from = |hop| relay.consume().excluding(crate::Hop::new(hop).unwrap());
+	// The server driver hasn't sent its SETUP yet.
+	assert!(from(2).request("cam", None).await.is_err());
+	drop(kio::clock::sim::spawn(crate::clock::run(driver.unwrap())));
+	pair.client.peer_implementation().await;
+	assert!(from(2).request("cam", None).await.is_err());
+	assert!(from(3).request("cam", None).await.is_ok());
+}
+
+#[kio::test]
+async fn resolver_shares_direct_sources_only_within_a_pool() {
+	let pair = connect("moq-lite-07", &origin(1), &origin(2), |driver| {
+		drop(kio::clock::sim::spawn(crate::clock::run(driver)));
+	})
+	.await;
+	let identity = crate::Identity::random();
+	let read = |pool| {
+		pair.server
+			.routed(crate::Path::from_static("cam"), identity.clone(), None, pool)
+			.unwrap()
+	};
+	let pool = crate::cache::Pool::default();
+	let first = read(pool.clone());
+	assert!(first.is_clone(&read(pool)));
+	assert!(!first.is_clone(&read(crate::cache::Pool::default())));
+}
+
 /// An empty inventory loses sync across both hops until route news permits a retry.
 #[kio::test]
 async fn parked_listing_recovers_across_two_hops() {

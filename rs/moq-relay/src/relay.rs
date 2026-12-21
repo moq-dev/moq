@@ -313,6 +313,7 @@ impl Relay {
 		let mut cluster_options = cluster::Options::new(config.cluster)
 			.with_cache(cache)
 			.with_stats(config.stats);
+		cluster_options.resolver = config.resolver;
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(peer_shutdown.clone());

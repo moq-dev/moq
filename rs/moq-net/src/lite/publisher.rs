@@ -227,7 +227,10 @@ impl Shared {
 				.route_node()
 				.poll_forward(self.peer_setup.tag(), Some(node), &claim, waiter)
 		);
-		Poll::Ready(via.map(|via| {
+		let Some(via) = via else {
+			return Poll::Ready(origin.pin_node(node));
+		};
+		Poll::Ready(Some({
 			let filter = match via {
 				crate::route::node::Via::Here => origin::NodeFilter::Own,
 				crate::route::node::Via::Route { node, .. } => origin::NodeFilter::Route { node },
@@ -253,7 +256,11 @@ impl Shared {
 			true => ready!(self.peer_setup.poll_hop(waiter)),
 			false => None,
 		};
-		let origin = self.origin.clone().excluding(declared.unwrap_or(self.peer_node.into()));
+		let origin = self
+			.origin
+			.clone()
+			.ingress(self.peer_node)
+			.excluding(declared.unwrap_or(self.peer_node.into()));
 		// A concurrent first resolution may have won the race; either value is
 		// identical, so keep whichever landed.
 		Poll::Ready(self.serving.get_or_init(|| origin).clone())

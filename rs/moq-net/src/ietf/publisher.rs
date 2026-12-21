@@ -3272,7 +3272,7 @@ impl Publisher {
 			session,
 			self_origin: crate::Hop::from(origin.node()),
 			// Serving the peer is not a local reader asking to discover anything.
-			origin: origin.serving(),
+			origin: origin.serving().ingress(peer_node),
 			control,
 			peer_node,
 			peer_setup,

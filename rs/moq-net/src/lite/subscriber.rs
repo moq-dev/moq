@@ -1465,8 +1465,8 @@ impl SubscriberDriver {
 				self.subscriber.clone(),
 				MintedSource {
 					path: req.path,
-					identity: None,
-					node: None,
+					node: req.pin.as_ref().and_then(|(_, node)| *node),
+					identity: req.pin.map(|(identity, _)| identity),
 					source: req.source,
 					handlers: req.handlers,
 					route: None,

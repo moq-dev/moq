@@ -348,3 +348,41 @@ mod routes {
 fn main() {
 	swole::main();
 }
+
+mod resolver {
+	use super::{Shape, shapes};
+	use moq_net::{Identity, broadcast, clock, origin};
+	use swole::bench;
+
+	fn fanout() -> Vec<Shape> {
+		shapes(&[(1, 1), (1, 100), (10, 1), (10, 100)], ["upstreams", "viewers"])
+	}
+
+	// One path per upstream, with the same number of viewers per path.
+	#[bench(args = fanout())]
+	fn resolve(shape: Shape) -> usize {
+		let sources: Vec<_> = (0..shape.a)
+			.map(|_| (broadcast::Info::new().produce(), Identity::random()))
+			.collect();
+		let mut config = origin::Config::default();
+		config.resolver = Some(origin::Resolver::new(move |request| {
+			let (source, identity) = &sources[request.path().as_str().parse::<usize>().unwrap()];
+			request.serve_local(source, identity.clone());
+		}));
+		let (origin, mut driver) = origin::Producer::new(config);
+		let consumer = origin.consume();
+		let mut requests = Vec::new();
+		for i in 0..shape.a {
+			for viewer in 1..=shape.b {
+				let reader = moq_net::fuzz::excluding(consumer.clone(), viewer as u64);
+				requests.push(reader.request(i.to_string(), None).into_inner());
+			}
+		}
+		let waiter = kio::Waiter::noop();
+		driver.poll(clock::Instant::ZERO, &waiter).unwrap();
+		for request in &mut requests {
+			assert!(matches!(request.poll_ok(&waiter), std::task::Poll::Ready(Ok(_))));
+		}
+		requests.len()
+	}
+}

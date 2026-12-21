@@ -917,6 +917,12 @@ impl Pool {
 		Arc::ptr_eq(&self.inner, &other.inner)
 	}
 
+	/// Identifies a pool while a cached source's broadcast info keeps it alive.
+	#[cfg(feature = "async")]
+	pub(crate) fn key(&self) -> usize {
+		Arc::as_ptr(&self.inner).addr()
+	}
+
 	/// A handle that reaches this budget without keeping it alive.
 	pub fn downgrade(&self) -> PoolWeak {
 		PoolWeak {

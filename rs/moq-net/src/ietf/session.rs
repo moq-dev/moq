@@ -239,9 +239,12 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		None => {}
 	}
 
+	let local_publish = publish.as_ref().and_then(origin::Consumer::local_publish);
 	let direct_queue = kio::Queue::new();
 	let direct = crate::session::Direct {
+		local_publish,
 		queue: direct_queue.clone(),
+		setup: Some(crate::session::DirectSetup::Ietf(peer_setup.clone())),
 		params: subscribe.direct_params(),
 		kinds: false,
 		meta: false,

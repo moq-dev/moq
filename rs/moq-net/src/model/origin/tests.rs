@@ -4747,6 +4747,7 @@ fn a_request_after_a_gap_skips_the_front_already_ending() {
 	};
 	let mut front = FrontServe::new(
 		FrontTask {
+			fallback: false,
 			shared: consumer.shared.clone(),
 			broadcast,
 			path,
@@ -13611,4 +13612,96 @@ async fn a_demotion_for_a_demoted_identity_lifts_it() {
 	producer.shared.lock().demote(&path, b.clone(), a.clone());
 	assert_eq!(winner(), Some(a.clone()));
 	assert_eq!(producer.shared.read().routes.demoted[&path].len(), 1);
+}
+
+#[test]
+fn resolver_follower_reopens_after_replacement_but_not_idle_retirement() {
+	let first = broadcast::Info::new().produce();
+	let old = first.consume();
+	let next = broadcast::Info::new().produce();
+	let replacement = Identity::random();
+	let id = replacement.clone();
+	let config = Config {
+		resolver: Some(Resolver::new(move |request| {
+			if old.is_closed() {
+				request.serve_local(&next, id.clone());
+			} else {
+				request.serve_local(&old, identity());
+			}
+		})),
+		..Default::default()
+	};
+	let (relay, mut driver) = Producer::new(config);
+	let mut follow = relay.consume().follow("cam", None).unwrap();
+	let waiter = kio::Waiter::noop();
+	let mut drive = || driver.poll(Instant::ZERO, &waiter).unwrap();
+	assert!(follow.poll_available(&waiter).is_pending());
+	drive();
+	let Poll::Ready(Ok(Some(held))) = follow.poll_available(&waiter) else {
+		panic!("missing first broadcast")
+	};
+	assert_eq!(held.info().identity, Some(identity()));
+	first.close();
+	drive();
+	assert!(matches!(follow.poll_available(&waiter), Poll::Ready(Ok(None))));
+	assert!(follow.poll_available(&waiter).is_pending());
+	drive();
+	let Poll::Ready(Ok(Some(second))) = follow.poll_available(&waiter) else {
+		panic!("missing replacement")
+	};
+	assert_eq!(second.info().identity, Some(replacement));
+	drop(second);
+	drive();
+	assert!(follow.poll_available(&waiter).is_pending());
+	drive();
+	assert!(follow.poll_available(&waiter).is_pending());
+}
+
+#[test]
+fn withdrawn_table_route_resumes_on_a_resolver_replica() {
+	let source = broadcast::Info::new().produce();
+	let config = Config {
+		resolver: Some(Resolver::new(move |request| {
+			assert_eq!(request.identity(), Some(&identity()));
+			assert_eq!(request.exclude(), Some(node(7)));
+			request.serve_local(&source, identity());
+		})),
+		..Default::default()
+	};
+	let (relay, mut driver) = Producer::new(config);
+	let explicit = relay
+		.route("cam", RouteOptions::default().with_identity(identity(), 1))
+		.unwrap();
+	let view = relay.with_link(Link::Peer).consume().excluding(origin(7));
+	let waiter = kio::Waiter::noop();
+	let lookup = view.lookup(Path::from_static("cam"), None).into_inner();
+	driver.poll(Instant::ZERO, &waiter).unwrap();
+	let Poll::Ready(Ok(held)) = lookup.poll_ok(&waiter) else {
+		panic!("expected table route")
+	};
+	explicit.withdraw();
+	driver.poll(Instant::ZERO, &waiter).unwrap();
+	assert!(!held.is_closed());
+	let joined = view.lookup(Path::from_static("cam"), None).into_inner();
+	assert!(matches!(joined.poll_ok(&waiter), Poll::Ready(Ok(other)) if held.is_clone(&other)));
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn a_forwarding_node_pin_never_resolves_to_an_unrelated_local_source() {
+	let source = broadcast::Info::new().produce();
+	let config = Config {
+		resolver: Some(Resolver::new(move |request| {
+			assert_eq!(request.node(), Some(node(7)));
+			assert_eq!(request.identity(), Some(&identity()));
+			request.serve_local(&source, identity());
+		})),
+		..Default::default()
+	};
+	let (relay, mut driver) = Producer::new(config);
+	let view = relay.consume().pin_node(node_id(7)).unwrap();
+	let mut lookup = view.request("cam", identity()).into_inner();
+	let waiter = kio::Waiter::noop();
+	driver.poll(Instant::ZERO, &waiter).unwrap();
+	assert!(matches!(lookup.poll_ok(&waiter), Poll::Ready(Err(_))));
 }

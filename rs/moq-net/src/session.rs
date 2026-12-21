@@ -282,24 +282,40 @@ pub struct Session {
 	direct: Arc<Direct>,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct DirectKey {
+	path: crate::Path,
+	pin: Option<(crate::Identity, Option<crate::route::NodeName>)>,
+	pool: usize,
+}
+
 /// A direct unannounced broadcast requested on a [`Session`] without discovery.
 pub(crate) struct DirectRequest {
+	pub pin: Option<(crate::Identity, Option<crate::route::NodeName>)>,
 	pub path: crate::Path,
 	pub source: crate::model::broadcast::SourceGuard,
 	pub handlers: crate::model::broadcast::SourceHandlers,
+}
+
+#[derive(Clone)]
+pub(crate) enum DirectSetup {
+	Lite(crate::lite::PeerSetup),
+	Ietf(crate::ietf::peer::PeerSetup),
 }
 
 /// Session-side handle for creating direct unannounced broadcast sources served by the
 /// protocol driver without attaching an [`origin`](crate::origin).
 #[derive(Clone)]
 pub(crate) struct Direct {
+	pub setup: Option<DirectSetup>,
+	pub local_publish: Option<crate::origin::OriginId>,
 	pub queue: kio::Queue<DirectRequest>,
 	pub params: crate::origin::DirectParams,
 	pub kinds: bool,
 	pub meta: bool,
 	/// The direct broadcasts still held, shared per path so repeat requests for one path
 	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
-	pub live: kio::Lock<crate::model::WeakCache<crate::Path, crate::model::broadcast::WeakConsumer>>,
+	pub live: kio::Lock<crate::model::WeakCache<DirectKey, crate::model::broadcast::WeakConsumer>>,
 	/// No origin driver collects `params.pool`, since the caller attached no subscribe
 	/// origin, so the session driver does, or a read parked on a stalled group's
 	/// wall-clock deadline never wakes.
@@ -685,7 +701,50 @@ impl Session {
 		&self,
 		path: impl TryInto<crate::Path, Error: Into<Error>>,
 	) -> Result<crate::broadcast::Consumer, Error> {
-		let path = crate::path::convert(path)?;
+		self.direct_source(crate::path::convert(path)?, None, self.direct.params.pool.clone())
+	}
+
+	pub(crate) fn publishes_locally(&self, id: crate::origin::OriginId) -> bool {
+		self.direct.local_publish == Some(id)
+	}
+
+	pub(crate) fn excludes_peer(&self, peer: crate::NodeId) -> bool {
+		let waiter = kio::Waiter::noop();
+		let declared = match &self.direct.setup {
+			Some(DirectSetup::Lite(setup)) => setup.poll_hop(&waiter),
+			Some(DirectSetup::Ietf(setup)) => setup.poll_get(&waiter).map(|peer| peer.cluster.identity()),
+			None => Poll::Ready(None),
+		};
+		// A second connection to the same peer can have a different assigned id.
+		// A queued request cannot recheck the exclusion when SETUP arrives.
+		self.peer_node == peer || declared.is_pending() || declared == Poll::Ready(Some(peer.into()))
+	}
+
+	pub(crate) fn direct_closed(&self) -> bool {
+		self.direct.queue.is_closed() || self.poll_closed(&kio::Waiter::noop()).is_ready()
+	}
+
+	pub(crate) fn routed(
+		&self,
+		path: crate::Path,
+		identity: crate::Identity,
+		node: Option<crate::route::NodeName>,
+		pool: crate::cache::Pool,
+	) -> Result<crate::broadcast::Consumer, Error> {
+		let pin = match self.version().0 {
+			crate::Draft::Lite(version) if version.has_identity() => Some((identity, node)),
+			_ if node.is_some() => return Err(Error::Stream(crate::StreamError::Unroutable)),
+			_ => None,
+		};
+		self.direct_source(path, pin, pool)
+	}
+
+	fn direct_source(
+		&self,
+		path: crate::Path,
+		pin: Option<(crate::Identity, Option<crate::route::NodeName>)>,
+		pool: crate::cache::Pool,
+	) -> Result<crate::broadcast::Consumer, Error> {
 		crate::origin::validate_direct_path(&path)?;
 		// An ended session hands out nothing, not even a shared broadcast still closing.
 		if let Poll::Ready(err) = self.poll_closed(&kio::Waiter::noop()) {
@@ -695,17 +754,29 @@ impl Session {
 		// and consume another broadcast.
 		let _hold = kio::hold();
 		let mut live = self.direct.live.lock();
-		if let Some(weak) = live.get(&path) {
+		let key = DirectKey {
+			path: path.clone(),
+			pin: pin.clone(),
+			pool: pool.key(),
+		};
+		if let Some(weak) = live.get(&key) {
 			return Ok(weak.consume());
 		}
-		let source =
-			crate::model::broadcast::SourceGuard::new(self.direct.params.create_source(&path), self.direct.kinds);
+		let source = crate::model::broadcast::SourceGuard::new(
+			crate::origin::DirectParams {
+				pool,
+				..self.direct.params.clone()
+			}
+			.create_source(&path),
+			self.direct.kinds,
+		);
 		if self.direct.meta {
 			source.serve_meta();
 		}
 		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 		let consumer = source.consume();
 		let req = DirectRequest {
+			pin,
 			path: path.clone(),
 			source,
 			handlers,
@@ -717,7 +788,7 @@ impl Session {
 				Poll::Pending => Error::Session(SessionError::Cancel),
 			});
 		}
-		live.insert(path, consumer.weak());
+		live.insert(key, consumer.weak());
 		Ok(consumer)
 	}
 
