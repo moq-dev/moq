@@ -32,7 +32,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#12754](https://github.com/moq-dev/moq/issues/12754)
-
-## Related
-
-- [Performance audit](/quest/0.22.x/audit-perf.md) - originated the media-path copy follow-ups

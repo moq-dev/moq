@@ -37,5 +37,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Performance audit](/quest/0.22.x/audit-perf.md) - originated the single-axis fan-out benchmark follow-ups
 - PR [moq-dev/moq#12772](https://github.com/moq-dev/moq/pull/12772) landed WebRTC WHIP/WHEP fan-out benchmarks (`rs/moq-webrtc/benches/webrtc_gateway.rs`).
