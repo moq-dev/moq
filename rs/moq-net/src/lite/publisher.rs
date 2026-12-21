@@ -4747,6 +4747,8 @@ struct TrackRun {
 	track: track::Subscriber,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
 	idle: Option<Box<Idle>>,
+	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.
+	waited_on_children: bool,
 	/// Lite-05/06: the name's datagram track, which the subscription carries too.
 	datagrams: Option<LegacyDatagrams>,
 	/// How many ranges the SUBSCRIBE carried, which the first SUBSCRIBE_START answers once
@@ -5008,6 +5010,7 @@ impl TrackRun {
 			gave_way: false,
 			children: SendCell::default(),
 			idle: None,
+			waited_on_children: false,
 			datagrams: None,
 		}
 	}
@@ -5750,8 +5753,9 @@ impl TrackRun {
 				Err(err) => opening.settle_failed(&err),
 			}
 		}
-		// A retired machine releases its group and may have changed state the track side reads.
-		if self.children.len() < running {
+		// A retired machine releases its group; wake the track side when a waiting open's
+		// rank may now preempt or when the track side parked waiting on children to drain.
+		if self.children.len() < running && (self.opening.is_some() || self.waited_on_children) {
 			Idle::disarm(&mut self.idle);
 		}
 		// A group whose header does not fit this peer's varint wrote nothing. The
@@ -5850,6 +5854,7 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>> {
+		self.waited_on_children = false;
 		// A range placed since the groups in flight were ranked moves them at once, not on the
 		// next edit: a live join waiting on its upstream's answer covered every group up to its
 		// end meanwhile, and a stream backpressure stretches would keep its urgent rank.
@@ -6015,6 +6020,7 @@ impl TrackRun {
 						if reranked || forwarded {
 							return Poll::Ready(Ok(ControlFlow::Continue(())));
 						}
+						self.waited_on_children = !self.children.is_empty();
 						return Poll::Pending;
 					}
 					// A verdict the read reached on its way to the end, such as a skip a copy it let
@@ -6127,20 +6133,21 @@ impl TrackRun {
 		}
 		// One-shot bounded SUBSCRIBE (subscriber already FINed): close cleanly once every
 		// range is answered, every group stream has drained, and every group is accounted for.
-		if self.peer_fin
-			&& self.bounded
-			&& self.children.is_empty()
-			&& self.opening.is_none()
-			&& self.answer.waiting() == 0
-			&& matches!(
-				self.answer,
-				Answer::Ranges(Ranges {
-					delivery: Delivery::Answered { .. },
-					..
-				})
-			) && self.track.told_covered(self.floor)
-		{
-			return Poll::Ready(Ok(ControlFlow::Break(())));
+		if self.peer_fin && self.bounded {
+			if !self.children.is_empty() {
+				self.waited_on_children = true;
+			} else if self.opening.is_none()
+				&& self.answer.waiting() == 0
+				&& matches!(
+					self.answer,
+					Answer::Ranges(Ranges {
+						delivery: Delivery::Answered { .. },
+						..
+					})
+				) && self.track.told_covered(self.floor)
+			{
+				return Poll::Ready(Ok(ControlFlow::Break(())));
+			}
 		}
 		Poll::Pending
 	}

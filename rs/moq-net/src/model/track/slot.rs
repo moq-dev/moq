@@ -290,7 +290,7 @@ impl Holdings for TrackState {
 			let end = if self.data.upstream.anchors == Anchors::Wire {
 				self.skip_end(from)
 			} else {
-				self.data.drops.keys.get(&from).map(|run| run.end)
+				self.data.drops.cover(from).map(|run| run.end)
 			};
 			match end.unwrap_or(from) {
 				u64::MAX => none.clone(),

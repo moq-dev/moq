@@ -93,10 +93,19 @@ impl Changes {
 	}
 
 	pub fn insert(&mut self, run: Range<u64>) {
-		self.remove(run.start);
 		self.revision = self.revision.checked_add(1).expect("run revisions exhausted");
-		self.runs.insert(run.start, (run.end, self.revision));
-		self.changed.insert(self.revision, run.start);
+		let revision = self.revision;
+		match self.runs.entry(run.start) {
+			std::collections::btree_map::Entry::Occupied(mut entry) => {
+				let old_rev = entry.get().1;
+				entry.insert((run.end, revision));
+				self.changed.remove(&old_rev);
+			}
+			std::collections::btree_map::Entry::Vacant(entry) => {
+				entry.insert((run.end, revision));
+			}
+		}
+		self.changed.insert(revision, run.start);
 	}
 
 	pub fn since(&self, revision: u64) -> impl Iterator<Item = Range<u64>> + '_ {
@@ -150,6 +159,33 @@ impl Ledger {
 			return;
 		}
 		self.lowest = Some(self.lowest.map_or(groups.start, |lowest| lowest.min(groups.start)));
+		// Fast path for monotonic tail appends (extending or opening above the highest run).
+		if let Some(mut last) = self.runs.last_entry() {
+			let last_start = *last.key();
+			let last_end = last.get().end;
+			if groups.start >= last_start {
+				if groups.start <= last_end {
+					if groups.end <= last_end {
+						return;
+					}
+					last.get_mut().end = groups.end;
+					self.changes.insert(last_start..groups.end);
+					return;
+				}
+				// Disjoint arrival above every existing run.
+				self.ages.insert((now, groups.start));
+				self.runs.insert(
+					groups.start,
+					Run {
+						end: groups.end,
+						since: now,
+					},
+				);
+				self.changes.insert(groups);
+				while self.runs.len() > MAX_RUNS && self.give_up_oldest() {}
+				return;
+			}
+		}
 		// Keep the lower run in place when extending it: the in-order path changes
 		// only its end, without reallocating either index or changing its gap's age.
 		let below = self

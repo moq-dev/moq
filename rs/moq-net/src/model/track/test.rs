@@ -215,7 +215,10 @@ proptest::proptest! {
 			for (run, _) in state.data.drops.map.iter() {
 				union.insert(run.clone());
 			}
-			proptest::prop_assert_eq!(&union, &state.data.drops.keys);
+			for &(start, _) in &probes {
+				proptest::prop_assert_eq!(union.get(&start).cloned(), state.data.drops.cover(start));
+				proptest::prop_assert_eq!(union.contains(&start), state.data.drops.map.contains_key(&start));
+			}
 			let mut gone = RangeSet::new();
 			for (run, hole) in state.data.drops.map.iter() {
 				if hole.stale_budget().is_none() {

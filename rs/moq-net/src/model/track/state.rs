@@ -28,7 +28,7 @@ impl TrackState {
 	/// See [`Consumer::owed_from`].
 	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
 		let c = &self.data;
-		if c.drops.keys.contains(&key) {
+		if c.drops.map.contains_key(&key) {
 			return None;
 		}
 		match self.cached_handle(key) {
@@ -178,13 +178,7 @@ impl TrackState {
 
 	/// Whether drops, for whatever reason, cover every key in `keys`. An empty run is covered.
 	pub(super) fn dropped_cover(&self, keys: ops::Range<u64>) -> bool {
-		keys.is_empty()
-			|| self
-				.data
-				.drops
-				.keys
-				.get(&keys.start)
-				.is_some_and(|run| run.end >= keys.end)
+		keys.is_empty() || self.data.drops.cover(keys.start).is_some_and(|run| run.end >= keys.end)
 	}
 
 	/// Whether skips and final drops, never a stale one, cover every key in `keys`. An empty run
@@ -862,6 +856,14 @@ impl TrackState {
 		if groups.is_empty() {
 			return cached;
 		}
+		// Monotonic appends skip an empty gap with no cached groups or prior drops.
+		if self.data.lookup.range(groups.clone()).next().is_none()
+			&& self.data.drops.map.overlapping(&groups).next().is_none()
+		{
+			self.cache.wakes().arrived(groups.clone());
+			self.change_from(groups, Some(Hole::Skip), source);
+			return cached;
+		}
 		let mut left = RangeSet::new();
 		left.insert(groups.clone());
 		let mut superseded = Vec::new();
@@ -1150,13 +1152,19 @@ impl TrackState {
 						c.drops.fresh.protect(run, now, age, None);
 					}
 					if start < groups.end {
-						for gap in production.retired_skips.gaps(&(start..groups.end)) {
-							c.drops.fresh.protect(gap, now, age, arrived);
+						if production.retired_skips.is_empty() {
+							c.drops.fresh.protect(start..groups.end, now, age, arrived);
+						} else {
+							for gap in production.retired_skips.gaps(&(start..groups.end)) {
+								c.drops.fresh.protect(gap, now, age, arrived);
+							}
 						}
 					}
 				}
 				production.retired_fresh.transfer(&groups, &mut c.drops.fresh, now);
-				production.retired_skips.remove(groups.clone());
+				if !production.retired_skips.is_empty() {
+					production.retired_skips.remove(groups.clone());
+				}
 			}
 		}
 		let answer = match source {
@@ -1272,8 +1280,7 @@ impl TrackState {
 			&& self
 				.data
 				.drops
-				.keys
-				.get(&key)
+				.cover(key)
 				.and_then(|run| run.start.checked_sub(1))
 				.is_some_and(|below| self.data.lookup.contains_key(&below))
 	}
@@ -1353,14 +1360,32 @@ impl TrackState {
 		};
 		if !self.data.upstream.anchors.received() {
 			let now = self.cache.pool().now_wall();
-			let skips = self.skipped_in(run.clone());
-			let c = &mut self.data;
-			for skip in skips.iter() {
-				c.production.produced.remove(skip.clone());
-				c.production.retired_skips.insert(skip.clone());
-				c.drops.fresh.transfer(skip, &mut c.production.retired_fresh, now);
+			let exact_skip = self
+				.data
+				.drops
+				.map
+				.get_key_value(&run.start)
+				.is_some_and(|(held, hole)| *held == run && *hole == Hole::Skip);
+			if exact_skip {
+				let c = &mut self.data;
+				if !c.production.produced.is_empty() {
+					c.production.produced.remove(run.clone());
+				}
+				c.production.retired_skips.insert(run.clone());
+				c.drops.fresh.transfer(&run, &mut c.production.retired_fresh, now);
+				c.production.trim_retired(now);
+			} else {
+				let skips = self.skipped_in(run.clone());
+				let c = &mut self.data;
+				for skip in skips.iter() {
+					if !c.production.produced.is_empty() {
+						c.production.produced.remove(skip.clone());
+					}
+					c.production.retired_skips.insert(skip.clone());
+					c.drops.fresh.transfer(skip, &mut c.production.retired_fresh, now);
+				}
+				c.production.trim_retired(now);
 			}
-			c.production.trim_retired(now);
 		}
 		self.update_drops(run.clone(), None);
 		self.data.drops.forgotten.record(run.clone());
@@ -1387,6 +1412,22 @@ impl TrackState {
 			_ if self.data.upstream.proven => start,
 			below => below.map_or(floor, |end| end.max(floor)),
 		};
+		if skipped.is_empty() {
+			if start >= run.end {
+				return;
+			}
+			let now = self.cache.pool().now_wall();
+			let since = self
+				.outcome
+				.end()
+				.and_then(|end| end.tail.pending())
+				.map_or(now, |tail| tail.min(now));
+			let keys = start..run.end;
+			self.data.production.arrivals.account_under(keys.clone(), start, since);
+			self.cache.wakes().arrived(keys);
+			self.bill_arrivals();
+			return;
+		}
 		// A skip reaching the run joins it in one insertion: inserted alone at the arrivals'
 		// bound, it would be the lowest run, forgotten at once with every key under it.
 		let mut under: Vec<_> = skipped.iter().cloned().collect();
@@ -3078,13 +3119,7 @@ impl TrackState {
 		}
 		// The run it kept above it may expire now.
 		if let Some(above) = key.checked_add(1)
-			&& let Some(run) = self
-				.data
-				.drops
-				.keys
-				.get(&above)
-				.filter(|run| run.start == above)
-				.cloned()
+			&& let Some(run) = self.data.drops.cover(above).filter(|run| run.start == above)
 		{
 			self.rearm_drops(run);
 		}
