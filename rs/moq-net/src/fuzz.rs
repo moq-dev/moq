@@ -387,6 +387,11 @@ impl EmptyJoin {
 		Self(crate::model::track::JoinBench::new(empty))
 	}
 
+	/// Read from the first empty group, newest first.
+	pub fn reader(&self) -> track::Subscriber {
+		self.0.reader()
+	}
+
 	/// Place a live join at the oldest group, returning where it starts.
 	pub fn join(&self) -> u64 {
 		self.0.join()

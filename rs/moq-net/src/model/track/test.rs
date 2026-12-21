@@ -5496,7 +5496,7 @@ fn an_evicted_successor_past_an_unserved_one_still_bounds_the_reach() {
 }
 
 /// An evicted empty group does not hide the stamped group the cache let go of above it, in
-/// either eviction order: the lowest record in the stretch keeps the lowest stamped group. A
+/// either eviction order: the index keeps the lowest stamped group in the gap. A
 /// reader that does not serve that group is not judged by it.
 #[test]
 #[cfg(feature = "async")]
@@ -5544,12 +5544,10 @@ fn an_evicted_empty_group_keeps_the_start_evicted_above_it() {
 	}
 }
 
-/// A departure record keeps the lowest stamped group gone in its stretch whatever the order:
-/// a stretch merging as a cached group between two records leaves folds the upper record's
-/// stamp into the lower, and that group's own lower stamp then replaces it.
+/// Joining cache gaps retains the lowest departed stamp in either eviction order.
 #[test]
 #[cfg(feature = "async")]
-fn a_departure_record_keeps_the_lowest_stamped_group_in_any_order() {
+fn a_gap_keeps_the_lowest_departed_stamp_in_any_order() {
 	let read = |producer: &Producer, max: Duration| {
 		let mut subscriber = producer.subscribe(
 			Subscription::default()
@@ -5570,7 +5568,7 @@ fn a_departure_record_keeps_the_lowest_stamped_group_in_any_order() {
 			.unwrap();
 	};
 
-	// 800 leaving merges record 1000's stretch into record 500's.
+	// 800 leaving joins the gaps containing 500 and 1000.
 	let producer = track_producer("test", Info::timed());
 	write_group(&producer, 0);
 	empty(&producer, 500);
@@ -5583,7 +5581,7 @@ fn a_departure_record_keeps_the_lowest_stamped_group_in_any_order() {
 	let merged = read(&producer, Duration::from_secs(1));
 	assert!(!merged.contains(&0), "the evicted 1000 still bounds it: {merged:?}");
 
-	// 700 leaving folds 1000's record into 500's, then its own lower stamp replaces it.
+	// 700 leaving replaces 1000 as the lowest departed stamp.
 	let producer = track_producer("test", Info::timed());
 	write_group(&producer, 0);
 	empty(&producer, 500);
@@ -5600,9 +5598,29 @@ fn a_departure_record_keeps_the_lowest_stamped_group_in_any_order() {
 	);
 }
 
-/// A walk finds what a fresh search would, whichever way it moves over the keys: up past the group
-/// it found, down below where it searched from, or anywhere, over groups stamped, empty, open,
-/// aborted, or gone past a departure record, within a window of one run or several.
+#[test]
+fn teardown_keeps_a_departed_stamp_above_two_open_groups() {
+	let producer = track_producer("test", Info::timed());
+	write_group(&producer, 0);
+	let _open = [10, 20].map(|start| {
+		let mut group = producer.create_empty(group::Info { start }).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), &b"x"[..]))
+			.unwrap();
+		group
+	});
+	write_group(&producer, 25);
+	write_group(&producer, 30);
+	evict(&producer, 25);
+	producer.clone().abort(Error::Stream(StreamError::Cancel)).unwrap();
+	assert_eq!(
+		producer.state.read().successor(0, &Servable::ALL, None),
+		Some((25, Timestamp::from_millis(25).unwrap()))
+	);
+}
+
+/// Compare indexed media bounds and reused wall clocks with independent scans across
+/// late arrivals, failures, departures, and disjoint windows.
 #[test]
 fn a_walk_finds_what_a_fresh_search_does() {
 	let seed = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15_u64);
@@ -5618,6 +5636,7 @@ fn a_walk_finds_what_a_fresh_search_does() {
 	let mut found = 0;
 	for round in 0..300 {
 		let producer = track_producer("walk", Info::timed());
+		let mut gone = BTreeMap::new();
 		let mut open = Vec::new();
 		for _ in 0..48 {
 			let key = next(KEYS);
@@ -5626,6 +5645,7 @@ fn a_walk_finds_what_a_fresh_search_does() {
 					let Ok(mut group) = producer.create_empty(group::Info { start: key }) else {
 						continue;
 					};
+					gone.remove(&key);
 					match next(4) {
 						0 => drop(group.finish().unwrap()),
 						1 => open.push(group),
@@ -5637,7 +5657,24 @@ fn a_walk_finds_what_a_fresh_search_does() {
 					}
 				}
 				3 if producer.state.read().data.lookup.contains_key(&key) => {
+					{
+						let state = producer.state.read();
+						let slot = &state.data.lookup[&key];
+						if slot.is_shown()
+							&& let Some(stamp) = state.started_at(slot)
+						{
+							gone.insert(key, stamp);
+						}
+					}
 					evict(&producer, key);
+					let state = producer.state.read();
+					let mut previous = None;
+					gone.retain(|&at, _| {
+						let keep = previous.is_none_or(|prev| state.data.lookup.range(prev..at).next().is_some());
+						previous = Some(at);
+						keep
+					});
+					drop(state);
 					open.retain(|group| group.start != key);
 				}
 				4 => {
@@ -5680,7 +5717,21 @@ fn a_walk_finds_what_a_fresh_search_does() {
 			walk.key = key;
 			let fresh = state.successor(key, &servable, None);
 			found += usize::from(fresh.is_some());
-			assert_eq!(walk.successor(), fresh, "round {round} step {step}: key {key}");
+			let held = state.live(key + 1..).find_map(|(&at, slot)| {
+				if !slot.succeeds() || !servable.contains(at) {
+					return None;
+				}
+				Some((at, state.started_at(slot)?))
+			});
+			let departed = gone
+				.range(key + 1..)
+				.find(|(at, _)| servable.contains(**at))
+				.map(|(&at, &stamp)| (at, stamp));
+			assert_eq!(
+				held.into_iter().chain(departed).min_by_key(|&(at, _)| at),
+				fresh,
+				"round {round} step {step}: key {key}"
+			);
 			let arrived = state.arrived_above(key, &servable).map(|(_, arrived)| arrived);
 			assert_eq!(walk.arrived(), arrived, "round {round} step {step}: key {key}");
 		}

@@ -2550,6 +2550,10 @@ impl JoinBench {
 		}
 	}
 
+	pub(crate) fn reader(&self) -> Subscriber {
+		self.producer.subscribe(Subscription::from(Start::Time(1)))
+	}
+
 	/// Where a live join placed at the oldest group starts: the edge, past every group stale.
 	pub(crate) fn join(&self) -> u64 {
 		let start = self.producer.state.read().join_start(0, Self::BUDGET);

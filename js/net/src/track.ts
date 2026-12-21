@@ -1140,21 +1140,13 @@ type CachedGroup = {
 	fetched?: boolean;
 };
 
-// A live group the cache let go of, which the group below it is still judged by: when it arrived,
-// and the lowest-keyed stamped group among it and those gone above it before the next cached group,
-// with its first frame, keyed by its own group so a reader not serving it never judges by it.
-// Mirrors the Rust `Departed`.
+// Arrival clocks include empty groups. Media bounds stay at their own keys.
 interface Departed {
 	start: bigint;
 	arrived: Instant;
-	first?: { start: bigint; stamp: Timestamp };
 }
 
-// Keep the lower-keyed of `record`'s stamped group and `other`, so no merge order can lose or raise
-// the bound. Mirrors the Rust `Departed::keep_lowest`.
-function keepLowest(record: Departed, other: Departed["first"]): void {
-	if (other && (!record.first || other.start < record.first.start)) record.first = other;
-}
+type Stamp = { start: bigint; stamp: Timestamp; held: boolean };
 
 // A checked group's span, kept by key (`start`): where its frame 0 landed, and the lowest start the
 // group after it may take, past its latest frame and at or past the end it finished at. Raw counts
@@ -1267,6 +1259,7 @@ let fillFloor: (producer: Producer, named: bigint | undefined) => bigint | undef
 let keysOf: (producer: Producer) => readonly bigint[];
 // The live groups the producer's cache let go of, sorted by key, and the newest one with its newest
 // frame; assigned in its static block.
+let stampsOf: (producer: Producer) => readonly Stamp[];
 let departedOf: (producer: Producer) => readonly Departed[];
 let departedEdge: (producer: Producer) => { key: bigint; latest: Timestamp } | undefined;
 // The span of the held group finished whole that holds `key` strictly past its start, undefined
@@ -1858,6 +1851,8 @@ export class Producer {
 	// still the immediate successor of the group below it, which a read judges by and a time start
 	// past it is not placed in. Mirrors the Rust `TrackState::departed`.
 	#departed: Departed[] = [];
+	// Verified first timestamps, plus the lowest departed stamp per cache gap.
+	#stamps: Stamp[] = [];
 	// The newest live group the cache let go of, and its newest frame: the live edge a join measures
 	// stays where its publisher reached. Mirrors the Rust `TrackState::departed_edge`.
 	#departedEdge?: { key: bigint; latest: Timestamp };
@@ -2082,7 +2077,7 @@ export class Producer {
 		if (wholeEnd !== undefined && wholeEnd > entry.group.start + 1n)
 			for (const gap of runGaps(this.#retiredSkips, entry.group.start + 1n, wholeEnd))
 				this.#skipReceived(gap.start, gap.end, entry.arrived);
-		if (!entry.fetched && span.started && !span.failed) this.#depart(entry, span);
+		if (!entry.fetched && span.started && !span.failed) this.#depart(entry, entry.unverified ? {} : span);
 	}
 
 	// Whether cached group `entry` outlived the track's max age by its own arrival here with nothing
@@ -2446,6 +2441,7 @@ export class Producer {
 		vouchedFeed = (producer) => producer.#wire?.served && producer.#vouchedFeed();
 		fillFloor = (producer, named) => producer.#fillFloor(named);
 		keysOf = (producer) => producer.#keys;
+		stampsOf = (producer) => producer.#stamps;
 		departedOf = (producer) => producer.#departed;
 		departedEdge = (producer) => producer.#departedEdge;
 		wholeAt = (producer, key) => {
@@ -3645,6 +3641,8 @@ export class Producer {
 			this.#cached.delete(key);
 			this.#state.failedLive.delete(key);
 			sortedRemove(this.#keys, key);
+			this.#removeHeldStamp(key);
+			this.#trimStamps(key);
 			// The groups gone on either side of it now lie between the same two cached groups.
 			// At `key` too: a fetched copy keeps the departure of the live group it stands in for.
 			const below = this.#departed[lowerBound(this.#departed, key + 1n) - 1];
@@ -3661,9 +3659,24 @@ export class Producer {
 		this.#checkUnkept();
 	}
 
-	// Record live group `entry`, which the cache let go of, for the groups below it: the lowest one
-	// gone between two cached groups shadows any above it, keeping the lowest first frame known among
-	// them, since any higher frame bounds the groups below. Mirrors the Rust `TrackState::depart`.
+	// A fetched copy may share its key with an earlier live departure.
+	#removeHeldStamp(key: bigint): void {
+		const index = lowerBound(this.#stamps, key);
+		const stamp = this.#stamps[index];
+		if (stamp?.start === key && stamp.held) this.#stamps.splice(index, 1);
+	}
+
+	// Removing a slot joins its gaps. Only the lowest departed stamp survives.
+	#trimStamps(key: bigint): void {
+		const index = keyIndex(this.#keys, key);
+		const below = this.#keys[index - 1];
+		const above = this.#keys[index];
+		const first = below === undefined ? 0 : lowerBound(this.#stamps, below + 1n);
+		const end = above === undefined ? this.#stamps.length : lowerBound(this.#stamps, above);
+		if (end > first + 1) this.#stamps.splice(first + 1, end - first - 1);
+	}
+
+	// The lowest departed arrival and the lowest departed stamp can come from different groups.
 	#depart(entry: CachedGroup, span: { first?: Timestamp; latest?: Timestamp }): void {
 		const key = entry.group.start;
 		const edge = this.#departedEdge;
@@ -3672,25 +3685,21 @@ export class Producer {
 		const held = this.#keys[keyIndex(this.#keys, key) - 1];
 		const departed = this.#departed;
 		const at = lowerBound(departed, key);
-		const first = span.first && { start: key, stamp: span.first };
-		if (at > 0 && (held === undefined || departed[at - 1].start > held)) {
-			keepLowest(departed[at - 1], first);
-			return;
+		if (span.first) {
+			sortedInsert(this.#stamps, { start: key, stamp: span.first, held: false });
+			this.#trimStamps(key);
 		}
-		departed.splice(at, 0, { start: key, arrived: entry.arrived, first });
+		if (at > 0 && (held === undefined || departed[at - 1].start > held)) return;
+		departed.splice(at, 0, { start: key, arrived: entry.arrived });
 		this.#forgetDepartedAbove(key);
 	}
 
-	// Forget the group gone between `key` and the next cached group: the record at or below `key`
-	// shadows it now, and keeps its stamped group if lower. Mirrors the Rust
-	// `TrackState::forget_departed_above`.
 	#forgetDepartedAbove(key: bigint): void {
 		const departed = this.#departed;
 		const at = lowerBound(departed, key + 1n);
 		const above = this.#keys[keyIndex(this.#keys, key + 1n)];
 		if (at >= departed.length || (above !== undefined && departed[at].start >= above)) return;
-		const [gone] = departed.splice(at, 1);
-		if (at > 0) keepLowest(departed[at - 1], gone.first);
+		departed.splice(at, 1);
 	}
 
 	// Where group `key` must start and the start above it its frames and end stay below: the
@@ -3729,6 +3738,8 @@ export class Producer {
 		const key = entry.group.start;
 		if (late) {
 			entry.unverified = true;
+			// A plain frame reports progress before committing its span admission.
+			if (this.#cached.get(key) === entry) this.#removeHeldStamp(key);
 			for (const mirror of entry.mirrors.values()) hooks.unverifyGroup(mirror);
 			return;
 		}
@@ -3884,6 +3895,7 @@ export class Producer {
 			// any copy says.
 			if (toStreamCode(error) === StreamCode.Skip) this.#skipCopy(entry);
 			else {
+				this.#removeHeldStamp(group.start);
 				if (!fetched) this.#state.failedLive.add(group.start);
 				this.#withhold(entry);
 			}
@@ -3923,6 +3935,7 @@ export class Producer {
 		sortedInsert(this.#keys, group.start);
 		// Held again, so it is no longer gone.
 		const gone = lowerBound(this.#departed, key);
+		if (!fetched) sortedRemove(this.#stamps, key);
 		if (!fetched && this.#departed[gone]?.start === key) this.#departed.splice(gone, 1);
 		this.#fills.arrived(group.start);
 		this.#advance(group.start, !fetched);
@@ -3947,6 +3960,12 @@ export class Producer {
 		}
 		// Follow the group's frames as they land, past the head `#advance` already named.
 		const stop = hooks.groupProgress(group, (total) => {
+			if (!entry.unverified && total === hooks.groupOffset(group) + 1 && this.#cached.get(key) === entry) {
+				const stamp = hooks.groupSpan(group).first;
+				// A live departure still bounds readers after the fetched copy goes.
+				if (stamp && (!fetched || this.#stamps[lowerBound(this.#stamps, key)]?.start !== key))
+					sortedInsert(this.#stamps, { start: key, stamp, held: true });
+			}
 			if (total > hooks.groupOffset(group)) this.#advanceObject({ group: group.start, frame: total - 1 });
 			// A frame can change an owed hole's reach or drift edge without adding a group.
 			for (const sink of this.#sinks)
@@ -4998,9 +5017,9 @@ type Passed = {
 
 // The groups a drift is judged within when not this reader's own window: every group, as for a
 // fetch, or a logical reader's window for a group moved onto this copy.
-type Scope = (key: bigint) => boolean;
+type Scope = Pick<Window, "contains" | "next">;
 
-const WHOLE: Scope = () => true;
+const WHOLE: Scope = { contains: () => true, next: (from) => from };
 
 // An ordered read's state, mirroring the Rust `Ordered`: a group read and held back because a gap
 // below it goes first, the gaps found and not returned yet (sorted and disjoint), and one past
@@ -5025,7 +5044,6 @@ type Superseded = { successor?: Successor };
 // found above one key serves every later key below it. Mirrors the Rust `Walk`.
 type Walk = {
 	arrival(key: bigint): GroupConsumer | undefined;
-	successor(key: bigint): { start: bigint; stamp: Timestamp } | undefined;
 	departed(key: bigint, held: bigint | undefined): Departed | undefined;
 };
 
@@ -5314,28 +5332,29 @@ export class Subscriber {
 		return { ...this.#drift(WHOLE), budget: named.clamped(bound), named, bound };
 	}
 
-	// Groups never overlap, so the first stamped group above the key has the lowest
-	// known timestamp. An empty group starts the wall clock but gives no media bound. Paired with
-	// the lowest key it holds for: a departure record's own key when the stamp came from a group
-	// gone above it, since a lookup from that key no longer sees it.
-	#successor(key: bigint, end?: bigint, scope?: Scope): { start: bigint; stamp: Timestamp } | undefined {
-		const held = this.#after(key, end, (group) => hooks.groupMinimum(group) !== undefined, scope);
-		const until = held?.start ?? end;
+	// Seek past empty groups. A held copy can fail or disappear from this reader's timeline.
+	#successor(key: bigint, end?: bigint, scope?: Scope): Timestamp | undefined {
 		const producer = this.#state.producer;
-		const departed = producer ? departedOf(producer) : [];
-		for (let i = lowerBound(departed, key + 1n); i < departed.length; i++) {
-			if (until !== undefined && departed[i].start >= until) break;
-			const first = departed[i].first;
-			if (
-				first &&
-				(until === undefined || first.start < until) &&
-				this.#judges(departed[i].start, scope) &&
-				this.#judges(first.start, scope)
-			)
-				return { start: departed[i].start, stamp: first.stamp };
+		if (!producer) return undefined;
+		const stamps = stampsOf(producer);
+		const window = scope ?? (this.#fetch ? WHOLE : this.#window);
+		let i = lowerBound(stamps, key + 1n);
+		while (i < stamps.length) {
+			const { start, stamp, held } = stamps[i++];
+			if (end !== undefined && start >= end) break;
+			const next = window.next(start);
+			if (next === undefined) break;
+			if (next > start) {
+				i = lowerBound(stamps, next);
+				continue;
+			}
+			if (held) {
+				const group = this.#held(start);
+				if (!group || hooks.groupFailed(group)) continue;
+			}
+			return stamp;
 		}
-		const stamp = held && hooks.groupMinimum(held);
-		return held && stamp && { start: held.start, stamp };
+		return undefined;
 	}
 
 	// The group after `key` that starts its wall clock: like {@link #successor}, but
@@ -5369,7 +5388,7 @@ export class Subscriber {
 	// Whether group `key` counts toward the drift edge: inside the window, or the `scope` judged
 	// within instead, every group for a fetch.
 	#judges(key: bigint, scope = this.#fetch ? WHOLE : undefined): boolean {
-		return scope ? scope(key) : this.#window.contains(key);
+		return (scope ?? this.#window).contains(key);
 	}
 
 	// The first servable group after `key` below `end` that `counts`.
@@ -5457,22 +5476,6 @@ export class Subscriber {
 		);
 	}
 
-	// {@link #stale} for keys judged lowest first, along one walk under `drift` and another over the
-	// whole track for its max age, so a run of groups costs one search, not one per key. Mirrors the
-	// Rust `Judge`.
-	#staleness(drift: Drift): (key: bigint) => Stale | undefined {
-		const along = { own: true, walk: this.#walk(drift) };
-		let whole: Walked | undefined;
-		return (key) => {
-			const fetched = this.#maxAgePast(key, drift);
-			if (fetched !== undefined) {
-				whole ??= { own: true, walk: this.#walk(fetched) };
-				if (this.#driftedAt(key, fetched, false, undefined, whole)) return "maxAge";
-			}
-			return this.#driftedAt(key, drift, false, undefined, along) ? "budget" : undefined;
-		};
-	}
-
 	// The track's max age against the whole track, as {@link #driftFetched} judges it, when `drift`
 	// stops short of it past `key`: a cap, a window that ends, such as a bounded range, or a gap
 	// between `key` and the run reaching past every group. Its own budget only
@@ -5543,14 +5546,13 @@ export class Subscriber {
 		const received = receivedCopy(producer);
 		const feed = received ? (vouch ? vouchedFeed(producer) : sourceStart(producer)) : undefined;
 		let from = typeof feed === "bigint" ? max(placed, feed) : placed;
-		const stale = this.#staleness(drift);
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
 			if (received && !this.#state.drops.givenUp(from, group.start, budget)) break;
-			if (!stale(group.start)) return group.start;
+			if (!this.#stale(group.start, drift)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
@@ -5569,14 +5571,13 @@ export class Subscriber {
 		const whole = this.#drift(WHOLE, cap);
 		const drift = { ...whole, budget: Budget.uniform(budget).clamped(whole.bound) };
 		let from = placed;
-		const stale = this.#staleness(drift);
 		const timeline = this.#state.timeline;
 		for (let i = lowerBound(timeline, from); i < timeline.length; i++) {
 			const group = timeline[i];
 			if (cap !== undefined && group.start >= cap) break;
 			// An aborted group cannot start a join.
 			if (hooks.groupFailed(group)) continue;
-			if (!stale(group.start)) return group.start;
+			if (!this.#stale(group.start, drift)) return group.start;
 			from = group.start + 1n;
 		}
 		return from;
@@ -5618,9 +5619,7 @@ export class Subscriber {
 	#reach(key: bigint, end: bigint | undefined, scope?: Scope, walked?: Walked): number | undefined {
 		const ended = walked?.own === false ? undefined : this.#held(key)?.end;
 		if (ended !== undefined) return this.#presented(ended);
-		const walk = walked?.walk;
-		const successor = walk ? walk.successor(key) : this.#successor(key, end, scope);
-		return successor?.stamp.asMillis();
+		return this.#successor(key, end, scope)?.asMillis();
 	}
 
 	// When the wall clock starts: the cached `arrival`'s arrival, or that of the one `held`
@@ -5918,7 +5917,6 @@ export class Subscriber {
 		};
 		return {
 			arrival: reuse((key) => this.#arrival(key, drift.end, drift.scope)),
-			successor: reuse((key) => this.#successor(key, drift.end, drift.scope)),
 			departed,
 		};
 	}
@@ -5988,12 +5986,11 @@ export class Subscriber {
 			}
 		}
 		// Only the buffered groups are in key order, so only they share a walk.
-		const stale = drift && this.#staleness(drift);
 		for (let index = lowerBound(groups, start); index < groups.length; index++) {
 			const key = groups[index].start;
 			if ((end !== undefined && key >= end) || (lowest !== undefined && key >= lowest)) break;
 			if (!this.#window.contains(key) || delivered.has(key)) continue;
-			if (!stale?.(key)) return key;
+			if (!drift || !this.#stale(key, drift)) return key;
 		}
 		return lowest;
 	}
@@ -6859,7 +6856,7 @@ export class Subscriber {
 		if (below > 0) steps.splice(0, below);
 
 		const departed = departedOf(producer);
-		const walked = { own: true, walk: this.#walk(drift) };
+		const stamps = stampsOf(producer);
 		let at = max(steps[steps.length - 1]?.key ?? floor, floor);
 		let reach = steps[steps.length - 1]?.reach ?? Number.NEGATIVE_INFINITY;
 		for (;;) {
@@ -6872,11 +6869,13 @@ export class Subscriber {
 				at = next;
 				continue;
 			}
-			const here = this.#reach(at, drift.end, drift.scope, walked);
+			const here = this.#reach(at, drift.end, drift.scope);
 			if (here === undefined || edge.at - here < widest) return { floor, passed: at };
 			// The keys sharing its reach: a cached group alone, else up to the next group cached or gone.
 			const index = lowerBound(timeline, at);
 			let next = timeline[index]?.start === at ? at + 1n : (timeline[index]?.start ?? edge.key);
+			const stamp = stamps[lowerBound(stamps, at + 1n)];
+			if (stamp && stamp.start < next) next = stamp.start;
 			const gone = departed[lowerBound(departed, at + 1n)];
 			if (gone && gone.start < next) next = gone.start;
 			reach = Math.max(reach, here);
@@ -7074,6 +7073,11 @@ export class Subscriber {
 		const cuts = new Set<bigint>();
 		const producer = this.#state.producer;
 		if (producer && !this.#arrivals) {
+			const stamps = stampsOf(producer);
+			for (let i = lowerBound(stamps, start + 1n); i < stamps.length && stamps[i].start < end; i++) {
+				if (drift.end !== undefined && stamps[i].start >= drift.end) break;
+				if (!stamps[i].held && this.#judges(stamps[i].start, drift.scope)) cuts.add(stamps[i].start);
+			}
 			const departed = departedOf(producer);
 			for (let i = lowerBound(departed, start + 1n); i < departed.length && departed[i].start < end; i++) {
 				const gone = departed[i].start;
@@ -7841,7 +7845,7 @@ export class Subscriber {
 			if (within) {
 				// Judged under the logical reader's budget, as the Rust `Recover::poll_budget` gives it.
 				drift = () => {
-					const own = subscriber.#drift(within.contains, within.end(), { from: within.openFrom() });
+					const own = subscriber.#drift(within, within.end(), { from: within.openFrom() });
 					const named = within.budget();
 					return { ...own, budget: named.clamped(own.bound), named };
 				};
@@ -9766,13 +9770,14 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (start >= end || !producer) return false;
 		let owes = false;
-		// The gap's first owed group stands for the rest only under its own budget, so each stretch
-		// under another is judged by its own first.
+		// A verdict extends only to the next budget, arrival or stamped successor.
 		for (const [part] of drift.budget.runs(start, end)) {
-			const owed = this.#firstOwed(producer, part.start, part.end);
-			if (!owed) continue;
-			owes = true;
-			if (this.#holdsOrder(owed, drift)) return true;
+			for (const run of this.#splitRun(part.start, part.end, drift)) {
+				const owed = this.#firstOwed(producer, run.start, run.end);
+				if (!owed) continue;
+				owes = true;
+				if (this.#holdsOrder(owed, drift)) return true;
+			}
 		}
 		if (owes) return false;
 		// A fill still owes a group below, which lands as a group does. Its staleness deadline wakes
@@ -9790,8 +9795,10 @@ export class Subscriber {
 		if (!producer) return false;
 		for (const [part, budget] of drift.budget.runs(start, end)) {
 			if (budget <= than) continue;
-			const owed = this.#firstOwed(producer, part.start, part.end);
-			if (owed && this.#holdsOrder(owed, drift)) return true;
+			for (const run of this.#splitRun(part.start, part.end, drift)) {
+				const owed = this.#firstOwed(producer, run.start, run.end);
+				if (owed && this.#holdsOrder(owed, drift)) return true;
+			}
 		}
 		return false;
 	}

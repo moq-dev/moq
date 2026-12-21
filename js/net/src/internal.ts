@@ -683,6 +683,7 @@ export interface ReadGroupFrame {
  * that reader's cursor cap. Not the copy's own, which a route switch starts at its boundary.
  */
 export interface Within {
+	next: (from: bigint) => bigint | undefined;
 	contains: (key: bigint) => boolean;
 	end: () => bigint | undefined;
 	/** Where the reader's window runs past every group from (see `Window.openFrom`). */

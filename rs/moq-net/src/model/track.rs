@@ -958,6 +958,9 @@ pub(crate) struct CacheState {
 	// The keys in `lookup` the live feed holds ([`Slot::visible`]): the searches for
 	// live content walk these, so fetched backfill between them costs nothing.
 	visible: BTreeSet<u64>,
+	// First verified timestamps of live groups, plus the lowest departed stamp per cache gap.
+	// A first frame publishes under a shared track guard so it wakes only affected readers.
+	stamps: std::sync::RwLock<BTreeMap<u64, Timestamp>>,
 	contents: group::Contents,
 
 	// Out-of-cache copies: detached writers, shed-frame flights, re-offer holds, and lent heads.
@@ -1088,18 +1091,6 @@ pub(super) use routed::{RouteProducer, RouteRequest};
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
 	arrived: crate::clock::Instant,
-	/// The lowest-keyed stamped group among it and those gone above it before the next cached
-	/// group, and its first timestamp, which bounds the reach of the groups below it. Keyed by
-	/// its own group, so a reader not serving that group never judges by it.
-	first: Option<(u64, Timestamp)>,
-}
-
-impl Departed {
-	/// Keep the lower-keyed of this record's stamped group and `other`, so no merge order can
-	/// lose or raise the bound.
-	fn keep_lowest(&mut self, other: Option<(u64, Timestamp)>) {
-		self.first = self.first.into_iter().chain(other).min_by_key(|&(key, _)| key);
-	}
 }
 
 /// A publisher-produced group in [`CacheState::arrival`].
@@ -1152,8 +1143,8 @@ pub(crate) use consumer::{FetchOptions, Opening};
 use cursor::Pick;
 pub(crate) use cursor::Rank;
 use cursor::{
-	Above, Admitted, Cursor, DropCursor, Edge, Filter, Judge, LiveWalk, PresentationEdge, Published, Servable, Walk,
-	WholeEdge, since_of,
+	Admitted, Cursor, DropCursor, Edge, Filter, LiveWalk, PresentationEdge, Published, Servable, Walk, WholeEdge,
+	since_of,
 };
 pub(super) use cursor::{FoldTerms, Live, Peeked, Scan};
 #[cfg(test)]

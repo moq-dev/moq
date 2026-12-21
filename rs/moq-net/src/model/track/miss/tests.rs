@@ -859,11 +859,10 @@ fn adopting_a_prefix_rejudges_a_parked_fill() {
 	assert_eq!(given_up.first().map(|(run, _)| run.clone()), Some(1..2));
 }
 
-/// A departure record a reader does not serve judges none of its stretch, even when the stamp
-/// it keeps came from a group gone above it that the reader serves: that stamp bounds only the
-/// keys below its own group, while the stretch shares one verdict up to the next group cached.
+/// A departed stamp bounds only wanted keys below it, even when the preceding
+/// empty departure is outside the reader's window.
 #[test]
-fn a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key() {
+fn a_departed_stamp_splits_the_wanted_keys() {
 	use super::super::super::subscription::Cover;
 
 	let broadcast = crate::broadcast::Info::default().produce();
@@ -885,7 +884,7 @@ fn a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key() {
 			false => groups.push(group),
 		}
 	}
-	// 900 leaves after the empty 500, so the record at 500 keeps 900's stamp.
+	// 900 leaves after the empty 500. Each bounds a different clock.
 	for key in [500, 900] {
 		track.modify().unwrap().evict_group(key, crate::group::Abort::Evicted);
 	}
@@ -902,6 +901,7 @@ fn a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key() {
 	misses.wanted.insert(300..301);
 	misses.wanted.insert(1500..1501);
 	let (stale, _) = misses.expired(&state, &drift, &kio::Waiter::noop(), &mut Fresh::default());
+	assert!(stale.contains(&300), "900 bounds 300 even outside 500's range");
 	// 2000 bounds 1500 at 1 s behind the edge, inside the budget.
 	assert!(!stale.contains(&1500), "1500 is fresh: {stale:?}");
 	// Each wanted key judged alone agrees.

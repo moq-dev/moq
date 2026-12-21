@@ -582,9 +582,7 @@ impl TrackState {
 		expired
 	}
 
-	/// Record live group `key`, which the cache let go of, for the groups below it: the
-	/// lowest one gone between two cached groups shadows any above it, keeping the lowest
-	/// start known among them, since any higher frame bounds the groups below.
+	/// Retain wall and media bounds independently. The earliest arrival by key can be empty.
 	pub(super) fn depart(&mut self, key: u64, slot: &Slot) {
 		if !slot.is_shown() {
 			if slot.succeeds() {
@@ -603,24 +601,41 @@ impl TrackState {
 			.range(..key)
 			.next_back()
 			.map_or(0, |(&below, _)| below + 1);
-		let first = self.started_at(slot).map(|stamp| (key, stamp));
-		if let Some((&lower_key, lower)) = self.data.eviction.departed.range_mut(below..key).next() {
-			lower.keep_lowest(first);
-			self.cache.record_change(lower_key);
-			return;
+		if let Some(stamp) = self.started_at(slot) {
+			self.data
+				.stamps
+				.get_mut()
+				.unwrap_or_else(PoisonError::into_inner)
+				.insert(key, stamp);
+			self.trim_stamps(key);
 		}
-		self.data.eviction.departed.insert(
-			key,
-			Departed {
-				arrived: slot.arrived,
-				first,
-			},
-		);
-		self.forget_departed_above(key);
+		if self.data.eviction.departed.range(below..key).next().is_none() {
+			self.data
+				.eviction
+				.departed
+				.insert(key, Departed { arrived: slot.arrived });
+			self.forget_departed_above(key);
+		}
 	}
 
-	/// Forget the group gone between `key` and the next cached group: the record at or below
-	/// `key` shadows it now, and keeps its stamped group if lower.
+	/// Removing a slot joins its two gaps. Keep only the lowest stamp in the joined gap.
+	fn trim_stamps(&mut self, key: u64) {
+		let state = &mut **self;
+		let c = &mut state.data;
+		let lo = c.lookup.range(..key).next_back().map_or(0, |(&k, _)| k + 1);
+		let hi = c
+			.lookup
+			.range(key..)
+			.next()
+			.map_or(Bound::Unbounded, |(&k, _)| Bound::Excluded(k));
+		let stamps = c.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
+		while let Some((&extra, _)) = stamps.range((Bound::Included(lo), hi)).nth(1) {
+			stamps.remove(&extra);
+			state.cache.record_change(extra);
+		}
+	}
+
+	/// Forget the arrival shadowed by a lower departure in this gap.
 	pub(super) fn forget_departed_above(&mut self, key: u64) {
 		let Some(from) = key.checked_add(1) else {
 			return;
@@ -633,15 +648,8 @@ impl TrackState {
 		let Some(&shadowed) = shadowed.map(|(key, _)| key) else {
 			return;
 		};
-		let departed = &mut self.data.eviction.departed;
-		let gone = departed.remove(&shadowed).and_then(|gone| gone.first);
-		let shadow = departed.range_mut(..=key).next_back().map(|(&shadow, record)| {
-			record.keep_lowest(gone);
-			shadow
-		});
-		for changed in std::iter::once(shadowed).chain(shadow) {
-			self.cache.record_change(changed);
-		}
+		self.data.eviction.departed.remove(&shadowed);
+		self.cache.record_change(shadowed);
 	}
 
 	/// The live group gone just above `key` in `servable`, when the cache let it go below
@@ -666,10 +674,14 @@ impl TrackState {
 		servable: &'a Servable,
 	) -> impl Iterator<Item = ops::Range<u64>> + 'a {
 		let from = keys.start.saturating_add(1);
-		let inside = (from < keys.end).then(|| self.data.eviction.departed.range(from..keys.end));
+		let mut cuts = BTreeSet::new();
+		if from < keys.end {
+			let stamps = self.data.stamps.read().unwrap_or_else(PoisonError::into_inner);
+			cuts.extend(stamps.range(from..keys.end).map(|(&key, _)| key));
+			cuts.extend(self.data.eviction.departed.range(from..keys.end).map(|(&key, _)| key));
+		}
 		let mut start = keys.start;
-		(inside.into_iter().flatten())
-			.map(|(&gone, _)| gone)
+		cuts.into_iter()
 			.filter(|&gone| servable.contains(gone))
 			.chain(std::iter::once(keys.end))
 			.map(move |end| {
@@ -1923,11 +1935,11 @@ impl TrackState {
 
 	/// A whole group's declared end wins. Otherwise any higher frame bounds this group
 	/// or hole, since groups never overlap. A walk can judge a hole even at a held key.
-	pub(super) fn reach<'a>(&'a self, key: u64, own: bool, above: &mut Walk<'a>) -> Option<Timestamp> {
+	pub(super) fn reach(&self, key: u64, own: bool, servable: &Servable) -> Option<Timestamp> {
 		if own && let Some(end) = self.own_end(key) {
 			return Some(end);
 		}
-		above.successor().map(|(_, stamp)| stamp)
+		self.successor(key, servable, None).map(|(_, stamp)| stamp)
 	}
 
 	/// The track's timescale, or `None` on a scale-less track, or before its info is known.
@@ -1966,72 +1978,43 @@ impl TrackState {
 
 	/// The lowest known timestamp above `key`. Groups never overlap and frames never
 	/// decrease, so take the first stamped group and its first known frame, even on a tail.
-	/// Paired with the lowest key it holds for: a departure record's own key when the stamp
-	/// came from a group gone above it, since a lookup from that key no longer sees it. Such a
-	/// record counts only for a reader serving its own key too: one judging the keys up to its
-	/// next served group by their lowest would carry the stamp past the group it bounds.
 	pub(super) fn successor(
 		&self,
 		key: u64,
 		servable: &Servable,
 		waiter: Option<&kio::Waiter>,
 	) -> Option<(u64, Timestamp)> {
-		self.successor_below(key, servable, waiter, None)?.successor
-	}
-
-	/// [`Self::successor`] of `key`, given what a search from a key `above` it found: only the keys
-	/// up to that one are searched, so a walk down the keys scans each group once.
-	pub(super) fn successor_below(
-		&self,
-		key: u64,
-		servable: &Servable,
-		waiter: Option<&kio::Waiter>,
-		above: Option<Above>,
-	) -> Option<Above> {
 		self.timescale()?;
 		let from = key.checked_add(1)?;
-		let ceil = above.map(|above| above.from);
-		debug_assert!(ceil.is_none_or(|ceil| key < ceil), "searched down from above");
-		let near = self
-			.find_servable(servable, from, false, |slot| {
-				if ceil.is_some_and(|ceil| slot.group.start > ceil) {
-					return Some(None);
-				}
-				if !slot.succeeds() || !slot.group.is_started() {
-					return None;
-				}
-				let stamp = slot.group.timestamp()?;
-				if let Some(waiter) = waiter
-					&& slot.group.poll_aborted(waiter).is_ready()
-					&& !slot.group.is_released()
-				{
-					return None;
-				}
-				Some(Some((slot.group.start, stamp)))
-			})
-			.flatten();
-		let held = near.or(above.and_then(|above| above.held));
-		// The records `above` never saw: below the group found here, or up to where it searched from.
-		let until = match (near, ceil) {
-			(Some((near, _)), _) => Bound::Excluded(near),
-			(None, Some(ceil)) => Bound::Included(ceil),
-			(None, None) => held.map_or(Bound::Unbounded, |(held, _)| Bound::Excluded(held)),
+		let (from, end) = match servable {
+			Servable::Run { start, end } => (from.max(*start), *end),
+			Servable::Runs(runs) => (from, runs.cap),
 		};
-		let mut departed = (self.data.eviction.departed).range((Bound::Included(from), until));
-		let record = departed.find_map(|(&key, gone)| {
-			let (source, stamp) = gone.first?;
-			(servable.contains(key) && servable.contains(source) && held.is_none_or(|(held, _)| source < held))
-				.then_some((key, stamp))
-		});
-		let successor = match (near, above) {
-			(None, Some(above)) => record.or(above.successor),
-			_ => record.or(held),
-		};
-		Some(Above {
-			from: key,
-			held,
-			successor,
-		})
+		if end.is_some_and(|end| end <= from) {
+			return None;
+		}
+		let hi = end.map_or(Bound::Unbounded, Bound::Excluded);
+		let stamps = self.data.stamps.read().unwrap_or_else(PoisonError::into_inner);
+		let mut candidates = stamps.range((Bound::Included(from), hi));
+		while let Some((&at, &stamp)) = candidates.next() {
+			// Jump between the two indexes so neither excluded stamps nor empty runs cost a scan.
+			if let Servable::Runs(runs) = servable
+				&& !runs.groups.contains(at)
+			{
+				let next = runs.groups.first(at, end.map_or(u64::MAX, |cap| cap - 1))?;
+				candidates = stamps.range((Bound::Included(*next.start()), hi));
+				continue;
+			}
+			// A fetched copy leaves the live departure at its key intact.
+			if let Some(slot) = self.data.lookup.get(&at).filter(|slot| slot.visible)
+				&& (!slot.succeeds()
+					|| waiter.is_some_and(|w| slot.group.poll_aborted(w).is_ready() && !slot.group.is_released()))
+			{
+				continue;
+			}
+			return Some((at, stamp));
+		}
+		None
 	}
 
 	/// The group after `key` that starts its wall clock: like [`Self::successor`], but
@@ -2149,7 +2132,16 @@ impl TrackState {
 
 	/// [`Self::is_stale`], saying why: the max age first, whose verdict no wider budget overturns.
 	pub(super) fn stale(&self, key: u64, edge: &Edge, budget: Duration) -> Option<Stale> {
-		Judge::new(self, edge).stale(key, budget)
+		if key < self.cache_floor(budget) {
+			return Some(Stale::Budget);
+		}
+		if !self.data.lookup.contains_key(&key) {
+			return None;
+		}
+		if self.aged_past(key, edge) {
+			return Some(Stale::MaxAge);
+		}
+		self.drifted(key, edge, budget).then_some(Stale::Budget)
 	}
 
 	/// Whether group `key` is past the track's max age against the whole track, where the
@@ -2157,8 +2149,8 @@ impl TrackState {
 	/// ends before the track does, such as a bounded range, still never gets a group a fetch of
 	/// it refuses as old. Its own budget only ever judges within its window; the max age is the
 	/// publisher's, and holds whatever follows the window. Within it, the reader's budget, never
-	/// wider than the max age, already judges what this would. `whole` walks the whole track.
-	pub(super) fn aged_past<'a>(&'a self, key: u64, edge: &Edge, whole: &mut Walk<'a>) -> bool {
+	/// wider than the max age, already judges what this would.
+	pub(super) fn aged_past(&self, key: u64, edge: &Edge) -> bool {
 		let Some(bound) = self.max_age_past(key, &edge.servable) else {
 			return false;
 		};
@@ -2169,8 +2161,7 @@ impl TrackState {
 			whole: WholeEdge::default(),
 			servable: Servable::ALL,
 		};
-		whole.key = key;
-		self.drifted_by(key, &all, bound, true, whole)
+		self.drifted(key, &all, bound)
 	}
 
 	/// The track's max age, when `servable` stops short of the whole track past `key`, so that
@@ -2218,12 +2209,11 @@ impl TrackState {
 			FeedStart::Declared(start) | FeedStart::Resolved(start) if received => placed.max(start),
 			_ => placed,
 		};
-		let mut judge = Judge::new(self, &edge);
 		for (&key, _) in self.walked(from..) {
 			if received && !self.given_up_for(from..key, budget) {
 				break;
 			}
-			if !judge.is_stale(key, budget) {
+			if !self.is_stale(key, &edge, budget) {
 				return key;
 			}
 			from = key.saturating_add(1);
@@ -2246,9 +2236,8 @@ impl TrackState {
 		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
 		let edge = self.drift_edge(&Servable::ALL.below(cap));
 		let mut from = placed;
-		let mut judge = Judge::new(self, &edge);
 		for (&key, _) in self.walked(placed..cap.unwrap_or(u64::MAX).max(placed)) {
-			if !judge.is_stale(key, budget) {
+			if !self.is_stale(key, &edge, budget) {
 				return key;
 			}
 			from = key.saturating_add(1);
@@ -2321,7 +2310,7 @@ impl TrackState {
 			return true;
 		}
 		self.live_above(key, edge)
-			.is_some_and(|live| live.behind(self.reach(key, own, above), budget))
+			.is_some_and(|live| live.behind(self.reach(key, own, &edge.servable), budget))
 	}
 
 	/// Whether every key in `keys` that `delivered` lacks has [`Self::drifted`] past `budget`,
@@ -2500,10 +2489,9 @@ impl TrackState {
 				end
 			}
 			None => {
-				// A departure can carry a stamp from anywhere up to the next held stamp.
-				let above = self.successor_below(key, servable, Some(waiter), None);
-				drifting.read = above.and_then(|above| above.held.map(|(at, _)| at));
-				let Some((_, stamp)) = above.and_then(|above| above.successor) else {
+				let above = self.successor(key, servable, Some(waiter));
+				drifting.read = above.map(|(at, _)| at);
+				let Some((_, stamp)) = above else {
 					return drifting;
 				};
 				stamp
@@ -3029,23 +3017,46 @@ impl TrackState {
 		}
 		let cache = self.cache.clone();
 		let c = &mut self.data;
+		let mut removed = Vec::new();
 		c.lookup.retain(|&key, slot| {
 			let keep = slot.copies().any(group::Handle::is_finished);
+			if !keep {
+				removed.push(key);
+			}
 			if !keep && slot.succeeds() {
 				cache.group_loosened(key);
 			}
 			keep
 		});
 		let lookup = &c.lookup;
-		c.visible.retain(|key| lookup.contains_key(key));
 		cache.spans().retain(|key| lookup.contains_key(&key));
+		// All discarded slots already share their final gaps. A live stamp awaiting
+		// removal must not displace a departed stamp in the same gap.
+		for &key in &removed {
+			self.remove_live(key);
+		}
+		for key in removed {
+			self.trim_stamps(key);
+		}
 		(resume, OpenGroups { groups, err })
+	}
+
+	/// A fetched slot can share its key with a prior live departure.
+	fn remove_live(&mut self, key: u64) {
+		if self.data.visible.remove(&key) {
+			self.data
+				.stamps
+				.get_mut()
+				.unwrap_or_else(PoisonError::into_inner)
+				.remove(&key);
+		}
 	}
 
 	/// Take `key` out of the cache, along with its checked span.
 	pub(super) fn remove_slot(&mut self, key: u64) -> Option<Slot> {
 		let slot = self.data.lookup.remove(&key)?;
-		self.data.visible.remove(&key);
+		self.remove_live(key);
+		self.trim_stamps(key);
 		// Even a group that bounds nothing below it was a reader's own key to judge.
 		self.cache.record_change(key);
 		// The groups gone on either side of it now lie between the same two cached groups.
@@ -3432,6 +3443,13 @@ impl TrackState {
 			}
 			self.cache.record_change(key);
 		}
+		if visible || replaced.as_ref().is_some_and(|slot| slot.visible) {
+			let stamps = self.data.stamps.get_mut().unwrap_or_else(PoisonError::into_inner);
+			stamps.remove(&key);
+			if visible && let Some(stamp) = group.timestamp() {
+				stamps.insert(key, stamp);
+			}
+		}
 		match visible {
 			true => {
 				// Held again, so it is no longer gone.
@@ -3489,7 +3507,13 @@ impl TrackState {
 			_ => return false,
 		}
 		// A multi-range reader may skip the nearer group that limits wake_landed.
-		if group.timestamp().is_some() {
+		let mut stamps = self.data.stamps.write().unwrap_or_else(PoisonError::into_inner);
+		let stamp = group.timestamp();
+		if let Some(stamp) = stamp {
+			stamps.insert(key, stamp);
+		}
+		drop(stamps);
+		if stamp.is_some() {
 			self.cache.record_change(key);
 		}
 		self.wake_landed(key);
@@ -4814,6 +4838,11 @@ impl TrackState {
 		}
 		// Nor does anything it let go of bound this track's groups or edge.
 		self.data.eviction.departed.clear();
+		self.data
+			.stamps
+			.get_mut()
+			.unwrap_or_else(PoisonError::into_inner)
+			.clear();
 		self.data.eviction.departed_edge = None;
 		Err(err)
 	}
@@ -5063,6 +5092,24 @@ impl TrackState {
 	pub(in super::super) fn abandon_group(producer: &kio::Producer<Self>, key: u64) {
 		if let Ok(mut state) = Self::modify(producer) {
 			state.reclaim_abandoned(key);
+			// A copy hold can keep a failed live slot in lookup after its stamp stops counting.
+			if state
+				.data
+				.lookup
+				.get(&key)
+				.is_some_and(|slot| slot.visible && !slot.succeeds())
+			{
+				let removed = state
+					.data
+					.stamps
+					.get_mut()
+					.unwrap_or_else(PoisonError::into_inner)
+					.remove(&key)
+					.is_some();
+				if removed {
+					state.cache.record_change(key);
+				}
+			}
 		}
 	}
 

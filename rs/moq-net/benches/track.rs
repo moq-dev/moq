@@ -1077,6 +1077,26 @@ mod drops {
 	}
 }
 
+#[cfg(feature = "_fuzz")]
+fn empty_reader(empty: u64) -> (moq_net::fuzz::EmptyJoin, u64) {
+	(moq_net::fuzz::EmptyJoin::new(empty), empty)
+}
+
+/// Drain empty groups individually, each judged against the same stamped successor.
+#[cfg(feature = "_fuzz")]
+#[bench(args = [16u64, 256, 4096], setup = empty_reader, items = |empty| empty)]
+fn track_empty_read(setup: &(moq_net::fuzz::EmptyJoin, u64)) {
+	let (join, empty) = setup;
+	let mut reader = join.reader();
+	let waiter = kio::Waiter::noop();
+	for key in (1..=empty + 1).rev() {
+		let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) else {
+			panic!("missing group {key}");
+		};
+		assert_eq!(group.start, key);
+	}
+}
+
 /// One live join over a run of empty groups beneath a stamped edge whose span outruns the
 /// join's budget (built with the `_fuzz` feature, which reaches the crate-private join).
 #[cfg(feature = "_fuzz")]

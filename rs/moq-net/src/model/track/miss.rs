@@ -2152,7 +2152,8 @@ impl Misses {
 		// the keys above it start a stretch judged by their own successor. The stretch ends
 		// at the next live group or the budget's edge too, and the lookup stops there: past
 		// it the keys have another successor, found afresh from where the next stretch starts.
-		let ceiling = bound.into_iter().chain(edge).min();
+		// A departed timestamp can lie above an empty departure outside the window.
+		let ceiling = bound.into_iter().chain(edge).chain(drifting.read).min();
 		let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
 		let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
 		// A group the cache holds that no walk hands out, such as one the publisher cut, is judged

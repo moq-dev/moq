@@ -206,8 +206,8 @@ impl Slot {
 /// Heap the track keeps per cached group, excluding the group itself
 /// ([`group::CACHE_OVERHEAD`]).
 ///
-/// One [`Slot`] under its key in `lookup`, its key in `visible`, its start in
-/// `starts` once frame 0 arrives, a hint in each of `arrival` and `eviction.order`, plus at most one
+/// One [`Slot`] under its key in `lookup`, its key in `visible`, its stamp and one
+/// departed stamp above it in `stamps`, a hint in each of `arrival` and `eviction.order`, plus at most one
 /// group let go of above it in `eviction.departed`. Doubled
 /// because the containers run half empty in the worst case: a
 /// `BTreeMap` node sits between half and fully packed, and a `VecDeque` holds up to
@@ -216,7 +216,7 @@ impl Slot {
 pub(in super::super) const CACHE_OVERHEAD: u64 = 2
 	* (2 * size_of::<u64>()
 		+ size_of::<Slot>()
-		+ size_of::<(u64, Timestamp)>()
+		+ 2 * size_of::<(u64, Timestamp)>()
 		+ size_of::<Arrived>()
 		+ size_of::<(u64, u32)>()
 		+ size_of::<(u64, Departed)>()) as u64;

@@ -544,7 +544,6 @@ impl Fall {
 pub(super) struct Adopted {
 	now: Option<u64>,
 	latest: Option<Timestamp>,
-	first: bool,
 }
 
 /// The frames a copy of a group holds, from where it starts, which a successor copy of
@@ -4258,21 +4257,19 @@ impl Handle {
 				relay.last_before_end = relay.last_before_end.or(Some(offset as u64 - 1));
 			}
 		}
-		let first = self.mark_started();
+		self.mark_started();
 		let extra = metadata + growth + if state.content.is_none() { payload } else { 0 };
 		Some(Adopted {
 			now: state.charge.add(extra),
 			latest: head_latest,
-			first,
 		})
 	}
 
 	/// Settle a head [`Self::take_head`] adopted with the track and the cache: the group
 	/// counts as content now, as a first frame would make it.
 	pub(super) fn settle_head(&self, adopted: Adopted) {
-		if adopted.first {
-			self.reveal_started();
-		}
+		// An earlier prefix can lower an already started copy's indexed timestamp.
+		self.reveal_started();
 		self.cache.settle(adopted.now);
 		if let Some(latest) = adopted.latest {
 			self.cache.wakes().presented(latest);

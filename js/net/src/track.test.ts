@@ -2551,7 +2551,7 @@ test("an evicted successor still bounds the reach", async () => {
 });
 
 // An evicted empty group does not hide the stamped group the cache let go of above it, whichever
-// landed first: the lowest record keeps the lowest stamped group, which a reader not serving it
+// landed first: the index keeps the lowest stamped group, which a reader not serving it
 // never judges by. The budget outlasts the idle wait, so only media time can convict. Mirrors the
 // Rust `an_evicted_empty_group_keeps_the_start_evicted_above_it`.
 test("an evicted empty group keeps the start evicted above it", async () => {
@@ -2588,11 +2588,8 @@ test("an evicted empty group keeps the start evicted above it", async () => {
 	}
 });
 
-// A departure record a reader does not serve judges none of the owed keys around it, even with the
-// stamp of a group gone above it that the reader serves: that stamp bounds only the keys below its
-// own group, while a gap's lowest owed key stands for the rest. Mirrors the Rust
-// `a_stamp_kept_on_an_unserved_record_gives_up_no_fresh_key`.
-test("a stamp kept on an unserved record passes no fresh owed group", async () => {
+// Mirrors the Rust a_departed_stamp_splits_the_wanted_keys.
+test("a departed stamp passes only the owed keys below it", async () => {
 	const clock = manualTime(10_000);
 	const producer = receivedTrack({ timescale: Timescale.MILLI });
 	// A proven feed's holes stay owed however long the cache takes to let 500 and 900 go.
@@ -2622,8 +2619,9 @@ test("a stamp kept on an unserved record passes no fresh owed group", async () =
 				[1, 800n],
 			]),
 		});
-		// 900's stamp puts the keys below 500 past the budget, but 2000 bounds those from 800 at
+		// 900's stamp puts the keys below 900 past the budget, but 2000 bounds those from 900 at
 		// 1 s behind the edge, inside it.
+		expect(hooks.owes(subscriber, 1n, 900n)).toBe(false);
 		expect(hooks.owes(subscriber, 1n, 2000n)).toBe(true);
 		subscriber.close();
 		edge.finish();
@@ -6930,6 +6928,34 @@ test("track: a fresh start judges within the cap and defers to an answering upst
 		expect(hooks.freshStart(reader, 0n, 200, undefined)).toBe(0n);
 	} finally {
 		producer.close();
+	}
+});
+
+test("individual reads skip empty groups when seeking a timestamp", () => {
+	const clock = manualTime(10_000);
+	const producer = new TrackProducer("test", { maxAge: null, timescale: Timescale.MILLI });
+	const minimum = hooks.groupMinimum;
+	const reader = producer.subscribe({ ranges: [{ start: 0n, order: "ascending" }] });
+	try {
+		const empty = 256n;
+		for (let key = 0n; key < empty; key++) putGroup(producer, key);
+		putGroup(producer, empty, Number(empty));
+		let emptyReads = 0;
+		hooks.groupMinimum = (group) => {
+			if (group.start < empty) emptyReads++;
+			return minimum(group);
+		};
+		for (let key = 0n; key < empty; key++) {
+			const group = reader.tryRecvGroup();
+			expect(group?.start).toBe(key);
+			group?.close();
+		}
+		expect(emptyReads).toBe(0);
+	} finally {
+		hooks.groupMinimum = minimum;
+		reader.close();
+		producer.close();
+		clock.installed.close();
 	}
 });
 
