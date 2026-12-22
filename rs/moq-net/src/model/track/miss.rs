@@ -1563,7 +1563,12 @@ impl Misses {
 			if run.is_empty() {
 				continue;
 			}
-			for part in target(run.start..=run.end - 1).iter() {
+			let targeted = target(run.start..=run.end - 1);
+			// One left out for now, as while the feed's start is unknown, is judged once it is not.
+			for kept in targeted.gaps(&(run.start..=run.end - 1)) {
+				self.judged.remove(*kept.start()..*kept.end() + 1);
+			}
+			for part in targeted.iter() {
 				for gap in taken.gaps(*part.start()..*part.end() + 1) {
 					for judged in self.judged.overlapping(&gap) {
 						refills.insert(judged.start.max(gap.start)..judged.end.min(gap.end));
