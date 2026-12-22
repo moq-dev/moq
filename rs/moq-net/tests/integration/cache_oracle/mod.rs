@@ -124,6 +124,7 @@ fn a_fixed_bug_stays_fixed() {
 		"start_before_every_group",
 		"supersession_across_refetch",
 		"time_answered_by_nothing",
+		"time_in_retracted_group",
 		"told_drop_widened",
 		"unplaced_time_feeds_from_itself",
 	];

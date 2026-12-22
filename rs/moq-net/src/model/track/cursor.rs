@@ -3194,12 +3194,18 @@ impl Cursor {
 					}
 				}
 			};
+			// The group placing it, if a skip has since said none was ever there.
+			let retracted = match &lookup.stage {
+				Look::Placing(probe) => self.state.read().gone_cover(probe.key..probe.key.saturating_add(1)),
+				_ => false,
+			};
 			lookup.stage = Look::Done;
 			// Refused, or the group placing it aborted first: where the time falls is unknown, so
 			// the reads fail rather than guess from the cache. The ranges resolve afresh once they
-			// change, asking again.
+			// change, asking again. One retracted holds no time, so a lower one does.
 			let found = match found {
 				Ok(found) => found,
+				Err(_) if retracted => Found::Unanswered,
 				Err(err) => {
 					(self.filter.refused, self.filter.stale) = (Some(err), true);
 					*moved = true;
