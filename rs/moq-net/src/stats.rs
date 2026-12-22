@@ -213,11 +213,15 @@ use crate::{
 	util::{SendCell, shrink},
 };
 
+mod frames;
 mod lag;
 mod outcomes;
 mod routes;
 mod timeliness;
 mod windows;
+#[cfg(feature = "async")]
+pub(crate) use frames::SPAN;
+use frames::{Frame, Frames};
 pub(crate) use lag::{Frontier, Produced};
 pub use outcomes::{Endpoint, Failure, Failures, Outcome, Outcomes, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
@@ -3059,9 +3063,8 @@ impl Meter {
 #[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Delivery {
 	meter: Meter,
-	/// Each frame not yet wholly delivered, oldest first: where its payload starts and ends,
-	/// and whether it is the first of its group on this stream.
-	frames: std::collections::VecDeque<PendingFrame>,
+	/// Each frame not yet wholly delivered, oldest first.
+	frames: Frames,
 	/// The last write boundary, which can split a frame or its header.
 	written: u64,
 	/// Frames beyond the final transmitted prefix, pruned by a reset.
@@ -3099,12 +3102,18 @@ impl Delivery {
 
 	/// A frame whose payload is the stream's `start..start + size`, after every earlier one.
 	pub(crate) fn frame(&mut self, start: u64, size: u64, timestamp: Option<Timestamp>) {
-		self.frames.push_back(PendingFrame {
+		self.frames.push_back(Frame {
 			start,
 			end: start + size,
 			opens: std::mem::take(&mut self.opens),
 			timestamp,
 		});
+	}
+
+	/// The records of waiting frames held, and the room for them.
+	#[cfg(test)]
+	pub(crate) fn sizes(&self) -> (usize, usize) {
+		self.frames.sizes()
 	}
 
 	/// Whether a frame's payload the stream took before offset `written` waits on delivery.
@@ -3120,8 +3129,7 @@ impl Delivery {
 	/// Whether a frame waiting on delivery ends after stream offset `after`, at or before `through`.
 	pub(crate) fn ends_between(&self, after: u64, through: u64) -> bool {
 		self.frames
-			.iter()
-			.rev()
+			.iter_rev()
 			.find(|frame| frame.end <= through)
 			.is_some_and(|frame| frame.end > after)
 	}
@@ -3151,6 +3159,7 @@ impl Delivery {
 			}
 			self.frames.pop_front();
 		}
+		self.frames.shrink();
 		if let (Some((frontier, group)), Some(time)) = (&self.meter.frontier, newest) {
 			frontier.ack(*group, time);
 		}
@@ -3170,18 +3179,15 @@ impl Delivery {
 			.is_some_and(|frame| frame.start >= sent && frame.end > sent)
 		{
 			let frame = self.frames.pop_back().unwrap();
-			frame.discard(self.through, self.written, &mut self.discarded);
+			discard(&frame, self.through, self.written, &mut self.discarded);
 		}
-		if self.frames.capacity() > self.frames.len() * 2 {
-			self.frames.shrink_to_fit();
-		}
+		self.frames.shrink();
 	}
 
 	/// Whether stream offset `written` falls strictly within a waiting frame's payload.
 	pub(crate) fn within(&self, written: u64) -> bool {
 		self.frames
-			.iter()
-			.rev()
+			.iter_rev()
 			.find(|frame| frame.start < written)
 			.is_some_and(|frame| frame.end > written)
 	}
@@ -3199,10 +3205,9 @@ impl Delivery {
 			return;
 		}
 		// Frames wholly transmitted stay queued for their acknowledgment; skip them.
-		let first = self.frames.partition_point(|frame| frame.end <= self.sent);
 		let bytes: u64 = self
 			.frames
-			.range(first..)
+			.after(self.sent)
 			.take_while(|frame| frame.start < through)
 			.map(|frame| frame.payload(self.sent, through))
 			.sum();
@@ -3211,26 +3216,13 @@ impl Delivery {
 	}
 }
 
-struct PendingFrame {
-	start: u64,
-	end: u64,
-	opens: bool,
-	timestamp: Option<Timestamp>,
-}
-
-impl PendingFrame {
-	/// Payload overlapping a stream interval, excluding the frame header.
-	fn payload(&self, from: u64, through: u64) -> u64 {
-		self.end.min(through).saturating_sub(self.start.max(from))
-	}
-
-	fn discard(&self, acked: u64, written: u64, dropped: &mut Content) {
-		// A partially delivered frame still counts once. Only its missing
-		// suffix contributes bytes. A status-only object carries no frame.
-		if self.timestamp.is_some() && (self.start < written || self.end <= written) {
-			dropped.bytes += self.payload(acked, written);
-			dropped.frames += 1;
-		}
+/// Count what `frame` lost of the payload the stream took, when only `acked` of it was delivered.
+fn discard(frame: &Frame, acked: u64, written: u64, dropped: &mut Content) {
+	// A partially delivered frame still counts once. Only its missing
+	// suffix contributes bytes. A status-only object carries no frame.
+	if frame.timestamp.is_some() && (frame.start < written || frame.end <= written) {
+		dropped.bytes += frame.payload(acked, written);
+		dropped.frames += 1;
 	}
 }
 
@@ -3241,8 +3233,8 @@ impl Drop for Delivery {
 		if self.meter.frontier.is_some()
 			&& let Some(counters) = self.meter.counters()
 		{
-			for frame in &self.frames {
-				frame.discard(self.through, self.written, &mut self.discarded);
+			for frame in self.frames.iter() {
+				discard(&frame, self.through, self.written, &mut self.discarded);
 			}
 			if self.discarded.frames > 0 {
 				self.discarded.groups = 1;

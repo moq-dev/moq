@@ -429,8 +429,9 @@ enum Ack<O> {
 	/// stream had taken through the writer when it was minted.
 	///
 	/// An offset is minted once a write ends a frame, or at a park for the payload taken so far
-	/// when no offset is outstanding, so they never outnumber the frames waiting plus one. A reset
-	/// then bills every frame acknowledged before it.
+	/// when no offset is outstanding. The newest gives way to one minted within
+	/// [`SPAN`](crate::stats::SPAN) bytes of the offset before it, so they follow the bytes
+	/// waiting rather than the frames.
 	Asking(std::collections::VecDeque<(O, u64)>),
 	/// The transport will acknowledge no more, as after a reset, so nothing more bills.
 	Ended,
@@ -471,6 +472,12 @@ impl<O> Billing<O> {
 			},
 		};
 		if ask {
+			// The oldest stays, since the serve loop is parked on it.
+			if let Some(before) = asked.len().checked_sub(2)
+				&& written - asked[before].1 <= crate::stats::SPAN
+			{
+				asked.pop_back();
+			}
 			asked.push_back((stream.offset(), written));
 		}
 		ask && asked.len() == 1
@@ -539,6 +546,9 @@ impl<O> Billing<O> {
 			// the viewer once, without taking its lock for every offset.
 			if let Some(through) = acknowledged {
 				self.delivery.deliver(through);
+				if let Ack::Asking(asked) = &mut self.ack {
+					crate::util::shrink(asked);
+				}
 			}
 			// A new offset alone outstanding is polled, which registers the waiter on it.
 			if matches!(self.ack, Ack::Asking(_)) && !self.ask(stream, written, true) {

@@ -115,6 +115,18 @@ async fn closing_an_unflushed_message_resets() {
 #[derive(Clone, Default)]
 struct Acking(std::sync::Arc<std::sync::Mutex<AckingState>>);
 
+/// When an observer hears where a stream stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Observed {
+	/// Only with something in flight.
+	#[default]
+	InFlight,
+	/// At once and as acknowledgments land, as over QUIC.
+	Always,
+	/// Never, as over a transport that keeps the trait's default.
+	Never,
+}
+
 #[derive(Default)]
 struct AckingState {
 	report: Option<Box<dyn FnMut(u64, u64) + Send + Sync>>,
@@ -122,6 +134,9 @@ struct AckingState {
 	sent: u64,
 	acked: u64,
 	unsupported: bool,
+	observed: Observed,
+	/// The most bytes the next writes take, all of them if `None`.
+	room: Option<u64>,
 	reset: bool,
 	waits: usize,
 	offsets: usize,
@@ -187,7 +202,12 @@ impl crate::transport::poll::SendStream for Acking {
 
 	fn observe_acks(&self, offset: &u64, mut report: Box<dyn FnMut(u64, u64) + Send + Sync>) {
 		let mut state = self.0.lock().unwrap();
-		if state.sent > state.acked {
+		let reports = match state.observed {
+			Observed::InFlight => state.sent > state.acked,
+			Observed::Always => true,
+			Observed::Never => false,
+		};
+		if reports {
 			report(offset.saturating_sub(state.sent), offset.saturating_sub(state.acked));
 			state.report = Some(report);
 		}
@@ -203,8 +223,14 @@ impl crate::transport::poll::SendStream for Acking {
 	}
 
 	fn poll_write(&mut self, _: &kio::Waiter, buf: &[u8]) -> Poll<Result<usize, Self::Error>> {
-		self.0.lock().unwrap().written += buf.len() as u64;
-		Poll::Ready(Ok(buf.len()))
+		let mut state = self.0.lock().unwrap();
+		let taken = state.room.unwrap_or(u64::MAX).min(buf.len() as u64);
+		if taken == 0 && !buf.is_empty() {
+			return Poll::Pending;
+		}
+		state.room = state.room.map(|room| room - taken);
+		state.written += taken;
+		Poll::Ready(Ok(taken as usize))
 	}
 
 	fn set_priority(&mut self, _: i64) {}
@@ -817,3 +843,5 @@ fn viewer_lag_reset_preserves_late_acknowledgments() {
 		(1, 6, 1)
 	);
 }
+
+mod billing;
