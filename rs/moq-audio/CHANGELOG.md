@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.5...moq-audio-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
 ## [0.22.5](https://github.com/moq-dev/moq/compare/moq-audio-v0.22.4...moq-audio-v0.22.5) - 2026-12-20
 
 - `decode` plays AC-3 and E-AC-3 on every host through `oxideav-ac3`, a pure-Rust decoder, where no platform decoder opens them (Linux, Windows without a Dolby decoder), so `moq play` and `moq-transcode` take broadcast MPEG-TS and RTMP Dolby audio there. A catalog of one to six channels at a Dolby rate opens; each packet is one presentation period, whose program syncframe decodes and whose dependent substreams are skipped, and its speakers are mixed into the layout the catalog's channel count names, so a 3/0 program plays in a three-channel track. A packet that is not one intact period, or whose program syncframe fails its CRC or runs at another rate, is refused alone.
