@@ -147,6 +147,7 @@ fn a_fixed_bug_stays_fixed() {
 		"gap_closed_by_feed",
 		"history_below_cache_floor",
 		"history_reader_handover",
+		"join_folded_into_an_answered_one",
 		"join_on_ended_empty_copy",
 		"join_reach_across_front",
 		"landed_ahead_of_answer",

@@ -1,0 +1,159 @@
+{
+	"pace": "Quiet",
+	"relays": 1,
+	"latency": {
+		"secs": 0,
+		"nanos": 1000000
+	},
+	"max_age": {
+		"secs": 5,
+		"nanos": 0
+	},
+	"capacity": null,
+	"twin": false,
+	"history": true,
+	"steps": [
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": {
+							"secs": 9,
+							"nanos": 0
+						},
+						"history": null,
+						"tune": {
+							"priority": 0,
+							"ascending": false,
+							"max_age": {
+								"secs": 0,
+								"nanos": 0
+							},
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 0,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Open",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 0,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 0,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Dropped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Live": {
+						"behind": {
+							"secs": 9,
+							"nanos": 0
+						},
+						"history": null,
+						"tune": {
+							"priority": -1,
+							"ascending": false,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 0,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 0,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Update": {
+				"read": 6,
+				"tune": {
+					"priority": 0,
+					"ascending": false,
+					"max_age": null,
+					"widen": false
+				}
+			}
+		}
+	]
+}

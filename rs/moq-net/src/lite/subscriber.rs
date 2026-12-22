@@ -4543,9 +4543,17 @@ fn join_probes(
 			.collect();
 		// A demand range answers only while this edit keeps it: one the going-out ranges no longer
 		// ask, hidden by a wider range or collapsed into another, is retired with its answer.
-		let kept = ranges.iter().any(|range| wire_join(range) == key);
-		let demand_answers = kept && live.iter().any(|&(id, probe)| !probe && answers(id));
-		let added = kept && !live.iter().any(|&(_, probe)| !probe);
+		// When it keeps fewer than are live, any of them may be the one that goes.
+		let kept = ranges.iter().filter(|range| wire_join(range) == key).count();
+		let demand: Vec<bool> = (live.iter())
+			.filter(|(_, probe)| !probe)
+			.map(|&(id, _)| answers(id))
+			.collect();
+		let demand_answers = match kept < demand.len() {
+			true => kept > 0 && demand.iter().all(|answers| *answers),
+			false => demand.iter().any(|answers| *answers),
+		};
+		let added = kept > 0 && demand.is_empty();
 		if demand_answers || added {
 			continue;
 		}

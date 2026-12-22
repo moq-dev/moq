@@ -1154,6 +1154,70 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 	assert_eq!(probes, [probe], "the retired demand range answers nothing");
 }
 
+/// Two live demand ranges asking one join, one answered before the reader began waiting and one
+/// still to answer, go out as one once their readers ask alike. The edit may keep the answered
+/// one, whose answer places nobody new, so the join is asked by a probe of its own.
+#[kio::test]
+async fn a_join_range_folded_into_an_answered_one_is_asked_again() {
+	let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
+	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), Version::Lite07)
+		.await
+		.unwrap();
+	let join = track::JoinAsk {
+		min: Some(Duration::from_secs(9)),
+		end: None,
+		budget: Duration::MAX,
+		since: 5,
+	};
+	let wide = join_probe(&join);
+	let narrow = join_probe(&track::JoinAsk {
+		budget: Duration::ZERO,
+		..join
+	});
+	let mut sub = SubStream {
+		order: crate::track::Order::Ascending,
+		stream,
+		id: 0,
+		max_delay: None,
+		drop_budget: None,
+		stale_cap: None,
+		start: None,
+		priority: 0,
+		requested: None,
+		live: lite::LiveRanges::new(Version::Lite07, &[narrow, wide]),
+		demand: Some(Subscription::default()),
+		fill_ids: Default::default(),
+		probe_ids: Default::default(),
+		fill_groups: Default::default(),
+		tail: Default::default(),
+		started: None,
+		went_live: false,
+		finishing: None,
+		parked: false,
+		starts: [(0, Some(4000))].into(),
+		join_ticks: [(0, 2)].into(),
+		join_budgets: [(0, Duration::ZERO), (1, Duration::MAX)].into(),
+		declared: None,
+		end: None,
+		wanted: None,
+		held: None,
+		fed_dirty: true,
+		unanswered: None,
+		_working: crate::session::Work::default().start(),
+	};
+
+	// While both stay, the unanswered one still places the reader.
+	let (probes, _) = join_probes(Some(&sub), &[join], &[narrow, wide]);
+	assert_eq!(probes, [], "the unanswered range answers the join");
+
+	// The first reader widens to the second's max age, so one range asks for both.
+	let (probes, reasked) = join_probes(Some(&sub), &[join], &[wide]);
+	assert_eq!(probes, [wide], "either range may be the one that goes");
+	sub.edit(&[wide, wide], (1, 0), &reasked).unwrap();
+	let unanswered = (sub.live.iter()).any(|(id, range)| *range == wide && !sub.starts.contains_key(&id));
+	assert!(unanswered, "the join is still asked");
+}
+
 /// A probe answered before its reader began waiting again, under a narrower max than the
 /// reader now waits with, is retired and asked afresh, not retuned in place: a retune keeps
 /// the old answer, which places no reader that began after it, so the reader would wait on
