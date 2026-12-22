@@ -1,9 +1,9 @@
-# [M] Reduce shared track contention for bounded reads in the relay
+# [M] Reduce track lock passes for bounded reads in the relay
 
 ## Goal
 
-Against pinned main, reduce futex and track model instructions per group for
-bounded reads (`session_delivery_fetch_range` and `session_delivery_fetch_span`),
+Against pinned main, reduce lock passes and track model instructions per group
+for bounded reads (`session_delivery_fetch_range` and `session_delivery_fetch_span`),
 and explain or rule out the groups one sparse-key `chat` run lost. Preserve
 drop forwarding, fills, admission, public APIs and the wire.
 
@@ -27,9 +27,10 @@ setup for caught-up reads.
 - Recheck the two-worker sparse-key `chat` run that reported 14,999 lost
   groups. If it reproduces, trace and explain the loss. The spike's 108 cells,
   sparse-key `chat` included, lost none, but none ran two workers.
-- Reduce contention on the shared `TrackState` cell and
-  `kio::channel::Waiters` for bounded subscriptions. Coalesce repeated drop,
-  peek and probe passes in `TrackRun::poll_track` where possible. Release the
+- Coalesce repeated drop, peek and probe passes in `TrackRun::poll_track` for
+  bounded subscriptions where possible. Both benches run on one thread, so
+  contention between workers is out of scope until a run shows bounded reads
+  suffer from it. Release the
   guard before reentrant work and preserve wakeups from lookups, fills and
   deadlines that need no track write.
 - Check that live reads do not regress with `just bench-fanout`.

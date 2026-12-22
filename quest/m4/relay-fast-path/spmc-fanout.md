@@ -30,9 +30,9 @@ Core design:
 Acceptance:
 
 - Before/after `just bench-profile instructions`, `just bench-profile lock`, `just bench-profile heap`, and `just bench-fanout` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers, plus `just test interop --all` and the model checks above.
-- Origin + futex instructions per `chat` and `fanout` frame at or below the spike's (25k at 4 workers, 32k at 16, from 63k and 110k on `main`) with every case above handled, lock wait near zero at 16 workers, and no `video-heavy` regression. Report what folding by range saves; about 9k (6k for each group's own stream, 3k for the ring) is the floor before [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md). The former 0.5k to 2k target and 8 to 10 KiB heap drop had no measurement behind them.
+- Origin + futex instructions per frame on tokio workers at or below the spike's, which were 25k at 4 workers and 32k at 16 on `chat` (from 63k and 110k on `main`), and 27k and 32k on `fanout` (from 67k and 118k), with every case above handled, lock wait near zero at 16 workers, and no `video-heavy` regression. Report what folding by range saves; about 9k (6k for each group's own stream, 3k for the ring) is the floor before [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md). The former 0.5k to 2k target and 8 to 10 KiB heap drop had no measurement behind them.
 - Relay CPU per delivered `chat` and `fanout` frame at or below [release](https://github.com/moq-dev/moq/pull/11546#issuecomment-7679693069) at 2, 8 and 16 workers on Fedora and on the 64-worker shared runtime on `azure-arm`, moved here from [Track lock passes](/quest/0.22.x/relay-track-lock.md).
-- `loom` on the log with seeded broken variants that must fail, as `bench/spike-loom/run.sh` does.
+- A threaded test of the log on real atomics in the existing Miri seed lane, seen to fail on the plain-store variant above, beside the `klaw` checks. `loom` stays on the spike's PR: the maintainer removed it from this repository on 2026-10-31.
 
 Public API: none. Wire: none.
 
