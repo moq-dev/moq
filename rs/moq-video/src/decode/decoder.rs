@@ -43,10 +43,10 @@ pub enum Backend {
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 and libvpx, when their features are enabled).
+	/// Software only (kodecs-h264, plus OpenH264 and libvpx when their features are enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, or `"vpx"`.
+	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, `"kodecs-h264"`, or `"vpx"`.
 	Named(String),
 }
 

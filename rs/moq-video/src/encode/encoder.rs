@@ -76,16 +76,16 @@ impl std::str::FromStr for Codec {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Backend {
-	/// Prefer a platform hardware encoder, falling back to OpenH264 when the
-	/// `openh264` feature is enabled.
+	/// Prefer a platform hardware encoder, falling back to software for H.264.
 	#[default]
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 for H.264 when its feature is enabled).
+	/// Software only, for H.264: OpenH264 when its feature is enabled, otherwise the
+	/// slower built-in kodecs-h264.
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, or `"openh264"`.
+	/// `"nvenc"`, `"vaapi"`, `"vulkan"`, `"v4l2"`, `"openh264"`, or `"kodecs-h264"`.
 	Named(String),
 }
 

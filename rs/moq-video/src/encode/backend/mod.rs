@@ -15,8 +15,8 @@
 //!
 //! [`open`] picks the best backend for a [`Codec`](super::Codec) +
 //! [`Backend`](super::Backend): only candidates that support the requested codec are
-//! considered, hardware (platform-gated) before the OpenH264 software fallback
-//! when this build enables it.
+//! considered, hardware (platform-gated) before the software fallbacks: OpenH264
+//! when this build enables it, then the built-in kodecs-h264.
 
 use super::encoder::{Applied, Backend as Choice, Codec, Config, FrameDrops};
 use crate::device::Drives;
@@ -354,9 +354,9 @@ const HARDWARE: &[Candidate] = &[
 	},
 ];
 
-/// Software fallbacks compiled into this build. Only H.264 (OpenH264) has one;
-/// H.265 and AV1 are hardware-only. A slice so a build can omit it entirely and future
-/// software codecs can slot in.
+/// Software fallbacks compiled into this build, in preference order. Only H.264
+/// has any: the faster OpenH264 when its feature is enabled, then the pure-Rust
+/// kodecs-h264 every build carries. H.265 and AV1 are hardware-only.
 const SOFTWARE: &[Candidate] = &[
 	#[cfg(feature = "openh264")]
 	Candidate {

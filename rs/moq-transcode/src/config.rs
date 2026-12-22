@@ -102,8 +102,8 @@ pub struct Config {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Decoder {
-	/// The decoder implementation. The default prefers hardware and falls back to OpenH264 when
-	/// enabled (H.264 only; H.265 sources need a hardware decoder).
+	/// The decoder implementation. The default prefers hardware and falls back to
+	/// software (H.264 only; H.265 sources need a hardware decoder).
 	pub backend: moq_video::decode::Backend,
 
 	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
@@ -121,7 +121,7 @@ pub struct Decoder {
 #[non_exhaustive]
 pub struct Encoder {
 	/// The encoder implementation. The default prefers hardware (NVENC on Linux, VideoToolbox on
-	/// macOS, Media Foundation on Windows) and falls back to OpenH264 when enabled.
+	/// macOS, Media Foundation on Windows) and falls back to software for H.264.
 	pub backend: moq_video::encode::Backend,
 
 	/// The hardware it opens; see [`encode::Config::device`](moq_video::encode::Config::device).
