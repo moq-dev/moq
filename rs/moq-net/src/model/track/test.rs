@@ -3099,6 +3099,48 @@ fn an_evicted_group_is_judged_by_its_evicted_successor() {
 	assert!(!newest.poll_expired(&waiter), "the newest group");
 }
 
+/// A late group restarts the wall clock of the one below it, and the reader holding that one
+/// remembers so once the cache lets both go: it is not convicted by an older group above,
+/// before the deadline its read parks on.
+#[test]
+fn an_evicted_late_successor_restarts_the_clock() {
+	let mut producer = track_producer("test", Info::timed());
+	let budget = Duration::from_secs(10);
+	let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+	elapse(&producer, Duration::ZERO);
+	append_frozen(&mut producer);
+	let mut held = subscriber.assert_group();
+	let waiter = kio::Waiter::noop();
+	assert!(matches!(held.poll_read_frame(&waiter), Poll::Ready(Ok(Some(_)))));
+	assert!(matches!(held.poll_read_frame(&waiter), Poll::Ready(Ok(None))));
+
+	let mut above = producer.create_empty(group::Info { start: 2 }).unwrap();
+	above
+		.write_frame(Frame::new(above.key_time(), bytes::Bytes::from_static(b"x")))
+		.unwrap();
+	above.finish().unwrap();
+	let late = Duration::from_secs(4);
+	elapse(&producer, late);
+	producer
+		.create_empty(group::Info { start: 1 })
+		.unwrap()
+		.finish()
+		.unwrap();
+	assert!(!held.poll_expired(&waiter), "the late group is recorded");
+	producer.evict(1);
+	producer.evict(0);
+
+	let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
+	assert!(!held.poll_expired(&waiter));
+	elapse(&producer, budget - late);
+	assert!(!woken.load(Ordering::SeqCst), "woken before the deadline");
+	assert!(!held.poll_expired(&waiter), "the group above arrived a budget ago");
+	elapse(&producer, late);
+	assert!(woken.load(Ordering::SeqCst), "the deadline never fired");
+	assert!(held.poll_expired(&waiter), "the late group arrived a budget ago");
+}
+
 /// A recorded successor that failed hands the clock on to the next live group even once
 /// the cache reclaimed it before the reader looked again, rather than convicting by the
 /// failed one's arrival. A subscribed group and a fetched one are judged alike.

@@ -2430,9 +2430,12 @@ impl TrackState {
 		own: bool,
 		above: &mut Walk<'a>,
 	) -> bool {
-		if self.superseded(budget, above) {
-			return true;
-		}
+		self.superseded(budget, above) || self.behind(key, edge, budget, own)
+	}
+
+	/// The media half of [`Self::drifted_by`]: whether all `key` could still present is a full
+	/// `budget` behind the edge.
+	fn behind(&self, key: u64, edge: &Edge, budget: Duration, own: bool) -> bool {
 		self.live_above(key, edge)
 			.is_some_and(|live| live.behind(self.reach(key, own, &edge.servable), budget))
 	}
@@ -2636,7 +2639,9 @@ impl TrackState {
 			{
 				continue;
 			}
-			break self.drifted(key, &edge, budget);
+			// By presentation alone: the wall clock is judged above, by the successor it armed,
+			// which the reader may remember where the cache only holds an older one.
+			break self.behind(key, &edge, budget, true);
 		};
 		drifting
 	}
