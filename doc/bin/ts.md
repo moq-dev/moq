@@ -40,7 +40,7 @@ Supported codecs and payloads (no transcoding):
 
 ### Programs and changes
 
-Semantic mode publishes one program per broadcast. For an MPTS, pick a program with `--program <num>` or publish every program to its own broadcast (`event/<num>.hang`) with `--program all`.
+Semantic mode publishes one program per broadcast. For an MPTS, pick a program with `--program <num>` or publish every program to its own broadcast (`event/<num>.hang`) with `--program all`. A PAT listing more than 253 programs, as many as one PAT section holds, ends the import with an error.
 
 PMT stream additions/removals and PAT updates are followed automatically. If the source PCR jumps onto a new timeline (rewind or unflagged jump >10s), `import ts` republishes under a fresh [identity](/concept/moq-lite#publisher-identities); pass `--stitch --follow 10s` on `export ts` to transition cleanly as a marked program switch. `--program all` ends at such a jump instead.
 
