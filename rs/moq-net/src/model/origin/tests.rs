@@ -786,6 +786,29 @@ async fn mount_keeps_a_max_depth_target() {
 	inside.routes().assert_next_wait();
 }
 
+/// A scope reaching through a mount keeps each prefix that fits beneath the target, whatever
+/// else it names too deep to.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn mount_keeps_the_prefixes_that_fit_its_target() {
+	let producer = origin(1).produce();
+	let target = vec!["d"; Path::MAX_PARTS - 1].join("/");
+	let _leaf = producer
+		.route(format!("{target}/x").as_str(), RouteOptions::default())
+		.unwrap();
+	let project = producer
+		.mount("p1/.svc", target.as_str())
+		.unwrap()
+		.scope("p1", &scopes(&[".svc/x", ".svc/y/z"]))
+		.unwrap()
+		.consume()
+		.with_hidden(true);
+
+	let mut announced = project.routes();
+	announced.expect_next_active(".svc/x").await;
+	announced.assert_next_wait();
+}
+
 /// A mount point deeper than its target never presents a route whose name
 /// through the mount is past the depth limit, and a mount point past it is refused.
 #[kio::test]

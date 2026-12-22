@@ -203,6 +203,15 @@ describe("Prefixes", () => {
 		expect(set("b", "c").rooted("a").toJSON()).toEqual(["a/b", "a/c"]);
 	});
 
+	test("insert shows after a read", () => {
+		const grant = set("a", "b/c").rooted("r");
+		expect(grant.toJSON()).toEqual(["r/a", "r/b/c"]);
+		expect(grant.insert(Prefix.parse("r/b"))).toBe(true);
+		expect(grant.toJSON()).toEqual(["r/a", "r/b"]);
+		expect(grant.insert(Prefix.parse("q"))).toBe(true);
+		expect(grant.toJSON()).toEqual(["q", "r/a", "r/b"]);
+	});
+
 	test("a root split anywhere is the same set", () => {
 		const flat = set("a/b/c", "a/b/d");
 		const splits = [set("b/c", "b/d").rooted("a"), set("c", "d").rooted("a/b")];
@@ -349,8 +358,9 @@ describe("a rooted set grants what its members spelled in full do", () => {
 						}
 						expect(grant.size).toBe(flat.members.length);
 						expect(grant.equals(new Prefixes(flat.members))).toBe(true);
-						// Read out of a copy, so the set itself goes on without its members spelled.
-						expect(grant.rebase("").toJSON()).toEqual(flat.members.map((member) => member.text));
+						// Otherwise read out of a copy, so the set goes on without its members spelled.
+						const out = read ? grant : grant.rebase("");
+						expect(out.toJSON()).toEqual(flat.members.map((member) => member.text));
 					}
 				},
 			),

@@ -335,12 +335,18 @@ fn reduce(mut sorted: Vec<Prefix>) -> Vec<Prefix> {
 /// members out ([`iter`](Self::iter), encoding, hashing) spells it into each of them.
 #[derive(Clone, Default)]
 pub struct Prefixes {
-	/// The path every member lies beneath. Any split between it and the members means the same
-	/// set, so nothing compares it alone. Empty when there are no members.
-	root: Prefix,
-	/// The members relative to `root`, reduced and sorted.
+	/// The path every member lies beneath, when that is not every path. Any split between it and
+	/// the members means the same set, so nothing compares it alone. `None` without members.
+	root: Option<Box<Root>>,
+	/// The members relative to the root, reduced and sorted.
 	members: Vec<Prefix>,
-	/// The members with a non-empty `root` spelled into each, once something reads them.
+}
+
+/// The non-empty path a set's members share.
+#[derive(Clone)]
+struct Root {
+	path: Prefix,
+	/// The members with the path spelled into each, once something reads them.
 	absolute: OnceLock<Vec<Prefix>>,
 }
 
@@ -357,34 +363,38 @@ impl Prefixes {
 
 	/// The set of the reduced, sorted `members` beneath the canonical `root`.
 	fn beneath(root: String, members: Vec<Prefix>) -> Self {
-		if members.is_empty() {
-			return Self::default();
-		}
-		Self {
-			root: Prefix { text: root },
-			members,
-			absolute: OnceLock::new(),
-		}
+		let root = (!root.is_empty() && !members.is_empty()).then(|| {
+			Box::new(Root {
+				path: Prefix { text: root },
+				absolute: OnceLock::new(),
+			})
+		});
+		Self { root, members }
+	}
+
+	/// The path every member lies beneath.
+	fn root(&self) -> &str {
+		self.root.as_ref().map_or("", |root| root.path.as_str())
 	}
 
 	/// The members, each spelled in full.
 	fn absolute(&self) -> &[Prefix] {
-		if self.root.is_empty() {
+		let Some(root) = &self.root else {
 			return &self.members;
-		}
-		self.absolute.get_or_init(|| {
-			let texts = self.members.iter().map(|member| join(&self.root.text, &member.text));
+		};
+		root.absolute.get_or_init(|| {
+			let texts = self.members.iter().map(|member| join(&root.path.text, &member.text));
 			texts.map(|text| Prefix { text }).collect()
 		})
 	}
 
 	/// Take the members out, each spelled in full.
-	fn into_absolute(mut self) -> Vec<Prefix> {
-		if self.root.is_empty() {
-			return self.members;
-		}
+	fn into_absolute(self) -> Vec<Prefix> {
 		self.absolute();
-		self.absolute.take().unwrap_or_default()
+		match self.root {
+			Some(root) => root.absolute.into_inner().unwrap_or_default(),
+			None => self.members,
+		}
 	}
 
 	/// Add a prefix, dropping the members beneath it. Returns `false` when a member already
@@ -393,7 +403,7 @@ impl Prefixes {
 		if self.holds(&prefix) {
 			return false;
 		}
-		let prefix = match strip(&prefix.text, &self.root.text) {
+		let prefix = match strip(&prefix.text, self.root()) {
 			Some(rest) => Prefix { text: rest.to_string() },
 			// It lies outside the shared root, so the set no longer has one.
 			None => {
@@ -401,7 +411,9 @@ impl Prefixes {
 				prefix
 			}
 		};
-		self.absolute.take();
+		if let Some(root) = &mut self.root {
+			root.absolute.take();
+		}
 		// Everything beneath the new member sorts right after where it goes.
 		let at = self.members.partition_point(|member| member < &prefix);
 		let end = at + run(&self.members[at..], &prefix.text).len();
@@ -421,17 +433,17 @@ impl Prefixes {
 
 	/// Whether some member covers the normalized `path`.
 	fn covers_path(&self, path: &str) -> bool {
-		strip(path, &self.root.text).is_some_and(|rest| covering(&self.members, rest).is_some())
+		strip(path, self.root()).is_some_and(|rest| covering(&self.members, rest).is_some())
 	}
 
 	/// Whether every member of `other` is covered here: `other` grants nothing this set
 	/// does not. The empty set is covered by anything.
 	pub fn covers(&self, other: &Self) -> bool {
-		if let Some(rest) = strip(&other.root.text, &self.root.text) {
+		if let Some(rest) = strip(other.root(), self.root()) {
 			let members = within(&self.members, rest);
 			return (other.members.iter()).all(|prefix| covering(&members, &prefix.text).is_some());
 		}
-		let Some(rest) = strip(&self.root.text, &other.root.text) else {
+		let Some(rest) = strip(self.root(), other.root()) else {
 			return other.is_empty();
 		};
 		(other.members.iter())
@@ -445,10 +457,10 @@ impl Prefixes {
 			return false;
 		}
 		let path = normalize(path);
-		match strip(&path, &self.root.text) {
+		match strip(&path, self.root()) {
 			Some(rest) => covering(&self.members, rest).is_some() || !run(&self.members, rest).is_empty(),
 			// Every member lies beneath the root, so beneath a path above it too.
-			None => strip(&self.root.text, &path).is_some(),
+			None => strip(self.root(), &path).is_some(),
 		}
 	}
 
@@ -456,9 +468,9 @@ impl Prefixes {
 	/// within the other, so it never grows past both sets together.
 	pub fn intersect(&self, other: &Self) -> Self {
 		// Compared beneath the deeper of the two roots, which holds everything both grant.
-		let (outer, inner, rest) = match strip(&other.root.text, &self.root.text) {
+		let (outer, inner, rest) = match strip(other.root(), self.root()) {
 			Some(rest) => (self, other, rest),
-			None => match strip(&self.root.text, &other.root.text) {
+			None => match strip(self.root(), other.root()) {
 				Some(rest) => (other, self, rest),
 				None => return Self::new(),
 			},
@@ -468,16 +480,16 @@ impl Prefixes {
 		let held = |by: &[Prefix], prefix: &Prefix| covering(by, &prefix.text).is_some();
 		let both = (ours.iter().filter(|prefix| held(theirs, prefix)))
 			.chain(theirs.iter().filter(|prefix| held(&ours, prefix)));
-		Self::beneath(inner.root.text.clone(), reduce(both.cloned().collect()))
+		Self::beneath(inner.root().to_string(), reduce(both.cloned().collect()))
 	}
 
 	/// Every member as seen from the path `root`; see [`Prefix::rebase`].
 	pub fn rebase(&self, root: &str) -> Self {
 		let root = normalize(root);
-		if let Some(rest) = strip(&self.root.text, &root) {
+		if let Some(rest) = strip(self.root(), &root) {
 			return Self::beneath(rest.to_string(), self.members.clone());
 		}
-		match strip(&root, &self.root.text) {
+		match strip(&root, self.root()) {
 			Some(rest) => Self::beneath(String::new(), within(&self.members, rest).into_owned()),
 			None => Self::new(),
 		}
@@ -489,7 +501,10 @@ impl Prefixes {
 		if self.is_empty() {
 			return Ok(Self::new());
 		}
-		let root = self.root.rooted(root)?;
+		let root = match &self.root {
+			Some(above) => above.path.rooted(root)?,
+			None => Prefix::all().rooted(root)?,
+		};
 		let deepest = (self.members.iter()).map(|member| parts(&member.text).count()).max();
 		if parts(&root.text).count() + deepest.unwrap_or_default() > Path::MAX_PARTS {
 			return Err(InvalidPrefix::TooManySegments);
@@ -522,10 +537,10 @@ impl PartialEq for Prefixes {
 		let same = |outer: &Self, inner: &Self, rest: &str| {
 			(outer.members.iter().zip(&inner.members)).all(|(a, b)| strip(&a.text, rest) == Some(b.text.as_str()))
 		};
-		if let Some(rest) = strip(&other.root.text, &self.root.text) {
+		if let Some(rest) = strip(other.root(), self.root()) {
 			return same(self, other, rest);
 		}
-		strip(&self.root.text, &other.root.text).is_some_and(|rest| same(other, self, rest))
+		strip(self.root(), other.root()).is_some_and(|rest| same(other, self, rest))
 	}
 }
 

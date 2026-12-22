@@ -285,16 +285,26 @@ fn agrees_with_brute_force() {
 fn keeps_one_root_beside_relative_members() {
 	let set = prefixes(&["a/b", "c", ".d"]);
 	let rooted = set.rooted("/r//s/").unwrap();
-	assert_eq!(rooted.root.as_str(), "r/s");
+	assert_eq!(rooted.root(), "r/s");
 	assert_eq!(rooted.members, set.members);
 	// Rooting again, comparing and rebasing never spell the root into a member.
 	let deeper = rooted.rooted("q").unwrap();
-	assert_eq!(deeper.root.as_str(), "q/r/s");
+	assert_eq!(deeper.root(), "q/r/s");
 	assert!(prefixes(&["q"]).covers(&deeper));
 	assert_eq!(prefixes(&["q/r"]).intersect(&deeper), deeper);
-	assert_eq!(deeper.rebase("q/r").root.as_str(), "s");
+	assert_eq!(deeper.rebase("q/r").root(), "s");
 	assert!(deeper.matches("q/r/s/c/x") && deeper.overlaps("q"));
-	assert!(deeper.absolute.get().is_none());
+	assert!(deeper.root.as_ref().unwrap().absolute.get().is_none());
+}
+
+#[test]
+fn insert_shows_after_a_read() {
+	let mut set = prefixes(&["a", "b/c"]).rooted("r").unwrap();
+	assert_eq!(set.iter().count(), 2);
+	assert!(set.insert(prefix("r/b")));
+	assert_eq!(set.iter().map(Prefix::as_str).collect::<Vec<_>>(), ["r/a", "r/b"]);
+	assert!(set.insert(prefix("q")));
+	assert_eq!(set.iter().map(Prefix::as_str).collect::<Vec<_>>(), ["q", "r/a", "r/b"]);
 }
 
 #[test]
