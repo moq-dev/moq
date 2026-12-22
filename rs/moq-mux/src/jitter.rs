@@ -2444,6 +2444,21 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		Some(item)
 	}
 
+	/// Every frame of `key` held, in arrival order: those queued, then those a clock is still
+	/// being acquired for.
+	pub fn held<'a, Q: Ord + ?Sized>(&'a self, key: &'a Q) -> impl Iterator<Item = &'a T>
+	where
+		K: Borrow<Q>,
+	{
+		let queued = self.tracks.get(key).into_iter().flat_map(|track| &track.queue);
+		let acquiring = self.acquire.iter().flat_map(|acquire| &acquire.frames);
+		queued.map(|(_, _, _, item, ..)| item).chain(
+			acquiring
+				.filter(move |(held, _)| held.borrow() == key)
+				.map(|(_, arrival)| &arrival.item),
+		)
+	}
+
 	/// Whether the next frame queued of `key` follows one this buffer dropped after the track
 	/// started, such as what a lag's hold made late.
 	pub fn follows_loss<Q: Ord + ?Sized>(&self, key: &Q) -> bool
