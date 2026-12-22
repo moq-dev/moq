@@ -28,6 +28,7 @@ pub enum Error {
 	InvalidPassphrase(usize),
 
 	/// The requested AES key size is not supported by this endpoint yet.
+	#[deprecated(note = "listeners enforce every key size, so this is never returned, removed in 0.23")]
 	#[error("SRT AES key size {0:?} is not supported")]
 	UnsupportedKeySize(crate::KeySize),
 
@@ -69,8 +70,10 @@ pub enum Refused {
 	/// The caller encrypts with another passphrase.
 	#[error("the caller's passphrase is wrong")]
 	Passphrase,
-	/// The caller sends no keys, but was accepted with a passphrase.
-	#[error("the caller does not encrypt, but a passphrase was given")]
+	/// The caller sends no keys, but was accepted with a passphrase, or its AES key is shorter
+	/// than the [`Encryption::key_size`](crate::Encryption::key_size) it was accepted with. SRT
+	/// refuses both with one reason.
+	#[error("the caller does not encrypt, or its AES key is shorter than the minimum")]
 	Unencrypted,
 	/// The caller encrypts, but was accepted without a passphrase.
 	#[error("the caller encrypts, but no passphrase was given")]

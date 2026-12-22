@@ -295,23 +295,6 @@ fn pbkeylen_conflicts_invalid_and_missing_passphrase() {
 		vec!["--connect", "srt://localhost:9000/live", "--pbkeylen", "16"],
 		vec!["--connect", "srt://localhost:9000/live?pbkeylen=24"],
 		vec!["--connect", "srt://localhost:9000/live?pbkeylen=16"],
-		// Refused in --listen mode.
-		vec![
-			"--listen",
-			"[::]:9000",
-			"--passphrase",
-			"shared-secret",
-			"--pbkeylen",
-			"16",
-		],
-		vec![
-			"--listen",
-			"[::]:9000",
-			"--passphrase",
-			"shared-secret",
-			"--pbkeylen",
-			"24",
-		],
 		vec!["--listen", "[::]:9000", "--pbkeylen", "32"],
 	] {
 		let err = crate::args::Invocation::try_parse_from(["moq", "import", "srt"].into_iter().chain(args.clone()))
@@ -342,32 +325,56 @@ fn environment_pbkeylen_conflicts_with_query() {
 	assert!(err.to_string().contains("MOQ_SRT_PBKEYLEN"), "{err}");
 }
 
+/// A listener takes the key length as its minimum, from the flag or the environment.
 #[test]
-fn environment_pbkeylen_rejected_on_listen_and_without_passphrase() {
+fn pbkeylen_sets_the_listener_minimum() {
+	if !test_env::Env::default()
+		.set("MOQ_SRT_PASSPHRASE", "shared-secret")
+		.set("MOQ_SRT_PBKEYLEN", "24")
+		.isolate()
+	{
+		return;
+	}
+	use crate::args::{Command, ExportSink, ImportSource, Invocation};
+	let cli = Invocation::try_parse_from([
+		"moq",
+		"import",
+		"srt",
+		"--listen",
+		"[::]:9000",
+		"--",
+		"export",
+		"srt",
+		"--listen",
+		"[::]:9001",
+		"--pbkeylen",
+		"32",
+	])
+	.unwrap();
+	let [Command::Import(import), Command::Export(export)] = cli.stages.as_slice() else {
+		panic!()
+	};
+	let (ImportSource::Srt(input), ExportSink::Srt(output)) = (&import.source, &export.sink) else {
+		panic!()
+	};
+	assert_eq!(input.endpoint.encryption().unwrap().key_size, KeySize::Aes192);
+	assert_eq!(output.endpoint.encryption().unwrap().key_size, KeySize::Aes256);
+}
+
+#[test]
+fn environment_pbkeylen_rejected_without_passphrase() {
 	if !test_env::Env::without(&["MOQ_SRT_PASSPHRASE"])
 		.set("MOQ_SRT_PBKEYLEN", "24")
 		.isolate()
 	{
 		return;
 	}
-	let err =
-		crate::args::Invocation::try_parse_from(["moq", "import", "srt", "--connect", "srt://localhost:9000/live"])
+	for endpoint in [["--connect", "srt://localhost:9000/live"], ["--listen", "[::]:9000"]] {
+		let err = crate::args::Invocation::try_parse_from(["moq", "import", "srt"].into_iter().chain(endpoint))
 			.err()
 			.expect("MOQ_SRT_PBKEYLEN without passphrase");
-	assert!(err.to_string().contains("passphrase"), "{err}");
-
-	let err = crate::args::Invocation::try_parse_from([
-		"moq",
-		"export",
-		"srt",
-		"--listen",
-		"[::]:9000",
-		"--passphrase",
-		"shared-secret",
-	])
-	.err()
-	.expect("MOQ_SRT_PBKEYLEN with --listen");
-	assert!(err.to_string().contains("--connect"), "{err}");
+		assert!(err.to_string().contains("passphrase"), "{endpoint:?}: {err}");
+	}
 }
 
 #[cfg(unix)]
