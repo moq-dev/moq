@@ -561,7 +561,7 @@ impl Links {
 		let mut fold = Fold::of(&*view.shares, probed);
 		if !fold.network
 			&& let Vacant::Open(ceiling) = view.vacant
-			&& self.track.is_wanted()
+			&& self.track.is_read()
 		{
 			fold.elsewhere = ceiling;
 		}
@@ -633,7 +633,7 @@ impl Following {
 		};
 		let mut fold = fold.unwrap_or_default();
 		// No connection watches the track on this reservation's behalf.
-		if !fold.network && self.links.track.poll_state(waiter) == track::DemandState::Active {
+		if !fold.network && self.links.track.poll_read(waiter) {
 			fold.elsewhere = ceiling;
 		}
 		Some(fold)

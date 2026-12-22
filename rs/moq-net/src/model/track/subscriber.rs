@@ -31,7 +31,7 @@ pub struct Subscriber {
 	// while the subscriber is a fetch, which counted in `fetches` instead.
 	pub(super) stats_sub: Option<stats::Subscription>,
 	/// Counts this subscription for the connection it serves, if a session's handle made it.
-	pub(super) _seat: Option<Seat>,
+	pub(super) _seat: Seat,
 	pub(super) largest: Reported,
 	/// One past the highest arrival handed out. The delivery record also retires stale keys.
 	pub(super) arrival_end: u64,

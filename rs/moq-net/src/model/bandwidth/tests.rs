@@ -1351,6 +1351,60 @@ async fn a_reader_outside_the_set_sets_no_ceiling() {
 	assert_eq!(grant.changed().await.unwrap(), None, "released");
 }
 
+/// An origin subscribes to a source for a viewer before the viewer's own copy does, and lets
+/// go after it. Neither gap reads as someone outside the set watching at full rate.
+#[test]
+fn an_origin_subscribing_for_a_viewer_is_not_a_reader() {
+	let now = crate::clock::Instant::ZERO;
+	let waiter = kio::Waiter::noop();
+	let (origin, mut driver) = crate::origin::Producer::new(crate::origin::Config::default());
+	let server = origin.forward("room", crate::origin::RouteInfo::new()).unwrap();
+	let (broadcast, producer) = track(VIDEO);
+
+	let slow = Connection::new(500_000);
+	let reservation = Allocator::lowest([slow.allocator.clone()]).reserve(&producer.demand(), bps(4_000_000));
+	assert_eq!(reservation.rate(), Some(bps(500_000)), "nobody reads it");
+
+	// Subscribe through the origin for `audience`, returning the rate while only the origin
+	// has subscribed, and the subscriber once it reads.
+	let mut watch = |audience: Option<track::Audience>| {
+		let session = crate::stats::Session::default().with_audience(audience);
+		let mut requesting = origin.consume().with_stats(session).request("room", None);
+		driver.poll(now, &waiter).unwrap();
+		while let Poll::Ready(Some(request)) = server.poll_requested(&waiter) {
+			request.serve(&broadcast);
+		}
+		driver.poll(now, &waiter).unwrap();
+		let Poll::Ready(Ok(remote)) = requesting.poll_ok(&waiter) else {
+			panic!("the broadcast resolves");
+		};
+		let pending = remote.track("t").unwrap().subscribe(None);
+		driver.poll(now, &waiter).unwrap();
+		assert!(producer.demand().wanted(), "the origin subscribed");
+		let before = reservation.rate();
+		let Poll::Ready(Ok(mut subscriber)) = pending.poll_ok(&waiter) else {
+			panic!("the track resolves");
+		};
+		assert!(subscriber.poll_recv_group(&waiter).is_pending());
+		(before, subscriber, remote)
+	};
+
+	let (before, inside, _inside) = watch(Some(slow.audience));
+	assert_eq!(before, Some(bps(500_000)), "the origin is not a reader");
+	assert_eq!(reservation.rate(), Some(bps(500_000)));
+	drop(inside);
+	assert!(producer.demand().wanted(), "the origin has yet to let go");
+	assert_eq!(reservation.rate(), Some(bps(500_000)));
+
+	// Someone the set doesn't carry is a reader once it reads, tagged or not.
+	for audience in [None, Some(track::Audience::new())] {
+		let (_, outside, _outside) = watch(audience);
+		assert_eq!(reservation.rate(), Some(bps(4_000_000)));
+		drop(outside);
+		assert_eq!(reservation.rate(), Some(bps(500_000)));
+	}
+}
+
 /// A connection reached several ways is claimed once, until the last way is gone.
 #[test]
 fn a_connection_joining_twice_counts_once() {
@@ -1746,6 +1800,7 @@ fn a_set_matches_the_stateless_oracle() {
 		track: track::Producer,
 		readers: Vec<Vec<track::Subscriber>>,
 		outside: Vec<track::Subscriber>,
+		unread: Option<kio::Pending<track::Subscribing>>,
 		/// What `grant` last reported, or `None` once it ended.
 		seen: Option<(Option<Rate>, bool)>,
 		parked: Option<(std::sync::Arc<Woken>, kio::Waiter)>,
@@ -1845,6 +1900,7 @@ fn a_set_matches_the_stateless_oracle() {
 						track,
 						readers: (0..CONNECTIONS).map(|_| Vec::new()).collect(),
 						outside: Vec::new(),
+						unread: None,
 						seen: Some((None, false)),
 						parked: None,
 					}));
@@ -1868,10 +1924,17 @@ fn a_set_matches_the_stateless_oracle() {
 						&& let (Some(held), Some(model)) = (&mut held[slot], &mut model.reservations[slot])
 						&& !model.closed
 					{
-						match next(6) {
+						match next(7) {
 							0 => drop(held.outside.pop()),
 							1 => held.outside.push(watched_by(&held.track, track::Audience::new())),
 							2 | 3 => drop(held.readers[connection].pop()),
+							// Demand with no reader, as an origin holds, changes nothing.
+							4 => {
+								held.unread = match held.unread.take() {
+									Some(_) => None,
+									None => Some(held.track.consume().subscribe(None)),
+								}
+							}
 							_ => held.readers[connection].push(watched_by(&held.track, live[connection].audience)),
 						}
 						model.readers[connection] = held.readers[connection].len();

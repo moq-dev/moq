@@ -1573,7 +1573,9 @@ impl Producer {
 
 		// Hoisted: an inline `read()` guard would live to the end of the struct literal,
 		// deadlocking against the `consume()` below.
-		let broadcast = self.state.read().broadcast.clone();
+		let state = self.state.read();
+		let (broadcast, subscriptions) = (state.broadcast.clone(), state.subscriptions.clone());
+		drop(state);
 		Subscriber {
 			name: self.name.clone(),
 			broadcast,
@@ -1582,7 +1584,7 @@ impl Producer {
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
 			stats_sub: Some(stats::Subscription::default()),
-			_seat: None,
+			_seat: Seat::new(subscriptions, None),
 			largest: Reported::default(),
 			arrival_end: 0,
 			parks: false,
@@ -3072,6 +3074,21 @@ impl Demand {
 		!dispatch!(&self.state, |channel| channel.is_closed()) && dispatch!(&self.state, |channel| channel.wanted())
 	}
 
+	/// Whether the track is open and has a subscriber right now, without waiting: see
+	/// [`AudienceState::Idle`] for what is wanted but not read.
+	pub(in super::super) fn is_read(&self) -> bool {
+		self.is_wanted() && self.subscriptions().lock().is_read()
+	}
+
+	/// [`Self::is_read`], arming `waiter` for that to change.
+	pub(in super::super) fn poll_read(&self, waiter: &kio::Waiter) -> bool {
+		self.poll_state(waiter) == DemandState::Active && self.subscriptions().lock().poll_read(waiter)
+	}
+
+	fn subscriptions(&self) -> SubscriptionsLock {
+		dispatch!(&self.state, |channel| channel.read().subscriptions.clone())
+	}
+
 	/// Whether the track is gone, without waiting.
 	pub(in super::super) fn is_closed(&self) -> bool {
 		dispatch!(&self.state, |channel| channel.is_closed())
@@ -3101,22 +3118,18 @@ impl Demand {
 		}
 	}
 
-	/// [`Self::poll_state`] telling the subscriptions `audience`'s connection holds from the
-	/// other consumers. Without an audience, every consumer counts as its own.
+	/// [`Self::poll_state`] telling the subscribers `audience`'s connection holds from the
+	/// others. Without an audience, every consumer counts as its own.
 	pub(in super::super) fn poll_state_in(&self, audience: Option<Audience>, waiter: &kio::Waiter) -> AudienceState {
 		match self.poll_state(waiter) {
 			DemandState::Closed => AudienceState::Closed,
-			// A connection's subscription is a consumer, so an idle track has none of them.
+			// A subscriber is a consumer, so an idle track has none.
 			DemandState::Idle => AudienceState::Idle,
 			DemandState::Active => {
 				let Some(audience) = audience else {
 					return AudienceState::Active;
 				};
-				let subscriptions = dispatch!(&self.state, |channel| channel.read().subscriptions.clone());
-				match subscriptions.lock().poll_seated(audience, waiter) {
-					true => AudienceState::Active,
-					false => AudienceState::Elsewhere,
-				}
+				self.subscriptions().lock().poll_audience(audience, waiter)
 			}
 		}
 	}
@@ -3166,9 +3179,10 @@ pub(in super::super) enum DemandState {
 pub(in super::super) enum AudienceState {
 	/// The audience's connection subscribes.
 	Active,
-	/// Only others consume it: another connection, or something local.
+	/// Only others subscribe: another connection, or something local.
 	Elsewhere,
-	/// Nobody consumes it, but the track is still open.
+	/// Nobody subscribes, but the track is still open. Something may still hold it: a fetch, or
+	/// an origin whose reader has yet to subscribe.
 	Idle,
 	/// The track is gone; it will never be demanded again.
 	Closed,

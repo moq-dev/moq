@@ -1457,11 +1457,9 @@ impl Subscribing {
 				Inner::Plain(Cursor::new(copy.clone(), self.subscription.clone(), counted))
 			}
 		};
-		let seat = (self.audience).map(|audience| {
-			// Seating wakes allocator watchers, so release the state guard first.
-			let subscriptions = dispatch!(&self.state, |channel| channel.read().subscriptions.clone());
-			Seat::new(subscriptions, audience)
-		});
+		// Seating wakes allocator watchers, so release the state guard first.
+		let subscriptions = dispatch!(&self.state, |channel| channel.read().subscriptions.clone());
+		let seat = Seat::new(subscriptions, self.audience);
 		let mut subscriber = Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
