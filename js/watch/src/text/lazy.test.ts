@@ -21,9 +21,9 @@ test("the caption renderer loads each format on demand", async () => {
 
 	const names = (files: Set<string>) =>
 		[...files].map((file) => relative(import.meta.dir, file).replaceAll(sep, "/"));
-	const formats = ["captions.ts", "cea608/index.ts", "transcript.ts"];
+	const formats = ["captions.ts", "cea608/index.ts", "transcript.ts", "ttml.ts"];
 	expect(names(lazy)).toEqual(expect.arrayContaining(formats));
-	for (const file of [...formats, "cea608/decoder.ts", "cea608/feed.ts", "grid.ts"]) {
+	for (const file of [...formats, "cea608/decoder.ts", "cea608/feed.ts", "grid.ts", "ttml/xml.ts"]) {
 		expect(names(reached)).not.toContain(file);
 	}
 });

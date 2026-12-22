@@ -32,7 +32,7 @@ Browser media player: subscribes to a broadcast, picks the best rendition for th
 | `delay` | Target latency behind live: `"auto"` (default, adaptive up to 10s; see [Audio jitter](/concept/audio-jitter)), a duration like `"300ms"`, or `"instant"` (paint video immediately, no audio). |
 | `lookahead` | Buffer ahead of live for faster-than-real-time bursts (e.g., TTS); see [Buffered playback](#buffered-playback). |
 | `stretch` | Max audio lag before skipping onto the clock (`"200ms"` default; `"0"` disables time-stretching). |
-| `captions` | Active caption/transcript track ID; see [Captions](#captions). |
+| `captions` | Active caption/transcript track ID; see [Captions](#captions). `vtt`, `ttml`, `utf8`, `transcript` and `cea608` tracks draw; a track in any other format is listed but draws nothing. |
 | `visible` | Only download video while visible in/near the viewport (default `"20%"`). |
 | `backend` | Canvas renderer: `"auto"` (default: WebGPU then Canvas2D), `"webgpu"`, or `"2d"`. |
 | `follow` | Follow announcements and publisher restarts (default on). |

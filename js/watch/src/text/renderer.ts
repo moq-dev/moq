@@ -10,6 +10,7 @@ import type * as Cea608 from "./cea608/index.ts";
 import { rendition } from "./cea608/model.ts";
 import { DEFAULT_DELAY_MS, renderable, type Source } from "./source.ts";
 import type { TranscriptOverlay } from "./transcript.ts";
+import type * as Ttml from "./ttml.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -45,6 +46,10 @@ const SKEW_TOLERANCE = Duration.millis(1_000);
 export type CueStore = {
 	cues: VTTCue[];
 	clears: number[];
+	/** `ttml` cues shown past their document's end, by the end they really have. */
+	held: Map<VTTCue, number>;
+	/** The starts of the `ttml` documents already added, sorted, so a hold never covers a later one. */
+	documents: number[];
 };
 
 /**
@@ -97,7 +102,16 @@ function merge<T>(stored: T[], incoming: T[], key: (value: T) => number): T[] {
  */
 export function insertCues(store: CueStore, cues: VTTCue[]): void {
 	for (const cue of cues) cue.endTime = Math.min(cue.endTime, cue.startTime + MAX_CUE.asSecs());
+	const before = store.cues.length + cues.length;
 	store.cues = merge(store.cues, cues, (cue) => cue.startTime);
+	if (store.cues.length < before) forget(store);
+}
+
+// Drop the hold of every cue the store no longer retains.
+function forget(store: CueStore): void {
+	if (store.held.size === 0) return;
+	const kept = new Set(store.cues);
+	for (const cue of store.held.keys()) if (!kept.has(cue)) store.held.delete(cue);
 }
 
 /**
@@ -128,12 +142,17 @@ export function cueRegions(cues: VTTCue[]): VTTRegion[] {
 export function pruneCues(store: CueStore, cutoff: number): boolean {
 	const { cues, clears } = store;
 
-	// Clear marks age out on the same horizon; nothing arriving now can precede them.
+	// Clear marks and document starts age out on the same horizon; nothing arriving now can precede them.
 	let keptClears = 0;
 	for (const t of clears) {
 		if (t >= cutoff) clears[keptClears++] = t;
 	}
 	clears.length = keptClears;
+	let keptDocuments = 0;
+	for (const t of store.documents) {
+		if (t >= cutoff) store.documents[keptDocuments++] = t;
+	}
+	store.documents.length = keptDocuments;
 
 	let kept = 0;
 	for (const cue of cues) {
@@ -141,6 +160,7 @@ export function pruneCues(store: CueStore, cutoff: number): boolean {
 	}
 	if (kept === cues.length) return false;
 	cues.length = kept;
+	forget(store);
 	return true;
 }
 
@@ -189,6 +209,102 @@ export function clearCue(store: CueStore, time: number): void {
 	}
 }
 
+/**
+ * How long a `ttml` cue that runs to its document's end keeps showing while no document for the
+ * time after it has arrived. Each frame's document is clipped to the frame, so a caption spanning
+ * frames ends in one and resumes in the next, which a live publisher sends as its time comes;
+ * without the hold the caption blinks out until it lands. A caption that really ends there lingers
+ * this long, so a held cue can run up to 250 ms past the 30 s {@link MAX_CUE} clamp.
+ */
+const HOLD = Duration.millis(250);
+
+// Two times on the media clock this close are the same frame edge.
+const EDGE = 0.001;
+
+/**
+ * Add one `ttml` document's cues, covering `start` to `end` in seconds (no end when unbounded), and
+ * hold the ones that run to its end for {@link HOLD}. A later document starting before a hold
+ * expires and covering the time just after the held cue ends the hold, and the cue ends where it
+ * really does. Groups are read concurrently, so that document may already be stored, and then
+ * nothing is held. Exported for tests.
+ *
+ * @internal
+ */
+export function insertDocument(store: CueStore, cues: VTTCue[], start: number, end: number | undefined): void {
+	const held = store.held;
+	for (const [cue, original] of held) {
+		// An empty span, a document with nothing to draw, covers its own instant.
+		const covers = end === undefined || original < end || (start === end && original <= end);
+		if (start < original + HOLD.asSecs() && covers) {
+			cue.endTime = original;
+			held.delete(cue);
+		}
+	}
+	insertCues(store, cues);
+	const next = end !== undefined && store.documents.some((t) => t > start && t < end + HOLD.asSecs());
+	if (!store.documents.includes(start)) store.documents = merge(store.documents, [start], (t) => t);
+	if (end === undefined || next) return;
+	for (const cue of cues) {
+		if (cue.endTime < end - EDGE) continue;
+		held.set(cue, cue.endTime);
+		cue.endTime += HOLD.asSecs();
+	}
+}
+
+/**
+ * Where a decoded `ttml` document sits, in seconds: its body's span, or for a document with no body
+ * that ever shows an empty span at its frame timestamp, which still ends a hold. `skewed` is set
+ * when the body begins further than {@link SKEW_TOLERANCE} from the frame, which a publisher writing
+ * segment-relative times does. Exported for tests.
+ *
+ * @internal
+ */
+export function documentSpan(
+	doc: Ttml.Document,
+	frame: Duration,
+): { start: number; end: number | undefined; skewed: boolean } {
+	if (!doc.start) return { start: frame.asSecs(), end: frame.asSecs(), skewed: false };
+	return { start: doc.start.asSecs(), end: doc.end?.asSecs(), skewed: doc.start.absDiff(frame).gt(SKEW_TOLERANCE) };
+}
+
+/** What one track has already warned about, so each warning shows once per track. @internal */
+export type TtmlWarned = { skew: boolean; refused: boolean };
+
+/**
+ * Decode one `ttml` frame into the store: refuse a document outside the subset, warning once per
+ * track; place it against its frame timestamp, warning once when its body sits far from it; and add
+ * its cues with {@link insertDocument}. The caller passes the decoder, which loads only once a `ttml`
+ * track is selected. Exported for tests.
+ *
+ * @internal
+ */
+export function ingestTtml(
+	store: CueStore,
+	text: string,
+	frame: Duration,
+	warned: TtmlWarned,
+	decode: typeof Ttml.document,
+): void {
+	let doc: Ttml.Document;
+	try {
+		doc = decode(text);
+	} catch (err) {
+		if (!warned.refused) console.warn("captions: refused a TTML document", err);
+		warned.refused = true;
+		return;
+	}
+	const span = documentSpan(doc, frame);
+	// As for vtt: a body away from its frame means the publisher's times are on another clock.
+	if (!warned.skew && span.skewed) {
+		warned.skew = true;
+		console.warn(
+			`captions: TTML body begins ${(span.start - frame.asSecs()).toFixed(3)}s off its frame timestamp; ` +
+				"the document must carry absolute times on the media clock",
+		);
+	}
+	insertDocument(store, doc.cues, span.start, span.end);
+}
+
 /** Signals the renderer reads. */
 export type RendererInput = {
 	/**
@@ -211,7 +327,7 @@ export type RendererProps = Inputs<RendererInput> & {
 
 /**
  * Subscribes to the selected caption track, parses each cue, and renders it into an overlay element.
- * WebVTT and UTF-8 cues render via [media-captions](https://github.com/vidstack/captions); transcript
+ * WebVTT, TTML and UTF-8 cues render via [media-captions](https://github.com/vidstack/captions); transcript
  * revisions render as plain DOM text via `TranscriptOverlay`.
  *
  * There is no WebCodecs decoder for text, so this parses cue payloads directly. Cues are scheduled
@@ -242,7 +358,7 @@ export class Renderer {
 	// Whether the clock-skew warning has already fired for the current track, so a misconfigured
 	// publisher costs one line instead of one per cue.
 	#skewWarned = false;
-
+	#ttmlWarned: TtmlWarned = { skew: false, refused: false };
 	constructor(props: RendererProps) {
 		this.source = props.source;
 		this.sync = props.sync;
@@ -292,7 +408,7 @@ export class Renderer {
 
 		// A new track gets its own chance to complain about its clock.
 		this.#skewWarned = false;
-
+		this.#ttmlWarned = { skew: false, refused: false };
 		// Pick the frame container. Text uses `legacy`, `loc`, `raw`, or `cts`; anything else
 		// (e.g. `cmaf`) would misread the cue payload, so skip it rather than render garbage.
 		let format: Container.Format;
@@ -374,7 +490,7 @@ export class Renderer {
 
 			const { sub, refill } = await subscribe();
 			if (!sub || abort.aborted) return;
-			const store: CueStore = { cues: [], clears: [] };
+			const store: CueStore = { cues: [], clears: [], held: new Map(), documents: [] };
 			// A group task can finish after teardown destroyed the renderer, so it must not touch it then.
 			const commit = () => {
 				if (abort.aborted) return;
@@ -546,6 +662,14 @@ export class Renderer {
 		}
 
 		if (text.length === 0) return;
+
+		// ttml: one complete document clipped to its frame. Its covered span decides the hold, so this
+		// takes the document rather than only its cues.
+		if (format === "ttml") {
+			const { document } = await import("./ttml.ts");
+			ingestTtml(store, text, sample.timestamp, this.#ttmlWarned, document);
+			return;
+		}
 
 		// vtt: a self-contained WEBVTT segment. `strict: false` (the default) tolerates a missing header.
 		let cues: VTTCue[];
