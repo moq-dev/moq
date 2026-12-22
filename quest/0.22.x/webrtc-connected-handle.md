@@ -26,4 +26,4 @@ Public API: additive on moq-webrtc's server (`Response::connected`, `server::Con
 
 ## Related
 
-- [DTLS waits for ICE](/quest/m4/webrtc-dtls-after-ice.md) - changes when DTLS starts, not when ICE connects
+- [DTLS waits for ICE](/quest/parked/webrtc-dtls-after-ice.md) - changes when DTLS starts, not when ICE connects

@@ -31,4 +31,4 @@ Public API: additive (`origin::Producer::with_live_edges` on moq-net, `Ingest::l
 
 ## Related
 
-- [Cache fairness](/quest/m4/cache-fairness.md) - shares the pool between publishers, where this bounds what it can't evict
+- [Cache fairness](/quest/0.24/cache-fairness.md) - shares the pool between publishers, where this bounds what it can't evict
