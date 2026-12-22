@@ -1397,7 +1397,7 @@ impl Reader {
 			};
 			let terms = track::FoldTerms {
 				budget,
-				ranges: window.groups(),
+				ranges: window.missable_groups(),
 			};
 			let (mut group, folded) = sub.take_with_logical(candidate.reserved, logical_delivered, terms)?;
 			sub.settle_if_dropping(group.start);

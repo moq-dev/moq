@@ -3136,6 +3136,49 @@ fn an_untold_run_is_reported_again_after_a_rescan() {
 	}
 }
 
+/// A live join reaching back over an aborted group is told nothing of it, as the join could not
+/// miss it. A range added over the group later is owed that verdict, though the join's budget has
+/// passed the group since.
+#[test]
+#[cfg(feature = "async")]
+fn a_group_no_range_could_miss_is_owed_to_a_later_range() {
+	for routed in [false, true] {
+		let routes = Producer::new();
+		let info = crate::track::Info::timed().with_max_age(None);
+		let logical = track::RouteRequest::new(Default::default(), "video", routes.consume()).accept(info.clone());
+		let a = track::Producer::new(Default::default(), "video", info);
+		routes.serve(a.consume());
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
+		open.write_frame(Frame::new(ts(0), b"x".as_ref())).unwrap();
+		write(&a, 6_000);
+		open.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		let join = track::Start::Live {
+			min: Some(Duration::from_secs(1)),
+			max: Some(Duration::ZERO),
+		};
+		let mut sub = (if routed { logical.consume() } else { a.consume() })
+			.subscribe(Subscription::default().with_ranges([track::Range::from(join)]))
+			.now_or_never()
+			.unwrap()
+			.unwrap();
+		assert_eq!(drain(&mut sub, false), [6_000]);
+		let told = [(0..1, StreamError::NotFound)];
+		for key in [12_000, 14_000] {
+			write(&a, key);
+			assert_eq!(drain(&mut sub, false), [key]);
+			dropped(&mut sub);
+		}
+		sub.edit(track::Edit {
+			placed: Default::default(),
+			retire: Vec::new(),
+			add: vec![(1, track::Range::groups(0..=0))],
+		})
+		.unwrap();
+		assert_eq!(drain(&mut sub, false), Vec::<u64>::new());
+		assert_eq!(dropped(&mut sub), told, "routed={routed}");
+	}
+}
+
 /// A reader floored at the last sequence holds back nothing for a copy the front parked
 /// either: nothing it may deliver is in range.
 #[test]

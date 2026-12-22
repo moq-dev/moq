@@ -621,8 +621,8 @@ impl PresentationEdge {
 }
 
 /// What a fold of a reader's handed-out record judges by: the reader's budget, and the groups
-/// its ranges hold, `None` while a range is still being placed. A gap no range holds was never
-/// judged, so a range added later owes it again (see [`Delivered::fold_below`]).
+/// its ranges could miss, `None` while a range is still being placed. A gap no range could miss
+/// was never judged, so a range added later owes it again (see [`Delivered::fold_below`]).
 pub(in super::super) struct FoldTerms<'a> {
 	pub budget: Budget,
 	pub ranges: Option<&'a Cover>,
@@ -2905,7 +2905,7 @@ impl Cursor {
 		let mut delivered = std::mem::take(&mut self.record.delivered);
 		let terms = FoldTerms {
 			budget: self.filter.window.budget(),
-			ranges: self.filter.window.groups(),
+			ranges: self.filter.window.missable_groups(),
 		};
 		match logical {
 			Some((logical_delivered, logical_terms)) => {
