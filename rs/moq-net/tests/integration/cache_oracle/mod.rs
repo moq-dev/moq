@@ -111,6 +111,7 @@ fn a_fixed_bug_stays_fixed() {
 		"copy_past_its_max_age",
 		"drop_behind_folded_gap",
 		"drop_past_publisher_max_age",
+		"edge_below_gap",
 		"fetch_under_pending_start",
 		"finished_feed_start",
 		"history_below_cache_floor",

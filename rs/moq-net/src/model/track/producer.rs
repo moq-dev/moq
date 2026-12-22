@@ -1243,21 +1243,35 @@ impl Producer {
 	}
 
 	/// The live feed's route answered that it reaches `group`: a live join measures from it,
-	/// rather than from whichever group lands first. A no-op unless live.
+	/// rather than from whichever group lands first. An edge below the gap an earlier answer
+	/// left after the cache, such as one for a range past it, says no group is in it. A no-op
+	/// unless live.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn report_edge(&self, group: u64) {
 		// Most answers repeat an edge already recorded: skip the write lock that wakes every reader.
-		if let Feed::Live {
-			first: Some(_),
-			edge: Some(edge),
-		} = self.state.read().data.upstream.feed
-			&& edge >= group
+		let gap = |floor: Option<u64>| floor.is_some_and(|floor| floor > group);
 		{
+			let state = self.state.read();
+			if let Feed::Live {
+				first: Some(_),
+				edge: Some(edge),
+			} = state.data.upstream.feed
+				&& edge >= group
+				&& !gap(state.data.upstream.live_floor)
+			{
+				return;
+			}
+		}
+		let Ok(mut state) = self.modify() else {
+			return;
+		};
+		if !matches!(state.data.upstream.feed, Feed::Live { .. }) {
 			return;
 		}
-		if let Ok(mut state) = self.modify()
-			&& let Feed::Live { first, edge } = &mut state.data.upstream.feed
-		{
+		if gap(state.data.upstream.live_floor) {
+			state.data.upstream.live_floor = None;
+		}
+		if let Feed::Live { first, edge } = &mut state.data.upstream.feed {
 			*edge = (*edge).max(Some(group));
 			first.get_or_insert(group);
 		}
