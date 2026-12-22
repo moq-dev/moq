@@ -117,6 +117,7 @@ fn a_fixed_bug_stays_fixed() {
 		"finished_feed_start",
 		"history_below_cache_floor",
 		"join_on_ended_empty_copy",
+		"lapsed_copy_served",
 		"miss_under_pending_start",
 		"oldest_start_from_upstream",
 		"parked_stream_failed",

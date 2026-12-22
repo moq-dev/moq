@@ -204,6 +204,9 @@ impl Writer<'_> {
 		state.displace(info.start);
 		// An upstream subscription can also answer fills outside the ranges feeding the copy.
 		let live = !matches!(admit, Admit::Received(_)) || state.data.upstream.fed.covers(info.start);
+		if live {
+			state.lapse();
+		}
 		let mut group = state.new_group(info, track, live);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
@@ -1197,6 +1200,7 @@ impl Producer {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
+			state.lapse();
 			state.data.upstream.fed = fed;
 			state.data.upstream.fed_revision += 1;
 		}
