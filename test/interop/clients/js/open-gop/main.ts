@@ -18,7 +18,6 @@ declare global {
 
 window.runRecovery = async (packets) => {
 	const Native = window.VideoDecoder;
-	const codecs: VideoDecoder[] = [];
 	const submitted: number[] = [];
 	let decoded = 0;
 	let software = true;
@@ -26,6 +25,10 @@ window.runRecovery = async (packets) => {
 	let ended!: () => void;
 	const inputDone = new Promise<void>((resolve) => {
 		ended = resolve;
+	});
+	let drained!: () => void;
+	const played = new Promise<void>((resolve) => {
+		drained = resolve;
 	});
 	const next = Container.Consumer.prototype.next;
 	Container.Consumer.prototype.next = async function () {
@@ -43,10 +46,10 @@ window.runRecovery = async (packets) => {
 				error(error) {
 					failed = error;
 					ended();
+					drained();
 					init.error(error);
 				},
 			});
-			codecs.push(this);
 		}
 		override configure(config: VideoDecoderConfig) {
 			const softwareConfig = { ...config, hardwareAcceleration: "prefer-software" as const };
@@ -126,7 +129,11 @@ window.runRecovery = async (packets) => {
 		track.close();
 		await inputDone;
 		if (failed) throw failed;
-		for (const codec of codecs) await codec.flush();
+		// The player feeds its codec behind the reads, and drains it itself once the track finished.
+		decoder.out.ended.subscribe((ended) => {
+			if (ended) drained();
+		});
+		await played;
 		if (failed) throw failed;
 		return { submitted, decoded, software };
 	} finally {

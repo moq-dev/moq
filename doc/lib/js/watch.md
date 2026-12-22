@@ -46,6 +46,10 @@ Every attribute mirrors a reactive JS property. Removing `<moq-watch>` suspends 
 
 `backend="auto"` uses WebGPU (zero-copy `VideoFrame` import with proper sRGB/Display P3 color handling) where available and falls back to Canvas2D otherwise. Lost GPU contexts recover automatically.
 
+## Decoder errors
+
+A failed video decoder restarts at the next keyframe. If it fails again, automatic quality moves to another rendition, while a pinned one (`target.name`) stays selected. Once nothing is left to try, `el.video.out.error` is set and `<moq-watch-ui>` shows a Retry button. An audio decoder error is final until another source or rendition is selected.
+
 ## Feedback
 
 When a publisher sets `echo-path` in its catalog, setting `echo="alice"` on `<moq-watch>` publishes `<echo-path>/alice.echo` with decode, stall, and transport metrics (the viewer's token must allow publishing there). You can also read the same metrics locally via `player.feedback()` and grade them with `Hang.Health.viewer`.

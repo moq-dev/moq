@@ -33,14 +33,16 @@ test("hides the play button while the catalog needs a newer player, audio-only p
 	const status = new Signal<"connecting" | "offline" | "loading" | "live" | "error" | "unsupported">("live");
 	const video = {
 		catalog: new Signal<{ renditions: Record<string, unknown> } | undefined>({ renditions: { hd: {} } }),
+		config: new Signal<object | undefined>({}),
 		error: new Signal<Error | undefined>(undefined),
 	};
+	const failed = new Signal<Error | undefined>(undefined);
 	const audio = { error: new Signal<Error | undefined>(undefined) };
 	const refusing = { error: new Signal<Error | undefined>(undefined) };
 	const connection = new Signal(refusing);
 	const watch = {
 		controls: { paused: new Signal(true) },
-		video: { source: { out: video } },
+		video: { out: { error: failed }, source: { out: video } },
 		audio: { source: { out: audio } },
 		broadcast: { out: { error: new Signal(undefined), status } },
 		out: { connection },
@@ -60,6 +62,23 @@ test("hides the play button while the catalog needs a newer player, audio-only p
 
 		next = written();
 		status.set("live");
+		await next;
+		expect(display).toBe("");
+
+		// The Retry notice takes its place.
+		next = written();
+		failed.set(new DOMException("invalid encoded video", "EncodingError"));
+		await next;
+		expect(display).toBe("none");
+
+		// Unless the publisher muted the video that failed.
+		next = written();
+		video.config.set(undefined);
+		await next;
+		expect(display).toBe("");
+		video.config.set({});
+		failed.set(undefined);
+		next = written();
 		await next;
 		expect(display).toBe("");
 
