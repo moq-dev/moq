@@ -512,11 +512,8 @@ impl<E: CatalogExt> Driver<E> {
 			.take()
 			.map(|broadcast| {
 				let size = Size::new(camera.width(), camera.height());
-				Preview::new(
-					broadcast,
-					&self.catalog,
-					Preview::options(&self.catalog, size, camera.rotation()),
-				)
+				let options = Preview::options(&mut self.catalog, size, camera.rotation())?;
+				Preview::new(broadcast, &self.catalog, options)
 			})
 			.transpose()?;
 		self.owned = Owned::Producers(producers);
@@ -669,18 +666,21 @@ struct Preview {
 }
 
 impl Preview {
+	/// The camera's own turn wins over the catalog's rotation. Fails once the catalog has closed.
 	fn options<E: CatalogExt>(
-		catalog: &moq_mux::catalog::Producer<E>,
+		catalog: &mut moq_mux::catalog::Producer<E>,
 		size: Size,
 		degrees: Option<u16>,
-	) -> thumbnail::Options {
-		let snapshot = catalog.snapshot();
-		let degrees = degrees.map(f64::from).or(snapshot.video.rotation).unwrap_or_default();
-		thumbnail::Options::preview_oriented(
+	) -> Result<thumbnail::Options, moq_mux::Error> {
+		// Read through a guard, since a snapshot clones every rendition. Never edited, it
+		// publishes nothing.
+		let guard = catalog.modify(None)?;
+		let degrees = degrees.map(f64::from).or(guard.video.rotation).unwrap_or_default();
+		Ok(thumbnail::Options::preview_oriented(
 			size,
 			thumbnail::Rotation::from_degrees(degrees),
-			snapshot.video.flip.unwrap_or_default(),
-		)
+			guard.video.flip.unwrap_or_default(),
+		))
 	}
 
 	fn new<E: CatalogExt>(
@@ -695,11 +695,17 @@ impl Preview {
 		})
 	}
 
+	/// Move to a fresh track if the picture's size or orientation changed.
 	fn follow<E: CatalogExt>(
 		&mut self,
-		catalog: &moq_mux::catalog::Producer<E>,
-		options: thumbnail::Options,
+		catalog: &mut moq_mux::catalog::Producer<E>,
+		size: Size,
+		degrees: Option<u16>,
 	) -> Result<(), Error> {
+		// A closed catalog can't list a new track, so the current one stays while the capture runs on.
+		let Ok(options) = Self::options(catalog, size, degrees) else {
+			return Ok(());
+		};
 		if self.options != options {
 			let next = Self::new(self.broadcast.clone(), catalog, options)?;
 			let old = std::mem::replace(self, next);
@@ -964,7 +970,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		let size = Size::new(camera.width(), camera.height());
 		let configs = options.encoders(size, framerate, camera.color())?;
 		if let Some(still) = &mut thumbnail {
-			still.follow(catalog, Preview::options(catalog, size, camera.rotation()))?;
+			still.follow(catalog, size, camera.rotation())?;
 		}
 		// Smallest first, so each rung's ceiling moves before the one above reads it. No encoder
 		// opens until a frame is written: a fresh one opens with a keyframe on every backend, so
@@ -1123,7 +1129,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 								turn.set(degrees);
 							}
 							if let Some(still) = &mut thumbnail {
-								still.follow(catalog, Preview::options(catalog, size, camera.rotation()))?;
+								still.follow(catalog, size, camera.rotation())?;
 							}
 							if let Some(still) = &mut thumbnail {
 								still.producer.update(frame.clone());

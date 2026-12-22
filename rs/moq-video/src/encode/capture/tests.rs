@@ -1225,6 +1225,93 @@ mod publish {
 		.await;
 	}
 
+	/// Reading the orientation follows live flips and rotations under the camera's own turn, and
+	/// publishes nothing itself.
+	#[tokio::test(start_paused = true)]
+	async fn reading_the_preview_orientation_publishes_nothing() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let mut reader = catalog.consume().unwrap();
+		let size = Size::new(320, 240);
+		let read = |catalog: &mut moq_mux::catalog::Producer, degrees| {
+			let options = Preview::options(catalog, size, degrees).unwrap();
+			(options.rotation, options.flip)
+		};
+		use thumbnail::Rotation;
+
+		assert_eq!(read(&mut catalog, None), (Rotation::R0, false));
+		assert!(futures::poll!(std::pin::pin!(reader.next())).is_pending());
+
+		catalog
+			.mutate(
+				|catalog| {
+					// The video section goes out only with a rendition to describe.
+					let codec: hang::catalog::VideoCodec = "avc3.42c00d".parse().unwrap();
+					let config = hang::catalog::VideoConfig::new(codec);
+					catalog.video.renditions.insert("video".to_string(), config);
+					catalog.video.rotation = Some(180.0);
+					catalog.video.flip = Some(true);
+				},
+				None,
+			)
+			.unwrap();
+		assert_eq!(reader.next().await.unwrap().unwrap().value.video.flip, Some(true));
+
+		assert_eq!(read(&mut catalog, None), (Rotation::R180, true));
+		assert_eq!(read(&mut catalog, Some(90)), (Rotation::R90, true));
+		// An upright camera is a turn too.
+		assert_eq!(read(&mut catalog, Some(0)), (Rotation::R0, true));
+		assert!(futures::poll!(std::pin::pin!(reader.next())).is_pending());
+	}
+
+	/// A flip moves the thumbnail to a fresh track mid-capture. Once the catalog has closed, the
+	/// capture runs on with the track it has, even if the camera turns.
+	#[tokio::test(start_paused = true)]
+	async fn a_closed_catalog_keeps_the_thumbnail() {
+		local(async {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let mut catalog =
+				moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let options = Capture {
+				backend: encoder::Backend::Software,
+				thumbnail: true,
+				..Capture::default()
+			};
+			let (camera, stream) =
+				Synthetic::open_turning(crate::Size::new(320, 240), crate::FrameRate::new(30, 1).unwrap());
+			let (mut publication, driver) = publish_capture(broadcast.clone(), catalog.clone(), options).unwrap();
+			let run = tokio::task::spawn_local(driver.run_from(Streams::new([stream])));
+			status(&mut publication, |s| matches!(s, Status::Live)).await;
+			let still = |catalog: &moq_mux::catalog::Producer| {
+				let snapshot = catalog.snapshot();
+				assert_eq!(snapshot.thumbnail.renditions.len(), 1);
+				snapshot.thumbnail.renditions.into_keys().next().unwrap()
+			};
+
+			let upright = still(&catalog);
+			catalog.mutate(|catalog| catalog.video.flip = Some(true), None).unwrap();
+			camera.push_native(surface(), us(0));
+			until(|| still(&catalog) != upright).await;
+
+			let flipped = still(&catalog);
+			catalog.finish().unwrap();
+			camera.turn(90.0);
+			camera.push_native(surface(), us(33_333));
+			// The loop follows the turn in the same poll that takes the frame.
+			until(|| camera.taken()).await;
+			assert_eq!(still(&catalog), flipped);
+			assert!(matches!(publication.state().status(), Status::Live));
+			let track = broadcast.consume().track(&flipped).unwrap();
+			let mut reader = track.subscribe(None).await.unwrap();
+			let group = reader.recv_group().await.unwrap();
+			assert!(group.is_some(), "the thumbnail outlives the catalog");
+
+			publication.finish();
+			run.await.unwrap().unwrap();
+		})
+		.await;
+	}
+
 	/// On demand, the probe's camera closes at once, and only a viewer opens it again.
 	#[tokio::test(start_paused = true)]
 	async fn on_demand_opens_the_camera_for_a_viewer() {
