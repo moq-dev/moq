@@ -402,16 +402,6 @@ impl Budget {
 			}
 		}
 	}
-
-	/// The lowest key a cache whose drift reaches back only to `live_floor` judges: every key
-	/// below it with a finite budget is past judging.
-	pub fn floor(&self, live_floor: Option<u64>) -> u64 {
-		// An unlimited budget anywhere also reaches a group none covers, which may be any.
-		match live_floor {
-			Some(floor) if self.widest() != Duration::MAX => floor,
-			_ => 0,
-		}
-	}
 }
 
 impl VariedBudget {

@@ -12,6 +12,8 @@ pub(super) struct Edge {
 	/// What the edge was resolved within, so per-candidate reach lookups measure
 	/// against the same servable window.
 	pub(super) servable: Servable,
+	/// The lowest group this reader judges, as [`TrackState::cache_floor`] gives what it asked.
+	pub(super) floor: u64,
 }
 
 impl Edge {
@@ -2562,11 +2564,14 @@ impl Cursor {
 	fn drift(&self, state: &TrackState, servable: &Servable, budget: Budget) -> Drift {
 		let bound = state.max_age_bound();
 		let naming_bound = state.stale_naming_bound();
+		let mut edge = state.drift_edge(servable);
+		// What it asked, before the max age clamps it: history is owed below the floor still.
+		edge.floor = state.cache_floor(budget.widest());
 		Drift {
 			naming: (bound != naming_bound).then(|| budget.clone().clamped(naming_bound)),
 			budget: budget.clamped(bound),
 			bound,
-			edge: state.drift_edge(servable),
+			edge,
 			coverage: self.coverage(),
 		}
 	}
@@ -2628,7 +2633,7 @@ impl Cursor {
 				return Poll::Ready(Ok(true));
 			}
 			// An unjudgeable old gap cannot stand in for a fresh gap above the floor.
-			let floor = groups.start.max(drift.budget.floor(state.data.upstream.live_floor));
+			let floor = groups.start.max(drift.floor());
 			if floor >= groups.end {
 				return Poll::Ready(Ok(false));
 			}
@@ -2701,7 +2706,7 @@ impl Cursor {
 			.poll(waiter, |state| {
 				waited.borrow_mut().clear();
 				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
+				let floor = times.start.max(drift.floor());
 				let grace = state.arrival_grace();
 				for time in window.unresolved_in(floor..times.end) {
 					if state.answered_empty(time) {
@@ -3859,7 +3864,13 @@ impl Cursor {
 	pub(super) fn poll_head_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Option<Stale> {
 		let budget = drift.budget.at(key);
 		let polled = self.poll(waiter, |state| {
-			Poll::Ready(Ok(state.poll_head_stale(key, &self.servable, budget, waiter)))
+			Poll::Ready(Ok(state.poll_head_stale(
+				key,
+				&self.servable,
+				budget,
+				drift.floor(),
+				waiter,
+			)))
 		});
 		match polled {
 			Poll::Ready(Ok(stale)) => stale,
@@ -3883,7 +3894,7 @@ impl Cursor {
 				.filter_map(|&key| {
 					Some((
 						key,
-						state.poll_head_stale(key, &servable, drift.budget.at(key), waiter)?,
+						state.poll_head_stale(key, &servable, drift.budget.at(key), drift.floor(), waiter)?,
 					))
 				})
 				.map(|(key, stale)| {

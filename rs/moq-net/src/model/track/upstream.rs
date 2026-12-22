@@ -65,7 +65,7 @@ pub(super) struct Upstream {
 	/// judges it again.
 	pub(super) fed_revision: u64,
 	/// The route's live feed starts past a gap after everything cached, so the cache
-	/// below this group is unjudgeable for readers with a finite delay budget.
+	/// below this group is unjudgeable for readers tighter than the track's max age.
 	pub(super) live_floor: Option<u64>,
 }
 
