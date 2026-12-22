@@ -220,5 +220,6 @@ async fn an_unread_open_group_lets_go_of_the_source() {
 	drop(group);
 	settle().await;
 	clock.advance(GROUP_STALL).unwrap();
-	until_wanted(&demand, false).await.unwrap();
+	settle().await;
+	assert!(!demand.wanted(), "an unread group kept the source");
 }
