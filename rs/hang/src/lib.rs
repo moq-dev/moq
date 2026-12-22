@@ -38,7 +38,7 @@ pub mod container;
 #[cfg(any(test, feature = "_fuzz"))]
 pub mod fuzz;
 
-/// Reading a broadcast's latest thumbnail still on demand.
+/// Reading a broadcast's thumbnail stills, live or from its history.
 pub mod thumbnail;
 
 pub use catalog::Catalog;

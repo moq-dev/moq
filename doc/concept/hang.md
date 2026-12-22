@@ -48,7 +48,7 @@ Key catalog features:
 ## Text and thumbnails
 
 - **Text (`text`)**: captions, subtitles, and live transcripts live on separate tracks (`vtt`, `ttml`, `utf8`, `transcript`, or `cea608`) with `lang` and `role`, so viewers download only the language they enable.
-- **Thumbnails (`thumbnail`)**: periodic preview images (`image/jpeg`, `image/png`) where each group holds one complete image, allowing grid previews without subscribing to full video.
+- **Thumbnails (`thumbnail`)**: periodic preview images (`image/jpeg`, `image/png`) where each group holds one complete image, allowing grid previews without subscribing to full video. `hang::thumbnail::Consumer` (Rust) and `Thumbnail.Consumer` (`@moq/hang`) join at the latest still, or read the stills covering a time range oldest first. Live previews keep only the newest, so fall back to video when a range is empty. `@moq/watch`'s `Thumbnail.Reader` exposes the live still as a `Blob`.
 
 ## Data tracks
 
