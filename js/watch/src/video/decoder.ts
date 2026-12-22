@@ -39,14 +39,19 @@ function startupSpan(ranges: Container.BufferedRanges, first: Duration): { start
 	return { start: first, end: first.add(duration) };
 }
 
-// The rendition #runPending chose, or the failure that stopped its source until another is selected.
-// A selected rendition is pending until it replaces the active one, and stays selected on screen.
+// One timeline: renditions sharing it can be compared by timestamp.
 type Stream = {
 	origin?: number;
 	path: Moq.Path.Valid;
 	identity: Moq.Identity.Valid | Moq.Broadcast.Consumer["closed"];
 };
 
+function sameStream(a: Stream, b: Stream): boolean {
+	return a.path === b.path && a.identity === b.identity && a.origin === b.origin;
+}
+
+// The rendition #runPending chose, or the failure that stopped its source until another is selected.
+// A selected rendition is pending until it replaces the active one, and stays selected on screen.
 type Selection = { kind: "none" } | { kind: "selected"; rendition: Rendition } | { kind: "failed"; failure: Failure };
 
 // One run of the active rendition's playback. A poster may show while it starts, and only a picture
@@ -207,7 +212,9 @@ export class Decoder {
 	// A routed stream can return through a new session after its old handle closes.
 	// Standalone broadcasts have no route identity, but their clones share closed.
 	#stream?: Stream;
-	#picture?: { stream: Stream; timestamp: Duration };
+	// The newest picture shown, kept as history after the canvas clears. `holder` is the rendition that
+	// showed it while it is still on screen.
+	#picture?: { stream: Stream; timestamp: Duration; holder?: Rendition };
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
@@ -225,12 +232,25 @@ export class Decoder {
 	// What each rendition delivered, for the feedback a viewer reports.
 	#tally = new Tally();
 
-	#publish(frame: VideoFrame): void {
+	// Whether showing `timestamp` from `rendition` would step back from another rendition's picture of the
+	// same stream. A promoted rendition may still trail it, and holds it until it has one as new.
+	#behind(rendition: Rendition, timestamp: Duration): boolean {
+		const picture = this.#picture;
+		if (!picture?.holder || picture.holder === rendition) return false;
+		return sameStream(picture.stream, rendition.stream) && timestamp.lt(picture.timestamp);
+	}
+
+	#publish(rendition: Rendition, frame: VideoFrame): void {
+		const timestamp = Duration.micros(frame.timestamp);
+		if (this.#behind(rendition, timestamp)) return;
+		// Recorded now, not once #runActive runs, so a promotion queued behind this frame sees it.
+		this.#picture = { stream: rendition.stream, timestamp, holder: rendition };
 		this.#frames.publish(frame);
 		this.#out.paced.set(true);
 	}
 
 	#clearCurrentFrame(): void {
+		if (this.#picture) this.#picture.holder = undefined;
 		this.#out.paced.set(false);
 		this.#out.frame.update((prev) => {
 			prev?.close();
@@ -442,7 +462,11 @@ export class Decoder {
 		const catalogActive = broadcast.out.active.peek();
 		const rendition = new Rendition({
 			onFrame: (track, frame) => {
-				if (track === this.#active.peek()) this.#publish(frame);
+				if (track === this.#active.peek()) this.#publish(track, frame);
+			},
+			// The timeline on screen starts over, maybe lower, so nothing compares with its old pictures.
+			onRestart: (track) => {
+				if (track === this.#active.peek()) this.#picture = undefined;
 			},
 			sync: this.sync,
 			clock: this.#clock,
@@ -460,13 +484,7 @@ export class Decoder {
 			predecessor,
 			stream,
 			// Going offline clears the canvas but does not erase presentation history.
-			resume:
-				picture &&
-				picture.stream.path === stream.path &&
-				picture.stream.identity === identity &&
-				picture.stream.origin === stream.origin
-					? picture.timestamp
-					: undefined,
+			resume: picture && sameStream(picture.stream, stream) ? picture.timestamp : undefined,
 			// History presents from the playhead, or from a seek's target before anything anchored it.
 			playhead: origin
 				? ((republished ? undefined : this.sync.now()) ?? origin.start)
@@ -522,7 +540,7 @@ export class Decoder {
 			this.#active.set(rendition);
 			// A replacement has already played its handoff picture while it was pending.
 			const frame = rendition.frame.peek();
-			if (frame && rendition.timestamp.peek() !== undefined) this.#publish(frame);
+			if (frame && rendition.timestamp.peek() !== undefined) this.#publish(rendition, frame);
 
 			// This effect is done; close it to avoid a useless re-run.
 			effect.close();
@@ -561,8 +579,10 @@ export class Decoder {
 			// The selected rendition playing clears an outgoing one's failure.
 			const selection = this.#selection.peek();
 			if (selection.kind === "selected" && selection.rendition === active) this.#out.error.set(undefined);
-			this.#picture = { stream: active.stream, timestamp: Duration.micros(frame.timestamp) };
-			this.#out.timestamp.set(Duration.micros(frame.timestamp));
+			const timestamp = Duration.micros(frame.timestamp);
+			if (this.#behind(active, timestamp)) return;
+			this.#picture = { stream: active.stream, timestamp, holder: active };
+			this.#out.timestamp.set(timestamp);
 			this.#out.interlaced.set(active.config.interlaced);
 			this.#out.frame.update((prev) => {
 				prev?.close();
@@ -674,6 +694,8 @@ export class Decoder {
 interface RenditionProps {
 	stream: Stream;
 	onFrame: (track: Rendition, frame: VideoFrame) => void;
+	// Told when a declared end is followed by a later group, which starts the timeline over.
+	onRestart: (track: Rendition) => void;
 	sync: Sync;
 	// Video's hold on the clock, shared by every rendition: their frames are one timeline.
 	clock: Track;
@@ -708,6 +730,7 @@ interface RenditionProps {
 class Rendition {
 	readonly stream: Stream;
 	readonly #onFrame: RenditionProps["onFrame"];
+	readonly #onRestart: RenditionProps["onRestart"];
 	readonly #observe: RenditionProps["observe"];
 	// Measures what the accepted media needs, for selection to price it.
 	readonly #meter = new Meter();
@@ -808,6 +831,7 @@ class Rendition {
 	constructor(props: RenditionProps) {
 		this.stream = props.stream;
 		this.#onFrame = props.onFrame;
+		this.#onRestart = props.onRestart;
 		this.#observe = props.observe;
 		this.sync = props.sync;
 		this.clock = props.clock;
@@ -1323,6 +1347,7 @@ class Rendition {
 	// stays until the new keyframe renders; the codec resets before that keyframe is decoded.
 	#onBreak(): void {
 		this.#generation++;
+		this.#onRestart(this);
 		this.#resume = undefined;
 		this.#holed = false;
 		this.#queue.length = 0;
