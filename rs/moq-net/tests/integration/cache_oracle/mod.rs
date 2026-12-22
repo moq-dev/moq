@@ -146,6 +146,7 @@ fn a_fixed_bug_stays_fixed() {
 		"folded_stale_untold",
 		"front_untells_copy",
 		"gap_closed_by_feed",
+		"group_taken_before_handover",
 		"history_below_cache_floor",
 		"history_reader_handover",
 		"join_folded_into_an_answered_one",

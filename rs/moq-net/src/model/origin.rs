@@ -7288,10 +7288,10 @@ impl FrontServe {
 					// serving. Different metadata is refused at once. One no subscription asks for
 					// answers with its info alone, as it may never deliver anything unasked: a copy
 					// rerouted for an ended track's group reads, whose readers stay on its last copy,
-					// or one whose readers only want history the old copy already reached.
+					// or one whose readers only want history the old copy already reached or gave them.
 					if let Some(info) = &asked.info
 						&& (matches!(io.logical, Logical::Ended)
-							|| asked.sub.is_none()
+							|| asked.sub.as_ref().is_none_or(super::resume::Held::asks_nothing)
 							|| io
 								.copy
 								.as_ref()

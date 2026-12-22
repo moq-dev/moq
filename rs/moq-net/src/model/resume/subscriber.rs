@@ -1020,4 +1020,11 @@ impl Held {
 	pub(in super::super) fn info(&self) -> track::Resolving {
 		self.sub.info()
 	}
+
+	/// Whether it asks for no group at all, as once its readers took every group they want
+	/// from an older copy.
+	pub(in super::super) fn asks_nothing(&self) -> bool {
+		let asked = self.sub.preferences().read();
+		asked.ranges().all(|(_, range)| range.is_empty())
+	}
 }
