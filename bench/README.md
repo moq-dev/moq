@@ -376,6 +376,14 @@ Runtime comparison requires Linux because io\_uring and relay process metrics
 come from Linux interfaces. The default worker count is the number of logical
 CPUs the run may use.
 
+Set both CPU sets to keep the load generator off the relay's cores, with at
+least one relay CPU per worker. Otherwise groups skipped by a starved generator
+read as relay loss:
+
+```bash
+BENCH_RELAY_CPUS=0-7 BENCH_GENERATOR_CPUS=8-31 nix develop --command just bench-runtime 5 8
+```
+
 `moq-uring`'s `worker_turns` target also measures QUIC request/reply on one
 worker, sweeping 1 or 16 connections against 64 B or 256 KiB replies. It
 records the worker's turns, passes, enters and received datagrams per round as

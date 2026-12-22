@@ -90,11 +90,11 @@ Exceeding `announces` or `announce_bytes` closes the session with `TOO_MANY_REQU
 
 ## \[runtime]
 
-On Linux, QUIC can run on single-threaded `SO_REUSEPORT` workers so each connection stays on one thread:
+On Linux, QUIC runs on single-threaded `SO_REUSEPORT` workers by default, one per core, so each connection stays on one thread. `"shared"` handles connections on a shared worker pool instead. It is the default off Linux, for a relay with no QUIC listener, and with a `[listen.lb] id` (QUIC-LB), which refuses a worker count.
 
 ```toml
 [runtime]
-workers = "shared"                   # "shared" (default), "auto" (one per core), or an integer count.
+workers = "auto"                     # "auto" (one per core, the default on Linux), an integer count, or "shared".
 pin = false                          # Pin each worker to a CPU core (enable only on dedicated relay hosts).
 io_uring = false                     # Experimental Linux 6.12+ io_uring workers.
 ```
@@ -209,7 +209,7 @@ On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster lin
 
 ## \[handoff]
 
-Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Requires `[runtime] workers` (tokio or `io_uring`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
+Zero-downtime upgrades on Linux: a newly started relay connects to the socket, takes over all listening ports from the running relay, and serves new connections while the old relay drains its existing sessions. Requires QUIC workers (the Linux default, tokio or `io_uring`, not `[runtime] workers = "shared"`) and the same OS user, and refuses to start alongside a dedicated `[cluster.listen]` port, which cannot be handed off: drain and restart that relay instead. See [Production upgrades](/setup/prod#upgrades) for the systemd drop-in.
 
 ```toml
 [handoff]
