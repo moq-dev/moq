@@ -1,67 +1,16 @@
 name: Shipping sizes
 
+# Measures what the calling run's release dry runs uploaded, so the caller runs
+# every release workflow sh/size/release.py reads and needs them all to pass.
 on:
-  # Only the protected main branch supplies code and artifacts. A manual run
-  # measures the latest non-cancelled Nightly on main at its original revision.
-  workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [Nightly]
-    branches: [main]
-    types: [completed]
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
-concurrency:
-  group: shipping-sizes
-  queue: max
-
 jobs:
-  build:
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.head_repository.full_name == github.repository &&
-      contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event) &&
-      github.event.workflow_run.conclusion != 'cancelled'))
-    runs-on: ubuntu-24.04-arm
-    permissions:
-      actions: read
-    outputs:
-      run: ${{ steps.build.outputs.run }}
-      revision: ${{ steps.build.outputs.revision }}
-    steps:
-      - name: Identify the Nightly build
-        id: build
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          REVISION: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          if [[ -z "$RUN_ID" ]]; then
-            build=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly.yml --branch main --status completed \
-              --json databaseId,headSha,conclusion --jq 'map(select(.conclusion != "cancelled"))[0]')
-            RUN_ID=$(jq -er '.databaseId' <<<"$build")
-            REVISION=$(jq -er '.headSha' <<<"$build")
-          fi
-          # Preserve the old needs edges. Unrelated failures don't block sizes,
-          # and skipped publish steps are normal in a release dry run.
-          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.conclusion != "skipped") | {producer: (.name | split(" / ")[0]), conclusion}')
-          missing=$(jq -rs '
-            group_by(.producer) | map(select(all(.conclusion == "success")) | .[0].producer) as $built |
-            ["Release Py FFI", "Release FFI", "libmoq", "Release C", "moq-relay", "moq-cli"] - $built | join(", ")
-          ' <<<"$jobs")
-          if [[ -n "$missing" ]]; then
-            echo "::notice::Skipping sizes because Nightly did not complete $missing"
-            exit 0
-          fi
-          echo "run=$RUN_ID" >> "$GITHUB_OUTPUT"
-          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
-
   sizes:
-    needs: build
-    if: needs.build.outputs.run != ''
+    name: Shipping sizes
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     permissions:
@@ -71,7 +20,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.build.outputs.revision }}
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
@@ -79,9 +27,8 @@ jobs:
       - uses: ./.github/actions/rust-cache
       - name: Collect and compare sizes
         id: sizes
-        run: nix develop --command just gh size-nightly size-report "$NIGHTLY_RUN"
+        run: nix develop --command just gh size-nightly size-report "$GITHUB_RUN_ID"
         env:
-          NIGHTLY_RUN: ${{ needs.build.outputs.run }}
           GH_TOKEN: ${{ github.token }}
       # Only after the comparison ran, so a setup failure stays the job's only error.
       - name: Preserve sizes and attribution
@@ -104,7 +51,7 @@ jobs:
         if: ${{ !cancelled() && hashFiles('size-report/sizes.json') != '' }}
         run: |
           nix develop .#base --command just gh benchmark-report size size-report target/bench/size/report.json
-          # Weekly may publish a different commit. Keep the measured revision with its bytes.
+          # The benchmark site may publish a different commit. Keep the measured revision with its bytes.
           git log -1 --format='{"commit":"%H","timestamp":"%cI"}' |
             jq --argjson date "$(date +%s%3N)" '. + {date: $date}' > target/bench/size/origin.json
           nix develop .#base --command just gh benchmark-report status success target/bench/size

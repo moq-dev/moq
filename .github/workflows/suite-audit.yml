@@ -1,0 +1,59 @@
+name: Dependency audits
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # Advisories publish over time, so these find something new without `main` moving.
+  audit:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Audit
+            recipe: rs audit
+            shell: .#rs
+            uncached: true
+          - name: JS audit
+            recipe: js audit
+            shell: .#js
+            uncached: true
+          # Builds moq-ffi to stage the modules it checks, so it keeps the Rust cache.
+          - name: Go audit
+            recipe: go audit
+            shell: .#ffi
+          - name: Python audit
+            recipe: py audit
+            shell: .#base
+            uncached: true
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # mbx inherits a prediction manifest from earlier Cargo.lock states in history.
+          fetch-depth: 0
+          filter: blob:none
+
+      - uses: ./.github/actions/nix
+
+      # Writes from `main`, like every Rust cache user there.
+      - name: Rust cache
+        if: ${{ !matrix.uncached }}
+        uses: ./.github/actions/rust-cache
+
+      # Inside the job's hour, so a workload that overruns fails the job, where the
+      # failure-based triage sees it, instead of cancelling it, and later steps still run.
+      - name: Run workload
+        timeout-minutes: 55
+        run: nix develop ${{ matrix.shell }} --command just ${{ matrix.recipe }}

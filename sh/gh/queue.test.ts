@@ -9,6 +9,7 @@ const workflow = async (name: string) => Bun.YAML.parse(await Bun.file(`.github/
 const platform = await workflow("platform");
 const sharedFfi = await workflow("release-shared-ffi");
 const nightly = await workflow("nightly");
+const gate = await workflow("suite-gate");
 
 // No workflow lands around the merge queue.
 assert.equal(
@@ -359,7 +360,7 @@ assert.equal(build.jobs.build.env.BASE, undefined, "BASE is resolved after check
 // A failed or cancelled build fails `Merge queue / CI` itself, so the group drops at once.
 // A cancel or timeout signals only the step's process; exec makes that just, so
 // the dispatcher hears it and prints what a hung lane waits on.
-const gates = [build.jobs.build.steps, nightly.jobs.gate.steps]
+const gates = [build.jobs.build.steps, gate.jobs.gate.steps]
 	.flat()
 	.filter((step: { run?: string }) => /\bjust (ci|gate|api-diff)\b(?!-)/.test(step.run ?? ""));
 assert.equal(gates.length, 4);
@@ -599,18 +600,13 @@ assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 
-// Only release checks can turn Nightly red.
-const signal = await workflow("nightly-signal");
-const weekly = await workflow("weekly");
-for (const name of ["oss-scanner", "runner-vm", "quic-interop", "ietf-conformance", "kani"]) {
-	assert.ok(signal.jobs[name]);
-	assert.equal(nightly.jobs[name], undefined);
-}
-assert.equal(signal.jobs.android.with.emulator, true);
 assert.equal(nightly.jobs.android.with?.emulator ?? false, false);
+assert.equal(nightly.jobs["android-emulator"].with.emulator, true);
 assert.equal(nightly.jobs["release-moq-sh"].with["dry-run"], true);
-assert.equal(nightly.jobs.tests.with.weekly, false);
-assert.equal(weekly.jobs.tests.with.weekly, true);
+for (const [job, lanes] of Object.entries({ tests: "batch", sanitize: "sanitize", "tests-weekly": "weekly" })) {
+	assert.equal(nightly.jobs[job].uses, "./.github/workflows/suite-tests.yml");
+	assert.equal(nightly.jobs[job].with.lanes, lanes);
+}
 const suites = await workflow("suite-tests");
 const recipes = (job: string) =>
 	suites.jobs[job].strategy.matrix.include.map((lane: { recipe: string }) => lane.recipe);
@@ -655,14 +651,14 @@ assert.deepEqual(
 );
 // Nightly runs the whole gate over every package on a GitHub-hosted runner.
 // The exact command: `just gate -rs` would skip a module.
-assert.match(nightly.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
+assert.match(gate.jobs.gate.steps.at(-1).run, /^exec nix develop --command just gate$/m);
 // It reads the Rust cache only: a read-write build of every package overflows the runner's disk.
-const gateCache = nightly.jobs.gate.steps.find((step: { name?: string }) => step.name === "Rust cache");
+const gateCache = gate.jobs.gate.steps.find((step: { name?: string }) => step.name === "Rust cache");
 assert.equal(gateCache.with.write, false);
-assert.equal(nightly.jobs.gate.environment, undefined, "the gate must not get the cache-write key");
+assert.equal(gate.jobs.gate.environment, undefined, "the gate must not get the cache-write key");
 // Public async work runs on GitHub's runners; only the merge queue is self-hosted.
-for (const [id, job] of Object.entries(nightly.jobs)) {
-	const runner = JSON.stringify((job as { "runs-on"?: unknown })["runs-on"] ?? "");
-	assert.ok(!runner.includes("self-hosted"), `nightly ${id} must run on a GitHub-hosted runner`);
+for (const [id, job] of Object.entries(nightly.jobs) as [string, { uses?: string }][]) {
+	const jobs = job.uses ? Bun.YAML.parse(readFileSync(job.uses, "utf8")).jobs : { [id]: job };
+	assert.ok(!JSON.stringify(jobs).includes("self-hosted"), `nightly ${id} must run on GitHub-hosted runners`);
 }
 console.log("queue event policy passed");

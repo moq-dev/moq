@@ -1,0 +1,99 @@
+name: Audio quality
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # Plays the matrix in headless Chromium and the native player through moq-shaper
+  # and grades what the listener heard against test/audio-quality/budgets.json.
+  audio-quality:
+    name: Audio quality
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
+    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
+    # shaper built from source.
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        id: setup
+        uses: ./.github/actions/rust-cache
+      # Independent checks keep running after a failure; the job still finishes red.
+      - name: WebSocket fallback startup benchmark
+        run: nix develop --command just js qmux-bench
+
+      - name: Browser publisher fairness benchmark
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just js serve-bench
+        shell: bash -leo pipefail {0}
+      - name: Raw audio encoding benchmark
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just js raw-audio-bench
+        shell: bash -leo pipefail {0}
+      - name: Audio ring benchmark
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just js ring-bench
+        shell: bash -leo pipefail {0}
+      - name: Native headless playback
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop .#rs --command just test native-play
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+      - name: Audio quality
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --runtimes chromium --enforce --capture
+        shell: bash -leo pipefail {0}
+        env:
+          # Somewhere upload-artifact can reach; the harness default is the checkout's .tmp/.
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          # A passing run is kept too: budgets.json is measured from these nights.
+          HARNESS_KEEP: 1
+      - name: Push-to-talk
+        if: ${{ !cancelled() }}
+        run: nix develop --command just test push-to-talk
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
+      # The native player's rows, graded but not enforced until native congestion's
+      # A/V lag p95 and native Opus step's return to the clock hold their ceilings
+      # every night (budgets.json's note). Kept so its ceilings can be re-measured.
+      - name: Native audio quality
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --runtimes native
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
+      # Audio beside a video ladder through a bloated downlink, reporting only: these
+      # nights are what its budgets get measured from.
+      - name: A/V under bufferbloat
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test audio-quality --av --duration 85 --capture
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_KEEP: 1
+      # The run directory is the diagnosis: each process's log, the shaper's
+      # counters, the raw samples, and every row's summary.
+      - name: Keep the run
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: audio-quality-run
+          path: ${{ runner.temp }}/moq-test-runs/
+          # Seven weekly samples span 42 days.
+          retention-days: 45
+          if-no-files-found: ignore

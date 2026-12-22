@@ -242,7 +242,7 @@ class NightlyTest(unittest.TestCase):
                 runs.append(args[args.index("--", args.index("bench")) + 1 :])
         return runs
 
-    def test_paired_base_uses_the_latest_workload_across_the_split(self):
+    def test_paired_base_is_the_last_weekly_run_of_the_group(self):
         # Nightly checks out shallowly, so the test builds the history it resolves against.
         with tempfile.TemporaryDirectory() as repo:
             git = [
@@ -265,7 +265,8 @@ class NightlyTest(unittest.TestCase):
             )
             subprocess.run([*git, "update-ref", "refs/remotes/origin/main", head], check=True)
             # This run is the newest scheduled one; the previous run's commit is the base.
-            runs = json.dumps([{"databaseId": 2, "headSha": parent}, {"databaseId": 1, "headSha": head}])
+            title = {"displayTitle": "Nightly (weekly)"}
+            runs = json.dumps([{"databaseId": 2, "headSha": parent, **title}, {"databaseId": 1, "headSha": head, **title}])
             result, _ = self.run_group(
                 "rust-uring", cwd=repo, BENCH_BASE="previous-nightly", GITHUB_RUN_ID="2", NIGHTLY_RUNS=runs
             )
@@ -275,16 +276,21 @@ class NightlyTest(unittest.TestCase):
             for base, path in self.swole:
                 self.assertEqual(base, head)
                 self.assertRegex(path, r"/results/swole/uring-\w+\.json$")
-            # A newer run that only reached setup or ran a different group is ineligible.
-            weekly = [{"databaseId": 4, "headSha": head}, {"databaseId": 3, "headSha": parent}]
+            # A newer run that only reached setup or ran a different group is ineligible,
+            # and a batch, which runs no benchmark, is never searched.
+            weekly = [
+                {"databaseId": 5, "headSha": head, "displayTitle": "Nightly"},
+                {"databaseId": 4, "headSha": head, **title},
+                {"databaseId": 3, "headSha": parent, **title},
+            ]
             skipped = {
                 "jobs": [
                     {
-                        "name": "reports / Nightly (io_uring benchmarks)",
+                        "name": "bench / Nightly (io_uring benchmarks)",
                         "steps": [{"name": "Run workload", "conclusion": "skipped"}],
                     },
                     {
-                        "name": "reports / Nightly (Rust bench targets)",
+                        "name": "bench / Nightly (Rust bench targets)",
                         "steps": [{"name": "Run workload", "conclusion": "success"}],
                     },
                 ]
@@ -293,14 +299,13 @@ class NightlyTest(unittest.TestCase):
                 "rust-uring",
                 cwd=repo,
                 BENCH_BASE="previous-nightly",
-                NIGHTLY_RUNS=runs,
-                WEEKLY_RUNS=json.dumps(weekly),
+                NIGHTLY_RUNS=json.dumps(weekly),
                 SKIPPED_JOBS=json.dumps(skipped),
                 BENCH_JOBS=json.dumps(
                     {
                         "jobs": [
                             {
-                                "name": "reports / Nightly (io_uring benchmarks)",
+                                "name": "bench / Nightly (io_uring benchmarks)",
                                 "steps": [{"name": "Run workload", "conclusion": "success"}],
                             }
                         ]
@@ -310,37 +315,38 @@ class NightlyTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual({base for base, _ in self.swole}, {parent})
 
-            # Only historical Nightly used the supplemental job for HLS. Once Weekly
-            # runs gateways, use its own baseline even when supplemental ran later.
-            def workload(name):
-                step = {"name": "Run workload", "conclusion": "success"}
-                return json.dumps({"jobs": [{"name": f"Nightly ({name})", "steps": [step]}]})
-
-            gateway = "Rust gateway benchmarks"
-            supplemental = "Rust supplemental benchmarks"
-            for prior, expected in (([], head), (weekly, parent)):
-                result, calls = self.run_group(
-                    "rust-gateways",
-                    cwd=repo,
-                    BENCH_BASE="previous-nightly",
-                    BENCH_JOB=gateway,
-                    NIGHTLY_RUNS=json.dumps([{"databaseId": 4, "headSha": head}]),
-                    WEEKLY_RUNS=json.dumps(prior),
-                    SKIPPED_JOBS=workload(supplemental),
-                    BENCH_JOBS=workload(gateway),
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual([base for base, _ in self.swole], [expected] * 5)
-                self.assertEqual(
-                    self.swole_cargo(calls),
-                    [
-                        ["--locked", "-p", "moq-hls", "--bench", "hls_export"],
-                        ["--locked", "-p", "moq-srt", "--bench", "srt_gateway"],
-                        ["--locked", "-p", "moq-webrtc", "--bench", "webrtc_gateway"],
-                        ["--locked", "-p", "moq-rtmp", "--bench", "rtmp_gateway"],
-                        ["--locked", "-p", "moq-rtsp", "--bench", "rtsp_ingest"],
-                    ],
-                )
+            # The first weekly run pairs with the retired Weekly workflow's last.
+            retired = json.dumps([{"databaseId": 3, "headSha": parent, "displayTitle": "Weekly"}])
+            result, calls = self.run_group(
+                "rust-gateways",
+                cwd=repo,
+                BENCH_BASE="previous-nightly",
+                BENCH_JOB="Rust gateway benchmarks",
+                NIGHTLY_RUNS="[]",
+                WEEKLY_RUNS=retired,
+                BENCH_JOBS=json.dumps(
+                    {
+                        "jobs": [
+                            {
+                                "name": "reports / Nightly (Rust gateway benchmarks)",
+                                "steps": [{"name": "Run workload", "conclusion": "failure"}],
+                            }
+                        ]
+                    }
+                ),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([base for base, _ in self.swole], [parent] * 5)
+            self.assertEqual(
+                self.swole_cargo(calls),
+                [
+                    ["--locked", "-p", "moq-hls", "--bench", "hls_export"],
+                    ["--locked", "-p", "moq-srt", "--bench", "srt_gateway"],
+                    ["--locked", "-p", "moq-webrtc", "--bench", "webrtc_gateway"],
+                    ["--locked", "-p", "moq-rtmp", "--bench", "rtmp_gateway"],
+                    ["--locked", "-p", "moq-rtsp", "--bench", "rtsp_ingest"],
+                ],
+            )
             # A named revision reaches swole as its commit.
             result, _ = self.run_group("rust-uring", cwd=repo, BENCH_BASE="HEAD~1")
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -369,7 +375,7 @@ class NightlyTest(unittest.TestCase):
                 cwd=repo,
                 BENCH_BASE="previous-nightly",
                 GITHUB_RUN_ID="1",
-                NIGHTLY_RUNS=json.dumps([{"databaseId": 1, "headSha": head}]),
+                NIGHTLY_RUNS=json.dumps([{"databaseId": 1, "headSha": head, **title}]),
             )
             self.assertEqual(result.returncode, 1)
             self.assertIn("no previous scheduled benchmark", result.stderr)
@@ -510,8 +516,9 @@ class NightlyTest(unittest.TestCase):
         # Without the flake's substituter, the dev shell builds uncached tools from
         # source and outlasts short jobs: the benchmark site timed out before publishing.
         # A self-hosted runner VM's own Nix already names the cache, as Queue relies on.
-        for name in ("nightly", "suite-native", "suite-kani", "suite-tests", "suite-weekly", "sizes"):
-            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+        workflows = ROOT / ".github/workflows"
+        for path in (*workflows.glob("suite-*.yml"), workflows / "nightly.yml", workflows / "sizes.yml"):
+            workflow = path.read_text()
             jobs = re.split(r"^  (?=[\w-]+:\n)", workflow.split("\njobs:\n", 1)[1], flags=re.M)
             for job in jobs:
                 if "nix develop" in job and "runs-on: [self-hosted" not in job:
@@ -535,16 +542,14 @@ class NightlyTest(unittest.TestCase):
     def test_every_tla_leg_path_exists(self):
         # A leg naming a deleted config checks nothing and fails Nightly; an
         # exclusion naming one silently stops excluding.
-        workflow = (ROOT / ".github/workflows/suite-weekly.yml").read_text()
-        job = re.search(r"^  tla:\n(.*?)^  \S", workflow, re.M | re.S)
-        self.assertIsNotNone(job)
-        paths = [p for line in re.findall(r"^ +paths: (.+)$", job[1], re.M) for p in line.strip('"').split()]
+        workflow = (ROOT / ".github/workflows/suite-tla.yml").read_text()
+        paths = [p for line in re.findall(r"^ +paths: (.+)$", workflow, re.M) for p in line.strip('"').split()]
         self.assertTrue(paths)
         missing = [p for p in paths if not (ROOT / p.removeprefix(":!")).exists()]
         self.assertEqual(missing, [], "TLA+ matrix paths that no longer exist")
 
     def test_benchmark_tests_stay_out_of_cargo_bench(self):
-        workflow = (ROOT / ".github/workflows/suite-weekly.yml").read_text()
+        workflow = (ROOT / ".github/workflows/suite-bench.yml").read_text()
         for group in RUST_TEST_GROUPS:
             self.assertIn(f"recipe: gh nightly {group}\n", workflow)
             result, calls = self.run_group(group)

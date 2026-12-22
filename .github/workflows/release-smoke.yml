@@ -1,0 +1,30 @@
+name: Release smoke
+
+# Tests what is published after each publish, which moves without `main` moving:
+# the registries and Docker Hub, the public relays, and upstream's Docker
+# interoperability. Nightly runs the same lanes weekly.
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] only trusted main is executed.
+    workflows: [apt-repo, Docker, libmoq, moq-gst, Release Go, Release JS, Release Kotlin lib, Release Py, Release RS]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  # A release's publishers finish minutes apart, and smoke.yml's concurrency group
+  # lets the run after the last one replace the rest.
+  smoke:
+    if: github.event.workflow_run.conclusion == 'success'
+    uses: ./.github/workflows/smoke.yml
+    with:
+      lanes: released
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      pages: write
+      id-token: write
+    # smoke.yml reads the github-pages Environment's secrets, which a same-repository
+    # caller passes only through inheritance.
+    secrets: inherit

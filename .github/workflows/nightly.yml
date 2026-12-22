@@ -1,153 +1,188 @@
 name: Nightly
+run-name: Nightly${{ github.event.schedule == '17 10 * * 0' && ' (weekly)' || '' }}
 
+# Every scheduled suite, each on what landed since it last ran. `batch` picks them
+# from .github/suites.toml, which holds each suite's tier and inputs, and cancels
+# the run when none is due. Alert keeps one incident per suite from the names of
+# this run's `record` jobs.
 permissions:
   contents: read
 
 on:
   workflow_dispatch:
+    inputs:
+      suites:
+        description: Suites to run, separated by spaces. Empty runs every `batch` suite. A dispatch records nothing.
+        type: string
+        default: ""
+      bench-base:
+        description: Revision in main's history the paired Rust benchmarks compare against (any other is refused); the run's own commit on main gives an A/A run. Empty is the previous scheduled benchmark's commit.
+        type: string
+        default: ""
   schedule:
-    - cron: "0 7 * * *"
+    - cron: "17 1,7,13,19 * * *"
+    # The weekly tier. `run-name` and `WEEKLY` below name it too.
+    - cron: "17 10 * * 0"
 
 concurrency:
   group: nightly-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
+  # The default queue holds one run, so the weekly one could be dropped.
+  queue: max
 
 jobs:
+  batch:
+    name: Batch
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Reads the suites' history, and cancels this run when no suite is due.
+      actions: write
+    outputs:
+      suites: ${{ steps.select.outputs.suites }}
+      ranges: ${{ steps.select.outputs.ranges }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.github/actions/nix
+      - name: Select suites
+        id: select
+        run: nix develop .#base --command just gh batch select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEEKLY: ${{ github.event.schedule == '17 10 * * 0' }}
+          ONLY_SUITES: ${{ inputs.suites }}
+
+  # Release checks: what a release runs on its own candidate too.
+
+  gate:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'gate')
+    uses: ./.github/workflows/suite-gate.yml
+    permissions:
+      contents: read
+      id-token: write
+
   features:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'features')
     uses: ./.github/workflows/features.yml
     permissions:
       contents: read
       id-token: write
 
-  # The path-filtered gates the merge queue skips.
   x11:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'x11')
     uses: ./.github/workflows/x11.yml
     permissions:
       contents: read
       id-token: write
 
   android:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'android')
     uses: ./.github/workflows/android.yml
+    permissions:
+      contents: read
 
   c:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'c')
     uses: ./.github/workflows/c.yml
+    permissions:
+      contents: read
 
   cpp:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'cpp')
     uses: ./.github/workflows/cpp.yml
+    permissions:
+      contents: read
 
   # Refuses a public API break on main while the cycle is additive, and skips
   # otherwise (see RELEASE.md's Releases).
   api-diff:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'api-diff')
     uses: ./.github/workflows/api-diff.yml
     permissions:
       contents: read
       id-token: write
 
   native:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'native')
     uses: ./.github/workflows/suite-native.yml
     permissions:
       contents: read
       id-token: write
 
   tests:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'tests')
     uses: ./.github/workflows/suite-tests.yml
     permissions:
       contents: read
       id-token: write
     with:
-      weekly: false
+      lanes: batch
 
-  route-proof:
-    name: Route proof (Agda)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/nix
-      # No dev shell: the proof brings its own Agda pin (nix/route-proof.nix).
-      - name: Type-check
-        run: nix shell --inputs-from . nixpkgs#just --command just test route-proof
-
-  kio-verify:
-    name: Verus proofs
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/nix
-      # Not the dev shell: Verus brings its own toolchain pin (nix/verus.nix).
-      - name: Prove
-        run: nix develop .#verus --command just rs verify
-
-  # Exercise Firefox in each role against Chromium, including the publisher's
-  # <video> capture fallback. See test/interop/README.md for WebKit limitations.
-  media-firefox:
-    name: Media (Firefox player and publisher)
-    runs-on: ubuntu-24.04-arm
+  sanitize:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'sanitize')
+    uses: ./.github/workflows/suite-tests.yml
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          filter: blob:none
-      - uses: ./.github/actions/nix
-      - name: Rust cache
-        uses: ./.github/actions/rust-cache
-      - name: Install publisher and player engines
-        # Firefox loads libpulse at runtime; Playwright's engine dependencies omit it.
-        run: |
-          nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" bash -c "just js install frozen && bunx playwright install --with-deps chromium firefox"
-          sudo apt-get install -y libpulse0
-      - name: WHIP and WHEP in Chromium and Firefox
-        run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test whip-whep
-        env:
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: 1
-      - name: Firefox player and negative controls
-        run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test media --media-engines firefox
-        env: &media-env
-          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
-          # Nix ldd cannot see the host libraries installed by --with-deps.
-          PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: 1
-      - name: Firefox publisher and negative controls
-        run: nix develop --command env PLAYWRIGHT_BROWSERS_PATH="${{ runner.temp }}/playwright" just test media --media-publisher firefox --media-engines chromium
-        env: *media-env
-      - name: Preserve measurements and traces
-        if: ${{ failure() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: media-firefox
-          path: ${{ runner.temp }}/moq-test-runs
-          if-no-files-found: error
+    with:
+      lanes: sanitize
 
-  # Linux Playwright builds lack the platform AAC encoder, and Playwright's macOS Firefox decodes no audio.
-  priming-macos:
-    name: Audio priming (Chrome, Safari and Firefox)
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/nix
-      - name: Enable Safari automation
-        run: sudo safaridriver --enable
-      - name: Check platform audio encoders
-        run: nix develop .#base --command just test priming-macos
+  ts:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'ts')
+    uses: ./.github/workflows/ts.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  video:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'video')
+    uses: ./.github/workflows/video.yml
+    permissions:
+      contents: read
+
+  proofs:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'proofs')
+    uses: ./.github/workflows/suite-proofs.yml
+    permissions:
+      contents: read
+
+  firefox:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'firefox')
+    uses: ./.github/workflows/suite-firefox.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  priming:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'priming')
+    uses: ./.github/workflows/suite-priming.yml
+    permissions:
+      contents: read
 
   # Native macOS and Windows coverage for main. Pushes to release run it too.
   platform:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'platform')
     uses: ./.github/workflows/platform.yml
     permissions:
       contents: read
@@ -161,61 +196,66 @@ jobs:
   # A caller has to grant every permission a nested job declares, skipped or
   # not, so these carry the release-time grants. Nothing that runs here uses
   # them.
+
   release-js:
-    name: Release JS
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-js')
     uses: ./.github/workflows/release-js.yml
     permissions:
       contents: read
       id-token: write
 
   release-py-ffi:
-    name: Release Py FFI
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-py-ffi')
     uses: ./.github/workflows/release-py-ffi.yml
     permissions:
       contents: read
       id-token: write
 
   release-swift-lib:
-    name: Release Swift Lib
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-swift-lib')
     uses: ./.github/workflows/release-swift-lib.yml
     permissions:
       contents: read
 
   release-shared-ffi:
-    name: Release FFI
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-shared-ffi')
     uses: ./.github/workflows/release-shared-ffi.yml
-    # Its Kotlin jobs declare actions: read; a caller grants every permission a
-    # nested job declares, used or not.
     permissions:
       contents: write
       actions: read
 
   release-libmoq:
-    name: libmoq
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-libmoq')
     uses: ./.github/workflows/libmoq.yml
     permissions:
       contents: write
 
   release-cpp:
-    name: Release Cpp
-    needs: [release-shared-ffi]
+    needs: [batch, release-shared-ffi]
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-cpp')
     uses: ./.github/workflows/release-cpp.yml
-    with:
-      reuse-native: true
     permissions:
       contents: write
+    with:
+      reuse-native: true
 
   release-c:
-    name: Release C
-    needs: [release-shared-ffi]
+    needs: [batch, release-shared-ffi]
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-c')
     uses: ./.github/workflows/release-c.yml
-    with:
-      reuse-native: true
     permissions:
       contents: write
+    with:
+      reuse-native: true
 
   release-moq-relay:
-    name: moq-relay
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-moq-relay')
     uses: ./.github/workflows/moq-relay.yml
     permissions:
       contents: write
@@ -224,7 +264,8 @@ jobs:
       attestations: write
 
   release-moq-cli:
-    name: moq-cli
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-moq-cli')
     uses: ./.github/workflows/moq-cli.yml
     permissions:
       contents: write
@@ -233,7 +274,8 @@ jobs:
       attestations: write
 
   release-moq-gst:
-    name: moq-gst
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-moq-gst')
     uses: ./.github/workflows/moq-gst.yml
     permissions:
       contents: write
@@ -242,50 +284,282 @@ jobs:
 
   # The three Docker images share one Dockerfile, so one package covers it.
   release-docker:
-    name: Docker
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-docker')
     uses: ./.github/workflows/docker.yml
-    with:
-      package: moq-relay
     permissions:
       contents: read
+    with:
+      package: moq-relay
 
   release-moq-sh:
-    name: moq.sh
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'release-moq-sh')
     uses: ./.github/workflows/moq-sh.yml
+    permissions:
+      contents: read
     with:
       dry-run: true
 
-  # The merge queue's gate over every package, catching what a diff-scoped
-  # queue run let into main. It reads the Rust cache without writing it, the
-  # setup in which this build fits a hosted runner's disk; a cold read-write
-  # build ran out of space. On arm it skips what only x86_64 Linux has: the
-  # runner VM config evaluation and swift-format, which the x86_64 queue still
-  # runs per diff. The runner VM's boot and image tests run in runner-vm.yml.
-  gate:
-    name: Gate
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+  # Signal only: no release waits on these.
+
+  # Measures the uploads of the release dry runs it needs.
+  sizes:
+    needs: [batch, release-py-ffi, release-shared-ffi, release-libmoq, release-c, release-moq-relay, release-moq-cli]
+    if: contains(fromJSON(needs.batch.outputs.suites), 'sizes')
+    uses: ./.github/workflows/sizes.yml
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+
+  # Suites that inherit secrets read an Environment's, which a same-repository
+  # caller passes only through inheritance.
+  interop:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'interop')
+    uses: ./.github/workflows/interop.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    secrets: inherit
+
+  smoke:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'smoke')
+    uses: ./.github/workflows/smoke.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      pages: write
+      id-token: write
+    with:
+      lanes: main
+    secrets: inherit
+
+  smoke-published:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'smoke-published')
+    uses: ./.github/workflows/smoke.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      pages: write
+      id-token: write
+    with:
+      lanes: published
+    secrets: inherit
+
+  quic-interop:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'quic-interop')
+    uses: ./.github/workflows/quic-interop.yml
     permissions:
       contents: read
       id-token: write
+
+  ietf-conformance:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'ietf-conformance')
+    uses: ./.github/workflows/ietf-conformance.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  android-emulator:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'android-emulator')
+    uses: ./.github/workflows/android.yml
+    permissions:
+      contents: read
+    with:
+      emulator: true
+
+  runner-vm:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'runner-vm')
+    uses: ./.github/workflows/runner-vm.yml
+    permissions:
+      contents: read
+
+  oss-scanner:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'oss-scanner')
+    uses: ./.github/workflows/oss-scanner.yml
+    permissions:
+      contents: read
+
+  kani:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'kani')
+    uses: ./.github/workflows/suite-kani.yml
+    permissions:
+      contents: read
+
+  instructions:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'instructions')
+    uses: ./.github/workflows/instructions.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  bench:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'bench')
+    uses: ./.github/workflows/suite-bench.yml
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    with:
+      bench-base: ${{ inputs.bench-base || '' }}
+    secrets: inherit
+
+  tests-weekly:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'tests-weekly')
+    uses: ./.github/workflows/suite-tests.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      lanes: weekly
+
+  tla:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'tla')
+    uses: ./.github/workflows/suite-tla.yml
+    permissions:
+      contents: read
+
+  fuzz:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'fuzz')
+    uses: ./.github/workflows/suite-fuzz.yml
+    permissions:
+      contents: read
+
+  audio-quality:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'audio-quality')
+    uses: ./.github/workflows/audio-quality.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  audit:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'audit')
+    uses: ./.github/workflows/suite-audit.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  coverage:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'coverage')
+    uses: ./.github/workflows/suite-coverage.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  mesh:
+    needs: batch
+    if: contains(fromJSON(needs.batch.outputs.suites), 'mesh')
+    uses: ./.github/workflows/suite-mesh.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  # Turns each selected suite's result into the name of a `record` job, the history
+  # the next batch selects from. A suite that timed out or was cancelled stays
+  # untested, and fails the run so that its other records count.
+  verdict:
+    name: Verdict
+    needs:
+      - batch
+      - gate
+      - features
+      - x11
+      - android
+      - c
+      - cpp
+      - api-diff
+      - native
+      - tests
+      - sanitize
+      - ts
+      - video
+      - proofs
+      - firefox
+      - priming
+      - platform
+      - release-js
+      - release-py-ffi
+      - release-swift-lib
+      - release-shared-ffi
+      - release-libmoq
+      - release-cpp
+      - release-c
+      - release-moq-relay
+      - release-moq-cli
+      - release-moq-gst
+      - release-docker
+      - release-moq-sh
+      - sizes
+      - interop
+      - smoke
+      - smoke-published
+      - quic-interop
+      - ietf-conformance
+      - android-emulator
+      - runner-vm
+      - oss-scanner
+      - kani
+      - instructions
+      - bench
+      - tests-weekly
+      - tla
+      - fuzz
+      - audio-quality
+      - audit
+      - coverage
+      - mesh
+    if: ${{ !cancelled() && github.event_name == 'schedule' && needs.batch.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      records: ${{ steps.verdict.outputs.records }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # Full history for the dispatcher's base comparison.
-          fetch-depth: 0
-      - uses: ./.github/actions/nix
-      - name: Rust cache
-        uses: ./.github/actions/rust-cache
-        with:
-          write: false
-      - name: Install locked Quest
-        run: |
-          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
-          echo "Quest revision $rev"
-          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
-          "$RUNNER_TEMP/quest/bin/quest" --version
-          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
-      - name: Check every package
-        # exec, so a cancel reaches the dispatcher (see queue-build.yml).
-        run: exec nix develop --command just gate
+      - uses: ./.github/actions/just
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Name each suite's verdict
+        id: verdict
+        run: just gh batch verdict
+        env:
+          RANGES: ${{ needs.batch.outputs.ranges }}
+          NEEDS: ${{ toJSON(needs) }}
+
+  # The name is the record, in kixel-ai/quest's `quest-v1` format: suite, range,
+  # verdict and time. It outlives artifacts, and no job can forge another run's.
+  record:
+    name: ${{ matrix.record }}
+    needs: verdict
+    if: ${{ !cancelled() && needs.verdict.outputs.records && needs.verdict.outputs.records != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        record: ${{ fromJSON(needs.verdict.outputs.records) }}
+    steps:
+      - run: echo "Recorded"

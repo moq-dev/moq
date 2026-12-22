@@ -23,10 +23,10 @@ class History(unittest.TestCase):
             gh.write_text("""#!/usr/bin/env python3
 import json, pathlib, sys
 args = sys.argv[1:]
-if args[:2] == ['run', 'list']:
-    print('2' if args[args.index('--workflow') + 1] == 'sizes.yml' else '1')
-elif args[0] == 'api':
-    print('artifact')
+if args[0] == 'api':
+    assert 'name=nightly-size-history' in args[1] and 'head_branch == "main"' in args[3], args
+    # This run's own upload, one without a history, then the baseline.
+    print(3, 2, 1, sep=chr(10))
 elif args[:2] == ['run', 'download']:
     out = pathlib.Path(args[args.index('--dir') + 1])
     out.mkdir(parents=True)

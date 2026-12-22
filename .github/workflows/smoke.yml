@@ -4,6 +4,15 @@ name: Smoke
 # published clients interoperate, catching packaging breakage in a release
 # (test/smoke). The in-tree companion, interop.yml, builds from this checkout.
 on:
+  # Nightly runs the lanes a change on main can break when one does, and those
+  # testing only what is published weekly. release-smoke.yml runs those a publish
+  # can break after each one.
+  workflow_call:
+    inputs:
+      lanes:
+        description: "Which lanes to run: main, published or released"
+        type: string
+        required: true
   # Manual on-demand runs.
   workflow_dispatch:
     inputs:
@@ -13,19 +22,16 @@ on:
   # Merges that touch the harness itself (smoke.sh / token.sh / clients) run the
   # matrix against the published packages. The build caches below (mbx, cargo
   # binaries) only save from the default branch's push or dispatch runs, never
-  # from the nightly schedule, so this also keeps them warm.
+  # from the Nightly schedule, so this also keeps them warm.
   push:
     branches: [main]
     paths:
       - "test/smoke/**"
       - ".github/workflows/smoke.yml"
-  # Nightly: catches breakage from a freshly published wheel / formula / .deb /
-  # npm / go module that a developer wouldn't notice until a user hit it.
-  schedule:
-    - cron: "0 8 * * *"
 
+# Keyed by lanes, so one Nightly's two calls never cancel each other.
 concurrency:
-  group: smoke-${{ github.ref }}
+  group: smoke-${{ inputs.lanes }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -59,31 +65,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # The Rust binaries ship through three channels that install the same
-          # thing; we test each separately where the OS supports it. The Python /
-          # Go / browser clients always come from their own registries.
-          - os: ubuntu-latest
-            channel: cargo
-          - os: ubuntu-latest
-            channel: apt
-          # The moq flake is itself a public channel (nix run github:moq-dev/moq).
-          - os: ubuntu-latest
-            channel: nix
-          # Docker Hub (moqdev/moq-relay + moqdev/moq). Linux only: the
-          # wrappers use `--network host`, which needs a native Docker daemon
-          # (GitHub's macOS runners have none).
-          - os: ubuntu-latest
-            channel: docker
-          # macOS cells temporarily disabled to cut CI spend (over budget this
-          # month). Re-enable by uncommenting; the nix cell also needs its
-          # platform added to cache.yml's runtime job.
-          # - os: macos-latest
-          #   channel: cargo
-          # - os: macos-latest
-          #   channel: brew
-          # - os: macos-latest
-          #   channel: nix
+        # The nix channel builds main's flake; the rest install what is published.
+        channel: ${{ fromJSON(inputs.lanes == 'main' && '["nix"]' || inputs.lanes && '["cargo", "apt", "docker"]' || '["cargo", "apt", "nix", "docker"]') }}
+        os: [ubuntu-latest]
+        # The Rust binaries ship through several channels that install the same
+        # thing; each is tested separately where the OS supports it. The Python /
+        # Go / browser clients always come from their own registries.
+        # `nix` is the moq flake, itself a public channel (nix run github:moq-dev/moq).
+        # `docker` (moqdev/moq-relay + moqdev/moq) is Linux only: the wrappers use
+        # `--network host`, which needs a native Docker daemon (GitHub's macOS
+        # runners have none).
+        # macOS (cargo, brew and nix) is off to cut CI spend; its nix cell also
+        # needs its platform in cache.yml's runtime job.
 
     steps:
       - name: Checkout
@@ -296,12 +289,14 @@ jobs:
       - name: Token interop
         # Independent of the media matrix, so a red media cell mustn't hide it.
         if: ${{ !cancelled() }}
+        env:
+          CHANNEL: ${{ matrix.channel }}
         run: |
           # The `rust` impl runs a native `moq auth`, which only the
           # cargo/apt/brew/nix channels install. The docker channel's moq wrapper
           # doesn't mount the token lane's scratch dir, so it exercises the Rust
           # verifier through the rust-docker cell instead of plain `rust`.
-          if [ "${{ matrix.channel }}" = "docker" ]; then
+          if [ "$CHANNEL" = "docker" ]; then
             impls="js-node,js-bun,rust-docker"
           else
             impls="rust,js-node,js-bun"
@@ -313,6 +308,7 @@ jobs:
 
   relays:
     name: External relay interop
+    if: inputs.lanes != 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -381,10 +377,10 @@ jobs:
           path: test/smoke/_site/
           if-no-files-found: error
 
-  # Publish the relay report from main only (nightly or on demand). moq has one
+  # Publish the relay report from main only (scheduled or on demand). moq has one
   # Pages site, so this stores relays/ in the Pages bucket the weekly benchmark
   # table and the interop reports also write, then deploys every directory the
-  # bucket holds (sh/gh/pages-publish.sh). Sharing suite-weekly.yml's concurrency
+  # bucket holds (sh/gh/pages-publish.sh). Sharing suite-bench.yml's concurrency
   # group, with every waiting writer queued, keeps the writers from racing the
   # bucket or each other's deploy.
   relays-report:
@@ -442,8 +438,10 @@ jobs:
           ARTIFACT: ${{ steps.pages.outputs.artifact_id }}
           GH_TOKEN: ${{ github.token }}
 
+  # Both sides follow Git HEAD, so no publish changes it.
   cloudflare:
     name: Cloudflare interoperability
+    if: inputs.lanes == 'main' || !inputs.lanes
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -489,6 +487,7 @@ jobs:
 
   moxygen:
     name: Moxygen interoperability
+    if: inputs.lanes == 'main' || !inputs.lanes
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -530,8 +529,11 @@ jobs:
       - name: Moxygen interoperability
         run: just moxygen
 
+  # This checkout's relay against published clients, so both kinds of change reach
+  # it. Nightly calls it from the `main` lanes alone, since those also run weekly.
   interop-runner:
     name: Upstream Docker interoperability
+    if: inputs.lanes != 'published'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:

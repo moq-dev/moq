@@ -4,13 +4,14 @@
 # Usage:
 #   alert.sh discord          Post the current workflow_run failure to Discord.
 #   alert.sh issue            File a failed publishing run as a GitHub issue.
+#   alert.sh suites           Update one issue per suite from a Nightly run (sh/gh/incidents.ts).
 #   alert.sh check-coverage   Verify alert.yml watches every alertable workflow.
 #
 # Environment (discord):
 #   DISCORD_WEBHOOK   Required. The #alerts channel webhook URL.
 #   RUN_NAME          Workflow name (github.event.workflow_run.name).
 #   RUN_URL           Run html_url.
-#   RUN_CONCLUSION    failure / timed_out / cancelled.
+#   RUN_CONCLUSION    failure / timed_out / cancelled, or success for a green post.
 #   RUN_EVENT         What triggered the failed run (push, schedule, ...).
 #   RUN_REF           head_branch: a branch name, or a tag for tag-triggered runs.
 #   RUN_TITLE         display_title, usually the commit subject.
@@ -20,6 +21,8 @@
 # RUN_REF required), plus
 #   GH_TOKEN            A token with issues: write.
 #   GITHUB_REPOSITORY   owner/repo.
+#
+# Environment (suites): both of the above, plus RUN_ID and RUN_ATTEMPT.
 
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=../jq.sh
@@ -30,7 +33,7 @@ WORKFLOWS_DIR="$(cd "$SCRIPT_DIR/../../.github/workflows" && pwd)"
 # Marks the issues `issue` files, so it finds them again.
 ISSUE_LABEL=release-failure
 
-# Post a red embed naming the workflow, what it was reacting to, and a link.
+# Post an embed naming the workflow, what it was reacting to, and a link.
 # jq builds the body so a commit subject with quotes or newlines can't produce
 # malformed JSON.
 discord() {
@@ -44,12 +47,13 @@ discord() {
         --arg ref "${RUN_REF:-unknown}" \
         --arg event "${RUN_EVENT:-unknown}" \
         --arg actor "${RUN_ACTOR:-unknown}" \
+        --argjson color "$([[ "${RUN_CONCLUSION:-}" == success ]] && echo 5763719 || echo 15548997)" \
         '{
             embeds: [{
                 title: $title,
                 url: $url,
                 description: $desc,
-                color: 15548997,
+                color: $color,
                 fields: [
                     { name: "Ref", value: $ref, inline: true },
                     { name: "Trigger", value: $event, inline: true },
@@ -81,7 +85,7 @@ issue() {
     : "${RUN_EVENT:?RUN_EVENT is required}"
     : "${RUN_REF:?RUN_REF is required}"
 
-    if [[ "$RUN_EVENT" == schedule || "$RUN_NAME" == "Shipping sizes" ]]; then
+    if [[ "$RUN_EVENT" == schedule ]]; then
         echo "$RUN_NAME is a cron run; no issue filed"
         return 0
     fi
@@ -169,8 +173,8 @@ const UNWATCHED = new Set(["pull_request", "pull_request_target", "merge_group",
 // These workflows validate branches or run an agent on request; none publishes.
 // Queue builds merge groups and the main candidate, reporting its verdict on the commit.
 // A Queue (pull request) dispatch only reports the skipped merge queue context on a branch head.
-// QUIC interop runs on a schedule only as a call from Nightly signal.
-const CI_ONLY = new Set(["Platform", "QUIC interop", "Quest", "Queue", "Queue (pull request)", "Runner VM"]);
+// Nightly calls the suites here that a branch can also dispatch, and alerts for them.
+const CI_ONLY = new Set(["Instructions", "Interop", "Platform", "QUIC interop", "Quest", "Queue", "Queue (pull request)", "Runner VM", "Smoke", "TS", "Video"]);
 const names = [];
 for (const file of files) {
     const doc = Bun.YAML.parse(await Bun.file(file).text());
@@ -225,9 +229,10 @@ if (list.length) console.log(list.join("\n"));
 case "${1:-}" in
     discord) discord ;;
     issue) issue ;;
+    suites) exec bun "$SCRIPT_DIR/incidents.ts" ;;
     check-coverage) check_coverage ;;
     *)
-        echo "Usage: $0 {discord|issue|check-coverage}" >&2
+        echo "Usage: $0 {discord|issue|suites|check-coverage}" >&2
         exit 1
         ;;
 esac

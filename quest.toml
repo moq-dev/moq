@@ -501,6 +501,12 @@ tags = ["tooling"]
 paths = ["sh/gh/queue.test.ts", ".github/workflows/", "rs/justfile"]
 run = "bun sh/gh/queue.test.ts"
 
+[tests.tooling-ts-paths]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/gh/ts-paths.test.py", "sh/gh/ts-paths.py"]
+run = "python3 sh/gh/ts-paths.test.py"
+
 [tests.tooling-dependabot]
 tier = "pr"
 tags = ["tooling"]
@@ -757,7 +763,9 @@ paths = [
     "bench/lock.sh",
     "bench/legacy_fuzz.py",
     ".github/workflows/nightly.yml",
-    ".github/workflows/suite-kani.yml",
+    ".github/workflows/sizes.yml",
+    ".github/workflows/suite-*.yml",
+    "sh/gh/previous-nightly.sh",
     "flake.lock",
     "Cargo.lock",
     "fuzz/",

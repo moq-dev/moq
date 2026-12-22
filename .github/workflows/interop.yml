@@ -6,11 +6,10 @@ name: Interop
 # on moq-lite and then on each even moq-transport draft, then browser-to-browser
 # media QA. TS validation has its own workflow.
 on:
+  # Nightly: catch an interop regression in the current tree before a user does.
+  workflow_call:
   # Manual on-demand runs.
   workflow_dispatch:
-  # Nightly: catch an interop regression in the current tree before a user does.
-  schedule:
-    - cron: "0 8 * * *"
 
 # Keyed by event too, so a manual run on main cannot cancel the scheduled one that
 # publishes the night's report.

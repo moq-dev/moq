@@ -34,10 +34,12 @@ for (const event of ["pull_request", "pull_request_target", "push", "schedule", 
 	});
 }
 
-test("cron workflows only alert on scheduled failures", async () => {
+test("cron updaters only alert on scheduled failures", async () => {
+	const crons: string[] = [];
 	for await (const file of new Bun.Glob(".github/workflows/*.yml").scan()) {
 		const config = Bun.YAML.parse(await Bun.file(file).text());
-		if (!config.on?.schedule) continue;
+		if (!config.on?.schedule || config.name === "Nightly") continue;
+		crons.push(config.name);
 		for (const event of ["schedule", "workflow_dispatch", "pull_request"]) {
 			for (const conclusion of ["failure", "timed_out", "success", "cancelled", "skipped"]) {
 				expect(condition({ name: config.name, event, conclusion })).toBe(
@@ -46,6 +48,24 @@ test("cron workflows only alert on scheduled failures", async () => {
 			}
 		}
 	}
+	expect(crons.sort()).toEqual(["GStreamer CI image", "Smoke toolchain update"]);
+});
+
+test("a scheduled Nightly updates its suites' incidents unless it was cancelled, and posts nothing itself", () => {
+	const suites = new Function("github", `return (${workflow.jobs.suites.if});`);
+	const update = (run: { name: string; event: string; conclusion: string }) => suites({ event: { workflow_run: run } });
+	expect(watched).toContain("Nightly");
+	for (const conclusion of ["failure", "timed_out", "success", "cancelled", "startup_failure"]) {
+		expect(condition({ name: "Nightly", event: "schedule", conclusion })).toBe(false);
+		expect(update({ name: "Nightly", event: "schedule", conclusion })).toBe(conclusion !== "cancelled");
+		expect(update({ name: "Nightly", event: "workflow_dispatch", conclusion })).toBe(false);
+		expect(update({ name: "Docker", event: "schedule", conclusion })).toBe(false);
+	}
+});
+
+test("a publish that breaks what users install alerts", () => {
+	expect(condition({ name: "Release smoke", event: "workflow_run", conclusion: "failure" })).toBe(true);
+	expect(watched).not.toContain("Smoke");
 });
 
 test("ordinary CI never subscribes to Discord alerts", () => {
@@ -149,13 +169,7 @@ esac
 	}
 };
 
-test("only chained shipping size failures alert", () => {
-	expect(condition({ name: "Shipping sizes", event: "workflow_run", conclusion: "failure" })).toBe(true);
-	expect(condition({ name: "Shipping sizes", event: "workflow_dispatch", conclusion: "failure" })).toBe(false);
-});
-
 test("a failed cron run files no issue", async () => {
-	expect(await fileIssue({ name: "Shipping sizes", event: "workflow_run", ref: "main" }, [])).toEqual([]);
 	expect(await fileIssue({ name: "Nightly", event: "schedule", ref: "main" }, [])).toEqual([]);
 });
 

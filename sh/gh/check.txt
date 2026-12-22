@@ -3,6 +3,9 @@ actionlint
 zizmor --offline --quiet .github
 sh/gh/alert.sh check-coverage
 bun test ./sh/gh/alert.test.ts
+bun test ./sh/gh/batch.test.ts
+bun test ./sh/gh/incidents.test.ts
+python3 sh/gh/ts-paths.py
 bun sh/gh/check-runs.ts
 python3 sh/gh/test-inventory.py
 python3 bench/relay.test.py

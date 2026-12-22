@@ -1,0 +1,82 @@
+name: Fuzz
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [lite, announce, ietf, varint, path, ingest, request, session_lite, session_ietf, packet, params, streamid, streams, frame, connection, endpoint, mux_wire, fmp4, mp4, mkv, ts, flv, cmaf, annexb, catalog, mp4_repair, sock_cmsg, uring_cmsg, qmux, token, jwk, archive, loc, mux_export, rtmp_publish, rtmp_tags, rtmp_receive, hang, msf, json, sdp, stun, rtp, srt, playlist, hls_export, hls_media, rtsp, rtsp_describe]
+        # A whole session or gateway ingest runs at 50 to 300 inputs a second, and its
+        # coverage still climbs after five minutes, so it gets fifteen.
+        include:
+          - target: session_lite
+            seconds: 900
+          - target: session_ietf
+            seconds: 900
+          - target: qmux
+            seconds: 900
+          - target: rtmp_publish
+            seconds: 900
+          - target: rtp
+            seconds: 900
+          - target: srt
+            seconds: 900
+          - target: rtsp
+            seconds: 900
+          - target: rtsp_describe
+            seconds: 900
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: nightly
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Restore corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-
+      - name: Fuzz
+        # A low per-input timeout, so unbounded work an input causes is a finding.
+        run: nix develop .#rs --command just rs fuzz ${{ matrix.target }} -- -max_total_time=${{ matrix.seconds || 300 }} -timeout=10
+      - name: Minimize corpus
+        id: minimize
+        run: nix develop .#rs --command just rs fuzz --minimize ${{ matrix.target }}
+      - name: Replay minimized wire corpus in js/net
+        if: contains(fromJSON('["lite","ietf","announce","path","varint"]'), matrix.target)
+        env:
+          TARGET: ${{ matrix.target }}
+          CORPUS: fuzz/corpus/${{ matrix.target }}
+        run: |
+          nix develop .#rs --command just js install frozen
+          nix develop .#rs --command just rs fuzz-corpus "$TARGET" "$CORPUS"
+      - name: Save corpus
+        if: ${{ !cancelled() && steps.minimize.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Preserve failure inputs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

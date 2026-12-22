@@ -2,7 +2,8 @@ name: Alert
 
 # Posts cron, release, deployment, and post-land main check failures (Action
 # smoke, NVIDIA) to the Discord #alerts channel, and files each failed
-# publishing run as a GitHub issue. Ordinary PR and queue CI stays on GitHub.
+# publishing run as a GitHub issue. Nightly gets one issue per failing suite
+# instead. Ordinary PR and queue CI stays on GitHub.
 #
 # Needs a DISCORD_WEBHOOK secret in the `alert` Environment (Discord: Channel >
 # Integrations > Webhooks). Nothing else reads it.
@@ -20,18 +21,13 @@ on:
       - Cache warm
       - Docker
       - GStreamer CI image
-      - Instructions
-      - Interop
       - libmoq
       - moq-cli
       - moq-gst
       - moq-relay
       - moq.sh
       - Nightly
-      - Nightly signal
       - NVIDIA
-      - Shipping sizes
-      - Weekly
       - release-brew
       - Release C
       - Release Cpp
@@ -46,14 +42,12 @@ on:
       - Release Py FFI
       - Release remeasure
       - Release RS
+      - Release smoke
       - Release Swift FFI
       - Release Swift Lib
       - release-winget
       - rpm-repo
-      - Smoke
       - Smoke toolchain update
-      - TS
-      - Video
     types:
       - completed
 
@@ -64,9 +58,9 @@ jobs:
   alert:
     name: Alert
     # A cancelled Release FFI tag or queued publisher means a dropped release.
-    # Superseded dry runs report under Nightly, where cancellation is normal.
+    # Dry runs report under Nightly.
     #
-    # Cron suites alert only for schedules; publishing workflows also alert
+    # Cron updaters alert only for schedules; publishing workflows also alert
     # when dispatched manually or chained after another release.
     if: >-
       (github.event.workflow_run.conclusion == 'failure' ||
@@ -76,9 +70,9 @@ jobs:
       contains(fromJSON('["apt-repo", "Release FFI", "Release Go", "Release Swift Lib", "Release Kotlin FFI", "Release Kotlin lib", "release-brew", "rpm-repo"]'), github.event.workflow_run.name))) &&
       github.event.workflow_run.event != 'pull_request' &&
       github.event.workflow_run.event != 'pull_request_target' &&
-      !(github.event.workflow_run.name == 'Shipping sizes' && github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.name != 'Nightly' &&
       (github.event.workflow_run.event == 'schedule' ||
-      !contains(fromJSON('["GStreamer CI image", "Instructions", "Interop", "Nightly", "Nightly signal", "Weekly", "Smoke", "Smoke toolchain update", "TS", "Video"]'), github.event.workflow_run.name))
+      !contains(fromJSON('["GStreamer CI image", "Smoke toolchain update"]'), github.event.workflow_run.name))
     runs-on: ubuntu-latest
     # The webhook lives in the `alert` Environment, which admits only `main`,
     # where workflow_run runs. It is not a release credential, so it stays out
@@ -127,3 +121,38 @@ jobs:
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_REF: ${{ github.event.workflow_run.head_branch }}
         run: just gh alert issue
+
+  # Success counts too: it closes the incidents of the suites that passed. A
+  # cancelled run tested nothing (its batch found no suite due).
+  suites:
+    name: Nightly suites
+    if: >-
+      github.event.workflow_run.name == 'Nightly' && github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    environment: alert
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    # In order, so a suite's later verdict wins.
+    concurrency:
+      group: alert-nightly
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/just
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Update each suite's incident
+        run: just gh alert suites
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_NAME: Nightly
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_REF: ${{ github.event.workflow_run.head_branch }}

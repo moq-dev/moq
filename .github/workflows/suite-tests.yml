@@ -3,9 +3,9 @@ name: Tests
 on:
   workflow_call:
     inputs:
-      weekly:
-        description: Run the weekly lanes instead of the release checks
-        type: boolean
+      lanes:
+        description: "Which lanes to run: batch, sanitize or weekly"
+        type: string
         required: true
 
 permissions:
@@ -13,13 +13,13 @@ permissions:
 
 jobs:
   tests:
-    if: ${{ !inputs.weekly }}
+    if: inputs.lanes == 'batch'
     name: Tests (${{ matrix.recipe }})
     runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
     permissions:
       contents: read
       id-token: write
-    timeout-minutes: ${{ startsWith(matrix.recipe, 'test steady') && 115 || 90 }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -49,8 +49,6 @@ jobs:
         # virtual camera, a module load no pull request job should make.
         # `js worklet-matrix` loads `?worklet` output through the bundlers pinned in test/worklet.
         # `rs sweep` runs the workspace's simulated tests under random and PCT schedules with the lost-wakeup probe.
-        # `c sanitize` and `cpp sanitize` run c/moq's and cpp/moq's probes under ASan, LSan, and
-        # UBSan, with negative controls proving each sanitizer still fires (see sh/sanitize.sh).
         include:
           - recipe: rs sweep
             shell: .#rs
@@ -100,14 +98,6 @@ jobs:
             shell: .#rs
           - recipe: js worklet-matrix
             shell: .#js
-          # On x86, where the sanitizer lanes were proven; the sanitizers' shadow layout is
-          # address-space specific, as `rs tsan` found on ARM.
-          - recipe: c sanitize
-            shell: .#ffi
-            runner: ubuntu-24.04
-          - recipe: cpp sanitize
-            shell: .#ffi
-            runner: ubuntu-24.04
           # Give the core model checks, relay drills and native codecs separate
           # 55-minute budgets. TSan binaries crash at startup on the ARM runner.
           - recipe: rs tsan core
@@ -189,8 +179,33 @@ jobs:
           include-hidden-files: true
           retention-days: 14
 
+  # c/moq's and cpp/moq's probes under ASan, LSan, and UBSan, with negative
+  # controls proving each sanitizer still fires (see sh/sanitize.sh).
+  sanitize:
+    if: inputs.lanes == 'sanitize'
+    name: Tests (${{ matrix.recipe }})
+    # On x86, where the lanes were proven; the sanitizers' shadow layout is
+    # address-space specific, as `rs tsan` found on ARM.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - recipe: c sanitize
+            shell: .#ffi
+            # The shared steps read both.
+            nightly: false
+            components: ""
+          - recipe: cpp sanitize
+            shell: .#ffi
+    steps: *test-steps
+
   weekly:
-    if: inputs.weekly
+    if: inputs.lanes == 'weekly'
     name: Tests (${{ matrix.recipe }})
     runs-on: ubuntu-24.04-arm
     permissions:

@@ -1,0 +1,36 @@
+name: TLA+
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tla:
+    name: TLA+ (${{ matrix.name }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        # Resume and warm each need a runner of their own. The rest leg
+        # takes every other config, so a new one is checked without
+        # editing this list.
+        # sh/gh/nightly.test.py fails on a path that no longer exists.
+        include:
+          - name: resume
+            paths: rs/moq-net/verify/resume
+          - name: warm
+            paths: rs/kixel-net/verify/warm
+          - name: rest
+            paths: ":!rs/moq-net/verify/resume :!rs/kixel-net/verify/warm"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # No dev shell: the recipes fetch TLC themselves.
+      - name: Model-check
+        run: nix shell --inputs-from . nixpkgs#just --command just test tla ${{ matrix.paths }}

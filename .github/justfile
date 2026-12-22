@@ -83,6 +83,11 @@ release *args:
 alert *args:
     sh/gh/alert.sh "$@"
 
+# Nightly's batch step (sh/gh/batch.ts). `preview [--weekly]` prints what the next scheduled run would select.
+[positional-arguments]
+batch *args:
+    bun sh/gh/batch.ts "$@"
+
 # Validate a WinGet dry run's installer, or fast-forward the WinGet token owner's winget-pkgs fork.
 [positional-arguments]
 winget *args:

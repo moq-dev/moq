@@ -7,6 +7,6 @@ self-hosted-runner:
 paths:
   # GitHub's `queue: max` on serialized publishing jobs. actionlint learns it in
   # https://github.com/rhysd/actionlint/pull/661, unreleased after 1.7.12.
-  .github/workflows/{alert,apt-repo,gstreamer-ci,interop,release-brew,release-go,release-go-ffi,release-kt-ffi,release-kt-lib,release-remeasure,release-shared-ffi,release-swift-ffi,release-swift-lib,rpm-repo,sizes,smoke,suite-weekly}.yml:
+  .github/workflows/{alert,apt-repo,gstreamer-ci,interop,nightly,release-brew,release-go,release-go-ffi,release-kt-ffi,release-kt-lib,release-remeasure,release-shared-ffi,release-swift-ffi,release-swift-lib,rpm-repo,smoke,suite-bench}.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'

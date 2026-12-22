@@ -1,0 +1,43 @@
+name: Gate
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  # The merge queue's gate over every package, catching what a diff-scoped
+  # queue run let into main. It reads the Rust cache without writing it, the
+  # setup in which this build fits a hosted runner's disk; a cold read-write
+  # build ran out of space. On arm it skips what only x86_64 Linux has: the
+  # runner VM config evaluation and swift-format, which the x86_64 queue still
+  # runs per diff. The runner VM's boot and image tests run in runner-vm.yml.
+  gate:
+    name: Gate
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history for the dispatcher's base comparison.
+          fetch-depth: 0
+      - uses: ./.github/actions/nix
+      - name: Rust cache
+        uses: ./.github/actions/rust-cache
+        with:
+          write: false
+      - name: Install locked Quest
+        run: |
+          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
+          echo "Quest revision $rev"
+          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
+          "$RUNNER_TEMP/quest/bin/quest" --version
+          echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - name: Check every package
+        # exec, so a cancel reaches the dispatcher (see queue-build.yml).
+        run: exec nix develop --command just gate

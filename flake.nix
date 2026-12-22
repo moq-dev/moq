@@ -831,7 +831,7 @@
         };
 
         devShells = {
-          base = mkDevShell { };
+          base = mkDevShell { env.QUEST_SOURCE = "${quest}"; };
           rs = mkDevShell {
             rust = true;
             packages = rustDeps ++ gstreamerDeps;
@@ -848,6 +848,7 @@
           infra = mkDevShell { packages = infraDeps; };
           default = mkDevShell {
             full = true;
+            env.QUEST_SOURCE = "${quest}";
             rust = true;
             browser = true;
             packages =

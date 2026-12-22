@@ -1,0 +1,344 @@
+# The suites nightly.yml runs, one table per suite job, read by sh/gh/batch.ts.
+#
+# tier: when a suite is due.
+#   batch   when `main` changed one of its inputs since its newest tested run
+#   weekly  once a week, whether or not `main` moved
+# release: whether a release runs it on its own candidate too. A red release suite
+#   belongs in the questline's `0`; the rest are signal only.
+# Inputs are the `groups` and `paths` it reads, less `exclude`, as repository path
+# patterns (`*` within a segment, `**` across them, and a directory covers what is
+# under it). None means every path. nightly.yml, the workflows a suite calls and the
+# actions they use always count. An input left out hides a break until the next one,
+# so err broad.
+
+[groups]
+# The dev shell and the recipes every command runs through.
+tools = ["flake.nix", "flake.lock", "nix/*.*", "justfile", "sh/*.*"]
+rust = [
+    "rs/",
+    "sh/rs/",
+    "vectors/",
+    ".cargo/",
+    ".config/",
+    "Cargo.toml",
+    "Cargo.lock",
+    "clippy.toml",
+    "rust-toolchain.toml",
+    # What Rust reads outside rs/, as sh/dispatch.sh's `rs` scope lists it.
+    "nix/modules/",
+    "packaging/moq-relay/",
+    "demo/relay/",
+    "doc/concept/audio-jitter/",
+    "drafts/moq-e2ee-01.json",
+    "test/**/*.toml",
+    "test/interop/",
+    "test/*.ts",
+]
+js = [
+    "js/",
+    "sh/js/",
+    "vectors/",
+    "patches/",
+    "package.json",
+    "bun.lock",
+    "biome.jsonc",
+    "rs/**/*.json",
+    "test/",
+]
+# moq-ffi and what every binding generates from or ships.
+bindings = ["sdk/", "about.toml", "notices/", "sh/gh/ffi*", "sh/gh/release.sh"]
+
+# Release checks.
+
+[suites.gate]
+tier = ["batch"]
+release = true
+# `quest check` gates each quest change as it lands, and nothing else reads them.
+exclude = ["quest/"]
+
+[suites.features]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+
+[suites.x11]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+
+[suites.android]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+
+[suites.c]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["c/", "sh/c/", "cpp/moq/", "doc/lib/"]
+
+[suites.cpp]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["cpp/", "sh/cpp/", "doc/lib/"]
+
+[suites.api-diff]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "js", "bindings"]
+paths = ["version.json", "sh/api-diff/", "c/", "cpp/", "go/", "kt/", "py/", "swift/"]
+
+[suites.native]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+paths = ["demo/pub/", "sh/demo/"]
+
+[suites.tests]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "js"]
+
+[suites.sanitize]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["c/", "sh/c/", "cpp/", "sh/cpp/", "doc/lib/"]
+
+[suites.ts]
+tier = ["batch"]
+release = true
+groups = ["tools"]
+paths = [
+    "test/ts/",
+    "test/lib/",
+    "test/justfile",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    # Exactly the workspace crates run.sh builds; sh/gh/ts-paths.py fails the gate on drift.
+    "rs/hang/",
+    "rs/kio/",
+    "rs/kio/macros/",
+    "rs/kixel-net/",
+    "rs/kongest/",
+    "rs/kuic/",
+    "rs/kuic-sock/",
+    "rs/moq-archive/",
+    "rs/moq-audio/",
+    "rs/moq-auth/",
+    "rs/moq-cli/",
+    "rs/moq-crypto/",
+    "rs/moq-hls/",
+    "rs/moq-json/",
+    "rs/moq-msf/",
+    "rs/moq-mux/",
+    "rs/moq-net/",
+    "rs/moq-relay/",
+    "rs/moq-rtmp/",
+    "rs/moq-rtsp/",
+    "rs/moq-shaper/",
+    "rs/moq-srt/",
+    "rs/moq-stats/",
+    "rs/moq-tokio/",
+    "rs/moq-uring/",
+    "rs/moq-video/",
+    "rs/moq-watch/",
+    "rs/moq-webrtc/",
+    "rs/qmux/",
+]
+
+[suites.video]
+tier = ["batch"]
+release = true
+groups = ["tools", "js"]
+
+[suites.proofs]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+
+[suites.firefox]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "js"]
+
+[suites.priming]
+tier = ["batch"]
+release = true
+groups = ["tools", "js"]
+
+[suites.platform]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["c/", "sh/c/", "cpp/", "sh/cpp/", "swift/", "sh/swift/", "doc/lib/", "infra/moq-sh/"]
+
+[suites.release-js]
+tier = ["batch"]
+release = true
+groups = ["tools", "js"]
+
+[suites.release-py-ffi]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["py/", "sh/py/", "pyproject.toml", "uv.lock"]
+
+[suites.release-swift-lib]
+tier = ["batch"]
+release = true
+groups = ["tools", "bindings"]
+paths = ["swift/", "sh/swift/"]
+
+[suites.release-shared-ffi]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["go/", "sh/go/", "kt/", "sh/kt/", "swift/", "sh/swift/", "infra/go/", "infra/maven/"]
+
+[suites.release-libmoq]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+
+[suites.release-cpp]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["cpp/", "sh/cpp/"]
+
+[suites.release-c]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust", "bindings"]
+paths = ["c/", "sh/c/", "cpp/moq/"]
+
+[suites.release-moq-relay]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+paths = ["packaging/", "about.toml", "notices/", "sh/gh/"]
+
+[suites.release-moq-cli]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+paths = ["packaging/", "about.toml", "notices/", "sh/gh/"]
+
+[suites.release-moq-gst]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+paths = ["packaging/", "about.toml", "notices/", "sh/gh/"]
+
+[suites.release-docker]
+tier = ["batch"]
+release = true
+groups = ["tools", "rust"]
+paths = ["Dockerfile", ".dockerignore"]
+
+[suites.release-moq-sh]
+tier = ["batch"]
+release = true
+paths = ["infra/moq-sh/", "infra/justfile", "justfile"]
+
+# Signal only, on what changed.
+
+[suites.sizes]
+tier = ["batch"]
+# Its release dry runs' inputs, and the browser bundles'.
+groups = ["tools", "rust", "js", "bindings"]
+paths = ["sh/size/", "c/", "cpp/moq/", "go/", "kt/", "py/", "swift/"]
+
+[suites.interop]
+tier = ["batch"]
+groups = ["tools", "rust", "js", "bindings"]
+paths = ["demo/", "c/", "cpp/moq/", "go/", "sh/go/", "kt/", "py/", "swift/"]
+
+[suites.quic-interop]
+tier = ["batch"]
+groups = ["tools", "rust"]
+paths = ["test/quic-interop/", "test/lib/", "test/justfile"]
+
+[suites.ietf-conformance]
+tier = ["batch"]
+groups = ["tools", "rust"]
+paths = ["test/ietf-conformance/", "test/lib/", "test/justfile"]
+
+[suites.android-emulator]
+tier = ["batch"]
+groups = ["tools", "rust", "bindings"]
+paths = ["kt/", "sh/kt/"]
+
+[suites.runner-vm]
+tier = ["batch"]
+paths = ["nix/runner/", "flake.nix", "flake.lock", ".github/justfile"]
+
+[suites.kani]
+tier = ["batch"]
+groups = ["tools", "rust"]
+
+[suites.instructions]
+tier = ["batch"]
+groups = ["tools", "rust"]
+
+# Signal only, on what changed and weekly: these also read something that moves without `main`.
+
+# What `main` builds, against peers built from their own Git HEAD.
+[suites.smoke]
+tier = ["batch", "weekly"]
+groups = ["tools", "rust"]
+paths = ["test/smoke/"]
+
+# Published packages, which smoke.yml also tests after each publish.
+[suites.smoke-published]
+tier = ["batch", "weekly"]
+paths = ["test/smoke/"]
+
+# Anthropic's scanner rules.
+[suites.oss-scanner]
+tier = ["batch", "weekly"]
+groups = ["rust"]
+paths = [".oss-scanner/", "sh/oss-scanner.sh", ".github/actions/nextest/VERSION"]
+
+# Signal only, weekly. Inputs only pick which landings a run lists.
+
+[suites.bench]
+tier = ["weekly"]
+groups = ["tools", "rust", "js", "bindings"]
+paths = ["bench/", "sh/gh/", "cpp/", "go/", "kt/", "py/", "swift/"]
+
+[suites.tests-weekly]
+tier = ["weekly"]
+groups = ["tools", "rust"]
+paths = ["test/"]
+
+[suites.tla]
+tier = ["weekly"]
+groups = ["tools"]
+paths = ["rs/**/verify/"]
+
+[suites.fuzz]
+tier = ["weekly"]
+groups = ["tools", "rust"]
+paths = ["fuzz/", "js/net/"]
+
+[suites.audio-quality]
+tier = ["weekly"]
+groups = ["tools", "rust", "js"]
+
+[suites.audit]
+tier = ["weekly"]
+paths = ["**/Cargo.lock", "deny.toml", "**/bun.lock", "**/go.sum", "**/uv.lock"]
+
+[suites.coverage]
+tier = ["weekly"]
+groups = ["tools", "rust", "js"]
+
+[suites.mesh]
+tier = ["weekly"]
+groups = ["tools", "rust"]
+paths = ["test/mesh-replay/", "test/lib/", "test/justfile"]
