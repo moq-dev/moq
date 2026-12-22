@@ -439,6 +439,9 @@ impl Running {
 					// A grant change applies before the next batch, so a claim it no longer
 					// covers is ended rather than sent.
 					self.answer.poll_permit(waiter)?;
+					if let Poll::Ready(res) = self.answer.poll_limited(&mut self.writer, waiter) {
+						res?;
+					}
 				}
 				Sending::Closing => {
 					if let Poll::Ready(closed) = self.writer.poll_closed(waiter) {
