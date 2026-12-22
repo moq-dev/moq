@@ -103,6 +103,10 @@ uses the existing peer limit so the large broadcast sweeps exercise routing
 rather than ordinary-client admission caps. These settings are benchmark-only.
 The relay target has its own Weekly leg.
 
+`relay_join_audience` joins 1, 8, or 32 viewers together on a track 1, 100, 500, or 2,000
+others already watch, over moq-lite-07, with nothing written meanwhile: a slope over the
+audience is work a join wakes every viewer for. It runs only through the relay.
+
 Timing excludes setup and cache-clock advancement; swole reports the user and
 system CPU time beside each time. Constrained
 cases hold data after the first transport write and release it only after a

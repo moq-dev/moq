@@ -1449,6 +1449,12 @@ impl Cursor {
 		// What the group read walks, which this poll may move outside that read.
 		let walks = (self.filter.revision, self.fill_view());
 		self.sync();
+		// The drop scan below parks on the track alone, which a join's answer leaves unwritten.
+		// Registered before syncing again, so an answer landing meanwhile is not missed.
+		if self.filter.window.is_reaching() {
+			self.state.read().watch_join(waiter);
+			self.sync();
+		}
 		if self.drops.is_none() {
 			self.drops = Some(Forwarding::default());
 			if let Some(misses) = &self.misses {

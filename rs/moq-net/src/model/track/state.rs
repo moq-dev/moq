@@ -144,14 +144,11 @@ impl TrackState {
 		end: Option<u64>,
 		budget: Duration,
 		since: u64,
-	) -> Option<&JoinAnswer> {
-		let answers = self.data.upstream.join_answers.get(&(min, end))?;
+	) -> Option<JoinAnswer> {
 		// Judged as asked: the copy asks a join capped by its cache ceiling, so a reader wanting
 		// more is still placed by an answer to that cap. Nothing wider is ever asked.
 		let budget = clamp_max_delay(budget, self.demand_bound());
-		(answers.values())
-			.filter(|answer| answer.tick > since && budget <= answer.budget)
-			.max_by_key(|answer| answer.tick)
+		(self.data.upstream.join_answers.lock()).newest(min, end, budget, since)
 	}
 
 	/// Whether only its upstream's answer places a reader's live join here: a lite-07 copy
@@ -1883,9 +1880,19 @@ impl TrackState {
 		}
 	}
 
-	/// The newest started live group's writes are the track's edge signal. A newer group
+	/// Wake `waiter` on what may place a live join besides a change to the track.
+	///
+	/// On a copy whose upstream answers joins, that is the next answer, which wakes nobody else.
+	/// It may land between the reader judging the answers and registering here, so the reader
+	/// syncs its window again before parking.
+	///
+	/// Otherwise the newest started live group's writes are the track's edge signal. A newer group
 	/// arriving or starting switches the watch, without any forwarding work on frame writes.
 	pub(super) fn watch_join(&self, waiter: &kio::Waiter) {
+		// Still watched once the end is declared: an answer places a join even then.
+		if self.data.upstream.answers_joins {
+			self.data.upstream.join_answers.lock().watch(waiter);
+		}
 		let mut measuring = !self.joins_answered() && self.timescale().is_some();
 		for (_, slot) in self.walked(..).rev() {
 			if slot.group.poll_started(waiter).is_ready() && measuring && slot.group.latest().is_some() {

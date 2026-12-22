@@ -6704,6 +6704,159 @@ fn a_received_copy_places_a_live_join_only_from_its_upstreams_answer() {
 	assert_eq!(placed(&mut behind), Some(7), "an earlier reader stays where it started");
 }
 
+/// A waiter that counts its wakes.
+#[cfg(feature = "async")]
+fn counted() -> (Arc<std::sync::atomic::AtomicUsize>, kio::Waiter) {
+	struct Count(Arc<std::sync::atomic::AtomicUsize>);
+	impl std::task::Wake for Count {
+		fn wake(self: Arc<Self>) {
+			self.0.fetch_add(1, Ordering::SeqCst);
+		}
+	}
+	let count = Arc::<std::sync::atomic::AtomicUsize>::default();
+	let waker = std::task::Waker::from(Arc::new(Count(count.clone())));
+	(count, kio::Waiter::new(waker))
+}
+
+/// Each way a reader waits on its live join, as a poll of it that parks until then.
+#[cfg(feature = "async")]
+type JoinWait = (&'static str, fn(&mut Subscriber, &kio::Waiter) -> bool);
+
+#[cfg(feature = "async")]
+const JOIN_WAITS: [JoinWait; 4] = [
+	("group", |reader, waiter| reader.poll_recv_group(waiter).is_pending()),
+	("start", |reader, waiter| reader.poll_start(waiter).is_pending()),
+	("drop", |reader, waiter| reader.poll_drop(waiter).is_pending()),
+	("anchors", |reader, waiter| {
+		reader.poll_place_anchors(waiter);
+		true
+	}),
+];
+
+/// A lite-07 copy holding group 9, whose upstream answers its joins.
+#[cfg(feature = "async")]
+fn answering_copy() -> Producer {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	producer.anchored();
+	producer.answers_joins();
+	write_group(&producer, 9);
+	producer
+}
+
+#[cfg(feature = "async")]
+fn join_within(max: Option<Duration>) -> Subscription {
+	Subscription::default().with_ranges([Range::from(Start::Live {
+		min: Some(Duration::ZERO),
+		max,
+	})])
+}
+
+/// An upstream's join answer wakes the readers waiting on one, however each waits, and polls
+/// no reader whose join is settled: an audience would otherwise pay for every viewer that
+/// joins it. Forgetting answers wakes nobody.
+#[test]
+#[cfg(feature = "async")]
+fn a_join_answer_wakes_only_the_readers_waiting_on_one() {
+	for (name, wait) in JOIN_WAITS {
+		let producer = answering_copy();
+		let mut settled: Vec<_> = JOIN_WAITS
+			.map(|(name, wait)| (name, wait, producer.subscribe(join_within(None))))
+			.into();
+		producer.answer_join(0, Some(Duration::ZERO), None, Some(9), Duration::MAX);
+		let settled: Vec<_> = settled
+			.iter_mut()
+			.map(|(settled, wait, reader)| {
+				assert_eq!(drain_groups(reader), [9]);
+				let (wakes, waiter) = counted();
+				// Its start is known, so only the other reads still park.
+				assert_eq!(wait(reader, &waiter), *settled != "start", "{settled}");
+				(*settled, wakes, waiter)
+			})
+			.collect();
+
+		let mut joiner = producer.subscribe(join_within(None));
+		let (wakes, waiter) = counted();
+		assert!(wait(&mut joiner, &waiter), "{name}: waits on its answer");
+		let polled = |case: &str| {
+			for (settled, wakes, _) in &settled {
+				assert_eq!(
+					wakes.load(Ordering::SeqCst),
+					0,
+					"{case}: polled a settled {settled} read"
+				);
+			}
+		};
+		polled("another viewer joined");
+
+		producer.retain_joins(|_, _, _| false);
+		assert_eq!(wakes.load(Ordering::SeqCst), 0, "{name}: forgetting an answer woke it");
+		polled("an answer was forgotten");
+
+		producer.answer_join(1, Some(Duration::ZERO), None, Some(9), Duration::MAX);
+		polled("another viewer's join was answered");
+		assert!(wakes.load(Ordering::SeqCst) > 0, "{name}: its answer woke it");
+		assert_eq!(
+			joiner.resolved_range(0).map(|resolved| resolved.start),
+			Some(9),
+			"{name}"
+		);
+	}
+}
+
+/// An answer that can't place a reader's join, with nothing to deliver or under a budget
+/// narrower than its own, still wakes it, and it waits on: the next answer wakes it again.
+#[test]
+#[cfg(feature = "async")]
+fn a_joiner_an_answer_fails_wakes_and_waits_for_the_next() {
+	for (name, wait) in JOIN_WAITS {
+		let producer = answering_copy();
+		let mut joiner = producer.subscribe(join_within(None));
+		let (wakes, waiter) = counted();
+		for (id, (start, budget)) in [(None, Duration::MAX), (Some(9), Duration::from_secs(1))]
+			.into_iter()
+			.enumerate()
+		{
+			assert!(wait(&mut joiner, &waiter), "{name}");
+			wakes.store(0, Ordering::SeqCst);
+			producer.answer_join(id as u64, Some(Duration::ZERO), None, start, budget);
+			assert!(wakes.load(Ordering::SeqCst) > 0, "{name}: {start:?} within {budget:?}");
+			assert!(
+				joiner.resolved_range(0).is_none(),
+				"{name}: {start:?} within {budget:?}"
+			);
+		}
+		assert!(wait(&mut joiner, &waiter), "{name}");
+		wakes.store(0, Ordering::SeqCst);
+		producer.answer_join(2, Some(Duration::ZERO), None, Some(9), Duration::MAX);
+		assert_eq!(wakes.load(Ordering::SeqCst), 1, "{name}");
+		assert_eq!(
+			joiner.resolved_range(0).map(|resolved| resolved.start),
+			Some(9),
+			"{name}"
+		);
+	}
+}
+
+/// A joiner whose upstream never answers wakes when the track ends, finished or dropped.
+#[test]
+#[cfg(feature = "async")]
+fn an_unanswered_joiner_wakes_when_the_track_ends() {
+	for (name, wait) in JOIN_WAITS {
+		for finished in [true, false] {
+			let mut producer = answering_copy();
+			let mut joiner = producer.subscribe(join_within(None));
+			let (wakes, waiter) = counted();
+			assert!(wait(&mut joiner, &waiter), "{name}");
+			if finished {
+				producer.finish_at(Position::group(10)).unwrap();
+			}
+			drop(producer);
+			assert!(wakes.load(Ordering::SeqCst) > 0, "{name}: finished={finished}");
+		}
+	}
+}
+
 /// A relay's cache ceiling caps the live join its copy asks upstream, so the answer comes
 /// back under that cap. It still places a reader asking no limit, whose join is the one
 /// asked: the copy asks nothing wider, so waiting for a wider answer would wait forever.
