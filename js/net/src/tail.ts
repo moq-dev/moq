@@ -17,6 +17,19 @@ export interface TailOptions {
 	proven?: boolean;
 }
 
+/**
+ * What the publisher said of groups it will not deliver on a subscription. Final there, so saying
+ * it again says nothing new, whatever max age an `old` names: the first one counts.
+ */
+export type Verdict = "skip" | "drop" | "old";
+
+/**
+ * How many runs of each {@link Verdict} a subscription remembers. Past it the lowest is forgotten
+ * rather than folded into another, since a fold would claim a verdict on groups the publisher
+ * never named. A forgotten one is only judged again. Mirrors the Rust `tail::MAX_NAMED`.
+ */
+export const MAX_NAMED = 1024;
+
 /** A group stream a {@link Tail} counts, from its header until it is read to its end. */
 export interface Counted {
 	/** Stop holding the end open for it: read to its end, or a drop accounted for its group. Idempotent. */
@@ -71,6 +84,15 @@ export class Tail {
 	#grace: () => Duration | undefined;
 	// Verdicts for headers still in flight. Adjacent drops with the same code cost one run.
 	#dropped = new Runs<Run & { code: StreamCode }>((a, b) => a.code === b.code);
+	// The verdicts the publisher gave, so one repeated costs no reader anything. Kept apart by kind,
+	// so one never erases that another was said.
+	readonly #named = {
+		skip: new Runs<Run>(() => true),
+		drop: new Runs<Run>(() => true),
+		old: new Runs<Run>(() => true),
+	};
+	// Groups whose stream arrived and has not ended, read or waiting unread.
+	readonly #carrying = new Set<bigint>();
 	// Where a verdict may have been retired. The ledger still distinguishes spent keys from gaps.
 	#retired?: Run;
 
@@ -84,6 +106,50 @@ export class Tail {
 		this.#dropped.set(0n, UNBOUNDED);
 		this.#retired = undefined;
 		this.#held.clear();
+		for (const runs of Object.values(this.#named)) runs.set(0n, UNBOUNDED);
+	}
+
+	/**
+	 * Record that the publisher gave `verdict` on `[start, end)`, returning the parts it had not
+	 * given it on already, which are all a caller has to act on. Naming the same groups again
+	 * returns nothing at the cost of one lookup, and wakes nobody. Mirrors the Rust `tail::name`.
+	 */
+	name(start: bigint, end: bigint, verdict: Verdict): Run[] {
+		if (start >= end) return [];
+		const runs = this.#named[verdict];
+		// The runs walked merge into one, so each is walked once however often it is named.
+		const fresh = runGaps(runs.overlapping(start, end), start, end);
+		if (fresh.length === 0) return fresh;
+		runs.set(start, end, { start, end });
+		this.#trim(runs);
+		return fresh;
+	}
+
+	/** Forget what was said of `key`: a copy of it is arriving, so a verdict on it is news. */
+	unname(key: bigint): void {
+		for (const runs of Object.values(this.#named)) {
+			runs.set(key, key + 1n);
+			this.#trim(runs);
+		}
+	}
+
+	#trim(runs: Runs<Run>): void {
+		while (runs.size > MAX_NAMED) runs.set(runs.all[0].start, runs.all[0].end);
+	}
+
+	/**
+	 * Whether a stream for group `key` arrived and has not ended. A publisher opens one stream per
+	 * group on a subscription, so another is a duplicate whatever becomes of the first. Mirrors the
+	 * Rust `Tail::carries`.
+	 */
+	carries(key: bigint): boolean {
+		return this.#carrying.has(key);
+	}
+
+	/** Count a stream refused before it was read, as every stream the publisher opens is. */
+	refuse(): void {
+		this.#streams += 1;
+		this.#bump();
 	}
 
 	/** Group streams whose header arrived, whether they finished or were reset. */
@@ -105,6 +171,9 @@ export class Tail {
 		this.#streams += 1;
 		if (this.#first === undefined || key < this.#first) this.#first = key;
 		this.#active += 1;
+		const carries = !this.#carrying.has(key);
+		if (carries) this.#carrying.add(key);
+		this.unname(key);
 		this.#account(key, key + 1n);
 
 		let stall!: () => void;
@@ -122,6 +191,7 @@ export class Tail {
 				if (state === "done") return;
 				if (state === "held") this.#active -= 1;
 				if (held) this.#held.delete(held);
+				if (carries) this.#carrying.delete(key);
 				state = "done";
 				this.#bump();
 			},

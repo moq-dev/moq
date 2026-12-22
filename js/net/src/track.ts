@@ -2214,6 +2214,17 @@ export class Producer {
 		return true;
 	}
 
+	// The pool tick a run given up now expires at, undefined when none does. Rounded up to a quarter
+	// of the window, so runs given up together stay one entry and a run is forgotten no sooner than
+	// the window after it was given up. Mirrors the Rust `Drops::expiry`.
+	#dropExpiry(): number | undefined {
+		const pool = this.#account.pool;
+		const window = pool.expiryTicks;
+		if (window === undefined) return undefined;
+		const quarter = Math.max(1, Math.floor(window / 4));
+		return (Math.floor(pool.now() / quarter) + 1) * quarter + window;
+	}
+
 	// Give up `[start, end)` as `hole` says, or forget it without one, dating each run against the
 	// pool's idle window. Mirrors the Rust
 	// `TrackState::change_drops`.
@@ -2249,14 +2260,9 @@ export class Producer {
 				for (const state of [this.#state, ...this.#sinks]) state.largestGroup = "skipped";
 			}
 		}
-		const pool = this.#account.pool;
-		const window = pool.expiryTicks;
+		const expires = hole && this.#dropExpiry();
 		if (!hole) this.#dropsBorn.set(start, end);
-		else if (window !== undefined) {
-			// Rounded up to a quarter of the window, so runs given up together stay one entry and a
-			// run is forgotten no sooner than the window after it was given up.
-			const quarter = Math.max(1, Math.floor(window / 4));
-			const expires = (Math.floor(pool.now() / quarter) + 1) * quarter + window;
+		else if (expires !== undefined) {
 			this.#dropsBorn.set(start, end, { start, end, expires, stale: hole.maxAge !== undefined });
 			this.#dropsOldest = Math.min(this.#dropsOldest ?? expires, expires);
 		}
@@ -3049,16 +3055,36 @@ export class Producer {
 		const declared = this.#state.end.peek()?.at;
 		if (hole.reason !== "skip" && declared !== undefined) end = min(end, finalKey(declared));
 		if (start >= end) return [];
-		const skipped =
-			hole.reason === "skip"
-				? []
-				: this.#state.drops.overlapping(start, end).filter((run) => run.reason === "skip");
-		let runs = runGaps(skipped, start, end);
+		const held = hole.reason === "skip" ? [] : this.#state.drops.overlapping(start, end);
+		let runs = runGaps(
+			held.filter((run) => run.reason === "skip"),
+			start,
+			end,
+		);
+		// An upstream drop already recorded says nothing new either, so no reader wakes for it, unless
+		// it would keep the record longer.
+		if (open) {
+			const same: DropRun = { ...hole, start, end };
+			const expires = this.#dropExpiry();
+			for (const run of held.filter((run) => sameHole(run, same))) {
+				const dated =
+					expires === undefined
+						? [run]
+						: this.#dropsBorn.overlapping(run.start, run.end).filter((born) => born.expires >= expires);
+				for (const born of dated) runs = removeRun(runs, max(born.start, run.start), min(born.end, run.end));
+			}
+		}
+		if (runs.length === 0) return [];
 		const arriving: GroupProducer[] = [];
 		if (open && hole.reason !== "skip") {
-			for (const [key, entry] of this.#cached) {
-				const closed = entry.group.closed.peek();
-				if (key < start || key >= end || closed instanceof Error) continue;
+			// Only the cached groups the drop newly names.
+			const named = runs.flatMap((run) =>
+				this.#keys.slice(keyIndex(this.#keys, run.start), keyIndex(this.#keys, run.end)),
+			);
+			for (const key of named) {
+				const entry = this.#cached.get(key);
+				const closed = entry?.group.closed.peek();
+				if (!entry || closed instanceof Error) continue;
 				// A final drop ends a group still arriving, but one that finished here stays whole, as a
 				// re-sent copy the subscriber refused leaves it: naming it given up would hide it from
 				// every reader. A stale drop settles only the readers its budget covers, so it leaves a

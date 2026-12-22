@@ -13,7 +13,7 @@ import { createMockTransportPair, frameText, manual, textFrame } from "./mock.ts
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { withMax } from "./subscription.test-util.ts";
-import { Tail } from "./tail.ts";
+import { MAX_NAMED, Tail } from "./tail.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Ordered } from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -455,4 +455,35 @@ test("a live range retains its drop past the run limit", () => {
 	tail.prune(3n);
 	expect(tail.dropped(2n)).toBe(StreamCode.Cancel);
 	expect(tail.dropped(0n)).toBeUndefined();
+});
+
+// Mirrors the Rust `tail::name`: a repeat says nothing new, each kind is remembered apart, and past
+// the bound a run is forgotten rather than folded, so no first verdict is ever swallowed.
+test("a tail names each verdict's groups once", () => {
+	onTestFinished(new Manual().install().close);
+	const tail = new Tail({ proven: true });
+	expect(tail.name(2n, 6n, "drop")).toEqual([{ start: 2n, end: 6n }]);
+	expect(tail.name(2n, 6n, "drop")).toEqual([]);
+	expect(tail.name(3n, 4n, "drop")).toEqual([]);
+	expect(tail.name(0n, 8n, "drop")).toEqual([
+		{ start: 0n, end: 2n },
+		{ start: 6n, end: 8n },
+	]);
+	expect(tail.name(0n, 8n, "skip")).toEqual([{ start: 0n, end: 8n }]);
+	expect(tail.name(0n, 8n, "old")).toEqual([{ start: 0n, end: 8n }]);
+	for (const verdict of ["drop", "skip", "old"] as const) expect(tail.name(0n, 8n, verdict)).toEqual([]);
+
+	// A stream for a group makes a verdict on it news again, and carries it until it ends.
+	const counted = tail.open(4n);
+	expect(tail.carries(4n)).toBe(true);
+	expect(tail.name(0n, 8n, "drop")).toEqual([{ start: 4n, end: 5n }]);
+	counted.done();
+	expect(tail.carries(4n)).toBe(false);
+
+	const runs = 3 * MAX_NAMED;
+	for (let run = 0; run < runs; run++) {
+		const key = BigInt(10 + 3 * run);
+		expect(tail.name(key, key + 1n, "skip")).toHaveLength(1);
+	}
+	for (const key of [11n, BigInt(10 + 3 * runs - 2)]) expect(tail.name(key, key + 1n, "skip")).toHaveLength(1);
 });

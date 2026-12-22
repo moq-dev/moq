@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { useManualClock } from "../clock.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError, toTransport } from "../error.ts";
@@ -937,4 +937,112 @@ test("draft-07's SUBSCRIBE_START says the largest before any group arrives", asy
 	await respond({ start: answer(Version.DRAFT_07, 4n, 0n, { position: { group: 4n, frame: 2 }, ended: false }) });
 	expect(await reader.largest()).toEqual({ group: 4n, frame: 2 });
 	reader.close();
+});
+
+// Each verdict names a group once per subscription, so naming it again never reaches the track,
+// while the next group named does. Mirrors the Rust
+// `a_repeated_verdict_wakes_no_reader_and_walks_no_group`.
+describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%p: a repeated verdict", (version) => {
+	const end = (cached: number) => BigInt(2 * cached);
+	const verdicts: Record<string, (start: bigint, end: bigint) => SubscribeResponse> = {
+		drop: (start, end) => ({ drop: new SubscribeDrop({ start, end }) }),
+		...(hasSkip(version) && {
+			skip: (start, end) => ({ skip: new SubscribeSkip({ start, end }) }),
+			old: (start, end) => ({ old: new SubscribeOld({ start, end, maxAge: GRACE.asMillis() }) }),
+		}),
+	};
+	for (const [kind, verdict] of Object.entries(verdicts)) {
+		test.each([
+			[1, 4],
+			[1, 16],
+			[16, 4],
+			[16, 16],
+		])(`${kind} reaches the track once with %i readers and %i cached groups`, async (readers, cached) => {
+			const { subscriber, track, reader, respond } = await subscribed(version);
+			const others = Array.from({ length: readers - 1 }, () => track.subscribe());
+			await respond({ start: answer(version, 0n) });
+			for (let key = 0n; key < end(cached); key += 2n) {
+				const group = groupStream(subscriber, key);
+				group.write(`${key}`);
+				group.finish();
+				await group.handled;
+			}
+			await settle();
+			const spies = (["dropTrackGroups", "skipTrackGroups", "loseTrackGroups"] as const).map((name) =>
+				spyOn(hooks, name),
+			);
+			const reached = () => {
+				const calls = spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+				for (const spy of spies) spy.mockClear();
+				return calls;
+			};
+			try {
+				await respond(verdict(0n, end(cached)));
+				await settle();
+				expect(reached()).toBe(1);
+				for (let i = 0; i < 32; i++) {
+					const from = BigInt(i % (2 * cached));
+					await respond(verdict(0n, end(cached)));
+					await respond(verdict(from, from + 1n));
+				}
+				await settle();
+				expect(reached()).toBe(0);
+				await respond(verdict(0n, end(cached) + 1n));
+				await settle();
+				expect(reached()).toBe(1);
+			} finally {
+				for (const spy of spies) spy.mockRestore();
+			}
+			for (const other of others) other.close();
+			reader.close();
+			subscriber.close();
+		});
+	}
+});
+
+// A publisher opens one stream per group on a subscription, so a second is refused rather than
+// waiting on the first, which goes on. Mirrors the Rust `a_second_stream_for_a_carried_group_is_refused`.
+test.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])(
+	"%p: a second stream for a group its subscription carries is refused",
+	async (version) => {
+		const { subscriber, reader, respond } = await subscribed(version);
+		await respond({ start: answer(version, 0n) });
+		const first = groupStream(subscriber, 0n);
+		first.write("0.0");
+		await settle();
+		for (let i = 0; i < 4; i++) {
+			const again = groupStream(subscriber, 0n);
+			// Refused, unread, while the first is still open.
+			await again.handled;
+		}
+		first.write("0.1");
+		first.finish();
+		await first.handled;
+		expect(await readAll(await reader.recvGroup())).toEqual(["0.0", "0.1"]);
+		reader.close();
+		subscriber.close();
+	},
+);
+
+// A group whose stream arrived after its verdict takes the verdict back, so the publisher giving
+// it up again is news. Before lite-07, where such a stream is still read.
+test("lite-06 a verdict counts again once the group arrived", async () => {
+	const { subscriber, reader, respond } = await subscribed(Version.DRAFT_06, GRACE, { start: 0n });
+	await respond({ start: answer(Version.DRAFT_06, 0n) });
+	const drop = { drop: new SubscribeDrop({ start: 0n, end: 3n }) };
+	await respond(drop);
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 0n, 3n)).toMatchObject({ start: 0n, end: 3n });
+	const group = groupStream(subscriber, 1n);
+	group.write("1.0");
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toBeUndefined();
+	await respond(drop);
+	await settle();
+	group.reset();
+	await group.handled;
+	await settle();
+	expect(hooks.nextSettledDrop(reader, 1n, 2n)).toMatchObject({ start: 1n, end: 2n });
+	reader.close();
+	subscriber.close();
 });

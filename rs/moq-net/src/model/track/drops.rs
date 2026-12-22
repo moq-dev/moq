@@ -233,6 +233,38 @@ impl Drops {
 		}
 	}
 
+	/// When a run given up now expires, rounded up to a quarter window. `None` when none does.
+	fn expiry(pool: &cache::Pool) -> Option<u64> {
+		let max_ticks = pool.expiry_ticks();
+		if max_ticks == u64::MAX {
+			return None;
+		}
+		let quarter = (max_ticks / 4).max(1);
+		let next = (pool.now() / quarter).saturating_add(1).saturating_mul(quarter);
+		Some(next.saturating_add(max_ticks))
+	}
+
+	/// The parts of `groups` that giving them up as `hole` now would leave as they are: they carry
+	/// it already, and expire no sooner than if it were said again.
+	pub(super) fn settled(&self, groups: &ops::Range<u64>, hole: &Hole, pool: &cache::Pool) -> Vec<ops::Range<u64>> {
+		let clip = |run: &ops::Range<u64>, to: &ops::Range<u64>| run.start.max(to.start)..run.end.min(to.end);
+		let same = (self.map.overlapping(groups))
+			.filter(|(_, held)| *held == hole)
+			.map(|(run, _)| clip(run, groups));
+		let Some(expires) = Self::expiry(pool) else {
+			return same.collect();
+		};
+		let born = match hole.stale_budget() {
+			Some(_) => &self.old_born,
+			None => &self.born,
+		};
+		same.flat_map(|run| {
+			let dated = born.overlapping(&run).filter(|(_, at)| **at >= expires);
+			dated.map(|(dates, _)| clip(dates, &run)).collect::<Vec<_>>()
+		})
+		.collect()
+	}
+
 	/// Update `groups` to `hole` (or remove it when `None`), keeping the coalesced key sets,
 	/// change index, expiry schedule, revision counters, and pool bill aligned.
 	pub(super) fn change(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, pool: &cache::Pool) {
@@ -307,13 +339,7 @@ impl Drops {
 						other_born.remove(groups.clone());
 					}
 				}
-				let max_ticks = pool.expiry_ticks();
-				if max_ticks != u64::MAX {
-					let quarter = (max_ticks / 4).max(1);
-					let expires = (pool.now() / quarter)
-						.saturating_add(1)
-						.saturating_mul(quarter)
-						.saturating_add(max_ticks);
+				if let Some(expires) = Self::expiry(pool) {
 					born.insert(groups.clone(), expires);
 					self.oldest = Some(self.oldest.map_or(expires, |oldest| oldest.min(expires)));
 				}

@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{Version, error::protocol_violation, publisher::NoUpdate};
-use crate::tail::{self, Reading, Settle, Tail};
+use crate::tail::{self, Reading, Settle, Tail, Verdict};
 
 use kio::Lock;
 
@@ -523,6 +523,18 @@ impl TrackEntry {
 		if let Ok(mut state) = parked.write() {
 			state.opened.extend(opened);
 		}
+	}
+
+	/// Refuse a stream whose group this subscription already carries, which waits for nothing: the
+	/// publisher opens one per group on a subscription. Another subscription's stream for the
+	/// group, such as a recovery's or another route's, may still take it over (see [`Duplicate`]).
+	fn refuse_duplicate(&self, hdr: &lite::Group, now: crate::clock::Instant) -> Result<(), Error> {
+		if !self.tail.read().carries(hdr.key) {
+			return Ok(());
+		}
+		// Counted all the same, as every stream the publisher opens is.
+		drop(Reading::open(&self.tail, None, now));
+		Err(Error::Duplicate)
 	}
 
 	/// Take what the accept opened for the parked stream `ticket`.
@@ -1788,6 +1800,10 @@ impl GroupRecv {
 		// SETUP, and reading it first lets us account for `hdr.key` in the subscription's tail
 		// before parking, so a reset or eviction while parked never drops the group unaccounted.
 		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
+		if let Some(entry) = self.subscriber.subscribes.lock().get(&hdr.subscribe) {
+			entry.refuse_duplicate(&hdr, self.subscriber.runtime.now())?;
+		}
+		// Only the stream carrying the group answers for its span.
 		self.unspanned = Some((hdr.subscribe, hdr.key));
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
@@ -7436,65 +7452,63 @@ impl ServeLoop {
 			// A recovery may already be streaming the same key on another subscription.
 			lite::SubscribeResponse::Drop(dropped) => {
 				let groups = dropped.groups.clone();
-				if groups.is_empty() {
-					return Ok(());
-				}
 				let now = serve.subscriber.runtime.now();
 				let version = serve.subscriber.version;
-				if !version.has_track_stream() {
-					if let Ok(mut tail) = active.tail.write() {
-						tail.account(groups.clone(), now);
+				for groups in tail::name(&active.tail, groups, Verdict::Drop) {
+					if !version.has_track_stream() {
+						if let Ok(mut tail) = active.tail.write() {
+							tail.account(groups.clone(), now);
+						}
+						self.serving.give_up(groups, track::Hole::superseded());
+						continue;
 					}
-					self.serving.give_up(groups, track::Hole::superseded());
-					return Ok(());
-				}
-				let writers = active
-					.tail
-					.write()
-					.map(|mut tail| tail.drop_groups(groups.clone(), now))
-					.unwrap_or_default();
-				if version.has_skip() {
-					self.serving.drop_received(groups.clone(), writers);
-					self.range_fills.refuse(groups, Refusal::Scoped);
-					return Ok(());
-				}
-				track::Producer::abort_legacy(writers);
-				if let Some(budget) = active.drop_budget {
-					// Wider readers and independent fetches can still ask for these groups.
-					self.serving
-						.give_up(groups, track::Hole::stale(budget).capped(active.stale_cap));
-				} else {
-					// Unbounded feeds must settle ordered gaps without a recovery per gap.
-					let owed = self.serving.fills_owe(groups.clone());
-					for gap in owed.gaps(&groups) {
-						self.serving.legacy_gap(gap);
+					let writers = active
+						.tail
+						.write()
+						.map(|mut tail| tail.drop_groups(groups.clone(), now))
+						.unwrap_or_default();
+					if version.has_skip() {
+						self.serving.drop_received(groups.clone(), writers);
+						self.range_fills.refuse(groups, Refusal::Scoped);
+						continue;
 					}
-					self.feed_fetches.give_up_stale(&owed);
-					self.range_fills.refuse(groups, Refusal::Stale);
+					track::Producer::abort_legacy(writers);
+					if let Some(budget) = active.drop_budget {
+						// Wider readers and independent fetches can still ask for these groups.
+						self.serving
+							.give_up(groups, track::Hole::stale(budget).capped(active.stale_cap));
+					} else {
+						// Unbounded feeds must settle ordered gaps without a recovery per gap.
+						let owed = self.serving.fills_owe(groups.clone());
+						for gap in owed.gaps(&groups) {
+							self.serving.legacy_gap(gap);
+						}
+						self.feed_fetches.give_up_stale(&owed);
+						self.range_fills.refuse(groups, Refusal::Stale);
+					}
 				}
 			}
 			// Lite-07: starts never produced. A skip ends no reader, replaces any drop of the same
 			// groups, and supersedes a copy that did not finish the group.
 			lite::SubscribeResponse::Skip(skipped) => {
 				let groups = skipped.groups.clone();
-				if groups.is_empty() {
-					return Ok(());
-				}
-				if let Ok(mut tail) = active.tail.write() {
-					tail.account(groups.clone(), serve.subscriber.runtime.now());
-				}
-				// A fill owing them is answered: the source never had them.
-				self.range_fills.refuse(groups.clone(), Refusal::Skipped);
-				// A group that finished here was produced after all, so the skip contradicts it:
-				// it keeps the group, and the session goes on, since the draft requires no more.
-				let cached = self.serving.skip_received(groups.clone());
-				if let Some(first) = cached.iter().next() {
-					tracing::warn!(
-						track = %serve.name,
-						?groups,
-						cached = first.start,
-						"protocol error: SUBSCRIBE_SKIP names a group that finished; keeping the group"
-					);
+				for groups in tail::name(&active.tail, groups, Verdict::Skip) {
+					if let Ok(mut tail) = active.tail.write() {
+						tail.account(groups.clone(), serve.subscriber.runtime.now());
+					}
+					// A fill owing them is answered: the source never had them.
+					self.range_fills.refuse(groups.clone(), Refusal::Skipped);
+					// A group that finished here was produced after all, so the skip contradicts it:
+					// it keeps the group, and the session goes on, since the draft requires no more.
+					let cached = self.serving.skip_received(groups.clone());
+					if let Some(first) = cached.iter().next() {
+						tracing::warn!(
+							track = %serve.name,
+							?groups,
+							cached = first.start,
+							"protocol error: SUBSCRIBE_SKIP names a group that finished; keeping the group"
+						);
+					}
 				}
 			}
 			// Lite-07 judged it stale, recorded under the max age the drop names it judged under.
@@ -7504,22 +7518,21 @@ impl ServeLoop {
 			// own, so the copy does not record it given up meanwhile.
 			lite::SubscribeResponse::Old(old) => {
 				let groups = old.groups.clone();
-				if groups.is_empty() {
-					return Ok(());
+				for groups in tail::name(&active.tail, groups, Verdict::Old) {
+					if let Ok(mut tail) = active.tail.write() {
+						tail.account(groups.clone(), serve.subscriber.runtime.now());
+					}
+					let mut given = rangemap::RangeSet::new();
+					given.insert(groups.clone());
+					for asked in active.fill_groups.overlapping(&groups) {
+						given.remove(asked.clone());
+					}
+					for given in given.iter() {
+						self.serving
+							.give_up(given.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
+					}
+					self.range_fills.refuse(groups, Refusal::Stale);
 				}
-				if let Ok(mut tail) = active.tail.write() {
-					tail.account(groups.clone(), serve.subscriber.runtime.now());
-				}
-				let mut given = rangemap::RangeSet::new();
-				given.insert(groups.clone());
-				for asked in active.fill_groups.overlapping(&groups) {
-					given.remove(asked.clone());
-				}
-				for given in given.iter() {
-					self.serving
-						.give_up(given.clone(), track::Hole::stale(old.max_age).capped(active.stale_cap));
-				}
-				self.range_fills.refuse(groups, Refusal::Stale);
 			}
 			// OK just resolves the range (the producer already orders
 			// groups).

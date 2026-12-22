@@ -13,7 +13,12 @@
 //! on its own stream's FIN or reset, never because its track ended. A lost datagram is not
 //! owed: it leaves a hole that waits out the grace like a stream reset before its header.
 
-use std::{collections::BTreeMap, ops::Range, task::Poll, time::Duration};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	ops::Range,
+	task::Poll,
+	time::Duration,
+};
 
 pub(crate) use crate::ledger::{GRACE, grace};
 use crate::{
@@ -22,7 +27,93 @@ use crate::{
 	group,
 	ledger::{Ledger, RUN_OVERHEAD},
 	track,
+	util::WindowSet,
 };
+
+/// What the publisher said of groups it will not deliver on this subscription. Final there, so
+/// saying it again says nothing new; see [`name`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+	/// Never produced.
+	Skip,
+	/// Not delivered here, or before lite-07 stale.
+	Drop,
+	/// Stale, whatever max age it names: the first one counts.
+	Old,
+}
+
+/// How many runs of each [`Verdict`] a subscription remembers, as many final ones as a track
+/// keeps. Past it the lowest is forgotten rather than folded into another, since a fold would
+/// claim a verdict on groups the publisher never named. A forgotten one is only judged again.
+pub(crate) const MAX_NAMED: usize = 1024;
+
+/// The groups each [`Verdict`] was given on, at most [`MAX_NAMED`] runs of each. Kept apart, so
+/// one never erases that another was said.
+#[derive(Default)]
+struct Named {
+	skip: WindowSet,
+	drop: WindowSet,
+	old: WindowSet,
+}
+
+impl Named {
+	fn said(&self, verdict: Verdict) -> &WindowSet {
+		match verdict {
+			Verdict::Skip => &self.skip,
+			Verdict::Drop => &self.drop,
+			Verdict::Old => &self.old,
+		}
+	}
+
+	/// Say `verdict` of `groups`. The runs it touches merge into one, so each is walked once
+	/// however often `groups` is named.
+	fn insert(&mut self, groups: Range<u64>, verdict: Verdict) {
+		let said = match verdict {
+			Verdict::Skip => &mut self.skip,
+			Verdict::Drop => &mut self.drop,
+			Verdict::Old => &mut self.old,
+		};
+		said.insert(groups);
+		Self::trim(said);
+	}
+
+	/// Forget what was said of `key`: a stream for it arrived since, so a verdict on it is news.
+	fn forget(&mut self, key: u64) {
+		let run = key..key.saturating_add(1);
+		if run.is_empty() {
+			return;
+		}
+		for said in [&mut self.skip, &mut self.drop, &mut self.old] {
+			said.remove(run.clone());
+			Self::trim(said);
+		}
+	}
+
+	fn trim(said: &mut WindowSet) {
+		while said.len() > MAX_NAMED {
+			let lowest = said.iter().next().expect("over the bound").clone();
+			said.remove(lowest);
+		}
+	}
+}
+
+/// Record that the publisher gave `verdict` on `groups`, returning the parts it had not given it
+/// on already, which are all a caller has to act on. Naming the same groups again returns nothing
+/// at the cost of one lookup, and wakes nobody.
+pub(crate) fn name(tail: &kio::Producer<Tail>, groups: Range<u64>, verdict: Verdict) -> Vec<Range<u64>> {
+	if groups.is_empty() {
+		return Vec::new();
+	}
+	let Ok(mut state) = tail.write() else {
+		return vec![groups];
+	};
+	let fresh: Vec<_> = state.named.said(verdict).gaps(&groups).collect();
+	// Read before anything is written, which flags the state modified.
+	if !fresh.is_empty() {
+		state.named.insert(groups, verdict);
+	}
+	fresh
+}
 
 /// The data streams a subscription has received, and the groups they account for.
 pub(crate) struct Tail {
@@ -40,6 +131,10 @@ pub(crate) struct Tail {
 	evicted: BTreeMap<u64, Instant>,
 	// Lite-07 writers owned by this subscription, bounded by the receive stream credit.
 	writers: BTreeMap<(u64, u64), group::Handle>,
+	// Groups whose stream arrived and has not ended, read or waiting unread.
+	carrying: BTreeSet<u64>,
+	// The verdicts the publisher gave, so one repeated costs no reader anything.
+	named: Named,
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
 	// dies before the tail settles declares that end before aborting.
 	ended: bool,
@@ -62,6 +157,8 @@ impl Tail {
 			active: 0,
 			evicted: BTreeMap::new(),
 			writers: BTreeMap::new(),
+			carrying: BTreeSet::new(),
+			named: Named::default(),
 			ended: false,
 		}
 	}
@@ -239,6 +336,10 @@ impl Tail {
 		if groups.is_empty() {
 			return;
 		}
+		if self.covers(groups.clone()) {
+			self.expire(now);
+			return;
+		}
 		self.ledger.account(groups, now);
 		self.evicted
 			.retain(|&key, _| !self.ledger.covers(key.saturating_add(1)..key.saturating_add(2)));
@@ -277,6 +378,12 @@ impl Tail {
 		self.ledger.accounted(groups)
 	}
 
+	/// Whether a stream for group `key` arrived and has not ended. A publisher opens one stream per
+	/// group on a subscription, so another is a duplicate whatever becomes of the first.
+	pub fn carries(&self, key: u64) -> bool {
+		self.carrying.contains(&key)
+	}
+
 	/// Whether a data stream whose header arrived is still being read.
 	pub fn is_reading(&self) -> bool {
 		self.active > 0
@@ -299,6 +406,8 @@ pub(crate) struct Reading {
 	stream: u64,
 	active: bool,
 	writer: Option<u64>,
+	/// The group this stream is the one to [carry](Tail::carries).
+	carries: Option<u64>,
 }
 
 impl Reading {
@@ -310,11 +419,14 @@ impl Reading {
 				stream: 0,
 				active: false,
 				writer: None,
+				carries: None,
 			};
 		};
 		state.streams += 1;
 		state.active += 1;
+		let carries = group.filter(|group| state.carrying.insert(*group));
 		if let Some(group) = group {
+			state.named.forget(group);
 			state.first = Some(state.first.map_or(group, |first| first.min(group)));
 			state.account(group..group.saturating_add(1), now);
 		}
@@ -323,6 +435,7 @@ impl Reading {
 			stream: state.streams,
 			active: true,
 			writer: None,
+			carries,
 		}
 	}
 
@@ -331,6 +444,8 @@ impl Reading {
 		if let Some(tail) = &self.tail
 			&& let Ok(mut state) = tail.write()
 		{
+			// A drop that landed while this stream waited found no writer to end.
+			state.named.forget(group.start);
 			state.writers.insert((group.start, self.stream), group.clone());
 			self.writer = Some(group.start);
 		}
@@ -378,6 +493,9 @@ impl Drop for Reading {
 			&& let Ok(mut state) = tail.write()
 		{
 			state.active -= u64::from(self.active);
+			if let Some(key) = self.carries {
+				state.carrying.remove(&key);
+			}
 			if let Some(key) = self.writer {
 				state.writers.remove(&(key, self.stream));
 			}

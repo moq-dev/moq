@@ -3070,6 +3070,19 @@ impl Lost {
 		self.order.push_back((now, run));
 	}
 
+	/// Whether the feed dropped all of `run` less than `grace` before `now`.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(super) fn drops(&self, run: &ops::Range<u64>, now: crate::clock::Instant, grace: Duration) -> bool {
+		let mut from = run.start;
+		for (held, at) in self.dropped.overlapping(run) {
+			if held.start > from || now.duration_since(*at) >= grace {
+				return false;
+			}
+			from = held.end;
+		}
+		from >= run.end
+	}
+
 	/// Forget every run the feed dropped for itself: a new subscription replacing it may
 	/// deliver them. Their entries in the order expire as usual, forgetting nothing then.
 	pub fn forget_dropped(&mut self) {

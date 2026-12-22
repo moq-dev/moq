@@ -117,6 +117,7 @@ import {
 	type Retune,
 	requestedRange,
 	Subscribe,
+	type SubscribeResponse,
 	type SubscribeStart,
 	SubscribeUpdate,
 	startBuffered,
@@ -218,6 +219,15 @@ interface DatagramEntry {
 	// Set once the publisher ended the track, while the datagrams received with the end route:
 	// a session close meanwhile finishes it rather than cutting it off.
 	ended?: boolean;
+}
+
+// The parts of the groups a SUBSCRIBE_SKIP, SUBSCRIBE_DROP or SUBSCRIBE_OLD names that it had not
+// already named on this subscription, none for any other response.
+function named(tail: Tail, resp: SubscribeResponse): Run[] {
+	if ("skip" in resp) return tail.name(resp.skip.start, resp.skip.end, "skip");
+	if ("drop" in resp) return tail.name(resp.drop.start, resp.drop.end, "drop");
+	if ("old" in resp) return tail.name(resp.old.start, resp.old.end, "old");
+	return [];
 }
 
 /** The ranges a SUBSCRIBE asks for and the live joins placed among them; see `wireHeld`. */
@@ -2982,26 +2992,28 @@ export class Subscriber {
 					giveUp(groups.start, prefixEnd, passing(new NotFound(`group ${groups.start}`)));
 			} else if ("skip" in resp) {
 				// Never produced: final, as the subscription feeding the copy records it.
-				const { start, end } = resp.skip;
-				entry.tail.account(start, end);
-				hooks.skipTrackGroups(entry.track, start, end);
-			} else if ("drop" in resp || "old" in resp) {
-				const { start, end } = "drop" in resp ? resp.drop : resp.old;
-				// Before lite-07 a drop only ever named staleness.
-				const expired = "old" in resp || !hasSkip(this.version);
-				const cause = expired ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
-				this.#dropped(entry, start, end, cause);
-				if ("old" in resp) {
-					const from = max(start, groups.start);
-					const to = min(end, groups.end);
-					if (from < to)
-						hooks.dropTrackGroups(entry.track, from, to, staleHole(resp.old.maxAge, entry.staleCap));
+				for (const { start, end } of named(entry.tail, resp)) {
+					entry.tail.account(start, end);
+					hooks.skipTrackGroups(entry.track, start, end);
 				}
-				giveUp(
-					hasSkip(this.version) ? start : max(start, prefixEnd),
-					end,
-					joined && "old" in resp ? stale(cause) : passing(cause),
-				);
+			} else if ("drop" in resp || "old" in resp) {
+				for (const { start, end } of named(entry.tail, resp)) {
+					// Before lite-07 a drop only ever named staleness.
+					const expired = "old" in resp || !hasSkip(this.version);
+					const cause = expired ? new StreamError(StreamCode.Old) : new NotFound(`group ${start}`);
+					this.#dropped(entry, start, end, cause);
+					if ("old" in resp) {
+						const from = max(start, groups.start);
+						const to = min(end, groups.end);
+						if (from < to)
+							hooks.dropTrackGroups(entry.track, from, to, staleHole(resp.old.maxAge, entry.staleCap));
+					}
+					giveUp(
+						hasSkip(this.version) ? start : max(start, prefixEnd),
+						end,
+						joined && "old" in resp ? stale(cause) : passing(cause),
+					);
+				}
 			} else if ("end" in resp) {
 				if (finished) throw new ProtocolViolation("duplicate SUBSCRIBE_END");
 				finished = true;
@@ -3052,11 +3064,13 @@ export class Subscriber {
 					throw new ProtocolViolation("subscribe stream ended without SUBSCRIBE_END");
 				return;
 			}
+			// The publisher names each group once per verdict, so one repeated reaches no reader.
+			const fresh = named(entry.tail, resp);
 			// A reset releases our FIN, but its verdict may still precede the publisher's FIN.
 			// Abort our copy before recording OLD: the track preserves other arriving copies.
 			if (hasSkip(this.version) && ("drop" in resp || "old" in resp)) {
-				const { start, end } = "drop" in resp ? resp.drop : resp.old;
-				this.#dropped(entry, start, end, new StreamError("old" in resp ? StreamCode.Old : StreamCode.Cancel));
+				const cause = new StreamError("old" in resp ? StreamCode.Old : StreamCode.Cancel);
+				for (const { start, end } of fresh) this.#dropped(entry, start, end, cause);
 			}
 			// Once its tail is accounted for, this feed no longer owns the copy's placement.
 			if (entry.feedEnded?.peek()) continue;
@@ -3118,38 +3132,45 @@ export class Subscriber {
 				// and the publisher's FIN in reply ends this loop.
 				if (keepsSubscribeOpen(this.version)) void this.#finishTail(stream, entry).catch(() => {});
 			} else if ("skip" in resp) {
-				this.#skipped(entry, resp.skip.start, resp.skip.end);
+				for (const { start, end } of fresh) this.#skipped(entry, start, end);
 			} else if ("drop" in resp || "old" in resp) {
-				const { start, end } = "drop" in resp ? resp.drop : resp.old;
-				if (!hasSkip(this.version)) entry.tail.account(start, end);
-				let refusal: Refusal;
-				if ("old" in resp) {
-					// Stale, recorded under the max age it names it judged under: a reader wider than that
-					// does not settle on it, and asks for the group with a request of its own. A group a
-					// fill asked for is recovered on its own, so the copy does not record it given up
-					// meanwhile. Mirrors the Rust `ServeLoop::apply_response`.
-					const hole = staleHole(resp.old.maxAge, entry.staleCap);
-					for (const given of runGaps(entry.fillGroups, start, end))
-						hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
-					refusal = stale(new StreamError(StreamCode.Old));
-				} else if (hasSkip(this.version)) {
-					hooks.loseTrackGroups(entry.track, start, end);
-					refusal = scoped(new NotFound(`group ${start}`));
-				} else {
-					if (hasTrackStream(this.version)) {
-						for (const writer of entry.writers ?? []) {
-							if (start <= writer.start && writer.start < end) hooks.abortGroup(writer, new LegacyDrop());
-						}
-						if (entry.dropBudget !== undefined) {
-							hooks.dropTrackGroups(entry.track, start, end, staleHole(entry.dropBudget, entry.staleCap));
-							continue;
-						}
-						for (const gap of runGaps(hooks.fillsOwe(entry.track, start, end), start, end))
-							hooks.legacyGap(entry.track, gap.start, gap.end);
-					} else hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
-					refusal = stale(new StreamError(StreamCode.Old));
+				for (const { start, end } of fresh) {
+					if (!hasSkip(this.version)) entry.tail.account(start, end);
+					let refusal: Refusal;
+					if ("old" in resp) {
+						// Stale, recorded under the max age it names it judged under: a reader wider than that
+						// does not settle on it, and asks for the group with a request of its own. A group a
+						// fill asked for is recovered on its own, so the copy does not record it given up
+						// meanwhile. Mirrors the Rust `ServeLoop::apply_response`.
+						const hole = staleHole(resp.old.maxAge, entry.staleCap);
+						for (const given of runGaps(entry.fillGroups, start, end))
+							hooks.dropTrackGroups(entry.track, given.start, given.end, hole);
+						refusal = stale(new StreamError(StreamCode.Old));
+					} else if (hasSkip(this.version)) {
+						hooks.loseTrackGroups(entry.track, start, end);
+						refusal = scoped(new NotFound(`group ${start}`));
+					} else {
+						if (hasTrackStream(this.version)) {
+							for (const writer of entry.writers ?? []) {
+								if (start <= writer.start && writer.start < end)
+									hooks.abortGroup(writer, new LegacyDrop());
+							}
+							if (entry.dropBudget !== undefined) {
+								hooks.dropTrackGroups(
+									entry.track,
+									start,
+									end,
+									staleHole(entry.dropBudget, entry.staleCap),
+								);
+								continue;
+							}
+							for (const gap of runGaps(hooks.fillsOwe(entry.track, start, end), start, end))
+								hooks.legacyGap(entry.track, gap.start, gap.end);
+						} else hooks.dropTrackGroups(entry.track, start, end, { reason: "old" });
+						refusal = stale(new StreamError(StreamCode.Old));
+					}
+					entry.fills?.refuse(start, end, refusal);
 				}
-				entry.fills?.refuse(start, end, refusal);
 			}
 		}
 	}
@@ -3820,6 +3841,14 @@ export class Subscriber {
 			stream.stop(overtaken);
 			return;
 		}
+		// The publisher opens one stream per group on a subscription, so a second waits for nothing.
+		// Another subscription's, such as a recovery's or another route's, may still take the group
+		// over, below.
+		if (tail.carries(group.key)) {
+			tail.refuse();
+			stream.stop(new Error(`duplicate group: key=${group.key}`));
+			return;
+		}
 		const feed = feedEnded ? [feedEnded] : [];
 		let read: GroupRead | undefined;
 		const stopped = new Once<"ended">();
@@ -3883,6 +3912,8 @@ export class Subscriber {
 			if (hasTrackStream(this.version) && !hasSkip(this.version)) {
 				entry.writers ??= new Set();
 				entry.writers.add(producer);
+				// A drop that landed while this stream waited found no writer to end.
+				tail.unname(group.key);
 			}
 			// Before lite-07 no answer says where the live feed is, so its first group does, once the
 			// copy holds it. Mirrors the Rust `Producer::edge_from_groups`.

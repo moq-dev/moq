@@ -761,6 +761,70 @@ impl TrackState {
 		runs
 	}
 
+	/// The cached groups starting in `groups`.
+	pub(super) fn cached_in(&self, groups: ops::Range<u64>) -> impl Iterator<Item = (&u64, &Slot)> {
+		self.data.lookup.range(groups).inspect(|_| {
+			#[cfg(test)]
+			WALKED.set(WALKED.get() + 1);
+		})
+	}
+
+	/// The parts of `groups` that giving them up as `hole` would say something new of: below the
+	/// track's end, and carrying neither a current `hole` nor a skip, which no drop replaces.
+	pub(super) fn unnamed(&self, groups: ops::Range<u64>, hole: &Hole) -> RangeSet<u64> {
+		let mut left = RangeSet::new();
+		let groups = groups.start..groups.end.min(self.final_key().unwrap_or(u64::MAX));
+		if groups.is_empty() {
+			return left;
+		}
+		left.insert(groups.clone());
+		for (run, given) in self.data.drops.map.overlapping(&groups) {
+			if *given == Hole::Skip {
+				left.remove(run.clone());
+			}
+		}
+		for run in self.data.drops.settled(&groups, hole, self.cache.pool()) {
+			left.remove(run);
+		}
+		left
+	}
+
+	/// The cached keys a skip of `groups` leaves alone when it would change nothing: every other
+	/// key carries a current skip. `None` when it has something to record, found at the first such key.
+	pub(super) fn skip_settled(&self, groups: &ops::Range<u64>) -> Option<RangeSet<u64>> {
+		let mut cached = RangeSet::new();
+		let mut skipped = self
+			.data
+			.drops
+			.settled(groups, &Hole::Skip, self.cache.pool())
+			.into_iter()
+			.peekable();
+		let mut at = groups.start;
+		while at < groups.end {
+			if let Some(run) = skipped.next_if(|run| run.start <= at) {
+				at = run.end;
+				continue;
+			}
+			let (_, slot) = self.cached_in(at..at + 1).next()?;
+			if !slot.finished_whole() {
+				return None;
+			}
+			cached.insert(at..at + 1);
+			at += 1;
+		}
+		Some(cached)
+	}
+
+	/// Whether the upstream subscription dropping `groups` for itself says nothing new: the
+	/// arrivals account for them, and every one is recorded dropped within the grace.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+	pub(super) fn drop_settled(&self, groups: &ops::Range<u64>) -> bool {
+		let run = groups.start..groups.end.min(self.final_key().unwrap_or(u64::MAX));
+		let now = self.cache.pool().now_wall();
+		self.data.production.arrivals.covers(groups.clone())
+			&& (run.is_empty() || self.data.eviction.lost.drops(&run, now, self.arrival_grace()))
+	}
+
 	/// The parts of `groups` the publisher declared skipped: a cost in the skipped runs it
 	/// overlaps, not its length.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
@@ -892,7 +956,7 @@ impl TrackState {
 		let mut left = RangeSet::new();
 		left.insert(groups.clone());
 		let mut superseded = Vec::new();
-		for (&key, slot) in self.data.lookup.range(groups.clone()) {
+		for (&key, slot) in self.cached_in(groups.clone()) {
 			let Some(end) = key.checked_add(1) else {
 				continue;
 			};
@@ -5494,4 +5558,24 @@ pub(super) struct Drifting {
 	/// group landing anywhere above can move it.
 	pub(super) read: Option<u64>,
 	pub(super) own_end: bool,
+}
+
+// How many cached groups a verdict walked on this thread, for tests to bound.
+#[cfg(test)]
+thread_local! { static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(all(test, feature = "async"))]
+impl Producer {
+	pub(crate) fn take_walked() -> usize {
+		WALKED.replace(0)
+	}
+
+	/// Why the track gave `key` up, if it did.
+	pub(crate) fn refusal(&self, key: u64) -> Option<Error> {
+		self.state.read().given_up(key)
+	}
+
+	/// How many copies of `key` still arriving other streams wait on.
+	pub(crate) fn waiting_on(&self, key: u64) -> usize {
+		(self.state.read().data.copies.holds.get(&key)).map_or(0, Vec::len)
+	}
 }

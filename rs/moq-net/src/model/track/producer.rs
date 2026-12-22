@@ -193,13 +193,11 @@ impl Writer<'_> {
 						return Err(Error::Duplicate);
 					}
 					let arriving = holding.clone();
-					state
-						.data
-						.copies
-						.holds
-						.entry(info.start)
-						.or_default()
-						.push(arriving.clone());
+					let holds = state.data.copies.holds.entry(info.start).or_default();
+					match holds.iter_mut().find(|(held, _)| held.is_copy(&arriving)) {
+						Some((_, waiting)) => *waiting += 1,
+						None => holds.push((arriving.clone(), 1)),
+					}
 					let hold = Hold {
 						arriving,
 						track: self.0.downgrade(),
@@ -251,6 +249,10 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
+		// Skipped already: nothing changes, so no reader wakes.
+		if let Some(cached) = state.skip_settled(&groups) {
+			return cached;
+		}
 		let cached = match self.1 {
 			Some(_) => {
 				let span = state.data.fills.read().answer_span(&groups);
@@ -276,6 +278,10 @@ impl Writer<'_> {
 			return;
 		};
 		writers.retain(|group| !state.data.lookup.get(&group.start).is_some_and(Slot::finished_whole));
+		// Dropped already: nothing changes, so no reader wakes.
+		if writers.is_empty() && state.drop_settled(&groups) {
+			return;
+		}
 		state.account_dropped(groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
@@ -344,18 +350,19 @@ impl Writer<'_> {
 		Ok(())
 	}
 
-	/// [`Self::give_up`]'s accounting under the track guard, returning the runs recorded and the
-	/// copies still arriving that the drop ends.
+	/// [`Self::give_up`]'s accounting under the track guard, returning the runs newly recorded and
+	/// the copies still arriving that the drop ends. Keys that already carry `hole` are left alone,
+	/// and with nothing else to record no reader wakes.
 	pub(super) fn give_up_held(
-		state: &mut TrackState,
+		state: &mut kio::Mut<'_, TrackState>,
 		groups: ops::Range<u64>,
 		hole: &Hole,
 		end_open: bool,
 	) -> (RangeSet<u64>, Vec<group::Handle>) {
-		let mut left = RangeSet::new();
-		left.insert(groups.clone());
+		// Read before anything is written, which flags the state modified.
+		let mut left = state.unnamed(groups, hole);
 		let mut open = Vec::new();
-		for (&key, slot) in state.data.lookup.range(groups) {
+		for (&key, slot) in left.clone().iter().flat_map(|run| state.cached_in(run.clone())) {
 			if !slot.visible {
 				continue;
 			}
@@ -378,6 +385,9 @@ impl Writer<'_> {
 			}
 		}
 		let mut runs = RangeSet::new();
+		if left.is_empty() {
+			return (runs, open);
+		}
 		for run in left.iter() {
 			runs.extend(state.drop_groups(run.clone(), hole.clone()).iter().cloned());
 		}

@@ -10719,4 +10719,5 @@ mod accounting;
 mod announce_model;
 mod judging_model;
 mod relay_model;
+mod repeats;
 mod tail_model;

@@ -4316,15 +4316,14 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 		expect(entry.tail.covers(1n, 5n)).toBe(true);
 		// A stream of our subscription parked on another copy stops on OLD without
 		// taking that copy over or aborting it.
-		const other = arrive(5n);
+		const other = hooks.receiveGroup(entry.track, { start: 5n, offset: 0 });
 		const parked = handStream(version);
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), parked.reader);
 		await send(old(5n));
 		expect(parked.stopped()).toMatchObject({ code: StreamCode.Old });
 		await running;
-		expect(other.group.closed.peek()).toBeUndefined();
-		other.group.finish();
-		other.read.done();
+		expect(other.closed.peek()).toBeUndefined();
+		other.finish();
 		expect(two.group.closed.peek()).toBeUndefined();
 		expect(three.group.closed.peek()).toBeUndefined();
 		two.read.done();

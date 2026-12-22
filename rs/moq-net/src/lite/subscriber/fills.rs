@@ -9,7 +9,7 @@ use std::{
 
 use rangemap::{RangeMap, RangeSet};
 
-use super::{Establish, Settle, SubStream, Tail, TrackServe};
+use super::{Establish, Settle, SubStream, Tail, TrackServe, Verdict, tail};
 use crate::{
 	Error, StreamError,
 	coding::Recv,
@@ -1087,26 +1087,30 @@ impl Recovery {
 						}
 						// Only legacy drops leave START's answer standing.
 						Recv::Message(lite::SubscribeResponse::Drop(dropped)) => {
-							if version.has_skip() {
-								given_up(dropped.groups, Refusal::Passing(StreamError::NotFound), None);
-							} else {
-								given_up(dropped.groups, Refusal::Stale, answered);
+							for groups in tail::name(&active.tail, dropped.groups, Verdict::Drop) {
+								if version.has_skip() {
+									given_up(groups, Refusal::Passing(StreamError::NotFound), None);
+								} else {
+									given_up(groups, Refusal::Stale, answered);
+								}
 							}
 						}
 						// Never produced, such as the keys between two sparse group starts: the copy
 						// records the skip, as the subscription itself does, and a fill owing one is
 						// answered rather than asked again.
 						Recv::Message(lite::SubscribeResponse::Skip(skipped)) => {
-							if !skipped.groups.is_empty() {
-								self.serving.skip_received(skipped.groups.clone());
-								given_up(skipped.groups, Refusal::Skipped, None);
+							for groups in tail::name(&active.tail, skipped.groups, Verdict::Skip) {
+								self.serving.skip_received(groups.clone());
+								given_up(groups, Refusal::Skipped, None);
 							}
 						}
 						Recv::Message(lite::SubscribeResponse::Old(old)) => {
-							let named = old.groups.start.max(groups.start)..old.groups.end.min(groups.end);
-							self.serving
-								.give_up(named, track::Hole::stale(old.max_age).capped(active.stale_cap));
-							given_up(old.groups, Refusal::Stale, None);
+							for given in tail::name(&active.tail, old.groups, Verdict::Old) {
+								let named = given.start.max(groups.start)..given.end.min(groups.end);
+								self.serving
+									.give_up(named, track::Hole::stale(old.max_age).capped(active.stale_cap));
+								given_up(given, Refusal::Stale, None);
+							}
 						}
 						// Nothing at or past the track's end will be produced. Lite-05 specified an
 						// inclusive end, which `@moq/net` 0.1.3 to 0.1.9 sent, so its end group may
