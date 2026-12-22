@@ -12,8 +12,13 @@ pub(super) struct SendBuffer {
 	unacked_segments: VecDeque<Segment>,
 	/// Total size of `unacked_segments`
 	unacked_len: usize,
-	/// Acknowledged bytes removed from the first segment's view but still held by its allocation
-	front_trimmed: usize,
+	/// Acknowledged bytes no longer in a segment's view but still held by the allocation of the
+	/// first segment, or of the next write while nothing is queued
+	trimmed: usize,
+	/// The address after the last segment released, where the rest of its buffer would continue
+	///
+	/// Read only while `trimmed` is not zero.
+	trimmed_end: usize,
 	/// The first offset that hasn't been written by the application, i.e. the offset past the end of `unacked`
 	offset: u64,
 	/// The first offset that hasn't been sent
@@ -88,6 +93,9 @@ impl SendBuffer {
 
 	/// Append application data to the end of the stream
 	pub(super) fn write(&mut self, data: Bytes) {
+		if self.trimmed != 0 && self.unacked_segments.is_empty() && address(&data) != self.trimmed_end {
+			self.trimmed = 0;
+		}
 		let offset = self.offset;
 		self.unacked_len += data.len();
 		self.offset += data.len() as u64;
@@ -126,9 +134,21 @@ impl SendBuffer {
 			let front = self.unacked_segments.front_mut().expect("Expected buffered data");
 
 			if front.data.len() <= to_advance {
-				to_advance -= front.data.len();
-				self.unacked_segments.pop_front();
-				self.front_trimmed = 0;
+				let len = front.data.len();
+				to_advance -= len;
+				self.trimmed += len;
+				self.trimmed_end = address(&front.data) + len;
+				let released = self.unacked_segments.pop_front().expect("checked above").data;
+				// Consecutive slices of one buffer, such as a write cut short by flow control, hold
+				// all of it until the last is released. Two buffers can also touch, but nothing
+				// else holds the one released here when it is unique.
+				let continues = self
+					.unacked_segments
+					.front()
+					.is_none_or(|next| address(&next.data) == self.trimmed_end);
+				if !continues || released.is_unique() {
+					self.trimmed = 0;
+				}
 
 				if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
 					self.unacked_segments.shrink_to_fit();
@@ -136,7 +156,7 @@ impl SendBuffer {
 			} else {
 				front.data.advance(to_advance);
 				front.offset += to_advance as u64;
-				self.front_trimmed += to_advance;
+				self.trimmed += to_advance;
 				to_advance = 0;
 			}
 		}
@@ -224,7 +244,7 @@ impl SendBuffer {
 			return;
 		}
 		let base_offset = self.offset - self.unacked_len as u64;
-		let mut keep = end.saturating_sub(base_offset) as usize;
+		let keep = end.saturating_sub(base_offset) as usize;
 		if keep == 0 {
 			// Every byte before `end` was acknowledged, so nothing is retained
 			*self = Self {
@@ -234,17 +254,17 @@ impl SendBuffer {
 			};
 			return;
 		}
-		let mut segments = 0;
-		for segment in self.unacked_segments.iter_mut() {
-			segments += 1;
-			if segment.data.len() >= keep {
-				segment.data.truncate(keep);
-				break;
-			}
-			keep -= segment.data.len();
+		// A view of what is kept would hold every buffer it was written from
+		let mut data = Vec::with_capacity(keep);
+		for part in self.get(base_offset..end) {
+			data.extend_from_slice(part);
 		}
-		self.unacked_segments.truncate(segments);
-		self.unacked_len = (end - base_offset) as usize;
+		self.unacked_segments = VecDeque::from([Segment {
+			offset: base_offset,
+			data: data.into(),
+		}]);
+		self.trimmed = 0;
+		self.unacked_len = keep;
 		self.offset = end;
 		self.unsent = self.unsent.min(end);
 		self.acks.remove(end..u64::MAX);
@@ -298,10 +318,28 @@ impl SendBuffer {
 		self.unsent != self.offset || !self.retransmits.is_empty()
 	}
 
-	/// Bytes still retained from application writes, including acknowledged data
+	/// The memory held until the peer acknowledges more, which the send window covers
+	///
+	/// Application writes count until their buffer is released, acknowledged bytes included, and
+	/// so do the segment queue and the acknowledged and lost ranges. Zero once all is acknowledged.
+	/// A slice of a buffer counts as its own length and the slices written right before it.
 	pub(super) fn buffered(&self) -> u64 {
-		(self.unacked_len + self.front_trimmed) as u64
+		if self.unacked_len == 0 {
+			return 0;
+		}
+		let segments = self.unacked_segments.capacity() * size_of::<Segment>();
+		((self.unacked_len + self.trimmed).max(segments) + self.acks.heap() + self.retransmits.heap()) as u64
 	}
+
+	/// Whether a transmission may change [`Self::buffered`], as only a retransmission does
+	pub(super) fn has_retransmits(&self) -> bool {
+		!self.retransmits.is_empty()
+	}
+}
+
+/// Where `data` starts in memory
+fn address(data: &Bytes) -> usize {
+	data.as_ptr().addr()
 }
 
 #[cfg(test)]

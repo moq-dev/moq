@@ -727,7 +727,7 @@ impl StreamsState {
 			Some(code) => stream.reset(code, 0, self.peer_reset_stream_at && !self.ordered),
 			None => stream.abandon_reliable(),
 		};
-		self.buffered_data -= buffered - stream.pending.buffered();
+		self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
 		if reset.is_some() {
 			// The reset dropped what the peer had yet to acknowledge, which a quiesce waits for.
 			self.waits.wake_ended();
@@ -1130,6 +1130,7 @@ impl StreamsState {
 	) -> u64 {
 		let max_buf_size = payload.end;
 		let mut datagrams = 0;
+		let mut retransmitted = false;
 		while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
 			// Pop the next frame to send. A stream leaves the schedule once it has nothing
 			// left to send, so a reset one stays only for data below its Reliable Size.
@@ -1162,7 +1163,12 @@ impl StreamsState {
 			// Now that we know the `StreamId`, we can better account for how many bytes
 			// are required to encode it.
 			let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
+			let buffered = stream.pending.has_retransmits().then(|| stream.pending.buffered());
 			let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+			if let Some(buffered) = buffered {
+				self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
+				retransmitted = true;
+			}
 			let fin = offsets.end == stream.pending.offset()
 				&& match &mut stream.state {
 					SendState::DataSent { fin_pending, .. } => {
@@ -1190,6 +1196,10 @@ impl StreamsState {
 		}
 
 		self.pending.restore();
+		if retransmitted {
+			// The ranges sent again no longer count toward the send window
+			self.distribute();
+		}
 		datagrams
 	}
 
@@ -1271,7 +1281,8 @@ impl StreamsState {
 			observations.ack(&frame);
 		}
 		let finished = stream.ack(frame);
-		self.buffered_data -= buffered - stream.pending.buffered();
+		// An acknowledged range that splits the data can hold more than it releases
+		self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
 		if was_pending && !stream.is_pending() {
 			// A duplicate delivered the last of the data queued for retransmission
 			self.pending.remove(&mut stream.slot);
@@ -1322,7 +1333,9 @@ impl StreamsState {
 		{
 			*fin_pending = true;
 		}
+		let buffered = stream.pending.buffered();
 		stream.pending.retransmit(frame.offsets);
+		self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
 		let pending = stream.is_pending();
 		if !was_pending && pending {
 			self.pending.push(frame.id, &mut stream.slot, stream.priority);
@@ -1386,7 +1399,8 @@ impl StreamsState {
 		self.distribute();
 	}
 
-	/// Packetizing queued bytes changes neither the local send window nor writer reservations.
+	/// Packetizing newly queued bytes changes neither the local send window nor writer
+	/// reservations, and retransmitting can only free some of it.
 	/// Settle grants and sample fullness once for all paths before building packets.
 	#[inline]
 	pub(crate) fn prepare_transmit(&mut self, now: Instant, closed: bool) -> bool {
@@ -1591,7 +1605,7 @@ impl StreamsState {
 	}
 
 	/// What the send window has room for, which is all the headroom applies to.
-	fn window_room(&self) -> u64 {
+	pub(super) fn window_room(&self) -> u64 {
 		// `send_window` can be set after construction to something *less* than `buffered_data`
 		self.send_window.saturating_sub(self.buffered_data)
 	}
@@ -2405,7 +2419,7 @@ mod tests {
 			stream.closed = false;
 			assert!(stream.state.admission.is_empty());
 			assert_eq!(stream.state.write_limit(), 0);
-			assert_eq!(stream.state.send[&holder].as_ref().unwrap().pending.buffered(), 1);
+			assert!(!stream.state.send[&holder].as_ref().unwrap().pending.is_fully_acked());
 		}
 	}
 
@@ -2697,6 +2711,55 @@ mod tests {
 		.write(&mut &[7; 24][..])
 		.unwrap();
 		assert_eq!(server.write_limit(), 0);
+	}
+
+	/// Stream credit that splits a write leaves the whole buffer in the window until the last of
+	/// it is acknowledged, whether the rest is written before the start is or after
+	#[test]
+	fn send_window_retains_a_split_write() {
+		for drained in [false, true] {
+			let mut server = make(Side::Server);
+			server.send_window = 1000;
+			server.set_params(&TransportParameters {
+				initial_max_streams_uni: 1u32.into(),
+				initial_max_data: 5000u32.into(),
+				initial_max_stream_data_uni: 900u32.into(),
+				..TransportParameters::default()
+			});
+			let mut pending = Retransmits::default();
+			let id = Streams::new(&mut server, &mut pending, false)
+				.open(Dir::Uni, Default::default())
+				.unwrap();
+			let mut data = Bytes::from(vec![7; 1000]);
+			let mut buf = Vec::new();
+			let mut write = |server: &mut StreamsState| {
+				let written = send::Stream::new(id, server, &mut pending, false)
+					.write(&mut data)
+					.unwrap();
+				self::written(server, &mut buf, 0..1200, true);
+				written
+			};
+			let ack = |server: &mut StreamsState, offsets: Range<u64>| {
+				server.received_ack_of(frame::StreamMeta {
+					id,
+					offsets,
+					fin: false,
+				});
+				server.end_ack_batch();
+			};
+			assert_eq!(write(&mut server), 900);
+			if drained {
+				ack(&mut server, 0..900);
+			}
+			server.received_max_stream_data(id, 5000).unwrap();
+			assert_eq!(write(&mut server), 100);
+			if !drained {
+				ack(&mut server, 0..900);
+			}
+			assert_eq!(server.write_limit(), 0);
+			ack(&mut server, 900..1000);
+			assert_eq!(server.write_limit(), 1000);
+		}
 	}
 
 	/// A bandwidth probe's duplicate can deliver a lost range before its retransmission is sent,
@@ -4664,7 +4727,8 @@ mod tests {
 		// Nobody was refused an open, so the stream credit freed below wakes nobody
 		let open = Counter::new();
 		server.waits.register_open(Dir::Uni, &open);
-		assert_eq!(server.buffered_data, 4);
+		let send = server.send[&id].as_ref().unwrap();
+		assert_eq!(server.buffered_data, send.pending.buffered());
 
 		// Only the lost prefix is retransmitted, without the FIN of a stream that was never finished
 		server.retransmit(sent[0].clone());

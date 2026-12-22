@@ -1547,6 +1547,34 @@ async fn blocked_transport_write_resets_once_the_group_is_evicted() {
 	assert_eq!(log.resets(), vec![crate::StreamError::Evicted.to_code()]);
 }
 
+/// A stream parked with frames it already read resets once the cache evicts their group, even a
+/// finished one with nothing left to read: they leave with it.
+#[kio::test]
+async fn blocked_final_write_resets_once_the_group_is_evicted() {
+	for version in [Version::Lite06, Version::Lite07] {
+		// Room for the group header alone
+		let budget = kio::Producer::new(1);
+		let mut track = track_producer("test");
+		let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600)));
+		let session = SinkSession::stepped_uni(budget.consume());
+		let resets = session.log.clone();
+		let (mut run, mut writer, _) = lite_run(version, session, subscriber);
+		write_group(&mut track, 0, 0);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(run.machines(), 1, "{version}: parked on its frame");
+		assert!(resets.resets().is_empty(), "{version}");
+
+		track.evict(0);
+		settle_run(&mut run, &mut writer).await;
+		assert_eq!(run.machines(), 0, "{version}: it left with its group");
+		assert_eq!(
+			resets.resets(),
+			[version.encode_stream_code(&StreamError::Evicted)],
+			"{version}"
+		);
+	}
+}
+
 /// A group that completes cleanly must not reset at all. The completion path
 /// releases the stream via `poll_close`; leaving the writer to drop after
 /// `finish()` would fire the Drop fallback and tack a spurious Cancel reset

@@ -15,6 +15,17 @@ impl RangeSet {
 		self.pred(x).is_some_and(|r| r.end > x)
 	}
 
+	/// At least the bytes the set holds on the heap, and within a node of it when small
+	///
+	/// A node holds 11 runs in 192 bytes, plus 96 for its children, and every node but the root
+	/// stays at least 5 runs full.
+	pub(crate) fn heap(&self) -> usize {
+		match self {
+			Self::Empty | Self::One(_) => 0,
+			Self::Tree(tree) => 192 + 48 * tree.len(),
+		}
+	}
+
 	/// Last run starting at or before x.
 	fn pred(&self, x: u64) -> Option<Range<u64>> {
 		match self {

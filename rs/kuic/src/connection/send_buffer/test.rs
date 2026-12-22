@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::allocation::ALLOCATIONS;
+use crate::tests::allocation::{ALLOCATIONS, HEAP};
 
 #[test]
 fn fragment_with_length() {
@@ -239,7 +239,7 @@ fn truncate_keeps_prefix() {
 	buf.truncate(9);
 	assert_eq!(aggregate_unacked(&buf), b"llo, wo");
 	assert_eq!(buf.offset(), 9);
-	assert_eq!(get(&buf, 4..9), [&b"o, "[..], &b"wo"[..]]);
+	assert_eq!(get(&buf, 4..9), [&b"o, wo"[..]]);
 	// The lost range is retransmitted only up to the truncation
 	assert_eq!(buf.poll_transmit(16), (2..9, true));
 	assert!(!buf.has_unsent_data());
@@ -305,4 +305,189 @@ fn partial_retransmits_reuse_the_tree() {
 	assert_eq!(buf.poll_transmit(16).0, 0..16);
 	assert_eq!(buf.poll_transmit(16).0, 16..31);
 	assert_eq!(ALLOCATIONS.get() - before, 0);
+}
+
+/// A write cut short continues in the next one, and both hold the whole buffer
+#[test]
+fn split_write_counts_until_its_last_slice_is_released() {
+	let mut buf = SendBuffer::new();
+	let mut data = Bytes::from(vec![7; 1000]);
+	buf.write(data.split_to(600));
+	buf.write(data.split_to(300));
+	buf.write(data);
+	assert_eq!(buf.buffered(), 1000);
+	buf.ack(0..600);
+	assert_eq!(buf.buffered(), 1000);
+	buf.ack(600..950);
+	assert_eq!(buf.buffered(), 1000);
+	buf.ack(950..1000);
+	assert_eq!(buf.buffered(), 0);
+}
+
+/// The rest of a buffer can be written only once everything before it was acknowledged
+#[test]
+fn split_write_counts_across_a_drained_buffer() {
+	let mut buf = SendBuffer::new();
+	let mut data = Bytes::from(vec![7; 1000]);
+	buf.write(data.split_to(600));
+	buf.ack(0..600);
+	assert_eq!(buf.buffered(), 0, "nothing is held while the writer keeps the rest");
+	buf.write(data);
+	assert_eq!(buf.buffered(), 1000);
+	buf.ack(600..1000);
+	assert_eq!(buf.buffered(), 0);
+
+	// Another buffer is no continuation
+	buf.write(Bytes::from(vec![7; 1000]));
+	assert_eq!(buf.buffered(), 1000);
+}
+
+#[test]
+fn separate_writes_are_released_one_by_one() {
+	let mut buf = SendBuffer::new();
+	let whole = Bytes::from(vec![7; 1000]);
+	buf.write(whole.slice(..500));
+	buf.write(whole.slice(600..));
+	buf.ack(0..500);
+	assert_eq!(buf.buffered(), 400);
+}
+
+/// A buffer nothing else holds is released whole, whatever the allocator puts after it
+#[test]
+fn a_unique_write_carries_nothing() {
+	let mut buf = SendBuffer::new();
+	buf.write(Bytes::from(vec![7; 1000]));
+	buf.ack(0..1000);
+	assert_eq!(buf.trimmed, 0);
+}
+
+/// The queue counts once it outweighs the data
+#[test]
+fn small_writes_count_their_queue() {
+	let mut buf = SendBuffer::new();
+	for _ in 0..1024 {
+		buf.write(Bytes::from_static(b"x"));
+	}
+	assert_eq!(buf.buffered() as usize, 1024 * size_of::<Segment>());
+	buf.ack(0..1024);
+	assert_eq!(buf.buffered(), 0);
+}
+
+/// A truncation keeps only the bytes it still owes, in memory of their own
+#[test]
+fn truncate_releases_the_buffers_it_cuts() {
+	let start = HEAP.get();
+	let mut buf = SendBuffer::new();
+	buf.write(vec![7; 100_000].into());
+	for _ in 0..1024 {
+		buf.write(Bytes::from_static(b"x"));
+	}
+	buf.ack(0..10);
+	buf.truncate(50);
+	assert_eq!(aggregate_unacked(&buf), [7; 40]);
+	assert_eq!(buf.buffered(), 40);
+	assert!(HEAP.get() - start <= 80);
+	buf.ack(10..50);
+	assert_eq!(buf.buffered(), 0);
+	assert_eq!(HEAP.get(), start);
+}
+
+#[test]
+fn split_ranges_count_until_they_merge() {
+	let mut buf = SendBuffer::new();
+	buf.write(vec![7; 1000].into());
+	while buf.poll_transmit(100).0.end < 1000 {}
+	for at in (1..500).step_by(2) {
+		buf.ack(at..at + 1);
+	}
+	assert!(buf.buffered() > 1000 + 250 * 16);
+	buf.ack(0..500);
+	assert_eq!(buf.buffered(), 1000);
+	for at in (501..1000).step_by(2) {
+		buf.retransmit(at..at + 1);
+	}
+	assert!(buf.buffered() > 1000 + 250 * 16);
+	while buf.has_retransmits() {
+		buf.poll_transmit(100);
+	}
+	assert_eq!(buf.buffered(), 1000);
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+	/// Allocate a buffer of this size, dropping what is left of the last
+	Allocate(usize),
+	/// Write this much of the last buffer
+	Write(usize),
+	Transmit,
+	Ack(u64, u64),
+	Lose(u64, u64),
+}
+
+fn op() -> impl proptest::strategy::Strategy<Value = Op> {
+	use proptest::prelude::*;
+	let range = || (0..64u64, 1..64u64);
+	prop_oneof![
+		1 => (64..4096usize).prop_map(Op::Allocate),
+		4 => prop_oneof![1..4usize, 1..4096usize].prop_map(Op::Write),
+		4 => Just(Op::Transmit),
+		4 => range().prop_map(|(at, len)| Op::Ack(at, len)),
+		1 => range().prop_map(|(at, len)| Op::Lose(at, len)),
+	]
+}
+
+proptest::proptest! {
+	/// Checked against the allocator: a buffer holds up to its count in data, up to its count
+	/// again in the queue behind it, and `Bytes`' own header per write, at most half of these
+	#[test]
+	fn the_count_covers_the_heap(ops in proptest::collection::vec(op(), 1..400), end in 0..100u64) {
+		let start = HEAP.get();
+		let mut buf = SendBuffer::new();
+		let mut data = Bytes::new();
+		// The writer's own hold on a buffer it has not written whole
+		let mut held = 0;
+		for op in &ops {
+			match *op {
+				Op::Allocate(size) => {
+					// The rest of a buffer is always written, as a writer that stops resets
+					if !data.is_empty() {
+						buf.write(std::mem::take(&mut data));
+					}
+					data = vec![7; size].into();
+					held = size + 64;
+				}
+				Op::Write(len) if !data.is_empty() => {
+					let part = data.split_to(len.min(data.len()));
+					buf.write(part);
+					if data.is_empty() {
+						data = Bytes::new();
+						held = 0;
+					}
+				}
+				Op::Write(_) => {}
+				Op::Transmit => {
+					buf.poll_transmit(100);
+				}
+				Op::Ack(at, len) => {
+					let at = buf.acked() + at;
+					buf.ack(at.min(buf.sent())..(at + len).min(buf.sent()));
+				}
+				Op::Lose(at, len) => {
+					let at = buf.acked() + at;
+					buf.retransmit(at.min(buf.sent())..(at + len).min(buf.sent()));
+				}
+			}
+			let heap = (HEAP.get() - start) as usize;
+			proptest::prop_assert!(2 * heap <= 5 * buf.buffered() as usize + 2 * held, "{heap} held, {} counted", buf.buffered());
+		}
+		if !data.is_empty() {
+			buf.write(data);
+		}
+		buf.truncate(buf.acked() + end);
+		let heap = (HEAP.get() - start) as usize;
+		proptest::prop_assert!(2 * heap <= 5 * buf.buffered() as usize, "{heap} held, {} counted", buf.buffered());
+		buf.ack(0..buf.offset());
+		proptest::prop_assert_eq!(buf.buffered(), 0);
+		proptest::prop_assert_eq!(HEAP.get(), start);
+	}
 }

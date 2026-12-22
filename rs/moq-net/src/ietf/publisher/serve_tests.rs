@@ -5917,6 +5917,59 @@ async fn a_fetch_parked_on_its_header_resets_once_its_group_goes_stale() {
 	}
 }
 
+/// A FETCH parked with objects it already read resets once the cache evicts their group.
+#[kio::test]
+async fn a_parked_fetch_resets_once_its_group_is_evicted() {
+	for version in FETCH_DRAFTS {
+		// Room for the FETCH_HEADER and only part of the object.
+		let session = ScriptedSession::per_stream(vec![Vec::new()]).with_uni_send_window(100);
+		let h = serve_session(version, track::Info::timed(), session);
+		let mut group = h.track.create_empty(group::Info { start: 0 }).unwrap();
+		group.write_frame(Frame::new(group.key_time(), vec![7; 1000])).unwrap();
+		group.finish().unwrap();
+		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
+			.await
+			.unwrap();
+		let mut fetching = std::pin::pin!(h.publisher.clone().run_fetch_stream(
+			stream,
+			ietf::Fetch {
+				authorization_token: None,
+				request_id: FETCH_ID,
+				subscriber_priority: 128,
+				group_order: GroupOrder::Ascending,
+				fetch_type: fetch_range(
+					version,
+					"video",
+					Location { group: 0, object: 0 },
+					Location { group: 0, object: 0 },
+				),
+				range_filters: false,
+				fill_timeout: true,
+				properties_wanted: false,
+			},
+		));
+		let sent = |h: &Serve, reset: bool| {
+			data_streams(&h.log)
+				.into_values()
+				.flatten()
+				.filter(|sent| match sent {
+					Sent::Reset(_) => reset,
+					Sent::Write(_) => !reset,
+					_ => false,
+				})
+				.count()
+		};
+		serve_until(fetching.as_mut(), "the object started", || sent(&h, false) > 1).await;
+		assert_eq!(sent(&h, true), 0, "{version}");
+
+		h.track.evict(0);
+		let _ = kio::clock::timeout(Duration::from_secs(1), fetching.as_mut())
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the fetch outlived its group"));
+		assert_eq!(sent(&h, true), 1, "{version}: the fetch stream reset");
+	}
+}
+
 /// The Track Properties block a publisher upstream of a relay sent on `version`: an even
 /// property the draft defines but moq-net does not implement (OBJECT_DELIVERY_TIMEOUT),
 /// and an odd one from the application range.

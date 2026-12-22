@@ -1151,3 +1151,43 @@ async fn blocked_final_transport_chunk_expires_with_the_group() {
 
 	assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
 }
+
+/// The final payload leaves with its group once the cache evicts it.
+#[kio::test]
+async fn blocked_final_transport_chunk_leaves_with_its_evicted_group() {
+	// Room for the subgroup header alone
+	let budget = kio::Producer::new(1);
+	let track = track::Producer::new(
+		std::sync::Arc::new(crate::broadcast::Info::default()),
+		"test",
+		crate::track::Info::timed(),
+	);
+	let mut subscriber = track.subscribe(None);
+	let mut group = track.append_next().unwrap();
+	group
+		.write_frame(Frame::new(crate::Timestamp::ZERO, b"whole".as_slice()))
+		.unwrap();
+	group.finish().unwrap();
+	let mut serve = GroupServe::new(
+		crate::driver::Transport::new(SinkSession::stepped_uni(budget.consume())),
+		ietf::GroupHeader {
+			track_alias: 0,
+			group_id: 0,
+			sub_group_id: 0,
+			publisher_priority: 0,
+			flags: Default::default(),
+		},
+		Rank::solo(kio::Producer::new(0).consume()),
+		subscriber.recv_group().await.unwrap().expect("a group"),
+		Version::Draft18,
+		GroupSlice::default(),
+	);
+	let mut serving = std::pin::pin!(kio::wait(|waiter| serve.poll_serve(waiter)));
+	assert!(futures::poll!(serving.as_mut()).is_pending());
+
+	track.evict(0);
+	assert!(matches!(
+		futures::poll!(serving.as_mut()),
+		Poll::Ready(Err(Error::Stream(StreamError::Evicted)))
+	));
+}

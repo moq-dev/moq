@@ -524,7 +524,10 @@ proptest::proptest! {
 			let state = &mut s.conn.state;
 			state.settle_grants(now, false);
 			let room = state.write_limit();
-			proptest::prop_assert!(state.admission.granted() <= room);
+			// Nothing is acknowledged, so the window holds more than the data only in the queue
+			// behind small writes, which no grant foresees
+			let queue = state.buffered_data - state.data_sent;
+			proptest::prop_assert!(state.admission.granted() <= room + queue);
 			let idle = state.admission.is_empty() && state.admission.granted() == 0;
 			proptest::prop_assert_eq!(state.admission.is_idle(), idle);
 			let rank = |id| state.send[&id].as_ref().map(|stream| (stream.rank(&state.pending), stream.blocked));
@@ -545,11 +548,11 @@ proptest::proptest! {
 					}
 				}
 			}
-			let free = room - state.admission.granted();
+			let free = room.saturating_sub(state.admission.granted());
 			if let Some((top, _)) = state.admission.top().filter(|_| free > 0) {
 				let base = state.headroom_base();
 				let headroom = top.headroom(base, |p, cap| state.pending.levels_above(p, cap));
-				let window = state.send_window - state.buffered_data - state.admission.granted();
+				let window = state.window_room().saturating_sub(state.admission.granted());
 				proptest::prop_assert!(window <= headroom, "credit stranded behind {top:?}");
 			}
 		}
@@ -602,12 +605,12 @@ fn equal_groups_take_turns_even_on_partial_grants() {
 		assert_eq!(conn.poll(high, &wh, WINDOW), 0);
 		assert_eq!(conn.poll(peer, &wp, WINDOW), 0);
 		for _ in 0..8 {
-			conn.free(16);
-			conn.free(16);
+			conn.free(1600);
+			conn.free(1600);
 			assert_eq!(wl.wakes(), 0);
 			let share = match limit {
-				Limit::SendWindow => 15,
-				Limit::MaxData => 16,
+				Limit::SendWindow => 1500,
+				Limit::MaxData => 1600,
 			};
 			assert_eq!(conn.fill(high, &wh), share, "{limit:?}");
 			assert_eq!(conn.fill(peer, &wp), share, "{limit:?}");
