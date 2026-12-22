@@ -2,7 +2,7 @@
 
 ## Goal
 
-Benchmark and replace `kio::log` (`rs/kio/src/log.rs`, 3,060 lines of `unsafe` + `crossbeam-epoch` + Verus proof) inside `moq-net::model::group` with a faster, completely safe frame store (inline frame-0 for zero-allocation single-frame groups plus safe multi-frame storage), cutting group-open allocations and CPU without regressing 16-worker fanout contention, and deprecating `kio::log` for deletion in `0.23`.
+Replace `kio::log` (`rs/kio/src/log.rs`, 3,060 lines of `unsafe` + `crossbeam-epoch` + Verus proof) inside `moq-net::model::group` with a faster, completely safe frame store (an inline frame 0 for single-frame groups plus fixed segments behind one `RwLock`), cutting group-open allocations and CPU without regressing 16-worker fanout contention, and deprecating `kio::log` for deletion in `0.23`.
 
 Non-goals: changing wire protocols or `moq-net` public APIs; deleting the public `kio::log` module while `version.json` `phase = "additive"` (handled in [0.23](/quest/0.23/delete-kio-log.md)).
 
