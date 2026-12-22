@@ -2405,7 +2405,8 @@ impl Reader {
 	/// after the read passed it, which only a new upstream subscription can bring. A run the reader's own budget judged
 	/// stale stays untold, so a group landing in it late is still a gap. An arrival-order
 	/// reader's record is a publisher's wire record, which only what its wire was told may
-	/// enter.
+	/// enter. What an arrival-order reader's own budget fold passed untold goes back to the
+	/// copies, which owe it to a range that asks for it later.
 	pub(super) fn pass_drop(
 		&mut self,
 		record: &mut Record,
@@ -2413,7 +2414,11 @@ impl Reader {
 		run: std::ops::Range<u64>,
 		hole: &track::Hole,
 	) {
+		let folded = Self::folded(record, &run);
 		self.remove_drop(run.clone());
+		if !key_order && !folded.is_empty() {
+			self.untell(folded, Some(hole));
+		}
 		if !key_order || !matches!(hole, track::Hole::Old { max_age: None, .. }) {
 			return;
 		}
