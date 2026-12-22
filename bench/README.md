@@ -1291,6 +1291,13 @@ keeps its trend points, the comparison lists those benchmarks as unpaired, and
 the gate fails the job after the upload. A head that fails alone too fails the
 job without a report.
 
+swole refuses a harness that speaks another protocol, so a base that pins another
+`swole` is paired as a commit holding that base with this commit's `swole`
+(`bench/swole_base.py`), as `just bench <base>` does too. The comparison still
+names the base, while swole's own report and output name that commit. When such a pair fails and the base's benchmarks compile with their own
+`swole` but not with this commit's, the comparison lists them as mismatched, a
+pair skipped for a `swole` version mismatch, instead of unpaired.
+
 Pairing cancels load common to both samples of a pair, but not load that slows
 one side more, which a hosted runner's neighbors can; the 10% bar leaves room
 for that until A/A runs on the hosted runner measure how far it reaches.
