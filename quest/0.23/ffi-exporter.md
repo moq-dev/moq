@@ -95,6 +95,7 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   `Route::instance()` to `Route::identity()`, which also avoids the old C++
   private `uint64_t instance` clash that forced `MoqRoute.instanceId()`.
 - Verify rust2's C backend accepts `Duration` (used by moq-ffi's audio configs).
+- **Handle lifetime rules moq-ffi adds over Rust's.** The exported facade must keep both rather than expose Rust's drop rules directly: a broadcast stays announced while any publishing handle is alive ([ffi-route-ownership](/quest/0.23/ffi-route-ownership.md)), and in Go a call after or racing `Close` returns `ErrClosed` instead of panicking ([go-close-after-use](/quest/0.22.0/go-close-after-use.md)).
 - **One pin**: rust2 becomes a flake input, its `ffi` package the exporter, and `flake.nix`, the release
   workflows, `rs/moq-ffi/build.sh`, and `sh/` read the generators from it.
   Delete `rs/uniffi-bindgen` and the "five places" comments in `flake.nix`.
