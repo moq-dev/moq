@@ -112,7 +112,7 @@ export type EncoderInput = {
 	capture: Getter<Capture | undefined>;
 
 	/**
-	 * The connection's bandwidth allocator. While a subscriber is attached, audio reserves
+	 * Overrides the broadcast's bandwidth allocator. While a subscriber is attached, audio reserves
 	 * its configured bitrate so video's share is honest, and ignores the grant (Opus is a
 	 * fixed rate today).
 	 */
@@ -651,7 +651,8 @@ export class Encoder {
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled) && !effect.get(this.muted);
 			const track = effect.get(rendition.track);
-			const allocator = effect.get(this.in.bandwidth);
+			const allocator =
+				effect.get(this.in.bandwidth) ?? (broadcast.out.bandwidth && effect.get(broadcast.out.bandwidth));
 			if (!enabled || !track || !allocator || effect.get(this.#out.error)) return;
 
 			const demanded = track.demand().wanted;

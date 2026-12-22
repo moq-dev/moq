@@ -261,3 +261,154 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	assert!(narrow * 2 < open, "the encoder never lowered: {timeline}");
 	assert!(widened > narrow * 2, "the encoder never recovered: {timeline}");
 }
+
+#[test]
+fn only_adapting_imports_accept_feedback_and_only_below_the_resolved_prefix() {
+	for source in ["capture", "ts"] {
+		let cli = crate::Invocation::try_parse_from([
+			"moq",
+			"--listen",
+			"127.0.0.1:0",
+			"--broadcast",
+			"room/live",
+			"import",
+			"--echo-path",
+			"viewers",
+			source,
+		])
+		.unwrap();
+		let directions = crate::Directions::of(&cli.moq, &cli.stages).unwrap();
+		assert!(directions.publish);
+		if source == "capture" {
+			assert_eq!(
+				directions.consume,
+				moq_net::Prefixes::from(moq_net::Prefix::try_from("room/viewers").unwrap())
+			);
+		} else {
+			assert!(directions.consume.is_empty());
+		}
+	}
+}
+
+/// The relay can deny the optional return path without losing the contribution.
+#[tokio::test]
+async fn capture_echo_with_a_publish_only_grant() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let mut config = moq_relay::test_config();
+	config.auth.public.clear();
+	config.auth.public_publish = vec![moq_auth::Prefix::all()];
+	let fixture = moq_relay::TestRelay::start(config).await.unwrap();
+	let origin = fixture.relay.cluster().origin.consume();
+	let ready = fixture.relay.ready();
+	let shutdown = fixture.relay.shutdown_trigger().clone();
+	let relay = tokio::spawn(Box::pin(fixture.relay.run()));
+	ready.wait().await.unwrap();
+	let directory = tempfile::tempdir().unwrap();
+	let video = directory.path().join("grain.y4m");
+	grain(&video);
+	let mut command = super::moq();
+	command
+		.env_remove("KIO_DENY_HOST_TIMERS")
+		.env_remove("KIO_DENY_HOST_WALL");
+	for (name, _) in std::env::vars_os() {
+		if name.to_string_lossy().starts_with("MOQ_") {
+			command.env_remove(name);
+		}
+	}
+	let mut child = command
+		.args([
+			"--connect",
+			fixture.url.as_str(),
+			"--connect-tls-fingerprint",
+			&fixture.fingerprint,
+			"--broadcast",
+			"room/live",
+			"import",
+			"--echo-path",
+			"viewers",
+			"capture",
+			"--software",
+			"--audio",
+			"off",
+			"--loop",
+			"--video-file",
+		])
+		.arg(&video)
+		.kill_on_drop(true)
+		.spawn()
+		.unwrap();
+	let media = async {
+		let broadcast = origin
+			.follow("room/live", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		let catalog = catalogs.next().await.unwrap().unwrap().value;
+		assert_eq!(catalog.echo.unwrap().path.as_str(), "viewers");
+		let name = catalog.video.renditions.keys().next().unwrap();
+		let mut track = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+		let mut group = track.recv_group().await.unwrap().unwrap();
+		assert!(group.read_frame().await.unwrap().is_some());
+	};
+	tokio::select! {
+		result = child.wait() => panic!("capture exited: {result:?}"),
+		result = kio::clock::timeout(TIMEOUT, media) => result.expect("no captured media granted"),
+	}
+	child.kill().await.unwrap();
+	shutdown.start();
+	relay.await.unwrap().unwrap();
+}
+
+/// A cap is passive. The real uplink still probes for a stopped upper rendition.
+#[tokio::test]
+async fn capped_simulcast_sheds_the_upper_rung() {
+	use moq_mux::rate::{Grant, Policy, Target};
+	use moq_net::bandwidth::{Allocator, Producer, Rate};
+
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let fixture = moq_relay::test_relay().await.unwrap();
+	let ready = fixture.relay.ready();
+	let shutdown = fixture.relay.shutdown_trigger().clone();
+	let relay = tokio::spawn(Box::pin(fixture.relay.run()));
+	ready.wait().await.unwrap();
+	let publisher = moq_tokio::origin::spawn();
+	let route = publisher.route("room", Default::default()).unwrap();
+	let track = route
+		.broadcast()
+		.create_track("hd", moq_net::track::Info::default())
+		.unwrap();
+	let _reader = track.consume();
+	let mut config = moq_tokio::connect::Config::default();
+	config.tls.insecure = Some(true);
+	let connection = config
+		.init(Default::default())
+		.unwrap()
+		.with_publisher(publisher.consume())
+		.connect(fixture.url)
+		.await
+		.unwrap();
+	let cap = Producer::new();
+	cap.set(Some(Rate::from_bps(300_000))).unwrap();
+	let allocator = connection.allocator().capped(&Allocator::new(cap.consume()));
+	let max = Rate::from_bps(1_500_000);
+	let reservation = allocator.reserve(&track.demand(), max);
+	let mut consumer = reservation.consume();
+	kio::clock::timeout(TIMEOUT, async {
+		while !consumer.probed() {
+			consumer.changed().await.unwrap();
+		}
+	})
+	.await
+	.expect("the composed grant lost uplink probing");
+	let mut policy = Policy::new(max);
+	policy.lower = Some(Rate::from_bps(500_000));
+	let mut grant = Grant::new(reservation.consume(), policy);
+	assert_eq!(grant.next().await.unwrap(), Target::Disabled);
+	shutdown.start();
+	relay.await.unwrap().unwrap();
+}

@@ -762,15 +762,16 @@ with the connection's RTT, estimated send rate, and loss. The stdin imports, cap
 HLS, RTMP, SRT, RTSP, and RTC gateways publish reports. Capture includes
 the encoder target bitrate and skipped audio or video frames.
 
-`import --echo-path <path>` solicits feedback from the same imports: it sets
-the catalog's `echo` path, resolved against the broadcast like a relative URL,
-so `viewers` from `room/event` is `room/viewers`. A path above the connection
-root is refused, since readers would refuse the catalog, and so is one no
-viewer could publish beneath: a segment holding `*`, or past 32 segments.
+`import --echo-path <path>` asks for feedback under a relative path.
+From `room/event`, `viewers` resolves to `room/viewers`. Grant viewers publish
+access there. Capture also needs subscribe access there to adapt its encoders
+to a sole reporting player's receive rate. A second reporter, stale rate or
+departure releases the cap. Other imports only solicit feedback.
 `export --echo <name>` answers: under the catalog's `echo` path it publishes
 `<name>.echo`, reporting what each rendition the export reads has received and
 its newest arrival, until the export ends. It covers the stdout container
-exports and `export ts --passthrough --rtp`. `play --echo <name>` also reports decoder and playout counters.
+exports and `export ts --passthrough --rtp`. `play --echo <name>` also reports
+the receive rate, decoder and playout counters.
 Both read feedback solicitations from a hang catalog.
 
 Archive imports replay the recorded tracks verbatim, including any publisher

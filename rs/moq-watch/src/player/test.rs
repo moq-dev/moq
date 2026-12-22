@@ -21,17 +21,7 @@ const FRAME_DURATION: Duration = Duration::from_millis(40);
 /// Pictures per group, each opened by a keyframe.
 const GOP: u64 = 10;
 
-/// Decoders that picture each frame at once, whatever it carries.
-#[derive(Clone, Copy)]
-struct Fakes;
-
-impl Decoders for Fakes {
-	type Decoder = Passthrough;
-
-	async fn open(&self, _: &VideoConfig, _: &moq_video::decode::Config) -> anyhow::Result<Passthrough> {
-		Ok(Passthrough::default())
-	}
-}
+use super::fakes::Fakes;
 
 /// A broadcast at `room`, announced, with its catalog.
 fn publish(origin: &moq_net::origin::Producer) -> (moq_net::origin::Route, catalog::Producer) {

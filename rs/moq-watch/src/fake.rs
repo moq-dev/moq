@@ -12,27 +12,7 @@ use moq_audio::playout::{Sink, Stream};
 
 use crate::output::{Event, Output};
 
-/// A codec that pictures each frame at once as a grey square, whatever it carries.
-#[derive(Default)]
-pub(crate) struct Passthrough(Option<moq_video::Frame>);
-
-impl crate::video::Decoder for Passthrough {
-	async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
-		self.0 = Some(moq_video::Frame::new(
-			frame.timestamp,
-			moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
-		));
-		Ok(())
-	}
-
-	async fn flush(&mut self) -> anyhow::Result<()> {
-		Ok(())
-	}
-
-	fn receive(&mut self) -> anyhow::Result<Option<moq_video::Frame>> {
-		Ok(self.0.take())
-	}
-}
+pub(crate) use crate::player::fakes::Passthrough;
 
 /// One write, as the speaker plays it.
 #[derive(Clone, Copy, Debug)]

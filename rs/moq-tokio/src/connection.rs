@@ -1242,6 +1242,11 @@ impl Connecting {
 		self.connection.recv_bandwidth()
 	}
 
+	/// A passive handle that mints receive-estimate consumers without keeping one alive.
+	pub fn recv_bandwidth_weak(&self) -> moq_net::bandwidth::Weak {
+		self.connection.recv_bandwidth_weak()
+	}
+
 	/// See [`Connection::viewers`].
 	pub fn viewers(&self) -> moq_net::bandwidth::Viewers {
 		self.connection.viewers()
@@ -1958,6 +1963,11 @@ impl Connection {
 	/// [`send_bandwidth`](Self::send_bandwidth); `None` while disconnected or unavailable.
 	pub fn recv_bandwidth(&self) -> BandwidthConsumer {
 		self.recv_bandwidth.consume()
+	}
+
+	/// A passive handle that mints receive-estimate consumers without keeping one alive.
+	pub fn recv_bandwidth_weak(&self) -> moq_net::bandwidth::Weak {
+		self.recv_bandwidth.clone()
 	}
 
 	/// Divides [`recv_bandwidth`](Self::recv_bandwidth) among the broadcasts watched over

@@ -852,7 +852,8 @@ pub struct Import {
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
+	/// `room/event` is `room/viewers`). Capture also subscribes under this prefix and adapts
+	/// to one reporting player's receive rate. Grant the publisher subscribe access there.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
