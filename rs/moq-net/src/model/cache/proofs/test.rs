@@ -77,7 +77,11 @@ fn many_small_tails_never_end_another_sessions() {
 	let hostile = Edges::new(None);
 	let copies: Vec<_> = (0..SMALL).map(|_| Copy::new(&pool, &hostile, 20)).collect();
 	assert!(!honest.ended());
-	assert_eq!(copies.iter().filter(|copy| copy.ended()).count(), 50, "only the overrun ends");
+	assert_eq!(
+		copies.iter().filter(|copy| copy.ended()).count(),
+		50,
+		"only the overrun ends"
+	);
 }
 
 /// A few gaps are part of what a live copy costs: they end nothing, even with no capacity at all.
@@ -139,7 +143,13 @@ fn the_ranking_matches_a_scan() {
 			}
 			_ => {}
 		}
-		let total = |of: usize| copies.iter().filter(|copy| copy.0 == of).map(|copy| copy.1).sum::<u64>();
+		let total = |of: usize| {
+			copies
+				.iter()
+				.filter(|copy| copy.0 == of)
+				.map(|copy| copy.1)
+				.sum::<u64>()
+		};
 		let ranking = pool.inner.proofs.lock();
 		assert_eq!(pool.proven(), (0..4).map(total).sum::<u64>());
 		let Some(victim) = ranking.costliest() else {
@@ -150,9 +160,15 @@ fn the_ranking_matches_a_scan() {
 			.iter()
 			.find(|copy| Arc::ptr_eq(&copy.2.proof.track, &victim))
 			.expect("ranks only live copies");
-		assert!((0..4).all(|other| total(other) <= total(*session)), "the costliest session pays");
 		assert!(
-			copies.iter().filter(|copy| copy.0 == *session).all(|copy| copy.1 <= *excess),
+			(0..4).all(|other| total(other) <= total(*session)),
+			"the costliest session pays"
+		);
+		assert!(
+			copies
+				.iter()
+				.filter(|copy| copy.0 == *session)
+				.all(|copy| copy.1 <= *excess),
 			"with its costliest copy"
 		);
 	}

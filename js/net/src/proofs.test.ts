@@ -78,9 +78,9 @@ test("one group's tail accounts for that group alone", () => {
 	expect(tail.accounted(0n, 200n)).toEqual([{ start: 10n, end: 11n }]);
 });
 
-test("the ranking matches a scan", () => {
+test("the ranking matches a scan", async () => {
 	const op = fc.record({ proof: fc.nat(7), ledger: fc.nat(1), size: fc.nat(12) });
-	fc.assert(
+	await fc.assert(
 		fc.property(fc.array(op, { maxLength: 60 }), (ops) => {
 			const max = 20;
 			const proofs = new Proofs(max);

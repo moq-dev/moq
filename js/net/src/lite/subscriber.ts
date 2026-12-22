@@ -47,8 +47,8 @@ import type { Kind, Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
-import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
 import { Proofs } from "../proofs.ts";
+import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
 import { Tail } from "../tail.ts";
 import * as Time from "../time.ts";
 import type * as track from "../track.ts";
@@ -2062,7 +2062,9 @@ export class Subscriber {
 					// Nothing is wrong with the route, so it is asked again, on a fresh subscription that
 					// proves only what the track still misses. A copy that delivered nothing new ends the
 					// track instead, so this never loops without progress.
-					console.warn(`subscribe ended: broadcast=${msg.broadcast} track=${producer.name} error=proof too large`);
+					console.warn(
+						`subscribe ended: broadcast=${msg.broadcast} track=${producer.name} error=proof too large`,
+					);
 					hooks.abortTrack(producer, unproven());
 				})
 			: undefined;

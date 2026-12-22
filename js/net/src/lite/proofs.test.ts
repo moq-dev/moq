@@ -12,7 +12,13 @@ import { Timescale } from "../time.ts";
 import type * as track from "../track.ts";
 import { Group } from "./group.ts";
 import { StreamId } from "./stream.ts";
-import { encodeSubscribeResponse, Subscribe, type SubscribeResponse, SubscribeSkip, SubscribeStart } from "./subscribe.ts";
+import {
+	encodeSubscribeResponse,
+	Subscribe,
+	type SubscribeResponse,
+	SubscribeSkip,
+	SubscribeStart,
+} from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
 import { ALPN_07, Version } from "./version.ts";
@@ -121,7 +127,8 @@ async function fragment(delivered: boolean) {
 		expect(await next(costly)).toBe(0n);
 	}
 	await other.feeds("a")[0].respond(gaps(2, MAX_RUNS - 1));
-	for (const name of TRACKS) await hostile.feeds(name)[0].respond(gaps(2, name === "a" ? MAX_RUNS - 1 : MAX_RUNS - 8));
+	for (const name of TRACKS)
+		await hostile.feeds(name)[0].respond(gaps(2, name === "a" ? MAX_RUNS - 1 : MAX_RUNS - 8));
 	const waiting = next(costly);
 	waiting.catch(() => {});
 	await settle();

@@ -93,7 +93,6 @@ impl Changes {
 	}
 
 	/// Drop every run, keeping the revision, which never goes back.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	fn clear(&mut self) {
 		self.runs.clear();
 		self.changed.clear();

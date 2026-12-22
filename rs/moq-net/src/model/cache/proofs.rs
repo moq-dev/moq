@@ -148,7 +148,7 @@ pub(crate) struct Proof {
 impl Proof {
 	/// Bill `bytes` in all, settling the track's debt after a growth: call with no track lock
 	/// held.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn set(&mut self, bytes: u64) {
 		let grown = bytes > self.bytes;
 		self.bill(bytes);
@@ -191,7 +191,9 @@ impl Proof {
 
 impl std::fmt::Debug for Proof {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("Proof").field("bytes", &self.bytes).finish_non_exhaustive()
+		f.debug_struct("Proof")
+			.field("bytes", &self.bytes)
+			.finish_non_exhaustive()
 	}
 }
 
@@ -202,12 +204,12 @@ impl Drop for Proof {
 }
 
 /// Tells the session serving a proven copy that the pool chose to end its subscription.
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 pub(crate) struct Unproven(Arc<Track>);
 
-#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 impl Unproven {
 	/// Ready once the copy's proof no longer fits the pool.
+	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn poll(&self, waiter: &kio::Waiter) -> Poll<()> {
 		let proof = &self.0.proof;
 		// Registered before the check: the pool sets the flag, then takes the waiters.
@@ -229,7 +231,6 @@ impl Track {
 	}
 
 	/// Watch for the pool ending this copy's subscription.
-	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(in super::super) fn unproven(self: &Arc<Self>) -> Unproven {
 		Unproven(self.clone())
 	}

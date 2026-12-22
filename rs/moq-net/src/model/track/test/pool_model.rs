@@ -325,7 +325,17 @@ impl History for Case {
 			raw.access_count,
 		);
 		assert_eq!(
-			(used, pinned, pins, floating, held, recorded, proven, access_sum, access_count),
+			(
+				used,
+				pinned,
+				pins,
+				floating,
+				held,
+				recorded,
+				proven,
+				access_sum,
+				access_count
+			),
 			(kept, kept as i64, 0, 0, 0, 0, 0, 0, 0),
 			"NoLeakedCharges {ops:?}"
 		);

@@ -72,7 +72,14 @@ impl Fixture {
 		route.announce().unwrap();
 		settle().await;
 
-		let live = relay.consume().follow("live", None).unwrap().available().await.unwrap().unwrap();
+		let live = relay
+			.consume()
+			.follow("live", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
 		Self {
 			registry,
 			pool,
@@ -128,7 +135,10 @@ async fn an_ended_subscription_resumes_on_the_same_route() {
 	for key in 0..GROUPS {
 		write(&fixture.sparse, 2 * key + 1);
 	}
-	assert_eq!(read(&mut sparse, &mut sparse_seen).await.map(|err| err.to_string()), None);
+	assert_eq!(
+		read(&mut sparse, &mut sparse_seen).await.map(|err| err.to_string()),
+		None
+	);
 	assert_eq!(read(&mut quiet, &mut quiet_seen).await.map(|err| err.to_string()), None);
 
 	assert_eq!(sparse_seen, (0..2 * GROUPS).collect());
@@ -153,7 +163,10 @@ async fn a_proof_that_never_fits_ends_the_track_instead_of_looping() {
 		write(&fixture.sparse, 2 * key);
 	}
 	let err = read(&mut sparse, &mut sparse_seen).await.expect("the proof never fits");
-	assert!(matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+		"{err}"
+	);
 	drop(sparse);
 	assert_eq!(fixture.subscriptions(), 3, "one end, one resume");
 	settle().await;
