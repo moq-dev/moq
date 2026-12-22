@@ -108,6 +108,7 @@ fn a_fixed_bug_stays_fixed() {
 		"copy_past_its_max_age",
 		"history_below_cache_floor",
 		"oldest_start_from_upstream",
+		"reached_group_evicted",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
 		"told_drop_widened",

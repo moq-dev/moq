@@ -981,6 +981,9 @@ pub(crate) struct CacheState {
 	// of any cached group.
 	max_key: Option<u64>,
 
+	// The highest group that left the cache finished whole, which never grows again.
+	whole_key: Option<u64>,
+
 	// The newest group the publisher produced, which fetched backfill never moves: the live
 	// edge a join measures from (see `latest_live`).
 	newest_produced: Option<u64>,
