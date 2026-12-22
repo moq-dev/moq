@@ -40,7 +40,7 @@ use tokio::sync::watch;
 
 use crate::rate::Meter;
 use crate::srt::{Connection, Incoming, Listener};
-use crate::{Encryption, ImportMode, KeySize, Passphrase, Program, Refused, Result};
+use crate::{Encryption, ImportMode, Passphrase, Program, Refused, Result};
 
 /// Why an SRT publish or subscribe was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,15 +352,11 @@ struct Pending {
 }
 
 impl Pending {
-	/// Complete the handshake, encrypting with `passphrase` when there is one, for a connection
+	/// Complete the handshake with `encryption`, or in plaintext without one, for a connection
 	/// that carries media `direction` from here. kodecs-srt refuses a caller whose encryption does
-	/// not match with libsrt's reason, and this fails with [`Error::Refused`](crate::Error::Refused) naming it.
+	/// not match, or whose keys are too short, with libsrt's reason, and this fails with
+	/// [`Error::Refused`](crate::Error::Refused) naming it.
 	async fn accept(self, encryption: Option<&Encryption>, direction: MediaDirection) -> Result<Connection> {
-		if let Some(encryption) = encryption
-			&& encryption.key_size != KeySize::Aes128
-		{
-			return Err(crate::Error::UnsupportedKeySize(encryption.key_size));
-		}
 		let keys = encryption.map(|encryption| encryption.key_settings(direction));
 		let reason = match self.request.accept(keys).await? {
 			Ok(connection) => return Ok(connection),
@@ -463,6 +459,9 @@ impl Publish {
 	}
 
 	/// Complete the SRT handshake with the configured encryption.
+	///
+	/// Fails with [`Error::Refused`](crate::Error::Refused) for a caller whose encryption does not
+	/// match, or whose AES key is shorter than [`Encryption::key_size`].
 	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Published> {
 		let peer = self.0.peer;
 		let socket = self.0.accept(encryption, MediaDirection::Receive).await?;
@@ -583,6 +582,9 @@ impl Play {
 	}
 
 	/// Complete the SRT handshake with the configured encryption.
+	///
+	/// Fails with [`Error::Refused`](crate::Error::Refused) for a caller whose encryption does not
+	/// match, or whose AES key is shorter than [`Encryption::key_size`].
 	pub async fn handshake_encryption(self, encryption: Option<&Encryption>) -> Result<Played> {
 		let peer = self.0.peer;
 		let socket = self.0.accept(encryption, MediaDirection::Send).await?;
@@ -676,7 +678,8 @@ pub struct Import<'a> {
 	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
 	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
 	pub passphrase: Option<Passphrase>,
-	/// The encryption used by the connection.
+	/// The encryption used by the connection. A listener refuses a caller whose AES key is
+	/// shorter than its [`Encryption::key_size`].
 	pub encryption: Option<Encryption>,
 	/// A live cap on the MPEG-TS the publisher sends, or `None` (the default) to never cap it.
 	///
@@ -757,7 +760,8 @@ pub struct Export<'a> {
 	/// and [`Client`](crate::Client); `serve` rejects it when the handshake was plaintext.
 	#[deprecated(note = "use `encryption` instead, removed in 0.23")]
 	pub passphrase: Option<Passphrase>,
-	/// The encryption used by the connection.
+	/// The encryption used by the connection. A listener refuses a caller whose AES key is
+	/// shorter than its [`Encryption::key_size`].
 	pub encryption: Option<Encryption>,
 }
 

@@ -77,13 +77,16 @@ accept loop can pick it from the stream id before the handshake completes. A
 caller with the wrong passphrase, or with none, is refused during the handshake,
 and so is an encrypted caller accepted without one, each with libsrt's reason
 and a typed `Error::Refused`; the listener keeps serving everyone else. `Client`
-encrypts its call with the same fields and honors `Encryption::key_size`
-(`KeySize::Aes128`, `KeySize::Aes192`, or `KeySize::Aes256`; default AES-128).
+encrypts its call with the same fields. `Encryption::key_size` (`KeySize::Aes128`,
+`KeySize::Aes192`, or `KeySize::Aes256`; default AES-128) is the AES key length a
+`Client` encrypts with, and the shortest a listener accepts: a caller with a
+shorter key is refused with `Refused::Unencrypted`.
 
 For `moq import srt` and `moq export srt`, set `MOQ_SRT_PASSPHRASE` or pass
 `--passphrase`. A listener uses one passphrase for all callers. A dial can
-instead take `?passphrase=…` in its SRT `--connect` URL, and can select the
-AES key length with `--pbkeylen`, `MOQ_SRT_PBKEYLEN`, or `?pbkeylen=16|24|32`.
+instead take `?passphrase=…` in its SRT `--connect` URL. `--pbkeylen` or
+`MOQ_SRT_PBKEYLEN` (`16`, `24`, or `32` bytes) sets a dial's AES key length, also
+`?pbkeylen=` in its URL, or the shortest a listener accepts.
 Prefer the environment variable to keep the passphrase out of command arguments.
 
 `accept` runs the handshake and the session in one future. To admit, meter, or
@@ -94,7 +97,7 @@ let encryption = passphrase.map(moq_srt::Encryption::new);
 match publish.handshake_encryption(encryption.as_ref()).await {
     // Connected: no media has been read yet.
     Ok(published) => published.serve(moq_srt::Import::new(&origin, path)).await?,
-    // Wrong or missing passphrase: no session started.
+    // Wrong or missing passphrase, or too short a key: no session started.
     Err(moq_srt::Error::Refused(refused)) => tracing::info!(%refused, "SRT caller refused"),
     Err(err) => return Err(err),
 }

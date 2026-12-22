@@ -217,7 +217,7 @@ pub struct Consumer {
 	primed: Duration,
 	/// Whether a packet was read or lost yet, so the track's first packet can be told apart.
 	started: bool,
-	warmup_until: Option<moq_net::Timestamp>,
+	warmup_until: Option<Warmup>,
 	resolved_sample_rate: u32,
 	resolved_layout: Layout,
 	/// Where the next packet's timestamp should land: the last packet's timestamp
@@ -293,13 +293,32 @@ struct Held {
 	timestamp: moq_net::Timestamp,
 	/// The group it arrived in, or `None` for a concealed loss.
 	group: Option<u64>,
-	/// Whether it is the encoder's first packet.
-	track_start: bool,
+	origin: Origin,
 	/// Whether it was checked against the timeline yet, which waits for every
 	/// earlier packet's output.
 	begun: bool,
 	/// When it arrived, or for a concealed loss the packet that exposed it.
 	arrived: Option<kio::clock::Instant>,
+}
+
+/// Where a packet stands against the start of its track.
+#[derive(Clone, Copy)]
+enum Origin {
+	/// The encoder's first packet.
+	Start,
+	/// The first packet read, from this group. It proves the encoder's first once the publisher
+	/// skips every group below, which can arrive after the packet does.
+	First(u64),
+	/// It follows another packet or a loss.
+	Later,
+}
+
+/// The output being trimmed while the codec warms up.
+struct Warmup {
+	until: moq_net::Timestamp,
+	/// The group of the first packet read, until any of its output is trimmed: nothing is owed if
+	/// that turns out to be the track's first.
+	first: Option<u64>,
 }
 
 /// What the decoder's output still has to be placed against, in stream order.
@@ -698,12 +717,16 @@ impl Consumer {
 					// frame 0 or not at all, so reading it first means decoding from the
 					// encoder's first packet. A finished group's end marker may come first; it
 					// carries no media.
-					let track_start = first && self.track.is_skipped(0..group);
+					let origin = match first {
+						true if self.track.is_skipped(0..group) => Origin::Start,
+						true => Origin::First(group),
+						false => Origin::Later,
+					};
 					let held = Held {
 						fade: false,
 						timestamp: frame.timestamp,
 						group: Some(group),
-						track_start,
+						origin,
 						begun: false,
 						arrived: self.popped,
 					};
@@ -1010,7 +1033,7 @@ impl Consumer {
 				fade: concealed + 1 == packets && discontinuous(advance(start, packets * samples, rate)?, resume)?,
 				timestamp: advance(start, concealed * samples, rate)?,
 				group: None,
-				track_start: false,
+				origin: Origin::Later,
 				begun: true,
 				arrived: self.popped,
 			};
@@ -1038,12 +1061,18 @@ impl Consumer {
 		// Anchored only once a packet decodes: a refused one primed nothing. The track's
 		// first packet has no history to warm up from: the codec's pre-skip, trimmed by
 		// the decoder, is all the priming its encoder declared.
-		if std::mem::take(&mut self.warmup_pending) && !packet.track_start {
+		if std::mem::take(&mut self.warmup_pending) && !matches!(packet.origin, Origin::Start) {
 			let warmup = self.warmup.saturating_sub(self.primed);
 			if !warmup.is_zero() {
 				let warmup =
 					moq_net::Timestamp::try_from(warmup)?.convert(timestamp.scale().ok_or(moq_net::TimeOverflow)?)?;
-				self.warmup_until = Some(timestamp.checked_add(warmup)?);
+				self.warmup_until = Some(Warmup {
+					until: timestamp.checked_add(warmup)?,
+					first: match packet.origin {
+						Origin::First(group) => Some(group),
+						Origin::Start | Origin::Later => None,
+					},
+				});
 			}
 		}
 		self.delay_trimmed += trimmed;
@@ -1492,15 +1521,25 @@ impl Consumer {
 	/// Drop the warmup from the front of output starting at `timestamp`, returning what
 	/// remains and where it now starts.
 	///
-	/// Warmup must prime the resampler too, so only what reaches presentation is trimmed.
+	/// Warmup must prime the resampler too, so only what reaches presentation is trimmed. A skip
+	/// proving the first packet the track's first drops the warmup until then, but never after: what
+	/// was already trimmed would leave a hole.
 	fn trim_warmup(
-		&self,
+		&mut self,
 		mut pcm: Vec<f32>,
 		mut timestamp: moq_net::Timestamp,
 	) -> Result<(Vec<f32>, moq_net::Timestamp), Error> {
-		if let Some(until) = self.warmup_until
-			&& timestamp < until
+		if let Some(Warmup { first: Some(group), .. }) = self.warmup_until
+			&& self.track.is_skipped(0..group)
 		{
+			self.warmup_until = None;
+		}
+		if let Some(warmup) = &mut self.warmup_until
+			&& timestamp < warmup.until
+			&& !pcm.is_empty()
+		{
+			warmup.first = None;
+			let until = warmup.until;
 			let channels = self.decoder.layout().channels() as usize;
 			let frames = pcm.len() / channels;
 			let duration = Duration::try_from(until.checked_sub(timestamp)?)?;
@@ -2781,6 +2820,119 @@ pub(crate) mod tests {
 			opus_track_output(true, 6).await,
 			(Some(1_080_000), 6 * 960 - 312 - 3_840)
 		);
+	}
+
+	/// When the publisher's skip of every group below the first arrives.
+	#[derive(Clone, Copy, Debug)]
+	enum Skip {
+		/// Once the first packet is read, while the codec or resampler still holds its output.
+		Held,
+		/// Once some of the first packet's output was trimmed.
+		Trimmed,
+		/// Never: the join is mid-stream.
+		Never,
+	}
+
+	/// Reads eight 10 ms packets of a track with a 40 ms warmup, whose first group arrives ahead of
+	/// `skip`, returning the first frame's stamp and the frames decoded.
+	async fn late_skip(lag: bool, sample_rate: u32, skip: Skip) -> (Option<u128>, usize) {
+		super::super::backend::lag::set(Some(lag));
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let mut catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		catalog.warmup = Some(Duration::from_millis(40));
+		// Held throughout: appending, or dropping the last handle, declares the groups below skipped.
+		let requests = track.requests();
+		let write = |packet: u64| {
+			let timestamp = Timestamp::from_micros(1_000_000 + packet * 10_000).unwrap();
+			let mut buf = bytes::BytesMut::new();
+			hang::container::Frame {
+				timestamp,
+				payload: vec![0u8; 480 * size_of::<f32>()].into(),
+			}
+			.encode(&mut buf)
+			.unwrap();
+			let frame = moq_net::frame::Frame::new(timestamp, buf.freeze());
+			let group = requests.create_group(frame).unwrap();
+			let start = group.start;
+			group.finish().unwrap();
+			// Nothing lies between two packets, whatever is known below the first.
+			if packet > 0 {
+				requests.skip_groups(start - 9_999..start);
+			}
+			start
+		};
+		let options = Options {
+			delay: Delay {
+				max: Some(Duration::from_secs(10)),
+				..Delay::default()
+			},
+			output: Output {
+				sample_rate: Some(sample_rate),
+				..Output::default()
+			},
+			..Options::new()
+		};
+		let start = write(0);
+		// Until the skip arrives, the reader only knows it won't get the groups below.
+		requests.drop_groups(0..start).unwrap();
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "audio", options)
+			.await
+			.unwrap();
+		let mut next = 1;
+		if matches!(skip, Skip::Trimmed) {
+			write(1);
+			write(2);
+			next = 3;
+		}
+		let early = kio::clock::timeout(Duration::from_millis(1), consumer.read()).await;
+		assert!(
+			early.is_err(),
+			"nothing plays yet: {lag} {sample_rate} {skip:?} {early:?}"
+		);
+		assert!(consumer.started, "the first packet was read");
+		assert!(!consumer.track.is_skipped(0..start), "the skip is still to come");
+		if !matches!(skip, Skip::Never) {
+			requests.skip_groups(0..start);
+			assert!(consumer.track.is_skipped(0..start));
+		}
+		for packet in next..8 {
+			write(packet);
+		}
+		drop(requests);
+		let _finished = track.finish().unwrap();
+		let (mut first, mut frames) = (None, 0);
+		while let Some(frame) = next_frame(&mut consumer).await.unwrap() {
+			first.get_or_insert(frame.timestamp.as_micros().unwrap());
+			frames += frame.data.len() / size_of::<f32>();
+		}
+		super::super::backend::lag::set(None);
+		(first, frames)
+	}
+
+	/// The first group can beat the skip that proves it the track's first. While the codec or the
+	/// resampler still holds its output, the skip drops the warmup; after some was trimmed, or with
+	/// no skip, the warmup stands.
+	#[tokio::test(start_paused = true)]
+	async fn a_late_skip_drops_only_an_untrimmed_warmup() {
+		for (lag, rate) in [(true, 48_000), (false, 44_100), (true, 44_100)] {
+			let whole = late_skip(lag, rate, Skip::Held).await;
+			assert_eq!(whole, (Some(1_000_000), rate as usize * 80 / 1000), "{lag} {rate}");
+			for skip in [Skip::Trimmed, Skip::Never] {
+				let (first, frames) = late_skip(lag, rate, skip).await;
+				let first = first.unwrap();
+				assert!(
+					(1_040_000..1_040_050).contains(&first),
+					"{lag} {rate} {skip:?}: {first}"
+				);
+				assert!(
+					frames.abs_diff(rate as usize * 40 / 1000) <= 1,
+					"{lag} {rate} {skip:?}: {frames}"
+				);
+			}
+		}
 	}
 
 	/// How [`opus_loss`] loses its packets.

@@ -769,14 +769,7 @@ run = "python3 sh/gh/nightly.test.py"
 [tests.tooling-bench-report]
 tier = "pr"
 tags = ["tooling"]
-paths = [
-    "sh/gh/bench-report.test.py",
-    "sh/gh/bench-report.py",
-    "sh/gh/bench-publish.sh",
-    "sh/gh/pages-publish.sh",
-    "sh/gh/pages-migrate.sh",
-    "sh/gh/pages-bucket.sh",
-]
+paths = ["sh/gh/bench-report.test.py", "sh/gh/bench-report.py", "sh/gh/bench-publish.sh", "sh/gh/pages-publish.sh", "sh/gh/pages-bucket.sh"]
 run = "python3 sh/gh/bench-report.test.py"
 
 [tests.tooling-publish-wrapper]
