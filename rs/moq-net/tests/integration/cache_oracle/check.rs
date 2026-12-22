@@ -113,6 +113,13 @@ pub fn same(case: &Case, report: &Report) {
 					said.groups.remove(&start);
 				}
 			}
+			// A join its first route went away before placing is placed anew by the next, whose
+			// newest group may leave it later than where it was asked.
+			if case.twin && report.unplaced() {
+				for said in [&mut direct, &mut cold] {
+					said.groups.retain(|start, _| warm.groups.contains_key(start));
+				}
+			}
 			if let Some(max_age) = max_age {
 				let warm = &warm.groups;
 				(cold.groups).retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
@@ -157,13 +164,17 @@ pub fn fresh(case: &Case, report: &Report) {
 			// The reader's own live join gives up a group too, by when it reached each hop.
 			let budget = read.widest().flatten().map_or(max_age, |own| own.min(max_age));
 			let until = read.cancelled.unwrap_or(report.ended);
+			// A relay that had it coming already may get to its end, where one that asked later is cut short.
+			let whole = got.is_some_and(|got| {
+				failed(said) && matches!(got.2, Some(Closed::Clean(_))) && got.0 == said.0 && got.1.starts_with(said.1)
+			});
 			let outlived = match got {
 				None => report.outlived(*start, read.at, budget),
 				Some(got) => failed(got) && said.1.starts_with(got.1) && report.outlived(*start, until, budget),
 			};
-			differs |= outlived;
+			differs |= outlived || whole;
 			assert!(
-				expired || got == Some(said) || outlived,
+				expired || got == Some(said) || outlived || whole,
 				"read {index} {read}: a warm relay lost group {start} a cold one serves: {got:?} for {said:?}"
 			);
 		}
@@ -453,6 +464,14 @@ impl Report {
 				Verdict::Drop(span) | Verdict::Old(span, _) => span.contains(&start),
 				_ => false,
 			})
+	}
+
+	/// Whether a warm relay's live join was never told where it starts on some subscription.
+	fn unplaced(&self) -> bool {
+		(self.exchanges.iter()).any(|exchange| {
+			let started = |verdict: &Verdict| matches!(verdict, Verdict::Start(..));
+			exchange.link.starts_with("warm") && !exchange.live.is_empty() && !exchange.verdicts.iter().any(started)
+		})
 	}
 
 	/// What crossed the links of the read `name` names.
