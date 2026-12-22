@@ -312,7 +312,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 	let collect = subscribe.is_none();
 	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()));
 	// Budgets of its own, so what the peer publishes crowds out no other session.
-	let subscribe = subscribe.with_own_budgets(limits.live_edges);
+	let subscribe = subscribe.with_live_edges(limits.live_edges);
 	let direct_params = subscribe.direct_params();
 	let subscriptions = crate::session::Slots::default().with_stats(publish.stats(), crate::stats::Cap::Subscriptions);
 	let announces =

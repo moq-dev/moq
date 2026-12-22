@@ -779,6 +779,9 @@ impl<S: Stream> Publish<S> {
 			Some(_) => moq_net::origin::RouteOptions::hidden(),
 			None => moq_net::origin::RouteOptions::default(),
 		};
+		// A budget of its own, so this publisher's newest groups never crowd out another's.
+		let limited = (ingest.live_edges).map(|limit| origin.clone().with_live_edges(Some(limit)));
+		let origin = limited.as_ref().unwrap_or(origin);
 		let publisher = Publisher::new(origin, path.as_str(), ingest.catalog(), options);
 		let mut local = match (publisher, isolation) {
 			(Ok(publisher), Isolation::Coupled) => Local::Coupled(publisher),
@@ -1460,8 +1463,11 @@ impl<'a> Import<'a> {
 	/// Reserve the broadcast path and open an [`Importer`] that accepts raw [`Message`]s from
 	/// a [`Published`] stream (or cached sequence headers during mid-stream attach).
 	pub fn open(self) -> Result<Importer> {
+		// A budget of its own, so this publisher's newest groups never crowd out another's.
+		let limited = (self.ingest.live_edges).map(|limit| self.publisher.clone().with_live_edges(Some(limit)));
+		let origin = limited.as_ref().unwrap_or(self.publisher);
 		let publisher = Publisher::new(
-			self.publisher,
+			origin,
 			self.broadcast.as_str(),
 			self.ingest.catalog(),
 			moq_net::origin::RouteOptions::default(),

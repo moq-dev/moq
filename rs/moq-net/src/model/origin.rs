@@ -3292,11 +3292,20 @@ impl Producer {
 		(producer, driver)
 	}
 
-	/// Give this handle budgets of its own, so what one session allocates up front never
-	/// crowds out another's, and its tracks' live edges and floors hold at most `live_edges`
-	/// bytes.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn with_own_budgets(mut self, live_edges: Option<u64>) -> Self {
+	/// Bound what the newest groups of every track published through this handle, and any handle
+	/// derived from it, hold in all, as `session::Limits::live_edges` bounds a session's. `None`
+	/// leaves them unbounded.
+	///
+	/// The cache never evicts a live track's newest group, so give each untrusted in-process
+	/// publisher (such as a gateway's client) a handle of its own from this. Past the limit the
+	/// publisher sheds its own cached frames in the order a session does, keeping the frame being
+	/// written and never touching another handle's; it can keep publishing. A frame still
+	/// streaming in when its group is shed loses that group, whose writer then fails.
+	///
+	/// Each call starts a fresh budget, replacing any this handle had, and also gives the handle
+	/// its own allowance for allocating frames in flight up front. A broadcast keeps the budget of
+	/// the handle its route was opened on. A session sets its own budget on the handle it is given.
+	pub fn with_live_edges(mut self, live_edges: Option<u64>) -> Self {
 		self.frames = Default::default();
 		self.edges = super::cache::Edges::new(live_edges);
 		self

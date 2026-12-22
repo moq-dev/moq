@@ -48,6 +48,7 @@ moq --connect https://relay.example.com/rooms/1 --connect-token "$TOKEN" --broad
 
 - **Stdin formats (`ts`, `fmp4`, `mp4`, `flv`, `h264`)**: preserve source timestamps and publish as fast as stdin delivers (use `ffmpeg -re` for real-time file playback). Raw `h264` carries no timestamps, so its frames are stamped as they arrive. Use `import fmp4 --cmaf` to preserve CMAF fragments verbatim. For regular MP4 files with `moov` at the end (>64 MiB), move `moov` first with `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`. See [MPEG-TS](/bin/ts) for TS specifics.
 - **RTSP (`import rtsp`)**: pulls H.264/H.265 + AAC from IP cameras over outbound RTSP without re-encoding and reconnects automatically on drops. See [IP camera dashboards](/concept/use-case/cameras).
+- **Gateway memory**: each publisher a gateway takes (RTMP, SRT, RTSP, WebRTC, or HLS) holds at most 256 MiB, plus the frame being written, across the newest groups of its tracks. Past that it loses its own cached frames, never another publisher's, and keeps publishing.
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast camera.hang \

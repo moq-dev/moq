@@ -2032,6 +2032,57 @@ async fn a_publisher_under_its_cap_is_untouched() {
 		.expect("an ingest under its cap ends cleanly");
 }
 
+/// Whether the publisher at `path` still caches its catalog and its first rendition's newest group
+/// once it settles, looked for until `wait`. With a budget of nothing, each frame written sheds
+/// what the other tracks hold.
+async fn cached(origin: &moq_net::origin::Consumer, path: &str, wait: Duration) -> bool {
+	async fn first(broadcast: &moq_net::broadcast::Consumer, name: &str) -> Option<bytes::Bytes> {
+		let mut track = broadcast.track(name).ok()?.subscribe(None).await.ok()?;
+		let frame = track.recv_group().await.ok()??.read_frame().await.ok()??;
+		Some(frame.payload)
+	}
+	let probe = async {
+		let broadcast = origin.follow(path, None).ok()?.available().await.ok()??;
+		kio::clock::sleep(Duration::from_millis(300)).await;
+		let listed = first(&broadcast, hang::Catalog::DEFAULT_NAME).await?;
+		let catalog = hang::Catalog::<()>::from_slice(&listed).unwrap();
+		let mut names = catalog.video.renditions.keys().chain(catalog.audio.renditions.keys());
+		first(&broadcast, names.next()?).await
+	};
+	matches!(kio::clock::timeout(wait, probe).await, Ok(Some(_)))
+}
+
+/// An ingest, whose import an accepted publish and a dialed pull share, gives the publisher its
+/// `live_edges` in place of the caller's budget, which `None` keeps.
+#[tokio::test]
+async fn an_ingest_applies_its_live_edge_limit() {
+	kio::clock::host_time(); // real SRT sockets
+	const CLIP: &[u8] = include_bytes!("../../../moq-mux/src/container/ts/test_data/scte35/bbb5s.ts");
+	for limit in [moq_mux::Ingest::default().live_edges, None] {
+		let mut server = loopback().await;
+		let caller = tokio::spawn(call(server.local_addr(), "#!::r=live,m=publish", LATENCY));
+		let Some(Request::Publish(publish)) = server.accept().await else {
+			panic!("m=publish must create a publish request");
+		};
+		let (origin, driver) = origin::Producer::new(origin::Config::default());
+		tokio::spawn(moq_net::clock::run(driver));
+		let origin = origin.with_live_edges(Some(0));
+		let consumer = origin.consume();
+		let ingest = tokio::spawn(async move {
+			let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+			import.ingest.live_edges = limit;
+			publish.accept(import).await
+		});
+		let mut sender = caller.await.unwrap();
+		for payload in CLIP.chunks(SRT_PAYLOAD) {
+			(sender.send(kio::clock::now(), Bytes::copy_from_slice(payload)).await).unwrap();
+		}
+		let wait = Duration::from_secs(if limit.is_some() { 10 } else { 1 });
+		assert_eq!(cached(&consumer, "live", wait).await, limit.is_some());
+		ingest.abort();
+	}
+}
+
 /// A QUIC listener accepting every MoQ session, the SRT share of its port, and its address.
 async fn quic_port() -> (moq_tokio::quic::demux::Srt, SocketAddr) {
 	kio::clock::host_time(); // real sockets

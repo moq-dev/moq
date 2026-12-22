@@ -1523,6 +1523,139 @@ async fn truncated_cc_data_keeps_media_flowing() {
 	);
 }
 
+/// One FLV publisher at `path` on `origin`, and the pool it caches into.
+struct Flv {
+	route: moq_net::origin::Route,
+	importer: Import,
+	_catalog: crate::catalog::Producer,
+}
+
+impl Flv {
+	/// Publish `tracks` video tracks, with no media yet.
+	fn new(origin: &moq_net::origin::Producer, path: &str, tracks: u8) -> Self {
+		let route = origin.route(path, moq_net::origin::RouteOptions::default()).unwrap();
+		let catalog =
+			crate::catalog::Producer::new(&mut route.broadcast().clone(), crate::catalog::Config::default()).unwrap();
+		let importer = Import::new(route.broadcast().clone(), catalog.reserve());
+		let mut flv = Self {
+			route,
+			importer,
+			_catalog: catalog,
+		};
+		flv.importer
+			.decode(&bytes::BytesMut::from(&flv_header(0x01)[..]))
+			.unwrap();
+		let headers: Vec<_> = (0..tracks).map(|id| (id, *b"avc1", avcc())).collect();
+		flv.send(super::VIDEO_PACKET_SEQUENCE_START, 0, &headers);
+		flv
+	}
+
+	fn send(&mut self, packet_type: u8, timestamp: u32, tracks: &[(u8, [u8; 4], Vec<u8>)]) {
+		let body = multitrack_video_body(
+			super::FRAME_TYPE_KEY,
+			super::MULTITRACK_MANY_TRACKS,
+			packet_type,
+			Some(b"avc1"),
+			tracks,
+		);
+		let mut out = Vec::new();
+		write_tag(&mut out, super::TAG_VIDEO, timestamp, &body);
+		self.importer.decode(&bytes::BytesMut::from(&out[..])).unwrap();
+	}
+
+	/// Write a keyframe holding `size` bytes of slice to each of `ids`, a tag each.
+	fn keyframes(&mut self, ids: impl IntoIterator<Item = u8>, timestamp: u32, size: usize) {
+		for id in ids {
+			let mut payload = vec![0, 0, 0];
+			payload.extend_from_slice(&(size as u32).to_be_bytes());
+			payload.push(0x65);
+			payload.resize(payload.len() + size - 1, 0x88);
+			self.send(super::VIDEO_PACKET_CODED_FRAMES, timestamp, &[(id, *b"avc1", payload)]);
+		}
+	}
+
+	/// How many of its tracks still hold their newest group's first frame.
+	async fn held(&self) -> usize {
+		let broadcast = self.route.broadcast().consume();
+		let mut held = 0;
+		for name in self._catalog.snapshot().video.renditions.keys() {
+			let mut track = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+			let mut group = track.recv_group().await.unwrap().expect("a group");
+			held += usize::from(matches!(group.read_frame().await, Ok(Some(_))));
+		}
+		held
+	}
+}
+
+/// Every track an FLV publisher opens holds its newest group, which the cache never evicts, so the
+/// tracks alone would hold any amount. A handle with a live-edge limit bounds them in all, dropping
+/// that publisher's own frames and nobody else's, and the publisher carries on.
+#[tokio::test(start_paused = true)]
+async fn many_tracks_stay_within_the_live_edge_limit() {
+	const TRACKS: u8 = 100;
+	const FRAME: usize = 100_000;
+	const LIMIT: u64 = 1_000_000;
+	// The catalog, init data, and each entry's bookkeeping, far below the media.
+	const SLACK: u64 = 200_000;
+
+	for limit in [None, Some(LIMIT)] {
+		let mut config = moq_net::origin::Config::default();
+		// Far below what the tracks pin.
+		config.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1_000));
+		let pool = config.pool.clone();
+		let (origin, driver) = moq_net::origin::Producer::new(config);
+		tokio::spawn(moq_net::clock::run(driver));
+
+		// A normal publisher under a limit of its own, whose edges are the oldest in the pool.
+		let mut normal = Flv::new(&origin.clone().with_live_edges(Some(LIMIT)), "normal", 2);
+		normal.keyframes(0..2, 0, FRAME);
+
+		let handle = match limit {
+			Some(limit) => origin.clone().with_live_edges(Some(limit)),
+			None => origin.clone(),
+		};
+		let mut flood = Flv::new(&handle, "flood", TRACKS);
+		let before = pool.used();
+		let mut most = 0;
+		for id in 0..TRACKS {
+			flood.keyframes([id], 0, FRAME);
+			most = most.max(pool.used().saturating_sub(before));
+		}
+		match limit {
+			None => {
+				assert!(
+					most >= u64::from(TRACKS) * FRAME as u64,
+					"unbounded tracks held only {most}"
+				);
+				assert_eq!(flood.held().await, usize::from(TRACKS));
+			}
+			Some(limit) => {
+				assert!(most <= limit + FRAME as u64 + SLACK, "the publisher held {most}");
+				let held = flood.held().await;
+				assert!((1..usize::from(TRACKS)).contains(&held), "{held} tracks held");
+			}
+		}
+		assert_eq!(normal.held().await, 2, "another publisher paid");
+
+		// Still publishing: a track whose frames went takes its next group.
+		flood.keyframes([0], 1_000, FRAME);
+		let name = flood
+			._catalog
+			.snapshot()
+			.video
+			.renditions
+			.keys()
+			.next()
+			.unwrap()
+			.clone();
+		let consumer = flood.route.broadcast().consume();
+		let mut track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+		let mut group = track.recv_group().await.unwrap().expect("a group");
+		assert!(group.start > 0, "the track took no new group");
+		assert!(group.read_frame().await.unwrap().is_some());
+	}
+}
+
 /// An `onMetaData` tag stating 30 fps, 2500 kbps of video, and 128 kbps of audio.
 fn metadata_body() -> Vec<u8> {
 	let mut body = b"\x02\x00\x0aonMetaData\x08\x00\x00\x00\x03".to_vec();

@@ -221,7 +221,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 	let collect = subscribe.is_none();
 	let subscribe = subscribe
 		.unwrap_or_else(|| origin::Producer::empty().with_stats(stats.clone()))
-		.with_own_budgets(limits.live_edges);
+		.with_live_edges(limits.live_edges);
 
 	let withdrawal = crate::session::Withdrawal::default();
 	let owed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

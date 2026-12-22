@@ -251,7 +251,7 @@ fn a_sessionless_local_track_keeps_a_floor_while_it_fits() {
 fn a_peer_or_upstream_track_keeps_no_floor() {
 	for link in [origin::Link::Peer, origin::Link::Upstream] {
 		let pool = kept_pool(None, FLOOR);
-		let origin = origin_on(&pool, link).with_own_budgets(Some(1 << 30));
+		let origin = origin_on(&pool, link).with_live_edges(Some(1 << 30));
 		let route = origin.route("live", origin::RouteOptions::default()).unwrap();
 		let mut copy = route.broadcast().create_track("video", Info::timed()).unwrap();
 		paced(&mut copy, &pool, 8);
