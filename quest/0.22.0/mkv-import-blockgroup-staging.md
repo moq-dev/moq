@@ -53,5 +53,5 @@ Public API: additive at most (if adding a variant to `#[non_exhaustive]`
 
 ## Related
 
-- [MKV imports ffmpeg's multichannel FLAC](/quest/m4/mkv-flac-channel-mask.md) - sibling MKV import compatibility quest for ffmpeg output
-- [One policy for oversized container metadata](/quest/m4/import-metadata-policy.md) - tracks unifying fMP4 and MKV held-byte bounds
+- [MKV imports ffmpeg's multichannel FLAC](/quest/0.24/mkv-flac-channel-mask.md) - sibling MKV import compatibility quest for ffmpeg output
+- [One policy for oversized container metadata](/quest/0.24/import-metadata-policy.md) - tracks unifying fMP4 and MKV held-byte bounds
