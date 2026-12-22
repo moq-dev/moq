@@ -1,4 +1,4 @@
-The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
+Generic Rust rules live in `quest context rust`.
 
 # Crates
 
@@ -10,8 +10,8 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 - A change spanning another repository (such as moq-dev/kodecs) lands there first; then this workspace bumps to the published version. `just check` rejects any tracked `[patch]` or `.cargo/config.toml` `paths` override; check an unpublished change with an untracked `cargo --config 'patch.crates-io.<crate>.path="..."'`.
 - `kio` is published on its own and used outside moq. Keep `kio` free of MoQ assumptions: no MoQ names, epochs, or protocol rules. Those live in `moq-net`.
-- In `kio`, every `unsafe` block states its safety invariant inline and has tests exercising the ordering or lifetime rule it relies on.
-- `kio`'s `src/log.rs` and `moq-net`'s `src/model/time.rs`, `src/model/cache.rs`, `src/model/cache/accounting.rs`, and `src/lite/group.rs` carry Verus proofs that only nightly checks: read `rs/kio/verify/README.md` and `rs/moq-net/verify-verus/README.md` before editing them.
+- In `kio`, every `unsafe` block has tests exercising the ordering or lifetime rule it relies on.
+- Any file in `kio`, `kongest`, `moq-net`, or `moq-relay` with `verus_spec`, `verus!`, or `proof!` carries a Verus proof that only nightly checks: read `rs/kio/verify/README.md` and the crate's own `verify/` (`verify-verus/` in `moq-net`) before editing it.
 
 # Producer / Consumer & Async (`kio`)
 

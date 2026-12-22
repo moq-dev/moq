@@ -1,10 +1,8 @@
 Using MoQ in your own project? Follow `skills/moq/SKILL.md`; the rest is for contributors.
 
-MoQ (Media over QUIC) is a live media delivery protocol providing real-time latency at massive scale.
-
 # Context
 
-Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features, examples, and tests. Trust this checkout's source over published API references. `doc/` is for end-users and advertising available features.
+Start with [doc/setup/repository.md](doc/setup/repository.md) to locate features, examples, and tests. Trust this checkout's source over published API references.
 
 # Required
 
@@ -23,7 +21,7 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 - Design for the best long-term API rather than settling for an awkward additive shape: during `phase = "additive"`, introduce the target API additively and deprecate the superseded API when both can coexist under their intended names (removing it in `phase = "breaking"`), and defer in-place replacements to `phase = "breaking"`.
 - Nest related API, config, and output fields under their shared role; mirror API names across Rust, JS, and bindings.
 - Code outside `moq-net` may report the negotiated protocol version but never branches on it: hide version differences behind `moq-net`'s API.
-- Keep package boundaries modular; prefer a module in an existing package over a one-off package.
+- Prefer a module in an existing package over a one-off package.
 - Never encode special cases inside values (no `u64::MAX` sentinel, no reserved string prefixes/chars; use `0`, a separate type/message, a typed field, or a boolean). Only exception: a path segment's leading `.` hides it from announce discovery and from grants that exclude hidden paths.
 - Enforce policy where the object is created, not checked (signer bounds token lifetime; verifier accepts valid tokens). Don't add `allow-*` opt-out flags; generalize the rule.
 
@@ -47,5 +45,5 @@ The API is the most important thing to get right: a bad shape costs a breaking c
 - **Downstreams**: `moq-dev/moq.pro` (private; CDN fleet & dashboard), `moq-dev/obs` (OBS plugin, `@moq/obs`, and `moq-ingest`), `moq-dev/studio`, `moq-dev/moq.dev`, `moq-dev/hang.live`, `kixel-ai/kixel.ai` (private), `kixel-ai/code` (private), and `kixel-ai/rust2` (`moq-net` consumer).
 
 Contributors: Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on the host so `quest` is on `PATH` before entering the dev shell.
-Change skills upstream in kixel-ai/quest and bump the flake input.
+Change `quest-*` skills upstream in kixel-ai/quest and bump the flake input.
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.
