@@ -660,7 +660,24 @@ impl Report {
 		let superseded = above.map_or_else(|| self.fed(hops, at), unspent);
 		arrivals()
 			.filter(move |(arrived, key)| *key == start && (superseded || unspent(*arrived)))
+			.filter(move |(arrived, _)| !self.lapsed(hops, start, *arrived, at, max_age))
 			.map(|(arrived, _)| *arrived)
+	}
+
+	/// Whether the copy of group `start` that `arrived` at the relay `hops` past the publisher sat
+	/// there whole for a `max_age` before `at` with nothing to judge it by, neither a live feed nor
+	/// a later group: neither brings it back since.
+	fn lapsed(&self, hops: usize, start: u64, arrived: Duration, at: Duration, max_age: Duration) -> bool {
+		let Some(ended) = &self.truth.groups[&start].end else {
+			return false;
+		};
+		let from = ended.at.max(arrived + max_age) + SETTLE;
+		// Nothing but a reader leaving lets a feed go.
+		let left = self.reads.iter().filter_map(|read| read.cancelled).map(|left| left + SETTLE);
+		(left.filter(|left| *left > from).chain([from])).any(|looked| {
+			let later = |(came, key): &(Duration, u64)| *key > start && *came <= looked;
+			looked < at && !self.fed(hops, looked) && !self.arrivals[hops - 1].iter().any(later)
+		})
 	}
 }
 
