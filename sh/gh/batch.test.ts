@@ -63,7 +63,7 @@ describe("nightly.yml and suites.toml", () => {
 		const called = new Set<string>();
 		const check = (path: string, granted: Record<string, string>, trail: string) => {
 			called.add(path);
-			// biome-ignore lint/suspicious/noExplicitAny: as above.
+			// biome-ignore lint/suspicious/noExplicitAny: a parsed workflow has no schema here.
 			const workflow = readWorkflow(path) as any;
 			// biome-ignore lint/suspicious/noExplicitAny: as above.
 			for (const [id, job] of Object.entries<any>(workflow.jobs)) {
