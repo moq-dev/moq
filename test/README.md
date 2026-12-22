@@ -18,7 +18,9 @@ questions to a harness. For builds and CI selection, see the
 | macOS audio priming | `just test priming-macos` | Chrome and Safari decode published AAC and Opus, and Firefox published Opus, at the capture timestamp. Requires installed Chrome, Firefox, and Safari with remote automation enabled (`sudo safaridriver --enable`). |
 | [macOS audio playout](interop/README.md#audio-playout-on-real-devices) | `just test playout-macos` | installed Chrome and Safari, or an attached iPhone, play Opus and AAC on their own output at the right pitch, length, and channels, in sync at any output latency, after one gesture |
 | WHIP and WHEP | `just test whip-whep` | Chromium and Firefox publish fake camera video through the WebRTC gateways and decode it after a relay hop |
+| [transcode](transcode/README.md) | `just test transcode` | RTMP, WHIP and MPEG-TS broadcasts come out of `moq transcode` and a real gateway with the right codec, size, frame rate and lip sync |
 | [failure drills](drill/README.md) | `just test drill` | relay and transport failures terminate or recover as expected |
+| fault schedules | `just test fault-schedules` | simulated relays, publishers and subscribers recover from random partitions, collapsed links, relay restarts and vanished clients, and quiet relays let everything go |
 | [routing simulations](route.md) | `just test route-sweep`, `just test route-bench` | prefix resolution and forwarding after failures, discovery traffic with and without viewers, and track sharing in the warm routing prototype |
 | [mesh replay](mesh-replay/README.md) | `just test mesh-replay` | how long a mesh of real relays takes to feed every reader again and go quiet after link reopens, a crash, and a roll between the newest release and this checkout, and the control traffic each costs; the guide lists what fails a run |
 | [ts](ts/README.md) | `just test ts` | the subscriber's `export ts` output is IRD-compliant |

@@ -451,6 +451,12 @@ impl Web {
 		configured.then(|| self.health.clone())
 	}
 
+	/// A live handle to the certificates the HTTPS listener serves from
+	/// [`Https::cert`], or `None` before [`bind`](Self::bind) or without `https.listen`.
+	pub fn https_certificates(&self) -> Option<moq_tokio::tls::Certificates> {
+		self.https_tls.as_ref().map(|tls| tls.serve.certificates())
+	}
+
 	/// Build the default web router with `state` applied, returning a
 	/// state-erased [`Router`] an embedder can extend (`merge`/`nest` extra
 	/// routes) before handing it to [`crate::Relay::with_web`] or

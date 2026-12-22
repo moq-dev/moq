@@ -268,7 +268,10 @@ impl Ladder {
 		let (name, source, _) = crate::catalog::candidates(video).next()?;
 		let rungs =
 			crate::catalog::resolve_configured(self, crate::Deinterlace::Auto, options.codec_fallback, name, source)
-				.ok()?;
+				.ok()?
+				.into_iter()
+				.filter_map(|(configured, rung)| Some((configured, rung.ok()?)))
+				.collect();
 		Some((name, rungs))
 	}
 }

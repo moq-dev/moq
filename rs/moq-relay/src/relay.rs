@@ -357,6 +357,15 @@ impl Relay {
 			cluster = cluster.with_advertise(advertise);
 		}
 
+		// The same identity serves QUIC and `tls://`, so it is reported under QUIC unless
+		// the relay is stream-only. Without either there is no certificate to report.
+		let tls_acceptor = server.tls_acceptor();
+		let served = match (addr, &tls_acceptor) {
+			(Some(_), _) => Some(("quic", certificates.clone())),
+			(None, Some(_)) => Some(("tcp", certificates.clone())),
+			(None, None) => None,
+		};
+
 		let sessions = crate::session::Registry::new();
 		let (ready, _) = tokio::sync::watch::channel(Startup::Starting);
 		let http = match config.web.http.listen {
@@ -372,7 +381,7 @@ impl Relay {
 			.with_listen(&config.listen)?
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
-			.with_tls_acceptor(server.tls_acceptor())
+			.with_tls_acceptor(tls_acceptor)
 			.build();
 		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
@@ -407,6 +416,10 @@ impl Relay {
 			.with_listeners(server.accept_health())
 			.with_tokio(tokio_metrics)
 			.bind()?;
+		let internal = internal
+			.with_certificates(served)
+			.with_certificates(web.https_certificates().map(|certs| ("https", certs)))
+			.with_certificates(peers.as_ref().map(|peers| ("cluster", peers.certificates())));
 		let internal = internal.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
 		// Bound but not yet serving: registering here (rather than after the
 		// threads start) is what gives every worker a series from the first

@@ -27,7 +27,8 @@ pub struct Args {
 	/// bitrate or deinterlacing, unless `--codec-fallback` makes a codec other than
 	/// the source's a fallback ranked below the source. The fps cap is
 	/// whole frames per second. A faster source is divided down to the fps
-	/// cap (60 to 30, 50 to 25). The codec defaults to H.264 and the fps to the
+	/// cap (60 to 30, 50 to 25). A rung with an fps cap is left out while the source
+	/// catalog declares no frame rate. The codec defaults to H.264 and the fps to the
 	/// source's. Defaults to a 240p..1080p ladder capped by the default video cap formula.
 	#[usage(long = "rung")]
 	rungs: Vec<RungArg>,

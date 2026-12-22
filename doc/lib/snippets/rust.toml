@@ -15,6 +15,7 @@ url = "2"
 hang = { path = "../../rs/hang", features = ["async"] }
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-archive = { path = "../../rs/moq-archive" }
+moq-audio = { path = "../../rs/moq-audio" }
 moq-e2ee = { path = "../../rs/moq-e2ee" }
 moq-mux = { path = "../../rs/moq-mux", features = ["async"] }
 moq-net = { path = "../../rs/moq-net", features = ["async"] }

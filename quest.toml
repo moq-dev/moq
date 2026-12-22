@@ -84,6 +84,7 @@ inputs = [
     "test/soak/",
     "test/steady/",
     "test/stream-limits/",
+    "test/transcode/",
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
@@ -140,6 +141,7 @@ inputs = [
     "test/soak/",
     "test/steady/",
     "test/stream-limits/",
+    "test/transcode/",
     "test/ts/",
     "test/video-quality/",
     "test/vr/",
@@ -380,6 +382,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["bench/legacy_fuzz.test.py", "bench/legacy_fuzz.py"]
 run = "python3 bench/legacy_fuzz.test.py"
+
+[tests.tooling-swole-base]
+tier = "pr"
+tags = ["tooling"]
+paths = ["bench/swole_base.test.py", "bench/swole_base.py"]
+run = "python3 bench/swole_base.test.py"
 
 [tests.tooling-bench-local]
 tier = "pr"
@@ -807,6 +815,7 @@ paths = [
     "sh/checks.sh",
     "bench/lock.sh",
     "bench/legacy_fuzz.py",
+    "bench/swole_base.py",
     ".github/workflows/nightly.yml",
     ".github/workflows/suite-kani.yml",
     "flake.lock",

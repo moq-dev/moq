@@ -25,6 +25,8 @@ use kodecs_srt::settings::{ConnInitSettings, KeySettings};
 use kodecs_srt::statistics::SocketStatistics;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::rate::Credit;
+
 mod udp;
 
 use udp::Route;
@@ -51,6 +53,9 @@ const MAX_DATAGRAM: usize = 65_535;
 
 /// How long a caller's handshake may take, as libsrt's default `SRTO_CONNTIMEO`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The IPv4, UDP and SRT header bytes kodecs-srt counts on every data packet beside its payload.
+const DATA_HEADERS: usize = 20 + 8 + 16;
 
 /// Converts between kio's clock, which the handles and timers use, and the time since an origin
 /// that kodecs-srt takes. A listener and every connection it opens share one origin.
@@ -93,6 +98,8 @@ pub(crate) struct Connection {
 	abort: oneshot::Sender<()>,
 	/// Why the connection closed, sent before `received` ends; see [`ended`](Self::ended).
 	closed: oneshot::Receiver<Close>,
+	/// What the connection's retransmissions draw on, uncapped by default.
+	credit: Credit,
 }
 
 impl Connection {
@@ -112,8 +119,10 @@ impl Connection {
 		let (report, statistics) = watch::channel(SocketStatistics::default());
 		let (abort, aborted) = oneshot::channel();
 		let (close, closed) = oneshot::channel();
+		let credit = Credit::default();
 		let task = Task {
 			connection: DuplexConnection::new(connection),
+			credit: credit.clone(),
 			clock,
 			socket,
 			buffer: Vec::new(),
@@ -143,6 +152,7 @@ impl Connection {
 			statistics,
 			abort,
 			closed,
+			credit,
 		}
 	}
 
@@ -156,6 +166,11 @@ impl Connection {
 	/// What the handshake settled on, including each direction's TSBPD latency.
 	pub fn settings(&self) -> &ConnectionSettings {
 		&self.settings
+	}
+
+	/// The credit the connection's retransmissions draw on, for an egress to cap and share.
+	pub fn credit(&self) -> Credit {
+		self.credit.clone()
 	}
 
 	/// The most a payload should carry to reach the peer, a whole number of TS packets.
@@ -269,6 +284,8 @@ async fn receive(socket: &Socket, buffer: &mut Vec<u8>) -> Option<(ReceivePacket
 /// The task behind a [`Connection`].
 struct Task {
 	connection: DuplexConnection,
+	/// Charged for each retransmission, or refusing it.
+	credit: Credit,
 	clock: Clock,
 	socket: Arc<Socket>,
 	/// Reused to serialize each packet.
@@ -313,7 +330,7 @@ impl Task {
 				self.report.send_replace(self.connection.statistics().clone());
 				continue;
 			}
-			if let Some(packet) = self.connection.next_packet(now) {
+			if let Some(packet) = self.next_packet(now) {
 				let _ = send(&self.socket, &mut self.buffer, &packet, self.local).await;
 				continue;
 			}
@@ -362,12 +379,25 @@ impl Task {
 		(held, self.released, self.connection.close_cause())
 	}
 
+	/// The next packet to send, skipping each retransmission the connection's [`Credit`] can't
+	/// cover, which the peer's next loss report or the retransmission timeout offers again.
+	///
+	/// A repair costs its whole payload: the TS inside may be encrypted by now, so the overhead
+	/// can't be told apart.
+	fn next_packet(&mut self, now: kodecs_srt::Instant) -> Option<(Packet, SocketAddr)> {
+		let at = self.clock.to_kio(now);
+		self.connection.next_packet_with(now, |repair| {
+			self.credit
+				.repair(repair.wire_size().saturating_sub(DATA_HEADERS) as u64, at)
+		})
+	}
+
 	/// Send the peer a shutdown and stop. kodecs-srt has no public abort, and its idle timeout
 	/// is the public way to queue a shutdown and stop taking the peer's packets.
 	async fn abort(&mut self) {
 		let now = self.clock.now();
 		self.connection.on_peer_idle_timeout(now);
-		while let Some(packet) = self.connection.next_packet(now) {
+		while let Some(packet) = self.next_packet(now) {
 			let _ = send(&self.socket, &mut self.buffer, &packet, self.local).await;
 		}
 	}

@@ -32,5 +32,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Broadcast transcoding upgrades in moq-transcode](/quest/0.22.x/transcode-broadcast/README.md) - audio rungs and codec compatibility extensions
 - [Keep cold transcode rungs off the GPU](/quest/0.24/transcode-cold-rungs.md) - idle resource release

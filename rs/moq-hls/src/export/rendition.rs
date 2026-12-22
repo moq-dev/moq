@@ -4594,8 +4594,7 @@ impl Reach {
 
 	/// The newest sample's pts, which places a pending group once it passes the next line.
 	fn newest(&self) -> Option<moq_net::Timestamp> {
-		let newest = self.stamps.iter().max()?;
-		moq_net::Timestamp::from_nanos(u64::try_from(*newest).ok()?).ok()
+		self.stamps.iter().max().copied().map(super::timestamp)
 	}
 
 	/// Where the last sample starts, which places the group on the grid, and where the content
@@ -4614,7 +4613,6 @@ impl Reach {
 		}
 		self.stamps.sort_unstable();
 		self.stamps.dedup();
-		let timestamp = |nanos: u128| moq_net::Timestamp::from_nanos(u64::try_from(nanos).ok()?).ok();
 		let Some(&newest) = self.stamps.last() else {
 			return (None, None);
 		};
@@ -4629,7 +4627,7 @@ impl Reach {
 			.ends
 			.filter(|end| *end > newest)
 			.or_else(|| step.map(|step| newest + step));
-		(timestamp(newest), end.and_then(timestamp))
+		(Some(super::timestamp(newest)), end.map(super::timestamp))
 	}
 }
 

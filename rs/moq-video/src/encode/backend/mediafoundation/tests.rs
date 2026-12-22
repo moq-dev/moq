@@ -31,7 +31,8 @@ fn dropping_an_activated_mft_shuts_it_down() {
 
 	let _com = ComGuard::new().unwrap();
 	for codec in [Codec::H264, Codec::H265] {
-		let Ok((transform, name)) = enumerate_encoder(OutputFormat::for_codec(codec).subtype, None) else {
+		let format = OutputFormat::for_codec(codec).unwrap();
+		let Ok((transform, name)) = enumerate_encoder(format.subtype, None) else {
 			eprintln!("skipping: no hardware {codec:?} MFT");
 			continue;
 		};

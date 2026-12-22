@@ -1,6 +1,8 @@
 """Nightly reports accept measurements, refuse malformed data, flag regressions, and share one Pages bucket."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -438,7 +440,7 @@ class ReportTest(unittest.TestCase):
         # nightly.sh timed gst's head alone after its pair failed.
         self.swole("kio", {"lock": (100, 100, (1.0, 0.95, 1.05))}, base="c1")
         self.swole("gst", {"catalog": (None, 80, None)})
-        (self.root / "unpaired").write_text("c1 gst\n")
+        (self.root / "unpaired").write_text("c1 gst failed\n")
         combined = report.paired(self.root, "c2")
         self.assertEqual(combined["base"], "c1")
         self.assertEqual(
@@ -448,10 +450,36 @@ class ReportTest(unittest.TestCase):
         (self.root / "paired.json").write_text(json.dumps(combined))
         self.assertEqual(report.gate(self.root), 1)
         # With every pair failed, the comparison still names the base.
-        (self.root / "unpaired").write_text("c1 gst\nc1 kio\n")
+        (self.root / "unpaired").write_text("c1 gst failed\nc1 kio failed\n")
         self.swole("kio", {"lock": (None, 100, None)})
         combined = report.paired(self.root, "c2")
         self.assertEqual((combined["base"], {case["verdict"] for case in combined["cases"]}), ("c1", {"unpaired"}))
+
+    def test_a_swole_mismatch_is_told_apart_from_a_failed_pair(self):
+        # kio paired with the base rebuilt with this commit's swole, which gst's couldn't be.
+        self.swole("kio", {"lock": (100, 100, (1.0, 0.95, 1.05))}, base="c1-rebuilt")
+        self.swole("gst", {"catalog": (None, 80, None)})
+        self.swole("hls", {"export": (None, 90, None)})
+        (self.root / "rebuilt").write_text("c1-rebuilt c1\n")
+        (self.root / "unpaired").write_text("c1 gst swole\nc1 hls failed\n")
+        combined = report.paired(self.root, "c2")
+        # The comparison names the base itself, never the commit rebuilt from it.
+        self.assertEqual(combined["base"], "c1")
+        self.assertEqual(
+            {case["name"]: case["verdict"] for case in combined["cases"]},
+            {"rust/kio/lock": "unchanged", "rust/gst/catalog": "mismatched", "rust/hls/export": "unpaired"},
+        )
+        (self.root / "paired.json").write_text(json.dumps({**combined, "cases": combined["cases"][:1]}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(report.gate(self.root), 1)
+        self.assertIn("1 benchmarks whose pair was skipped for a swole version mismatch", out.getvalue())
+        self.assertNotIn("pair failed", out.getvalue())
+        page = self.root / "paired-page.json"
+        page.write_text(json.dumps({"sources": {"rust": combined}}))
+        html = report.paired_section(page)
+        self.assertIn("Pair skipped for a swole version mismatch, timed alone (1)", html)
+        self.assertIn("Pair failed, timed alone (1)", html)
 
     def test_paired_comparison_publishes_beside_the_trend(self):
         self.paired_reports()

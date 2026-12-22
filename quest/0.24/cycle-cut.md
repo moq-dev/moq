@@ -80,6 +80,9 @@ before executing it.
   smoke clients updated to the APIs being published, the kuic hardware
   comparison when in scope, and a two-relay rolling upgrade and rollback
   against the last published relay with a reader attached through each roll).
+  Attach the report-only relay instructions comparison against `origin/release`
+  (`just bench-profile instructions` for `chat` and `fanout` at 2 and 16
+  workers), which has no pass/fail threshold.
 - Open the cut PR from a branch pinned at the candidate `main` SHA (such as
   `cut/<v>.0`), attaching each result to that SHA in its body so a later push
   visibly invalidates it, and land it through the `release` merge queue.

@@ -28,6 +28,7 @@ mod direct_consume;
 mod drained_claim;
 mod drop_record;
 mod egress_stats;
+mod every_message;
 mod exact;
 mod extensions;
 mod failed_group;

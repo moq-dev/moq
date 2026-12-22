@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `clock::sim` reads `KIO_SIM_SCHEDULE` and `KIO_SIM_PROBE` once per process instead of on every run, so a benchmark timing whole simulated runs counts no environment lookup.
+- `clock::sim` panics once one task is polled 32,768 times without simulated time passing, naming where it was spawned, instead of running a livelock forever.
 
 ## [0.7.2](https://github.com/moq-dev/moq/compare/kio-v0.7.1...kio-v0.7.2) - 2026-12-08
 
