@@ -185,6 +185,11 @@ impl TrackRequests {
 		dispatch!(self, |queue| queue.is_empty())
 	}
 
+	/// The name of each pending request, once per copy.
+	fn names(&self) -> Vec<Arc<str>> {
+		dispatch!(self, |queue| queue.keys().map(|key| key.name.clone()).collect())
+	}
+
 	fn has_handlers(&self) -> bool {
 		dispatch!(self, |queue| queue.has_handlers())
 	}
@@ -449,7 +454,26 @@ impl Producer {
 
 	/// A watch-only handle to whether anyone reads the broadcast. See [`Demand`].
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.alive.token.consume().passive(), self.state.clone())
+		Demand::new(self.alive.token.consume().passive(), self.state.clone(), None)
+	}
+
+	/// [`Self::demand`] counting only the tracks whose name `filter` returns `true` for,
+	/// whether published or still requested, so readers of a status track don't keep an
+	/// idle pipeline running.
+	///
+	/// `filter` must always answer the same for a name, since a track may be judged only once.
+	///
+	/// ```
+	/// let broadcast = moq_net::broadcast::Info::new().produce();
+	/// let demand = broadcast.demand_where(|name| !name.starts_with(".status"));
+	/// assert!(!demand.wanted());
+	/// ```
+	pub fn demand_where(&self, filter: impl Fn(&str) -> bool + Send + Sync + 'static) -> Demand {
+		Demand::new(
+			self.alive.token.consume().passive(),
+			self.state.clone(),
+			Some(Filter(Arc::new(filter))),
+		)
 	}
 
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
@@ -1733,15 +1757,20 @@ impl super::WeakEntry for WeakConsumer {
 
 /// A cloneable, watch-only handle to whether anyone reads a broadcast.
 ///
-/// Obtained from [`Producer::demand`]. The broadcast is wanted while any of its tracks is
+/// Obtained from [`Producer::demand`], or [`Producer::demand_where`] to count only some
+/// tracks. The broadcast is wanted while any of its tracks is
 /// ([`track::Demand::wanted`] is `Some`) or a track request waits for a [`Requests`]
 /// handler, so a publisher can follow its readers without holding every track's producer.
+/// Datagram tracks don't count.
 /// It's a weak handle: it neither keeps the broadcast alive nor counts as demand.
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
 	alive: kio::ConsumerPassive<CloseReason>,
 	state: SharedBroadcast,
+	// The track names that count, or every name without one. Only called with no lock held,
+	// since it's the application's and may read the broadcast.
+	filter: Option<Filter>,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: u64,
 	// One watcher per track, each counting its track in `wanted` while the track is wanted,
@@ -1752,14 +1781,23 @@ pub struct Demand {
 	prev: Option<bool>,
 }
 
+/// The names a [`Demand`] counts.
+#[derive(Clone)]
+struct Filter(Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+// Keeps `Demand` unwind safe whatever the closure captures. Called with no lock held, a filter
+// that panics costs only its own handle the tracks it was judging, never the broadcast's state.
+impl std::panic::UnwindSafe for Filter {}
+impl std::panic::RefUnwindSafe for Filter {}
+
 impl Clone for Demand {
 	fn clone(&self) -> Self {
-		Self::new(self.alive.clone(), self.state.clone())
+		Self::new(self.alive.clone(), self.state.clone(), self.filter.clone())
 	}
 }
 
 impl Demand {
-	fn new(alive: kio::ConsumerPassive<CloseReason>, state: SharedBroadcast) -> Self {
+	fn new(alive: kio::ConsumerPassive<CloseReason>, state: SharedBroadcast, filter: Option<Filter>) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state
@@ -1773,6 +1811,7 @@ impl Demand {
 		Self {
 			alive,
 			state,
+			filter,
 			inbox,
 			watchers: kio::Tasks::new(),
 			wanted: Arc::default(),
@@ -1780,13 +1819,23 @@ impl Demand {
 		}
 	}
 
-	/// Whether the broadcast is open and any of its tracks is wanted or requested right now.
+	/// Whether the broadcast is open and any track it counts is wanted or requested right now.
 	pub fn wanted(&self) -> bool {
 		if self.alive.is_closed() {
 			return false;
 		}
 		let state = self.state.read();
-		!state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted())
+		let Some(Filter(filter)) = &self.filter else {
+			return !state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted());
+		};
+		let mut names = state.requests.names();
+		names.extend(
+			(state.tracks.values())
+				.filter(|track| track.is_wanted())
+				.map(|track| track.name().clone()),
+		);
+		drop(state);
+		names.iter().any(|name| filter(name))
 	}
 
 	/// Resolves to [`wanted`](Self::wanted) once it differs from what this handle last
@@ -1811,24 +1860,31 @@ impl Demand {
 		Poll::Ready(Ok(wanted))
 	}
 
-	/// Watch the tracks cached since the last look, returning whether a track request is
-	/// pending. Parks `waiter` on either changing.
+	/// Watch the counted tracks cached since the last look, returning whether a request for
+	/// one is pending. Parks `waiter` on either changing.
 	fn poll_cached(&mut self, waiter: &kio::Waiter) -> bool {
 		loop {
 			let mut requested = false;
+			let mut names = Vec::new();
 			let polled = self.state.poll(waiter, |state| {
-				requested = !state.requests.is_empty();
+				match self.filter {
+					None => requested = !state.requests.is_empty(),
+					Some(_) => names = state.requests.names(),
+				}
 				match state.demands[self.inbox].is_empty() {
 					true => Poll::Pending,
 					false => Poll::Ready(()),
 				}
 			});
 			let Poll::Ready(mut state) = polled else {
-				return requested;
+				return requested || names.iter().any(|name| self.counts(name));
 			};
 			let cached = std::mem::take(&mut state.demands[self.inbox]);
 			drop(state);
 			for track in cached {
+				if !self.counts(track.name()) {
+					continue;
+				}
 				self.watchers.push(Watcher {
 					track: track.demand(),
 					counted: false,
@@ -1836,6 +1892,10 @@ impl Demand {
 				});
 			}
 		}
+	}
+
+	fn counts(&self, name: &str) -> bool {
+		self.filter.as_ref().is_none_or(|Filter(filter)| filter(name))
 	}
 }
 

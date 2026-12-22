@@ -1518,6 +1518,8 @@ interface Hooks {
 	dropRequest: (request: Request) => void;
 	/** The producer owned by a queued request. */
 	queuedRequestProducer: (request: Request) => Producer;
+	/** Call `fn` as `demand().wanted` changes, in the same turn; one listener per producer. Assigned by `track.ts`. */
+	onTrackWanted: (producer: Producer, fn: (wanted: boolean) => void) => void;
 	/** Count an info lookup as the track's demand until the returned release, called once, runs; assigned by `track.ts`. */
 	holdTrack: (producer: Producer) => () => void;
 	/** The publisher priority from a demanded track's committed {@link Info}; assigned by `track.ts`. */

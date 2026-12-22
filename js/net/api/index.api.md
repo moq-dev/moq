@@ -118,6 +118,10 @@ export namespace Broadcast {
 		tracks(): Broadcast.Tracks;
 		tracksWith(_options: Broadcast.TracksOptions): Broadcast.TracksUpdateCursor;
 	}
+	export class Demand {
+		readonly closed: GetPromise<null>;
+		readonly wanted: Getter<boolean>;
+	}
 	export type Kind = "datagrams" | "track";
 	export type Listed = {
 		info: Datagram.Info;
@@ -133,6 +137,8 @@ export namespace Broadcast {
 		consume(): Broadcast.Consumer;
 		createDatagrams(name: string, info?: Partial<Datagram.Info>): Datagram.Producer | undefined;
 		createTrack(name: string, info?: Track.InfoInit): Track.Producer | undefined;
+		demand(): Broadcast.Demand;
+		demandWhere(filter: (name: string) => boolean): Broadcast.Demand;
 		removeTrack(name: string): void;
 		requests(): Broadcast.Requests;
 		serveMeta(): void;
