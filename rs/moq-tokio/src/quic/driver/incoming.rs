@@ -1,5 +1,6 @@
 #[cfg(test)]
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+use std::net::SocketAddr;
 
 use kuic::connection::Error as ConnectionError;
 
@@ -26,6 +27,17 @@ impl Incoming {
 		state.endpoint.refuse(state.inner);
 	}
 
+	/// Drop this incoming connection attempt without answering, so a real peer retransmits it
+	pub(crate) fn ignore(mut self) {
+		let state = self.0.take().unwrap();
+		state.endpoint.ignore(state.inner);
+	}
+
+	/// Whether the peer has already proven it receives at its address
+	pub(crate) fn address_validated(&self) -> bool {
+		self.0.as_ref().unwrap().inner.remote_address_validated()
+	}
+
 	/// Send a Retry unless the peer has already proven it receives at its address
 	///
 	/// Returns the incoming to accept when the address is validated, by a token from an earlier
@@ -33,8 +45,7 @@ impl Incoming {
 	/// attempt ends. A Retry costs the client a round trip, and spares the server the
 	/// handshake state and the three-times amplification budget a spoofed address would get.
 	pub fn validate_address(mut self) -> Option<Self> {
-		let state = self.0.as_ref().unwrap();
-		if state.inner.remote_address_validated() {
+		if self.address_validated() {
 			return Some(self);
 		}
 		let state = self.0.take().unwrap();
@@ -49,8 +60,7 @@ impl Incoming {
 	}
 
 	/// The peer's UDP address
-	#[cfg(test)]
-	pub(super) fn remote_address(&self) -> SocketAddr {
+	pub(crate) fn remote_address(&self) -> SocketAddr {
 		self.0.as_ref().unwrap().inner.remote_address()
 	}
 }

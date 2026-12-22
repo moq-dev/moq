@@ -11,6 +11,7 @@ use moq_crypto::tls::FingerprintVerifier;
 use std::net;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The transport config the resolved quic knobs describe, for either role.
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
@@ -808,6 +809,48 @@ pub(crate) struct Server {
 	pub(crate) tls: crate::tls::Serve,
 	/// Reloads the QUIC-LB peers for as long as the server runs.
 	_peers: Option<crate::util::Watcher>,
+	backlog: Backlog,
+}
+
+/// How many handshakes a listener holds in each [`Backlog`] budget.
+const BACKLOG: usize = 1024;
+
+/// A listener's handshake budgets, one for peers that have proven their address and one for
+/// those that have not.
+struct Backlog {
+	unvalidated: Arc<Semaphore>,
+	validated: Arc<Semaphore>,
+}
+
+impl Backlog {
+	fn new(size: usize) -> Self {
+		Self {
+			unvalidated: Arc::new(Semaphore::new(size)),
+			validated: Arc::new(Semaphore::new(size)),
+		}
+	}
+
+	/// Admit `incoming`, or ask it to prove its address once too many unproven ones are pending.
+	fn enter(
+		&self,
+		incoming: driver::endpoint::Incoming,
+	) -> Option<(driver::endpoint::Incoming, OwnedSemaphorePermit)> {
+		let validated = incoming.address_validated();
+		let budget = if validated { &self.validated } else { &self.unvalidated };
+		if let Ok(permit) = budget.clone().try_acquire_owned() {
+			return Some((incoming, permit));
+		}
+		let remote = incoming.remote_address();
+		if validated {
+			tracing::debug!(%remote, "dropping a handshake over the backlog");
+			// Dropped rather than refused: a real peer retransmits and lands once a handshake ends.
+			incoming.ignore();
+		} else {
+			tracing::debug!(%remote, "sending a Retry over the backlog");
+			incoming.validate_address();
+		}
+		None
+	}
 }
 
 pub(crate) struct Options {
@@ -975,6 +1018,7 @@ impl Server {
 			simulated: on_sim,
 			tls: served,
 			_peers: peers,
+			backlog: Backlog::new(BACKLOG),
 		})
 	}
 
@@ -988,8 +1032,31 @@ impl Server {
 		}
 	}
 
+	/// Bound the listener to `size` handshakes per budget, for tests that fill it.
+	#[cfg(test)]
+	pub(crate) fn set_backlog(&mut self, size: usize) {
+		self.backlog = Backlog::new(size);
+	}
+
+	#[cfg(test)]
 	pub fn accept(&self) -> impl std::future::Future<Output = Option<driver::endpoint::Incoming>> + '_ {
 		self.quic.accept()
+	}
+
+	/// The next connection attempt within the listener's handshake bound, and its place in it,
+	/// held until the handshake ends.
+	///
+	/// Attempts over the bound are answered or dropped here, before they hold any state.
+	pub(crate) async fn accept_with_admission(&self) -> Option<(driver::endpoint::Incoming, OwnedSemaphorePermit)> {
+		// Yield between batches of rejected attempts: the caller also has finished handshakes and
+		// other listeners to serve.
+		let mut budget = kio::coop::Budget::new(32);
+		loop {
+			kio::wait(|waiter| budget.poll_yield(waiter)).await;
+			if let Some(admitted) = self.backlog.enter(self.quic.accept().await?) {
+				return Some(admitted);
+			}
+		}
 	}
 
 	pub fn certificates(&self) -> crate::tls::Certificates {
@@ -1216,6 +1283,9 @@ fn read_peers(path: &std::path::Path, own: &ServerId, bind: net::SocketAddr) -> 
 	}
 	Ok(map)
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod test;
 
 #[cfg(test)]
 mod tests {

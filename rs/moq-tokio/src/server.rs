@@ -23,17 +23,32 @@ use futures::{
 	stream::{FuturesUnordered, StreamExt},
 };
 
-fn accept_quic(
-	conn: crate::quic::driver::endpoint::Incoming,
+struct QuicAccept {
 	server: moq_net::Server,
 	local: Option<net::SocketAddr>,
 	alpns: Vec<&'static str>,
 	tls: crate::tls::Serve,
 	deadline: Option<kio::clock::Instant>,
 	active: Admitted,
+	/// The handshake's place in the listener's backlog.
+	pre_handshake: tokio::sync::OwnedSemaphorePermit,
+}
+
+fn accept_quic(
+	conn: crate::quic::driver::endpoint::Incoming,
+	options: QuicAccept,
 ) -> BoxFuture<'static, Option<crate::Result<Request>>> {
 	Box::pin(crate::panic::isolate(
 		async move {
+			let QuicAccept {
+				server,
+				local,
+				alpns,
+				tls,
+				deadline,
+				active,
+				pre_handshake,
+			} = options;
 			let Accepted {
 				session,
 				url,
@@ -41,6 +56,7 @@ fn accept_quic(
 				authority,
 				mut link,
 			} = within(deadline, crate::quic::accept(conn, alpns, tls)).await?;
+			drop(pre_handshake);
 			link.local = local;
 			let under = Under::Quic(session.connection().clone());
 			let transport = match url {
@@ -603,7 +619,7 @@ impl Server {
 				// driver does while we accept.
 				let quic_accept = async {
 					if let Some(quic) = self.quic.as_mut() {
-						return Some(quic.accept().await);
+						return Some(quic.accept_with_admission().await);
 					}
 					None
 				};
@@ -632,10 +648,10 @@ impl Server {
 
 				let result = tokio::select! {
 					Some(request) = stream_accept => request.map(|request| Some(Ok(request))),
-					Some(conn) = quic_accept => {
+					Some(result) = quic_accept => {
 						// The process would keep its other listeners and silently drop
 						// QUIC, so stop accepting at all and let the owner fail loudly.
-						let Some(conn) = conn else {
+						let Some((conn, pre_handshake)) = result else {
 							self.shutdown().await;
 							return Err(Error::Accept(Transport::Quic));
 						};
@@ -647,7 +663,18 @@ impl Server {
 							conn.refuse();
 							continue;
 						};
-						let handshake = accept_quic(conn, setup.server.clone(), local, alpns, tls, deadline, active);
+						let handshake = accept_quic(
+							conn,
+							QuicAccept {
+								server: setup.server.clone(),
+								local,
+								alpns,
+								tls,
+								deadline,
+								active,
+								pre_handshake,
+							},
+						);
 						if crate::runtime::Spawner::current().multi_thread() {
 							self.handshakes.spawn(handshake);
 						} else {
