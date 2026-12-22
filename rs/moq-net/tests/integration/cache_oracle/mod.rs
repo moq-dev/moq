@@ -114,6 +114,7 @@ fn a_fixed_bug_stays_fixed() {
 		"reached_group_evicted",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
+		"supersession_across_refetch",
 		"told_drop_widened",
 	];
 	for (name, case) in cases {

@@ -33,6 +33,10 @@ pub(super) struct Slot {
 	// the group before it (see [`CacheState::arrival`]). Read on the pool's clock.
 	pub(super) arrived: crate::clock::Instant,
 
+	// When the group first arrived on the live feed, which a copy landing in its place again
+	// keeps: the group before it was superseded then, not when this one came back.
+	pub(super) succeeded: crate::clock::Instant,
+
 	// A fetched copy of a live `group` that the feed started past the frames a fetch
 	// asked for. One that runs to the end of the group is served in the live group's
 	// place while it lasts; `group` stays the slot, still written by the feed,
