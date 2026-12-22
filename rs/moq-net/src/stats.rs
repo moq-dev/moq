@@ -659,7 +659,8 @@ pub struct Traffic {
 	/// subscribers are consistently behind the live edge.
 	pub stale: Content,
 	/// Egress on transports that observe peer acknowledgments. Each report weighs the
-	/// timed bytes produced for each viewer by the lag of its last acknowledged frame.
+	/// timed bytes produced for each viewer by the lag of its last acknowledged frame,
+	/// which small frames can trail by under 128 bytes of the stream.
 	#[serde(skip_serializing_if = "Histogram::is_empty")]
 	pub lag: Histogram,
 	/// Written payload still unacknowledged at stream end. A partial frame
@@ -3219,6 +3220,10 @@ impl Delivery {
 			discard(&frame, self.through, self.written, &mut self.discarded);
 		}
 		self.frames.shrink();
+		// Nothing after what was sent is delivered now.
+		while self.stamps.pop_back_if(|stamp| stamp.0 > sent).is_some() {}
+		shrink(&mut self.stamps);
+		self.coming = VecDeque::new();
 	}
 
 	/// Whether stream offset `written` falls strictly within a waiting frame's payload.
