@@ -117,6 +117,7 @@ fn a_fixed_bug_stays_fixed() {
 		"history_below_cache_floor",
 		"miss_under_pending_start",
 		"oldest_start_from_upstream",
+		"parked_stream_failed",
 		"reached_group_evicted",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
