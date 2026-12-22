@@ -125,12 +125,36 @@ and the client unpublishing or disconnecting does the same at the remote. The
 client runs at the remote's pace, as it would dialing the remote directly, and
 nothing is transcoded, so the remote must take the client's codecs and framing.
 
-For custom fanout, independent failure isolation, or mid-stream target switching,
+To keep the remote running when the local broadcast fails (a refused path, a timestamp
+restart), pass `Isolation::ProtectRemote` to `Publish::forward_with`, which reports how
+each leg ended:
+
+```rust
+let ended = publish
+    .forward_with(moq_rtmp::Import::new(&origin, path), dial, moq_rtmp::Isolation::ProtectRemote)
+    .await;
+if let Err(err) = &ended.local {
+    tracing::warn!(%err, "the broadcast failed");
+}
+ended.remote?;
+```
+
+For custom fanout, other failure policies, or mid-stream target switching,
 call `Publish::open` to read raw `Message`s (`Audio`, `Video`, `Data`) directly
 and feed them into any number of `Import::open` (`Importer`) and `Client::forward`
 (`Forward`) sinks under your own scheduling and failover policy. `open` tells the
 client its publish succeeded, so open the sinks it needs first (`Import::open`
-reserves the broadcast path) and `reject` the publish when one fails.
+reserves the broadcast path) and `reject` the publish when one fails. Race that
+work against `Publish::closed`, which resolves when the client hangs up:
+
+```rust
+let remote = tokio::select! {
+    biased;
+    err = publish.closed() => return Err(err.into()),
+    remote = dial => remote?,
+};
+let published = publish.open().await?;
+```
 
 ## CLI
 
