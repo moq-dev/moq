@@ -6179,10 +6179,14 @@ impl TrackRun {
 			}
 			return ranges.waiting.len() > ranges.edge.len() + ranges.feed.len();
 		}
+		// One from the oldest group resolves here at once, but only the upstream knows which
+		// group that is.
 		self.track
 			.resolved_keys(ranges.waiting.keys().copied())
 			.iter()
-			.any(Option::is_none)
+			.any(|resolved| {
+				resolved.is_none_or(|range| !range.floored && range.end.is_none_or(|end| range.start < end))
+			})
 	}
 
 	/// Lite-07, on a track that ended before its first group: its SUBSCRIBE_END at group 0

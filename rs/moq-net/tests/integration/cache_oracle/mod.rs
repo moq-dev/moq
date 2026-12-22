@@ -107,6 +107,7 @@ fn a_fixed_bug_stays_fixed() {
 		"backfill_verdicts_after_handover",
 		"copy_past_its_max_age",
 		"history_below_cache_floor",
+		"oldest_start_from_upstream",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
 		"told_drop_widened",
