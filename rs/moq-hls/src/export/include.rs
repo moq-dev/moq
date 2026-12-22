@@ -8,9 +8,7 @@ use std::time::Duration;
 use hang::catalog::Include;
 use moq_mux::catalog::hang::Catalog;
 
-#[cfg(feature = "server")]
-use super::Rendition;
-use super::{Kind, driver, master, renditions};
+use super::{Kind, Rendition, driver, master, renditions};
 
 #[derive(Clone)]
 pub(super) struct Producer {
@@ -196,9 +194,27 @@ impl Producer {
 		query: Option<&str>,
 		sources: &mut super::Sources,
 	) -> (Vec<master::VideoVariant>, Vec<master::LiveAudio>) {
-		let state = self.state.read();
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
+		for (rendition, uri, id) in self.playlists(parent, query) {
+			rendition.add_sources(sources);
+			match rendition.kind {
+				Kind::Video => video.push(master::VideoVariant {
+					uri,
+					bandwidth: rendition.bandwidth(),
+					width: rendition.width,
+					height: rendition.height,
+					codec: rendition.codec.clone(),
+				}),
+				Kind::Audio => audio.push(rendition.audio_variant(uri, Some(&id))),
+			}
+		}
+		(video, audio)
+	}
+
+	pub(super) fn playlists(&self, parent: &str, query: Option<&str>) -> Vec<(Arc<Rendition>, String, String)> {
+		let mut listed = Vec::new();
+		let state = self.state.read();
 		for (id, entry) in &state.entries {
 			let current = entry.current.read();
 			let Current::Online(identity) = &*current else { continue };
@@ -212,23 +228,12 @@ impl Producer {
 				{
 					continue;
 				}
-				rendition.add_sources(sources);
 				let uri = master::include_uri(parent, id, &identity.id, &rendition, query);
-				match rendition.kind {
-					Kind::Video => video.push(master::VideoVariant {
-						uri,
-						bandwidth: rendition.bandwidth(),
-						width: rendition.width,
-						height: rendition.height,
-						codec: rendition.codec.clone(),
-					}),
-					Kind::Audio => audio.push(rendition.audio_variant(uri, Some(id))),
-				}
+				listed.push((rendition, uri, id.to_string()));
 			}
 		}
-		(video, audio)
+		listed
 	}
-
 	#[cfg(feature = "server")]
 	#[kio::wrapper]
 	pub fn poll_rendition(

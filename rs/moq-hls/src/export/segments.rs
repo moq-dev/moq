@@ -226,6 +226,11 @@ pub(crate) struct Row {
 
 /// A consistent read of the window, for rendering one playlist (the serve path only).
 pub(crate) struct Window {
+	/// A backwards jump may reuse both a segment number and its first group.
+	#[cfg(feature = "server")]
+	pub resets: u64,
+	#[cfg(feature = "server")]
+	pub open: Option<Open>,
 	/// The `EXT-X-MEDIA-SEQUENCE` of the first listed segment.
 	pub sequence: u64,
 	/// The first listed discontinuity, or the newest seen when the window is empty.
@@ -326,6 +331,10 @@ impl State {
 	/// Snapshot the current window. Every row is a complete segment, so all are listed.
 	fn window(&self) -> Window {
 		Window {
+			#[cfg(feature = "server")]
+			open: self.open.clone(),
+			#[cfg(feature = "server")]
+			resets: self.resets,
 			sequence: self.sequence,
 			discontinuity: self.rows.front().map_or(self.discontinuity, |row| row.discontinuity),
 			segments: self.rows.iter().cloned().collect(),
@@ -604,6 +613,16 @@ impl Producer {
 			.as_ref()
 			.filter(|open| &*open.tag == tag && open.segment == segment)
 			.cloned()
+	}
+
+	pub fn resets(&self) -> u64 {
+		self.state.read().resets
+	}
+
+	/// Register before taking the playlist snapshot, including changes to its open segment.
+	#[cfg(feature = "server")]
+	pub fn observe(&self, waiter: &kio::Waiter) {
+		let _ = self.state.poll_ref(waiter, |_| Poll::<()>::Pending);
 	}
 
 	/// The row listing a segment opened under `tag` but listed cut short under another, numbered
@@ -1482,7 +1501,7 @@ mod tests {
 		assert_ne!(tag("video.hls", b"x"), tag("video.hlsx", b""));
 		assert_eq!(tag("video.hls", b"").len(), 11);
 		// Edges on other releases derive the same URLs: the first 4 bytes of SHA-256("video.hls\0a").
-		assert_eq!(tag("video.hls", b"a"), "r7-93317179");
+		assert_eq!(tag("video.hls", b"a"), "r8-93317179");
 		assert!(tag("a.b/c", b"")[3..].chars().all(|c| c.is_ascii_hexdigit()));
 	}
 

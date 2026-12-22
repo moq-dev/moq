@@ -35,10 +35,6 @@ Context: `test/video/hls.browser.ts:23-26,89-104` and `rs/moq-hls/tests/integrat
 
 Public API: none. Wire: none.
 
-## Required
-
-- [Serve LL-HLS playlists with blocking reload](/quest/0.22.x/ll-hls/playlist.md) - provides LL-HLS part playlists and `_HLS_part` blocking reload
-
 ## Closes
 
 - [#12750](https://github.com/moq-dev/moq/issues/12750)
