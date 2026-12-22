@@ -2,7 +2,7 @@ use super::*;
 
 /// Upstream feed state, protocol capabilities, and range-start/join resolution tables for a
 /// copy populated from a remote or session source.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Upstream {
 	/// The upstream publisher's Largest Object, retained even on a fetch-only copy, with the
 	/// track's largest position once it was reported: anything received past that outdates it.

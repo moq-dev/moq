@@ -169,14 +169,15 @@ async fn a_finished_logical_track_does_not_warn() {
 		let request = track::Request::new(broadcast, "catalog.json");
 		let consumer = request.consume();
 		let weak = request.weak();
+		let requests = request.requests();
 		let accepted = request.accept(track::Info::default());
-		accepted.received();
-		let feed = crate::model::resume::Feed::new(accepted.clone(), weak.clone(), routes.consume());
+		let feed = crate::model::resume::Feed::new(accepted.clone(), requests.clone(), weak.clone(), routes.consume());
 		let mut io = TrackIo {
 			ready: crate::util::QueueWake::new("catalog.json".into(), kio::Queue::new()),
 			park: Default::default(),
 			logical: Logical::Accepted(accepted),
 			feed: Some(feed),
+			requests,
 
 			weak,
 			routes,

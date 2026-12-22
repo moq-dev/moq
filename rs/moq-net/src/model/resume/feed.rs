@@ -41,6 +41,10 @@ struct Source {
 	generation: u64,
 	copy: track::Consumer,
 	sub: Option<(Subscription, track::Subscriber)>,
+	/// Kept while pending: dropping it withdraws the demand from a session mid-handshake.
+	subscribing: Option<(Subscription, track::Subscribing)>,
+	/// The newest live join `sub` was asked for: a join takes only an answer newer than itself.
+	joined: Option<u64>,
 	lent: Arc<Lent>,
 	/// The live subscription returned everything it will.
 	drained: bool,
@@ -51,10 +55,14 @@ struct Filling {
 	fill: FillGroups,
 	generation: Option<u64>,
 	asked: Option<(std::ops::Range<u64>, Asking)>,
+	/// The fetched groups, read here until the fill ends: a source cancels a group nobody reads,
+	/// and the logical track's reader arrives only after the insert.
+	held: Vec<group::Consumer>,
 }
 
 enum Asking {
 	One(kio::Pending<track::Fetching>),
+	Asked(Box<track::Subscribing>),
 	Run(Box<track::Subscriber>),
 }
 
@@ -73,10 +81,16 @@ pub(in super::super) struct Feed {
 }
 
 impl Feed {
-	pub(in super::super) fn new(logical: track::Producer, weak: track::TrackWeak, routes: Consumer) -> Self {
+	pub(in super::super) fn new(
+		logical: track::Producer,
+		requests: track::Requests,
+		weak: track::TrackWeak,
+		routes: Consumer,
+	) -> Self {
+		logical.received();
 		logical.front(routes.clone());
 		Self {
-			requests: logical.requests(),
+			requests,
 			logical,
 			weak,
 			routes,
@@ -91,6 +105,7 @@ impl Feed {
 	/// Hand everything the serving copy has ready to the logical track.
 	pub(in super::super) fn poll(&mut self, waiter: &kio::Waiter) {
 		self.follow_route(waiter);
+		self.mirror(waiter);
 		self.follow_demand(waiter);
 		// Each step can make another ready, such as a group landing for a fill.
 		loop {
@@ -102,7 +117,14 @@ impl Feed {
 			}
 		}
 		self.poll_open(waiter);
+		self.mirror(waiter);
 		self.poll_end(waiter);
+	}
+
+	fn mirror(&self, waiter: &kio::Waiter) {
+		if let Some(source) = &self.source {
+			self.logical.mirror(&source.copy, waiter);
+		}
 	}
 
 	fn follow_route(&mut self, waiter: &kio::Waiter) {
@@ -135,6 +157,8 @@ impl Feed {
 			}),
 			copy,
 			sub: None,
+			subscribing: None,
+			joined: None,
 			drained: false,
 		});
 	}
@@ -181,30 +205,46 @@ impl Feed {
 		self.weak.watch_subscription(waiter);
 		let demand = self.demand();
 		let Some(source) = &mut self.source else { return };
-		match (demand, &mut source.sub) {
-			(None, sub) => *sub = None,
-			(Some(demand), Some((asked, sub))) => {
-				if *asked != demand {
-					let _ = sub.update(demand.clone());
-					*asked = demand;
-					source.drained = false;
-				}
+		let Some(demand) = demand else {
+			source.sub = None;
+			source.subscribing = None;
+			return;
+		};
+		let joined = demand.joins.iter().map(|join| join.since).max();
+		let newer = joined > source.joined;
+		if newer || source.subscribing.is_some() || source.sub.is_none() {
+			if newer {
+				source.joined = joined;
+				source.subscribing = None;
 			}
-			(Some(demand), sub) => {
-				let mut subscribing = source.copy.subscribe(demand.clone()).into_inner();
-				if let Poll::Ready(Ok(subscribed)) = kio::Task::poll(&mut subscribing, waiter) {
-					*sub = Some((demand, subscribed));
+			let (asked, mut subscribing) = source
+				.subscribing
+				.take()
+				.unwrap_or_else(|| (demand.clone(), source.copy.subscribe(demand.clone()).into_inner()));
+			match kio::Task::poll(&mut subscribing, waiter) {
+				Poll::Pending => source.subscribing = Some((asked, subscribing)),
+				// A failed copy ends through `poll_end`, or a route replaces it.
+				Poll::Ready(Err(_)) => {}
+				Poll::Ready(Ok(sub)) => {
+					source.sub = Some((asked, sub));
 					source.drained = false;
 				}
 			}
 		}
+		if let Some((asked, sub)) = &mut source.sub
+			&& *asked != demand
+		{
+			let _ = sub.update(demand.clone());
+			*asked = demand;
+			source.drained = false;
+		}
 	}
 
-	fn insert(&mut self, groups: Vec<(u64, bool)>) -> bool {
+	fn insert(&mut self, groups: Vec<(u64, bool)>, start: Option<u64>) -> bool {
 		let Some(source) = &self.source else { return false };
 		let mut handles = Vec::new();
 		for (key, live) in groups {
-			if let Some(handle) = source.copy.lend(key) {
+			if let Some(handle) = source.copy.lend(key, start) {
 				handles.push((handle.lend(source.lent.clone()), live));
 			}
 		}
@@ -240,7 +280,7 @@ impl Feed {
 				}
 			}
 		}
-		self.insert(groups)
+		self.insert(groups, None)
 	}
 
 	fn poll_drops(&mut self, waiter: &kio::Waiter) -> bool {
@@ -250,7 +290,14 @@ impl Feed {
 			&& let Some((_, sub)) = &mut source.sub
 		{
 			while let Poll::Ready((run, hole)) = sub.poll_drop(waiter) {
-				self.logical.give_up(run, hole);
+				// What it handed over it no longer owes, whoever read it.
+				let runs = match hole {
+					Hole::Skip => vec![run],
+					_ => self.logical.unarrived(run),
+				};
+				for run in runs {
+					self.logical.give_up(run, hole.clone());
+				}
 				progress = true;
 			}
 		}
@@ -263,6 +310,7 @@ impl Feed {
 				fill,
 				generation: None,
 				asked: None,
+				held: Vec::new(),
 			});
 		}
 		let mut progress = false;
@@ -310,11 +358,7 @@ impl Feed {
 					false => {
 						let range = track::Range::span(Some(run.start), Some(run.end)).unwrap_or(track::Range::ALL);
 						let demand = Subscription::default().with_ranges([range]);
-						let mut subscribing = source.copy.subscribe(demand).into_inner();
-						match kio::Task::poll(&mut subscribing, waiter) {
-							Poll::Ready(Ok(sub)) => Asking::Run(Box::new(sub)),
-							_ => return true,
-						}
+						Asking::Asked(Box::new(source.copy.subscribe(demand).into_inner()))
 					}
 				};
 				filling.asked = Some((run.clone(), asking));
@@ -325,10 +369,11 @@ impl Feed {
 			match asking {
 				Asking::One(fetch) => match kio::Task::poll(&mut **fetch, waiter) {
 					Poll::Pending => return true,
-					Poll::Ready(Ok(_held)) => {
+					Poll::Ready(Ok(held)) => {
+						filling.held.push(held);
 						filling.asked = None;
 						*progress = true;
-						if !self.insert(vec![(asked.start, false)]) {
+						if !self.insert(vec![(asked.start, false)], Some(filling.fill.frame_start(asked.start))) {
 							filling
 								.fill
 								.refuse_groups(asked, Error::Stream(StreamError::NotFound));
@@ -347,6 +392,10 @@ impl Feed {
 						}
 					}
 				},
+				Asking::Asked(subscribing) => match kio::Task::poll(&mut **subscribing, waiter) {
+					Poll::Ready(Ok(sub)) => *asking = Asking::Run(Box::new(sub)),
+					_ => return true,
+				},
 				Asking::Run(sub) => {
 					while let Poll::Ready((run, hole)) = sub.poll_drop(waiter) {
 						if failed {
@@ -364,7 +413,8 @@ impl Feed {
 						Poll::Ready(Ok(Some(group))) => {
 							*progress = true;
 							let key = group.start;
-							if !self.insert(vec![(key, false)]) {
+							filling.held.push(group);
+							if !self.insert(vec![(key, false)], None) {
 								filling
 									.fill
 									.refuse_groups(key..key + 1, Error::Stream(StreamError::NotFound));

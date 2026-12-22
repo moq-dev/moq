@@ -3,8 +3,14 @@ use super::*;
 
 impl Consumer {
 	/// The copy serving group `key` here, for a front's logical track to borrow.
-	pub(in super::super) fn lend(&self, key: u64) -> Option<group::Handle> {
-		self.with_state(|state| state?.read().cached_handle(key))
+	///
+	/// A track may hold several copies of a key, so prefer one that covers a read from `start`.
+	pub(in super::super) fn lend(&self, key: u64, start: Option<u64>) -> Option<group::Handle> {
+		self.with_state(|state| {
+			let state = state?.read();
+			let covering = start.and_then(|start| state.covering_range(key, group::Bounds { start, end: None }).cloned());
+			covering.or_else(|| state.cached_handle(key))
+		})
 	}
 }
 
@@ -27,6 +33,56 @@ impl Producer {
 		if let Ok(mut state) = self.modify() {
 			state.data.front = Some(routes);
 		}
+	}
+
+	/// Take what `source` knows of its upstream's feed: where it starts, how it answered each
+	/// range, and whether it is live. A front's copy is that session's copy once removed.
+	pub(in super::super) fn mirror(&self, source: &Consumer, waiter: &kio::Waiter) {
+		let Some((mut upstream, largest)) = source.with_state(|state| {
+			let mut found = None;
+			let _ = state?.poll(waiter, |state| {
+				found = Some((state.data.upstream.clone(), state.newest()));
+				Poll::<()>::Pending
+			});
+			found.or_else(|| Some((state?.read().data.upstream.clone(), None)))
+		}) else {
+			return;
+		};
+		let _ = largest;
+		if upstream.anchors == Anchors::Local {
+			// It holds everything there is, but this track holds only what readers asked for.
+			upstream.anchors = Anchors::Refused;
+		}
+		upstream.placing = self.state.read().data.upstream.placing;
+		if self.state.read().data.upstream == upstream {
+			return;
+		}
+		if let Ok(mut state) = self.modify() {
+			upstream.placing += 1;
+			if upstream.proven && !state.data.upstream.proven {
+				state.data.production.arrivals.prove();
+			}
+			state.data.upstream = upstream;
+		}
+	}
+
+	/// The part of `groups` this track never took in.
+	pub(in super::super) fn unarrived(&self, groups: ops::Range<u64>) -> Vec<ops::Range<u64>> {
+		let state = self.state.read();
+		let arrivals = &state.data.production.arrivals;
+		let mut runs = Vec::new();
+		let mut at = groups.start;
+		while at < groups.end {
+			match arrivals.run_end(at) {
+				Some(end) if end > at => at = end,
+				_ => {
+					let next = arrivals.next_run_start(at).unwrap_or(groups.end).clamp(at + 1, groups.end);
+					runs.push(at..next);
+					at = next;
+				}
+			}
+		}
+		runs
 	}
 
 	/// Forget every verdict but a skip: the copy that gave it no longer serves.

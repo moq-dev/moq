@@ -1332,10 +1332,36 @@ fn report() {
 	});
 	let mut failed = 0;
 	for index in 0..count {
-		let case = case().new_tree(&mut runner).unwrap().current();
-		if let Err(err) = caught(&case) {
+		let mut tree = case().new_tree(&mut runner).unwrap();
+		if let Err(mut err) = caught(&tree.current()) {
 			failed += 1;
 			eprintln!("RANDOM {index}: {err}");
+			// Shrunk as proptest does, kept to one kind of failure by its message's first words.
+			let kind = |err: &TestCaseError| {
+				let text = err.to_string();
+				let text = text.split_once(": ").map_or("", |(_, text)| text);
+				text.split_once(": ").map_or("", |(_, text)| text).split(' ').next().unwrap_or("").to_string()
+			};
+			let wanted = kind(&err);
+			let mut least = tree.current();
+			for _ in 0..3000 {
+				let moved = match caught(&tree.current()) {
+					Err(found) if kind(&found) == wanted => {
+						least = tree.current();
+						err = found;
+						tree.simplify()
+					}
+					_ => tree.complicate(),
+				};
+				if !moved {
+					break;
+				}
+			}
+			eprintln!("SHRUNK {index}: {err}");
+			for op in &least.ops {
+				eprintln!("SHRUNK {index}   {}", serde_json::to_string(op).unwrap());
+			}
+			eprintln!("SHRUNK {index}   finish {}", least.finish);
 		}
 	}
 	eprintln!("RANDOM {failed} of {count} failed");

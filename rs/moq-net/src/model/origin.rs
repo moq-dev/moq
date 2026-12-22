@@ -5587,6 +5587,8 @@ struct TrackIo {
 	logical: Logical,
 	/// SPIKE: what fills the logical track from the serving copy, once accepted.
 	feed: Option<super::resume::Feed>,
+	/// Held from the request on, so a fetch made before the info arrived finds a handler.
+	requests: track::Requests,
 	/// Whether anyone reads the logical track.
 	weak: track::TrackWeak,
 	/// Which copy serves the track, and how it ends; see [`super::resume`].
@@ -6309,6 +6311,26 @@ impl Logical {
 	}
 }
 
+/// Start feeding the logical track once it is accepted.
+fn open_feed(
+	feed: &mut Option<super::resume::Feed>,
+	logical: &Logical,
+	requests: &track::Requests,
+	weak: &track::TrackWeak,
+	routes: &super::resume::Producer,
+) {
+	if feed.is_none()
+		&& let Logical::Accepted(accepted) = logical
+	{
+		*feed = Some(super::resume::Feed::new(
+			accepted.clone(),
+			requests.clone(),
+			weak.clone(),
+			routes.consume(),
+		));
+	}
+}
+
 impl TrackIo {
 	/// Whether anyone reads the track: a reader of the open track, or anything still holding
 	/// a finished one whose reads move with the front, such as a fetch of a group below its
@@ -6326,16 +6348,7 @@ impl TrackIo {
 		if let Some(info) = asked.info.clone() {
 			self.logical.accept(info);
 		}
-		if self.feed.is_none()
-			&& let Logical::Accepted(accepted) = &self.logical
-		{
-			accepted.received();
-			self.feed = Some(super::resume::Feed::new(
-				accepted.clone(),
-				self.weak.clone(),
-				self.routes.consume(),
-			));
-		}
+		open_feed(&mut self.feed, &self.logical, &self.requests, &self.weak, &self.routes);
 		self.routes.splice(asked.copy.clone(), asked.staged);
 		self.copy = Some((asked.source, asked.copy, asked.query));
 		self.held = asked.sub;
@@ -6466,6 +6479,8 @@ struct InFlight {
 	// subscription, which follows their demand as it did while the front served it.
 	logical: Logical,
 	feed: Option<super::resume::Feed>,
+	/// Held from the request on, so a fetch made before the info arrived finds a handler.
+	requests: track::Requests,
 	query: track::Resolving,
 	held: Option<super::resume::Held>,
 }
@@ -6600,7 +6615,10 @@ impl kio::Task for FrontServeRun {
 			if let Logical::Requested(request) = &mut io.logical {
 				request.watch_subscription(waiter);
 				match io.query.poll_ok(waiter) {
-					Poll::Ready(Ok(info)) => io.logical.accept(info),
+					Poll::Ready(Ok(info)) => {
+						io.logical.accept(info);
+						open_feed(&mut io.feed, &io.logical, &io.requests, &io.weak, &io.routes);
+					}
 					Poll::Ready(Err(err)) => {
 						// No metadata ever arrived: a lost route cannot answer the request.
 						let refusal = match err.retryable() {
@@ -7818,6 +7836,7 @@ impl kio::Task for FrontServe {
 									routes,
 									logical,
 									feed,
+									requests,
 									held,
 									..
 								} = io;
@@ -7827,6 +7846,7 @@ impl kio::Task for FrontServe {
 									end: err.clone(),
 									logical,
 									feed,
+									requests,
 									query,
 									held,
 								});
@@ -7875,6 +7895,7 @@ impl kio::Task for FrontServe {
 							ready: track_ready,
 							park: Default::default(),
 							weak: request.weak(),
+							requests: request.requests(),
 							logical: Logical::Requested(request),
 							feed: None,
 							routes,

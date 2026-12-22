@@ -464,7 +464,7 @@ impl Info {
 
 /// Whether a track's cache reflects its live feed; see [`TrackState::set_idle`]. Each
 /// state holds what only that feed knows, so nothing an ended feed set outlives it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Feed {
 	/// Readers take from the cache.
 	Live {
