@@ -2004,6 +2004,8 @@ export class Producer {
 	// subscription's grace after a later arrival opened it, as the session's tail does, so this
 	// holds only the gaps still worth waiting for.
 	#arrivals = new Ledger();
+	// Counts the arrivals' runs against the session once proven; see `hooks.proveTrack`.
+	#countArrivals?: (size: number) => void;
 	// What this track's own publisher produced since its last append, which skips every
 	// key below it that never arrived and was not given up: the producer moved on. The
 	// arrivals cannot say so, since a gap folds into them once nobody waits for it. Only
@@ -2413,6 +2415,7 @@ export class Producer {
 		if (!accounted) return;
 		// Only a gap folds, so an in-order feed never reads the subscription.
 		if (this.#arrivals.hasGaps()) this.#arrivals.expire(at, this.#grace());
+		this.#countArrivals?.(this.#arrivals.size);
 		this.#owe();
 	}
 
@@ -2643,9 +2646,11 @@ export class Producer {
 			}
 		};
 		hooks.tailGrace = (producer) => producer.#grace();
-		hooks.proveTrack = (producer) => {
+		hooks.proveTrack = (producer, proof) => {
 			producer.#proven = true;
 			producer.#arrivals.prove();
+			producer.#countArrivals = proof?.ledger();
+			producer.#countArrivals?.(producer.#arrivals.size);
 		};
 		provenOf = (producer) => producer.#proven;
 		absentOf = (producer) => producer.#state.absent;
@@ -4564,6 +4569,7 @@ export class Producer {
 		this.#arrivals.account(start, end, at);
 		// Only a gap folds, so an in-order feed never reads the subscription.
 		if (this.#arrivals.hasGaps()) this.#arrivals.expire(at, this.#grace());
+		this.#countArrivals?.(this.#arrivals.size);
 		this.#owe();
 		this.#debtChanged();
 	}
@@ -4914,6 +4920,8 @@ export class Producer {
 		}
 		for (const sink of [...this.#seats.keys()]) this.#unseat(sink);
 		this.#reportWanted();
+		// No feed delivers any more, so nothing waits on them however long a reader drains it.
+		if (abort) this.#arrivals.clear();
 		// The former live edge becomes evictable too, its idle window restarted, so the close
 		// never reclaims a group its subscribers have yet to drain.
 		const edge = this.#edgeEntry();

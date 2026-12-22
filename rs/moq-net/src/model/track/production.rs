@@ -13,6 +13,9 @@ pub(super) struct Production {
 	/// debt folds its oldest gaps early, so an unbounded grace holds no more gaps than the
 	/// pool would.
 	pub(super) arrivals_bill: cache::Extra,
+	/// What `arrivals` bills instead once the copy is proven, until it aborts: it folds no gap,
+	/// so its subscription ends if the pool can't hold them.
+	pub(super) arrivals_proof: Option<cache::Proof>,
 	/// What this track's own publisher produced or dropped since its last `append_group`, which
 	/// skips every key below it that never arrived and was not given up: the producer moved on.
 	/// Arrivals cannot say so, since a gap folds into them once nobody waits for it, and a drop

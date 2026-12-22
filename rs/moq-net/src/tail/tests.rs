@@ -1,4 +1,5 @@
 use super::*;
+use crate::ledger::RUN_OVERHEAD;
 
 /// The grace gives up on streams that never arrived, never on one still being read:
 /// its group, or the END_OF_TRACK it carries, still belongs to the track.
@@ -284,4 +285,20 @@ async fn drops_are_kept_while_the_pool_has_room() {
 	}
 	assert_eq!(tail.ledger.len(), 100);
 	assert_eq!(pool.used(), base + 99 * RUN_OVERHEAD);
+}
+
+/// A fill's tail bills no copy, so a publisher naming range after range beside the group it was
+/// asked for leaves nothing behind.
+#[test]
+fn a_fill_accounts_for_its_own_group_alone() {
+	let mut tail = Tail::proven_at(10);
+	for key in (0..200).filter(|key| key % 2 == 1) {
+		tail.account(key..key + 1, Instant::ZERO);
+	}
+	assert_eq!(tail.ledger.len(), 0);
+	assert!(!tail.covers(10..11));
+
+	tail.account(0..50, Instant::ZERO);
+	assert_eq!(tail.ledger.len(), 1);
+	assert!(tail.covers(10..11));
 }

@@ -1119,7 +1119,13 @@ impl Subscriber {
 
 	/// Remove a subscription, releasing the session's handle on its producer.
 	fn remove_subscribe(&self, id: u64) {
-		self.subscribes.lock().remove(&id);
+		let removed = self.subscribes.lock().remove(&id);
+		// Its streams hold the tail until they wind down, which nothing waits on any more.
+		if let Some(entry) = removed
+			&& let Ok(mut tail) = entry.tail.write()
+		{
+			tail.release();
+		}
 	}
 
 	/// Remove a subscription its publisher finished. On lite-05/06 it keeps routing its
@@ -4570,6 +4576,15 @@ fn lost_proof(serve: &TrackServe) -> Error {
 	Error::Stream(crate::StreamError::Unroutable)
 }
 
+/// Why a lite-07 subscription gives its track back once the pool cannot hold its proof: nothing is
+/// wrong with the route, so it is asked again, on a fresh subscription that proves only what the
+/// track still misses. A copy that delivered nothing new ends the track instead, so this never
+/// loops without progress.
+fn unproven(serve: &TrackServe) -> Error {
+	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription ended: the cache cannot hold its proof");
+	Error::Stream(crate::StreamError::Cancel)
+}
+
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
 /// an upstream may judge a group too old under, which a stream reset as too old names nowhere.
 fn narrowest(live: &lite::LiveRanges) -> Duration {
@@ -5820,6 +5835,8 @@ struct TrackServeRun {
 /// stays while anyone reads it or a fill is in flight.
 struct FinishedServe {
 	serving: Option<track::Producer>,
+	/// Lite-07: the pool ending the copy, whose arrivals outlive its subscription.
+	proof: Option<crate::model::cache::Unproven>,
 	demand: track::Demand,
 	dynamic: track::Requests,
 	fetches: kio::Tasks<FillServeRun>,
@@ -5965,10 +5982,16 @@ impl FinishedServe {
 				return Poll::Ready(());
 			}
 			// The groups it already holds stay readable, its clean end too once settled.
-			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
+			let ended = match self.closed.poll_closed(waiter) {
+				Poll::Ready(err) => Some(Error::from_transport(err)),
+				Poll::Pending => (self.proof.as_ref())
+					.is_some_and(|proof| proof.poll(waiter).is_ready())
+					.then(|| unproven(serve)),
+			};
+			if let Some(err) = ended {
 				if let Some(serving) = self.serving.take() {
 					serve.close_if_ending();
-					let _ = serving.abort(Error::from_transport(err));
+					let _ = serving.abort(err);
 				}
 				return Poll::Ready(());
 			}
@@ -6448,6 +6471,7 @@ impl TrackServeRun {
 								let (priority, asks) = (serve_loop.serving.subscription())
 									.map_or((0, Vec::new()), |demand| (demand.policy().priority, demand.asks));
 								self.finished = Some(Box::new(FinishedServe {
+									proof: serve_loop.proof,
 									serving: Some(serve_loop.serving),
 									asks,
 									priority,
@@ -6722,6 +6746,8 @@ impl Drop for HeldTrack {
 /// (opened lazily on the first downstream subscriber, canceled when the last
 /// one leaves) concurrently with any number of one-shot fetches.
 struct ServeLoop {
+	/// Lite-07: the pool ending this copy's subscription, once it cannot hold its proof.
+	proof: Option<crate::model::cache::Unproven>,
 	/// This session's copy, accepted with the resolved info. The origin pumps
 	/// it into the logical track; demand from the logical subscribers arrives
 	/// through the producer's aggregate (including the resume floor after a source
@@ -7083,6 +7109,7 @@ impl ServeLoop {
 		}
 		let serving = serving.commit();
 		Self {
+			proof: serve.subscriber.version.has_skip().then(|| serving.unproven()),
 			edge: serving.consume(),
 			largest: None,
 			demand: serving.demand(),
@@ -7575,6 +7602,11 @@ impl ServeLoop {
 	}
 
 	fn poll(&mut self, serve: &TrackServe, waiter: &kio::Waiter) -> Poll<ServeEnd> {
+		if let Some(proof) = &self.proof
+			&& proof.poll(waiter).is_ready()
+		{
+			return Poll::Ready(ServeEnd::GiveBack(unproven(serve)));
+		}
 		// Immutable TRACK_INFO stays usable locally after withdrawal. Its wire hold
 		// is only a bridge to SUBSCRIBE while this source is still advertised.
 		if self.held.is_some() && withdrawn(serve, waiter) {
@@ -8312,7 +8344,7 @@ impl SubFillRun {
 		let group = request.key();
 		let readers = request.readers();
 		let id = serve.subscriber.next_id.fetch_add(1, atomic::Ordering::Relaxed);
-		let tail = kio::Producer::new(Tail::proven());
+		let tail = kio::Producer::new(Tail::proven_at(group));
 		let entry = TrackEntry::new(None, tail.clone());
 		serve.subscriber.subscribes.lock().insert(id, entry);
 		Self {

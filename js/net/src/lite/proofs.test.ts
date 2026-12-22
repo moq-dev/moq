@@ -1,0 +1,157 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { useManualClock } from "../clock.test-util.ts";
+import { StreamCode } from "../error.ts";
+import { randomHop } from "../hop.ts";
+import { MAX_RUNS } from "../ledger.ts";
+import { createMockTransportPair } from "../mock.ts";
+import * as Path from "../path.ts";
+import { Front } from "../resume.ts";
+import { Reader, Stream, Writer } from "../stream.ts";
+import { withMax } from "../subscription.test-util.ts";
+import { Timescale } from "../time.ts";
+import type * as track from "../track.ts";
+import { Group } from "./group.ts";
+import { StreamId } from "./stream.ts";
+import { encodeSubscribeResponse, Subscribe, type SubscribeResponse, SubscribeSkip, SubscribeStart } from "./subscribe.ts";
+import { Subscriber } from "./subscriber.ts";
+import { TrackInfo, Track as TrackMessage } from "./track.ts";
+import { ALPN_07, Version } from "./version.ts";
+
+// Registered before the clock, so it runs while the clock is still installed.
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+useManualClock();
+
+const version = Version.DRAFT_07;
+const settle = async () => {
+	for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+interface Feed {
+	id: bigint;
+	respond: (responses: SubscribeResponse[]) => Promise<void>;
+}
+
+/** A subscriber whose only route's publisher the test plays by hand, and a front reading through it. */
+function session() {
+	const pair = createMockTransportPair(ALPN_07);
+	const subscriber = new Subscriber(pair.client, version, randomHop());
+	const front = new Front();
+	front.serve(subscriber.consume(Path.from("room")));
+	cleanups.push(() => {
+		front.consumer.close();
+		subscriber.close();
+	});
+	// Every SUBSCRIBE the publisher was sent, by track.
+	const feeds = new Map<string, Feed[]>();
+	const accept = async (stream: Stream) => {
+		if ((await stream.reader.u53()) === StreamId.Track) {
+			await TrackMessage.decode(stream.reader, version);
+			await new TrackInfo({ maxAge: 60_000, timescale: Timescale.MILLI }).encode(stream.writer, version);
+			stream.close();
+			return;
+		}
+		const msg = await Subscribe.decode(stream.reader, version);
+		const respond = async (responses: SubscribeResponse[]) =>
+			stream.writer.write(
+				await Writer.collect(version, async (w) => {
+					for (const response of responses) await encodeSubscribeResponse(w, response, version);
+				}),
+			);
+		feeds.set(msg.track, [...(feeds.get(msg.track) ?? []), { id: msg.id, respond }]);
+	};
+	void (async () => {
+		for (;;) {
+			const stream = await Stream.accept(pair.server, version);
+			if (!stream) return;
+			void accept(stream).catch(() => {});
+		}
+	})().catch(() => {});
+
+	return {
+		feeds: (name: string) => feeds.get(name) ?? [],
+		/** Read `name` from its oldest group, whose first feed starts at group 0. */
+		read: async (name: string) => {
+			const reader = front.consumer.track(name).subscribe(withMax({ delay: { max: null }, ranges: [{}] }));
+			await settle();
+			await feeds.get(name)?.[0].respond([start()]);
+			await settle();
+			return reader;
+		},
+		group: async (feed: Feed, key: bigint) => {
+			const body = new ReadableStream<Uint8Array>({
+				start: (c) => {
+					// A one-byte frame at the group's start, then the group's end.
+					c.enqueue(new Uint8Array([2, 0x78, 0, 1]));
+					c.close();
+				},
+			});
+			await subscriber.runGroup(new Group({ subscribe: feed.id, key }), new Reader(body, undefined, version));
+		},
+	};
+}
+
+const start = (): SubscribeResponse => ({ start: new SubscribeStart({ id: 0n, start: 0n, largest: "empty" }) });
+
+/** `count` skips from `from`, each leaving a gap below it. */
+const gaps = (from: number, count: number): SubscribeResponse[] =>
+	Array.from({ length: count }, (_, i) => {
+		const key = BigInt(from + 2 * i);
+		return { skip: new SubscribeSkip({ start: key, end: key + 1n }) };
+	});
+
+const next = async (reader: track.Subscriber) => (await reader.recvGroup())?.start;
+
+// Enough tracks filling their tails to be over the cap between them.
+const TRACKS = ["a", "b", "c", "d", "e"];
+
+async function fragment(delivered: boolean) {
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	cleanups.push(() => warn.mockRestore());
+	const [hostile, other] = [session(), session()];
+	const elsewhere = await other.read("a");
+	const readers = new Map<string, track.Subscriber>();
+	for (const name of TRACKS) readers.set(name, await hostile.read(name));
+	const costly = readers.get("a") as track.Subscriber;
+	if (delivered) {
+		await hostile.group(hostile.feeds("a")[0], 0n);
+		expect(await next(costly)).toBe(0n);
+	}
+	await other.feeds("a")[0].respond(gaps(2, MAX_RUNS - 1));
+	for (const name of TRACKS) await hostile.feeds(name)[0].respond(gaps(2, name === "a" ? MAX_RUNS - 1 : MAX_RUNS - 8));
+	const waiting = next(costly);
+	waiting.catch(() => {});
+	await settle();
+	// Only the costliest ended, in this session alone.
+	for (const name of TRACKS.slice(1)) {
+		expect(hostile.feeds(name)).toHaveLength(1);
+		expect(readers.get(name)?.closed.peek()).toBeUndefined();
+	}
+	expect(other.feeds("a")).toHaveLength(1);
+	expect(elsewhere.closed.peek()).toBeUndefined();
+	return { hostile, costly, waiting };
+}
+
+test("a subscription ended over the session's cap resumes on the same route", async () => {
+	const { hostile, costly, waiting } = await fragment(true);
+	expect(hostile.feeds("a")).toHaveLength(2);
+	expect(costly.closed.peek()).toBeUndefined();
+
+	// The fresh one proves the track again: what was still owed arrives, and nothing twice.
+	const feed = hostile.feeds("a")[1];
+	await feed.respond([start()]);
+	await hostile.group(feed, 1n);
+	expect(await waiting).toBe(1n);
+	await settle();
+	expect(hostile.feeds("a")).toHaveLength(2);
+});
+
+test("a subscription ended before it delivered anything ends the track instead of looping", async () => {
+	const { hostile, waiting } = await fragment(false);
+	await expect(waiting).rejects.toMatchObject({ code: StreamCode.Cancel });
+	await settle();
+	expect(hostile.feeds("a")).toHaveLength(1);
+});

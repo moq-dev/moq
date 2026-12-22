@@ -100,6 +100,20 @@ export class Ledger {
 		return this.#runs.size;
 	}
 
+	/**
+	 * Drop every run of a proven ledger nobody waits on any more, claiming nothing of what it was
+	 * told. Mirrors the Rust `Ledger::clear`.
+	 */
+	clear(): void {
+		const last = this.#runs.last();
+		if (!this.#proven || !last) return;
+		this.#forgotten = max(this.#forgotten ?? 0n, last.end);
+		this.#runs.clear();
+		this.#ages.clear();
+		this.#last = undefined;
+		this.#next = undefined;
+	}
+
 	#insert(run: Run): void {
 		this.#runs.insert(run);
 		this.#ages.insert(run);

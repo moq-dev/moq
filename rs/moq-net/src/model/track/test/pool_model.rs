@@ -313,19 +313,20 @@ impl History for Case {
 			0
 		};
 		let raw = pool.raw_counters();
-		let (used, pinned, pins, floating, held, recorded, access_sum, access_count) = (
+		let (used, pinned, pins, floating, held, recorded, proven, access_sum, access_count) = (
 			raw.used,
 			raw.pinned,
 			raw.pins,
 			raw.floating,
 			raw.fill_held,
 			raw.recorded,
+			raw.proven,
 			raw.access_sum,
 			raw.access_count,
 		);
 		assert_eq!(
-			(used, pinned, pins, floating, held, recorded, access_sum, access_count),
-			(kept, kept as i64, 0, 0, 0, 0, 0, 0),
+			(used, pinned, pins, floating, held, recorded, proven, access_sum, access_count),
+			(kept, kept as i64, 0, 0, 0, 0, 0, 0, 0),
 			"NoLeakedCharges {ops:?}"
 		);
 		assert_eq!((local.edges.raw_used(), other.edges.raw_used()), (0, 0));

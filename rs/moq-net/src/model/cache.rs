@@ -31,6 +31,11 @@
 //! stale; the pool's expiry is the orthogonal bound that frees the bytes of content
 //! nobody touches.
 //!
+//! A lite-07 copy also bills the runs its publisher accounted for (its proof), which no
+//! eviction can free either. The first few count as pinned; once the rest no longer fits the
+//! capacity beside the pins, the session billing the most of it ends its costliest
+//! subscription, which a fresh one resumes.
+//!
 //! Expiry is driven by [`Pool::poll`], also called by each origin driver.
 //! Reads and writes clear the expiration timestamp without reading a clock.
 //! The next cleanup pass dates that activity at its supplied instant. Delayed
@@ -77,7 +82,10 @@ macro_rules! proof {
 }
 
 mod accounting;
+mod proofs;
 pub(super) use accounting::{carry, counter_delta, remaining};
+
+pub(crate) use proofs::{Proof, Unproven};
 
 use super::origin::Link;
 use super::track::{self, Position, TrackState};
@@ -265,6 +273,7 @@ pub(super) struct RawCounters {
 	pub floating: i64,
 	pub fill_held: i64,
 	pub recorded: u64,
+	pub proven: u64,
 	pub access_sum: u64,
 	pub access_count: u64,
 }
@@ -307,6 +316,11 @@ struct Inner {
 	fill_held: AtomicI64,
 	// The part of `used` readers' records and tails bill.
 	recorded: AtomicU64,
+	// The part of `used` proven copies bill past their allowance, apart from `pinned`: only
+	// ending a subscription frees it. Written only under the `proofs` lock.
+	proven: AtomicU64,
+	// Which of those subscriptions ends first.
+	proofs: kio::Lock<proofs::Ranking>,
 	// Wall-clock LRU window in milliseconds; u64::MAX means never expire by idleness.
 	expiry: u64,
 	// Reference point for the coarse tick clock.
@@ -391,6 +405,8 @@ impl Pool {
 				floating: AtomicI64::new(0),
 				fill_held: AtomicI64::new(0),
 				recorded: AtomicU64::new(0),
+				proven: AtomicU64::new(0),
+				proofs: kio::Lock::default(),
 				expiry,
 				clock: Mutex::new(None),
 				tick: AtomicU64::new(0),
@@ -433,6 +449,7 @@ impl Pool {
 			floating: self.inner.floating.load(Ordering::Relaxed),
 			fill_held: self.inner.fill_held.load(Ordering::Relaxed),
 			recorded: self.inner.recorded.load(Ordering::Relaxed),
+			proven: self.proven(),
 			access_sum: self.inner.access_sum.load(Ordering::Relaxed),
 			access_count: self.inner.access_count.load(Ordering::Relaxed),
 		}
@@ -440,12 +457,13 @@ impl Pool {
 
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
 	/// track's fixed edge costs, finished non-reflyable edges, unread reflyable windows,
-	/// spare encoders, floors while they are protected, and
-	/// consumer [`Pin`]s.
+	/// spare encoders, floors while they are protected, consumer [`Pin`]s, and what lite-07
+	/// subscriptions keep to prove which groups they are owed.
 	pub fn pinned(&self) -> u64 {
+		let fixed = self.kept().saturating_add(self.proven());
 		match self.floors_fit() {
-			true => self.kept().saturating_add(self.floating()),
-			false => self.kept(),
+			true => fixed.saturating_add(self.floating()),
+			false => fixed,
 		}
 	}
 
@@ -496,7 +514,10 @@ impl Pool {
 	/// pressure always spares, so eviction spares them too. Past that, their groups are
 	/// evicted like any other: such floors never keep the pool past its capacity.
 	pub(super) fn floors_fit(&self) -> bool {
-		self.kept().saturating_add(self.floating()) <= self.inner.capacity.load(Ordering::Relaxed)
+		self.kept()
+			.saturating_add(self.proven())
+			.saturating_add(self.floating())
+			<= self.inner.capacity.load(Ordering::Relaxed)
 	}
 
 	/// Reserve `size` bytes of the pin budget for a pin about to mark its groups, or `false`
@@ -611,6 +632,7 @@ impl Pool {
 	/// the pool within its target, so the whole pass overshoots by at most one group. Once a
 	/// round frees nothing, what remains is fresh or protected, and writes pay it as they come.
 	fn reclaim(&self) {
+		self.end_unproven();
 		if self.excess().is_none() {
 			return;
 		}
@@ -1106,6 +1128,9 @@ const EDGE_SLACK: usize = 64;
 #[derive(Clone, Default)]
 pub(crate) struct Edges {
 	budget: Option<Arc<EdgesInner>>,
+	// The session, whatever its budget, which pays for its own copies' proof; `None` for no
+	// session's.
+	session: Option<Id>,
 	// The link the tracks entered on: only a local one keeps the pool's floor.
 	link: Link,
 }
@@ -1167,6 +1192,7 @@ impl Edges {
 		});
 		Self {
 			budget,
+			session: Some(Id::default()),
 			link: Link::Local,
 		}
 	}
@@ -1508,9 +1534,9 @@ pub(super) const WRITE_CHARGE_THRESHOLD: u64 = 256 * 1024;
 /// stale backlogs steadily.
 const EXPIRY_SCAN_TICKS: u64 = 1000 / TICK_MS;
 
-/// A track account's identity, unique within the process: each one made, the default
-/// included, takes the next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// A track account's or a session's identity, unique within the process: each one made, the
+/// default included, takes the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Id(u64);
 
 impl Default for Id {
@@ -1602,6 +1628,9 @@ pub(super) struct Track {
 	// What this track's readers' records and tail ledgers bill, and the eviction debt the
 	// track could not pay itself, which those readers pay; see [`Reader`].
 	readers: Readers,
+
+	// What this copy's proven ledgers bill, which end its subscription once it cannot fit.
+	proof: proofs::Account,
 
 	// What the track's cursors admit, which a group's paced writer asks without the track
 	// lock.
@@ -1847,6 +1876,7 @@ impl Track {
 			produced: Default::default(),
 			declared: AtomicBool::new(false),
 			readers: Readers::default(),
+			proof: proofs::Account::default(),
 			admits: track::Admits::default(),
 			spans: Mutex::default(),
 			refly: Arc::default(),
@@ -2185,8 +2215,8 @@ impl Track {
 		}
 	}
 
-	/// Open an empty bill against this account for one reader's record, or a subscription's
-	/// tail ledger.
+	/// Open an empty bill against this account for one reader's record, or an unproven
+	/// subscription's tail ledger.
 	pub(super) fn reader(self: &Arc<Self>) -> Reader {
 		Reader {
 			track: self.clone(),
@@ -2305,6 +2335,7 @@ impl Track {
 		if self.edges.excess().is_some() {
 			self.edges.reclaim(self);
 		}
+		self.pool.end_unproven();
 		let settle_debt = self.written.load(Ordering::Relaxed) >= WRITE_CHARGE_THRESHOLD;
 		let scan_expiry = if full {
 			self.pool.expiry().is_some()
@@ -3252,7 +3283,7 @@ impl Drop for Charge {
 	}
 }
 
-/// What one reader's record, or one subscription's tail ledger, bills to its track's account,
+/// What one reader's record, or one unproven subscription's tail ledger, bills to its track's account,
 /// and its share of the debt the track could not pay, which each pays by folding. Released
 /// on drop.
 pub(crate) struct Reader {

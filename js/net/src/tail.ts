@@ -4,6 +4,7 @@ import { Runs } from "./drops.ts";
 import { StreamCode } from "./error.ts";
 import { type Run, runGaps } from "./internal.ts";
 import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
+import type { Proof } from "./proofs.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
 
 /** How a {@link Tail} measures its grace. */
@@ -15,6 +16,10 @@ export interface TailOptions {
 	grace?: () => Duration | undefined;
 	/** Lite-07: the publisher names every start, so the ledger never folds a gap (see {@link Tail.lost}). */
 	proven?: boolean;
+	/** What counts a proven ledger's runs against its session, ending the subscription past the cap. */
+	proof?: Proof;
+	/** The one group asked for: nothing else is accounted for, so the ledger holds one run at most. */
+	only?: bigint;
 }
 
 /** A group stream a {@link Tail} counts, from its header until it is read to its end. */
@@ -73,14 +78,21 @@ export class Tail {
 	#dropped = new Runs<Run & { code: StreamCode }>((a, b) => a.code === b.code);
 	// Where a verdict may have been retired. The ledger still distinguishes spent keys from gaps.
 	#retired?: Run;
+	#proof?: Proof;
+	#count?: (size: number) => void;
+	readonly #only?: bigint;
 
 	constructor(options: TailOptions = {}) {
 		this.#grace = options.grace ?? (() => GRACE);
 		this.#ledger = new Ledger({ proven: options.proven });
+		this.#proof = options.proof;
+		this.#count = options.proof?.ledger();
+		this.#only = options.only;
 	}
 
-	/** Release what the tail keeps beside its ledger, once its subscription ended. */
+	/** Release what the tail keeps beside its ledger and its count, once its subscription ended. */
 	close(): void {
+		this.#proof?.close();
 		this.#dropped.set(0n, UNBOUNDED);
 		this.#retired = undefined;
 		this.#held.clear();
@@ -370,10 +382,15 @@ export class Tail {
 	}
 
 	#account(start: bigint, end: bigint): void {
+		if (this.#only !== undefined) {
+			start = max(start, this.#only);
+			end = min(end, this.#only + 1n);
+		}
 		if (start >= end) return;
 		const at = now();
 		this.#ledger.account(start, end, at);
 		this.#ledger.expire(at, this.#grace());
+		this.#count?.(this.#ledger.size);
 		this.#bump();
 	}
 

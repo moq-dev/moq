@@ -5340,6 +5340,7 @@ async fn a_revoked_grant_ends_a_finished_copy_awaiting_its_fin() {
 	);
 	let track = serve_loop.serving.clone();
 	let finished = FinishedServe {
+		proof: serve_loop.proof,
 		serving: Some(serve_loop.serving),
 		demand: serve_loop.demand,
 		dynamic: serve_loop.dynamic,
@@ -5427,6 +5428,7 @@ async fn a_finished_copy_refuses_a_time_start_at_the_last_key() {
 	let mut track = serve_loop.serving.clone();
 	track.finish_at(Position::group(10)).unwrap();
 	let mut finished = FinishedServe {
+		proof: serve_loop.proof,
 		serving: Some(serve_loop.serving),
 		demand: serve_loop.demand,
 		dynamic: serve_loop.dynamic,

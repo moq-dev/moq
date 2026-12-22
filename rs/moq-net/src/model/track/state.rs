@@ -3226,12 +3226,24 @@ impl TrackState {
 	/// Bill the arrivals' gaps to the pool, after any change to them. The run they split is
 	/// the track's own, so an in-order feed bills nothing.
 	pub(super) fn bill_arrivals(&mut self) {
-		let billed = self.data.production.arrivals.len().saturating_sub(1) as u64 * ledger::RUN_OVERHEAD;
+		let billed = self.data.production.arrivals.bill();
+		if let Some(proof) = &mut self.data.production.arrivals_proof {
+			proof.bill(billed);
+			return;
+		}
 		let before = self.data.production.arrivals_bill.size();
 		if billed > before {
 			self.data.production.arrivals_bill.add(billed - before);
 		} else if billed < before {
 			self.data.production.arrivals_bill.sub(before - billed);
+		}
+	}
+
+	/// Let go of a proven copy's arrivals as it ends, however long a reader still drains it: no
+	/// feed delivers any more, so nothing waits on them.
+	pub(super) fn release_proof(&mut self) {
+		if self.data.production.arrivals_proof.take().is_some() {
+			self.data.production.arrivals.clear();
 		}
 	}
 

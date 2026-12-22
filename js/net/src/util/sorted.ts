@@ -94,6 +94,12 @@ export class Sorted<K, V> {
 		if (chunk.length > 2 * LOAD) this.#chunks.splice(c + 1, 0, chunk.splice(LOAD));
 	}
 
+	/** Remove every value. */
+	clear(): void {
+		this.#chunks = [];
+		this.#size = 0;
+	}
+
 	/** Remove the value stored under `key`, if any. */
 	delete(key: K): void {
 		this.#seek(key, true);

@@ -26542,6 +26542,55 @@ fn an_arrival_flood_stays_within_the_pool() {
 	);
 }
 
+/// Two proven copies whose tails and arrivals outgrow the pool: the costlier one's subscription
+/// ends, and its whole proof is let go as the copy aborts, however long a reader holds what it
+/// delivered. Neither folds a gap.
+#[test]
+#[cfg(feature = "async")]
+fn a_proof_flood_ends_the_costlier_copy() {
+	let capacity = 64 * ledger::RUN_OVERHEAD + 2 * cache::ENTRY_OVERHEAD;
+	let pool = cache::Pool::new(cache::Config::default().with_capacity(capacity));
+	let now = pool.now_wall();
+	let copy = |name| {
+		let producer = track_producer_pooled(name, pool.clone());
+		producer.received();
+		producer.proven();
+		let mut tail = crate::tail::Tail::proven();
+		tail.follow(&producer, Duration::MAX);
+		(producer.unproven(), tail, producer)
+	};
+	let ended = |watch: &cache::Unproven| watch.poll(&kio::Waiter::noop()).is_ready();
+	let gap = |tail: &mut crate::tail::Tail, producer: &Producer, key: u64| {
+		write_group(producer, 2 * key);
+		tail.account(2 * key..2 * key + 1, now);
+	};
+	let (small_watch, mut small, small_copy) = copy("small");
+	let (large_watch, mut large, large_copy) = copy("large");
+	for key in 0..10 {
+		gap(&mut small, &small_copy, key);
+	}
+	let mut key = 0;
+	while !ended(&large_watch) {
+		assert!(key < 100, "the pool holds more than its capacity");
+		gap(&mut large, &large_copy, key);
+		key += 1;
+	}
+	assert!(key > 10, "ended while the cheaper one");
+	assert!(!ended(&small_watch));
+	assert!(!large.covers(0..2) && !small.covers(0..2), "no gap was folded");
+	assert!(!large_copy.state.read().data.production.arrivals.covers(0..2));
+
+	let _held = large_copy.consume();
+	let before = pool.pinned();
+	large_copy.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+	large.release();
+	assert!(
+		pool.pinned() + 2 * cache::ENTRY_OVERHEAD <= before,
+		"the ended copy's allowance is let go beside its live edge"
+	);
+	assert_eq!(small_copy.state.read().data.production.arrivals.len(), 10);
+}
+
 /// A history-backed skip kept above the track's edge is dated once the edge passes it, so the next
 /// expiry scan past its window forgets it with no other drop to rearm it.
 #[test]

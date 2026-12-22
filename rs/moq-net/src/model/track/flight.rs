@@ -280,6 +280,7 @@ pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retr
 	if !released {
 		state.close_cache();
 	}
+	state.release_proof();
 	state.close();
 	open
 }

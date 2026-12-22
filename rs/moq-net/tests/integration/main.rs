@@ -70,6 +70,7 @@ mod nested_claim;
 mod open_group_past_ceiling;
 mod partial_group;
 mod path_routes;
+mod proof_budget;
 mod publisher_accounting;
 mod quiet_catalog;
 mod range_anchors;

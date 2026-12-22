@@ -907,6 +907,10 @@ impl Producer {
 		if let Ok(mut state) = self.modify() {
 			state.data.upstream.proven = true;
 			state.data.production.arrivals.prove();
+			state.data.production.arrivals_bill.clear();
+			let proof = state.cache.prove();
+			state.data.production.arrivals_proof = Some(proof);
+			state.bill_arrivals();
 		}
 	}
 
@@ -1654,6 +1658,19 @@ impl Producer {
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn tail_bill(&self) -> cache::Reader {
 		self.state.read().cache.reader()
+	}
+
+	/// An empty bill against this copy's proof, for its subscription's proven tail.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn tail_proof(&self) -> cache::Proof {
+		self.state.read().cache.prove()
+	}
+
+	/// Watch for the pool ending this proven copy's subscription, its proof having outgrown
+	/// what the pool can hold.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn unproven(&self) -> cache::Unproven {
+		self.state.read().cache.unproven()
 	}
 
 	/// Create a [`Requests`] handle that serves on-demand fetches of uncached

@@ -92,6 +92,13 @@ impl Changes {
 		}
 	}
 
+	/// Drop every run, keeping the revision, which never goes back.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	fn clear(&mut self) {
+		self.runs.clear();
+		self.changed.clear();
+	}
+
 	pub fn insert(&mut self, run: Range<u64>) {
 		self.revision = self.revision.checked_add(1).expect("run revisions exhausted");
 		let revision = self.revision;
@@ -338,6 +345,11 @@ impl Ledger {
 		self.runs.len()
 	}
 
+	/// What the runs bill a cache pool: the first is the feed's own, so one in order bills nothing.
+	pub fn bill(&self) -> u64 {
+		self.len().saturating_sub(1) as u64 * RUN_OVERHEAD
+	}
+
 	/// The lowest key accounted for.
 	pub fn first(&self) -> Option<u64> {
 		self.runs.first_key_value().map(|(start, _)| *start)
@@ -416,6 +428,19 @@ impl Ledger {
 	/// [`Self::forget_below`] says.
 	pub fn forgotten(&self) -> Option<u64> {
 		self.forgotten
+	}
+
+	/// Drop every run of a proven ledger nobody waits on any more, claiming nothing of what it
+	/// was told.
+	pub fn clear(&mut self) {
+		if self.proven {
+			if let Some((_, last)) = self.runs.last_key_value() {
+				self.forget_below(last.end);
+			}
+			self.runs.clear();
+			self.ages.clear();
+			self.changes.clear();
+		}
 	}
 
 	pub fn is_proven(&self) -> bool {

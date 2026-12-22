@@ -48,6 +48,7 @@ import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
 import { sendOrder } from "../priority.ts";
 import { type OpenOptions, type Reader, Stream, Writer } from "../stream.ts";
+import { Proofs } from "../proofs.ts";
 import { Tail } from "../tail.ts";
 import * as Time from "../time.ts";
 import type * as track from "../track.ts";
@@ -452,6 +453,8 @@ export class Subscriber {
 	// Registered only after immutable TRACK_INFO or the older drafts' defaults resolve,
 	// so every incoming group and datagram already knows its timestamp framing.
 	#subscribes = new Map<bigint, SubscribeEntry | FetchEntry>();
+	// Lite-07: what the subscriptions above keep to prove what they are owed.
+	#proofs = new Proofs();
 	#datagrams = new Map<bigint, DatagramEntry>();
 	#legacyDatagrams = new Map<string, DatagramEntry>();
 	#legacyRequests = new Map<string, datagram.Request>();
@@ -2054,7 +2057,16 @@ export class Subscriber {
 		if (resolvesStart(this.version) && !hasRanges(this.version))
 			hooks.startTrack(producer, { requested: msg.startGroup });
 		// Lite-07 names every start, so the copy and its tail wait for the wire rather than a grace.
-		if (hasSkip(this.version)) hooks.proveTrack(producer);
+		const proof = hasSkip(this.version)
+			? this.#proofs.open(() => {
+					// Nothing is wrong with the route, so it is asked again, on a fresh subscription that
+					// proves only what the track still misses. A copy that delivered nothing new ends the
+					// track instead, so this never loops without progress.
+					console.warn(`subscribe ended: broadcast=${msg.broadcast} track=${producer.name} error=proof too large`);
+					hooks.abortTrack(producer, unproven());
+				})
+			: undefined;
+		if (proof) hooks.proveTrack(producer, proof);
 		const live = new LiveRanges(this.version, msg.ranges ?? []);
 		const entry: SubscribeEntry = {
 			track: producer,
@@ -2072,6 +2084,7 @@ export class Subscriber {
 			tail: new Tail({
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
+				proof,
 			}),
 			feedEnded: hasTrackStream(this.version) ? new Once<"ended">() : undefined,
 			requested: msg.startGroup,
@@ -2453,7 +2466,7 @@ export class Subscriber {
 			const entry: FetchEntry = {
 				compress: info.compress,
 				timescale: wireTimescale(this.version, info.timescale) ?? 0,
-				tail: new Tail({ grace: () => undefined, proven: true }),
+				tail: new Tail({ grace: () => undefined, proven: true, only: key }),
 				stream: { kind: "setup" },
 				fillGroup: target,
 			};
@@ -2681,6 +2694,15 @@ export class Subscriber {
 			];
 		}
 		const live = new LiveRanges(this.version, msg.ranges ?? []);
+		const left = new AbortController();
+		let failed: Error = new StreamError(StreamCode.Cancel, { message: "recovery ended" });
+		// Its fills are answered with the error, and ask again themselves if they still want the groups.
+		const proof = hasSkip(this.version)
+			? this.#proofs.open(() => {
+					failed = unproven();
+					left.abort();
+				})
+			: undefined;
 		const entry: SubscribeEntry = {
 			track: producer,
 			meta: copy.meta,
@@ -2690,6 +2712,7 @@ export class Subscriber {
 			tail: new Tail({
 				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
 				proven: hasSkip(this.version),
+				proof,
 			}),
 			requested: msg.startGroup,
 			floor: msg.startGroup,
@@ -2710,7 +2733,6 @@ export class Subscriber {
 			fillGroups: [],
 			fillsChanged: new Signal(0),
 		};
-		const left = new AbortController();
 		const signal = consumed.valid ? AbortSignal.any([consumed.valid, left.signal]) : left.signal;
 		const leaving = new Promise<void>((resolve) =>
 			left.signal.addEventListener("abort", () => resolve(), { once: true }),
@@ -2738,7 +2760,6 @@ export class Subscriber {
 		};
 		this.#subscribes.set(id, entry);
 		const done = (async () => {
-			let failed: Error = new StreamError(StreamCode.Cancel, { message: "recovery ended" });
 			let stream: Stream | undefined;
 			try {
 				while ((await this.#auth?.ready(broadcast, "subscribe", { signal, until: () => leaving })) === false) {
@@ -4515,6 +4536,11 @@ function joinKey(min: number | null, end: bigint | undefined): string {
 function wireJoin(range: WireRange): string | undefined {
 	const live = range.start?.live;
 	return live === undefined ? undefined : joinKey(live.min, through(range.end));
+}
+
+// Why a lite-07 subscription ends once its session's proven copies hold too much between them.
+function unproven(): StreamError {
+	return new StreamError(StreamCode.Cancel, { message: "subscription holds too many runs to prove" });
 }
 
 // The exclusive group end past every range among `live`, undefined when one follows the live edge

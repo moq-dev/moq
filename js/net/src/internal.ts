@@ -22,6 +22,7 @@ import * as Identity from "./identity.ts";
 import type { MessageLocation } from "./ietf/parameters.ts";
 import type { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
+import type { Proof } from "./proofs.ts";
 import type { Timescale, Timestamp } from "./time.ts";
 import type {
 	Consumer,
@@ -1541,9 +1542,10 @@ interface Hooks {
 	tailGrace: (producer: Producer) => Duration | undefined;
 	/**
 	 * Mark a received copy whose wire names every start (lite-07), so it waits out no grace for a
-	 * missing group: the wire accounts for it; assigned by `track.ts`.
+	 * missing group: the wire accounts for it. `proof` counts the runs that keeps; assigned by
+	 * `track.ts`.
 	 */
-	proveTrack: (producer: Producer) => void;
+	proveTrack: (producer: Producer, proof?: Proof) => void;
 	/** Whether {@link proveTrack} marked the copy a subscriber reads, or its serving route's; assigned by `track.ts`. */
 	provenTrack: (subscriber: Subscriber) => boolean;
 	/** Snapshot the latest group key for wire positioning; assigned by `track.ts`. */
