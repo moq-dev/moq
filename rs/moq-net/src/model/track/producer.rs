@@ -1206,6 +1206,20 @@ impl Producer {
 		}
 	}
 
+	/// The live feed delivers every group from `from` on: a gap an earlier answer left after
+	/// the cache is no gap once it starts there.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn close_gap(&self, from: u64) {
+		let closes = |state: &TrackState| (state.data.upstream.live_floor).is_some_and(|floor| from <= floor);
+		// Checked under the read lock first: every write wakes the readers.
+		if !closes(&self.state.read()) {
+			return;
+		}
+		if let Ok(mut state) = self.modify() {
+			state.data.upstream.live_floor = None;
+		}
+	}
+
 	/// Whether `subscription` reads only history this copy already reached, which its fills
 	/// answer without a subscription upstream.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]

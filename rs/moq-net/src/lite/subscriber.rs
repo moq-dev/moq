@@ -7646,6 +7646,9 @@ impl ServeLoop {
 				(_, Sub::Active(active)) if active.demand.is_some() => {
 					if self.last_fed != FedState::Active || active.fed_dirty {
 						self.serving.set_fed(active.fed());
+						if let Some(from) = active.follows() {
+							self.serving.close_gap(from);
+						}
 						active.fed_dirty = false;
 						self.last_fed = FedState::Active;
 					}

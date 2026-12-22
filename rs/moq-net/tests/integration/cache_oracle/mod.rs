@@ -115,6 +115,7 @@ fn a_fixed_bug_stays_fixed() {
 		"edge_below_gap",
 		"fetch_under_pending_start",
 		"finished_feed_start",
+		"gap_closed_by_feed",
 		"history_below_cache_floor",
 		"join_on_ended_empty_copy",
 		"lapsed_copy_served",
