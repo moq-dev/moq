@@ -1,0 +1,110 @@
+{
+	"pace": "Quiet",
+	"relays": 3,
+	"latency": {
+		"secs": 0,
+		"nanos": 0
+	},
+	"max_age": {
+		"secs": 0,
+		"nanos": 0
+	},
+	"capacity": null,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Open",
+				"hole": "Skipped"
+			}
+		},
+		"Drain",
+		{
+			"Read": {
+				"hop": 2,
+				"read": {
+					"Live": {
+						"behind": {
+							"secs": 3,
+							"nanos": 0
+						},
+						"history": null,
+						"tune": {
+							"priority": 0,
+							"ascending": false,
+							"max_age": {
+								"secs": 0,
+								"nanos": 0
+							},
+							"widen": false
+						}
+					}
+				}
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Open",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Read": {
+				"hop": 1,
+				"read": {
+					"Fetch": {
+						"at": {
+							"group": 13,
+							"past": 0
+						},
+						"priority": 0
+					}
+				}
+			}
+		},
+		{
+			"Read": {
+				"hop": 1,
+				"read": {
+					"Range": {
+						"start": {
+							"group": 4,
+							"past": 0
+						},
+						"end": {
+							"group": 1,
+							"past": 0
+						},
+						"tune": {
+							"priority": 0,
+							"ascending": false,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		}
+	]
+}
