@@ -348,10 +348,11 @@ fn verdicts(report: &Report) {
 						"{link}: gave up {span:?} as old to a reader with no max age"
 					);
 					// A relay forwards what its upstream judged for a wider reader, but only of
-					// groups that old.
+					// groups that old, or past the publisher's own max age, which no reader's outlasts.
+					let least = (*max_age).min(report.case.max_age);
 					for (&start, _) in truth.groups.range(span.clone()) {
 						assert!(
-							report.superseded(start).is_some_and(|age| age >= *max_age),
+							report.superseded(start).is_some_and(|age| age >= least),
 							"{link}: gave up {start} past {max_age:?}, which it never was"
 						);
 					}

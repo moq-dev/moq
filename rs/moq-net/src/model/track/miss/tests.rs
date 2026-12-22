@@ -656,6 +656,7 @@ async fn unchanged_probes_and_late_arrivals_keep_other_gap_deadlines() {
 				None,
 				|span| [span].into_iter().collect(),
 				&Delivered::default(),
+				&RangeSet::new(),
 				&drift,
 				&mut given_up,
 				&waiter
@@ -674,6 +675,7 @@ async fn unchanged_probes_and_late_arrivals_keep_other_gap_deadlines() {
 				None,
 				|_| panic!("an unchanged probe rebuilds no span"),
 				&Delivered::default(),
+				&RangeSet::new(),
 				&drift,
 				&mut given_up,
 				&waiter
@@ -697,6 +699,7 @@ async fn unchanged_probes_and_late_arrivals_keep_other_gap_deadlines() {
 				None,
 				|_| panic!("a late arrival extends no span"),
 				&Delivered::default(),
+				&RangeSet::new(),
 				&drift,
 				&mut given_up,
 				&waiter
@@ -771,6 +774,7 @@ async fn a_grace_change_with_nothing_deferred_times_the_next_gap() {
 				None,
 				full,
 				&Delivered::default(),
+				&RangeSet::new(),
 				&drift,
 				&mut given_up,
 				&waiter
@@ -794,6 +798,7 @@ async fn a_grace_change_with_nothing_deferred_times_the_next_gap() {
 				None,
 				|_| panic!("nothing deferred: the new grace waits for a change"),
 				&Delivered::default(),
+				&RangeSet::new(),
 				&drift,
 				&mut given_up,
 				&waiter
@@ -819,6 +824,7 @@ async fn a_grace_change_with_nothing_deferred_times_the_next_gap() {
 				None,
 				full,
 				&Delivered::default(),
+				&RangeSet::new(),
 				&drift,
 				&mut given_up,
 				&waiter
@@ -1434,6 +1440,7 @@ async fn a_moved_window_is_judged_as_the_whole_window_would_be() {
 					None,
 					target,
 					&Delivered::default(),
+					&RangeSet::new(),
 					&drift,
 					given_up,
 					&kio::Waiter::noop(),
