@@ -326,6 +326,10 @@ struct Parked {
 	/// holding its [`Reading`] so its group start is accounted for even if reset or evicted
 	/// while parked.
 	waiting: Vec<(u64, lite::Group, Reading)>,
+	/// The span of the groups whose streams failed while waiting. The feed sends none of them
+	/// again, so the copy takes them as dropped once accepted, and a reader owed one asks for it.
+	/// One run however many failed: a group in it that did arrive is held.
+	failed: Option<std::ops::Range<u64>>,
 	/// What the accept opened for each, until its stream takes it.
 	opened: HashMap<u64, Result<Open, Error>>,
 	next: u64,
@@ -492,14 +496,20 @@ impl TrackEntry {
 
 	/// Give the copy to the subscription, opening the groups of the streams parked on it.
 	fn accept(&mut self, copy: Accepted, version: Version, now: crate::clock::Instant) {
-		let waiting = match &self.parked {
+		let (waiting, failed) = match &self.parked {
 			Some(parked) => match parked.write() {
-				Ok(mut state) => std::mem::take(&mut state.waiting),
-				Err(_) => Vec::new(),
+				Ok(mut state) => (std::mem::take(&mut state.waiting), state.failed.take()),
+				Err(_) => (Vec::new(), None),
 			},
-			None => Vec::new(),
+			None => (Vec::new(), None),
 		};
+		if let Some(failed) = failed {
+			copy.producer.drop_received(failed, Vec::new());
+		}
 		self.target = TrackTarget::Copy(copy);
+		if waiting.is_empty() {
+			self.parked = None;
+		}
 		let Some(parked) = self.parked.clone() else {
 			return;
 		};
@@ -535,16 +545,25 @@ impl TrackEntry {
 
 	/// Withdraw the parked stream `ticket`, which failed before taking its group: a group the
 	/// accept already opened for it ends with `err` rather than waiting for a writer, or is
-	/// given up as the transport `evicted` its stream, so a reader asks for it again.
+	/// given up as the transport `evicted` its stream, so a reader asks for it again. One yet to
+	/// open is left for the accept to give up.
 	fn withdraw(&mut self, ticket: u64, err: &Error, evicted: bool) {
 		let Some(parked) = &self.parked else {
 			return;
 		};
 		let (opened, done) = match parked.write() {
 			Ok(mut state) => {
-				state.waiting.retain(|(waiting, _, _)| *waiting != ticket);
+				if let Some(at) = state.waiting.iter().position(|(waiting, _, _)| *waiting == ticket) {
+					let (_, hdr, _) = state.waiting.remove(at);
+					let next = hdr.key.saturating_add(1);
+					state.failed = Some(match state.failed.take() {
+						Some(failed) => failed.start.min(hdr.key)..failed.end.max(next),
+						None => hdr.key..next,
+					});
+				}
 				let opened = state.opened.remove(&ticket);
-				(opened, state.opened.is_empty() && state.waiting.is_empty())
+				let idle = state.opened.is_empty() && state.waiting.is_empty() && state.failed.is_none();
+				(opened, idle)
 			}
 			Err(_) => return,
 		};
