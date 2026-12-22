@@ -746,6 +746,23 @@ pub fn received(track: &track::Producer) {
 	track.received();
 }
 
+/// The tail of one lite-07 subscription, billed to its copy's pool, for the tail bench.
+pub struct ProvenTail(crate::tail::Tail);
+
+impl ProvenTail {
+	/// The tail of a subscription feeding `track`.
+	pub fn new(track: &track::Producer) -> Self {
+		let mut tail = crate::tail::Tail::proven();
+		tail.follow(track, std::time::Duration::MAX);
+		Self(tail)
+	}
+
+	/// Account for `groups`, as the publisher naming them does.
+	pub fn account(&mut self, groups: std::ops::Range<u64>) {
+		self.0.account(groups, crate::clock::Instant::ZERO);
+	}
+}
+
 /// Declare the first group `track`'s live feed serves, as a subscriber session does on a
 /// SUBSCRIBE_START, for the tail and ranges benches.
 pub fn start_at(track: &mut track::Producer, key: u64) -> crate::Result<()> {

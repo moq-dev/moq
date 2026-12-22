@@ -5,12 +5,17 @@
 //! check is judged by the track's record of arrivals, so a cost that grows with the groups
 //! cached or the tracks held shows up as a slope over either axis.
 //!
+//! `proven_gap` keeps `tracks` lite-07 subscriptions with `groups` gaps each in one bounded pool, and
+//! opens one gap and closes another in one of them. Each change is billed and ranks the
+//! subscription among those that may end for the pool, so a scan of them, or of the gaps, shows up as
+//! a slope over that axis.
+//!
 //! Run with `cargo bench -p moq-net --features _fuzz --bench tail`.
 
 use std::{fmt, task::Poll, time::Duration};
 
 use moq_net::frame::Frame;
-use moq_net::{broadcast, track};
+use moq_net::{broadcast, cache, track};
 
 /// Tracks each holding a reader at the tail.
 const TRACKS: [usize; 3] = [1, 32, 1024];
@@ -88,6 +93,63 @@ impl Held {
 			_tracks: tracks,
 			readers,
 		}
+	}
+}
+
+/// Subscriptions of one session, each with gaps nothing accounted for.
+struct Proven {
+	_broadcast: broadcast::Producer,
+	_tracks: Vec<track::Producer>,
+	tails: Vec<moq_net::fuzz::ProvenTail>,
+	groups: u64,
+	// The lowest gap still open in the first tail.
+	next: u64,
+}
+
+impl Proven {
+	fn new(Case { tracks, groups }: Case) -> Self {
+		let mut info = broadcast::Info::default();
+		// Bounded, but holding them all.
+		info.pool = cache::Pool::new(cache::Config::default().with_capacity(1 << 40));
+		let broadcast = info.produce();
+		let tracks: Vec<_> = (0..tracks)
+			.map(|i| {
+				broadcast
+					.create_track(format!("bench{i}"), track::Info::default())
+					.unwrap()
+			})
+			.collect();
+		let tails = tracks
+			.iter()
+			.map(|track| {
+				let mut tail = moq_net::fuzz::ProvenTail::new(track);
+				for key in 0..=groups as u64 {
+					tail.account(2 * key..2 * key + 1);
+				}
+				tail
+			})
+			.collect();
+		Self {
+			_broadcast: broadcast,
+			_tracks: tracks,
+			tails,
+			groups: groups as u64,
+			next: 0,
+		}
+	}
+}
+
+mod proven_gap {
+	use swole::bench;
+
+	use super::{Case, Proven, cases};
+
+	#[bench(args = cases(), setup = Proven::new, items = |_: Case| 2)]
+	fn open_and_close(held: &mut Proven) {
+		let (low, high) = (2 * held.next, 2 * (held.next + held.groups + 1));
+		held.tails[0].account(high..high + 1);
+		held.tails[0].account(low + 1..low + 2);
+		held.next += 1;
 	}
 }
 
