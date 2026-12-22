@@ -680,8 +680,8 @@ impl Lowest {
 		fixture
 	}
 
-	/// What `index` should read: the lowest slice among the connections reading it, or among
-	/// every connection while none does.
+	/// What `index` should read: the lowest slice among the connections reading it, its ceiling
+	/// while only one that left does, or the lowest among every connection while nobody does.
 	fn expected(&self, index: usize) -> Option<Rate> {
 		let own = (track::Info::default().priority, ceiling(index));
 		let slices: Vec<(bool, u64)> = (self.links.iter())
@@ -696,6 +696,9 @@ impl Lowest {
 			})
 			.collect();
 		let read = slices.iter().any(|(read, _)| *read);
+		if !read && self.links.iter().any(|link| link.readers[index].is_some()) {
+			return Some(ceiling(index));
+		}
 		let lowest = slices
 			.iter()
 			.filter(|(reads, _)| *reads || !read)
