@@ -1259,6 +1259,21 @@ fn unchanged_routes_keep_groups_owed() {
 	});
 }
 
+/// A reader of every group in key order.
+const HISTORY: Spec = Spec {
+	ordered: true,
+	budget: Budget::Hour,
+	range: None,
+	drops: false,
+};
+
+/// Let the front follow its routes while the reader is busy elsewhere, so nothing is read.
+async fn unread() {
+	for _ in 0..64 {
+		kio::clock::sim::yield_now().await;
+	}
+}
+
 /// A route dies with groups cut partway that an ordered reader had yet to read, and the route
 /// replacing it delivers them while it still owes an answer about the empty keys between: each
 /// one is handed out or reported as a gap before the reader passes it.
@@ -1267,22 +1282,10 @@ fn a_lost_session_accounts_for_every_group_an_ordered_reader_was_owed() {
 	const DYING: usize = 2;
 	const STANDBY: usize = 0;
 	kio::clock::sim::run(async {
-		// The front switches routes while the reader is busy elsewhere, so nothing is read.
-		async fn unread() {
-			for _ in 0..64 {
-				kio::clock::sim::yield_now().await;
-			}
-		}
 		let mut model = Model::new(false);
 		model.up(0, DYING);
 		unread().await;
-		let spec = Spec {
-			ordered: true,
-			budget: Budget::Hour,
-			range: None,
-			drops: false,
-		};
-		model.join(0, spec).await.unwrap();
+		model.join(0, HISTORY).await.unwrap();
 		model.write(0, DYING, 0, usize::MAX);
 		model.settle().await.unwrap();
 		let handed = |model: &Model| model.readers[0].as_ref().unwrap().handed.clone();
@@ -1324,6 +1327,117 @@ fn a_lost_session_accounts_for_every_group_an_ordered_reader_was_owed() {
 		model.identities[0].routes[STANDBY].as_mut().unwrap().fills = fills;
 		model.settle().await.unwrap();
 		assert_eq!(handed(&model), [0, 2, 4, 5]);
+	});
+}
+
+/// As above, but the standby answers what it was asked with fills, while it still owes one about
+/// a key below them: they wait for it, however often the reader looks meanwhile.
+#[test]
+fn a_filled_group_waits_for_the_answer_below_it() {
+	kio::clock::sim::run(async {
+		let mut model = Model::new(false);
+		model.up(0, 2);
+		unread().await;
+		model.join(0, HISTORY).await.unwrap();
+		model.write(0, 2, 0, usize::MAX);
+		model.settle().await.unwrap();
+		model.up(0, 0);
+		model.settle().await.unwrap();
+		let dying = model.identities[0].routes[2].as_ref().unwrap();
+		dying.track.skip_groups(1..2);
+		dying.track.skip_groups(3..4);
+		model.write(0, 2, 5, 1);
+		unread().await;
+		model.down(0, 2);
+		unread().await;
+
+		let standby = model.identities[0].routes[0].as_mut().unwrap();
+		standby.track.start_resolved(5).unwrap();
+		let fills = standby.fills.take().unwrap();
+		model.write(0, 0, 5, usize::MAX);
+		model.poll(0).unwrap();
+		unread().await;
+		let mut asked = Vec::new();
+		while let Poll::Ready(Ok(Some(fill))) = fills.poll_requested_fill(&kio::Waiter::noop()) {
+			for group in [2, 4] {
+				if (fill.start().group..fill.end()).contains(&group) {
+					let mut writer = fill.accept(group, None).unwrap().expect("a fresh group");
+					for frame in 0..frames(group) {
+						let at = Timestamp::from_millis(group).unwrap();
+						writer.write_frame(Frame::new(at, payload(0, group, frame))).unwrap();
+					}
+					writer.finish().unwrap();
+					let publisher = &mut model.identities[0];
+					publisher.written.insert(group, frames(group));
+					publisher.complete.insert(group);
+				}
+			}
+			asked.push(fill);
+		}
+		assert!(!asked.is_empty(), "the lost groups are asked for");
+		for _ in 0..3 {
+			model.poll(0).unwrap();
+			unread().await;
+			let handed = &model.readers[0].as_ref().unwrap().handed;
+			assert!([0, 2, 4, 5].starts_with(handed), "passed a group silently: {handed:?}");
+		}
+		for fill in asked {
+			for key in [1, 3] {
+				fill.skip_groups(key..key + 1);
+			}
+		}
+		model.settle().await.unwrap();
+		assert_eq!(model.readers[0].as_ref().unwrap().handed, [0, 2, 4, 5]);
+	});
+}
+
+/// A dead session leaves a whole group above ones it cut short or never sent, and the reader
+/// looks before another route replaces it: the lower ones are the next route's to deliver, so
+/// the whole one waits for them.
+#[test]
+fn a_dead_route_hands_out_nothing_above_what_it_lost() {
+	for cut in [false, true] {
+		kio::clock::sim::run(async move {
+			let mut model = Model::new(false);
+			model.up(0, 2);
+			unread().await;
+			model.join(0, HISTORY).await.unwrap();
+			model.write(0, 2, 0, usize::MAX);
+			model.settle().await.unwrap();
+			model.up(0, 0);
+			model.settle().await.unwrap();
+			if cut {
+				model.write(0, 2, 1, 1);
+			}
+			model.write(0, 2, 2, usize::MAX);
+			model.down(0, 2);
+			model.poll(0).unwrap();
+			assert_eq!(model.readers[0].as_ref().unwrap().handed, [0], "cut {cut}");
+			model.write(0, 0, 1, usize::MAX);
+			model.write(0, 0, 2, usize::MAX);
+			model.settle().await.unwrap();
+			assert_eq!(model.readers[0].as_ref().unwrap().handed, [0, 1, 2], "cut {cut}");
+		});
+	}
+}
+
+/// With no route left to ask, what the last one held whole still goes out before its error.
+#[test]
+fn the_last_route_to_die_hands_out_what_it_holds() {
+	kio::clock::sim::run(async {
+		let mut model = Model::new(false);
+		model.up(0, 0);
+		unread().await;
+		model.join(0, HISTORY).await.unwrap();
+		model.write(0, 0, 0, usize::MAX);
+		model.settle().await.unwrap();
+		model.write(0, 0, 2, usize::MAX);
+		model.down(0, 0);
+		model.poll(0).unwrap();
+		model.settle().await.unwrap();
+		let reader = model.readers[0].as_ref().unwrap();
+		assert_eq!(reader.handed, [0, 2]);
+		assert!(matches!(reader.end, Some(Err(_))), "{:?}", reader.end);
 	});
 }
 

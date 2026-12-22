@@ -596,6 +596,11 @@ impl Misses {
 		!groups.is_empty() && self.wanted.overlaps(groups)
 	}
 
+	/// What fills owe this reader or answered and it has yet to take, in no order.
+	pub fn untaken(&self) -> impl Iterator<Item = ops::Range<u64>> + '_ {
+		(self.wanted.iter().cloned()).chain(self.filled.iter().map(|key| *key..key.saturating_add(1)))
+	}
+
 	/// The lowest key asked and not answered yet.
 	pub fn lowest_wanted(&self) -> Option<u64> {
 		self.wanted.iter().next().map(|run| run.start)

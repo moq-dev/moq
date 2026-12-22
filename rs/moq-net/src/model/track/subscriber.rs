@@ -1081,6 +1081,12 @@ impl Subscriber {
 						.any(|(key, slot)| eligible(*key) && slot.is_walked())
 			})
 		};
+		// The arrival walk never reaches a group only a fill brought.
+		let filled = || {
+			(cursor.misses.iter().flat_map(|misses| misses.untaken())).any(|run| {
+				(state.data.lookup.range(run)).any(|(key, slot)| eligible(*key) && slot.serves_end())
+			})
+		};
 		state.readable()
 			&& (state.arrivals_from(cursor.index).any(|entry| {
 				eligible(entry.key)
@@ -1089,7 +1095,7 @@ impl Subscriber {
 						.lookup
 						.get(&entry.key)
 						.is_some_and(|slot| slot.stamp == entry.stamp && slot.is_walked())
-			}) || owed())
+			}) || owed() || filled())
 	}
 
 	/// The keys that landed on this copy since the last call, below `below`.

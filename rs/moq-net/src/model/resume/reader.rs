@@ -1182,6 +1182,36 @@ impl Reader {
 			})
 	}
 
+	/// The keys of `groups` within the window that `delivered` lacks and that neither the reader
+	/// nor a copy has recorded skipped.
+	fn open_in(&mut self, groups: std::ops::Range<u64>, delivered: &Delivered, waiter: &kio::Waiter) -> RangeSet<u64> {
+		let mut open: RangeSet<u64> = (self.window().runs(groups.start))
+			.take_while(|run| *run.start() < groups.end)
+			.flat_map(|run| delivered.gaps(*run.start()..run.end().saturating_add(1).min(groups.end)))
+			.collect();
+		for run in self.skipped_in(groups, waiter).iter() {
+			open.remove(run.clone());
+		}
+		open
+	}
+
+	/// Whether the serving route died with a group from `floor` below `key` that the reader is
+	/// still owed within its budget: the route replacing it is asked for that group, so an
+	/// ordered read waits for the switch rather than pass it. Parks `waiter` until the budget
+	/// gives the group up; the caller parks on the route.
+	fn died_owing_below(&mut self, floor: u64, key: u64, delivered: &Delivered, waiter: &kio::Waiter) -> bool {
+		let died = (self.copies.last()).is_some_and(|copy| !copy.replaced && copy_failed(&copy.track));
+		if !died || self.route.end().is_some() {
+			return false;
+		}
+		let (start, cap) = self.groups;
+		let open = self.open_in(floor.max(start)..key.min(cap.unwrap_or(u64::MAX)), delivered, waiter);
+		let budget = self.budget();
+		let serving = self.serving();
+		(open.iter().flat_map(|gap| budget.runs(gap.clone())))
+			.any(|(run, budget)| !serving.stale(run.start, budget, waiter))
+	}
+
 	/// Whether a fill in `waiting`, each one whose read waits on its route this pass,
 	/// still owes a group from `floor` below
 	/// the candidate `first` that the reader lacks, the local bounds admit, and the reader or a
@@ -1210,13 +1240,7 @@ impl Reader {
 				.key()
 				.min(copy.end().unwrap_or(u64::MAX))
 				.min(cap.unwrap_or(u64::MAX));
-			let mut open: RangeSet<u64> = (self.window().runs(from))
-				.take_while(|run| *run.start() < below)
-				.flat_map(|run| delivered.gaps(*run.start()..run.end().saturating_add(1).min(below)))
-				.collect();
-			for run in self.skipped_in(from..below, waiter).iter() {
-				open.remove(run.clone());
-			}
+			let open = self.open_in(from..below, delivered, waiter);
 			let owes = |gap: &std::ops::Range<u64>| match &self.copies[index].sub {
 				Sub::Pending(_) => true,
 				Sub::Ready(sub) => sub.owes(gap.clone(), waiter),
@@ -1592,6 +1616,10 @@ impl Reader {
 				self.rescan_drains(delivered, Some(first.key()), waiter);
 				if !resumed && self.resumed.is_some() && self.window().floor().is_some() {
 					return None;
+				}
+				if self.died_owing_below(floor, first.key(), delivered, waiter) {
+					self.withheld = Some(first.key());
+					return Some(Poll::Pending);
 				}
 				match self.fill_owes_below(&waiting, &first, floor, delivered, waiter) {
 					Below::Clear => {}
