@@ -123,6 +123,7 @@ fn a_fixed_bug_stays_fixed() {
 		"miss_under_pending_start",
 		"oldest_start_from_upstream",
 		"parked_stream_failed",
+		"partly_received_drop",
 		"passed_run_owed_to_waiting_range",
 		"raised_start_over_skips",
 		"raised_start_past_end",
