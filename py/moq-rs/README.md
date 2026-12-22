@@ -73,8 +73,9 @@ async def main():
         # Each route mints a fresh identity, so viewers see a restart as a new stream.
         route.announce()
 
-        # Clean up
+        # Finished tracks keep serving until the broadcast closes, so stay up for viewers.
         audio.finish()
+        await viewer_done.wait()  # Your app signals when the viewer finishes reading.
         broadcast.close()
 
 
@@ -251,7 +252,7 @@ same either way. Opaque bytes go on a plain `TrackProducer`.
   - `.info() → TrackInfo`
   - `.update(subscription)`. Change delivery priority, staleness, or group range after subscribing.
 - **`GroupConsumer`**. Async iterator of raw `Frame`s.
-  - `.read_frame() -> Frame | None` returns a raw frame with optional capture time.
+  - `.read_frame() -> Frame | None` returns a raw frame, or `None` at the end of the group.
 - **`MetaConsumer`**. Async iterator of metadata groups, in arrival order.
   - `await .recv_group() → MetaGroup | None`. Arrival order, as `TrackConsumer.recv_group()`; what the iteration yields.
   - `.info() → TrackInfo`
@@ -290,7 +291,7 @@ Every handle whose cleanup is `cancel()` is an async context manager, so exiting
 - **`media.Audio`**. `.codec`, `.sample_rate`, `.channel_count`, `.bitrate`, `.enabled`, `.description`.
 - **`media.Video`**. `.codec`, `.coded: Dimensions`, `.display_aspect`, `.bitrate`, `.enabled`, `.framerate`, `.description`. A false `.enabled` means no frames are coming, so don't select the rendition.
 - **`Subscription`**. Subscriber delivery preferences: priority, staleness, and optional group range.
-- **`TrackInfo`**. Publisher track properties: priority, cache window, refresh, and timescale.
+- **`TrackInfo`**. Publisher track properties: `priority`, `max_age` (how long a superseded group stays fresh), `refresh`, `timescale`, and `compression`.
 - **`TrackRefresh`**. When a subscriber asks the publisher for a new group: a join past `ratio`, waiting out `interval`. `TrackDemand.refresh()` waits for the request.
 - **`Identity`**. Names one continuous stream at a path. `Identity.parse(text)` names one (an empty `text`, or one longer than 256 UTF-8 bytes, raises `Error.InvalidIdentity`); `.text()` and `str()` give its text, and `.is_minted()` tells whether a session minted it for a route whose wire (moq-lite 06 or older, or moq-transport) carries none. Identities compare and hash by text and that flag, so pass back an announced identity as is, not `Identity.parse` of its text, to pin its stream.
 - **`media.Dimensions`**. `.width: int`, `.height: int`.
