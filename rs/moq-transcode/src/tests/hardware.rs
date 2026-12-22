@@ -41,6 +41,32 @@ async fn live_multi_rung_hardware() {
 	live_groups(config, &["video/180p", "video/120p"]).await;
 }
 
+/// The same path with every codec opened ahead of demand: the rungs take their warm NVENC
+/// sessions, and the shared decode a pooled NVDEC decoder that goes back once nobody watches.
+#[cfg(target_os = "linux")]
+#[ignore = "requires NVIDIA NVDEC and NVENC; run just rs nvidia"]
+#[tokio::test(start_paused = true)]
+async fn live_warm_pooled_hardware() {
+	let mut pool = moq_video::decode::PoolConfig::new(std::num::NonZeroUsize::MIN);
+	pool.max_picture = moq_video::Size::new(320, 240);
+	let pool = moq_video::decode::Pool::new(pool);
+	let mut config = Config {
+		ladder: Ladder::new([
+			Rung::new(180, moq_net::bandwidth::Rate::from_bps(200_000)),
+			Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000)),
+		])
+		.unwrap(),
+		..hardware_config()
+	};
+	config.encoder.warm = true;
+	config.decoder.pool = Some(pool.clone());
+	live_groups(config, &["video/180p", "video/120p"]).await;
+	// The decoder closes on its own thread.
+	while pool.idle() == 0 {
+		tokio::task::yield_now().await;
+	}
+}
+
 // Other platforms choose their own hardware codecs and run these tests when available.
 #[cfg(not(target_os = "linux"))]
 fn hardware_available() -> bool {

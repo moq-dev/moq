@@ -1,10 +1,11 @@
-import { expect, onTestFinished, test } from "bun:test";
+import { expect, onTestFinished, spyOn, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { accept, connect } from "../../../net/src/connection/index.ts";
+import { SubscribeSkip } from "../../../net/src/lite/subscribe.ts";
 import { ALPN_07 } from "../../../net/src/lite/version.ts";
 import { createMockTransportPair, manual } from "../../../net/src/mock.ts";
 import { wireOf } from "../../../net/src/wire.ts";
@@ -376,13 +377,61 @@ test("only the first read can start the track", () => {
 	expect(terminal.span(opus(1_000_000)).frames).toBe(0);
 });
 
+test("a skip arriving before any output is trimmed drops the first frame's warmup", () => {
+	const terminal = new Terminal();
+	terminal.clear(1_200, 80_000);
+	let skipped = false;
+	const late = { isSkipped: () => skipped };
+	update(terminal, frame(5n, 0), late);
+	expect(terminal.playable(Duration.ZERO, Duration.millis(20))).toBe(false);
+	// The first output is all pre-skip, so the warmup has trimmed nothing yet.
+	expect(terminal.span(opus(0))).toEqual({ timestamp: 0, frameOffset: 960, frames: 0 });
+	skipped = true;
+	update(terminal, frame(6n, 20_000), late);
+	expect(terminal.playable(Duration.millis(20), Duration.millis(20))).toBe(true);
+	expect(terminal.span(opus(20_000))).toEqual({ timestamp: 0, frameOffset: 240, frames: 720 });
+});
+
+test("a skip arriving once the warmup trimmed output leaves it standing", () => {
+	const terminal = new Terminal();
+	terminal.clear(312, 80_000);
+	let skipped = false;
+	const late = { isSkipped: () => skipped };
+	update(terminal, frame(5n, 0), late);
+	expect(terminal.span(opus(0)).frames).toBe(0);
+	skipped = true;
+	update(terminal, frame(6n, 20_000), late);
+	expect(terminal.playable(Duration.millis(20), Duration.millis(20))).toBe(false);
+	expect(terminal.span(opus(20_000)).frames).toBe(0);
+});
+
+test("a skip arriving after a gap leaves the warmup the gap armed", () => {
+	const terminal = new Terminal();
+	terminal.clear(312, 80_000);
+	let skipped = false;
+	const late = { isSkipped: () => skipped };
+	update(terminal, frame(5n, 0), late);
+	update(terminal, gap, late);
+	update(terminal, frame(7n, 1_000_000), late);
+	skipped = true;
+	expect(terminal.span(opus(1_000_000)).frames).toBe(0);
+});
+
 // Read a published Opus track's first frame the way the decoder does, through a session, the
 // container consumer and the subscriber's skips, and report how much of its decoded output plays.
 // `before` subscribes before the encoder starts, whose first packets reach the publisher together
 // and span the join's whole min, so the join lands exactly on the first group with nothing below
-// it in its window. Otherwise the viewer joins two seconds in.
-async function firstPacket(before: boolean): Promise<DecodedSpan> {
+// it in its window. Otherwise the viewer joins two seconds in. `late` holds the skip of the groups
+// below the first back until its frame is read.
+async function firstPacket(before: boolean, late = false): Promise<DecodedSpan> {
 	using _clock = manual();
+	const gate = Promise.withResolvers<void>();
+	const decode = SubscribeSkip.decode.bind(SubscribeSkip);
+	using _hook = spyOn(SubscribeSkip, "decode").mockImplementation(async (reader, version) => {
+		const skip = await decode(reader, version);
+		if (late && skip.start === 0n) await gate.promise;
+		return skip;
+	});
 	const pair = createMockTransportPair(ALPN_07);
 	const origin = new Moq.Origin.Producer();
 	const [client, server] = await Promise.all([
@@ -422,8 +471,17 @@ async function firstPacket(before: boolean): Promise<DecodedSpan> {
 		const terminal = new Terminal();
 		terminal.clear(PRE_SKIP, warmup.asMicros());
 		terminal.update(first, read);
+		if (late) {
+			expect(read.isSkipped(0n, first.group)).toBe(false);
+			gate.resolve();
+			await waitFor(
+				() => read.isSkipped(0n, first.group),
+				(skipped) => skipped,
+			);
+		}
 		return terminal.span({ timestamp: first.frame.timestamp.asMicros(), sampleRate: 48_000, numberOfFrames: 960 });
 	} finally {
+		gate.resolve();
 		consumer.close();
 		read.close();
 		remote.close();
@@ -440,4 +498,13 @@ test("a viewer subscribed before the first packet plays it whole, a mid-stream j
 	onTestFinished(new Manual().install().close);
 	expect(await firstPacket(true)).toEqual({ timestamp: START, frameOffset: PRE_SKIP, frames: 960 - PRE_SKIP });
 	expect((await firstPacket(false)).frames).toBe(0);
+});
+
+test("a viewer whose first packet beats the initial skip still plays it whole", async () => {
+	onTestFinished(new Manual().install().close);
+	expect(await firstPacket(true, true)).toEqual({
+		timestamp: START,
+		frameOffset: PRE_SKIP,
+		frames: 960 - PRE_SKIP,
+	});
 });

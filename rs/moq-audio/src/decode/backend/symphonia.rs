@@ -1,5 +1,5 @@
-//! AAC-LC through symphonia, the pure-Rust fallback for hosts without a
-//! platform AAC decoder.
+//! Mono and stereo AAC-LC through symphonia, the pure-Rust fallback for hosts
+//! without a platform AAC decoder.
 
 use symphonia_core::codecs::audio::AudioDecoder;
 

@@ -159,7 +159,7 @@ fn decode(buf: &[u8], version: Version, setup: bool) -> Result<Token, SessionErr
 			}
 			// Section 9.1.3: a cache size of 0 prohibits aliases, so none was ever registered.
 			// Section 8.9 rejects the message, but 0x17 is only a session code (section 12.2),
-			// so the session closes; doc/concept/standard.md records the deviation.
+			// so the session closes; rs/moq-net/INTEROP.md records the deviation.
 			return Err(crate::ietf::error::session::UNKNOWN_AUTH_TOKEN_ALIAS);
 		}
 		_ => return Err(crate::ietf::error::session::KEY_VALUE_FORMATTING),

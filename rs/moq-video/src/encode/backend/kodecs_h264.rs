@@ -81,7 +81,7 @@ impl Backend for KodecsH264 {
 		self.encoder
 			.encode(planes, cut, &mut output)
 			.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 encode: {e}")))?;
-		let keyframe = super::keyframe_annexb(super::super::encoder::Codec::H264, &output);
+		let keyframe = super::keyframe_unit(super::super::encoder::Codec::H264, &output);
 		if !output.is_empty() {
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(output), keyframe));

@@ -75,13 +75,13 @@ pub mod origin {
 	pub use super::follow::Following;
 	#[cfg(all(feature = "async", any(test, feature = "_fuzz")))]
 	pub(crate) use super::origin_impl::Footprint;
-	#[cfg(feature = "async")]
-	pub(crate) use super::origin_impl::Mounted;
 	#[cfg(all(feature = "async", test))]
 	pub(crate) use super::origin_impl::filed;
 	#[cfg(feature = "async")]
 	// private: capability gap
 	pub(crate) use super::origin_impl::{Admission, Lookup};
+	#[cfg(feature = "async")]
+	pub(crate) use super::origin_impl::{Affected, Hold, Limited, Mounted};
 	pub(crate) use super::origin_impl::{Binding, Bindings};
 	pub use super::origin_impl::{
 		Claim, Config, Consumer, Cost, Driver, Incarnation, Link, ListedClaim, Missing, Priority, Producer, Request,

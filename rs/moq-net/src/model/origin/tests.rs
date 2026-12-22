@@ -10125,6 +10125,47 @@ async fn published_names_refuse_navigation_segments() {
 	}
 }
 
+#[kio::test]
+async fn published_names_refuse_control_characters() {
+	let producer = origin(1).produce();
+	for char in ['\0', '\n', '\u{1f}', '\u{7f}', '\u{80}', '\u{9f}'] {
+		let path = format!("room/a{char}b");
+		assert!(matches!(
+			producer.route(path.as_str(), RouteOptions::hidden()),
+			Err(Error::Path(path::Error::ControlChar))
+		));
+		assert!(matches!(
+			producer.announce(path.as_str(), RouteInfo::new()),
+			Err(Error::Path(path::Error::ControlChar))
+		));
+	}
+	// The characters on either side of each control range, and a format character.
+	for char in [' ', '~', '\u{a0}', '\u{200b}'] {
+		let _route = (producer.route(format!("room/a{char}b").as_str(), RouteOptions::hidden())).unwrap();
+	}
+}
+
+/// A handler answers a request by publishing at its path, so one naming a path nothing can be
+/// published at would make its answer fail.
+#[kio::test]
+async fn an_unpublishable_request_never_reaches_a_claim() {
+	let producer = origin(1).produce();
+	let claim = producer.forward("pool", RouteInfo::new()).unwrap();
+	let consumer = producer.consume();
+	let waiter = kio::Waiter::noop();
+	for path in ["pool/a\nb", "pool/../b", "pool/*"] {
+		let lookup = consumer.lookup(Path::new(path).unwrap(), None).into_inner();
+		assert!(
+			matches!(
+				lookup.poll_ok(&waiter),
+				Poll::Ready(Err(Error::Stream(crate::StreamError::Unroutable)))
+			),
+			"{path:?}"
+		);
+	}
+	assert!(claim.poll_requested(&waiter).is_pending());
+}
+
 /// A `*` names no prefix, so no broadcast, claim, mount point, or lookup may hold one.
 #[kio::test]
 async fn a_star_is_refused_everywhere_a_path_is_named() {

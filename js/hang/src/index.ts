@@ -21,3 +21,5 @@ export * as Health from "./health.ts";
 export * as Report from "./report.ts";
 /** Publisher media and transport snapshot schemas. */
 export * as Stats from "./stats.ts";
+/** Reading a broadcast's thumbnail stills, live or from its history. */
+export * as Thumbnail from "./thumbnail.ts";

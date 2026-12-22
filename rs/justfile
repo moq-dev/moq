@@ -47,15 +47,15 @@ check-test *args:
 lint *args:
     sh/xtask jobs lint "$@"
 
-# Auto-fix clippy/format/shear/sort.
+# Auto-fix clippy, formatting, and manifests.
 [positional-arguments]
 fix *args:
     bash sh/local.sh cargo clippy --locked --fix --allow-staged --allow-dirty --all-targets "$@"
     cargo fmt --all
     rustfmt --edition 2024 fuzz/fuzz_targets/*/*.rs
-    cargo shear --fix
+    cargo fetch --locked
+    vango lint --fix
     cargo hakari generate
-    bash sh/rs/sort.sh
 
 # Refresh tracked standalone Cargo.lock files, or verify them with --check.
 [positional-arguments]
@@ -255,14 +255,18 @@ android *args:
 android-test *args:
     sh/rs/android-test.sh "$@"
 
-# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
-# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
-bans:
-    cargo deny --locked --log-level error check bans
+# `lint` runs this. The bans include one rind per binary, which only a fat-LTO release link
+# would otherwise catch. Advisories change without a diff, so they stay in `audit`.
 
-# Audit dependencies against deny.toml. Nightly: advisories land without a diff.
+# Check deny.toml's bans and licenses, for workspace and third-party crates.
+bans:
+    cargo deny --locked --log-level error check bans licenses
+
+# Weekly, since advisories land without a diff.
+
+# Audit dependencies against deny.toml, plus every standalone Cargo.lock's advisories.
 audit:
-    bash sh/local.sh cargo deny check --show-stats
+    bash sh/local.sh bash sh/rs/audit.sh
 
 # Outside nextest because the staticlib link alone outlasts its hang budget.
 
@@ -598,6 +602,10 @@ rung-disable:
 watch-shaped:
     just rs test -p moq-watch --lib --run-ignored only --no-capture -E 'test(/^player::test::shaped::/)'
 
+# Prove publisher echo adaptation through a real relay and receiver-leg bufferbloat.
+echo-shaped:
+    just rs test -p moq-cli --bin moq --run-ignored only --no-capture -E 'test(/^integration::echo_shaped::/)'
+
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
 # flake's pinned nightly. `just ci` (CI_STRICT) runs it when sh/rs/select.sh selects it; Nightly runs it too.
 send-depth:
@@ -748,10 +756,10 @@ package-gst *args:
 gst-smoke *args:
     rs/moq-gst/smoke.sh "$@"
 
-# Count the deterministic benches' instructions under stock Valgrind with swole
+# Count the deterministic benches' instructions under SwoleSim, swole's simulator
 # (x86-64 Linux), as CI's nightly count does: `just rs instructions run --out metrics.json`,
-# `just rs instructions compare <base>` for each bench's change since a commit, or `just rs
-# instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
+# `just rs instructions compare <base>` for each bench's change since a commit, `just rs
+# instructions inspect <benchmark> [<base>]` for where its cost is, or `just rs instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the
 # benchmarks it names; bench/README.md has the rest.
 [positional-arguments]
 instructions *args:

@@ -2105,6 +2105,66 @@ fn rebinding_on_a_second_path() {
 	assert_eq!(pair.client_conn_mut(client_ch).observed_address(), Some(client_addr));
 }
 
+/// A path that moves before the client's first connection ID for it arrives cannot challenge the new
+/// address yet, so waiting for that ID spends none of its validation window
+#[test]
+fn rebinding_before_the_first_connection_id() {
+	let _guard = subscribe();
+	let (mut pair, mut config) = pair(Some(2), Some(2));
+	pair.latency = Duration::from_millis(20);
+	// The client's own validation of path 1 outlasts the wait, as only the server's is under test
+	config.transport.initial_rtt = Duration::from_secs(3);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let id = PathId(1);
+	// The server has none of the client's connection IDs for path 1, and path 0 loses the datagram
+	// that issues more as the path opens
+	pair.server_conn_mut(server_ch).forget_remote_cids(id);
+	pair.to_server.loss = 1.0;
+	let (now, open) = (pair.time, to_server(&pair, SECOND));
+	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, open), Ok(id));
+	pair.drive_client();
+	pair.to_server.loss = 0.0;
+	pair.time = pair.time.saturating_add(pair.latency);
+	pair.drive_server();
+	let first = pair.extra[0].addr;
+	assert_eq!(pair.server_conn_mut(server_ch).path_remote(id), Some(first));
+
+	// The client's NAT rebinds, and a PING, which is not probing, comes from the new port
+	let moved = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), pair.next_port());
+	pair.extra[0].addr = moved;
+	let (now, server_addr) = (pair.time, pair.server.addr);
+	let packet = pair.client_conn_mut(client_ch).forge_packet_on(now, id, &[0x01; 32]);
+	pair.rules.received(now, moved, server_addr, &packet);
+	pair.server.receive_from(now, None, &packet, moved);
+	pair.drive_server();
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_remote(id), Some(moved));
+	assert_eq!(server.path_state(id), Some(State::Validating));
+
+	// Beyond three probe timeouts, while path 0 answers and so could carry a PATH_ABANDON
+	for _ in 0..50 {
+		pair.time = pair.time.saturating_add(Duration::from_millis(100));
+		let mut frames = vec![0x01];
+		if let Some((newest, _)) = pair.server_conn_mut(server_ch).newest_sent(PathId::ZERO) {
+			let mut ranges = ArrayRangeSet::new();
+			ranges.insert(newest..newest + 1);
+			PathAck::encode(PathId::ZERO, 0, &ranges, None, &mut frames);
+		}
+		client_sends(&mut pair, client_ch, &frames);
+	}
+	let server = pair.server_conn_mut(server_ch);
+	assert!(!server.has_remote_cid(id));
+	assert_eq!(server.path_state(id), Some(State::Validating));
+
+	// The client sends its connection IDs again, and the server validates the new address
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Live));
+	let server = pair.server_conn_mut(server_ch);
+	assert_eq!(server.path_state(id), Some(State::Live));
+	assert_eq!(server.path_remote(id), Some(moved));
+}
+
 /// A live path that moves to a new address validates it anew, which the server reports as the path
 /// validating, then live again
 #[test]

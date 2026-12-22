@@ -8,7 +8,7 @@ use std::time::Duration;
 use kio::clock::Instant;
 
 use super::output::{Output, Sink, Stream};
-use crate::Error;
+use crate::{Error, ring};
 
 /// What [`playback::Sink`](crate::playback::Sink) reports as its room past the latency it opened on.
 const SINK_ROOM: Duration = Duration::from_secs(2);
@@ -270,5 +270,145 @@ impl Drop for FakeSink {
 			}
 			played.from < played.to
 		});
+	}
+}
+
+/// How often a [`Device`] reads, one period at a time.
+pub(super) const PERIOD: Duration = Duration::from_millis(10);
+
+/// A device reading the real playback ring on the ambient clock, whose output latency a test
+/// moves as a headset connecting does. It records what each instant sounds.
+#[derive(Clone)]
+pub(super) struct Device {
+	/// The ambient and the host clock at one instant, which carries one onto the other.
+	base: (Instant, ring::Instant),
+	state: Arc<Mutex<DeviceState>>,
+}
+
+struct DeviceState {
+	/// How long after a read its first frame sounds.
+	delay: Duration,
+	cons: Option<ring::Consumer>,
+	/// When each period started sounding, and its first sample.
+	heard: Vec<(Instant, f32)>,
+}
+
+impl Device {
+	pub fn new(delay: Duration) -> Self {
+		Self {
+			base: (Instant::now(), ring::host()),
+			state: Arc::new(Mutex::new(DeviceState {
+				delay,
+				cons: None,
+				heard: Vec::new(),
+			})),
+		}
+	}
+
+	pub fn set_delay(&self, delay: Duration) {
+		self.state.lock().unwrap().delay = delay;
+	}
+
+	pub fn heard(&self) -> Vec<(Instant, f32)> {
+		self.state.lock().unwrap().heard.clone()
+	}
+
+	fn host(&self, at: Instant) -> ring::Instant {
+		self.base.1 + at.duration_since(self.base.0)
+	}
+
+	/// Take one period, as the device's callback does.
+	pub fn read(&self) {
+		let state = &mut *self.state.lock().unwrap();
+		let Some(cons) = &mut state.cons else { return };
+		let frames = (PERIOD.as_secs_f64() * f64::from(DEVICE_RATE)) as usize;
+		let mut out = vec![0.0; frames];
+		let at = Instant::now().saturating_add(state.delay);
+		cons.heard((state.delay.as_secs_f64() * f64::from(DEVICE_RATE)) as usize);
+		cons.read_at(&mut out, self.host(at), frames, frames);
+		// A device whose latency fell sounds this over what it had yet to play.
+		state.heard.retain(|(sounded, _)| *sounded < at);
+		state.heard.push((at, out[0]));
+	}
+}
+
+/// The rate a [`Device`] runs at, which its stream must match.
+const DEVICE_RATE: u32 = 48_000;
+
+impl Output for Device {
+	type Sink = DeviceSink;
+
+	fn sink(&mut self, input: Stream) -> Result<DeviceSink, Error> {
+		assert_eq!((input.sample_rate, input.layout.channels()), (DEVICE_RATE, 1));
+		let (prod, cons) = ring::channel(
+			1,
+			DEVICE_RATE,
+			DEVICE_RATE,
+			ring::Config {
+				latency: input.latency,
+				capacity: input.latency + RING_HEADROOM,
+				correction: ring::Correction::Stretch,
+				comfort: true,
+			},
+		);
+		cons.start();
+		self.state.lock().unwrap().cons = Some(cons);
+		Ok(DeviceSink {
+			device: self.clone(),
+			prod,
+			stretch: input.stretch,
+			room: input.latency + SINK_ROOM,
+		})
+	}
+}
+
+/// A stream into a [`Device`].
+pub(super) struct DeviceSink {
+	device: Device,
+	prod: ring::Producer,
+	stretch: Duration,
+	room: Duration,
+}
+
+impl Sink for DeviceSink {
+	fn write(&mut self, samples: &[u8]) -> Result<usize, Error> {
+		let pcm: Vec<f32> = samples
+			.as_chunks::<4>()
+			.0
+			.iter()
+			.map(|bytes| f32::from_le_bytes(*bytes))
+			.collect();
+		assert!(
+			matches!(self.prod.push(&pcm), ring::Push::Ok),
+			"the ring took every frame"
+		);
+		Ok(pcm.len())
+	}
+
+	fn due(&mut self, at: Instant) -> Result<(), Error> {
+		self.prod.due(self.device.host(at), self.stretch);
+		Ok(())
+	}
+
+	fn buffered(&self) -> Duration {
+		self.prod.heard_in(self.device.host(Instant::now()))
+	}
+
+	fn room(&self) -> Duration {
+		self.room
+	}
+
+	async fn finish(self) {
+		kio::clock::sleep(self.buffered()).await;
+	}
+
+	fn set_latency(&mut self, latency: Duration) -> Result<(), Error> {
+		assert!(self.prod.set_latency(latency), "the ring holds {latency:?}");
+		Ok(())
+	}
+
+	/// As `playback::Sink` reports it: the delay after a read, plus one period.
+	fn output_latency(&self) -> Option<Duration> {
+		Some(self.device.state.lock().unwrap().delay + PERIOD)
 	}
 }

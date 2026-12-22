@@ -438,6 +438,32 @@ copies that report into the pin-update PR body and retains the report, versions,
 and every cell's logs and verdict inputs (not the staged binaries or media) for
 seven days. Reasons describe why a break is allowed; the measured pins and PR body record its current extent.
 
+## Audio playout on real devices
+
+`just test playout-macos` plays `@moq/watch` on the output device of installed Chrome and Safari, and
+`just test playout-macos ios` on an iPhone plugged into the Mac. The page starts locked, as autoplay
+policy leaves it, takes one key press, and plays 48 kHz Opus, 44.1 kHz AAC, then stereo 44.1 kHz AAC on
+one timeline. A worklet records what the player rendered, and each row fails unless:
+
+- the one gesture unlocks one context that runs through every change after it;
+- each stage sounds its own tone within 1%, where 44.1 kHz audio played unconverted at 48 kHz is 8.8%
+  sharp, for as long as it was published, with no gap and its channels at their own levels;
+- the browser decodes each stage at the rate it was encoded at, and the player's one converter loses only its
+  12-sample lookahead over the stage;
+- audio reaches the listener within one 30 fps picture of the clock video follows.
+
+It then plays again with the output 250 ms later, as a Bluetooth headset is. That latency is simulated
+in the page, as each engine reports it: Chrome's `getOutputTimestamp()` trails by it, and Safari's leaves
+it out, carrying it in `outputLatency` alone.
+
+Both need the Mac's screen unlocked. Safari also needs remote automation (`sudo safaridriver --enable`)
+and no Safari already open. The iPhone needs Settings > Apps > Safari > Advanced > Remote Automation, to
+be unlocked, and its UDID in `IOS_UDID` (`xcrun devicectl list devices`). It loads `https://example.com/`
+as a blank secure page and sends it nothing. `PLAYOUT_OUT=<dir>` keeps each row's readings as JSON.
+
+A WebDriver tap carries no user activation on iOS, so the gesture is a key press; a finger's tap still
+needs a person.
+
 ## Media QA
 
 The matrix asks "did bytes arrive and did a pixel light up". That passes on a
@@ -539,6 +565,9 @@ Each run covers, against a real local relay:
   held to the cold start's tone and sync agreement. A worklet on the player's output
   counts silent render quanta across the switch. More than one decoder frame
   of continuous silence fails the case (20 ms for Opus, 1024 samples for AAC).
+  The failure says how far into the measurement, which opens just before the
+  change, the silence started. That tells a gap at the handoff from an underrun
+  seconds later.
 - **audio rendition switch** - the fixture adds a second Opus rendition of the
   same tone, and the player is pinned to it and back by name. The same grading
   and one-frame silence limit apply as for a format change.

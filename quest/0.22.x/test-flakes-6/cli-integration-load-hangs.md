@@ -40,8 +40,13 @@ with the scripted transport or the QUIC simulator. Leads:
   past the declared end (`rs/moq-net/src/ietf/subscriber.rs`), or an end the
   track state refuses (`rs/moq-net/src/model/track/state.rs`).
 
-Log the first error on the catalog subscription, and the relay's end of that
-request or session. Then add the regression test in moq-net at the ordering
-the trace shows.
+A failed identities test now prints the first error on the catalog subscription
+and the relay's end of that request or session. An early end of the request
+prints `request stream ended before its next message`. From that trace, add the
+regression test in moq-net at the ordering the trace shows.
 
 Public API and wire unchanged.
+
+## Waiting
+
+- moq-dev/moq: `ietf22` fails this way again with those logs, and the output is kept, since [the last attempt](https://github.com/moq-dev/moq/pull/12732) closed for patching without a trace. Check failed `main` and Nightly runs, and open issues, for `identities.rs` with `ProtocolViolation`.

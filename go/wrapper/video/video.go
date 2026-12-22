@@ -18,7 +18,7 @@ import (
 	"moq.dev/moq/media"
 )
 
-// Codec selects the video codec; build one with H264Codec or H265Codec.
+// Codec selects the video codec; build one with H264Codec, H265Codec, or AV1Codec.
 type Codec = *ffi.MoqVideoCodec
 
 // H264Codec publishes H.264 / AVC as an avc3 track.
@@ -27,6 +27,10 @@ func H264Codec() Codec { return ffi.MoqVideoCodecH264() }
 // H265Codec publishes H.265 / HEVC as a hev1 track. Hardware only, so it fails where no
 // hardware encoder is available.
 func H265Codec() Codec { return ffi.MoqVideoCodecH265() }
+
+// AV1Codec publishes AV1 as an av01 track. VA-API on Linux only, and AV1 cannot crop, so a size
+// off the hardware's block alignment fails too.
+func AV1Codec() Codec { return ffi.MoqVideoCodecAv1() }
 
 // PixelFormat is a CPU pixel layout; build one with I420PixelFormat or RgbaPixelFormat.
 type PixelFormat = *ffi.MoqVideoPixelFormat

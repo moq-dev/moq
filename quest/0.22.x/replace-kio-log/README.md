@@ -2,7 +2,7 @@
 
 ## Goal
 
-Benchmark and replace `kio::log` (`rs/kio/src/log.rs`, 3,060 lines of `unsafe` + `crossbeam-epoch` + Verus proof) inside `moq-net::model::group` with a faster, completely safe frame store (inline frame-0 for zero-allocation single-frame groups plus safe multi-frame storage), cutting group-open allocations and CPU without regressing 16-worker fanout contention, and deprecating `kio::log` for deletion in `0.23`.
+Replace `kio::log` (`rs/kio/src/log.rs`, 3,060 lines of `unsafe` + `crossbeam-epoch` + Verus proof) inside `moq-net::model::group` with a faster, completely safe frame store (an inline frame 0 for single-frame groups plus fixed segments behind one `RwLock`), cutting group-open allocations and CPU without regressing 16-worker fanout contention, and deprecating `kio::log` for deletion in `0.23`.
 
 Non-goals: changing wire protocols or `moq-net` public APIs; deleting the public `kio::log` module while `version.json` `phase = "additive"` (handled in [0.23](/quest/0.23/delete-kio-log.md)).
 
@@ -16,6 +16,5 @@ Decided 2026-12-21 (maintainer, `/quest-plan` following [moq-dev/moq#11202](http
 ## Related
 
 - [Delete deprecated kio::log and crossbeam-epoch](/quest/0.23/delete-kio-log.md) - `0.23` removal of `rs/kio/src/log.rs` and `crossbeam-epoch`
-- [Shrink large group-serving and cursor state-machine stack moves](/quest/0.22.x/shrink-group-moves.md) - complementary non-skip group-open overhead
 - [Lock-free SPMC fanout ring and live-edge fast path](/quest/m4/relay-fast-path/spmc-fanout.md) - references `kio::log` in its draft plan; update once `kio::log` is replaced
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - group-open CPU investigation

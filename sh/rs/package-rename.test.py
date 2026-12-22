@@ -48,7 +48,8 @@ class PackageRenameTest(unittest.TestCase):
                         self.assertIn(expected, metadata.splitlines())
                     payload = subprocess.check_output([*rpm_query, "-qpl", rpm], text=True)
                     notices = f"/usr/share/doc/{name}/THIRD-PARTY-NOTICES"
-                    self.assertEqual(sorted(payload.splitlines()), [f"/usr/bin/{name}", notices])
+                    unit = "/lib/systemd/system/moq-auth.service"
+                    self.assertEqual(sorted(payload.splitlines()), [unit, f"/usr/bin/{name}", notices])
 
                     def field(config, key):
                         return subprocess.check_output(
@@ -81,9 +82,10 @@ class PackageRenameTest(unittest.TestCase):
                         if config == "transition":
                             self.assertEqual(files, [])
                         else:
-                            self.assertEqual(files, [destination / "usr/bin" / name, destination / notices[1:]])
-                            self.assertEqual(files[0].read_bytes(), binary.read_bytes())
-                            self.assertEqual(files[1].read_bytes(), notices_file.read_bytes())
+                            packaged = [unit, f"/usr/bin/{name}", notices]
+                            self.assertEqual(files, [destination / path[1:] for path in packaged])
+                            self.assertEqual(files[1].read_bytes(), binary.read_bytes())
+                            self.assertEqual(files[2].read_bytes(), notices_file.read_bytes())
 
 
 if __name__ == "__main__":

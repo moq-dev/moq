@@ -22,17 +22,22 @@ impl Scenario for Step {
 			.unzip();
 		let (signal, waker) = Signal::new();
 		let mut cx = Context::from_waker(&waker);
-		let mut racing = Some(Box::pin(race(Candidates::fixed(addresses), Duration::ZERO, |dest| {
-			let i = addresses.iter().position(|a| *a == dest).unwrap();
-			let result = rx[i].take().unwrap();
-			async move {
-				if result.await.unwrap() {
-					Ok(i)
-				} else {
-					Err(TestError::Dial("failed"))
+		let mut racing = Some(Box::pin(race(
+			Candidates::fixed(addresses),
+			Duration::ZERO,
+			Attempts::default(),
+			|dest| {
+				let i = addresses.iter().position(|a| *a == dest).unwrap();
+				let result = rx[i].take().unwrap();
+				async move {
+					if result.await.unwrap() {
+						Ok(i)
+					} else {
+						Err(TestError::Dial("failed"))
+					}
 				}
-			}
-		})));
+			},
+		)));
 		assert!(racing.as_mut().unwrap().as_mut().poll(&mut cx).is_pending());
 		let mut successes = [false; 2];
 		for step in trace {

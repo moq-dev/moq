@@ -304,7 +304,8 @@ enum TrackKind {
 struct ClusterBuilder {
 	/// Cluster.Timestamp in ticks (ms).
 	start_ticks: u64,
-	body: BytesMut,
+	/// The frames so far, copied once into the finished cluster.
+	blocks: Vec<SimpleBlock>,
 	/// Highest frame timestamp seen in this cluster.
 	max_ticks: u64,
 	/// Whether the cluster has at least one video frame appended. Audio-only
@@ -316,17 +317,9 @@ struct ClusterBuilder {
 
 impl ClusterBuilder {
 	fn new(start_ticks: u64) -> Self {
-		// Grown as blocks land: a cluster per group of a sparse track holds a few bytes, and
-		// reserving more per cluster costs a publisher's every tiny group that much.
-		let mut body = BytesMut::new();
-		// Cluster.Timestamp (id = 0xE7).
-		write_tag_id(&mut body, ID_TIMESTAMP as u32);
-		let ts_bytes = encode_uint(start_ticks);
-		write_vint(&mut body, ts_bytes.len() as u64);
-		body.extend_from_slice(&ts_bytes);
 		Self {
 			start_ticks,
-			body,
+			blocks: Vec::new(),
 			max_ticks: start_ticks,
 			has_video: false,
 		}
@@ -337,7 +330,7 @@ impl ClusterBuilder {
 		track_number: u64,
 		frame_ticks: u64,
 		keyframe: bool,
-		payload: &[u8],
+		payload: Bytes,
 		is_video: bool,
 	) -> Result<()> {
 		let rel = (frame_ticks as i64)
@@ -345,10 +338,12 @@ impl ClusterBuilder {
 			.ok_or(Error::ClusterUnderflow)?;
 		let rel: i16 = rel.try_into().map_err(|_| Error::BlockTimestampOverflow)?;
 
-		let sb_body = encode_simple_block_body(track_number, rel, keyframe, payload);
-		write_tag_id(&mut self.body, ID_SIMPLEBLOCK as u32);
-		write_vint(&mut self.body, sb_body.len() as u64);
-		self.body.extend_from_slice(&sb_body);
+		self.blocks.push(SimpleBlock {
+			track_number,
+			rel_ts: rel,
+			keyframe,
+			payload,
+		});
 
 		if frame_ticks > self.max_ticks {
 			self.max_ticks = frame_ticks;
@@ -368,12 +363,26 @@ impl ClusterBuilder {
 		}
 	}
 
-	/// Build the full Cluster element bytes.
+	/// Build the full Cluster element bytes, in one buffer of their exact size.
 	fn finish(self) -> Bytes {
-		let mut out = BytesMut::with_capacity(self.body.len() + 16);
+		let ts_bytes = encode_uint(self.start_ticks);
+		let ts_len = element_len(ID_TIMESTAMP, ts_bytes.len());
+		let body_len = ts_len
+			+ (self.blocks.iter())
+				.map(|block| element_len(ID_SIMPLEBLOCK, block.len()))
+				.sum::<usize>();
+
+		let len = element_len(ID_CLUSTER, body_len);
+		let mut out = BytesMut::with_capacity(len);
 		write_tag_id(&mut out, ID_CLUSTER);
-		write_vint(&mut out, self.body.len() as u64);
-		out.extend_from_slice(&self.body);
+		write_vint(&mut out, body_len as u64);
+		write_tag_id(&mut out, ID_TIMESTAMP);
+		write_vint(&mut out, ts_bytes.len() as u64);
+		out.extend_from_slice(&ts_bytes);
+		for block in &self.blocks {
+			block.write(&mut out);
+		}
+		debug_assert_eq!(out.len(), len, "the cluster is the size computed for it");
 		out.freeze()
 	}
 }
@@ -998,11 +1007,10 @@ impl<S: Stream> Export<S> {
 				return Ok(Some(open.finish()));
 			}
 			let mut cluster = ClusterBuilder::new(frame_ticks);
-			cluster.append(track_number, frame_ticks, keyframe, &frame.payload, is_video)?;
+			cluster.append(track_number, frame_ticks, keyframe, frame.payload, is_video)?;
 			return Ok(Some(cluster.finish()));
 		}
 
-		let payload = &frame.payload;
 		let roll_over = match &self.cluster {
 			None => true,
 			Some(cluster) => {
@@ -1029,7 +1037,7 @@ impl<S: Stream> Export<S> {
 		self.cluster
 			.as_mut()
 			.unwrap()
-			.append(track_number, frame_ticks, keyframe, payload, is_video)?;
+			.append(track_number, frame_ticks, keyframe, frame.payload, is_video)?;
 
 		Ok(emit)
 	}
@@ -1208,22 +1216,38 @@ pub(super) fn build_audio_track_entry(track_number: u64, config: &AudioConfig) -
 
 /// EBML tag IDs we hand-encode.
 const ID_CLUSTER: u32 = 0x1F43B675;
-const ID_TIMESTAMP: u16 = 0xE7;
-const ID_SIMPLEBLOCK: u16 = 0xA3;
+const ID_TIMESTAMP: u32 = 0xE7;
+const ID_SIMPLEBLOCK: u32 = 0xA3;
 
-/// Encode the body of a SimpleBlock element. The on-wire format is:
+/// A SimpleBlock element, whose body on the wire is:
 ///   <track-number VINT> <timestamp i16 BE> <flags u8> <frame data>
-fn encode_simple_block_body(track_number: u64, rel_ts: i16, keyframe: bool, payload: &[u8]) -> Bytes {
-	let mut data = BytesMut::with_capacity(payload.len() + 11);
-	write_vint(&mut data, track_number);
-	data.put_i16(rel_ts);
-	let mut flags: u8 = 0;
-	if keyframe {
-		flags |= 0x80;
+struct SimpleBlock {
+	track_number: u64,
+	/// Ticks since the cluster's timestamp.
+	rel_ts: i16,
+	keyframe: bool,
+	payload: Bytes,
+}
+
+impl SimpleBlock {
+	/// The size of the element's body.
+	fn len(&self) -> usize {
+		vint_len(self.track_number) + 2 + 1 + self.payload.len()
 	}
-	data.put_u8(flags);
-	data.extend_from_slice(payload);
-	data.freeze()
+
+	fn write(&self, buf: &mut BytesMut) {
+		write_tag_id(buf, ID_SIMPLEBLOCK);
+		write_vint(buf, self.len() as u64);
+		write_vint(buf, self.track_number);
+		buf.put_i16(self.rel_ts);
+		buf.put_u8(if self.keyframe { 0x80 } else { 0 });
+		buf.extend_from_slice(&self.payload);
+	}
+}
+
+/// The size of an element whose body is `body` bytes.
+fn element_len(id: u32, body: usize) -> usize {
+	(4 - id.leading_zeros() as usize / 8) + vint_len(body as u64) + body
 }
 
 /// Write an EBML tag ID (the canonical encoding has the high bit of the leading byte set).
@@ -1243,12 +1267,18 @@ fn encode_uint(value: u64) -> Vec<u8> {
 	bytes[leading_zero_bytes..].to_vec()
 }
 
-/// Encode an unsigned integer as an EBML variable-length integer (VINT).
-fn write_vint(buf: &mut BytesMut, value: u64) {
+/// The bytes [`write_vint`] encodes `value` in.
+fn vint_len(value: u64) -> usize {
 	let mut width = 1;
 	while width < 8 && value >= (1u64 << (7 * width)) - 1 {
 		width += 1;
 	}
+	width
+}
+
+/// Encode an unsigned integer as an EBML variable-length integer (VINT).
+fn write_vint(buf: &mut BytesMut, value: u64) {
+	let width = vint_len(value);
 	let marker = 1u8 << (8 - width);
 	let mut bytes = [0u8; 8];
 	for i in 0..width {

@@ -131,6 +131,18 @@ test("an advancing copy is never silent", async () => {
 	}
 });
 
+test("a copy committing between reports is never silent, though each finds only a group's header", async () => {
+	const { tracks, open, at } = fixture();
+	open();
+	const [t] = tracks;
+	for (let tick = 0; tick < 60; tick++) {
+		const group = hooks.createEmpty(t.copy.track, BigInt(tick));
+		t.rival.write(BigInt(tick));
+		expect(await at(tick * 100)).toBe(false);
+		group.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.unscaled(BigInt(tick)) });
+	}
+});
+
 test("both quiet is no evidence", async () => {
 	const { open, at } = fixture();
 	open();

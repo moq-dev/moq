@@ -34,6 +34,29 @@ struct Accepting {
 	queue: VecDeque<Connection>,
 }
 
+/// The Retries the endpoint sends per worker turn. Each holds a send buffer
+/// until it completes, and live connections share that pool, so a flood must
+/// not drain it. A real peer past the cap retransmits.
+const RETRIES_PER_TURN: usize = 32;
+
+/// Incoming handshakes in flight, split so that spoofed addresses, which never
+/// prove themselves, cannot crowd out the peers that do.
+#[derive(Default)]
+struct Pending {
+	unvalidated: Cell<usize>,
+	validated: Cell<usize>,
+}
+
+impl Pending {
+	/// The count for peers whose address was (or was not) validated on arrival.
+	fn count(&self, validated: bool) -> &Cell<usize> {
+		match validated {
+			true => &self.validated,
+			false => &self.unvalidated,
+		}
+	}
+}
+
 /// State shared by the handles, the demux task, and the per-connection
 /// teardown tasks.
 pub(crate) struct Inner {
@@ -59,9 +82,11 @@ pub(crate) struct Inner {
 	///
 	/// Ordered rather than hashed: a server's peers pick their addresses.
 	peers: RefCell<BTreeMap<SocketAddr, BTreeSet<ConnectionHandle>>>,
-	/// Incoming handshakes in flight. Together with the accept queue this is
-	/// bounded by [`Config::backlog`].
-	pending: Cell<usize>,
+	/// Incoming handshakes in flight. Together with the accept queue each
+	/// count is bounded by [`Config::backlog`].
+	pending: Pending,
+	/// The latest turn that sent a Retry, and how many it has sent.
+	retries: Cell<(u64, usize)>,
 	backlog: usize,
 	handshake: crate::quic::handshake::Config,
 	/// Live [`Endpoint`] handles; at zero the endpoint winds down (no new
@@ -103,9 +128,9 @@ impl Endpoint {
 		let server = match &config.server {
 			Some(server) => {
 				let mut server = super::server_config(server)?;
-				// kuic buffers half-open handshakes itself, so it enforces
-				// the same bound the accept queue does.
-				server.max_incoming = config.backlog;
+				// kuic buffers half-open handshakes itself, before it knows
+				// which peers are validated, so its bound covers both budgets.
+				server.max_incoming = config.backlog.saturating_mul(2);
 				Some(server)
 			}
 			None => None,
@@ -129,7 +154,8 @@ impl Endpoint {
 			early: RefCell::default(),
 			conns: RefCell::new(FxHashMap::default()),
 			peers: RefCell::new(BTreeMap::new()),
-			pending: Cell::new(0),
+			pending: Pending::default(),
+			retries: Cell::default(),
 			backlog: config.backlog,
 			handshake: config.handshake,
 			handles: Cell::new(1),
@@ -385,8 +411,8 @@ impl Inner {
 		}
 	}
 
-	/// A datagram starting a handshake: accept it, or drop it and let the
-	/// peer retransmit.
+	/// A datagram starting a handshake: accept it, or over the backlog ask the
+	/// peer to prove its address, or drop it if it already has.
 	fn greet(self: &Rc<Self>, incoming: Incoming, buf: &mut Vec<u8>) -> Option<ConnectionHandle> {
 		// Nobody left to claim the connection. This also suppresses the
 		// stateless responses of a socket nobody is serving from.
@@ -402,7 +428,16 @@ impl Inner {
 			.as_ref()
 			.map(|accepting| accepting.queue.len())
 			.unwrap_or(0);
-		if self.pending.get() + queued >= self.backlog {
+		let validated = incoming.remote_address_validated();
+		let pending = self.pending.count(validated);
+		if pending.get() + queued >= self.backlog {
+			if !validated && self.may_retry() {
+				tracing::debug!(from = %incoming.remote_address(), "sending a Retry over the backlog");
+				let retry = self.endpoint.borrow_mut().retry(incoming, buf);
+				let transmit = retry.expect("an unvalidated address carries no Retry token, so it may be retried");
+				self.respond(&transmit, buf);
+				return None;
+			}
 			tracing::debug!(from = %incoming.remote_address(), "dropping a handshake over the backlog");
 			// Dropped rather than refused: a real peer retransmits and lands
 			// once the application drains the backlog.
@@ -439,7 +474,7 @@ impl Inner {
 		shared.state.borrow_mut().active = Some(active);
 
 		// Keep enforcing the deadline and backlog even after early handoff.
-		self.pending.set(self.pending.get() + 1);
+		pending.set(pending.get() + 1);
 		let inner = self.clone();
 		self.owner.spawn(async move {
 			let mut handshake = std::pin::pin!(connection::establish(shared.clone(), deadline));
@@ -459,7 +494,8 @@ impl Inner {
 				result
 			})
 			.await;
-			inner.pending.set(inner.pending.get() - 1);
+			let pending = inner.pending.count(validated);
+			pending.set(pending.get() - 1);
 			// Only an unclaimed offer graduates to the established queue.
 			if offered && inner.early.borrow_mut().remove(&key).is_none() {
 				return;
@@ -486,6 +522,20 @@ impl Inner {
 		});
 
 		Some(key)
+	}
+
+	/// Spend one of this turn's [`RETRIES_PER_TURN`], if any are left.
+	fn may_retry(&self) -> bool {
+		let turn = self.owner.turn();
+		let sent = match self.retries.get() {
+			(last, sent) if last == turn => sent,
+			_ => 0,
+		};
+		if sent >= RETRIES_PER_TURN {
+			return false;
+		}
+		self.retries.set((turn, sent + 1));
+		true
 	}
 
 	/// Send one packet the endpoint itself produced, from `buf`.

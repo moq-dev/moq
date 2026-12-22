@@ -41,14 +41,21 @@
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
-    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
-    # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
+    # swole, which counts each bench's instructions under SwoleSim, its own simulator
+    # (`just rs instructions`). A bump that moves SwoleSim's version, its guest CPU, or
+    # its cycle model starts new Kixel Quest series, since each can count differently.
+    # Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
-      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
-      # would move Valgrind and restart every series.
+      # No `quest` follows: swole's nixpkgs follows its quest, so swole builds from the
+      # inputs its own CI tested.
+      inputs.flake-utils.follows = "flake-utils";
+    };
+    # vango, which lints the Rust manifests (`just rs lint`).
+    rust2 = {
+      url = "github:kixel-ai/rust2";
+      # No `quest` or `swole` follows: a bump of either would move this input too, and
+      # sh/dispatch.sh would run the whole gate for it.
       inputs.flake-utils.follows = "flake-utils";
     };
   };
@@ -61,6 +68,7 @@
       rust-overlay,
       quest,
       swole,
+      rust2,
       ...
     }:
     let
@@ -152,6 +160,15 @@
           python3
         ];
 
+        # Lint needs neither the `rust2-vm` the package links for `vango test --mir` nor
+        # the toolchain std's panic locations name, 7 GiB in every Rust dev shell.
+        vango = rust2.packages.${system}.vango.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.removeReferencesTo ];
+          postInstall = ''
+            remove-references-to -t "$(rustc --print sysroot)" $out/bin/vango
+          '';
+        });
+
         # Rust dependencies
         rustDeps =
           with pkgs;
@@ -174,8 +191,7 @@
             libvpx
             # MPEG-TS validation (tsp, tsanalyze) for the ts-compliance harness.
             tsduck
-            cargo-sort
-            cargo-shear
+            vango
             cargo-edit
             cargo-semver-checks
             cargo-deny
@@ -557,6 +573,7 @@
                 }
                 // pkgs.lib.optionalAttrs (rust && pkgs.stdenv.hostPlatform.isLinux) {
                   ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
+                  LLVM_SYMBOLIZER_PATH = pkgs.lib.getExe' pkgs.llvmPackages.llvm "llvm-symbolizer";
                 }
                 // pkgs.lib.optionalAttrs browser {
                   PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";

@@ -23,10 +23,11 @@ const NARROW: u64 = 200_000;
 /// When the downlink narrows and widens again, from the shaper's start.
 const NARROWS: Duration = Duration::from_secs(4);
 const WIDENS: Duration = Duration::from_secs(14);
-const ENDS: Duration = Duration::from_secs(22);
-/// How long after each change the encoder has to settle before it is measured: the send
-/// estimate takes about 5s to find the bottleneck, and the grant about as long to ramp back.
-const SETTLE: Duration = Duration::from_secs(6);
+/// What the frames are measured over: one group, so a keyframe never skews it.
+const WINDOW: Duration = Duration::from_secs(2);
+/// The bytes received in a [`WINDOW`] once the encoder recovers: twice what the bottleneck
+/// carries, so only a wider downlink delivers them.
+const RECOVERED: usize = (2 * NARROW / 8 * WINDOW.as_secs()) as usize;
 
 /// Two seconds of a scrolling gradient under grain: detailed enough that the encoder spends
 /// whatever it is given, yet compressible enough that a lower rate shrinks every picture.
@@ -57,18 +58,23 @@ fn grain(path: &std::path::Path) {
 	writer.finish().unwrap();
 }
 
-/// The mean frame size received between `from` and `to` after `start`.
-fn mean(frames: &[(Instant, usize)], start: Instant, from: Duration, to: Duration) -> usize {
-	let window: Vec<usize> = frames
+/// The sizes of the frames received in the [`WINDOW`] ending `end` after `start`.
+fn window(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Vec<usize> {
+	frames
 		.iter()
 		.filter(|(at, _)| {
 			let at = at.saturating_duration_since(start);
-			at >= from && at < to
+			at + WINDOW > end && at <= end
 		})
 		.map(|(_, size)| *size)
-		.collect();
-	assert!(!window.is_empty(), "no frames arrived between {from:?} and {to:?}");
-	window.iter().sum::<usize>() / window.len()
+		.collect()
+}
+
+/// The mean frame size of a [`window`], or `None` if fewer than half its frames arrived, as when
+/// they are too big for the bottleneck.
+fn mean(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Option<usize> {
+	let window = window(frames, start, end);
+	(window.len() as u64 * 2 >= u64::from(FPS) * WINDOW.as_secs()).then(|| window.iter().sum::<usize>() / window.len())
 }
 
 /// Dial the listener through `addr` as a subscriber into `origin`.
@@ -215,32 +221,52 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 
 	// Every group read at once, so a stale group queued behind the bottleneck never holds up
 	// the newer ones the publisher sends first.
-	let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+	let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
 	let reading = async {
 		let mut groups = tokio::task::JoinSet::new();
 		while let Some(mut group) = track.recv_group().await.expect("video group") {
-			let frames = frames.clone();
+			let arrived = arrived.clone();
 			groups.spawn(async move {
 				// A newer group supersedes one stalled behind the bottleneck, ending its read early.
 				while let Ok(Some(frame)) = group.read_frame().await {
-					frames.lock().unwrap().push((Instant::now(), frame.payload.len()));
+					let _ = arrived.send((Instant::now(), frame.payload.len()));
 				}
 			});
 			while groups.try_join_next().is_some() {}
 		}
 		panic!("the looping video ended");
 	};
-	let _ = kio::clock::timeout(ENDS, reading).await;
-	let frames = std::mem::take(&mut *frames.lock().unwrap());
+	// The grant ramps back in however long it takes: a low sample as the link widens sends the ramp
+	// back to its floor. So this reads until the frames recover.
+	let mut frames = Vec::new();
+	let recovering = async {
+		while let Some(frame) = arrivals.recv().await {
+			frames.push(frame);
+			let at = frame.0.saturating_duration_since(start);
+			if at >= WIDENS + WINDOW && window(&frames, start, at).iter().sum::<usize>() > RECOVERED {
+				return;
+			}
+		}
+	};
+	let recovered = tokio::select! {
+		never = reading => never,
+		recovered = kio::clock::timeout(WIDENS + TIMEOUT, recovering) => recovered.is_ok(),
+	};
 	publisher.kill().await.unwrap();
 	let published = published.await.unwrap();
 
-	let open = mean(&frames, start, NARROWS - Duration::from_secs(2), NARROWS);
-	let narrow = mean(&frames, start, NARROWS + SETTLE, WIDENS);
-	let widened = mean(&frames, start, WIDENS + SETTLE, ENDS);
+	let open = mean(&frames, start, NARROWS).expect("no video while the downlink was open");
+	// The estimate finds the bottleneck in however long it takes too, so any window counts.
+	let narrow = frames
+		.iter()
+		.map(|(at, _)| at.saturating_duration_since(start))
+		.filter(|end| (NARROWS + WINDOW..WIDENS).contains(end))
+		.filter_map(|end| mean(&frames, start, end))
+		.min();
 	// What arrived each second, and what the publisher estimated and encoded at, for a failure.
-	let mut timeline = format!("mean frame bytes: open {open}, narrow {narrow}, widened {widened}\n");
-	for second in 0..ENDS.as_secs() {
+	let mut timeline = format!("mean frame bytes: open {open}, narrow {narrow:?}\n");
+	let last = frames.last().map(|(at, _)| at.saturating_duration_since(start));
+	for second in 0..=last.unwrap_or_default().as_secs() {
 		let from = Duration::from_secs(second);
 		let window: Vec<_> = frames
 			.iter()
@@ -258,6 +284,160 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		timeline.push('\n');
 	}
 	// A fixed-rate encoder keeps one frame size throughout; an adapting one spends what fits.
-	assert!(narrow * 2 < open, "the encoder never lowered: {timeline}");
-	assert!(widened > narrow * 2, "the encoder never recovered: {timeline}");
+	assert!(
+		narrow.is_some_and(|narrow| narrow * 2 < open),
+		"the encoder never lowered: {timeline}"
+	);
+	assert!(recovered, "the encoder never recovered: {timeline}");
+}
+
+#[test]
+fn only_adapting_imports_accept_feedback_and_only_below_the_resolved_prefix() {
+	for source in ["capture", "ts"] {
+		let cli = crate::Invocation::try_parse_from([
+			"moq",
+			"--listen",
+			"127.0.0.1:0",
+			"--broadcast",
+			"room/live",
+			"import",
+			"--echo-path",
+			"viewers",
+			source,
+		])
+		.unwrap();
+		let directions = crate::Directions::of(&cli.moq, &cli.stages).unwrap();
+		assert!(directions.publish);
+		if source == "capture" {
+			assert_eq!(
+				directions.consume,
+				moq_net::Prefixes::from(moq_net::Prefix::try_from("room/viewers").unwrap())
+			);
+		} else {
+			assert!(directions.consume.is_empty());
+		}
+	}
+}
+
+/// The relay can deny the optional return path without losing the contribution.
+#[tokio::test]
+async fn capture_echo_with_a_publish_only_grant() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let mut config = moq_relay::test_config();
+	config.auth.public.clear();
+	config.auth.public_publish = vec![moq_auth::Prefix::all()];
+	let fixture = moq_relay::TestRelay::start(config).await.unwrap();
+	let origin = fixture.relay.cluster().origin.consume();
+	let ready = fixture.relay.ready();
+	let shutdown = fixture.relay.shutdown_trigger().clone();
+	let relay = tokio::spawn(Box::pin(fixture.relay.run()));
+	ready.wait().await.unwrap();
+	let directory = tempfile::tempdir().unwrap();
+	let video = directory.path().join("grain.y4m");
+	grain(&video);
+	let mut command = super::moq();
+	command
+		.env_remove("KIO_DENY_HOST_TIMERS")
+		.env_remove("KIO_DENY_HOST_WALL");
+	for (name, _) in std::env::vars_os() {
+		if name.to_string_lossy().starts_with("MOQ_") {
+			command.env_remove(name);
+		}
+	}
+	let mut child = command
+		.args([
+			"--connect",
+			fixture.url.as_str(),
+			"--connect-tls-fingerprint",
+			&fixture.fingerprint,
+			"--broadcast",
+			"room/live",
+			"import",
+			"--echo-path",
+			"viewers",
+			"capture",
+			"--software",
+			"--audio",
+			"off",
+			"--loop",
+			"--video-file",
+		])
+		.arg(&video)
+		.kill_on_drop(true)
+		.spawn()
+		.unwrap();
+	let media = async {
+		let broadcast = origin
+			.follow("room/live", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+		let catalog = catalogs.next().await.unwrap().unwrap().value;
+		assert_eq!(catalog.echo.unwrap().path.as_str(), "viewers");
+		let name = catalog.video.renditions.keys().next().unwrap();
+		let mut track = broadcast.track(name).unwrap().subscribe(None).await.unwrap();
+		let mut group = track.recv_group().await.unwrap().unwrap();
+		assert!(group.read_frame().await.unwrap().is_some());
+	};
+	tokio::select! {
+		result = child.wait() => panic!("capture exited: {result:?}"),
+		result = kio::clock::timeout(TIMEOUT, media) => result.expect("no captured media granted"),
+	}
+	child.kill().await.unwrap();
+	shutdown.start();
+	relay.await.unwrap().unwrap();
+}
+
+/// A cap is passive. The real uplink still probes for a stopped upper rendition.
+#[tokio::test]
+async fn capped_simulcast_sheds_the_upper_rung() {
+	use moq_mux::rate::{Grant, Policy, Target};
+	use moq_net::bandwidth::{Allocator, Producer, Rate};
+
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let fixture = moq_relay::test_relay().await.unwrap();
+	let ready = fixture.relay.ready();
+	let shutdown = fixture.relay.shutdown_trigger().clone();
+	let relay = tokio::spawn(Box::pin(fixture.relay.run()));
+	ready.wait().await.unwrap();
+	let publisher = moq_tokio::origin::spawn();
+	let route = publisher.route("room", Default::default()).unwrap();
+	let track = route
+		.broadcast()
+		.create_track("hd", moq_net::track::Info::default())
+		.unwrap();
+	let _reader = track.consume();
+	let mut config = moq_tokio::connect::Config::default();
+	config.tls.insecure = Some(true);
+	let connection = config
+		.init(Default::default())
+		.unwrap()
+		.with_publisher(publisher.consume())
+		.connect(fixture.url)
+		.await
+		.unwrap();
+	let cap = Producer::new();
+	cap.set(Some(Rate::from_bps(300_000))).unwrap();
+	let allocator = connection.allocator().capped(&Allocator::new(cap.consume()));
+	let max = Rate::from_bps(1_500_000);
+	let reservation = allocator.reserve(&track.demand(), max);
+	let mut consumer = reservation.consume();
+	kio::clock::timeout(TIMEOUT, async {
+		while !consumer.probed() {
+			consumer.changed().await.unwrap();
+		}
+	})
+	.await
+	.expect("the composed grant lost uplink probing");
+	let mut policy = Policy::new(max);
+	policy.lower = Some(Rate::from_bps(500_000));
+	let mut grant = Grant::new(reservation.consume(), policy);
+	assert_eq!(grant.next().await.unwrap(), Target::Disabled);
+	shutdown.start();
+	relay.await.unwrap().unwrap();
 }

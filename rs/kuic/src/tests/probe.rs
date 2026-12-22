@@ -1359,6 +1359,8 @@ fn stale_estimate() {
 	for rate in [375_000, 187_500] {
 		let scenario = Scenario {
 			rates: vec![(Duration::ZERO, 1_500_000), (Duration::from_nanos(1), rate)],
+			// Short enough to overflow before KBR follows the slower path.
+			buffer: 30_000,
 			warmup: 3_000_000,
 			duration: Duration::from_secs(15),
 			..Scenario::default()
@@ -1607,4 +1609,32 @@ fn simulcast_reopens_top_rung() {
 		rise <= RISE.as_secs_f64(),
 		"reopened the top rung {rise:.1}s after the path returned on the mean"
 	);
+}
+
+/// The same drop under a sender whose top rung leaves the path room, whether it filled the path
+/// once or never left Startup: its samples are all application-limited, and the estimate must
+/// still follow the slower path within [`FALL`] rather than wait for the queue to fill its window.
+#[test]
+#[ignore = "nightly: just rs quic-sim"]
+fn simulcast_steps_down_below_capacity() {
+	let _guard = subscribe();
+	let down = Duration::from_secs(10);
+	for warmup in [0, 3_000_000] {
+		for seed in SEEDS {
+			let outcome = run(&Scenario {
+				seed,
+				warmup,
+				rates: vec![(Duration::ZERO, 750_000), (down, 62_500)],
+				buffer: 150_000,
+				duration: Duration::from_secs(25),
+				..simulcast()
+			});
+			let fell = outcome.picked(down, |rung| rung == 0);
+			info!(seed, warmup, fell = ?fell, "simulcast step-down below capacity");
+			assert!(
+				fell.is_some_and(|fell| fell <= FALL),
+				"seed {seed} warmup {warmup}: stepped down after {fell:?}"
+			);
+		}
+	}
 }

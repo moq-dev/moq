@@ -62,7 +62,9 @@ typealias Frame = uniffi.moq.MoqVideoFrame
 /** One encoded access unit from an [Encoder]. */
 typealias Packet = uniffi.moq.MoqVideoPacket
 
-/** Selects the video encoder codec. Build one with `Codec.h264()` or `Codec.h265()`. */
+/**
+ * Selects the video encoder codec. Build one with `Codec.h264()`, `Codec.h265()`, or `Codec.av1()`.
+ */
 typealias Codec = uniffi.moq.MoqVideoCodec
 
 /** A CPU pixel layout (I420 or RGBA). */

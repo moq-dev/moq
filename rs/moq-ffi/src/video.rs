@@ -77,8 +77,8 @@ impl PixelFormat {
 
 /// Output video codec.
 ///
-/// Not every codec has a backend on every machine: H.265 is hardware-only, so
-/// publishing it fails where no hardware encoder is available.
+/// Not every codec has a backend on every machine: H.265 and AV1 are hardware-only, so
+/// publishing one fails where no hardware encoder is available.
 ///
 /// An immutable object so adding a codec later does not break callers
 /// switching over a closed enum.
@@ -103,6 +103,15 @@ impl MoqVideoCodec {
 	pub fn h265() -> Arc<Self> {
 		Arc::new(Self {
 			inner: moq_video::encode::Codec::H265,
+		})
+	}
+
+	/// AV1, published as an `av01` track. VA-API on Linux only. AV1 cannot crop, so a size
+	/// off the hardware's block alignment is refused.
+	#[uniffi::constructor]
+	pub fn av1() -> Arc<Self> {
+		Arc::new(Self {
+			inner: moq_video::encode::Codec::Av1,
 		})
 	}
 
@@ -231,7 +240,9 @@ pub struct MoqVideoProducerOptions {
 	/// it, it stops encoding and advertises itself disabled, so the lower renditions keep
 	/// their share, and it resumes once the grant recovers. It takes the track priority
 	/// one below the lower rendition's, so the allocator fills the lower one first. Needs
-	/// [`bandwidth`](Self::bandwidth), and a ceiling above the lower rendition's.
+	/// [`bandwidth`](Self::bandwidth), and a ceiling above the lower rendition's. While nobody
+	/// watches it, it closes its encoder but still follows the grant, so the catalog keeps
+	/// saying whether the connection could fund it.
 	#[uniffi(default = None)]
 	pub lower: Option<Arc<MoqVideoProducer>>,
 }
@@ -748,7 +759,7 @@ impl Drop for MoqVideoProducer {
 #[uniffi::export]
 impl MoqVideoProducer {
 	/// A watch-only handle to whether this video track has subscribers.
-	/// Wait for demand before writing a finite clip without a lower rendition.
+	/// Wait for demand before writing a finite clip, since unwatched writes are dropped.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let demand = match &*self.phase.lock().map_err(|_| panic_error())? {
 			VideoPhase::Idle(producer) => producer.demand(),
@@ -763,8 +774,9 @@ impl MoqVideoProducer {
 	/// A backend that pipelines publishes an earlier frame's output here, so a
 	/// call that emits nothing on the wire is normal rather than an error. While a
 	/// [`lower`](MoqVideoProducerOptions::lower) rung is disabled for lack of
-	/// bandwidth, the frame is dropped without encoding. Without a lower rendition,
-	/// unwatched writes drop the frame and close the encoder until the next viewer.
+	/// bandwidth, the frame is dropped without encoding. Unwatched writes drop the frame and
+	/// close the encoder, leaving the rendition advertised, until the next viewer reopens it
+	/// on a keyframe.
 	///
 	/// Published against a [`MoqAllocator`], the encoder follows the bandwidth grant here,
 	/// before encoding, so it retunes between frames rather than mid-encode.
@@ -1350,8 +1362,10 @@ mod decode_tests {
 
 		assert_eq!(MoqVideoCodec::h264().name(), "h264");
 		assert_eq!(MoqVideoCodec::h265().name(), "h265");
+		assert_eq!(MoqVideoCodec::av1().name(), "av1");
 		assert_eq!(HashSet::from([MoqVideoCodec::h264(), MoqVideoCodec::h264()]).len(), 1);
 		assert_ne!(MoqVideoCodec::h264(), MoqVideoCodec::h265());
+		assert_ne!(MoqVideoCodec::h265(), MoqVideoCodec::av1());
 
 		assert_eq!(MoqVideoPixelFormat::i420().name(), "i420");
 		assert_eq!(MoqVideoPixelFormat::rgba().name(), "rgba");

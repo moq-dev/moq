@@ -402,9 +402,9 @@ c_build_cmake() {
     rm -rf "$builddir"
     cmake -S "$CLIENTS/c" -B "$builddir" -DCMAKE_PREFIX_PATH="$LIBMOQ_ROOT" \
         -DCMAKE_BUILD_TYPE=Release >/dev/null || {
-        echo "cmake configure failed" >&2
-        return 1
-    }
+            echo "cmake configure failed" >&2
+            return 1
+        }
     cmake --build "$builddir" >/dev/null || {
         echo "cmake build failed" >&2
         return 1

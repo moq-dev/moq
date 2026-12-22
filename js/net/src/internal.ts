@@ -1106,6 +1106,18 @@ export function finalKey(end: Position): bigint {
 	return end.group + (end.frame === 0 ? 0n : 1n);
 }
 
+/** What a copy owes of a run of one group's frames. Mirrors the Rust `Debt`. */
+interface Debt {
+	/**
+	 * The first frame from the run's start on that the copy's readers still wait on, or undefined
+	 * when they wait on none of it: the group finished, was given up, arrived and left the cache, or
+	 * lies below where the copy's feed began.
+	 */
+	lacking: number | undefined;
+	/** Whether the copy committed a frame of the run, rather than giving it all up. */
+	delivered: boolean;
+}
+
 /** The package-internal hooks, each assigned in its owning class's `static {}` block. */
 interface Hooks {
 	/** The other routes of `identity` that could serve `path` on `origin`, as a standby picks among them. */
@@ -1479,12 +1491,13 @@ interface Hooks {
 	cachedLargest: (producer: Producer, timescale?: Timescale) => MessageLocation | undefined;
 	/** Snapshot the publisher’s edge and read its cache without making a live request. */
 	fetchState: (producer: Producer) => FetchState;
+	/** What a producer owes of frames `first..=last` of group `key`; assigned by `track.ts`. */
+	cachedDebt: (producer: Producer, key: bigint, first: number, last: number) => Debt;
 	/**
-	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
-	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
-	 * or lies below where the copy's feed began. Mirrors the Rust `owed_from`; assigned by `track.ts`.
+	 * Call `fn` synchronously whenever a producer commits a frame, gives groups up, or otherwise
+	 * may owe less than it did, with whether it committed a frame, until disposed; assigned by `track.ts`.
 	 */
-	cachedOwed: (producer: Producer, key: bigint, from: number) => number | undefined;
+	watchDebt: (producer: Producer, fn: (committed: boolean) => void) => Dispose;
 	/**
 	 * The newest group a producer holds and how many of its frames it committed, as one comparable
 	 * string, or undefined while that group has none: whether the copy moved. Mirrors the Rust
@@ -1505,6 +1518,8 @@ interface Hooks {
 	dropRequest: (request: Request) => void;
 	/** The producer owned by a queued request. */
 	queuedRequestProducer: (request: Request) => Producer;
+	/** Call `fn` as `demand().wanted` changes, in the same turn; one listener per producer. Assigned by `track.ts`. */
+	onTrackWanted: (producer: Producer, fn: (wanted: boolean) => void) => void;
 	/** Count an info lookup as the track's demand until the returned release, called once, runs; assigned by `track.ts`. */
 	holdTrack: (producer: Producer) => () => void;
 	/** The publisher priority from a demanded track's committed {@link Info}; assigned by `track.ts`. */

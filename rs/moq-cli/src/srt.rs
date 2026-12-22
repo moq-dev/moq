@@ -12,7 +12,7 @@ use url::Url;
 use crate::args::TsProgram;
 use crate::moq::{ImportTarget, notify_ready};
 
-/// AES key length in bytes for encrypted SRT calls (`16`, `24`, or `32`).
+/// AES key length in bytes for encrypted SRT (`16`, `24`, or `32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PbKeyLen(pub KeySize);
 
@@ -47,8 +47,9 @@ pub struct Args {
 	#[usage(long, env = "MOQ_SRT_PASSPHRASE")]
 	pub passphrase: Option<Passphrase>,
 
-	/// AES key length in bytes for encrypted SRT calls: 16 (AES-128, default), 24 (AES-192),
-	/// or 32 (AES-256). Caller-only (`--connect`); requires a passphrase.
+	/// AES key length in bytes: 16 (AES-128, default), 24 (AES-192), or 32 (AES-256).
+	/// `--connect` encrypts with it; `--listen` refuses callers with a shorter key.
+	/// Requires a passphrase.
 	#[usage(long, env = "MOQ_SRT_PBKEYLEN", choices("16", "24", "32"))]
 	pub pbkeylen: Option<PbKeyLen>,
 
@@ -94,10 +95,6 @@ impl Args {
 			}
 		}
 		if self.pbkeylen.is_some() {
-			anyhow::ensure!(
-				self.listen.is_none(),
-				"SRT --pbkeylen / MOQ_SRT_PBKEYLEN is only supported with --connect"
-			);
 			anyhow::ensure!(
 				self.passphrase.is_some(),
 				"SRT --pbkeylen / MOQ_SRT_PBKEYLEN / pbkeylen requires a passphrase"

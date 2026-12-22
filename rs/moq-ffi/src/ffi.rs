@@ -60,14 +60,14 @@ impl std::ops::Deref for Runtime {
 
 /// The runtime, started on first use.
 pub(crate) fn runtime() -> &'static Runtime {
-	RUNTIME.get_or_init(|| Runtime::new(cfg!(test)))
+	RUNTIME.get_or_init(|| Runtime::global(cfg!(test)))
 }
 
 /// Start the binding runtime on the host clock for real I/O, driver tests and benchmarks.
 #[cfg(test)]
 pub(crate) fn start_host_clock() {
 	kio::clock::host_time();
-	let runtime = RUNTIME.get_or_init(|| Runtime::new(false));
+	let runtime = RUNTIME.get_or_init(|| Runtime::global(false));
 	assert!(runtime.clock.is_none(), "run under nextest");
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn start_test_clock() -> bool {
 	let mut started = false;
 	RUNTIME.get_or_init(|| {
 		started = true;
-		Runtime::new(true)
+		Runtime::global(true)
 	});
 	started
 }
@@ -91,6 +91,15 @@ pub(crate) fn test_clock() -> Option<&'static kio::clock::Installed> {
 }
 
 impl Runtime {
+	fn global(test_clock: bool) -> Self {
+		// Static values have no destructor. Act as the binding host in unit tests so even
+		// blocking workers that retired while idle are joined before TSan checks for leaks.
+		#[cfg(all(test, unix))]
+		// SAFETY: the test binary owns the callback and the runtime until process exit.
+		assert_eq!(unsafe { libc::atexit(crate::moq_ffi_shutdown) }, 0);
+		Self::new(test_clock)
+	}
+
 	fn new(
 		#[cfg_attr(
 			not(any(test, feature = "testing")),
@@ -152,6 +161,13 @@ impl Runtime {
 			idle: Default::default(),
 		}
 	}
+}
+
+/// Whether the runtime has ever started.
+///
+/// See [`crate::moq_ffi_started`] for what this is for.
+pub(crate) fn started() -> bool {
+	RUNTIME.get().is_some()
 }
 
 /// Stop the runtime workers and wait for them to finish; a no-op when it never started.

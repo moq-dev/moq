@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { rendition } from "./decoder.ts";
 import { Feed } from "./feed.ts";
+import { rendition } from "./model.ts";
 
 // Set bit 7 so the byte has odd parity, as CEA-608 sends it.
 function odd(byte: number): number {

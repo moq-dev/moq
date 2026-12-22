@@ -68,8 +68,19 @@ fn select_order() -> Vec<u32> {
 }
 
 /// Run `f` on a fresh thread, which `getrandom` leaves to the kernel.
+///
+/// A deterministic test runner's preload answers the kernel's part from one fixed stream per
+/// process, so replica a draws once more first and `f` still sees different randomness in each.
 fn unseeded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-	std::thread::spawn(f).join().unwrap()
+	let replica = std::env::var_os("KIO_SIM_REPLICA").expect("a replica directory");
+	std::thread::spawn(move || {
+		if PathBuf::from(replica).ends_with("a") {
+			rand::random::<u64>();
+		}
+		f()
+	})
+	.join()
+	.unwrap()
 }
 
 #[test]
@@ -108,8 +119,8 @@ fn assert_diverges(run: impl FnOnce()) {
 	assert!(failure.contains("diverged at trace line"), "{failure}");
 }
 
-/// The negative control: hash keys drawn on another thread follow the kernel, so two
-/// replicas iterate in different orders and the trace comparison catches it.
+/// The negative control: hash keys drawn through [`unseeded`] differ between the replicas,
+/// so they iterate in different orders and the trace comparison catches it.
 #[test]
 fn hash_order_from_an_unseeded_thread_diverges() {
 	let replay = Replay::new(|()| async {
@@ -121,7 +132,8 @@ fn hash_order_from_an_unseeded_thread_diverges() {
 	});
 }
 
-/// The negative control: tokio seeds another thread's generator from the kernel.
+/// The negative control: tokio seeds an [`unseeded`] thread's generator differently in each
+/// replica.
 #[test]
 fn select_order_on_an_unseeded_thread_diverges() {
 	let replay = Replay::new(|()| async { schedule(unseeded(select_order)).await });

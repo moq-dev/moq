@@ -108,7 +108,7 @@ export type EncoderInput = {
 	capture: Getter<Capture | undefined>;
 
 	/**
-	 * The connection's bandwidth allocator. While a subscriber is attached, the encoder
+	 * Overrides the broadcast's bandwidth allocator. While a subscriber is attached, the encoder
 	 * reserves its ceiling and follows the grant instead of the whole-session estimate.
 	 */
 	bandwidth: Getter<Moq.Bandwidth.Handle | undefined>;
@@ -410,7 +410,8 @@ export class Encoder {
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled);
 			const track = effect.get(rendition.track);
-			const allocator = effect.get(this.in.bandwidth);
+			const allocator =
+				effect.get(this.in.bandwidth) ?? (broadcast.out.bandwidth && effect.get(broadcast.out.bandwidth));
 			if (!enabled || !track || !allocator || effect.get(this.#out.error)) return;
 
 			const demanded = track.demand().wanted;

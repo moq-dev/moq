@@ -93,7 +93,8 @@ bench-browser *args:
 # Install repo-wide tooling. Per-language deps install on first check.
 install:
     uv run --no-project python sh/js/install.py update
-    cargo install --locked cargo-shear cargo-sort cargo-semver-checks release-plz
+    cargo install --locked cargo-semver-checks release-plz
+    cargo install --locked vango --git https://github.com/kixel-ai/rust2 --rev "$(uv run --no-project python -c 'import json; print(json.load(open("flake.lock"))["nodes"]["rust2"]["locked"]["rev"])')"
 
 # Lints, compiles, and tests only the packages the branch changed plus
 # everything depending on them; `check --all` is the unscoped suite. BASE
@@ -123,7 +124,8 @@ ci $BASE="":
 gate *modules:
     CHECK_MODULES={{ quote(modules) }} just ci --all
 
-# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi]...`.
+# Diff every published API against its last release: `just api-diff [--deny] [--changed=BASE] [rust|js|ffi|floors]...`.
+# `floors` treats a raised minimum Python, Rust, or JS engine as a break.
 # `--deny` fails on any break, as backports into `release` must; `--changed=BASE` diffs only what the diff since BASE can change.
 [positional-arguments]
 api-diff *args:
@@ -158,6 +160,12 @@ oss-scanner *args:
 [positional-arguments]
 version *args:
     python3 sh/version.py "$@"
+
+# Print the crate bumps release-plz proposes for a commit, run in a throwaway clone:
+# `just release-audit [REV] [-- RELEASE_PLZ_OPTIONS]`.
+[positional-arguments]
+release-audit *args:
+    python3 sh/release-audit.py "$@"
 
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":

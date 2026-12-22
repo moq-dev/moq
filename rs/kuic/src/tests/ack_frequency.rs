@@ -488,7 +488,7 @@ fn sweep() {
 
 /// One run of a 4-BDP workload, for Callgrind to count each side of the comparison:
 ///
-/// `nix run --inputs-from . swole#valgrind -- --tool=callgrind <kuic test binary> --exact
+/// `nix run --inputs-from . nixpkgs#valgrind -- --tool=callgrind <kuic test binary> --exact
 /// tests::ack_frequency::<name> --ignored`, with the binary from
 /// `CARGO_PROFILE_RELEASE_STRIP=none cargo test -p kuic --release --lib --no-run`.
 fn once(source: Source, adaptive: bool) {

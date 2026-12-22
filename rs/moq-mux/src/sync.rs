@@ -4,7 +4,7 @@
 //! and [`Producer::due`] says when media is due. The clock's reference is the earliest
 //! arrival any live track has seen, measured against its timestamp, so it sits
 //! on the wall clock and follows the live edge, moving later only after a lasting
-//! step in path delay (see `doc/concept/audio-jitter.md`). Every track presents against
+//! step in path delay (see `doc/concept/audio-jitter/SPEC.md`). Every track presents against
 //! it, which holds them together in the steady state. A stalled track does
 //! not block the others. If even its fastest frames arrive later for two full
 //! windows (one at startup or after reset), the clock counts the difference

@@ -4989,7 +4989,9 @@ where
 		self.program.delay / 2
 	}
 
-	/// Rejoin an empty clock grid after its input or reader stopped advancing it.
+	/// Rejoin an empty clock grid after its input or reader stopped advancing it. A padded
+	/// output within [`Self::budget`] sends the overdue slots late instead, as it does with
+	/// media queued: a skip steps the PCR away from its byte position, flagged or not.
 	fn skip_clock_hole(&mut self) {
 		if !self.program.schedule.is_empty() || self.packing() || self.program.schedule.ended() || self.held.is_some() {
 			return;
@@ -5000,8 +5002,11 @@ where
 		// Use the longest wall-clock slot so the new start is already due even
 		// if the source's clock runs slow.
 		let span = PCR_INTERVAL.mul_f64(1.0 + jitter::MAX_DRIFT).as_nanos();
-		// The packet schedule can be empty while media still waits in the jitter buffer.
 		let now = kio::clock::now();
+		if self.program.mux_rate.is_some() && now.saturating_duration_since(due) <= self.budget() {
+			return;
+		}
+		// The packet schedule can be empty while media still waits in the jitter buffer.
 		let until = self
 			.jitter
 			.reporting()
@@ -5105,10 +5110,10 @@ where
 			let Some(mut slot) = self.program.schedule.advance(known, continuous)? else {
 				break;
 			};
-			let clock = pcr_packet(
+			let clock = adaptation_packet(
 				slot.clock.context("a slot without a clock PID")?,
-				self.program.schedule.on_wire(slot.pcr),
-			)?;
+				Some(self.program.schedule.on_wire(slot.pcr)),
+			);
 			let pmt_pid = self.pmt_pid();
 			let (mut payload, charges) = slot.layout(&clock, pmt_pid, &NULL_PACKET);
 			// The slot opens with its PCR, in the clock packet or the clock PID's packet that
@@ -5378,28 +5383,23 @@ impl<E: catalog::Catalog> Export<crate::catalog::Consumer<E>> {
 	}
 }
 
-/// One adaptation-field-only TS packet carrying `ticks` (continuous 90 kHz) as its
-/// PCR, laid out by hand: the `mpeg2ts` serializer writes the six reserved bits
-/// between PCR base and extension as zeros where ISO 13818-1 requires ones, and
-/// strict analyzers flag that.
+/// One adaptation-field-only TS packet carrying the 27 MHz `pcr`, if any, laid out by hand:
+/// the `mpeg2ts` serializer writes the six reserved bits between PCR base and extension as
+/// zeros where ISO 13818-1 requires ones, and strict analyzers flag that.
 ///
-/// There is no payload, so the field's stuffing fills the packet; its continuity counter
-/// is numbered when it goes out ([`Export::number`]).
-fn pcr_packet(pid: u16, pcr: u64) -> Result<Vec<u8>> {
-	ensure!(pid <= 0x1FFF, "PID out of range: {pid}");
-	let mut p = Vec::with_capacity(TsPacket::SIZE);
-	p.push(0x47);
-	p.push((pid >> 8) as u8);
-	p.push(pid as u8);
-	// adaptation_field_control = adaptation field only, no scrambling.
-	p.push(0x20);
-	// adaptation_field_length covers the rest of the packet.
-	p.push(183);
-	// PCR_flag alone.
-	p.push(0x10);
-	p.extend_from_slice(&super::schedule::pcr_field(pcr));
-	p.resize(TsPacket::SIZE, 0xff);
-	Ok(p)
+/// There is no payload, so the field's stuffing fills the packet; its continuity counter is
+/// left zero for the caller to number ([`Export::number`]).
+pub(super) fn adaptation_packet(pid: u16, pcr: Option<u64>) -> [u8; TsPacket::SIZE] {
+	debug_assert!(pid <= 0x1fff);
+	let mut packet = [0xff; TsPacket::SIZE];
+	// adaptation_field_control = adaptation field only, no scrambling; the field's length
+	// covers the rest of the packet, and it sets no flag but PCR_flag.
+	packet[..6].copy_from_slice(&[0x47, (pid >> 8) as u8, pid as u8, 0x20, 183, 0]);
+	if let Some(pcr) = pcr {
+		packet[5] = 0x10;
+		packet[6..12].copy_from_slice(&super::schedule::pcr_field(pcr));
+	}
+	packet
 }
 
 /// PES header bytes ahead of the optional region: start code, stream id and packet length.
@@ -6459,7 +6459,10 @@ mod tests {
 		psi.pmt_pid = 0x30;
 		let moved = psi.current(false, first).unwrap();
 		assert_eq!(versions(&moved), (31, 1));
-		let pat = super::psi::PatAssembler::default().section(&moved.pat).unwrap();
+		let Some(super::psi::PatUpdate::Changed(pat)) = super::psi::PatAssembler::default().push([&moved.pat[..]])
+		else {
+			panic!("the PAT is one section");
+		};
 		assert_eq!(pat.programs[0].pmt_pid.as_u16(), 0x30);
 	}
 

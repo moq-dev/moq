@@ -22,13 +22,16 @@ Implementation steps:
 
 Public API: additive AEC configuration and stats on `@moq/publish` and `@moq/watch`. Wire: none.
 
+## Required
+
+- [Retire the JS protocol port on rust2-wasm](/quest/0.23/rust2-wasm/README.md) - Phase 1, which pins the `rust2` revision this builds on
+
 ## Waiting
 
-- kixel-ai/rust2: The pinned `rust2` revision must pass the [`audioworklet_browsers` DSP fixture](https://github.com/kixel-ai/rust2/pull/2052) in `just ffi browsers`. This quest compiles and instantiates `moq-audio::aec::Processor`.
+- kixel-ai/rust2: Phase 2 (`quest/m1/web-media/`) lands, and moq's pinned `rust2` revision passes the [`audioworklet_browsers` DSP fixture](https://github.com/kixel-ai/rust2/pull/2052) in `just ffi browsers`; check that the directory is gone from rust2's main and that the pin contains it
 
 ## Related
 
 - [Expose zero-copy GPU surfaces and moq-audio AEC/bus in moq-ffi](/quest/0.24/mobile-sdk/ffi-surfaces-and-aec.md) - native/mobile FFI exposure of the same Sonora AEC3 engine
-- [Retire the JS protocol port on rust2-wasm](/quest/0.23/rust2-wasm/README.md) - Phase 1 `rust2-wasm` cutover and zero-`wasm-bindgen` policy
 - [moq-dev/bench#8](https://github.com/moq-dev/bench/issues/8) - `m2` RIR-AEC benchmark grader
 - [moq-dev/bench#9](https://github.com/moq-dev/bench/issues/9) - `m2` browser MoQ Voice AI adapter

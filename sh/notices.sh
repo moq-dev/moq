@@ -28,7 +28,7 @@ ARTIFACTS=(moq-ffi libmoq moq-gst moq-cli moq-relay moq-boy moq-bench)
 # TODO(migration): the moq-ffi releases whose libraries were staged without notices, which
 # `collect --from-tag` regenerates from the tag as `cargo build-ffi` built each: with
 # openh264. Every later release stages them, so a missing file there fails.
-UNSTAGED_RELEASES=" 0.22.0 0.22.1 0.22.2 0.22.3 0.22.4 "
+UNSTAGED_RELEASES=" 0.22.0 0.22.1 0.22.2 0.22.3 0.22.4 0.22.5 "
 
 # Crates published without license text whose notices/vendored file this repository wrote
 # from their manifest (notices/vendored/README.md), at the versions it was checked against.

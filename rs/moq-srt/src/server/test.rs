@@ -1106,6 +1106,17 @@ async fn handshake(
 	server: &mut Server,
 	mode: &str,
 	passphrase: Option<&str>,
+	caller: SocketOptions,
+) -> (Result<Connection>, std::io::Result<Connection>) {
+	let encryption = passphrase.map(|text| Encryption::new(text.parse::<Passphrase>().unwrap()));
+	handshake_with(server, mode, encryption.as_ref(), caller).await
+}
+
+/// [`handshake`] with the listener's whole `encryption`, key size included.
+async fn handshake_with(
+	server: &mut Server,
+	mode: &str,
+	encryption: Option<&Encryption>,
 	mut caller: SocketOptions,
 ) -> (Result<Connection>, std::io::Result<Connection>) {
 	// The caller keys the direction it carries media in, as `Client` does.
@@ -1114,17 +1125,13 @@ async fn handshake(
 		_ => MediaDirection::Receive,
 	};
 	let addr = server.local_addr();
-	let encryption = passphrase.map(|text| Encryption::new(text.parse::<Passphrase>().unwrap()));
 	let stream_id = format!("#!::r=encrypted,m={mode}");
 	let handshakes = async {
 		tokio::join!(
 			async {
 				match server.accept().await {
-					Some(Request::Publish(publish)) => publish
-						.handshake_encryption(encryption.as_ref())
-						.await
-						.map(|p| p.socket),
-					Some(Request::Play(play)) => play.handshake_encryption(encryption.as_ref()).await.map(|p| p.socket),
+					Some(Request::Publish(publish)) => publish.handshake_encryption(encryption).await.map(|p| p.socket),
+					Some(Request::Play(play)) => play.handshake_encryption(encryption).await.map(|p| p.socket),
 					None => panic!("the listener stopped"),
 				}
 			},
@@ -1336,98 +1343,76 @@ async fn an_encrypted_caller_is_refused_and_the_listener_keeps_serving() {
 	caller.expect("a plaintext caller connects");
 }
 
-/// Listener handshakes and accepts reject non-default AES key sizes until minimum key-length
-/// enforcement lands, rather than silently admitting weaker callers.
+/// A listener's key size is the shortest it accepts, in either direction: a caller with a
+/// shorter key is refused in the handshake, and one with that key or a longer one connects.
 #[tokio::test]
-async fn listener_rejects_non_default_key_sizes() {
+async fn a_listener_enforces_its_minimum_key_size() {
+	use crate::KeySize::*;
+	let mut server = loopback().await;
+	for (minimum, accepted) in [
+		(Aes128, &[KeySize::AES128, KeySize::AES192, KeySize::AES256][..]),
+		(Aes192, &[KeySize::AES192, KeySize::AES256]),
+		(Aes256, &[KeySize::AES256]),
+	] {
+		let mut encryption = Encryption::new(PASSPHRASE.parse().unwrap());
+		encryption.key_size = minimum;
+		for key_size in [KeySize::AES128, KeySize::AES192, KeySize::AES256] {
+			for mode in MODES {
+				let case = format!("{key_size:?} calling a {minimum:?} listener, m={mode}");
+				let caller = encrypted(PASSPHRASE, key_size);
+				let (listener, caller) = handshake_with(&mut server, mode, Some(&encryption), caller).await;
+				if accepted.contains(&key_size) {
+					assert!(listener.is_ok() && caller.is_ok(), "{case}");
+				} else {
+					assert_eq!(refused(listener), Refused::Unencrypted, "{case}");
+					assert_eq!(
+						refusal(caller),
+						RejectReason::Core(CoreRejectReason::Unsecure),
+						"{case}"
+					);
+				}
+			}
+		}
+	}
+}
+
+/// The key size of an [`Import`] or [`Export`] is enforced by `accept`, before any session runs.
+#[tokio::test]
+async fn accept_enforces_the_minimum_key_size() {
 	let mut server = loopback().await;
 	let addr = server.local_addr();
 	let (origin, _driver) = origin::Producer::new(origin::Config::default());
 	let consumer = origin.consume();
+	let mut encryption = Encryption::new(PASSPHRASE.parse().unwrap());
+	encryption.key_size = crate::KeySize::Aes256;
 
-	for key_size in [crate::KeySize::Aes192, crate::KeySize::Aes256] {
-		let mut encryption = Encryption::new(PASSPHRASE.parse().unwrap());
-		encryption.key_size = key_size;
-
-		// Publish::handshake_encryption
-		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
-		caller.encryption.direction = MediaDirection::Send;
-		let (accepted, _) = tokio::join!(
-			async {
-				let Some(Request::Publish(publish)) = server.accept().await else {
-					panic!("expected publish");
-				};
-				publish.handshake_encryption(Some(&encryption)).await
-			},
-			crate::srt::call(
-				&crate::srt::Network::Host,
-				addr,
-				Some("#!::r=live,m=publish".parse().unwrap()),
-				caller
-			),
+	for (mode, direction) in MODES.into_iter().zip([MediaDirection::Send, MediaDirection::Receive]) {
+		let mut caller = encrypted(PASSPHRASE, KeySize::AES192);
+		caller.encryption.direction = direction;
+		let stream_id = format!("#!::r=live,m={mode}").parse().unwrap();
+		let accept = async {
+			match server.accept().await.expect("a request") {
+				Request::Publish(publish) => {
+					let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
+					import.encryption = Some(encryption.clone());
+					publish.accept(import).await
+				}
+				Request::Play(play) => {
+					let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
+					export.encryption = Some(encryption.clone());
+					play.accept(export).await
+				}
+			}
+		};
+		let call = crate::srt::call(&crate::srt::Network::Host, addr, Some(stream_id), caller);
+		let (accepted, caller) = kio::clock::timeout(Duration::from_secs(10), async { tokio::join!(accept, call) })
+			.await
+			.expect("a refused caller was served");
+		assert!(
+			matches!(accepted, Err(Error::Refused(Refused::Unencrypted))),
+			"m={mode}: {accepted:?}"
 		);
-		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
-
-		// Play::handshake_encryption
-		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
-		caller.encryption.direction = MediaDirection::Receive;
-		let (accepted, _) = tokio::join!(
-			async {
-				let Some(Request::Play(play)) = server.accept().await else {
-					panic!("expected play");
-				};
-				play.handshake_encryption(Some(&encryption)).await
-			},
-			crate::srt::call(
-				&crate::srt::Network::Host,
-				addr,
-				Some("#!::r=live,m=request".parse().unwrap()),
-				caller
-			),
-		);
-		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
-
-		// Publish::accept
-		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
-		caller.encryption.direction = MediaDirection::Send;
-		let (accepted, _) = tokio::join!(
-			async {
-				let Some(Request::Publish(publish)) = server.accept().await else {
-					panic!("expected publish");
-				};
-				let mut import = Import::new(&origin, moq_net::Path::from_static("live"));
-				import.encryption = Some(encryption.clone());
-				publish.accept(import).await
-			},
-			crate::srt::call(
-				&crate::srt::Network::Host,
-				addr,
-				Some("#!::r=live,m=publish".parse().unwrap()),
-				caller
-			),
-		);
-		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
-
-		// Play::accept
-		let mut caller = encrypted(PASSPHRASE, KeySize::AES256);
-		caller.encryption.direction = MediaDirection::Receive;
-		let (accepted, _) = tokio::join!(
-			async {
-				let Some(Request::Play(play)) = server.accept().await else {
-					panic!("expected play");
-				};
-				let mut export = Export::new(&consumer, moq_net::Path::from_static("live"));
-				export.encryption = Some(encryption.clone());
-				play.accept(export).await
-			},
-			crate::srt::call(
-				&crate::srt::Network::Host,
-				addr,
-				Some("#!::r=live,m=request".parse().unwrap()),
-				caller
-			),
-		);
-		assert!(matches!(accepted, Err(Error::UnsupportedKeySize(size)) if size == key_size));
+		assert_eq!(refusal(caller), RejectReason::Core(CoreRejectReason::Unsecure));
 	}
 }
 
@@ -1805,6 +1790,33 @@ async fn accept_libsrt() {
 		} else {
 			receive(result.unwrap()).await;
 			peer.kill().await.unwrap();
+		}
+	}
+}
+
+/// An AES-256 listener refuses libsrt callers with shorter keys, and serves one with AES-256.
+#[tokio::test]
+async fn accept_libsrt_minimum_key_size() {
+	use crate::libsrt::{receive, sender};
+	let mut server = loopback().await;
+	let mut encryption = Encryption::new("shared-secret".parse().unwrap());
+	encryption.key_size = crate::KeySize::Aes256;
+	for (pbkeylen, accepted) in [(16, false), (24, false), (32, true)] {
+		let options = format!("passphrase=shared-secret&pbkeylen={pbkeylen}");
+		let mut peer = sender(server.local_addr(), "caller", &options).await;
+		let Some(Request::Publish(publish)) = kio::clock::timeout(Duration::from_secs(5), server.accept())
+			.await
+			.unwrap()
+		else {
+			panic!("expected a publish")
+		};
+		let result = publish.handshake_encryption(Some(&encryption)).await.map(|p| p.socket);
+		if accepted {
+			receive(result.unwrap()).await;
+			peer.kill().await.unwrap();
+		} else {
+			assert_eq!(refused(result), Refused::Unencrypted, "pbkeylen={pbkeylen}");
+			assert!(!peer.wait().await.unwrap().success(), "pbkeylen={pbkeylen}");
 		}
 	}
 }

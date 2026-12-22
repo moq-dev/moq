@@ -1284,3 +1284,98 @@ test("a wire failure reaches accepted and staged readers with its original cause
 		consumer.close();
 	}
 });
+
+const visible = (name: string) => !name.startsWith(".");
+
+test("broadcast demand follows every track, and filtered demand only those it counts", async () => {
+	const producer = new BroadcastProducer();
+	const status = defined(producer.createTrack(".status"));
+	const all = producer.demand();
+	const filtered = producer.demandWhere(visible);
+	const video = defined(producer.createTrack("video"));
+	const heard: [string, boolean][] = [];
+	all.wanted.subscribe((wanted) => heard.push(["all", wanted]));
+	filtered.wanted.subscribe((wanted) => heard.push(["filtered", wanted]));
+	const edge = filtered.wanted.changed();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([false, false]);
+
+	const readingStatus = status.subscribe();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	await yieldNow();
+	expect(heard.splice(0)).toEqual([["all", true]]);
+
+	const readingVideo = producer.consume().track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+	expect(await edge).toBe(true);
+	await yieldNow();
+	expect(heard.splice(0)).toEqual([["filtered", true]]);
+
+	readingVideo.close();
+	await yieldNow();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	expect(heard.splice(0)).toEqual([["filtered", false]]);
+
+	readingStatus.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(false);
+	expect(heard.splice(0)).toEqual([["all", false]]);
+
+	video.close();
+	status.close();
+	producer.close();
+});
+
+test("a pending request is broadcast demand its filter judges, until its reader leaves", async () => {
+	const producer = new BroadcastProducer();
+	producer.serveMeta();
+	using requests = producer.requests();
+	const all = producer.demand();
+	const filtered = producer.demandWhere(visible);
+	const consumer = producer.consume();
+
+	// Withdrawn before any handler took it.
+	const early = consumer.track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+	early.close();
+	await yieldNow();
+	expect(filtered.wanted.peek()).toBe(false);
+
+	const status = consumer.track(".status").subscribe();
+	const headers = consumer.meta(".status").subscribe();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	const video = consumer.track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+
+	for (let i = 0; i < 3; i++) {
+		defined(await requests.requestedTrack()).accept();
+		expect(filtered.wanted.peek()).toBe(true);
+	}
+	video.close();
+	await yieldNow();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	status.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(true);
+	headers.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(false);
+	producer.close();
+});
+
+test("a closed track or broadcast is not demand", async () => {
+	const producer = new BroadcastProducer();
+	const demand = producer.demand();
+	const audio = defined(producer.createTrack("audio"));
+	audio.subscribe();
+	expect(demand.wanted.peek()).toBe(true);
+	audio.close();
+	expect(demand.wanted.peek()).toBe(false);
+
+	defined(producer.createTrack("video")).subscribe();
+	expect(demand.wanted.peek()).toBe(true);
+	const edge = demand.wanted.changed();
+	producer.close();
+	expect(demand.wanted.peek()).toBe(false);
+	expect(await edge).toBe(false);
+	expect(await demand.closed).toBe(null);
+});

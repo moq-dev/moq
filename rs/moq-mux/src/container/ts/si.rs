@@ -456,27 +456,40 @@ impl Entry {
 			expires,
 			version,
 			last,
-			mut sections,
+			sections,
 		} = pending;
 		if let Some(current) = self.active.get(&id) {
 			self.expiry.remove(&(current.expires, id, Slot::Active));
-			if matches!(complete, Complete::Wrapped) && current.version == Some(version) {
-				for (number, section) in current.sections.range(..=last) {
-					sections.entry(*number).or_insert_with(|| section.clone());
-				}
-			}
+			self.retained -= weight(&current.sections);
 		}
 		self.expiry.insert((expires, id, Slot::Active));
-		let changed = self.active.get(&id).is_none_or(|current| current.sections != sections);
-		self.retained += weight(&sections);
-		let generation = Generation {
-			expires,
-			version: Some(version),
-			sections,
+		let changed = match self.active.get_mut(&id) {
+			// Merged in place, so a straggler copies and compares only its own bytes. The walks
+			// over the sections held read their numbers and lengths.
+			Some(current) if matches!(complete, Complete::Wrapped) && current.version == Some(version) => {
+				let held = current.sections.len();
+				current.sections.retain(|number, _| *number <= last);
+				let mut changed = current.sections.len() != held;
+				for (number, section) in sections {
+					changed |= current.sections.get(&number) != Some(&section);
+					current.sections.insert(number, section);
+				}
+				current.expires = expires;
+				self.retained += weight(&current.sections);
+				changed
+			}
+			current => {
+				let changed = current.is_none_or(|current| current.sections != sections);
+				self.retained += weight(&sections);
+				let generation = Generation {
+					expires,
+					version: Some(version),
+					sections,
+				};
+				self.active.insert(id, generation);
+				changed
+			}
 		};
-		if let Some(old) = self.active.insert(id, generation) {
-			self.retained -= weight(&old.sections);
-		}
 		if changed {
 			self.dirty = true;
 		}
@@ -1174,6 +1187,34 @@ mod tests {
 				.values()
 				.all(|e| e.pending.is_empty() && e.expiry.is_empty())
 		);
+	}
+
+	/// A straggler merges into its generation at its own cost, whatever the generation holds.
+	#[kio::test]
+	async fn a_wrap_merges_at_the_cost_of_what_arrived() {
+		let merge = |last: u8| {
+			let (mut capture, _) = capture();
+			let input = Input::new(&mut capture);
+			// The first four bytes are the EIT's scope.
+			let section =
+				|number, fill| -> Bytes { psi::section(0x50, 1, 0, number, last, &[0, 0, 0, 0, fill]).into() };
+			for number in 0..=last {
+				input.section(&mut capture, 0x12, section(number, 0));
+			}
+			let straggler = section(1, 1);
+			let (_, usage) = crate::allocation::measure(|| {
+				for _ in 0..2 {
+					input.section(&mut capture, 0x12, straggler.clone());
+				}
+			});
+			let entry = &capture.entries[&(0x12, 0x50)];
+			let active = &entry.active.values().next().unwrap().sections;
+			let expected: BTreeMap<_, _> = (0..=last).map(|n| (n, section(n, u8::from(n == 1)))).collect();
+			assert_eq!(*active, expected);
+			assert_eq!(entry.retained, weight(active));
+			usage.allocated
+		};
+		assert_eq!(merge(255), merge(1));
 	}
 
 	/// A sub-table assembles one generation at a time: a section of another version starts it

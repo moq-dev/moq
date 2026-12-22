@@ -532,7 +532,7 @@ test("a cached report is reused until a file its render loaded changes", async (
 	);
 	// A workspace dependency, linked from outside node_modules.
 	mkdirSync(join(directory, "node_modules"));
-	symlinkSync(join(directory, "dep"), join(directory, "node_modules/dep"), "dir");
+	symlinkSync(join(directory, "dep"), join(directory, "node_modules/dep"), "junction");
 	const cache = join(directory, ".cache");
 	const rendered = await cached(directory, cache);
 	expect([...rendered.keys()]).toEqual(["index.api.md"]);
@@ -593,9 +593,9 @@ function staged(own = `import type { Ns } from "dep";\nexport declare function r
 	for (const name of ["dep", "sub"]) {
 		mkdirSync(join(directory, "node_modules"), { recursive: true });
 		mkdirSync(join(directory, name, "node_modules"), { recursive: true });
-		symlinkSync(join(directory, name), join(directory, "node_modules", name), "dir");
+		symlinkSync(join(directory, name), join(directory, "node_modules", name), "junction");
 	}
-	symlinkSync(join(directory, "sub"), join(directory, "dep/node_modules/sub"), "dir");
+	symlinkSync(join(directory, "sub"), join(directory, "dep/node_modules/sub"), "junction");
 	const real = realpathSync(directory);
 	const built = new Map(["dep", "sub"].map((name) => [join(real, name), join(real, name, "dist")]));
 	return { directory, built, cache: join(directory, ".cache") };
@@ -609,9 +609,10 @@ test("a dependency built this run is read as its build emitted it", async () => 
 	// From source, the shorter internal export names it.
 	expect((await cached(directory, cache)).get("index.api.md")).toContain("import { Value }");
 
+	const ns = join("dist", "ns.d.ts");
 	const [path] = readdirSync(cache)
 		.map((name) => join(cache, name))
-		.filter((path) => JSON.stringify(JSON.parse(readFileSync(path, "utf8")).inputs).includes("/dist/ns.d.ts"));
+		.filter((path) => Object.keys(JSON.parse(readFileSync(path, "utf8")).inputs).some((at) => at.endsWith(ns)));
 	const mark = () => {
 		const entry = JSON.parse(readFileSync(path as string, "utf8"));
 		writeFileSync(path as string, JSON.stringify({ ...entry, reports: { "index.api.md": "stored" } }));

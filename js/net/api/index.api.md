@@ -70,6 +70,7 @@ export namespace Auth {
 export namespace Bandwidth {
 	export class Allocator implements Bandwidth.Handle {
 		constructor(estimate?: Getter<number | undefined>);
+		static capped(uplink: Bandwidth.Handle, cap: Bandwidth.Handle): Bandwidth.Handle;
 		close(): void;
 		static lowest(allocators: Iterable<Bandwidth.Handle>): Bandwidth.Handle;
 		reserve(track: Track.Demand, max: number): Bandwidth.Reservation;
@@ -117,6 +118,10 @@ export namespace Broadcast {
 		tracks(): Broadcast.Tracks;
 		tracksWith(_options: Broadcast.TracksOptions): Broadcast.TracksUpdateCursor;
 	}
+	export class Demand {
+		readonly closed: GetPromise<null>;
+		readonly wanted: Getter<boolean>;
+	}
 	export type Kind = "datagrams" | "track";
 	export type Listed = {
 		info: Datagram.Info;
@@ -132,6 +137,8 @@ export namespace Broadcast {
 		consume(): Broadcast.Consumer;
 		createDatagrams(name: string, info?: Partial<Datagram.Info>): Datagram.Producer | undefined;
 		createTrack(name: string, info?: Track.InfoInit): Track.Producer | undefined;
+		demand(): Broadcast.Demand;
+		demandWhere(filter: (name: string) => boolean): Broadcast.Demand;
 		removeTrack(name: string): void;
 		requests(): Broadcast.Requests;
 		serveMeta(): void;
@@ -339,6 +346,7 @@ export class Connection {
 	readonly liveness: Getter<Connection.Liveness | undefined>;
 	readonly origin: Getter<Origin.Table | undefined>;
 	readonly probe: Getter<Connection.Probe | undefined>;
+	retry(): void;
 	readonly sample: Getter<Connection.Sample | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
 	readonly status: Getter<Connection.Status>;

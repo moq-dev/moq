@@ -902,20 +902,22 @@ impl Plain {
 	/// Shed the oldest inflated frames a reader took, those ending at or below `read` on the
 	/// group copy's pace scale, as [`GroupState::shed_taken`] does for the slices. Stops short of
 	/// frame `held`, whose slice is still stored, and of every frame an inflate job in flight
-	/// has yet to take.
-	fn shed_taken(&self, read: u64, held: usize) {
+	/// has yet to take. Returns the bytes freed.
+	fn shed_taken(&self, read: u64, held: usize) -> u64 {
 		let mut state = self.lock();
+		let mut freed = 0;
 		while state.base < held.min(state.pinned())
 			&& state
 				.frames
 				.front()
 				.is_some_and(|entry| entry.end != 0 && entry.end <= read)
 		{
-			self.pop(&mut state);
+			freed += self.pop(&mut state);
 		}
 		if state.frames.is_empty() {
 			state.frames = VecDeque::new();
 		}
+		freed
 	}
 
 	/// Whether inflating failed on the group's content, rather than its release.
@@ -1727,6 +1729,24 @@ impl GroupState {
 			freed += flate
 				.plain
 				.shed(debt - freed, cap - freed, self.outcome.frames().is_none());
+		}
+		freed
+	}
+
+	/// [`Self::shed`] an open group no handler refills while a reader is owed it: only what
+	/// its fastest reader took, up to `read` on the pace scale, or what a writer that ran past
+	/// its pacing left behind. Any other frame would be lost to that reader for good.
+	fn shed_owed(&mut self, read: u64, debt: u64, cap: u64) -> u64 {
+		let end = self.taken_end(read).max(self.outrun_end());
+		let mut freed = self.shed_below(end.min(self.committed().saturating_sub(1)), debt, cap);
+		if let Some(flate) = &self.flate
+			&& self.content.is_none()
+			&& freed < cap
+			&& freed < debt
+		{
+			// Copies sharing content share the inflated frames, and their readers are not on
+			// this copy's pace scale.
+			freed += flate.plain.shed_taken(read, self.held());
 		}
 		freed
 	}
@@ -3527,7 +3547,12 @@ impl Producer {
 	/// still take one frame, the newest frame that shedding already leaves on an open copy.
 	fn pace_window(&self, window: u64) -> u64 {
 		// Admission must leave room for the full window when pressure eases.
-		self.handle.alive.pace.pace_at(window);
+		let pace = &self.handle.alive.pace;
+		if !pace.paces() {
+			let report = self.handle.cache.watch(&self.handle.state.read().charge);
+			pace.start(report);
+		}
+		pace.pace_at(window);
 		match self.source {
 			Feed::Flight => self.handle.cache.flight_window(window),
 			Feed::Live | Feed::History => window,
@@ -3839,6 +3864,17 @@ impl Handle {
 		committed
 	}
 
+	/// The frames this copy committed, from the first it was written from, watching for the next
+	/// commit or its end as [`Self::watch_committed`] does.
+	pub(super) fn watch_held(&self, waiter: &kio::Waiter) -> std::ops::Range<u64> {
+		let mut held = 0..0;
+		let _ = self.state.poll_ref(waiter, |state| {
+			held = state.offset as u64..state.committed() as u64;
+			Poll::<()>::Pending
+		});
+		held
+	}
+
 	/// Whether `reader` reads this copy.
 	pub(super) fn is_read_by(&self, reader: &Consumer) -> bool {
 		Arc::ptr_eq(&self.alive, &reader.cursor.alive)
@@ -4032,10 +4068,17 @@ impl Handle {
 	}
 
 	/// Shed like [`Self::shed`] while the group still grows: a finished live edge is pinned,
-	/// what a new reader starts from.
+	/// what a new reader starts from. When its writer paces, as a session's ingest does, never
+	/// what its fastest reader, or one still to pick it up, has yet to take: nothing brings
+	/// that back, and pacing bounds it.
 	pub(super) fn shed_growing(&self, debt: u64, cap: u64) -> u64 {
+		// Before the write guard, which this reads through the state.
+		let owed = self.alive.pace.paces() && self.owed();
 		match self.state.write() {
-			Ok(mut state) if state.outcome.frames().is_none() => state.shed(debt, cap),
+			Ok(mut state) if state.outcome.frames().is_none() => match owed {
+				true => state.shed_owed(self.alive.pace.read(), debt, cap),
+				false => state.shed(debt, cap),
+			},
 			_ => 0,
 		}
 	}

@@ -77,15 +77,15 @@ public enum Video {
     public typealias Surface = MoqVideoSurface
     /// One encoded access unit from an `Encoder`.
     public typealias Packet = MoqVideoPacket
-    /// Selects the video encoder codec. Build one with `Codec.h264()` or `Codec.h265()`.
+    /// Selects the video encoder codec. Build one with `Codec.h264()`, `Codec.h265()`, or `Codec.av1()`.
     public typealias Codec = MoqFFI.MoqVideoCodec
     /// A CPU pixel layout (I420 or RGBA).
     public typealias PixelFormat = MoqFFI.MoqVideoPixelFormat
     /// A catalog video rendition, its ID, and how to decode it.
     public typealias TrackConfig = MoqFFI.MoqVideoTrackConfig
 
-    /// Write side of a raw-video track. Pixels written here are encoded (H.264 or
-    /// H.265) inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given
+    /// Write side of a raw-video track. Pixels written here are encoded (H.264, H.265,
+    /// or AV1) inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given
     /// at construction.
     public final class Producer: Sendable {
         let ffi: MoqVideoProducer

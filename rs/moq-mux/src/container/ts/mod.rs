@@ -41,6 +41,7 @@ mod release_clock;
 pub mod republish;
 pub mod rtp;
 mod schedule;
+mod seam;
 mod si;
 mod step;
 mod unclaimed;
@@ -82,6 +83,8 @@ mod oracle;
 #[cfg(test)]
 mod passthrough_test;
 #[cfg(test)]
+mod pat_test;
+#[cfg(test)]
 mod pes_packet_test;
 #[cfg(test)]
 mod recovery_test;
@@ -93,5 +96,7 @@ mod revision_test;
 mod routes_test;
 #[cfg(test)]
 mod rtp_test;
+#[cfg(test)]
+mod seam_test;
 #[cfg(test)]
 mod step_test;

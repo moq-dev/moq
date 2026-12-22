@@ -41,18 +41,22 @@ impl Unclaimed {
 		*dropped += 1;
 	}
 
-	/// Fold the dropped packets into `streams`, counted in `refused`. A PID `claimed` says no
-	/// table claims now names no track; one claimed again keeps its count in its route's row.
-	pub fn report(&self, streams: &mut BTreeMap<u16, stats::Stream>, claimed: impl Fn(u16) -> bool) {
-		for (&pid, &dropped) in &self.dropped {
-			let row = streams
-				.entry(pid)
-				.or_insert_with(|| stats::Stream::new("", stats::Class::Data));
-			row.refused += dropped;
-			if !claimed(pid) {
-				row.track.clear();
-				row.class = stats::Class::Data;
-			}
+	/// The PIDs packets were dropped on.
+	pub fn pids(&self) -> impl Iterator<Item = u16> {
+		self.dropped.keys().copied()
+	}
+
+	/// Fold the packets dropped on `pid` into its `row`, counted in `refused`. A PID no table
+	/// has `claimed` now names no track; one claimed again keeps its count in its route's row.
+	pub fn report(&self, pid: u16, row: &mut Option<stats::Stream>, claimed: bool) {
+		let Some(&dropped) = self.dropped.get(&pid) else {
+			return;
+		};
+		let row = row.get_or_insert_with(|| stats::Stream::new("", stats::Class::Data));
+		row.refused += dropped;
+		if !claimed {
+			row.track.clear();
+			row.class = stats::Class::Data;
 		}
 	}
 }

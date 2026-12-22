@@ -2,22 +2,6 @@ import type { Caption, Channel, Color, Row, Span } from "./model.ts";
 
 export type { Caption, Channel, Color, Span } from "./model.ts";
 
-// Every channel, in order.
-const CHANNELS: readonly Channel[] = ["CC1", "CC2", "CC3", "CC4"];
-
-/** The {@link Channel} named exactly `value`, or undefined for any other string. */
-export function channel(value: string): Channel | undefined {
-	return CHANNELS.find((channel) => channel === value);
-}
-
-/**
- * The channel a `cea608` rendition carries: its `channel`, else undefined, for a track (such as one
- * converted from MSF) whose bytes are decoded unfiltered. `label` is only a display name.
- */
-export function rendition(config: { channel?: string }): Channel | undefined {
-	return channel(config.channel ?? "");
-}
-
 /** The grid every caption is laid out on. */
 export const ROWS = 15;
 export const COLUMNS = 32;

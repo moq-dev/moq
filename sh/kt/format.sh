@@ -28,6 +28,6 @@ git ls-files -z --cached --others --exclude-standard -- '*.kt' '*.kts' |
         [[ ! -e "$file" ]] || printf '%s\0' "$file"
     done |
     xargs -0 -r ktfmt "${args[@]}" || {
-    [[ "${1:-}" != --check ]] || echo "kt format: run 'just kt fix' on the files above" >&2
-    exit 1
-}
+        [[ "${1:-}" != --check ]] || echo "kt format: run 'just kt fix' on the files above" >&2
+        exit 1
+    }

@@ -383,9 +383,9 @@ fn audio_packets(packets: impl IntoIterator<Item = moq_audio::encode::Encoded>) 
 impl MoqAudioEncoder {
 	/// Open a codec-only encoder from codec-side output settings.
 	///
-	/// AAC from a platform encoder starts with its priming, which the AudioSpecificConfig
-	/// cannot declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media
-	/// Foundation (Windows). Stamp packet `n` at `origin + n * 1024 - priming` samples, as the
+	/// AAC starts with the encoder's priming, which the AudioSpecificConfig cannot declare: 2112
+	/// samples on AudioToolbox (macOS and iOS), none on Media Foundation (Windows), and 1024 from
+	/// the software encoder elsewhere. Stamp packet `n` at `origin + n * 1024 - priming` samples, as the
 	/// audio producer does, or the audio decodes that much late. The producer picks an origin at
 	/// least the priming past zero and past the previous stream's end, so no packet stamps
 	/// negative or overlaps it.
@@ -459,9 +459,9 @@ impl MoqAudioEncoder {
 	/// without padding or closing the encoder.
 	///
 	/// Since nothing is padded, the input the codec's lookahead still holds never comes out:
-	/// AAC on AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from
-	/// the next frame. Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with
-	/// `finish` instead.
+	/// AAC drops its priming's worth, the last 2112 samples on AudioToolbox (44 ms at 48 kHz) or
+	/// 1024 from the software encoder, and primes again from the next frame. Media Foundation's
+	/// AAC, Opus, and PCM drop nothing. End a stream with `finish` instead.
 	pub async fn flush(&self) -> Result<(), MoqError> {
 		let mut guard = self.inner.lock().unwrap();
 		guard.as_mut().ok_or(MoqError::Closed)?.flush()?;

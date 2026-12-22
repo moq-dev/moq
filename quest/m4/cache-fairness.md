@@ -31,10 +31,9 @@ under byte pressure (`rs/moq-relay/src/cache.rs` documents this). Per-session
 limits (`rs/moq-relay/src/limits.rs`) bound each session, not a tenant's
 total across sessions.
 
-Decided 2026-10-28 (maintainer): measure first, then propose. Waits for
-[unbounded groups](/quest/0.22.x/unbounded-groups/README.md), which bounds each
-group copy at a 32 MB tail and lets front eviction shed a live latest group, so
-the measurement runs against the final eviction rules. Show with a test
+Decided 2026-10-28 (maintainer): measure first, then propose. Each
+group copy is bounded at a 32 MB tail and front eviction sheds a live latest
+group, so the measurement runs against the final eviction rules. Show with a test
 whether a heavy tenant (many sessions and tracks, or a stopped publisher)
 evicts a light tenant's recently read groups or holds more than an even share
 under a set capacity. If it does, bring options with a recommendation, such
@@ -118,16 +117,12 @@ per ledger, which let the globally oldest entries survive, and
 [PIP-430](https://github.com/apache/pulsar/blob/master/pip/pip-430.md)
 replaced it.
 
-Note (2026-12-06): the tiered live-group cache ([moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988)) unpins already-read live-group bytes (Tiers 1-3) on reflyable copies from `Pool::pinned`, keeping Tier 0 (unread pacing bytes) plus origin floors and consumer pins protected and retaining per-session `live_edges` to bound Tier 0. That supersedes the 2026-11-22 notes above calling for recency-only eviction across all tiers and removing `live_edges`; the measurement here runs once `unbounded-groups` closes. Tiers order shedding within one track only; pool-wide tier queues are [moq-dev/moq#11121](https://github.com/moq-dev/moq/issues/11121).
+Note (2026-12-06): the tiered live-group cache ([moq-dev/moq#10988](https://github.com/moq-dev/moq/pull/10988)) unpins already-read live-group bytes (Tiers 1-3) on reflyable copies from `Pool::pinned`, keeping Tier 0 (unread pacing bytes) plus origin floors and consumer pins protected and retaining per-session `live_edges` to bound Tier 0. That supersedes the 2026-11-22 notes above calling for recency-only eviction across all tiers and removing `live_edges`; the measurement here can extend `just test mixed-cache` (`test/mixed-cache`), a two-relay measurement of the tier order. Tiers order shedding within one track only; pool-wide tier queues are [moq-dev/moq#11121](https://github.com/moq-dev/moq/issues/11121).
 
 Decided 2026-12-07 (maintainer, `/quest-import` of [#11121](https://github.com/moq-dev/moq/issues/11121)): ✅ fold cross-track tier-ordered shedding into this quest's post-`dynamic-tail` mixed-workload measurement (rejected: a standalone quest introducing pool-wide per-tier LRU queues ahead of measurement, which also collides with [moq-dev/moq#2526](https://github.com/moq-dev/moq/pull/2526)'s removal of write-path global locks). Include cross-track tier inversion (an active live track shedding its Tier 2/3 under `pay_debt` while a quiet track keeps Tier 4/5) in the measurement, and propose a lock-free cross-track mechanism only if measurements show real harm.
 
 Public API: likely a relay cache setting if per-tenant shares need a knob.
 Wire: none.
-
-## Required
-
-- [Unbounded groups](/quest/0.22.x/unbounded-groups/README.md) - the epic's last test; its two-relay measurement of the tier order is `just test mixed-cache` (`test/mixed-cache`), which this quest's measurement can extend
 
 ## Closes
 

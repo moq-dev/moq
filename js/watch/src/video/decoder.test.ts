@@ -253,7 +253,7 @@ class Feeds {
 // `producer` through real consumers instead, or `feeds`, which gives each consumer its own queue.
 // `fields` add to the rendition's catalog entry, and `initial` and `priority` are the delay and
 // priority the decoder subscribes with. `prefill` writes a live playback's track before the decoder
-// subscribes to it.
+// subscribes to it. `mode` "dvr" reads history, which `feeds` still supplies.
 async function guardedPlayback(
 	kind: "legacy" | "cmaf",
 	reads: Read[],
@@ -267,6 +267,7 @@ async function guardedPlayback(
 		feeds,
 		priority,
 		prefill,
+		mode,
 	}: {
 		fields?: Partial<Catalog.VideoConfig>;
 		backup?: Promise<boolean>;
@@ -274,6 +275,7 @@ async function guardedPlayback(
 		feeds?: Feeds;
 		priority?: Signal<number>;
 		prefill?: (track: Moq.Track.Producer) => void;
+		mode?: "dvr";
 	} = {},
 ) {
 	// Load the optional container before the fixture drains only reactive microtasks.
@@ -402,7 +404,7 @@ async function guardedPlayback(
 		backup !== undefined ? { backup: config({ codec: "vp8", preference: -1 }), video } : { video };
 	const catalog = new Signal<Catalog.Root>({ video: { renditions } });
 	const broadcast = new Signal<Broadcast | undefined>({
-		in: { name: new Signal(Moq.Path.from("watched")) },
+		in: { name: new Signal(Moq.Path.from("watched")), sync: new Signal(undefined) },
 		out: { catalog, active },
 		relativeBroadcast: (effect: Effect) => effect.get(media),
 		origin: new Signal(undefined),
@@ -416,7 +418,9 @@ async function guardedPlayback(
 	};
 	const source = new Source({ broadcast });
 	const delay = new Signal<Delay>(initial ?? (lookahead ? Duration.millis(100) : "instant"));
-	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead) });
+	const sync = new Sync({ delay, lookahead: Duration.millis(lookahead), mode });
+	// History asks for a timed track even though `feeds` supplies its media.
+	if (mode === "dvr") defined(mediaProducer.createTrack("video", { timescale: Moq.Time.Timescale.MILLI }));
 	const enabled = new Signal(true);
 	// Published before the decoder subscribes, since a broadcast with no request handler refuses
 	// an unknown track.
@@ -1496,7 +1500,9 @@ it.each(["keyframe", "group"])("holds the picture when the cached %s arrives bef
 			playback.release();
 			await clock.advance(0);
 		}
-		expect(frame.peek()?.timestamp).toBe(1_122_000);
+		// Hiding video dropped its delay, and the playhead eases toward that instead of jumping: 10 ms at
+		// 110% speed past the 1088 ms it paused at.
+		expect(frame.peek()?.timestamp).toBe(1_089_000);
 		expect(presented.every((timestamp) => timestamp > retained.timestamp)).toBe(true);
 		expect(presented.every((timestamp, index) => index === 0 || timestamp > presented[index - 1])).toBe(true);
 	} finally {
@@ -1639,6 +1645,205 @@ it("a video track read from another path does not inherit the outgoing delay", a
 		playback.close();
 		clock.installed.close();
 	}
+});
+
+describe("Decoder rendition switch", () => {
+	const STEP = 50;
+
+	// Plays `video` on feed 0 up to 700 ms, one picture every 50 ms. `advance` moves in small steps so
+	// no pictures coalesce.
+	async function playing(delay: Delay, mode?: "dvr") {
+		const clock = manualAt(1000);
+		const feeds = new Feeds();
+		const effect = new Effect();
+		const playback = await guardedPlayback("legacy", [], [], false, 0, {
+			initial: delay,
+			feeds,
+			mode,
+			fields: { jitter: Catalog.u53(STEP) },
+		});
+		const { decoder } = playback;
+		const canvas: number[] = [];
+		const timestamps: number[] = [];
+		const readers: number[] = [];
+		effect.watch(decoder.out.frame, (frame) => {
+			// A poster repeats once it is due.
+			const ms = frame && frame.timestamp / 1000;
+			if (ms !== undefined && ms !== canvas.at(-1)) canvas.push(ms);
+		});
+		effect.watch(decoder.out.timestamp, (timestamp) => {
+			const ms = timestamp?.asMillis();
+			if (ms !== undefined && ms !== timestamps.at(-1)) timestamps.push(ms);
+		});
+		const reader = decoder.frames.subscribe(effect).getReader();
+		void (async () => {
+			for (;;) {
+				const { value } = await reader.read();
+				if (!value) return;
+				readers.push(value.timestamp / 1000);
+				value.close();
+			}
+		})();
+		const advance = async (ms: number) => {
+			for (let at = 0; at < ms; at += 10) await clock.advance(10);
+		};
+		const outgoing = async (from: number, to: number) => {
+			for (let ms = from; ms <= to; ms += STEP) {
+				feeds.push(0, sample(0n, ms * 1000, ms === 0));
+				await advance(STEP);
+			}
+			await advance(300);
+			expect(decoder.out.timestamp.peek()).toEqual(Duration.millis(to));
+		};
+		await outgoing(0, 700);
+		return {
+			playback,
+			decoder,
+			feeds,
+			advance,
+			// What the canvas and the frame readers got since the last call, in milliseconds.
+			shown() {
+				const seen = canvas.splice(0);
+				expect(timestamps.splice(0)).toEqual(seen);
+				return { canvas: seen, readers: readers.splice(0) };
+			},
+			// Opens a replacement on feed 1 while the outgoing rendition plays on to 1000 ms.
+			async replace() {
+				playback.switchRendition();
+				await waitFor(playback.codecs, (count) => count === 2);
+				await outgoing(750, 1000);
+				canvas.length = timestamps.length = readers.length = 0;
+			},
+			async close() {
+				effect.close();
+				playback.close();
+				await clock.advance(0);
+			},
+		};
+	}
+
+	for (const delay of ["auto", Duration.millis(100), "instant"] as const) {
+		it(`holds the picture until a trailing replacement passes it, with delay ${delay}`, async () => {
+			const { decoder, playback, feeds, advance, shown, replace, close } = await playing(delay);
+			try {
+				await replace();
+				// Too far behind to promote.
+				feeds.push(1, sample(5n, 850_000));
+				await advance(STEP);
+				expect(playback.closed.has(0)).toBe(false);
+				// Within the slack, so it takes over and keeps trailing real time from there.
+				feeds.push(1, sample(5n, 920_000, false));
+				await advance(STEP);
+				expect(playback.closed.has(0)).toBe(true);
+				feeds.push(1, sample(5n, 970_000, false));
+				await advance(STEP);
+				expect(shown()).toEqual({ canvas: [], readers: [] });
+				expect(decoder.out.timestamp.peek()).toEqual(Duration.millis(1000));
+
+				for (const ms of [1020, 1070, 1120]) {
+					feeds.push(1, sample(5n, ms * 1000, false));
+					await advance(STEP);
+				}
+				await advance(300);
+				expect(shown()).toEqual({ canvas: [1020, 1070, 1120], readers: [1020, 1070, 1120] });
+			} finally {
+				await close();
+			}
+		});
+
+		it(`completes a switch to a rendition that ends behind the picture, with delay ${delay}`, async () => {
+			const { decoder, playback, feeds, advance, shown, replace, close } = await playing(delay);
+			try {
+				await replace();
+				feeds.push(1, sample(5n, 920_000), sample(5n, 970_000, false), undefined);
+				await advance(1000);
+				expect(playback.closed.has(0)).toBe(true);
+				expect(decoder.out.ended.peek()).toBe(true);
+				expect(decoder.out.stalled.peek()).toBe(false);
+				expect(shown()).toEqual({ canvas: [], readers: [] });
+				expect(decoder.out.frame.peek()?.timestamp).toBe(1_000_000);
+			} finally {
+				await close();
+			}
+		});
+	}
+
+	it("compares a queued promotion against a picture published just before it", async () => {
+		const { playback, feeds, advance, shown, replace, close } = await playing("instant");
+		try {
+			await replace();
+			// The replacement's picture queues its promotion, and the outgoing one's comes out before it runs.
+			playback.emit(1_020_000, 1);
+			playback.emit(1_050_000, 0);
+			await advance(STEP);
+			expect(playback.closed.has(0)).toBe(true);
+			expect(shown().readers).toEqual([1050]);
+			feeds.push(1, sample(5n, 1_100_000));
+			await advance(STEP);
+			expect(shown()).toEqual({ canvas: [1100], readers: [1100] });
+		} finally {
+			await close();
+		}
+	});
+
+	it("shows a republish's older picture at once", async () => {
+		const { playback, feeds, advance, shown, close } = await playing(Duration.millis(100));
+		try {
+			shown();
+			feeds.push(1, sample(0n, 650_000));
+			playback.republish();
+			await advance(300);
+			expect(shown()).toEqual({ canvas: [650], readers: [650] });
+		} finally {
+			await close();
+		}
+	});
+
+	it("shows an older picture after seeking backwards", async () => {
+		const { playback, feeds, advance, shown, close } = await playing(Duration.millis(100), "dvr");
+		try {
+			shown();
+			feeds.push(1, sample(0n, 600_000), sample(0n, 650_000, false), sample(0n, 700_000, false));
+			playback.sync.seek(Duration.millis(600));
+			await advance(300);
+			expect(shown()).toEqual({ canvas: [600, 650, 700], readers: [600, 650, 700] });
+		} finally {
+			await close();
+		}
+	});
+
+	it("shows lower timestamps after a declared end, even while still holding a switch", async () => {
+		const { playback, feeds, advance, shown, replace, close } = await playing(Duration.millis(100));
+		try {
+			await replace();
+			feeds.push(1, sample(5n, 920_000));
+			await advance(STEP);
+			expect(playback.closed.has(0)).toBe(true);
+			expect(shown()).toEqual({ canvas: [], readers: [] });
+
+			// The new timeline starts below the picture the switch was holding.
+			feeds.push(1, marker(5n, 970_000), sample(6n, 500_000), sample(6n, 550_000, false));
+			await advance(300);
+			expect(shown()).toEqual({ canvas: [500, 550], readers: [500, 550] });
+		} finally {
+			await close();
+		}
+	});
+
+	it("shows whatever a replacement has once the outgoing rendition failed and cleared", async () => {
+		const { decoder, playback, advance, shown, replace, close } = await playing("instant");
+		try {
+			await replace();
+			playback.emit(850_000, 1);
+			await advance(STEP);
+			playback.fail(new DOMException("outgoing decoder failed", "EncodingError"), 0);
+			await advance(STEP);
+			expect(shown().canvas.at(-1)).toBe(850);
+			expect(decoder.out.error.peek()).toBeUndefined();
+		} finally {
+			await close();
+		}
+	});
 });
 
 // The first picture is useful before the startup floor, but elapsed wall time is not buffered media.

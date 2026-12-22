@@ -38,7 +38,6 @@ pub struct Args {
 
 	/// Audio target as comma-separated `key=value` pairs, repeatable. For example,
 	/// `--audio-rung codec=opus,bitrate=96000,layout=stereo` or `--audio-rung codec=aac`.
-	/// AAC requires a platform encoder. Linux supports Opus and uncompressed PCM.
 	/// Each language and label keeps its originals and gets missing targets on demand.
 	#[usage(long = "audio-rung")]
 	audio: Vec<AudioArg>,
@@ -405,6 +404,13 @@ mod tests {
 				2_000_000,
 				Some(moq_video::encode::Codec::H265),
 				fps(25),
+			),
+			(
+				"size=720,bitrate=1500000,codec=av1",
+				720,
+				1_500_000,
+				Some(moq_video::encode::Codec::Av1),
+				None,
 			),
 		] {
 			let mut expected = moq_transcode::Rung::new(size, moq_net::bandwidth::Rate::from_bps(bitrate));

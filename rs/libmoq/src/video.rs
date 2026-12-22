@@ -136,7 +136,8 @@ pub struct moq_video_encode_options {
 	/// disabled, so the lower renditions keep their share, then resumes on a keyframe
 	/// once the grant recovers. It takes the track priority one below `lower`'s, so the
 	/// allocator fills that one first. It needs a `bandwidth`, and a bitrate above
-	/// `lower`'s.
+	/// `lower`'s. While nobody watches it, it closes its encoder but still follows the
+	/// grant, so the catalog keeps saying whether the connection could fund it.
 	pub lower: u32,
 }
 
@@ -893,9 +894,9 @@ pub extern "C" fn moq_encode_video_reservation(producer: u32) -> i32 {
 	})
 }
 
-/// Watch whether the encoded video track has subscribers. Without a lower rendition,
-/// unwatched writes close the encoder and discard the input. Wait for `MOQ_DEMAND_WANTED`
-/// before feeding a finite clip. See [`crate::moq_publish_media_demand`] for the callback
+/// Watch whether the encoded video track has subscribers. Unwatched writes close the
+/// encoder and discard the input, so wait for `MOQ_DEMAND_WANTED` before feeding a
+/// finite clip. See [`crate::moq_publish_media_demand`] for the callback
 /// contract.
 ///
 /// Returns a non-zero watcher handle on success, or a negative code on failure.
@@ -926,8 +927,8 @@ pub unsafe extern "C" fn moq_encode_video_demand(
 /// A backend that pipelines publishes an earlier frame's output here, so a call
 /// that emits nothing is normal rather than an error. While a rung published with a
 /// `lower` rendition is disabled for lack of bandwidth, the frame is dropped
-/// without encoding. Without a lower rendition, unwatched writes drop the frame
-/// and close the encoder until the next viewer.
+/// without encoding. Unwatched writes drop the frame and close the encoder, leaving
+/// the rendition advertised, until the next viewer reopens it on a keyframe.
 ///
 /// Published against a bandwidth allocator, the encoder follows its grant here,
 /// before encoding, so it retunes between frames rather than mid-encode.

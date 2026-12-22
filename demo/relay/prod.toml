@@ -39,7 +39,7 @@ listen = "[::]:443"
 cert = "cert.pem"
 key = "key.pem"
 
-# See docs/auth.md for more information.
+# See doc/bin/relay/auth.md for more information.
 [auth]
 # The auth server asked once per session event. The policy lives there:
 #

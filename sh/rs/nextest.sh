@@ -37,4 +37,17 @@ if [[ "$(uname -s)" == Linux ]]; then
         ulimit -Sl "$(ulimit -Hl)"
     fi
 fi
-exec bash "$(dirname "$0")/../local.sh" "$@"
+local=$(dirname "$0")/../local.sh
+if [[ -z "${NEXTEST_REPORTS:-}" ]]; then exec bash "$local" "$@"; fi
+
+# Keep each run's JUnit report, which the next run overwrites, as `<NEXTEST_REPORTS>/nextest-<n>/junit.xml`.
+junit=${CARGO_TARGET_DIR:-target}/nextest/${NEXTEST_PROFILE:-default}/junit.xml
+rm -f "$junit"
+n=1
+while [[ -e "$NEXTEST_REPORTS/nextest-$n" ]]; do n=$((n + 1)); done
+# Numbered before running, so a run that fails to build reports nothing without renaming the later ones.
+mkdir -p "$NEXTEST_REPORTS/nextest-$n"
+status=0
+bash "$local" "$@" || status=$?
+if [[ -s "$junit" ]]; then mv "$junit" "$NEXTEST_REPORTS/nextest-$n/junit.xml"; fi
+exit "$status"

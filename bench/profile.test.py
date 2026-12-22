@@ -126,6 +126,16 @@ class Instructions(unittest.TestCase):
                 ):
                     instructions.settings("1")
 
+    def test_pinning_gives_every_worker_a_relay_cpu(self):
+        with (
+            patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True),
+            patch.object(instructions.Path, "exists", return_value=False),
+            patch.dict(os.environ, BENCH_RELAY_CPUS="0-3", BENCH_GENERATOR_CPUS="4-7"),
+        ):
+            self.assertEqual(instructions.affinity("4"), ({0, 1, 2, 3}, {4, 5, 6, 7}))
+            with self.assertRaisesRegex(ValueError, "fewer CPUs than workers"):
+                instructions.affinity("5")
+
     def test_summary_reports_each_revision_across_rounds(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)

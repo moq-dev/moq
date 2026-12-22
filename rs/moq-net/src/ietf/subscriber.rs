@@ -1876,6 +1876,10 @@ impl Subscriber {
 								Err(Error::Stream(crate::StreamError::Unauthorized)) => {
 									tracing::debug!(%path, "namespace outside the subscribe scope; ignoring");
 								}
+								// A name no broadcast may have costs the peer only that namespace.
+								Err(Error::Path(err)) => {
+									tracing::debug!(path = ?path.as_str(), %err, "namespace refused; ignoring");
+								}
 								Err(err) => return Poll::Ready(Err(err)),
 							}
 						}
@@ -4631,7 +4635,7 @@ impl SubscribeOnce {
 				None => accepted,
 			},
 			Err((err, retry)) => {
-				tracing::debug!(%err, "subscribe response error");
+				tracing::debug!(id = %request_id, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, %err, "subscribe response error");
 				// Refuse before waiting on the peer to acknowledge the cancellation.
 				if let Some(pending) = this.take_pending(request_id) {
 					pending.refuse(crate::track::Refusal::new(err.clone(), retry));

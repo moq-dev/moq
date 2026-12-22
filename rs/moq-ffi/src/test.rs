@@ -840,6 +840,54 @@ async fn audio_consumer_drops_a_packet_the_codec_rejects() {
 	broadcast.close().unwrap();
 }
 
+/// Swift polls these calls on a 512 KiB cooperative thread, so opening Opus beneath the
+/// driver's poll frames must fit there even unoptimized. An overflow aborts the process.
+#[test]
+fn opus_opens_on_a_foreign_thread() {
+	use crate::audio::*;
+	std::thread::Builder::new()
+		.name("foreign-audio".into())
+		.stack_size(512 * 1024)
+		.spawn(|| {
+			let broadcast = MoqBroadcastProducer::new().unwrap();
+			let consumer = broadcast.consume().unwrap();
+			let catalogs = pollster::block_on(MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)).unwrap();
+			let _audio = MoqAudioProducer::new(
+				&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
+				MoqAudioProducerOptions {
+					input: MoqAudioEncoderInput {
+						format: MoqAudioSampleFormat::f32(),
+						sample_rate: 48_000,
+						channels: 2,
+					},
+					output: MoqAudioEncoderOutput {
+						codec: MoqAudioCodec::opus(),
+						sample_rate: None,
+						channels: None,
+						bitrate: None,
+						frame_duration: None,
+					},
+					track: Some("tone".into()),
+					bandwidth: None,
+				},
+			)
+			.unwrap();
+			let snapshot = pollster::block_on(catalogs.next()).unwrap().unwrap();
+			pollster::block_on(MoqAudioConsumer::subscribe(
+				&consumer,
+				MoqAudioTrackConfig {
+					id: "tone".into(),
+					rendition: snapshot.audio["tone"].clone(),
+					output: audio_output(),
+				},
+			))
+			.unwrap();
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
 /// PCM written and finished from separate host threads survives the binding's locking and drain.
 #[tokio::test]
 async fn audio_raw_publish_from_many_threads() {
@@ -1242,8 +1290,7 @@ async fn raw_audio_frame_durations() {
 	broadcast.close().unwrap();
 }
 
-/// An absent frame duration takes the codec's own frame, and AAC, which encodes only
-/// through a platform encoder, opens where there is one and is refused elsewhere.
+/// An absent frame duration takes the codec's own frame, 1024 samples for AAC.
 #[tokio::test]
 async fn raw_audio_codec_default_frame() {
 	use crate::audio::*;
@@ -1285,7 +1332,7 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	aac_opens_where_encoded(aac);
+	aac.unwrap().finish().unwrap();
 
 	// 0 still means 1024 samples after an output-rate override, not the input rate.
 	let mut resampled = output(MoqAudioCodec::aac());
@@ -1303,23 +1350,9 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	aac_opens_where_encoded(aac);
+	aac.unwrap().finish().unwrap();
 
 	broadcast.close().unwrap();
-}
-
-/// AAC opens through a platform encoder (AudioToolbox on macOS and iOS, Media
-/// Foundation on Windows), whose frames are 1024 samples, and is refused on hosts
-/// with no platform encoder.
-fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
-	if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows")) {
-		aac.expect("the platform encodes AAC").finish().unwrap();
-		return;
-	}
-	let Err(MoqError::Audio { reason: message }) = aac else {
-		panic!("no platform AAC encoder on this host");
-	};
-	assert!(message.contains("no aac audio encoder"), "{message}");
 }
 
 #[tokio::test]
@@ -5345,6 +5378,99 @@ async fn video_raw_publish_consume() {
 	assert!(!frame.payload.is_empty(), "frame should carry encoded video");
 
 	video.finish().await.unwrap();
+	broadcast.close().unwrap();
+}
+
+/// A simulcast rung written while nobody watches it stays in the catalog and publishes nothing;
+/// its first viewer starts at the first frame written after it joined, on a keyframe.
+#[tokio::test]
+async fn an_unwatched_video_rung_publishes_nothing() {
+	use crate::video::*;
+
+	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
+	let broadcast = create_announced(&origin, "video-rung-test");
+	let media = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	let bandwidth = std::sync::Arc::new(crate::bandwidth::MoqAllocator::new(
+		moq_net::bandwidth::Allocator::unlimited(),
+	));
+	let publish = |track: &str, bitrate, lower| {
+		MoqVideoProducer::open(
+			&media,
+			MoqVideoProducerOptions {
+				input: MoqVideoEncoderInput {
+					format: MoqVideoPixelFormat::rgba(),
+					width: 320,
+					height: 240,
+					framerate: MoqVideoFrameRate {
+						numerator: 30,
+						denominator: 1,
+					},
+				},
+				output: MoqVideoEncoderOutput {
+					codec: MoqVideoCodec::h264(),
+					bitrate: Some(bitrate),
+					join: None,
+					backend: Some(MoqVideoBackend::Software),
+				},
+				track: Some(track.into()),
+				bandwidth: Some(bandwidth.clone()),
+				lower,
+			},
+		)
+	};
+	let low = publish("low", 500_000, None).await.unwrap();
+	let high = publish("high", 1_000_000, Some(low.clone())).await.unwrap();
+	let write = async |index: u64| {
+		let frame = MoqVideoFrame {
+			timestamp: us(index * 33_333),
+			data: vec![0x80u8; 320 * 240 * 4],
+		};
+		high.write(frame).await.unwrap();
+	};
+	for index in 0..5 {
+		write(index).await;
+	}
+
+	let consumer = await_announced(&origin.consume(), "video-rung-test").await;
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
+	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
+		.await
+		.expect("timed out")
+		.unwrap()
+		.expect("expected catalog");
+	assert!(catalog.video["high"].enabled, "an unwatched rung stays advertised");
+	let viewer = MoqMediaTrackConsumer::subscribe(
+		&consumer,
+		MoqMediaTrackConfig {
+			rendition: MoqRendition::Video {
+				id: "high".into(),
+				config: catalog.video["high"].clone(),
+			},
+			subscription: None,
+		},
+	)
+	.await
+	.unwrap();
+	kio::clock::timeout(TIMEOUT, high.demand().unwrap().until_wanted())
+		.await
+		.expect("timed out waiting for video demand")
+		.unwrap();
+	for index in 5..10 {
+		write(index).await;
+	}
+
+	let first = kio::clock::timeout(TIMEOUT, next_encoded_frame(&viewer))
+		.await
+		.expect("timed out")
+		.unwrap()
+		.expect("expected frame");
+	assert_eq!(micros(first.timestamp), 5 * 33_333, "an unwatched frame was published");
+	assert!(first.keyframe);
+
+	high.finish().await.unwrap();
+	low.finish().await.unwrap();
 	broadcast.close().unwrap();
 }
 
@@ -9815,6 +9941,26 @@ fn shutdown_child(test: &str) -> bool {
 	false
 }
 
+/// The test host must drain the runtime even when the test never calls shutdown.
+#[cfg(unix)]
+#[test]
+fn test_exit_drains_the_runtime() {
+	if !shutdown_child("test_exit_drains_the_runtime") {
+		return;
+	}
+
+	static TASK: std::sync::OnceLock<tokio::task::JoinHandle<()>> = std::sync::OnceLock::new();
+	extern "C" fn check() {
+		assert!(TASK.get().unwrap().is_finished(), "runtime still alive at exit");
+	}
+
+	// Exit handlers run in reverse order, so register the check before starting the runtime.
+	// SAFETY: the callback and the task handle live for the rest of the process.
+	assert_eq!(unsafe { libc::atexit(check) }, 0);
+	crate::ffi::start_host_clock();
+	TASK.set(crate::ffi::runtime().spawn(std::future::pending())).unwrap();
+}
+
 #[tokio::test]
 async fn shutdown_cancels_and_drops_cleanly() {
 	crate::ffi::start_host_clock();
@@ -11589,9 +11735,7 @@ async fn audio_subscribe_configuration_boundary() {
 	let consumer = broadcast.consume().unwrap();
 	// The names alone cannot decide: an mp4a.40.2 description may declare another
 	// profile, and a present, malformed OpusHead must never be replaced by catalog
-	// fields. AudioToolbox decodes HE-AAC without a description on Apple platforms;
-	// every other refusal is one no backend opens on any platform.
-	let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+	// fields. Every refusal is one no backend opens on any platform.
 	for (codec, description, channels, supported) in [
 		("opus", None, 2, true),
 		("opus", Some(opus_head()), 2, true),
@@ -11612,7 +11756,7 @@ async fn audio_subscribe_configuration_boundary() {
 		("mp4a.40.2", Some(vec![0x17, 0x90]), 2, false),
 		// Seven channels have no channelConfiguration to synthesize.
 		("mp4a.40.2", None, 7, false),
-		("mp4a.40.5", None, 2, apple),
+		("mp4a.40.5", None, 2, true),
 	] {
 		let mut config = sibling_audio("");
 		config.codec = codec.into();

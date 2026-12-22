@@ -45,13 +45,9 @@ pub(super) struct Upstream {
 	/// asks its upstream with a range of its own (see [`Subscriptions::asks`](demand::Subscriptions::asks)). Replaced whole as
 	/// the ranges change, so it holds at most one entry per time asked from.
 	pub(super) time_starts: BTreeMap<u64, TimeStart>,
-	/// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a
-	/// live join, by the join's lag and end, then the range's Range ID: only those answers place
-	/// a reader's join, the live edge being the upstream's (see
-	/// [`Subscriptions::joins`](demand::Subscriptions::joins)). Ranges asking one join under
-	/// different maxes answer for different readers, so none replaces another's. Holds only the
-	/// live ranges still asking.
-	pub(super) join_answers: BTreeMap<(Option<Duration>, Option<u64>), BTreeMap<u64, JoinAnswer>>,
+	/// How the upstream publisher answered the live joins a lite-07 copy asked it. Behind a lock
+	/// of its own, so recording one never writes the track, which would wake every reader.
+	pub(super) join_answers: kio::Lock<JoinAnswers>,
 	/// Counts changes to how a time start is placed other than by groups arriving or drops:
 	/// `time_starts`, `anchors`, and `starts_at_keys`. See [`Unplaced::mark`].
 	pub(super) placing: u64,
@@ -71,4 +67,64 @@ pub(super) struct Upstream {
 	/// The route's live feed starts past a gap after everything cached, so the cache
 	/// below this group is unjudgeable for readers tighter than the track's max age.
 	pub(super) live_floor: Option<u64>,
+}
+
+/// How the upstream publisher answered each of a lite-07 copy's live wire ranges asking a live
+/// join: only those answers place a reader's join, the live edge being the upstream's (see
+/// [`Subscriptions::joins`](demand::Subscriptions::joins)).
+///
+/// The track's lock may be held while taking this one, never the reverse.
+#[derive(Default)]
+pub(super) struct JoinAnswers {
+	/// By the join's lag and end, then the range's Range ID. Ranges asking one join under
+	/// different maxes answer for different readers, so none replaces another's. Holds only the
+	/// live ranges still asking.
+	answers: BTreeMap<(Option<Duration>, Option<u64>), BTreeMap<u64, JoinAnswer>>,
+	/// The readers with a join still waiting on an answer.
+	waiting: kio::WaiterList,
+}
+
+impl JoinAnswers {
+	/// Record `answer` for the range `id` asking the join `min` through `end`, replacing that
+	/// range's earlier one. Returns the readers waiting, to wake once every lock is released.
+	#[must_use]
+	pub(super) fn record(
+		&mut self,
+		id: u64,
+		min: Option<Duration>,
+		end: Option<u64>,
+		answer: JoinAnswer,
+	) -> kio::WaiterList {
+		self.answers.entry((min, end)).or_default().insert(id, answer);
+		self.waiting.take()
+	}
+
+	/// Forget the answers of the ranges `keep` rejects. Wakes nobody: it places no join.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(super) fn retain(&mut self, keep: impl Fn(u64, Option<Duration>, Option<u64>) -> bool) {
+		self.answers.retain(|&(min, end), answers| {
+			answers.retain(|&id, _| keep(id, min, end));
+			!answers.is_empty()
+		});
+	}
+
+	/// The newest answer to the join `min` through `end` recorded after join tick `since` under
+	/// at least `budget`.
+	pub(super) fn newest(
+		&self,
+		min: Option<Duration>,
+		end: Option<u64>,
+		budget: Duration,
+		since: u64,
+	) -> Option<JoinAnswer> {
+		(self.answers.get(&(min, end))?.values())
+			.filter(|answer| answer.tick > since && budget <= answer.budget)
+			.max_by_key(|answer| answer.tick)
+			.copied()
+	}
+
+	/// Wake `waiter` on the next answer recorded.
+	pub(super) fn watch(&mut self, waiter: &kio::Waiter) {
+		waiter.register(&mut self.waiting);
+	}
 }

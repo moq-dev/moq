@@ -377,7 +377,7 @@ export class Consumer {
 	/**
 	 * How much buffer late arrivals need, measured as frames come off the transport.
 	 *
-	 * The measured term of doc/concept/audio-jitter.md, excluding the codec frame and any advertised
+	 * The measured term of doc/concept/audio-jitter/SPEC.md, excluding the codec frame and any advertised
 	 * floor. Starts at the predecessor's estimate, or the cold-start estimate without one.
 	 */
 	readonly spread: Getter<Duration>;

@@ -67,8 +67,8 @@ pub struct Config {
 	#[serde(default)]
 	pub log: moq_tokio::Log,
 
-	/// How QUIC work is laid out over threads. One receive thread and a shared pool unless
-	/// `runtime.workers` is set.
+	/// How QUIC work is laid out over threads: one worker per core on Linux, one receive
+	/// thread and a shared pool elsewhere.
 	#[usage(flatten)]
 	#[serde(default)]
 	pub runtime: crate::runtime::Config,
@@ -258,12 +258,11 @@ impl Config {
 	/// a completion prints the answer and exits 0, as clap's `parse` does.
 	/// [`Self::parse_and_merge`] returns it instead.
 	pub fn load() -> anyhow::Result<Self> {
-		let config = match Self::parse_and_merge(std::env::args_os())? {
-			Parsed::Run(config) => *config,
-			Parsed::Answer(answer) => {
-				print!("{answer}");
-				std::process::exit(0);
-			}
+		// Exits on a wrong command line too: its message is already rendered with an
+		// `error:` prefix, which returning it from `main` would repeat.
+		let config = match Self::parse_or_answer(std::env::args_os())? {
+			Ok(config) => config,
+			Err(answer) => answer.exit(),
 		};
 		config.log.init()?;
 		if tracing::enabled!(tracing::Level::TRACE) {
@@ -295,12 +294,25 @@ impl Config {
 		I: IntoIterator<Item = T>,
 		T: Into<std::ffi::OsString> + Clone,
 	{
+		match Self::parse_or_answer(args)? {
+			Ok(config) => Ok(Parsed::Run(Box::new(config))),
+			Err(answer) if answer.is_question() => Ok(Parsed::Answer(answer.message().to_string())),
+			Err(answer) => anyhow::bail!("{}", answer.message()),
+		}
+	}
+
+	/// [`Self::parse_and_merge`], keeping a wrong command line apart from a failed merge.
+	fn parse_or_answer<I, T>(args: I) -> anyhow::Result<Result<Self, moq_tokio::cli::Answer>>
+	where
+		I: IntoIterator<Item = T>,
+		T: Into<std::ffi::OsString> + Clone,
+	{
 		let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
 		// `#[usage(completion)]` installs the `__complete_word__` interception in the
 		// generated `parse()`, which this loader does not use: without this the request
 		// would reach the ordinary grammar and be refused.
 		if let Some(reply) = Cli::completion_request(args.get(1..).unwrap_or_default()) {
-			return Ok(Parsed::Answer(reply.to_string()));
+			return Ok(Err(moq_tokio::cli::Answer::Question(reply.to_string())));
 		}
 		let argv = args
 			.iter()
@@ -309,17 +321,11 @@ impl Config {
 			.collect::<Vec<_>>();
 		let (cli, cli_layer) = match Cli::parse_from_with_settings(&argv) {
 			Ok(parsed) => parsed,
-			Err(err) => {
-				let answer = moq_tokio::cli::answer(spec(), Cli::command(), &argv, err);
-				if answer.is_question() {
-					return Ok(Parsed::Answer(answer.message().to_string()));
-				}
-				anyhow::bail!("{}", answer.message());
-			}
+			Err(err) => return Ok(Err(moq_tokio::cli::answer(spec(), Cli::command(), &argv, err))),
 		};
 		let mut config = cli.config;
 		config.merge(&cli_layer)?;
-		Ok(Parsed::Run(Box::new(config)))
+		Ok(Ok(config))
 	}
 
 	/// [`Self::parse_and_merge`] for a test that expects a configuration.
@@ -575,6 +581,7 @@ impl Config {
 		// dial clients would otherwise check `[quic]` late or never. `[limits.peer.quic]`
 		// is checked by `Cluster::new`, which embedders call directly.
 		self.quic.validate().context("invalid [quic]")?;
+		self.settle_workers();
 		self.check_runtime()?;
 		self.check_dial_bind()?;
 		self.check_handoff()?;
@@ -608,12 +615,29 @@ impl Config {
 		Ok(Resolved(self))
 	}
 
+	/// Keep an `auto` relay the workers cannot serve on the shared runtime: one with no
+	/// QUIC listener, which a group would open, or with a QUIC-LB server ID, which takes
+	/// the connection ID bytes that steer packets to a worker. A count, or io_uring,
+	/// stays as asked and is refused where it cannot be served.
+	fn settle_workers(&mut self) {
+		let served = self.listen.serves_quic() && self.listen.lb.id.is_none();
+		if self.runtime.workers == crate::runtime::Workers::Auto && !self.runtime.io_uring && !served {
+			self.runtime.workers = crate::runtime::Workers::Shared;
+		}
+	}
+
 	/// Refuse worker options that need a worker group, or a build, this relay lacks.
 	fn check_runtime(&self) -> anyhow::Result<()> {
 		let workers = self.runtime.workers().is_some();
-		anyhow::ensure!(!self.runtime.pin || workers, "runtime.pin requires runtime.workers");
+		anyhow::ensure!(
+			!self.runtime.pin || workers,
+			"runtime.pin requires QUIC workers (runtime.workers)"
+		);
 		let io_uring = self.runtime.io_uring();
-		anyhow::ensure!(!io_uring || workers, "runtime.io_uring requires runtime.workers");
+		anyhow::ensure!(
+			!io_uring || workers,
+			"runtime.io_uring requires QUIC workers (runtime.workers)"
+		);
 		// The io_uring workers never default a bind: unset means stream-only when a
 		// tcp/unix listener is configured, which they cannot serve.
 		anyhow::ensure!(
@@ -676,7 +700,7 @@ impl Config {
 		// which only a worker group binds.
 		anyhow::ensure!(
 			self.runtime.workers().is_some() || self.runtime.io_uring() || !self.listen.serves_quic(),
-			"handoff.socket requires runtime.workers: the QUIC port is handed on as a worker group"
+			"handoff.socket requires QUIC workers (runtime.workers): the QUIC port is handed on as a worker group"
 		);
 		Ok(())
 	}
@@ -1271,11 +1295,14 @@ max_streams = 64
 			config.resolve().unwrap_or_else(|err| panic!("{body}: {err}"));
 		};
 
-		refuse("[runtime]\npin = true\n", "runtime.pin requires runtime.workers");
 		refuse(
 			"[runtime]\nworkers = \"shared\"\npin = true\n",
-			"runtime.pin requires runtime.workers",
+			"runtime.pin requires QUIC workers",
 		);
+		#[cfg(target_os = "linux")]
+		resolve("[runtime]\npin = true\n");
+		#[cfg(not(target_os = "linux"))]
+		refuse("[runtime]\npin = true\n", "runtime.pin requires QUIC workers");
 
 		for mode in ["off", "aggregate"] {
 			refuse(&format!("[stats]\nenabled = true\nmode = '{mode}'"), "--stats-enabled");
@@ -1378,7 +1405,12 @@ max_streams = 64
 			// The QUIC port is handed on as a worker group, which the shared listener is not.
 			let quic = "[listen]\nbind = \"127.0.0.1:0\"\n";
 			let handoff = "[handoff]\nsocket = \"/run/moq-relay/handoff.sock\"\nsupervise = true\n";
-			refuse(&format!("{quic}{handoff}"), "handoff.socket requires runtime.workers");
+			let shared = "[runtime]\nworkers = \"shared\"\n";
+			refuse(
+				&format!("{quic}{shared}{handoff}"),
+				"handoff.socket requires QUIC workers",
+			);
+			resolve(&format!("{quic}{handoff}"));
 			resolve(&format!("{quic}[runtime]\nworkers = 1\n{handoff}"));
 			// With no QUIC listener there is no group to hand on.
 			resolve(&format!("[listen.tcp]\nbind = \"127.0.0.1:0\"\n{handoff}"));
@@ -1419,6 +1451,46 @@ max_streams = 64
 			"[handoff]\nsocket = \"/run/moq-relay/handoff.sock\"\n",
 			"handoff.socket is Linux-only",
 		);
+	}
+
+	/// Unset workers settle on what this relay can serve; a count is never replaced.
+	#[test]
+	fn default_workers_settle_on_what_the_relay_serves() {
+		use crate::runtime::Workers;
+
+		let workers = |body: &str| {
+			let config: Config = toml::from_str(body).expect("parse");
+			config
+				.resolve()
+				.unwrap_or_else(|err| panic!("{body}: {err}"))
+				.runtime
+				.workers
+		};
+		let one = Workers::Count(std::num::NonZeroU16::MIN);
+		for quic in ["", "[listen]\nbind = \"127.0.0.1:0\"\n"] {
+			assert_eq!(workers(quic), Workers::default());
+			assert_eq!(
+				workers(&format!("{quic}[runtime]\nworkers = \"shared\"\n")),
+				Workers::Shared
+			);
+		}
+		for unserved in [
+			"[listen.tcp]\nbind = \"127.0.0.1:0\"\n",
+			"[listen]\nbind = \"127.0.0.1:0\"\nlb.id = \"ab\"\n",
+		] {
+			assert_eq!(workers(unserved), Workers::Shared, "{unserved}");
+			assert_eq!(
+				workers(&format!("{unserved}[runtime]\nworkers = 1\n")),
+				one,
+				"{unserved}"
+			);
+		}
+		// io_uring takes the default worker count, and is never quietly moved off it.
+		#[cfg(uring)]
+		{
+			let uring = "[listen]\nbind = \"127.0.0.1:0\"\n[runtime]\nio_uring = true\n";
+			assert_eq!(workers(uring), Workers::Auto);
+		}
 	}
 
 	/// LAN discovery needs a QUIC port and an identity to advertise.

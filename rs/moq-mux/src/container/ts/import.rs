@@ -15,7 +15,7 @@
 //! standalone SI PIDs as opaque sections on per-`(PID, table_id)` snapshot tracks
 //! (see [`si`](super::si)), so both survive the round-trip.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -567,7 +567,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}
 			}
 			let Some(packet) = demux.next() else { break };
-			self.packet(&packet)?;
+			let pat = packet.pat.is_some();
+			if let Err(err) = self.packet(&packet) {
+				if pat {
+					demux.refuse_pat();
+				}
+				return Err(err);
+			}
 		}
 		// Every packet this chunk completed is read: grade the input through its arrival.
 		self.health.flush();
@@ -652,9 +658,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.restarts.drain(..)
 	}
 
-	/// Route one packet the parser framed. Packets on PIDs this program does not
+	/// Route one packet the parser framed and follow the PMTs it completes.
+	fn packet(&mut self, packet: &Packet) -> Result<()> {
+		let pmts = self.read(packet)?;
+		self.describe(pmts, packet)
+	}
+
+	/// Route one packet the parser framed, returning the PMTs it completes for the caller to
+	/// [`describe`](Self::describe) before the next packet. Packets on PIDs this program does not
 	/// [`claim`](Self::claims) may be skipped, except the PAT's and the SI PIDs' whole sections.
-	pub(super) fn packet(&mut self, packet: &Packet) -> Result<()> {
+	pub(super) fn read(&mut self, packet: &Packet) -> Result<Vec<Pmt>> {
 		let Packet {
 			pkt,
 			pid,
@@ -679,7 +692,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			.map(|_| continuation);
 		// A retransmitted payload must not repeat the clock reset it carried.
 		if matches!(continuation, Some(Continuation::Duplicate)) {
-			return Ok(());
+			return Ok(Vec::new());
 		}
 		// A media or PCR packet whose adaptation field overruns itself ends the import before
 		// its clock bits can reach the program clock: it arrived whole and unflagged, so the
@@ -740,7 +753,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					.get(&pid)
 					.is_some_and(|stream| !matches!(stream, Stream::Ignored)))
 		{
-			return self.scrambled(pid);
+			self.scrambled(pid)?;
+			return Ok(Vec::new());
 		}
 		if let Some(section) = self.sections.get_mut(&pid) {
 			let unplaced = section.packet(pkt, offset, &self.placement)?;
@@ -751,7 +765,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			self.published |= units > 0;
 			self.liveness.delivered(pid, units);
-			return Ok(());
+			return Ok(Vec::new());
 		}
 		// The standalone SI PIDs carry the service layer, not media, and no PAT or PMT
 		// names them. The parser reassembled their sections, each captured whatever its
@@ -768,7 +782,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					super::si::Fold::Refused { pid } => *self.refused.entry(pid).or_default() += 1,
 				}
 			}
-			return Ok(());
+			return Ok(Vec::new());
 		}
 		// An elementary stream's PES is as vulnerable to a break as a section is. A
 		// looping publisher wraps with its last PES still open and short of its declared
@@ -778,12 +792,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			&& self.streams.contains_key(&pid)
 		{
 			match continuation.expect("media PID continuity was classified") {
-				Continuation::Duplicate => return Ok(()),
+				Continuation::Duplicate => return Ok(Vec::new()),
 				// Flagged corrupt, so the packet joins the partial rather than opening a
 				// new PES out of bytes the demodulator already disowned.
 				Continuation::Corrupt => {
 					self.damage(pid, &malformed!("transport error indicator"))?;
-					return Ok(());
+					return Ok(Vec::new());
 				}
 				Continuation::Broken if !clock_break => {
 					self.broken(pid)?;
@@ -795,14 +809,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 		}
 		let Ok(pid) = Pid::new(pid) else {
-			return Ok(());
+			return Ok(Vec::new());
 		};
 		if pid.as_u16() == Pid::PAT {
-			if let Some(pat) = &packet.pat {
+			// A repeated table is the one already followed.
+			if let Some(psi::PatUpdate::Changed(pat)) = &packet.pat {
 				self.handle_pat(pat)?;
 			}
 		} else if self.pmt.as_ref().is_some_and(|(pmt, _)| *pmt == pid) {
-			self.pmt_packet(pid, packet)?;
+			return Ok(self.pmt_packet(pid, packet));
 		} else {
 			// PIDs we don't carry (`Stream::Ignored`, counted when refused) are dropped, as is
 			// every PID no table claims (counted by `claims` above) and every PID before the
@@ -813,15 +828,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				Some(_) => self.pes_packet(pid, pkt, offset, packet.sent)?,
 			}
 		}
-		Ok(())
+		Ok(Vec::new())
 	}
 
-	/// Feed one packet on the PMT PID to its reassembler, applying every good PMT section.
-	fn pmt_packet(&mut self, pid: Pid, packet: &Packet) -> Result<()> {
+	/// Feed one packet on the PMT PID to its reassembler, returning every good PMT it completes.
+	fn pmt_packet(&mut self, pid: Pid, packet: &Packet) -> Vec<Pmt> {
 		let mut sections = Vec::new();
 		if let Some((_, reassembler)) = &mut self.pmt {
 			reassembler.push(packet.pkt, &mut sections);
 		}
+		let mut pmts = Vec::new();
 		for section in sections {
 			// Other tables may share the PID; only a PMT is this path's to check.
 			if section.first() != Some(&psi::PMT_TABLE_ID) {
@@ -831,10 +847,16 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				self.crc_error(pid);
 				continue;
 			}
-			if let Some(pmt) = Pmt::parse(&section) {
-				self.handle_pmt(pmt)?;
-				self.seed_clock(packet)?;
-			}
+			pmts.extend(Pmt::parse(&section));
+		}
+		pmts
+	}
+
+	/// Follow the PMTs [`read`](Self::read) returned for `packet`.
+	pub(super) fn describe(&mut self, pmts: Vec<Pmt>, packet: &Packet) -> Result<()> {
+		for pmt in pmts {
+			self.handle_pmt(pmt)?;
+			self.seed_clock(packet)?;
 		}
 		Ok(())
 	}
@@ -1845,7 +1867,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// reassembles that PMT and no other. A PAT naming another PID for the program moves the
 	/// reassembler there, and the catalog's `program.pmtPid` with it.
 	///
-	/// Every PAT is checked, so a program added mid-stream ends an unselected import, a
+	/// Every PAT that changed is checked, so a program added mid-stream ends an unselected import, a
 	/// selected program that disappears ends a selected one; media already published stays. A
 	/// PAT naming the program under another identity never reaches a [`decode_at`](Self::decode_at),
 	/// which restarts at it, so only an import reading one program of several refuses it.
@@ -2036,41 +2058,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Cheap: it reads counters the demuxer already keeps, so a caller can poll it per
 	/// chunk and report the delta.
 	pub fn stats(&self) -> stats::Snapshot {
-		let mut streams = self.retired_stats.clone();
-		let routes = self
-			.streams
-			.iter()
-			.filter_map(|(pid, stream)| Some((pid.as_u16(), stream.stats()?)))
+		let pids: BTreeSet<u16> = (self.streams.keys().map(Pid::as_u16))
+			.chain(self.sections.keys().copied())
+			.chain(self.retired_stats.keys().copied())
 			.chain(
-				self.sections
-					.keys()
-					.map(|&pid| (pid, stats::Stream::new(".ts", stats::Class::Data))),
-			);
-		for (pid, current) in routes {
-			streams
-				.entry(pid)
-				.and_modify(|retired| retired.merge(&current))
-				.or_insert(current);
-		}
-		// A dedicated PCR PID routes no stream, so its damage gets a clock-only row. A stream
-		// refused before it had a track has no row of its own either, nor does an SI PID.
-		let row = |pid: u16| {
-			let track = if catalog::SI_PIDS.contains(&pid) { ".si" } else { "" };
-			stats::Stream::new(track, stats::Class::Data)
-		};
-		for (&pid, &damaged) in &self.damaged {
-			streams.entry(pid).or_insert_with(|| row(pid)).damaged = damaged;
-		}
-		for (&pid, &unplaced) in &self.unplaced {
-			streams.entry(pid).or_insert_with(|| row(pid)).unplaced = unplaced;
-		}
-		for (&pid, &refused) in &self.refused {
-			streams.entry(pid).or_insert_with(|| row(pid)).refused = refused;
-		}
-		self.unclaimed.report(&mut streams, |pid| self.claims_pid(pid));
-		for (pid, stats) in &mut streams {
-			(stats.units, stats.quiet) = self.liveness.stream(*pid);
-		}
+				[&self.damaged, &self.unplaced, &self.refused]
+					.into_iter()
+					.flat_map(|counts| counts.keys().copied()),
+			)
+			.chain(self.unclaimed.pids())
+			.collect();
+		let streams = (pids.into_iter())
+			.filter_map(|pid| Some((pid, self.row(pid)?)))
+			.collect();
 		let mut stats = stats::Snapshot {
 			streams,
 			crc_error: self.crc_errors.values().sum::<u64>() + self.demux.pat_crc_error(),
@@ -2080,6 +2080,39 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		errors.max(self.health.errors());
 		errors.report(&mut stats);
 		stats
+	}
+
+	/// `pid`'s row of [`stats`](Self::stats) alone, but for its share of the TR 101 290 counts.
+	pub(super) fn row(&self, pid: u16) -> Option<stats::Stream> {
+		let mut row = self.retired_stats.get(&pid).cloned();
+		let route = (Pid::new(pid).ok())
+			.and_then(|pid| self.streams.get(&pid)?.stats())
+			.or_else(|| (self.sections.contains_key(&pid)).then(|| stats::Stream::new(".ts", stats::Class::Data)));
+		if let Some(route) = route {
+			match &mut row {
+				Some(retired) => retired.merge(&route),
+				None => row = Some(route),
+			}
+		}
+		// A dedicated PCR PID routes no stream, so its damage gets a clock-only row. A stream
+		// refused before it had a track has no row of its own either, nor does an SI PID.
+		let unrouted = || {
+			let track = if catalog::SI_PIDS.contains(&pid) { ".si" } else { "" };
+			stats::Stream::new(track, stats::Class::Data)
+		};
+		if let Some(&damaged) = self.damaged.get(&pid) {
+			row.get_or_insert_with(unrouted).damaged = damaged;
+		}
+		if let Some(&unplaced) = self.unplaced.get(&pid) {
+			row.get_or_insert_with(unrouted).unplaced = unplaced;
+		}
+		if let Some(&refused) = self.refused.get(&pid) {
+			row.get_or_insert_with(unrouted).refused = refused;
+		}
+		self.unclaimed.report(pid, &mut row, self.claims_pid(pid));
+		let mut row = row?;
+		(row.units, row.quiet) = self.liveness.stream(pid);
+		Some(row)
 	}
 
 	/// The TR 101 290 counts this program timed, for [`Programs`](super::Programs) to count each
@@ -3103,7 +3136,7 @@ impl Framer {
 }
 
 /// Reads whole PATs off PID 0: reassembles its sections, drops any whose CRC fails, and
-/// collects the rest until every section of a version is in.
+/// collects the rest until every section of a version is in. A clone shares what is collected.
 #[derive(Clone, Default)]
 pub(super) struct PatReader {
 	sections: SectionReassembler,
@@ -3112,23 +3145,27 @@ pub(super) struct PatReader {
 
 impl PatReader {
 	/// Consume one packet on PID 0, counting each section dropped for a bad CRC into
-	/// `crc_error`. Returns the whole PAT if this packet completed one.
-	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE], crc_error: &mut u64) -> Option<psi::Pat> {
+	/// `crc_error`. Returns whether the whole PAT this packet completed, if any, changed.
+	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE], crc_error: &mut u64) -> Option<psi::PatUpdate> {
 		let mut sections = Vec::new();
 		self.sections.push(pkt, &mut sections);
-		let mut pat = None;
-		for section in sections {
+		sections.retain(|section| {
 			if section.first() != Some(&psi::PAT_TABLE_ID) {
-				continue;
+				return false;
 			}
-			if !psi::crc_ok(&section) {
+			let good = psi::crc_ok(section);
+			if !good {
 				*crc_error += 1;
 				tracing::warn!(pid = Pid::PAT, "dropped a PSI section with a bad CRC");
-				continue;
 			}
-			pat = self.table.section(&section).or(pat);
-		}
-		pat
+			good
+		});
+		self.table.push(sections.iter().map(Vec::as_slice))
+	}
+
+	/// Forget the table collected, so it reads as a change once every section comes round again.
+	pub(super) fn forget(&mut self) {
+		self.table = psi::PatAssembler::default();
 	}
 }
 

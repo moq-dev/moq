@@ -34,7 +34,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import {
 	Application,
@@ -119,7 +119,7 @@ async function reports(
 		const entries = new Map<string, string>();
 		for (const [subpath, target] of Object.entries(manifest.exports ?? {})) {
 			const types = typeof target === "string" ? undefined : target.types;
-			if (types) entries.set(join(root, types), subpath);
+			if (types) entries.set(posix(join(root, types)), subpath);
 		}
 		if (entries.size === 0) return new Map();
 
@@ -150,7 +150,7 @@ async function reports(
 			// change in it. The option is parsed as an integer, so `Infinity` would read as 0.
 			maxTypeConversionDepth: Number.MAX_SAFE_INTEGER,
 		});
-		const own = (file: string) => !relative(root, file).startsWith("..");
+		const own = (file: string) => file.startsWith(`${posix(root)}/`);
 		const errors: string[] = [];
 		if (check) {
 			app.converter.on(Converter.EVENT_BEGIN, (context) => {
@@ -327,8 +327,7 @@ async function reports(
 		for (const file of program.getSourceFiles()) {
 			if (!loaded) continue;
 			// A staged dependency's file counts as the built one it copies.
-			// TypeScript names files with `/` separators on every platform.
-			const copy = [...staged].find(([at]) => file.fileName.startsWith(`${at.replaceAll("\\", "/")}/`));
+			const copy = [...staged].find(([at]) => file.fileName.startsWith(`${posix(at)}/`));
 			if (!copy && file.fileName.split("/").includes("node_modules")) continue;
 			// A shared source may have changed on disk since the compiler parsed it.
 			const path = own(file.fileName)
@@ -429,7 +428,7 @@ function compilerHost(options: CompilerOptions): CompilerHost {
 	host.getSourceFile = (fileName, ...rest) => {
 		// The CLI checks one fixed checkout, so its files and TypeScript's libraries stay the same
 		// across reports. Never retain a temporary package copy, a staged dependency, or a test fixture.
-		if (dirname(fileName) !== lib && !(checking && fileName.startsWith(`${ROOT}/`))) {
+		if (dirname(fileName) !== lib && !(checking && fileName.startsWith(`${posix(ROOT)}/`))) {
 			return read(fileName, ...rest);
 		}
 		const key = `${fileName}\0${JSON.stringify(rest[0])}`;
@@ -576,6 +575,11 @@ function unexported(app: Application, project: ProjectReflection, name: string):
 	return [...found].sort();
 }
 
+// TypeScript and TypeDoc name files with `/` separators on every platform.
+function posix(path: string): string {
+	return path.replaceAll(sep, "/");
+}
+
 // The `dist/` a workspace package's build emitted this run, by the package's directory.
 type Built = Map<string, string>;
 
@@ -607,7 +611,8 @@ function linkDependencies(
 			stage.staged.set(copy, dist);
 			linkDependencies(installed, beside, JSON.parse(readFileSync(join(copy, "package.json"), "utf8")), stage);
 		}
-		symlinkSync(dist ? copy : installed, link, "dir");
+		// Windows lets anyone create a junction, but a symlink only with elevated rights; elsewhere the type is ignored.
+		symlinkSync(dist ? copy : installed, link, "junction");
 	}
 }
 

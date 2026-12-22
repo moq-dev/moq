@@ -47,6 +47,7 @@ env:
   # Cargo and the CMake/Swift builds use one artifact tree on each runner.
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   NEXTEST_PROFILE: ci
+  NEXTEST_REPORTS: ${{ github.workspace }}/target/junit
 
 jobs:
   windows:
@@ -57,7 +58,18 @@ jobs:
       id-token: write
     # The suites run serially; the full macOS suite measured 43 min without a Rust cache.
     timeout-minutes: 90
+    # Read by `post`, which only posts jobs of its own run attempt.
+    outputs:
+      attempt: ${{ steps.start.outputs.attempt }}
+      started: ${{ steps.start.outputs.at }}
+      ended: ${{ steps.end.outputs.at }}
     steps:
+      - name: Start
+        id: start
+        shell: bash
+        run: |
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -104,6 +116,20 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: just cpp check
+      # Named by attempt, so a rerun that stops before testing never posts an earlier attempt's tests.
+      - name: Keep the test reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-windows-${{ github.run_attempt }}
+          path: ${{ env.NEXTEST_REPORTS }}
+          if-no-files-found: ignore
+          retention-days: 1
+      - name: End
+        id: end
+        if: ${{ always() }}
+        shell: bash
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
   macos:
     name: macOS
@@ -112,7 +138,18 @@ jobs:
       contents: read
       id-token: write
     timeout-minutes: 90
+    # Read by `post`, which only posts jobs of its own run attempt.
+    outputs:
+      attempt: ${{ steps.start.outputs.attempt }}
+      started: ${{ steps.start.outputs.at }}
+      ended: ${{ steps.end.outputs.at }}
     steps:
+      - name: Start
+        id: start
+        shell: bash
+        run: |
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -160,3 +197,65 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: just infra moq-sh smoke
+      # Named by attempt, so a rerun that stops before testing never posts an earlier attempt's tests.
+      - name: Keep the test reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-macos-${{ github.run_attempt }}
+          path: ${{ env.NEXTEST_REPORTS }}
+          if-no-files-found: ignore
+          retention-days: 1
+      - name: End
+        id: end
+        if: ${{ always() }}
+        shell: bash
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+  # Posts each suite's result and tests to Kixel Quest. Kixel Quest being down fails
+  # only this job, never the run.
+  post:
+    name: Post results
+    needs: [windows, macos]
+    if: ${{ always() }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nix
+      # By name, since a pattern matching one artifact drops its directory. A suite that
+      # stopped before testing uploaded none.
+      - name: Read the Windows test reports
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: junit-windows-${{ github.run_attempt }}
+          path: junit/windows
+      - name: Read the macOS test reports
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: junit-macos-${{ github.run_attempt }}
+          path: junit/macos
+      # A suite that never started, or ran in an earlier attempt, has nothing to post.
+      - name: Post Windows
+        if: ${{ always() && needs.windows.outputs.attempt == github.run_attempt }}
+        run: nix shell --inputs-from . nixpkgs#just --command just gh ci-post windows-X64 "$STATUS" "$STARTED" junit/windows "$ENDED"
+        env:
+          STATUS: ${{ needs.windows.result }}
+          STARTED: ${{ needs.windows.outputs.started }}
+          ENDED: ${{ needs.windows.outputs.ended }}
+      # A suite that never started, or ran in an earlier attempt, has nothing to post.
+      - name: Post macOS
+        if: ${{ always() && needs.macos.outputs.attempt == github.run_attempt }}
+        run: nix shell --inputs-from . nixpkgs#just --command just gh ci-post macos-ARM64 "$STATUS" "$STARTED" junit/macos "$ENDED"
+        env:
+          STATUS: ${{ needs.macos.result }}
+          STARTED: ${{ needs.macos.outputs.started }}
+          ENDED: ${{ needs.macos.outputs.ended }}

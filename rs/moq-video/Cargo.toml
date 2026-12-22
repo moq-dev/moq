@@ -353,6 +353,10 @@ workspace-hack = { path = "../workspace-hack" }
 # Decode published JPEG thumbnails independently of the encoder.
 zune-jpeg = "0.5"
 
+# Mouse motion and presence for the WGC cursor test.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse"] }
+
 # A static library the SwiftUI shell beside it calls, since iOS capture needs
 # an app; empty off iOS. `examples/ios-capture/run.sh` builds and launches it.
 [[example]]

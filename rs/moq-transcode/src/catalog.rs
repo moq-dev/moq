@@ -401,7 +401,7 @@ fn dimensions(config: &VideoConfig) -> Option<(u64, u64)> {
 }
 
 /// The decoder a rendition needs, if `moq-video` has one for its codec at all.
-fn codec(config: &VideoConfig) -> Option<Codec> {
+pub(crate) fn codec(config: &VideoConfig) -> Option<Codec> {
 	match &config.codec {
 		VideoCodec::H264(_) => Some(Codec::H264),
 		VideoCodec::H265(_) => Some(Codec::H265),
@@ -415,6 +415,7 @@ fn encoded_as(config: &VideoConfig) -> Option<moq_video::encode::Codec> {
 	match &config.codec {
 		VideoCodec::H264(_) => Some(moq_video::encode::Codec::H264),
 		VideoCodec::H265(_) => Some(moq_video::encode::Codec::H265),
+		VideoCodec::AV1(_) => Some(moq_video::encode::Codec::Av1),
 		_ => None,
 	}
 }

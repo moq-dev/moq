@@ -694,7 +694,8 @@ impl Session {
 	/// its tracks share one subscription each. The broadcast ends with the session.
 	///
 	/// Fails with [`path::Error::Wildcard`](crate::path::Error::Wildcard),
-	/// [`path::Error::Navigation`](crate::path::Error::Navigation), or
+	/// [`path::Error::Navigation`](crate::path::Error::Navigation),
+	/// [`path::Error::ControlChar`](crate::path::Error::ControlChar), or
 	/// [`Error::BoundsExceeded`] if `path` cannot be named on the wire, or with the
 	/// session's close error if the session has already ended.
 	pub fn consume_broadcast(

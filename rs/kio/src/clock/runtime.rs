@@ -689,6 +689,21 @@ pub(super) mod tests {
 	///
 	/// Call it from the test's own thread, which libtest names after the test.
 	pub(in crate::clock) fn guard(exits: Option<&str>, case: fn()) {
+		guard_with(exits, case, |_| {});
+	}
+
+	/// [`guard`] for a case that waits on the host clock on purpose, which a deterministic
+	/// runner's preload would abort before the guard sees it.
+	fn guard_host_wait(exits: Option<&str>, case: fn()) {
+		guard_with(exits, case, strip_preload);
+	}
+
+	/// Start `command` without the libraries a test runner preloads into this process.
+	fn strip_preload(command: &mut std::process::Command) {
+		command.env_remove("LD_PRELOAD").env_remove("DYLD_INSERT_LIBRARIES");
+	}
+
+	fn guard_with(exits: Option<&str>, case: fn(), configure: fn(&mut std::process::Command)) {
 		if std::env::var_os(GUARD_CHILD).is_some() {
 			case();
 			return;
@@ -697,13 +712,14 @@ pub(super) mod tests {
 			.name()
 			.expect("guard runs on the test's own thread")
 			.to_owned();
-		let output = std::process::Command::new(std::env::current_exe().unwrap())
+		let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+		command
 			.args([&test, "--exact", "--test-threads=1"])
 			.env("KIO_DENY_HOST_TIMERS", "1")
 			.env("KIO_DENY_HOST_WALL", "1")
-			.env(GUARD_CHILD, "1")
-			.output()
-			.unwrap();
+			.env(GUARD_CHILD, "1");
+		configure(&mut command);
+		let output = command.output().unwrap();
 		let stdout = String::from_utf8_lossy(&output.stdout);
 		let stderr = String::from_utf8_lossy(&output.stderr);
 		assert!(stdout.contains("running 1 test"), "no test named {test}: {stdout}");
@@ -714,6 +730,24 @@ pub(super) mod tests {
 		let code = if exited.is_some() { 101 } else { 0 };
 		assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
 		assert_eq!(exited, exits, "{stdout}{stderr}");
+	}
+
+	#[test]
+	fn strip_preload_removes_only_the_preload() {
+		let mut command = std::process::Command::new("unused");
+		command
+			.env("LD_PRELOAD", "preload.so")
+			.env("DYLD_INSERT_LIBRARIES", "preload.dylib")
+			.env("KIO_DENY_HOST_TIMERS", "1");
+		strip_preload(&mut command);
+		let envs: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+		let expected = [
+			("DYLD_INSERT_LIBRARIES", None),
+			("KIO_DENY_HOST_TIMERS", Some("1")),
+			("LD_PRELOAD", None),
+		]
+		.map(|(key, value)| (key.as_ref(), value.map(std::ffi::OsStr::new)));
+		assert_eq!(envs, std::collections::BTreeMap::from(expected));
 	}
 
 	fn real() -> tokio::runtime::Runtime {
@@ -734,7 +768,7 @@ pub(super) mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_wait_on_the_host_clock_exits() {
-		guard(TIMERS, || {
+		guard_host_wait(TIMERS, || {
 			real().block_on(sleep_until_one_waits());
 		});
 	}
@@ -742,7 +776,7 @@ pub(super) mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_real_interval_exits() {
-		guard(TIMERS, || {
+		guard_host_wait(TIMERS, || {
 			real().block_on(async {
 				let mut interval = crate::clock::interval(Duration::from_millis(1));
 				interval.set_missed_tick_behavior(crate::clock::MissedTickBehavior::Delay);
@@ -758,7 +792,7 @@ pub(super) mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_resumed_runtime_exits() {
-		guard(TIMERS, || {
+		guard_host_wait(TIMERS, || {
 			tokio::runtime::Builder::new_current_thread()
 				.enable_time()
 				.start_paused(true)
@@ -775,7 +809,7 @@ pub(super) mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn a_wait_in_a_spawned_task_exits() {
-		guard(TIMERS, || {
+		guard_host_wait(TIMERS, || {
 			let runtime = real();
 			let task = runtime.spawn(sleep_until_one_waits());
 			// The task's panic would reach the test only through its handle.
@@ -817,7 +851,7 @@ pub(super) mod tests {
 	#[test]
 	#[cfg_attr(miri, ignore = "spawns a child process, which Miri cannot")]
 	fn an_allowed_wait_passes() {
-		guard(None, || {
+		guard_host_wait(None, || {
 			crate::clock::host_time();
 			real().block_on(async { crate::clock::sleep(Duration::from_millis(1)).await });
 		});

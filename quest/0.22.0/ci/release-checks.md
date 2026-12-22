@@ -11,6 +11,8 @@ Nothing moq publishes ships until `.github/workflows/release-checks.yml` passes 
 
 ## Plan
 
+Decided 2026-12-21 (maintainer): ✅ close the first attempt, [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311), and plan this again on Quest's shared `main`/`stable` flow, whose `stable` queue runs the release suites for every repository (rejected: finishing it for today's `release` branch, which that flow would mostly replace). Quest also dropped `quest check --release` in [kixel-ai/quest#1394](https://github.com/kixel-ai/quest/pull/1394), so the `0` gate below has no command to run. Use the closed branch as reference, and re-plan with `/quest-plan` before starting.
+
 Decided 2026-11-22 (maintainer, `/quest-plan` of the follow-ups of [kixel-ai/kixel.quest#91](https://github.com/kixel-ai/kixel.quest/pull/91)): ✅ release gates, never merge gates (rejected: milestone placement alone, which never stops a cut).
 
 Decided 2026-11-30 (maintainer, cross-repo CI plan): ✅ a red nightly task blocks release until it is fixed, with no quarantine list. Since 2026-12-01 that means a red task in the release checks, run on the candidate itself.
@@ -73,8 +75,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#10311](https://github.com/moq-dev/moq/pull/10311) holds this quest under its pre-move branch `quest/m0/release-checks`; don't claim it again. Its branch still edits the old path, so before it lands it merges main and deletes this file at its new path
-- moq-dev/moq: the Linux moq.sh installer smoke has no run on `main` until [the workflow split](https://github.com/moq-dev/moq/pull/11622) restores `moq-sh.yml`'s `workflow_call` (Nightly's macOS installer fixtures and smoke passed on 12-02); once it lands, check a scheduled run on `main` passes `moq-sh.yml`'s Linux test and smoke (moved here from [scheduled CI](/quest/0.22.0/ci/nightly/README.md) on 2026-12-03)
+- Maintainer: once the item below clears, settle which of these checks Quest's shared `stable` queue runs and which moq keeps; the Goal and Plan above still describe today's `release` branch
 - kixel-ai/quest: `quest/m0/ci/release-check-target.md` lands (`stable`'s `release-gate` merge queue); check it is deleted on kixel-ai/quest's main
 
 ## Related

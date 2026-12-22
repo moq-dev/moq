@@ -852,7 +852,8 @@ pub struct Import {
 
 	/// Solicit viewer feedback in the catalog: `export --echo <NAME>` publishes `<NAME>.echo`
 	/// under this prefix, resolved against the broadcast like a relative URL (`viewers` from
-	/// `room/event` is `room/viewers`). Available on media imports that build a catalog.
+	/// `room/event` is `room/viewers`). Capture also subscribes under this prefix and adapts
+	/// to one reporting player's receive rate. Grant the publisher subscribe access there.
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
@@ -1438,7 +1439,8 @@ pub struct Transport {
 	/// Write the multiplex an `import ts --passthrough` published back out byte-identical,
 	/// paced on its own PCR, `--delay` behind it. Packets a stall made later than that are
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
-	/// packets verbatim from its first group, so the seam shows as each PID's continuity break.
+	/// packets verbatim from its first group, behind added packets that declare the
+	/// seam on each PID buffered across it.
 	#[usage(long, conflicts("--mux-rate"))]
 	pub passthrough: bool,
 

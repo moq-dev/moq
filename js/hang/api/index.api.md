@@ -7,9 +7,11 @@ import { $strip } from "zod/v4/core";
 import { Broadcast } from "@moq/net";
 import { Connection } from "@moq/net";
 import { Duration } from "@moq/clock";
+import { Group } from "@moq/net";
 import { Identity } from "@moq/net";
 import { Instant } from "@moq/clock";
 import { Path } from "@moq/net";
+import { Time } from "@moq/net";
 import { Track } from "@moq/net";
 import { U53 } from "@moq/hang/catalog";
 import { Wall } from "@moq/clock";
@@ -229,5 +231,17 @@ export namespace Stats {
 		uptime: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Duration, U53>>>, ZodMiniTransform<Duration | undefined, Duration | null>>>;
 	}, $strip>;
 	export function toJSON(snapshot: Stats.Snapshot): unknown;
+}
+
+export namespace Thumbnail {
+	export class Consumer {
+		constructor(track: Track.Consumer, range?: Thumbnail.Range);
+		close(): void;
+		next(): Promise<Group.Frame | undefined>;
+	}
+	export type Range = {
+		end?: Time.Timestamp;
+		start: Time.Timestamp;
+	};
 }
 ```

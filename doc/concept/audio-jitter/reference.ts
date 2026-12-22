@@ -1,4 +1,4 @@
-// A reference implementation of the estimator described in /concept/audio-jitter,
+// A reference implementation of the estimator described in doc/concept/audio-jitter/SPEC.md,
 // used only to generate the conformance corpus beside it.
 //
 // It is not normative and is not shipped in any package. The document is normative:
