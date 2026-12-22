@@ -42,3 +42,7 @@ Public API: additive deprecations of `group::Producer::finish` and `track::Produ
 - [Delete moq-e2ee](/quest/0.23/delete-e2ee.md) - deletes `moq-e2ee` and `js/e2ee`, which this quest intentionally leaves untouched
 - [Collapse punctured live-track drops into a monotonic frontier](/quest/0.22.x/drops-frontier.md) - keeps `Drops` O(1) even when external peers still send sparse skips
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - group-open CPU investigation that surfaced the sparse-skip penalty
+
+## Advisor decision
+
+Complete snapshot-style groups in deltas-off JSON producers, thumbnails, SI imports, and MSF catalogs remain closed immediately with the deprecated `finish()` in 0.22.x. Their whole-group readers use closure as the completion signal for HTTP fetch and TS export. Groups that accept later frames still close with `finish_at(next.start)`. This reverses the earlier uniform hold decision and leaves the 0.23 migration as an open design decision.

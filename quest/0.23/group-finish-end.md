@@ -39,3 +39,7 @@ Public API: breaking removal of end-less `group::Producer::finish` and `track::P
 - [Deprecate end-less group finish and write_frame across timed tracks](/quest/0.22.x/deprecate-group-finish.md) - `0.22.x` additive deprecation and live timed-caller audit
 - [Delete moq-e2ee](/quest/0.23/delete-e2ee.md) - removes `moq-e2ee` and `js/e2ee`
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - motivating group-open CPU investigation
+
+## Migration note
+
+Complete snapshot-style callers that currently use `finish()` cannot move to `abort()` when the method is removed. Before 0.23 deletes it, settle how they signal whole-group completion to existing readers while preserving presentation expiry. Holding until a successor requires reader-side completion support, and `finish(start)` changes expiry semantics.
