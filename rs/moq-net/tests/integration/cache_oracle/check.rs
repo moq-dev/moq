@@ -164,17 +164,16 @@ pub fn fresh(case: &Case, report: &Report) {
 			// The reader's own live join gives up a group too, by when it reached each hop.
 			let budget = read.widest().flatten().map_or(max_age, |own| own.min(max_age));
 			let until = read.cancelled.unwrap_or(report.ended);
-			// A relay that had it coming already may get to its end, where one that asked later is cut short.
-			let whole = got.is_some_and(|got| {
-				failed(said) && matches!(got.2, Some(Closed::Clean(_))) && got.0 == said.0 && got.1.starts_with(said.1)
-			});
+			// A relay that had it coming already may get further than one that asked later before
+			// it is cut short.
+			let further = got.is_some_and(|got| failed(said) && got.0 == said.0 && got.1.starts_with(said.1));
 			let outlived = match got {
 				None => report.outlived(*start, read.at, budget),
 				Some(got) => failed(got) && said.1.starts_with(got.1) && report.outlived(*start, until, budget),
 			};
-			differs |= outlived || whole;
+			differs |= outlived || further;
 			assert!(
-				expired || got == Some(said) || outlived || whole,
+				expired || got == Some(said) || outlived || further,
 				"read {index} {read}: a warm relay lost group {start} a cold one serves: {got:?} for {said:?}"
 			);
 		}

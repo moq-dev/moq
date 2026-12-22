@@ -1587,7 +1587,7 @@ async fn a_lite07_added_range_is_owed_from_its_reported_start() {
 			retune: Vec::new(),
 		}
 	);
-	assert!(sub.starts.is_empty(), "the new range waits on its own start");
+	assert_eq!(sub.owed(None), None, "the new range waits on its own start");
 }
 
 /// A peer opening streams at once gets a budget of them accepted per poll, leaving the
