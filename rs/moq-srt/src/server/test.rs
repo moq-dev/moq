@@ -748,7 +748,14 @@ async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
 	let consumer = origin.consume();
 	let export = Export::new(&consumer, moq_net::Path::from_static("live"));
 	let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-	let delivery = forward(export, LATENCY, SRT_PAYLOAD, tx, std::future::pending());
+	let delivery = forward(
+		export,
+		LATENCY,
+		SRT_PAYLOAD,
+		Credit::default(),
+		tx,
+		std::future::pending(),
+	);
 
 	let receive = async {
 		source.write(30, OFFSET);
@@ -915,6 +922,7 @@ async fn egress(
 			wire: Wire::new(),
 			passphrase: None,
 			encryption: None,
+			rate: None,
 		})
 		.await
 	});
@@ -1633,9 +1641,14 @@ async fn a_disconnect_interrupts_a_blocked_send() {
 	export.passthrough = true;
 	let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 	let (close, closed) = tokio::sync::oneshot::channel();
-	let delivery = forward(export, Duration::from_millis(300), SRT_PAYLOAD, tx, async {
-		closed.await.unwrap()
-	});
+	let delivery = forward(
+		export,
+		Duration::from_millis(300),
+		SRT_PAYLOAD,
+		Credit::default(),
+		tx,
+		async { closed.await.unwrap() },
+	);
 	tokio::pin!(delivery);
 	tokio::select! {
 		result = &mut delivery => panic!("egress ended: {result:?}"),
@@ -2106,7 +2119,7 @@ async fn quic_port() -> (moq_tokio::quic::demux::Srt, SocketAddr) {
 }
 
 /// An SRT listener on a QUIC listener's port.
-async fn shared_port() -> (Server, SocketAddr) {
+pub(super) async fn shared_port() -> (Server, SocketAddr) {
 	let (srt, quic) = quic_port().await;
 	let server = Server::feed(
 		srt,
