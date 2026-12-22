@@ -5,7 +5,21 @@ name: Release smoke
 # interoperability. Nightly runs the same lanes weekly.
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] only trusted main is executed.
-    workflows: [apt-repo, Docker, libmoq, moq-gst, Release Go, Release JS, Release Kotlin lib, Release Py, Release RS]
+    # Release FFI publishes the Kotlin bindings and the Go wrapper as called workflows, which
+    # complete no run of their own; the two standalone ones retry a failed publication.
+    workflows:
+      - apt-repo
+      - Docker
+      - libmoq
+      - moq-gst
+      - Release FFI
+      - Release Go
+      - Release Go FFI
+      - Release JS
+      - Release Kotlin FFI
+      - Release Kotlin lib
+      - Release Py
+      - Release RS
     types: [completed]
 
 permissions:

@@ -1,8 +1,9 @@
-// Nightly's batch step: `just gh batch select|verdict|preview`.
+// Nightly's batch step: `just gh batch select|verdict|preview|release`.
 //
 // `select` picks the suites a run is due to test and the range each covers, and cancels a
 // scheduled run that selects none. `verdict` names the records the next `select` reads.
-// `preview` prints what the next scheduled run would select. .github/suites.toml declares
+// `preview` prints what the next scheduled run would select, and `release` the suites a
+// release candidate must pass. .github/suites.toml declares
 // the suites; kixel-ai/quest owns the history format and the range arithmetic, imported from
 // the revision flake.lock pins.
 import { appendFileSync, readFileSync } from "node:fs";
@@ -46,7 +47,10 @@ export function definitions(job: Job, read = readWorkflow): string[] {
 	return [...found];
 }
 
-/** Whether `suite` reads a path, by its declared inputs and the workflow files that run it. */
+/**
+ * Whether `suite` reads a path, by its declared inputs and the workflow files that run it.
+ * It reads what the suites it needs do, since their uploads are its inputs.
+ */
 export function reader(
 	config: Config,
 	workflow: Workflow,
@@ -54,11 +58,14 @@ export function reader(
 	matches: (pattern: string, path: string) => boolean,
 	read = readWorkflow,
 ) {
-	const { groups = [], paths = [], exclude = [] } = config.suites[suite];
-	const declared = [...groups.flatMap((name) => config.groups[name]), ...paths];
-	const inputs = [NIGHTLY, ...definitions(workflow.jobs[suite], read), ...(declared.length ? declared : ["**"])];
-	return (path: string) =>
-		inputs.some((pattern) => matches(pattern, path)) && !exclude.some((pattern) => matches(pattern, path));
+	const readers = withNeeds(workflow, [suite]).map((id) => {
+		const { groups = [], paths = [], exclude = [] } = config.suites[id];
+		const declared = [...groups.flatMap((name) => config.groups[name]), ...paths];
+		const inputs = [NIGHTLY, ...definitions(workflow.jobs[id], read), ...(declared.length ? declared : ["**"])];
+		return (path: string) =>
+			inputs.some((pattern) => matches(pattern, path)) && !exclude.some((pattern) => matches(pattern, path));
+	});
+	return (path: string) => readers.some((reads) => reads(path));
 }
 
 /** The suites to run: those due, and every suite whose uploads one of them reads. */
@@ -292,5 +299,12 @@ if (import.meta.main) {
 			WEEKLY: String(process.argv[3] === "--weekly"),
 		});
 		await select(true);
-	} else throw new Error("usage: just gh batch select|verdict|preview [--weekly]");
+	} else if (command === "release") {
+		const { suites } = readConfig();
+		console.log(
+			Object.keys(suites)
+				.filter((suite) => suites[suite].release)
+				.join(" "),
+		);
+	} else throw new Error("usage: just gh batch select|verdict|preview [--weekly]|release");
 }

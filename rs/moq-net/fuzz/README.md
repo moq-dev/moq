@@ -21,7 +21,7 @@ and `varint` targets split that byte between the two protocols, so their
 draft-23 selector is 47. Other selectors in those targets keep their original
 draft mapping so saved inputs replay the same draft.
 
-The Weekly workflow runs every codec target for five minutes and each session target for
+Nightly's weekly `fuzz` suite runs every codec target for five minutes and each session target for
 fifteen, with a 10 second per-input timeout. Each resumes from the previous run's minimized
 corpus and uploads failure inputs as workflow artifacts.
 

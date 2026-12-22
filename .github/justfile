@@ -83,7 +83,7 @@ release *args:
 alert *args:
     sh/gh/alert.sh "$@"
 
-# Nightly's batch step (sh/gh/batch.ts). `preview [--weekly]` prints what the next scheduled run would select.
+# Nightly's batch step (sh/gh/batch.ts). `preview [--weekly]` prints what the next scheduled run would select, and `release` the suites a release candidate must pass.
 [positional-arguments]
 batch *args:
     bun sh/gh/batch.ts "$@"

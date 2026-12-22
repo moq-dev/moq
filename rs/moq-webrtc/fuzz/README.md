@@ -10,7 +10,7 @@ just rs fuzz sdp
 ```
 
 The targets are `sdp`, `stun`, and `rtp`. Extra arguments pass through to libFuzzer, so
-`just rs fuzz sdp -- -max_total_time=300` bounds a run. The Weekly workflow runs `sdp` and
+`just rs fuzz sdp -- -max_total_time=300` bounds a run. Nightly's weekly `fuzz` suite runs `sdp` and
 `stun` for five minutes and `rtp` for fifteen, resumes from the previous run's minimized
 corpus, and uploads failure inputs as workflow artifacts.
 

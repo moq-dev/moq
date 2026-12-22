@@ -25,6 +25,7 @@ import json, pathlib, sys
 args = sys.argv[1:]
 if args[0] == 'api':
     assert 'name=nightly-size-history' in args[1] and 'head_branch == "main"' in args[3], args
+    assert "head_repository_id == .workflow_run.repository_id" in args[3], args
     # This run's own upload, one without a history, then the baseline.
     print(3, 2, 1, sep=chr(10))
 elif args[:2] == ['run', 'download']:

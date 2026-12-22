@@ -10,7 +10,7 @@ just rs fuzz srt
 ```
 
 Extra arguments pass through to libFuzzer, so `just rs fuzz srt -- -max_total_time=300`
-bounds a run. The Weekly workflow runs it for fifteen minutes, resumes from the previous
+bounds a run. Nightly's weekly `fuzz` suite runs it for fifteen minutes, resumes from the previous
 run's minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together

@@ -9,7 +9,7 @@ just rs fuzz token
 ```
 
 The targets are `token` and `jwk`. Extra arguments pass through to libFuzzer, so
-`just rs fuzz token -- -max_total_time=300` bounds a run. The Weekly workflow runs each
+`just rs fuzz token -- -max_total_time=300` bounds a run. Nightly's weekly `fuzz` suite runs each
 for five minutes, resumes from the previous run's minimized corpus, and uploads failure
 inputs as workflow artifacts.
 

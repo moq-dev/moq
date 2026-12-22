@@ -8,7 +8,7 @@
 # Inputs are the `groups` and `paths` it reads, less `exclude`, as repository path
 # patterns (`*` within a segment, `**` across them, and a directory covers what is
 # under it). None means every path. nightly.yml, the workflows a suite calls and the
-# actions they use always count. An input left out hides a break until the next one,
+# actions they use always count, as do the inputs of the suites it needs. An input left out hides a break until the next one,
 # so err broad.
 
 [groups]
@@ -181,7 +181,7 @@ paths = ["py/", "sh/py/", "pyproject.toml", "uv.lock"]
 tier = ["batch"]
 release = true
 groups = ["tools", "bindings"]
-paths = ["swift/", "sh/swift/"]
+paths = ["swift/", "sh/swift/", "rs/moq-ffi/"]
 
 [suites.release-shared-ffi]
 tier = ["batch"]
@@ -239,14 +239,14 @@ paths = ["infra/moq-sh/", "infra/justfile", "justfile"]
 
 [suites.sizes]
 tier = ["batch"]
-# Its release dry runs' inputs, and the browser bundles'.
-groups = ["tools", "rust", "js", "bindings"]
-paths = ["sh/size/", "c/", "cpp/moq/", "go/", "kt/", "py/", "swift/"]
+# The browser bundles. The release dry runs it needs add their own inputs.
+groups = ["tools", "js"]
+paths = ["sh/size/"]
 
 [suites.interop]
 tier = ["batch"]
 groups = ["tools", "rust", "js", "bindings"]
-paths = ["demo/", "c/", "cpp/moq/", "go/", "sh/go/", "kt/", "py/", "swift/"]
+paths = ["demo/", "c/", "cpp/moq/", "go/", "sh/go/", "kt/", "sh/kt/", "py/", "swift/"]
 
 [suites.quic-interop]
 tier = ["batch"]
@@ -265,7 +265,7 @@ paths = ["kt/", "sh/kt/"]
 
 [suites.runner-vm]
 tier = ["batch"]
-paths = ["nix/runner/", "flake.nix", "flake.lock", ".github/justfile"]
+paths = ["nix/runner/", "nix/modules/github-runner-vm.nix", "flake.nix", "flake.lock", ".github/justfile"]
 
 [suites.kani]
 tier = ["batch"]

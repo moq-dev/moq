@@ -233,7 +233,7 @@ jobs:
           # This run may have measured them itself. Otherwise the newest are first.
           [[ ! -d benchmark-inputs/bench-size ]] || exit 0
           run=$(gh api "repos/{owner}/{repo}/actions/artifacts?name=bench-size&per_page=100" \
-            --jq 'first(.artifacts[] | select(.workflow_run.head_branch == "main" and (.expired | not)) | .workflow_run.id)')
+            --jq 'first(.artifacts[] | select(.workflow_run.head_branch == "main" and .workflow_run.head_repository_id == .workflow_run.repository_id and (.expired | not)) | .workflow_run.id)')
           if [[ -n "$run" ]]; then
             gh run download "$run" --name bench-size --dir benchmark-inputs/bench-size
           fi

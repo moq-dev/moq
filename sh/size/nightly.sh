@@ -8,7 +8,7 @@ history=()
 # A failed collector may leave no history in the newest run, so search the retained
 # ones, newest first, rather than silently discarding the older baseline.
 runs=$(gh api "repos/{owner}/{repo}/actions/artifacts?name=nightly-size-history&per_page=100" \
-    --jq '.artifacts[] | select(.workflow_run.head_branch == "main" and (.expired | not)) | .workflow_run.id')
+    --jq '.artifacts[] | select(.workflow_run.head_branch == "main" and .workflow_run.head_repository_id == .workflow_run.repository_id and (.expired | not)) | .workflow_run.id')
 while IFS= read -r prior; do
     [[ -n "$prior" && "$prior" != "$run" ]] || continue
     previous="$out/previous/$prior"

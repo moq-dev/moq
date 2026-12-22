@@ -17,7 +17,7 @@ The targets are `fmp4`, `mp4`, `mkv`, `ts`, `flv`, `cmaf`, `annexb`, `catalog`,
 `mp4_repair`, `loc`, and `mux_export`. Extra arguments pass through to libFuzzer, so
 `just rs fuzz fmp4 -- -max_total_time=300` bounds a run.
 
-The Weekly workflow runs every target for five minutes, resumes from the previous run's
+Nightly's weekly `fuzz` suite runs every target for five minutes, resumes from the previous run's
 minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together

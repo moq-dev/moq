@@ -97,6 +97,16 @@ test("a suite's workflows and their actions are its inputs", () => {
 	expect(reads(".github/workflows/ts.yml")).toBe(false);
 });
 
+test("a suite reads what it builds from, and what the suites it needs read", () => {
+	const reads = (suite: string, path: string) => reader(config, nightly, suite, matches)(path);
+	expect(reads("sizes", "sh/py/package.sh")).toBe(true);
+	expect(reads("sizes", ".github/workflows/release-py-ffi.yml")).toBe(true);
+	expect(reads("sizes", "quest/README.md")).toBe(false);
+	expect(reads("runner-vm", "nix/modules/github-runner-vm.nix")).toBe(true);
+	expect(reads("interop", "sh/kt/generate.sh")).toBe(true);
+	expect(reads("release-swift-lib", "rs/moq-ffi/Cargo.toml")).toBe(true);
+});
+
 /** A main branch whose commits each change `paths`, and the Nightly runs over it. */
 class Main {
 	commits: { sha: string; paths: string[] }[] = [];

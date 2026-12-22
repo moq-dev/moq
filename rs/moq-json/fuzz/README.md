@@ -9,7 +9,7 @@ just rs fuzz json
 ```
 
 Extra arguments pass through to libFuzzer, so `just rs fuzz json -- -max_total_time=300`
-bounds a run. The Weekly workflow runs it for five minutes, resumes from the previous run's
+bounds a run. Nightly's weekly `fuzz` suite runs it for five minutes, resumes from the previous run's
 minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together

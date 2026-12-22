@@ -15,7 +15,7 @@ just rs fuzz rtsp_describe
 ```
 
 Extra arguments pass through to libFuzzer, so `just rs fuzz rtsp -- -max_total_time=300`
-bounds a run. The Weekly workflow runs each for fifteen minutes, resumes from the previous
+bounds a run. Nightly's weekly `fuzz` suite runs each for fifteen minutes, resumes from the previous
 run's minimized corpus, and uploads failure inputs as workflow artifacts.
 
 ## How it fits together
