@@ -271,8 +271,7 @@ interface SubscribeEntry {
 	joinTicks: Map<bigint, number>;
 	// Bumped on each SUBSCRIBE_START, so a refresh held for a join's answer goes out once it lands.
 	startsChanged: Signal<number>;
-	// The narrowest max in milliseconds asked for each Range ID through its answer, or ever
-	// for a placed range. That max may have bounded the relay's own copy, so its answer
+	// The narrowest max in milliseconds asked for each live join's Range ID through its answer. That max may have bounded the relay's own copy, so its answer
 	// places only readers within it.
 	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
@@ -3492,13 +3491,11 @@ export class Subscriber {
 				// Before a retune moves it: the publisher may answer under the max asked until then.
 				for (const [id, range] of entry.live.entries()) {
 					const live = range.start?.live;
-					const joined = range.start?.joined;
-					// Every max a placed join was ever asked under, answered or not: a retune keeps its
-					// answer, which proves history only if none was finite.
-					const recorded = live !== undefined ? !entry.joinTicks.has(id) : joined !== undefined;
-					if (!recorded) continue;
-					const max = (live ?? joined)?.max ?? null;
-					entry.joinBudgets.set(id, Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(max)));
+					if (live === undefined || entry.joinTicks.has(id)) continue;
+					entry.joinBudgets.set(
+						id,
+						Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(live.max)),
+					);
 				}
 				const edited = entry.live.edit(
 					[...fitted.ranges, ...probed, ...fillRanges],
@@ -3594,8 +3591,8 @@ export class Subscriber {
 	}
 
 	#reportStarts(entry: SubscribeEntry): void {
-		// Where the publisher started each live range asked from a group's start, a placed join's
-		// with no max age, or from the oldest group as time 0, which a reader's time start there resolves to when the copy can't place it
+		// Where the publisher started each live range asked from a time, or from the oldest group as
+		// time 0, which a reader's time start there resolves to when the copy can't place it
 		// among its groups; and one asked as a live join, whose answer alone places that join for the
 		// copy's readers within the max it was asked under. Mirrors the Rust `SubStream::report_starts`.
 		const times: [bigint, bigint | undefined][] = [];
@@ -3615,18 +3612,10 @@ export class Subscriber {
 				}
 				continue;
 			}
-			// A max age, now or under a retune since, may start a placed join past groups the publisher
-			// still holds, as stale for it alone, so its answer proves nothing of history. Its readers
-			// are placed already.
-			const joined = range.start?.joined;
-			if (
-				joined !== undefined &&
-				Math.min(entry.joinBudgets.get(id) ?? NO_MAX_DELAY, wireBudget(joined.max)) < NO_MAX_DELAY
-			)
-				continue;
-			// An exact-group Position start is not a time-containment query.
-			if (range.start?.absolute !== undefined) continue;
-			const asked = range.start?.time ?? joined?.absolute ?? 0n;
+			// A position, or a join placed at one, starts delivery no lower than itself, so its answer
+			// says nothing of the group before it, which may still contain that time.
+			if (range.start?.absolute !== undefined || range.start?.joined !== undefined) continue;
+			const asked = range.start?.time ?? 0n;
 			// One with no group to deliver says nothing of its time unless it reaches it.
 			if (at !== undefined || reaches(range.end, asked)) times.push([asked, at]);
 		}

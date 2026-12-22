@@ -4008,8 +4008,8 @@ struct SubStream {
 	/// The tick the copy recorded each live join range's answer at, by Range ID (see
 	/// [`track::Producer::answer_join`]): one with none is still unanswered.
 	join_ticks: std::collections::BTreeMap<u64, u64>,
-	/// The narrowest max age each live join range was asked under up to its answer, or each
-	/// placed one ever, by Range ID, beside the one it asks now: a relay answering it starts no lower
+	/// The narrowest max age each live join range was asked under up to its answer, by Range ID,
+	/// beside the one it asks now: a relay answering it starts no lower
 	/// than the groups its own copy's max age bound expired, a bound that max may have set, so the
 	/// answer places only readers within it.
 	join_budgets: std::collections::BTreeMap<u64, Duration>,
@@ -4079,7 +4079,7 @@ impl SubStream {
 		Some((start, self.started.is_none()))
 	}
 
-	/// Tell the copy where the publisher started each live range: one asked from a group, or
+	/// Tell the copy where the publisher started each live range: one asked from a time, or
 	/// from the oldest group as time 0, which a reader's time start there resolves to when the
 	/// copy can't place it among its groups; and one asked as a live join, whose answer alone
 	/// places that join for the copy's readers, whatever max age each asks.
@@ -4095,16 +4095,6 @@ impl SubStream {
 			};
 			let asked = match range.start {
 				Some(lite::Anchor::Time(time)) => time,
-				// A max age, now or under a retune since, may start it past groups the publisher
-				// still holds, as stale for this join alone, so its answer proves nothing of history.
-				// Its readers are placed already.
-				Some(lite::Anchor::Joined { at, max }) => {
-					let asked = self.join_budgets.get(&id).copied().unwrap_or(Duration::MAX);
-					if asked.min(crate::track::budget(max)) < Duration::MAX {
-						continue;
-					}
-					at.group
-				}
 				None => 0,
 				Some(lite::Anchor::Live { min, max }) => {
 					// Recorded once, as it arrives: a reader that began waiting since takes only a
@@ -4118,8 +4108,9 @@ impl SubStream {
 					}
 					continue;
 				}
-				// Position (Absolute) matches the exact group only, never proving time containment.
-				Some(lite::Anchor::Absolute(_)) => continue,
+				// A position, or a join placed at one, starts delivery no lower than itself, so its
+				// answer says nothing of the group before it, which may still contain that time.
+				Some(lite::Anchor::Absolute(_) | lite::Anchor::Joined { .. }) => continue,
 			};
 			// Whether a range with no group to deliver says its publisher held none at or before
 			// its reach: only one whose end takes in the group containing its time, which a
@@ -4416,9 +4407,6 @@ impl SubStream {
 		for (id, range) in self.live.iter() {
 			let unanswered = match range.start {
 				Some(lite::Anchor::Live { max, .. }) if !self.join_ticks.contains_key(&id) => Some(max),
-				// Every max a placed join was ever asked under, answered or not: a retune keeps its
-				// answer, which proves history only if none was finite.
-				Some(lite::Anchor::Joined { max, .. }) => Some(max),
 				_ => None,
 			};
 			if let Some(max) = unanswered {

@@ -152,6 +152,7 @@ fn a_fixed_bug_stays_fixed() {
 		"join_folded_into_an_answered_one",
 		"join_on_ended_empty_copy",
 		"join_reach_across_front",
+		"joined_answer_places_no_time",
 		"landed_ahead_of_answer",
 		"lapsed_copy_read_from_a_time",
 		"lapsed_copy_served",
