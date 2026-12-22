@@ -3819,6 +3819,10 @@ pub unsafe extern "C" fn moq_publish_track_group(
 
 /// Write a single-frame group to a raw track with a timestamp.
 ///
+/// # Deprecated
+/// Use [`moq_publish_track_group`] and [`moq_publish_group_finish_at`] to declare the group end.
+#[deprecated(note = "use moq_publish_track_group and moq_publish_group_finish_at")]
+///
 /// Convenience for the common one-frame-per-group pattern. Equivalent to
 /// appending a group, writing one frame, and finishing it. The timestamp is
 /// converted to the track's timescale and starts the group. A scale-less track has
@@ -4371,6 +4375,10 @@ pub unsafe extern "C" fn moq_publish_group_start(group: u32, dst: *mut u64) -> i
 }
 
 /// Finish a raw group. No more frames can be written.
+///
+/// # Deprecated
+/// Use [`moq_publish_group_finish_at`] to declare the group's exclusive end.
+#[deprecated(note = "use moq_publish_group_finish_at")]
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]

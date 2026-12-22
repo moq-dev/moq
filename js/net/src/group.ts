@@ -1049,6 +1049,7 @@ export class Producer {
 	 * Ends the group without saying where it ends, returning it as {@link Finished}: every frame
 	 * written reaches its readers, but they can't tell the group is whole. Idempotent, as the
 	 * Rust `group::Producer::finish`.
+	 * @deprecated Use {@link finishAt} with the next group's start or the final group's end.
 	 */
 	finish(): Finished {
 		this.#end(null);

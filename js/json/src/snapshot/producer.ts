@@ -159,7 +159,7 @@ export class Producer<T> {
 				this.#group = group;
 			} else {
 				// Deltas disabled: one frame per group, identical to a plain JSON track.
-				group.finish();
+				group.finishAt(group.start);
 				this.#group = undefined;
 			}
 			return;

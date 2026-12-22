@@ -1058,7 +1058,14 @@ async fn hole_below<S: ObjectStore>(
 fn finish(group: group::Producer, end: Option<u64>) -> moq_net::Result<group::Finished> {
 	match end {
 		Some(end) => group.finish_at(end),
-		None => group.finish(),
+		None =>
+		{
+			#[expect(
+				deprecated,
+				reason = "partial archive groups must not fabricate a GROUP_END in 0.22.x"
+			)]
+			group.finish()
+		}
 	}
 }
 

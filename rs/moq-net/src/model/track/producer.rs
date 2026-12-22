@@ -710,6 +710,7 @@ impl Producer {
 	/// The timestamp is converted into the track's timescale. On a scale-less track it is
 	/// [`Timestamp::unscaled`] at the group's key. The group finishes after its frame,
 	/// since nothing says where it ends (see [`group::Producer::finish`]).
+	#[deprecated(note = "use append_group(frame).finish_at(end), passing the next group's start for live timed tracks")]
 	pub fn write_frame(&mut self, frame: frame::Frame) -> Result<()> {
 		self.append_group(frame)?.finish()?;
 		Ok(())

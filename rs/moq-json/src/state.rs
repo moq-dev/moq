@@ -241,6 +241,7 @@ impl Rolling {
 	/// previous group closes, leaving no group behind.
 	pub(crate) fn write_keyframe(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
 		let group = self.track.append_group(Frame::new(timestamp, payload))?;
+		let start = group.start;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -249,7 +250,10 @@ impl Rolling {
 		if let Some(previous) = self.group.take()
 			&& let Err(err) = match timestamp.scale() {
 				Some(_) => previous.finish_at(group.start),
-				None => previous.finish(),
+				None => {
+					#[expect(deprecated, reason = "untimed groups have no declared presentation end in 0.22.x")]
+					previous.finish()
+				},
 			} {
 			group.abort();
 			return Err(err.into());
@@ -257,7 +261,14 @@ impl Rolling {
 
 		match self.keep_open {
 			true => self.group = Some(group),
-			false => drop(group.finish()?),
+			false => match timestamp.scale() {
+				Some(_) => drop(group.finish_at(start)?),
+				None =>
+				{
+					#[expect(deprecated, reason = "untimed groups have no declared presentation end in 0.22.x")]
+					drop(group.finish()?)
+				}
+			},
 		}
 
 		Ok(())

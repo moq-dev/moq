@@ -74,7 +74,7 @@ fn create_track(
 		.context("the track already exists")?;
 	// This catalog never changes, so its one group starts at zero, where the media's timeline does.
 	let group = catalog_track.append_group(Frame::new(moq_net::Timestamp::ZERO, catalog.to_json()?))?;
-	group.finish()?;
+	group.finish_at(0)?;
 	// It never changes either, so finish the track: readers know they have the whole catalog.
 	let catalog_track = catalog_track.finish()?;
 

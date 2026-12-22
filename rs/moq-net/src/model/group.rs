@@ -3424,6 +3424,9 @@ impl Producer {
 	/// What a producer that doesn't know its group's end calls, and how a relay ends a
 	/// group that expired or arrived partial. Fails with the abort error if the group was
 	/// already aborted.
+	#[deprecated(
+		note = "use finish_at(end), passing the next group's start for live timed tracks or the final start for the last group"
+	)]
 	pub fn finish(self) -> Result<Finished> {
 		self.end(None)
 	}

@@ -82,7 +82,7 @@ export function thumbnail(
 							payload,
 							timestamp,
 						})
-						.finish();
+						.finishAt(BigInt(timestamp.value));
 				} catch (error) {
 					if (!request.abort.aborted) {
 						unlist();

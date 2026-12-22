@@ -1323,6 +1323,7 @@ where
 				self.ended = Some(end);
 			}
 			None => {
+				#[expect(deprecated, reason = "unknown-bound groups must not fabricate a GROUP_END in 0.22.x")]
 				group.finish()?;
 			}
 		}

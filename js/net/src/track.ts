@@ -5084,6 +5084,7 @@ export class Producer {
 	 * key. A timestamp at or before a group this track holds, or that doesn't match the track,
 	 * throws {@link TimestampMismatch} before any group exists. The group closes after its
 	 * frame, since nothing says where it ends. Mirrors the Rust `write_frame`.
+	 * @deprecated Use {@link appendGroup} and finish the group with {@link Group.Producer.finishAt}.
 	 */
 	writeFrame(frame: Frame) {
 		this.appendGroup(frame).finish();

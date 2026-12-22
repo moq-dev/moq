@@ -67,15 +67,16 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 
 	// Each frame is dependent on the previous frame, so older frames are prioritized.
 	group.write_frame(Frame::new(hello, bytes::Bytes::from_static(b"World")))?;
-	group.finish()?;
-
 	tracing::info!("wrote hello + world");
 
 	// Sleep before sending our next message.
 	kio::clock::sleep(tokio::time::Duration::from_secs(10)).await;
 
 	// There's also a helper method to create a group with a single frame.
-	track.write_frame(Frame::new(now()?, bytes::Bytes::from_static(b"foobarbaz")))?;
+	let next = now()?;
+	let next_group = track.append_group(Frame::new(next, bytes::Bytes::from_static(b"foobarbaz")))?;
+	group.finish_at(next.value())?;
+	next_group.finish_at(next.value())?;
 	tracing::info!("wrote foobarbaz");
 
 	// No more messages: finish the track so readers see its end rather than an abort.

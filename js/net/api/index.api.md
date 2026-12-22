@@ -518,6 +518,7 @@ export namespace Group {
 		get closed(): GetPromise<Error | null>;
 		consume(): Group.Consumer;
 		createFrame(info: Frame.Info): Frame.Producer;
+		/** @deprecated Use finishAt with the next group's start or the final group's end. */
 		finish(): Group.Finished;
 		finishAt(end: bigint): Group.Finished;
 		skip(): void;
@@ -923,6 +924,7 @@ export namespace Track {
 		subscribe(options?: Track.Subscription): Track.Subscriber;
 		get subscription(): Getter<Track.Subscription | undefined>;
 		get timescale(): Time.Timescale | null | undefined;
+		/** @deprecated Use appendGroup and finish the group with Group.Producer.finishAt. */
 		writeFrame(frame: Group.Frame): void;
 	}
 	export interface Range {

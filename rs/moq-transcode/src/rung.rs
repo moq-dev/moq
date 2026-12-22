@@ -227,7 +227,13 @@ impl Writing {
 	}
 
 	fn finish(mut self) -> moq_net::Result<()> {
-		self.0.take().map_or(Ok(()), |group| group.finish().map(drop))
+		self.0.take().map_or(Ok(()), |group| {
+			#[expect(
+				deprecated,
+				reason = "unknown-bound transcode groups must not fabricate a GROUP_END in 0.22.x"
+			)]
+			group.finish().map(drop)
+		})
 	}
 
 	fn finish_at(mut self, end: u64) -> moq_net::Result<()> {

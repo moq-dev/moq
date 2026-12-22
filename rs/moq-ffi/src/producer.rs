@@ -1162,6 +1162,7 @@ impl MoqTrackProducer {
 	/// A timestamp at another scale than the track's is converted to it, rounding down. The frame must
 	/// match its track's timedness, otherwise it is refused with
 	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
+	#[deprecated(note = "use append_group(frame) and finish_at(end) for explicit group boundaries")]
 	pub fn write_frame(&self, frame: MoqFrame) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
@@ -1345,6 +1346,7 @@ impl MoqGroupProducer {
 	/// Mark the group as complete. No more frames can be written.
 	///
 	/// The handle remains so a later [`abort`](Self::abort) can still run.
+	#[deprecated(note = "use finish_at(end) to declare the group's exclusive end")]
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let mut guard = self.inner.lock();
