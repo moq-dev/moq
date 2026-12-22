@@ -2242,6 +2242,15 @@ fn projection_and_stereo_mode_the_catalog_cannot_describe_are_refused() {
 		("yawed", equirectangular([0; 4], [90.0, 0.0, 0.0])),
 		("pitched", equirectangular([0; 4], [0.0, -10.0, 0.0])),
 		("rolled", equirectangular([0; 4], [0.0, 0.0, f64::NAN])),
+		("a quarter turn of a sphere", equirectangular([0; 4], [0.0, 0.0, 90.0])),
+		(
+			"yawed and flat",
+			Projection(Master::Full(vec![ProjectionPoseYaw(180.0), ProjectionPoseRoll(90.0)])),
+		),
+		(
+			"pitched and flat",
+			Projection(Master::Full(vec![ProjectionPosePitch(1.0)])),
+		),
 		(
 			"short private data",
 			Projection(Master::Full(vec![ProjectionType(1), ProjectionPrivate(short)])),
@@ -2958,4 +2967,45 @@ fn undecodable_language_keeps_the_track() {
 		let catalog = run(&data);
 		assert_eq!(catalog.audio.renditions.values().next().unwrap().lang, None);
 	}
+}
+
+/// The catalog holds one rotation for every video track, so tracks that disagree are refused, in
+/// either order.
+#[test]
+fn video_tracks_must_share_one_rotation() {
+	use MatroskaSpec::*;
+	let track = |number, roll: Option<f64>| {
+		let mut video = vec![PixelWidth(320), PixelHeight(240)];
+		video.extend(roll.map(|roll| Projection(Master::Full(vec![ProjectionPoseRoll(roll)]))));
+		TrackEntry(Master::Full(vec![
+			TrackNumber(number),
+			TrackType(1),
+			CodecID("V_VP9".into()),
+			Video(Master::Full(video)),
+		]))
+	};
+	let import = |rolls: [Option<f64>; 2]| {
+		try_run(
+			&MkvBuilder::new()
+				.header("webm")
+				.segment_start()
+				.info(1_000_000)
+				.tracks(vec![track(1, rolls[0]), track(2, rolls[1])])
+				.segment_end()
+				.build(),
+		)
+	};
+	for rolls in [[None, Some(90.0)], [Some(90.0), None], [Some(90.0), Some(-90.0)]] {
+		assert!(
+			matches!(
+				import(rolls),
+				Err(crate::Error::Mkv(crate::container::mkv::Error::RotationMismatch))
+			),
+			"{rolls:?}"
+		);
+	}
+	// Both name the same half turn.
+	let catalog = import([Some(180.0), Some(-180.0)]).unwrap();
+	assert_eq!(catalog.video.rotation, Some(180.0));
+	assert_eq!(import([None, Some(0.0)]).unwrap().video.rotation, None);
 }

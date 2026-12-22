@@ -10,6 +10,7 @@ use crate::Result;
 use crate::catalog::Estimator;
 use crate::container::isobmff::Captioned;
 use crate::container::producer::{Streamed, finish_group, lost};
+use crate::container::rotation::Shared;
 
 /// Imports fragmented MP4 (fMP4/CMAF) into a MoQ broadcast.
 ///
@@ -774,6 +775,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		// Only `finish()` releases the reservation before a moov, since a fragment needs one.
 		let reserved = self.initial_reservation.clone().ok_or(crate::Error::Finished)?;
+
+		// The rotation goes first, so no catalog lists a track without it.
+		if self.selects(&Kind::Video) {
+			let video = moov.trak.iter().filter(|trak| trak.mdia.hdlr.handler == b"vide".into());
+			Shared::from_traks(video)?.publish(&mut self.catalog)?;
+		}
 
 		for trak in &moov.trak {
 			let track_id = trak.tkhd.track_id;
