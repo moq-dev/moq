@@ -892,8 +892,10 @@ run_profile() {
                 ;;
             lock)
                 jq --binary -r -s '[
-                    .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores, (.[2].idle | length),
-                    ([.[2].workers[].switches] | min),
+                    .[0].recv_fps, .[1].recv_fps, .[0].cpu_cores, .[1].cpu_cores,
+                    # The QUIC workers only: a shared runtime thread may barely run.
+                    ([.[2].idle[] | select(test("-[0-9]+$"))] | length),
+                    ([.[2].workers[] | select(.comm | test("-[0-9]+$")).switches] | min // 0),
                     ([.[2].workers[].mutex_wait_ns] | add / 1000000),
                     ([.[2].workers[].mutex_wait_ns] | add) / ([.[2].workers[].cpu_ns] | add)
                 ] | @tsv' "$control" "$profiled/summary.json" "$profiled/lock/lock.json" |
@@ -901,6 +903,8 @@ run_profile() {
                         printf '%-8s %5s %8s %13.1f %13.1f %10.3f %10.3f %13.1f %9.4f\n' "$workers" "$idle" "$switches" \
                             "$control_fps" "$profiled_fps" "$control_cpu" "$profiled_cpu" "$wait" "$share"
                     done
+                jq --binary -r '.ambiguous | select(length > 0) | "  left out \(length) shared threads barely seen in the window"' \
+                    "$profiled/lock/lock.json"
                 ;;
             cpu)
                 jq --binary -r -s '[

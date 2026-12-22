@@ -425,7 +425,7 @@ with the granted receive buffer and the peak queued bytes. A nonzero
 `sock-drops` is local starvation; loss with zero drops happened elsewhere.
 
 Profile the relay under a workload, in one or more capture modes: `lock`
-(worker std mutex waits by stack), `cpu` (CPU stacks of every relay thread),
+(worker mutex waits by stack), `cpu` (CPU stacks of every relay thread),
 or `heap` (jemalloc retained heap and allocation churn):
 
 ```bash
@@ -460,17 +460,23 @@ During the profiled run's steady window, `perf record` samples every
 worker switch-out (the `context-switches` event with a period of 1) with a
 DWARF-unwound stack, plus each switch-in, so every off-CPU interval has an
 exact duration. glibc's `syscall` wrapper keeps no frame pointer, so
-frame-pointer unwinding alone would drop `Mutex::lock_contended`; without
+frame-pointer unwinding alone would drop the contended lock; without
 frame pointers in the relay, perf's DWARF unwinder stops at the first relay
 frame. Both are needed. An interval counts as a mutex wait only when the worker is blocked in
-the futex under std's `Mutex::lock_contended` (`kio::Lock`). Condvar,
+the futex under parking_lot's `RawMutex::lock_slow` (`kio::Lock`) or std's
+`Mutex::lock_contended`. Condvar,
 allocator and parking waits are counted separately, and spinning is excluded.
 CPU runs from each switch-in to the sampled switch-out, where the next wait
 begins, clipped to the same recorded window as waits.
 `/proc` schedstat only identifies workers that slept throughout: a silent worker
 whose counter advanced is ambiguous and refused. A worker with switch records
-but no sampled switch-out is refused too. `lock.json` version 3 uses this
+but no sampled switch-out is refused too. `lock.json` version 4 uses this
 recorded CPU denominator; wait/CPU can exceed one.
+The relay's shared Tokio runtime (`tokio-rt-worker`, which its blocking pool shares, and
+`moq-tokio`) and main thread (`moq-relay`) are captured beside the QUIC workers. The table's wait
+covers them all. The runtime's threads come and go, so one that exits or is barely seen in the
+window is listed under `ambiguous` instead of refused, and the table says how many it left out.
+Switch records that stop alternating refuse the capture on any thread.
 `lock/mutex.folded` holds the blocking stacks, weighted by microseconds
 waited, in flamegraph folded format.
 
