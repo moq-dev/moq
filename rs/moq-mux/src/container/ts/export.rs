@@ -4989,7 +4989,9 @@ where
 		self.program.delay / 2
 	}
 
-	/// Rejoin an empty clock grid after its input or reader stopped advancing it.
+	/// Rejoin an empty clock grid after its input or reader stopped advancing it. A padded
+	/// output within [`Self::budget`] sends the overdue slots late instead, as it does with
+	/// media queued: a skip steps the PCR away from its byte position, flagged or not.
 	fn skip_clock_hole(&mut self) {
 		if !self.program.schedule.is_empty() || self.packing() || self.program.schedule.ended() || self.held.is_some() {
 			return;
@@ -5000,8 +5002,11 @@ where
 		// Use the longest wall-clock slot so the new start is already due even
 		// if the source's clock runs slow.
 		let span = PCR_INTERVAL.mul_f64(1.0 + jitter::MAX_DRIFT).as_nanos();
-		// The packet schedule can be empty while media still waits in the jitter buffer.
 		let now = kio::clock::now();
+		if self.program.mux_rate.is_some() && now.saturating_duration_since(due) <= self.budget() {
+			return;
+		}
+		// The packet schedule can be empty while media still waits in the jitter buffer.
 		let until = self
 			.jitter
 			.reporting()

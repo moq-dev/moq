@@ -9798,7 +9798,7 @@ fn prefix_on(
 	let recv = crate::transport::boxed::RecvStream::new(session.recv());
 	let _ = subscriber
 		.announce_streams
-		.try_push(route_stream::Reader::new(recv, version));
+		.try_push(Box::new(route_stream::Reader::new(recv, version)));
 	let mut routes = route_stream::RouteStream::new(subscriber.clone(), route_stream::Publish::idle());
 	routes.update(std::iter::once(crate::discovery::Change::Open(Path::empty(), snapshot)));
 	(Announcing::Routes(Box::new((routes, subscriber))), consumer)
@@ -9824,7 +9824,7 @@ async fn a_lite07_peer_keeps_one_announce_stream() {
 	};
 	let subscriber = &running.1;
 	let second = crate::transport::boxed::RecvStream::new(session.recv());
-	let _ = (subscriber.announce_streams).try_push(route_stream::Reader::new(second, VERSION));
+	let _ = (subscriber.announce_streams).try_push(Box::new(route_stream::Reader::new(second, VERSION)));
 	let result = routes.poll(&waiter);
 	assert!(
 		matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
@@ -9940,11 +9940,11 @@ async fn a_widened_grant_flushes_the_claim_it_shows() {
 	});
 	subscriber.peer_setup.set(lite::Setup::default()).unwrap();
 	let recv = crate::transport::boxed::RecvStream::new(session.recv());
-	let _ = (subscriber.announce_streams).try_push(route_stream::Reader::new(recv, VERSION));
+	let _ = (subscriber.announce_streams).try_push(Box::new(route_stream::Reader::new(recv, VERSION)));
 	let mut routes = route_stream::RouteStream::new(
 		subscriber.clone(),
 		route_stream::Publish {
-			origin: publish.consume(),
+			origin: Arc::new(publish.consume()),
 			auth: auth.clone(),
 			withdrawal: Default::default(),
 			start: route_stream::Start::Now,

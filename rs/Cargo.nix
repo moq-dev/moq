@@ -21871,6 +21871,10 @@ rec {
             features = [ "_fuzz" ];
           }
           {
+            name = "log";
+            packageId = "log";
+          }
+          {
             name = "moq-shaper";
             packageId = "moq-shaper";
             features = [ "test" ];

@@ -4862,6 +4862,7 @@ dependencies = [
  "kuic",
  "kuic-sock",
  "libc",
+ "log",
  "mdns-sd",
  "moq-crypto",
  "moq-net",

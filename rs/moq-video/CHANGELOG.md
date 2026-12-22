@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `frame::cuda::Frame::copy_to_device` copies a decoded NV12 frame into caller-owned CUDA memory at the caller's pitch, on the caller's stream, and returns once the copy has completed. It refuses a `Destination` too short or too narrow for the frame. `device_ordinal` names the frame's device.
 - `encode::Rendition` builds without the `capture` feature, with `config` and `track` deriving a scaled rendition's encoder config and track name from the source's. `encode::Options::retain` keeps encoding an unwatched base rung, as capture does for its recent past, and `encode::Producer::name` reports the open encoder backend.
 - `decode::Consumer::delay()` reports the target estimated from encoded arrivals. A latest join reaches back by this target, normally 100 ms at startup. Set `decode::Options::estimate` to false to use the requested minimum alone. A minimum beyond the track's maximum age is refused.
 

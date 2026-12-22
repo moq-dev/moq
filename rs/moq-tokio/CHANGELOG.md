@@ -40,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Client::new` and `Server::new`; build them with `client::Config::init` and `server::Config::init`.
 - `tls::Serve::resolver` and `tls::Error::ConflictingResolver`: set `tls::Listen::resolver` and call `load()` instead, which layers the resolver over any other certificate source rather than refusing them.
 
+### Fixed
+
+- `Log` no longer drops a log line when `RUST_LOG` raises one target above the default level. A `log`-crate dependency asking whether debug was on, as the RTSP client does for each packet, could cost the thread its next line.
+
 ## [0.22.3](https://github.com/moq-dev/moq/compare/moq-tokio-v0.22.2...moq-tokio-v0.22.3) - 2026-12-13
 
 ### Other

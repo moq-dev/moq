@@ -50,6 +50,7 @@ mod feed;
 mod pipeline;
 mod rung;
 mod thumbnail;
+mod warm;
 use thumbnail::Thumbnail;
 #[cfg(test)]
 mod testing;
@@ -127,6 +128,9 @@ impl Transcoder {
 	) -> Result<Self, Error> {
 		if config.linger > std::time::Duration::ZERO && config.sessions.is_set() {
 			return Err(Error::LingerWithSessions);
+		}
+		if config.encoder.warm && config.sessions.is_set() {
+			return Err(Error::WarmWithSessions);
 		}
 		config.encoder.qp.validate()?;
 		for (index, target) in config.audio.iter().enumerate() {
@@ -387,6 +391,7 @@ mod tests {
 	mod passthrough;
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
 	mod vaapi_gpu;
+	mod warm;
 
 	use moq_net::frame::Frame;
 
@@ -449,6 +454,19 @@ mod tests {
 			Ok(_) => panic!("accepted linger with sessions"),
 		};
 		assert!(matches!(err, Error::LingerWithSessions));
+	}
+
+	#[test]
+	fn warm_encoders_and_sessions_are_refused_together() {
+		let source = moq_net::broadcast::Info::new().produce();
+		let output = moq_net::broadcast::Info::new().produce();
+		let mut config = Config {
+			sessions: Sessions::new(std::num::NonZeroUsize::MIN),
+			..Default::default()
+		};
+		config.encoder.warm = true;
+		let refused = Transcoder::new(source.consume(), output, config).err();
+		assert!(matches!(refused, Some(Error::WarmWithSessions)));
 	}
 
 	/// A live source broadcast, whose producers keep its tracks open.

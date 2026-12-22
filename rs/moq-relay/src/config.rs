@@ -258,12 +258,11 @@ impl Config {
 	/// a completion prints the answer and exits 0, as clap's `parse` does.
 	/// [`Self::parse_and_merge`] returns it instead.
 	pub fn load() -> anyhow::Result<Self> {
-		let config = match Self::parse_and_merge(std::env::args_os())? {
-			Parsed::Run(config) => *config,
-			Parsed::Answer(answer) => {
-				print!("{answer}");
-				std::process::exit(0);
-			}
+		// Exits on a wrong command line too: its message is already rendered with an
+		// `error:` prefix, which returning it from `main` would repeat.
+		let config = match Self::parse_or_answer(std::env::args_os())? {
+			Ok(config) => config,
+			Err(answer) => answer.exit(),
 		};
 		config.log.init()?;
 		if tracing::enabled!(tracing::Level::TRACE) {
@@ -295,12 +294,25 @@ impl Config {
 		I: IntoIterator<Item = T>,
 		T: Into<std::ffi::OsString> + Clone,
 	{
+		match Self::parse_or_answer(args)? {
+			Ok(config) => Ok(Parsed::Run(Box::new(config))),
+			Err(answer) if answer.is_question() => Ok(Parsed::Answer(answer.message().to_string())),
+			Err(answer) => anyhow::bail!("{}", answer.message()),
+		}
+	}
+
+	/// [`Self::parse_and_merge`], keeping a wrong command line apart from a failed merge.
+	fn parse_or_answer<I, T>(args: I) -> anyhow::Result<Result<Self, moq_tokio::cli::Answer>>
+	where
+		I: IntoIterator<Item = T>,
+		T: Into<std::ffi::OsString> + Clone,
+	{
 		let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
 		// `#[usage(completion)]` installs the `__complete_word__` interception in the
 		// generated `parse()`, which this loader does not use: without this the request
 		// would reach the ordinary grammar and be refused.
 		if let Some(reply) = Cli::completion_request(args.get(1..).unwrap_or_default()) {
-			return Ok(Parsed::Answer(reply.to_string()));
+			return Ok(Err(moq_tokio::cli::Answer::Question(reply.to_string())));
 		}
 		let argv = args
 			.iter()
@@ -309,17 +321,11 @@ impl Config {
 			.collect::<Vec<_>>();
 		let (cli, cli_layer) = match Cli::parse_from_with_settings(&argv) {
 			Ok(parsed) => parsed,
-			Err(err) => {
-				let answer = moq_tokio::cli::answer(spec(), Cli::command(), &argv, err);
-				if answer.is_question() {
-					return Ok(Parsed::Answer(answer.message().to_string()));
-				}
-				anyhow::bail!("{}", answer.message());
-			}
+			Err(err) => return Ok(Err(moq_tokio::cli::answer(spec(), Cli::command(), &argv, err))),
 		};
 		let mut config = cli.config;
 		config.merge(&cli_layer)?;
-		Ok(Parsed::Run(Box::new(config)))
+		Ok(Ok(config))
 	}
 
 	/// [`Self::parse_and_merge`] for a test that expects a configuration.

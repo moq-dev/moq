@@ -22,6 +22,6 @@ A recorder follows announcements under a prefix, discovers each broadcast's trac
 
 `moq import archive` (or `archive::Consumer`) republishes a stored prefix as a live broadcast under a new identity. Relays route it like any other broadcast; they never query object storage directly.
 
-- Each track starts live at its newest stored group (following a still-growing recording until it ends, listing the store only while something reads it) and serves any older group on demand by time or group start with no `max_age` expiry.
+- Each track starts live at its newest stored group (following a still-growing recording until it ends, listing the store only while something reads it; a track that never recorded its own end then ends just past its newest stored group) and serves any older group on demand by time or group start with no `max_age` expiry.
 - Because the archived catalog is an ordinary track, [`moq export hls`](/bin/hls) serves its newest `--window` (16 s by default, at most 256 segments) with no second stored copy.
 - Serving an archive exposes historical tracks on demand; it is not paced real-time playout from the beginning, and does not automatically replace a live path when a live publisher disconnects.

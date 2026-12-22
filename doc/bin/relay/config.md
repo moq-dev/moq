@@ -182,7 +182,7 @@ duration = "30s"                     # Idle retention window for cached groups.
 pins = "1%"                          # Max memory in-process consumers may pin against eviction.
 ```
 
-By default, the relay dynamically sizes its RAM cache to leave 10% of host (or cgroup) memory free, evicting the stalest groups under pressure while preserving each live track's newest group (bounded per publisher by `limits.client.live_edges`). `capacity` is a target, not a hard limit: live groups and groups that consumers pin can exceed it.
+By default, the relay dynamically sizes its RAM cache to leave 10% of host (or cgroup) memory free, evicting the stalest groups under pressure while preserving each live track's newest group (bounded per publisher by `limits.client.live_edges`). `capacity` is a target, not a hard limit: live groups, including frames a viewer has yet to take, and groups that consumers pin can exceed it.
 
 ## \[stats]
 

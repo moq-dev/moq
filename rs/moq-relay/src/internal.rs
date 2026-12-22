@@ -171,12 +171,7 @@ impl Internal {
 	/// Serve `listener`, already bound, in place of binding `internal.listen`.
 	pub(crate) fn with_bound(mut self, listener: Option<net::TcpListener>) -> anyhow::Result<Self> {
 		if let Some(listener) = listener {
-			self.addr = Some(
-				listener
-					.local_addr()
-					.context("failed to resolve internal bind address")?,
-			);
-			self.listener = Some(listener);
+			self.listening(listener)?;
 		}
 		Ok(self)
 	}
@@ -187,13 +182,24 @@ impl Internal {
 			&& self.listener.is_none()
 		{
 			let listener = moq_tokio::bind::tcp(listen).context("failed to bind internal listener")?;
-			let addr = listener
-				.local_addr()
-				.context("failed to resolve internal bind address")?;
-			self.addr = Some(addr);
-			self.listener = Some(listener);
+			self.listening(listener)?;
 		}
 		Ok(self)
+	}
+
+	/// Keep the bound `listener`, logging its address and warning when other hosts may reach it.
+	fn listening(&mut self, listener: net::TcpListener) -> anyhow::Result<()> {
+		let addr = listener
+			.local_addr()
+			.context("failed to resolve internal bind address")?;
+		tracing::info!(%addr, kind = "internal", "listening");
+		// Canonical, so an IPv4-mapped loopback counts as loopback.
+		if !addr.ip().to_canonical().is_loopback() {
+			tracing::warn!(%addr, "internal listener is unauthenticated and not on loopback; expose it only to a trusted network");
+		}
+		self.addr = Some(addr);
+		self.listener = Some(listener);
+		Ok(())
 	}
 
 	/// The bound address after [`bind`](Self::bind) or [`crate::Relay::load`], if configured.

@@ -1,5 +1,10 @@
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+#[path = "origin/limited.rs"]
+mod limited;
 #[path = "origin/resolver.rs"]
 mod resolver;
+#[cfg(feature = "async")]
+pub(crate) use limited::{Affected, Hold, Limited};
 use resolver::{Answer, Fallback};
 pub use resolver::{Missing, Resolver};
 
@@ -8187,6 +8192,11 @@ struct RouteTable {
 	/// back past a live identity a cursor cannot see to one it can, so every cursor beneath
 	/// ranks again, even one that cannot see the route that changed.
 	reconciled: bool,
+	/// How many routes it holds.
+	len: usize,
+	/// What changed among the routes of identities limited to exact paths, for the sessions
+	/// judging their claims ([`Consumer::serves`]).
+	limited: limited::Changes,
 }
 
 /// An identity proven silent at a path while another, proven live there, advanced; see
@@ -9796,6 +9806,13 @@ impl RouteTable {
 				entry.specificity(),
 			)
 		});
+		self.len += 1;
+		if !entry.exact.is_whole() {
+			self.limited.add(&entry.identity);
+		}
+		if entry.live() {
+			self.limited.record(&entry.identity, &entry.prefix, self.len);
+		}
 		let mut roots = Vec::new();
 		let entries = (self.root.reach(entry.prefix.parts(), Below::NONE)).collect_roots(&mut roots);
 		if !roots.is_empty() {
@@ -9860,7 +9877,40 @@ impl RouteTable {
 		Some(result)
 	}
 
+	/// [`Self::edit_ranked`], recording what moves what an identity limited to exact paths serves:
+	/// the route going live or not, taking another identity, or an Above that starts or stops
+	/// limiting it to its own path.
 	fn edit_entry<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
+		if self.limited.is_empty() {
+			return self.edit_ranked(prefix, id, f);
+		}
+		let judged = |table: &Self| {
+			let entry = table.entry(prefix, id)?;
+			let limited = !entry.exact.is_whole();
+			Some((
+				entry.identity.clone(),
+				limited,
+				entry.live().then(|| entry.serves_only_its_prefix()),
+			))
+		};
+		let before = judged(self)?;
+		let result = self.edit_ranked(prefix, id, f)?;
+		let after = judged(self)?;
+		if before != after {
+			// Recorded while still counted, so the identity's last limited route is too.
+			self.limited.record(&before.0, prefix, self.len);
+			if before.1 && before.0 != after.0 {
+				self.limited.remove(&before.0);
+				self.limited.add(&after.0);
+			}
+			if before.0 != after.0 {
+				self.limited.record(&after.0, prefix, self.len);
+			}
+		}
+		Some(result)
+	}
+
+	fn edit_ranked<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
 		let mut roots = Vec::new();
 		let entries = self.node_mut(prefix)?.collect_roots(&mut roots);
 		if roots.is_empty() {
@@ -9906,6 +9956,13 @@ impl RouteTable {
 			self.refill(drained);
 		}
 		if let Some(entry) = &entry {
+			self.len -= 1;
+			if entry.live() {
+				self.limited.record(&entry.identity, &entry.prefix, self.len);
+			}
+			if !entry.exact.is_whole() {
+				self.limited.remove(&entry.identity);
+			}
 			self.undemote(&entry.prefix, &entry.identity);
 		}
 		entry
@@ -11935,18 +11992,19 @@ impl Consumer {
 	/// shows: only one through a handle limited to exact paths
 	/// ([`Producer::scope_exact`]) may serve none, such as a filing that serves only its own path,
 	/// shown beneath it. Read `through` a mount, `path` is where the origin holds it, judged as the
-	/// listing through that mount judges it. A claim the origin no longer holds there is not
-	/// judged here.
+	/// listing through that mount judges it. `None` when the origin holds no route of it there, as
+	/// before a claim told reaches the origin or once it left. [`Self::limited`] tells when the
+	/// answer may change.
 	///
 	/// Reads only that identity's routes at each node covering `path`, however many others share
 	/// them.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn serves(&self, path: &Path, identity: &Identity, through: Option<&Mounted>) -> bool {
+	pub(crate) fn serves(&self, path: &Path, identity: &Identity, through: Option<&Mounted>) -> Option<bool> {
 		let mounted;
 		let (allowed, exact, holes) = match through {
 			Some(mount) => {
 				let Some(Through { allowed, holes, exact }) = self.scope.through(&mount.mount) else {
-					return false;
+					return Some(false);
 				};
 				mounted = (allowed, exact);
 				(&mounted.0, &mounted.1, holes)
@@ -11965,11 +12023,29 @@ impl Consumer {
 				continue;
 			}
 			if serves_from(entry, path, allowed, exact, &holes) {
-				return true;
+				return Some(true);
 			}
 			held = true;
 		}
-		!held
+		held.then_some(false)
+	}
+
+	/// Whether the origin still holds the claim of `identity` made `above` segments above `path`,
+	/// where the origin holds it, wherever it is filed: not once its publisher ended it, which the
+	/// route node tells only later.
+	#[cfg(feature = "async")]
+	pub(crate) fn holds(&self, path: &Path, identity: &Identity, above: u64) -> bool {
+		let depth = path.parts().count() as u64;
+		let state = self.shared.lock();
+		(state.routes.nodes(path).flat_map(|entries| entries.of(identity)))
+			.any(|entry| entry.live() && entry.specificity() as u64 + above == depth)
+	}
+
+	/// The changes from here on to what [`Self::serves`] answers: each moves only claims of its
+	/// identity at or beneath its prefix.
+	#[cfg(feature = "async")]
+	pub(crate) fn limited(&self) -> Limited {
+		self.shared.lock().routes.limited.subscribe()
 	}
 
 	/// Where `path`, relative to this handle's root, lies on the origin: past its mount,
@@ -12086,7 +12162,7 @@ impl Consumer {
 	/// A clone of this consumer with its stats context cleared, so an internal
 	/// lookup stream (e.g. [`Self::routes`]) doesn't drive the egress
 	/// announce guards; the caller re-attributes the result itself.
-	fn untagged(&self) -> Self {
+	pub(crate) fn untagged(&self) -> Self {
 		Self {
 			stats: stats::Session::default(),
 			..self.clone()

@@ -27,6 +27,12 @@ contents:
     dst: /usr/share/doc/moq/THIRD-PARTY-NOTICES
     file_info:
       mode: 0644
+  # Disabled until the operator enables it. It ships here, not with moq-relay,
+  # because it runs this package's binary.
+  - src: packaging/moq-cli/moq-auth.service
+    dst: /lib/systemd/system/moq-auth.service
+    file_info:
+      mode: 0644
 
 overrides:
   deb:

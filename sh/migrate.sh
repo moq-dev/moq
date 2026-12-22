@@ -26,7 +26,7 @@ guides=()
 while IFS= read -r -d '' path; do
     dir=$(dirname "$path")
     if [[ -n "$(git diff --name-only --no-renames --diff-filter=A "$base" -- "$path")" &&
-    -n "$(git diff --name-only --no-renames --diff-filter=A "$base" -- "$dir/Cargo.toml" "$dir/package.json")" ]]; then
+        -n "$(git diff --name-only --no-renames --diff-filter=A "$base" -- "$dir/Cargo.toml" "$dir/package.json")" ]]; then
         continue
     fi
     guides+=("$path")

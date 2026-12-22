@@ -2122,11 +2122,14 @@ async fn malformed_subscribe_update_closes_after_request_setup() {
 		);
 		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 		let mut shared = probe.shared;
-		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+		Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 		let mut control = Control {
 			shared: shared.clone(),
 			runtime: crate::clock::sim(),
-			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+			state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+				shared,
+				probe.stream.unwrap(),
+			)))),
 		};
 		assert!(
 			control.poll(&kio::Waiter::noop()).is_pending(),
@@ -2178,11 +2181,11 @@ async fn a_newer_listing_of_a_broadcast_replaces_the_older() {
 	);
 	probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 	let mut shared = probe.shared;
-	Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+	Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 	let control = |stream| Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Tracks(RequestServe::new(shared.clone(), stream)),
+		state: ControlState::Tracks(Box::new(RequestServe::new(shared.clone(), stream))),
 	};
 
 	// Whether the control is still serving after the runtime settles.
@@ -2236,11 +2239,14 @@ async fn a_producer_decode_error_stays_on_its_request() {
 		);
 		probe.shared.peer_setup.set(lite::Setup::default()).unwrap();
 		let mut shared = probe.shared;
-		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
+		Arc::get_mut(&mut shared).expect("one owner").origin = Arc::new(origin.consume());
 		let mut control = Control {
 			shared: shared.clone(),
 			runtime: crate::clock::sim(),
-			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+			state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+				shared,
+				probe.stream.unwrap(),
+			)))),
 		};
 		let pending = kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| control.poll(waiter))).await;
 		assert!(pending.is_err(), "{version}: request did not wait for its track");
@@ -2306,7 +2312,7 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let mut shared = probe.shared;
 	{
 		let shared = Arc::get_mut(&mut shared).expect("one owner");
-		shared.origin = origin.consume();
+		shared.origin = Arc::new(origin.consume());
 		shared.peer_setup = lite::PeerSetup::new(false, crate::transport::Address::Setup).offer_ietf(ietf);
 		shared
 			.peer_setup
@@ -2319,7 +2325,10 @@ async fn served_group(info: crate::track::Info, ietf: bool) -> Vec<u8> {
 	let mut control = Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
+		state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(
+			shared,
+			probe.stream.unwrap(),
+		)))),
 	};
 	let serving = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| control.poll(waiter))).await;
 	assert!(serving.is_err(), "the subscription ended");
@@ -2789,7 +2798,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 	let subscribe = |stream| Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Subscribe(RequestServe::new(shared.clone(), stream)),
+		state: ControlState::Subscribe(Box::new(SendCell::new(RequestServe::new(shared.clone(), stream)))),
 	};
 	let mut first = subscribe(probe.stream.unwrap());
 	assert!(first.poll(&kio::Waiter::noop()).is_pending());
@@ -2801,7 +2810,7 @@ async fn subscribe_ids_are_shared_only_while_live() {
 	let mut collision = Control {
 		shared: shared.clone(),
 		runtime: crate::clock::sim(),
-		state: ControlState::Datagrams(RequestServe::new(shared, stream)),
+		state: ControlState::Datagrams(Box::new(RequestServe::new(shared, stream))),
 	};
 	assert!(collision.poll(&kio::Waiter::noop()).is_ready());
 	assert_eq!(

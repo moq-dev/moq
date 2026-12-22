@@ -170,8 +170,8 @@ pub(super) struct Shared {
 	/// Direct unannounced broadcasts requested through [`crate::Session::consume_broadcast`].
 	pub(super) direct: kio::Queue<crate::session::DirectRequest>,
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
-	/// allows the peer one.
-	announce_streams: kio::Queue<route_stream::Reader>,
+	/// allows the peer one. Boxed, since the queue keeps room for several once it held one.
+	announce_streams: kio::Queue<Box<route_stream::Reader>>,
 	/// Whether this session's routes rank as draining: the peer sent a GOAWAY or is stale.
 	draining: crate::goaway::Draining,
 	auth: crate::auth::Link,
@@ -1528,8 +1528,6 @@ impl Drop for SubscriberDriver {
 /// each as a child machine. Resolves only on a transport error.
 struct UniAccept {
 	subscriber: Subscriber,
-	// A dedicated accept handle: the poll interface takes `&mut self`.
-	accept: Transport,
 	children: kio::Tasks<UniServe>,
 }
 
@@ -1539,7 +1537,6 @@ impl UniAccept {
 		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
 		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 	) -> Self {
-		let accept = subscriber.session.clone();
 		let mut children = kio::Tasks::new();
 		if let Some(reader) = trailing {
 			children.push(UniServe {
@@ -1555,11 +1552,7 @@ impl UniAccept {
 				},
 			});
 		}
-		Self {
-			subscriber,
-			accept,
-			children,
-		}
+		Self { subscriber, children }
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -1570,7 +1563,7 @@ impl UniAccept {
 		// the task, and this always ends Pending, so the children below still run.
 		let mut budget = kio::coop::Budget::new(32);
 		while budget.poll_yield(waiter).is_ready() {
-			match self.accept.poll_accept_uni(waiter) {
+			match self.subscriber.session.poll_accept_uni(waiter) {
 				Poll::Ready(Ok(stream)) => {
 					self.children.push(UniServe {
 						subscriber: self.subscriber.clone(),
@@ -1681,7 +1674,7 @@ impl UniServe {
 							let mut reader = reader;
 							// The route layer reads it, and closes the session on a second.
 							reader.set_priority(crate::priority::RECV_CONTROL);
-							let _ = self.subscriber.announce_streams.try_push(reader);
+							let _ = self.subscriber.announce_streams.try_push(Box::new(reader));
 							return Poll::Ready(Ok(()));
 						}
 					};
@@ -2577,8 +2570,6 @@ impl FrameIngest {
 /// down the session (best-effort); only a transport-level failure ends the loop.
 struct DatagramRecv {
 	subscriber: Subscriber,
-	// A dedicated receive handle: the poll interface takes `&mut self`.
-	recv: Transport,
 	enabled: bool,
 	/// The datagrams with no known track before the sources ran, routed once they have. At
 	/// most one pass's budget, and empty again by the end of each driver poll.
@@ -2590,11 +2581,9 @@ struct DatagramRecv {
 
 impl DatagramRecv {
 	fn new(subscriber: Subscriber) -> Self {
-		let recv = subscriber.session.clone();
-		let enabled = subscriber.version.has_datagrams() && recv.max_datagram_size() > 0;
+		let enabled = subscriber.version.has_datagrams() && subscriber.session.max_datagram_size() > 0;
 		Self {
 			subscriber,
-			recv,
 			enabled,
 			held: Vec::new(),
 			caught_up: true,
@@ -2621,7 +2610,7 @@ impl DatagramRecv {
 			self.caught_up = false;
 			ready!(budget.poll_yield(waiter));
 			self.caught_up = true;
-			let payload = match ready!(self.recv.poll_recv_datagram(waiter)) {
+			let payload = match ready!(self.subscriber.session.poll_recv_datagram(waiter)) {
 				Ok(payload) => payload,
 				Err(err) => {
 					// The session ends without the sources' answers: what is held finds no track.
@@ -2672,8 +2661,9 @@ enum BandwidthState {
 	Gate,
 	/// Wait until at least one consumer is interested in the estimate.
 	WaitUsed,
-	/// Race the last consumer leaving against the probe stream ending.
-	Probing(ProbeStream),
+	/// Race the last consumer leaving against the probe stream ending. Boxed, so a session
+	/// nobody reads the estimate of keeps no room for the stream.
+	Probing(Box<ProbeStream>),
 }
 
 impl RecvBandwidth {
@@ -2709,7 +2699,7 @@ impl RecvBandwidth {
 				BandwidthState::WaitUsed => {
 					let bandwidth = self.subscriber.recv_bandwidth.as_ref().expect("gated above");
 					match ready!(bandwidth.poll_wanted_changed(waiter, false)) {
-						Ok(_) => self.state = BandwidthState::Probing(ProbeStream::new(&self.subscriber)),
+						Ok(_) => self.state = BandwidthState::Probing(Box::new(ProbeStream::new(&self.subscriber))),
 						Err(_) => return Poll::Ready(Ok(())),
 					}
 				}
