@@ -124,10 +124,10 @@ export class Capture {
 	readonly #failures = new Signal(0);
 
 	/**
-	 * @internal Whether a track's format can't arrive until something outside the capture changes: the
-	 * page's first click or keypress, or new inputs after its graph failed to build.
+	 * @internal Why a track's format can't arrive until something outside the capture changes: the page's
+	 * first click or keypress (`gesture`), or new inputs after its graph failed to build (`failed`).
 	 */
-	readonly blocked: Computed<boolean>;
+	readonly blocked: Computed<"gesture" | "failed" | undefined>;
 
 	#signals = new Effect();
 
@@ -138,7 +138,11 @@ export class Capture {
 		};
 		this.sampleRate = Signal.from<number | undefined>(props?.sampleRate);
 		this.channelCount = Signal.from<number | undefined>(props?.channelCount);
-		this.blocked = this.#signals.computed((effect) => effect.get(this.#failures) > 0 || effect.get(this.#waiting));
+		this.blocked = this.#signals.computed((effect) => {
+			// A gesture can't fix a broken graph.
+			if (effect.get(this.#failures) > 0) return "failed";
+			return effect.get(this.#waiting) ? "gesture" : undefined;
+		});
 
 		this.#signals.run(this.#guard(this.#run.bind(this)));
 	}

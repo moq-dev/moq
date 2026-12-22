@@ -96,6 +96,11 @@ Permission denials and microphone failures appear in the status badge. Once the
 camera broadcast goes live, losing the camera keeps the source selected for
 recovery and the badge reports any failure.
 
+The badge reads `LIVE` (or `VIDEO ONLY` / `AUDIO ONLY` with a track off) only while a viewer could play
+every enabled track. Otherwise it names what is missing, such as `NAME NOT ALLOWED` when the session's
+grant does not cover the broadcast, `VIDEO FAILED` when no codec works, or `CLICK TO ENABLE AUDIO` when
+the browser holds audio for a gesture, and it recovers once that clears.
+
 ## JavaScript API
 
 For more control, `Broadcast` owns the network broadcast and the catalog. Renditions are
