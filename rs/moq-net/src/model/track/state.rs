@@ -554,6 +554,29 @@ impl TrackState {
 		true
 	}
 
+	/// Let go of every group whose deadline passed, before a feed or a group past them would
+	/// judge them by the publisher's edge from now on, as though that deadline had never passed.
+	/// Only a group with no successor shown has one, so this walks no further down than the
+	/// newest shown: a feed passes each group once.
+	pub(super) fn lapse(&mut self) {
+		if self.data.upstream.anchors != Anchors::Wire || self.max_age_bound().is_none() {
+			return;
+		}
+		let now = self.cache.pool().now_wall();
+		let mut lapsed = Vec::new();
+		for (&key, slot) in self.data.lookup.iter().rev() {
+			if self.unfed_expired(key, now) {
+				lapsed.push(key);
+			}
+			if slot.succeeds() {
+				break;
+			}
+		}
+		for key in lapsed {
+			self.expire_unfed(key, now);
+		}
+	}
+
 	/// The account leading to the track to take [`Self::expire_unfed`] on, once it is due: its
 	/// lock is taken only then.
 	pub(super) fn expiring(&self, key: u64, opened: crate::clock::Instant) -> Option<Arc<cache::Track>> {
