@@ -50,6 +50,16 @@ pub fn same(case: &Case, report: &Report) {
 			continue;
 		}
 		let [mut direct, mut cold, mut warm] = Said::all(report, read);
+		// A hole dropped is final to whoever was told, but not to a fetch it sent on for the hole:
+		// one still out as a group lands in it late carries the group.
+		for (start, group) in &report.truth.groups {
+			let dropped = report.truth.holes.iter().any(|hole| hole.contains(start));
+			if dropped && group.at >= read.at {
+				for said in [&mut direct, &mut cold, &mut warm] {
+					said.groups.remove(start);
+				}
+			}
+		}
 		// Each hop judges a live join's own max age by when groups reached it, so a warm one may
 		// serve what a cold one, further along, gives up or cuts short.
 		if let Some(max_age) = read.widest() {
@@ -497,11 +507,13 @@ impl Report {
 	}
 
 	/// Whether group `start` still judges the ones below it at `at`: it was neither given up nor cut
-	/// short by its own max age before it finished.
+	/// short before it finished, by its own max age or that of a reader it was fed for.
 	fn stands(&self, start: u64, at: Duration, max_age: Duration) -> bool {
 		let group = &self.truth.groups[&start];
 		let until = group.end.as_ref().map_or(at, |end| end.at.min(at));
-		group.live(at) && !self.outlived(start, until, max_age)
+		let fed = self.reads.iter().filter(|read| read.at <= until);
+		let narrowest = fed.filter_map(Asked::narrowest).chain([max_age]).min().unwrap_or(max_age);
+		group.live(at) && !self.outlived(start, until, narrowest)
 	}
 
 	/// When each copy of group `start` the relay `hops` past the publisher may serve at `at` under
