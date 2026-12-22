@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.6...moq-mux-v0.22.7) - 2026-12-22
+
+### Fixed
+
+- *(moq-mux)* read only the streams a PMT moves between programs
+
+### Other
+
+- Merge pull request #13021 from moq-dev/fix/ts-program-counts-release
+- *(moq-mux)* say what an SI merge still walks
+
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.5...moq-mux-v0.22.6) - 2026-12-22
 
 ### Fixed

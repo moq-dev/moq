@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.7](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.6...moq-cli-v0.22.7) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux, moq-audio, moq-video, moq-hls, moq-rtmp, moq-rtsp, moq-srt, moq-transcode, moq-webrtc
+
 ## [0.22.6](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.5...moq-cli-v0.22.6) - 2026-12-22
 
 ### Other
