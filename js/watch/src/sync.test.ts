@@ -10,6 +10,7 @@ const at = (ms: number) => Instant.ZERO.saturatingAdd(Duration.millis(ms));
 
 import { Signal } from "@moq/signals";
 import { playoutDelay, target } from "./audio/latency.ts";
+import { CAP } from "./audio/stretch.ts";
 import { type Delay, type Span, Sync, type TrackDelay } from "./sync.ts";
 import { waitFor } from "./wait-for.test-util.ts";
 
@@ -334,6 +335,129 @@ describe("wait", () => {
 			await clock.advance(Duration.ZERO);
 			// A further 130 ms puts the outstanding 420 ms beyond the ring's 400 ms.
 			expect(sync.now()?.asMillis()).toBe(sync.position());
+		} finally {
+			audio.close();
+			sync.close();
+		}
+	});
+
+	for (const drop of [20, 40, 80]) {
+		it(`releases parked frames at 110% speed across a ${drop} ms fall`, async () => {
+			const sync = new Sync();
+			const target = new Signal(Duration.millis(200));
+			const video = sync.track({ target, sounding: () => true });
+			const start = nowMs();
+			const shown: number[] = [];
+			try {
+				video.received(Duration.millis(start));
+				await clock.advance(Duration.ZERO);
+				// 100 fps, dense enough that several frames fall due inside the fall.
+				const waits = Array.from({ length: 110 }, (_, i) =>
+					video.wait(Duration.millis(start + i * 10)).then((ok) => {
+						expect(ok).toBe(true);
+						shown[i] = nowMs() - start;
+					}),
+				);
+				for (let at = 0; at < 1500; at++) {
+					if (at === 205) {
+						target.set(Duration.millis(200 - drop));
+						await clock.advance(Duration.ZERO);
+						// Audio and the buffers take the whole fall at once.
+						expect(sync.position()).toBe(at - (200 - drop) + start);
+						expect(sync.out.maxDelay.peek()).toEqual(Duration.millis(200 - drop));
+					}
+					await clock.advance(Duration.millis(1));
+				}
+				await Promise.all(waits);
+				for (let i = 1; i < shown.length; i++) {
+					// A wait skips a timer under 5 ms, so a frame may show that much early.
+					const media = i * 10;
+					const depth = 200 - Math.min(drop, Math.max(0, (media + 200 - 205) / (1 + CAP)) * CAP);
+					expect(shown[i] - media).toBeLessThanOrEqual(depth + 1);
+					expect(shown[i] - media).toBeGreaterThan(depth - 6);
+				}
+				const gaps = shown.slice(1).map((at, i) => at - shown[i]);
+				expect(Math.min(...gaps)).toBeGreaterThanOrEqual(4);
+				expect(shown[109] - 1090).toBeLessThanOrEqual(200 - drop + 1);
+			} finally {
+				video.close();
+				sync.close();
+			}
+		});
+	}
+
+	it("eases a fall from the current presentation position and turns around mid-fall", async () => {
+		const sync = new Sync();
+		const target = new Signal(Duration.millis(200));
+		const video = sync.track({ target });
+		const depth = () => nowMs() - (sync.now()?.asMillis() ?? 0);
+		try {
+			video.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			target.set(Duration.millis(160));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(190);
+			target.set(Duration.millis(170));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(180);
+			target.set(Duration.millis(200));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(190);
+			await clock.advance(Duration.secs(1));
+			expect(depth()).toBe(200);
+		} finally {
+			video.close();
+			sync.close();
+		}
+	});
+
+	it("keeps the playhead moving when the reference moves later as the delay falls", async () => {
+		const sync = new Sync();
+		const target = new Signal(Duration.millis(100));
+		const audio = sync.track({ target });
+		const video = sync.track({ target });
+		const depth = () => nowMs() - (sync.now()?.asMillis() ?? 0);
+		const origin = nowMs();
+		try {
+			// Video's arrivals trail audio's by 50 ms, which the delay covers on audio's reference.
+			for (let at = 0; at <= 2000; at += 100) {
+				audio.received(Duration.millis(origin + at));
+				video.received(Duration.millis(origin + at - 50));
+				await clock.advance(Duration.millis(at < 2000 ? 100 : 0));
+			}
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(150));
+			await clock.advance(Duration.secs(1));
+			expect(depth()).toBe(150);
+			// Audio leaves: video's reference is 50 ms later and needs 50 ms less delay.
+			audio.reset();
+			await clock.advance(Duration.ZERO);
+			expect(sync.out.delay.peek()).toEqual(Duration.millis(100));
+			expect(depth()).toBe(150);
+			// Only a fall past what the reference absorbed eases.
+			target.set(Duration.millis(80));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(140);
+		} finally {
+			audio.close();
+			video.close();
+			sync.close();
+		}
+	});
+
+	it("snaps a fall the ring cannot stretch across", async () => {
+		const sync = new Sync({ stretch: Duration.millis(50) });
+		const target = new Signal(Duration.millis(200));
+		const audio = sync.track({ target, sounding: () => true });
+		const depth = () => nowMs() - (sync.now()?.asMillis() ?? 0);
+		try {
+			audio.received(Duration.millis(nowMs()));
+			await clock.advance(Duration.ZERO);
+			target.set(Duration.millis(140));
+			await clock.advance(Duration.ZERO);
+			expect(depth()).toBe(140);
+			target.set(Duration.millis(90));
+			await clock.advance(Duration.millis(100));
+			expect(depth()).toBe(130);
 		} finally {
 			audio.close();
 			sync.close();

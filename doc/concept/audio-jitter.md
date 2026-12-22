@@ -648,8 +648,9 @@ because the ring renders further ahead. The remaining rise can ease only within
 the ring's stretch bound (including lookahead unless stretch is zero), up to
 500 ms. Each change counts from
 the delay already reached, even if the previous target was higher. This trades
-a brief lead over newly joined audio for continuous motion. Larger rises,
-decreases below the current delay, startup, a new timeline
+a brief lead over newly joined audio for continuous motion. A fall eases the same
+way at 110% speed, within the same bounds, so the frames parked for the old delay
+play out in turn instead of all at once. Larger moves, startup, a new timeline
 and explicit delay changes take effect immediately. Native parity for this
 pacing and same-path handoff belongs in `moq_mux::sync` alongside
 [`moq_audio::playout`](/lib/rs/moq-audio).
