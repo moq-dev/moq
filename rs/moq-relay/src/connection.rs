@@ -306,6 +306,7 @@ fn span(id: u64, remote: Option<std::net::SocketAddr>) -> tracing::Span {
 		"conn",
 		id,
 		remote = remote.map(tracing::field::display),
+		path = tracing::field::Empty,
 		session = tracing::field::Empty,
 		implementation = tracing::field::Empty
 	)
@@ -443,8 +444,10 @@ impl Lifecycle {
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
+		// Peer-controlled fields are recorded escaped rather than displayed raw.
+		self.span
+			.record("path", tracing::field::debug(crate::refusals::dialed(request)));
 		self.span.record("session", &request.id);
-		// Peer-controlled, so recorded escaped rather than displayed raw.
 		if let Some(implementation) = &request.implementation {
 			self.span
 				.record("implementation", tracing::field::debug(implementation));
