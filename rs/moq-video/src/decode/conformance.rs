@@ -560,6 +560,17 @@ fn non_square_cropped() {
 	check(&NON_SQUARE);
 }
 
+/// A Jetson's decoder is reached only through `libnvv4l2`: where its nodes and NVIDIA's libraries
+/// are both present, it opens. The nodes alone are stand-ins for `/dev/null` and offer no decoder,
+/// as in a shell whose library path leaves the libraries out.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+#[test]
+fn a_jetson_opens_its_decoder() {
+	if crate::v4l2::jetson_codecs() {
+		open("v4l2").expect("the Jetson decoder would not open");
+	}
+}
+
 /// Every available backend decoding the same streams has to reach the same
 /// samples: 8-bit H.264 decode is normatively exact, so two conforming decoders
 /// cannot legitimately disagree. This needs no reference and no encoder, only a
@@ -718,5 +729,243 @@ mod nvidia {
 	fn nvdec_b_frames_come_out_in_presentation_order() {
 		let mut decoder = open("nvdec").unwrap_or_else(|e| panic!("open nvdec: {e}"));
 		check_presentation_order("nvdec", decoder.as_mut());
+	}
+}
+
+/// H.265 and AV1 through a Jetson's `libnvv4l2` decoder, the only stateful V4L2 decoder of
+/// either codec here. Its smallest H.265 picture is 144x144, so these fixtures are larger than
+/// the H.264 ones, and were produced with ffmpeg's libx265 and libaom, with references from its
+/// own HEVC decoder and dav1d:
+///
+/// ```text
+/// src="testsrc2=s=160x144:r=30"
+/// ffmpeg -f lavfi -i "$src" -frames:v 5 -c:v libx265 -pix_fmt yuv420p -f hevc \
+///     -x265-params keyint=4:min-keyint=4:bframes=0:scenecut=0:open-gop=0:repeat-headers=1 \
+///     hevc_160x144_pattern_5f.h265
+/// ffmpeg -f lavfi -i "$src" -frames:v 5 -c:v libaom-av1 -usage realtime -cpu-used 8 \
+///     -lag-in-frames 0 -g 4 -keyint_min 4 -pix_fmt yuv420p -f ivf av1_160x144_pattern_5f.ivf
+/// ffmpeg -i hevc_160x144_pattern_5f.h265 -f rawvideo -pix_fmt yuv420p hevc_160x144_pattern_5f.yuv
+/// ffmpeg -c:v libdav1d -i av1_160x144_pattern_5f.ivf -f rawvideo -pix_fmt yuv420p av1_160x144_pattern_5f.yuv
+/// ```
+///
+/// Both are I P P P I, so, as with the H.264 fixtures, every picture is out once the stream
+/// ends on its closing keyframe and the flush that follows.
+#[cfg(all(target_os = "linux", feature = "v4l2"))]
+mod jetson {
+	use super::*;
+
+	/// The Jetson's decoder for `codec`, or `None` on a host without one.
+	fn open(codec: Codec) -> Option<Box<dyn Backend>> {
+		if !crate::v4l2::jetson_codecs() {
+			return None;
+		}
+		let config = Config {
+			backend: Choice::Named("v4l2".to_owned()),
+			..Config::new()
+		};
+		Some(backend::open(&codec.into(), &config).unwrap_or_else(|e| panic!("open {codec:?}: {e}")))
+	}
+
+	/// An Annex B H.265 stream as access units, each ending on its picture's one slice, with
+	/// whether it starts at an IRAP.
+	fn hevc_units(bitstream: &'static [u8]) -> Vec<(bool, Bytes)> {
+		let mut data = Bytes::from_static(bitstream);
+		let mut iter = annexb::NalIterator::new(&mut data);
+		let mut nals: Vec<_> = iter.by_ref().map(|nal| nal.expect("NAL")).collect();
+		nals.extend(iter.flush().expect("last NAL"));
+
+		let mut units = Vec::new();
+		let mut current = Vec::new();
+		for nal in nals {
+			let kind = (nal[0] >> 1) & 0x3f;
+			current.push(nal);
+			if kind <= 31 {
+				units.push(((16..=23).contains(&kind), annexb::build_prefix(&current)));
+				current.clear();
+			}
+		}
+		assert!(current.is_empty(), "the fixture ends inside an access unit");
+		units
+	}
+
+	/// An IVF file's frames, which for AV1 are temporal units, with whether each opens on a key
+	/// frame: its temporal delimiter followed by a sequence header.
+	fn av1_units(ivf: &'static [u8]) -> Vec<(bool, Bytes)> {
+		assert_eq!(&ivf[..4], b"DKIF", "not an IVF file");
+		let ivf = Bytes::from_static(ivf);
+		let mut pos = u16::from_le_bytes([ivf[6], ivf[7]]) as usize;
+		let mut units = Vec::new();
+		while pos < ivf.len() {
+			let size = u32::from_le_bytes(ivf[pos..pos + 4].try_into().expect("IVF frame header")) as usize;
+			pos += 12;
+			let unit = ivf.slice(pos..pos + size);
+			units.push((unit.get(2).is_some_and(|header| (header >> 3) & 0xf == 1), unit));
+			pos += size;
+		}
+		units
+	}
+
+	/// Decode `units` with `codec` and check every picture against `reference`.
+	fn check(codec: Codec, units: Vec<(bool, Bytes)>, reference: &[u8]) {
+		let Some(mut decoder) = open(codec) else {
+			return;
+		};
+		let size = crate::Size::new(160, 144);
+		let len = I420::len(size).expect("reference size");
+		assert_eq!(
+			reference.len(),
+			len * units.len(),
+			"the reference is not one picture per unit"
+		);
+
+		let mut frames = Vec::new();
+		for (i, (keyframe, unit)) in units.iter().enumerate() {
+			let timestamp = Timestamp::from_micros(i as u64 * FRAME_MICROS).expect("timestamp");
+			frames.extend(
+				decoder
+					.decode_all(unit.clone(), timestamp, *keyframe)
+					.unwrap_or_else(|e| panic!("{codec:?} unit {i}: {e}")),
+			);
+		}
+		frames.extend(decoder.flush_all().unwrap_or_else(|e| panic!("{codec:?} flush: {e}")));
+		assert_eq!(
+			frames.len(),
+			units.len(),
+			"{codec:?} returned the wrong number of pictures"
+		);
+
+		for (i, frame) in frames.into_iter().enumerate() {
+			assert_eq!(frame.timestamp.as_micros().unwrap(), i as u128 * FRAME_MICROS as u128);
+			let got = frame.surface.to_i420().expect("download").into_owned();
+			let want = I420::new(size, reference[i * len..(i + 1) * len].to_vec()).expect("reference picture");
+			assert!(
+				got.data() == want.data(),
+				"{codec:?} picture {i} differs from the reference decode ({})",
+				describe(&got, &want)
+			);
+		}
+	}
+
+	/// With no backend named, a Jetson's decoder is the one chosen for every codec it decodes:
+	/// the NVIDIA backends ahead of it fail there and fall through to it.
+	#[test]
+	fn auto_chooses_the_jetson_decoder() {
+		if !crate::v4l2::jetson_codecs() {
+			return;
+		}
+		for codec in [Codec::H264, Codec::H265, Codec::Av1] {
+			let decoder =
+				backend::open(&codec.into(), &Config::new()).unwrap_or_else(|e| panic!("open {codec:?}: {e}"));
+			assert_eq!(decoder.name(), "v4l2", "{codec:?}");
+		}
+	}
+
+	#[test]
+	fn h265_matches_its_reference() {
+		check(
+			Codec::H265,
+			hevc_units(include_bytes!("test_data/hevc_160x144_pattern_5f.h265")),
+			include_bytes!("test_data/hevc_160x144_pattern_5f.yuv"),
+		);
+	}
+
+	#[test]
+	fn av1_matches_its_reference() {
+		check(
+			Codec::Av1,
+			av1_units(include_bytes!("test_data/av1_160x144_pattern_5f.ivf")),
+			include_bytes!("test_data/av1_160x144_pattern_5f.yuv"),
+		);
+	}
+
+	/// A full-range BT.709 stream keeps its samples through a Jetson: decoded into NVMM, which
+	/// `libnvv4l2` tags with the stream's colorimetry, and encoded from NVMM by an encoder whose
+	/// buffers declare BT.601, as an SD encoder's do. A copy between surfaces of two colour
+	/// formats is a conversion on the VIC. Made from the same source as the fixtures above:
+	///
+	/// ```text
+	/// ffmpeg -f lavfi -i "$src" -frames:v 5 -vf scale=out_range=full:out_color_matrix=bt709 \
+	///     -pix_fmt yuvj420p -c:v libx264 -x264-params keyint=4:min-keyint=4:bframes=0:scenecut=0 \
+	///     -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range pc \
+	///     -f h264 h264_bt709_full_160x144_5f.h264
+	/// ffmpeg -i h264_bt709_full_160x144_5f.h264 -f rawvideo -pix_fmt yuvj420p h264_bt709_full_160x144_5f.yuv
+	/// ```
+	#[test]
+	fn full_range_bt709_keeps_its_samples() {
+		let Some(mut decoder) = open(Codec::H264) else {
+			return;
+		};
+		let reference = include_bytes!("test_data/h264_bt709_full_160x144_5f.yuv");
+		let size = crate::Size::new(160, 144);
+		let len = I420::len(size).expect("reference size");
+		let want = |i: usize| I420::new(size, reference[i * len..(i + 1) * len].to_vec()).expect("reference picture");
+
+		let units = split(include_bytes!("test_data/h264_bt709_full_160x144_5f.h264"));
+		let mut pictures = Vec::new();
+		for unit in units {
+			pictures.extend(
+				decoder
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode"),
+			);
+		}
+		pictures.extend(decoder.flush_all().expect("flush"));
+		assert_eq!(pictures.len(), 5, "pictures went missing");
+
+		let mut config = crate::encode::Config::new(160, 144, crate::FrameRate::new(30, 1).unwrap());
+		config.backend = crate::encode::Backend::Named("v4l2".into());
+		let mut encoder = crate::encode::Encoder::new(&config).expect("open the encoder");
+		encoder.cut().expect("cut");
+		let mut units = Vec::new();
+		for (i, picture) in pictures.iter().enumerate() {
+			assert!(
+				matches!(picture.surface, crate::Surface::DmaBuf(_)),
+				"picture {i} left NVMM"
+			);
+			let got = picture.surface.to_i420().expect("download").into_owned();
+			assert!(
+				got.data() == want(i).data(),
+				"picture {i} differs from the reference decode ({})",
+				describe(&got, &want(i))
+			);
+			encoder.encode(picture).expect("encode from NVMM");
+			while let Some(unit) = encoder.receive().expect("receive") {
+				units.push(unit);
+			}
+		}
+		encoder.flush().expect("flush the encoder");
+		while let Some(unit) = encoder.receive().expect("receive") {
+			units.push(unit);
+		}
+
+		// Lossy, so close rather than exact; a range or matrix conversion moves the average by ten
+		// or more.
+		let Some(mut decoder) = open(Codec::H264) else {
+			return;
+		};
+		let mut decoded = Vec::new();
+		for unit in units {
+			decoded.extend(
+				decoder
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode the encode"),
+			);
+		}
+		decoded.extend(decoder.flush_all().expect("flush"));
+		assert_eq!(decoded.len(), 5, "encoded pictures went missing");
+		for (i, picture) in decoded.iter().enumerate() {
+			let got = picture.surface.to_i420().expect("download").into_owned();
+			let want = want(i);
+			for (plane, (a, b)) in [(got.y(), want.y()), (got.u(), want.u()), (got.v(), want.v())]
+				.into_iter()
+				.enumerate()
+			{
+				let error = a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u64).sum::<u64>() / a.len() as u64;
+				assert!(
+					error < 4,
+					"encoded picture {i} plane {plane} is off by {error} on average"
+				);
+			}
+		}
 	}
 }

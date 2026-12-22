@@ -329,6 +329,15 @@ impl DmaBuf {
 		})
 	}
 
+	/// The producer's own surface, when it is a `T`.
+	#[cfg_attr(
+		not(all(target_os = "linux", feature = "v4l2")),
+		allow(dead_code, reason = "only the Jetson's codecs take a producer's surface as it is")
+	)]
+	pub(crate) fn producer<T: 'static>(&self) -> Option<&T> {
+		self.inner.as_any()?.downcast_ref()
+	}
+
 	/// Wait for producer writes, then export the descriptor with its producer lease.
 	pub fn export(&self) -> std::io::Result<DmaBufExport> {
 		let fd = self.inner.export()?;
@@ -435,6 +444,11 @@ impl<T: Send + Sync + 'static> DmaBufFrame for ExternalDmaBuf<T> {
 pub(crate) trait DmaBufFrame: Send + Sync {
 	fn export(&self) -> std::io::Result<OwnedFd>;
 	fn download_i420(&self) -> Result<I420, Error>;
+	/// The producer's own surface, for a consumer on the same hardware that can use it as it
+	/// is rather than through an exported descriptor.
+	fn as_any(&self) -> Option<&dyn std::any::Any> {
+		None
+	}
 }
 
 /// Where a frame's pixels currently live.
@@ -658,6 +672,25 @@ impl Surface {
 					Surface::I420(texture.download_i420()?.resize(size)?)
 				}
 			},
+			// A Jetson's decoded and scaled frames stay in NVMM, scaled by the VIC
+			// into a surface the Jetson's encoder takes as it is. A named render node
+			// is where the caller wants the scaled buffer, so it takes the VA-API path.
+			#[cfg(all(target_os = "linux", feature = "v4l2"))]
+			Surface::DmaBuf(buffer)
+				if output == crate::Output::Native
+					&& config.device.render().is_none()
+					&& crate::v4l2::nvmm(buffer).is_some() =>
+			{
+				let source = crate::v4l2::nvmm(buffer).expect("checked by the guard");
+				match crate::v4l2::resize(source, size) {
+					Ok(scaled) => Surface::DmaBuf(scaled),
+					Err(err) => {
+						static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+						WARN_ONCE.call_once(|| tracing::warn!(%err, "VIC resize failed; falling back to the CPU"));
+						Surface::I420(buffer.inner.download_i420()?.resize(size)?)
+					}
+				}
+			}
 			// Scaled by the VA-API video processor, which also converts packed
 			// RGB to NV12 on the way, so the result is ready for the VAAPI
 			// encoder to import. If VA-API is missing or refuses the buffer,
@@ -809,7 +842,13 @@ impl Surface {
 				"External Vulkan surfaces have no CPU mapping or download fallback".into(),
 			)),
 			#[cfg(target_os = "linux")]
-			Surface::DmaBuf(d) => Ok(Cow::Owned(d.inner.download_i420()?)),
+			Surface::DmaBuf(d) => {
+				let mut i420 = d.inner.download_i420()?;
+				if let Some(color) = d.color {
+					i420.color.get_or_insert(color);
+				}
+				Ok(Cow::Owned(i420))
+			}
 			#[cfg(all(target_os = "android", feature = "mediacodec"))]
 			Surface::HardwareBuffer(b) => Ok(Cow::Owned(b.download_i420()?)),
 			Surface::I420(i) => Ok(Cow::Borrowed(i)),
