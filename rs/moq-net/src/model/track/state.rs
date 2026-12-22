@@ -636,6 +636,11 @@ impl TrackState {
 			}
 			return;
 		}
+		if let Feed::Idle { newest, passed, .. } = &mut self.data.upstream.feed
+			&& newest.is_none_or(|newest| newest < key)
+		{
+			*passed = (*passed).max(Some(key));
+		}
 		if let Some(latest) = slot.group.latest()
 			&& self.data.eviction.departed_edge.is_none_or(|edge| (key, latest) > edge)
 		{
@@ -4873,7 +4878,11 @@ impl TrackState {
 					frame: slot.group.last_data_object()?,
 				})
 			});
-		self.data.upstream.feed = Feed::Idle { newest, held };
+		self.data.upstream.feed = Feed::Idle {
+			newest,
+			held,
+			passed: None,
+		};
 		// The next feed's answer, or its first group, says afresh where the live feed is.
 		match &mut self.data.upstream.edge {
 			EdgeSource::Answer { answered } => *answered = false,
@@ -4994,9 +5003,9 @@ impl TrackState {
 	/// readers wait until the cache shows it.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(super) fn answered(&mut self, largest: Option<Position>, start: Option<u64>, reaches: bool) {
-		if !matches!(self.data.upstream.feed, Feed::Idle { .. }) {
+		let Feed::Idle { passed, .. } = self.data.upstream.feed else {
 			return;
-		}
+		};
 		self.data.ingest.resume();
 		// No feed delivered while idle, so every gap, and the tail above the last arrival, is
 		// late only from now.
@@ -5014,7 +5023,9 @@ impl TrackState {
 			self.data.upstream.live_floor = Some(cached + 1);
 		}
 		match largest.map(|largest| largest.group) {
-			Some(from) if reaches && !self.shows(from) => self.data.upstream.feed = Feed::Answered { from },
+			Some(from) if reaches && !self.shows(from) && passed.is_none_or(|passed| passed < from) => {
+				self.data.upstream.feed = Feed::Answered { from };
+			}
 			edge => self.go_live(edge),
 		}
 	}

@@ -118,6 +118,7 @@ fn a_fixed_bug_stays_fixed() {
 		"gap_closed_by_feed",
 		"history_below_cache_floor",
 		"join_on_ended_empty_copy",
+		"landed_ahead_of_answer",
 		"lapsed_copy_served",
 		"miss_under_pending_start",
 		"oldest_start_from_upstream",
