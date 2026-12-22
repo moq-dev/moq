@@ -32,6 +32,7 @@ harness_browser_tests := '''
     ./ui-dom.browser.ts
     ./tone.test.ts
     ./src/contract.test.ts
+    ./src/playout.test.ts
     ./src/resume.test.ts
 '''
 
@@ -67,6 +68,15 @@ harness:
 priming-macos:
     uv run --no-project python ../sh/js/install.py frozen
     cd interop/clients/js && PRIMING_ENGINES=chrome,safari,moz-firefox bun test ./priming.browser.ts
+
+# Plays 48 kHz Opus and 44.1 kHz AAC on real browsers' own output and grades what was rendered: pitch, length, channels,
+# lip sync against the output latency, and the one gesture that unlocks it. Name engines to narrow it, such as
+# `just test playout-macos ios` for an attached iPhone (its UDID in IOS_UDID). See interop/README.md.
+
+# Grade audio playout in installed Chrome and Safari, or on an iPhone.
+playout-macos engines="chrome,safari":
+    uv run --no-project python ../sh/js/install.py frozen
+    cd interop/clients/js && PLAYOUT_ENGINES={{ quote(engines) }} bun test ./playout.browser.ts
 
 # Cross-language media interop test, built from this checkout. Stands up a
 # relay and runs the publisher x subscriber matrix. Default: rust only (fast

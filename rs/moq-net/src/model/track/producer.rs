@@ -992,7 +992,7 @@ impl Producer {
 	/// the live join `min` behind the live edge through `end`: at group `start`, or `None` for
 	/// nothing to deliver, asked under at most `budget`. It replaces that range's earlier
 	/// answer, and places every reader of that join that began waiting before now, within the
-	/// budget. Returns the tick it was recorded at.
+	/// budget, waking only the readers whose join still waits. Returns the tick it was recorded at.
 	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn answer_join(
 		&self,
@@ -1005,39 +1005,25 @@ impl Producer {
 		// Ticked first: a range added once the tick moved takes no answer recorded at it, and
 		// asks again.
 		let tick = demand::answered();
-		let Ok(mut state) = self.modify() else {
+		// Read, never written: writing the track wakes every reader of it.
+		let state = self.state.read();
+		if state.is_closed() {
 			return tick;
-		};
-		state
-			.data
-			.upstream
-			.join_answers
-			.entry((min, end))
-			.or_default()
-			.insert(id, JoinAnswer { start, budget, tick });
-		// A reader's join waiting on the upstream's answer places now.
-		state.data.upstream.placing += 1;
+		}
+		let answers = state.data.upstream.join_answers.clone();
+		drop(state);
+		let mut waiting = answers.lock().record(id, min, end, JoinAnswer { start, budget, tick });
+		waiting.wake();
 		tick
 	}
 
 	/// Forget the answers of the ranges `keep` rejects, by Range ID and the live join each
 	/// answered: no live range asks that join under that ID any more, so its answer is no
-	/// subscriber's to judge.
+	/// subscriber's to judge. Wakes nobody.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn retain_joins(&self, keep: impl Fn(u64, Option<Duration>, Option<u64>) -> bool) {
-		let stale = |state: &TrackState| {
-			(state.data.upstream.join_answers.iter())
-				.any(|(&(min, end), answers)| answers.keys().any(|&id| !keep(id, min, end)))
-		};
-		if !stale(&self.state.read()) {
-			return;
-		}
-		if let Ok(mut state) = self.modify() {
-			state.data.upstream.join_answers.retain(|&(min, end), answers| {
-				answers.retain(|&id, _| keep(id, min, end));
-				!answers.is_empty()
-			});
-		}
+		let answers = self.state.read().data.upstream.join_answers.clone();
+		answers.lock().retain(keep);
 	}
 
 	/// Have this received copy's readers start a time anchor at the group starting there,

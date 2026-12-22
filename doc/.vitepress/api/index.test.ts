@@ -49,7 +49,7 @@ async function render(packages: Record<string, Package>) {
 		for (const other of Object.keys(packages)) {
 			if (other === name) continue;
 			mkdirSync(join(root, name, "node_modules/@test"), { recursive: true });
-			symlinkSync(join(root, other), join(root, name, "node_modules/@test", other));
+			symlinkSync(join(root, other), join(root, name, "node_modules/@test", other), "junction");
 		}
 	}
 	const out = join(root, "out");

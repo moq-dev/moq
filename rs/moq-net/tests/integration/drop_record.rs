@@ -703,3 +703,48 @@ async fn a_skip_below_the_first_group_learned_after_the_join_reaches_the_viewer(
 	assert!(viewer.is_skipped(0..5), "the viewer learned the skip");
 	chain.assert_open("late skip");
 }
+
+/// A relay whose pool has no room still carries the open live group whole. A lite-06 hop has no
+/// request for part of a group, so a front frame shed before the viewer's session took it is
+/// gone for good, and an idle publisher sends the viewer nothing else.
+#[kio::test]
+async fn a_relay_without_cache_room_carries_the_open_group() {
+	const FRAMES: u64 = 8;
+	const PAYLOAD: usize = 4 * 1024;
+	for version in [LITE06, LITE07, "moq-transport-18"] {
+		let pool = cache::Pool::new(cache::Config::default().with_capacity(0));
+		let chain = Chain::new([version, version], [forever(), pool, forever()]).await;
+		let frame = |index: u64| {
+			let at = Timestamp::from_millis(index * 10).unwrap();
+			Frame::new(at, vec![index as u8; PAYLOAD])
+		};
+		// Written before the viewer joins, so the relay receives every frame at once.
+		let mut open = chain.source.append_group(frame(0)).unwrap();
+		for index in 1..FRAMES {
+			open.write_frame(frame(index)).unwrap();
+		}
+		let mut reader = chain.subscribe(Subscription::default()).await;
+		let mut group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the open group never arrived"))
+			.unwrap()
+			.expect("the track is live");
+		for index in 0..=FRAMES {
+			if index == FRAMES {
+				// The group carries on once the viewer caught up.
+				open.write_frame(frame(index)).unwrap();
+			}
+			let read = kio::clock::timeout(TIMEOUT, group.read_frame())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: frame {index} never arrived"))
+				.unwrap_or_else(|err| panic!("{version}: frame {index}: {err}"))
+				.expect("the group is open");
+			assert_eq!(
+				read.payload[..],
+				vec![index as u8; PAYLOAD][..],
+				"{version}: frame {index}"
+			);
+		}
+		chain.assert_open(version);
+	}
+}

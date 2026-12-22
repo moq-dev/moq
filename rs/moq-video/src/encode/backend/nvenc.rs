@@ -53,7 +53,7 @@ use kodecs_nvenc::sys::nvEncodeAPI::{
 use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::{Backend, Encoded, keyframe_unit};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, cuda, interleave_uv, vulkan};
 use crate::{Error, Frame};
@@ -62,10 +62,11 @@ pub(crate) const NAME: &str = "nvenc";
 
 /// The NVENC codec GUID for a requested [`Codec`]. The presets, GOP, and rate
 /// control are codec-agnostic, so this is the only codec-dependent input.
-fn codec_guid(codec: Codec) -> GUID {
+fn codec_guid(codec: Codec) -> Result<GUID, Error> {
 	match codec {
-		Codec::H264 => NV_ENC_CODEC_H264_GUID,
-		Codec::H265 => NV_ENC_CODEC_HEVC_GUID,
+		Codec::H264 => Ok(NV_ENC_CODEC_H264_GUID),
+		Codec::H265 => Ok(NV_ENC_CODEC_HEVC_GUID),
+		Codec::Av1 => Err(super::refuse_codec(NAME, codec)),
 	}
 }
 
@@ -93,6 +94,7 @@ fn target_quality(codec: Codec) -> u8 {
 	match codec {
 		Codec::H264 => 30,
 		Codec::H265 => 31,
+		Codec::Av1 => unreachable!("refused at open"),
 	}
 }
 
@@ -172,6 +174,7 @@ impl Target {
 
 impl Nvenc {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		let codec_guid = codec_guid(config.codec)?;
 		Encoder::load().map_err(|error| Error::codec(anyhow::anyhow!("NVENC unavailable: {error}")))?;
 
 		// cudarc still panics while loading a missing CUDA driver. Probe it before
@@ -183,8 +186,6 @@ impl Nvenc {
 		}
 
 		// cudarc 0.19's DriverError is Debug-only (no Display), so format with `{e:?}`.
-		let codec_guid = codec_guid(config.codec);
-
 		let cuda = input_context(config.input, &config.device)?;
 		let encoder = Encoder::initialize_with_cuda(cuda.clone())
 			.map_err(|e| Error::codec(anyhow::anyhow!("NVENC init: {e}")))?;
@@ -295,6 +296,7 @@ impl Nvenc {
 					vui.transferCharacteristics = transfer;
 					vui.colourMatrix = matrix;
 				}
+				Codec::Av1 => unreachable!("refused at open"),
 			}
 		}
 
@@ -488,7 +490,7 @@ impl Backend for Nvenc {
 		if !data.is_empty() {
 			// Read from the bytes rather than the driver's picture type: the
 			// bitstream is what a subscriber starts decoding at.
-			let keyframe = keyframe_annexb(self.codec, &data);
+			let keyframe = keyframe_unit(self.codec, &data);
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
 		}

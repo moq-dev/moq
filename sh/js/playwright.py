@@ -24,7 +24,7 @@ def check(root, version):
         path = root / name
         if not path.exists():
             continue  # A staged or working-tree manifest deletion removes its pin.
-        package = json.loads(path.read_text())
+        package = json.loads(path.read_text(encoding="utf-8"))
         for field in DEPENDENCIES:
             pin = package.get(field, {}).get("playwright")
             if pin is not None and pin != version:
@@ -34,6 +34,10 @@ def check(root, version):
 
 def main():
     version = os.environ.get("PLAYWRIGHT_VERSION", "")
+    if os.name == "nt" and not version:
+        # Only the root Nix shell knows the version, and Windows has no Nix.
+        print("skipping the Playwright pins; Windows has no root Nix browser to match")
+        return
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise SystemExit("PLAYWRIGHT_VERSION is missing or malformed; run inside the root nix develop shell")
     problems = check(ROOT, version)

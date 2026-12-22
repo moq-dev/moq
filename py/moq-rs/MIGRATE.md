@@ -2,6 +2,12 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22.0 -> 0.22.1
+
+### Python 3.11 is the minimum ([#11817](https://github.com/moq-dev/moq/pull/11817))
+
+`moq-rs` 0.22.1 and `moq-ffi` 0.22.5 require Python 3.11 or newer. On Python 3.10, pip and uv keep resolving the earlier 0.22 patches, which get no further fixes: upgrade the interpreter to move past them.
+
 ## 0.5 -> 0.22
 
 `moq-rs` pins the matching `moq-ffi`, so upgrading the wrapper upgrades the bindings with it.

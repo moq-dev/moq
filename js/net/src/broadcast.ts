@@ -3,7 +3,7 @@
  *
  * @module
  */
-import { type GetPromise, Once, Signal } from "@moq/signals";
+import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import * as cache from "./cache.ts";
 import * as datagram from "./datagram.ts";
@@ -26,6 +26,7 @@ import * as Path from "./path.ts";
 import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
 import { untilAborted } from "./util/abort.ts";
+import { Distinct } from "./util/observed.ts";
 import { checkName } from "./util/utf8.ts";
 import {
 	type Broadcast,
@@ -79,6 +80,9 @@ class BroadcastState {
 	// `hooks.serveMeta`. Otherwise a metadata reader takes the payload copy's headers.
 	meta = false;
 	lookups = new WeakMap<track.Producer, Lookups>();
+	// The produced broadcast's tracks someone wants now, requests still queued included, since a
+	// queued request leaves once nobody wants its track.
+	wanted = new Signal<Set<track.Producer>>(new Set());
 	// Wire owners serve for the broadcast's lifetime. Application handlers have their own lifetime.
 	served = false;
 	// Number of open application request handles.
@@ -99,7 +103,12 @@ class BroadcastState {
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
 	const producer = hooks.pendingTrack(name, state.closed);
 	hooks.poolTrack(producer, state.pool);
-	if (!state.unheld) hooks.homeTrack(producer, state.closed);
+	if (!state.unheld) {
+		hooks.homeTrack(producer, state.closed);
+		hooks.onTrackWanted(producer, (wanted) => {
+			state.wanted.mutate((tracks) => (wanted ? tracks.add(producer) : tracks.delete(producer)));
+		});
+	}
 	if (meta) hooks.metaTrack(producer);
 	return producer;
 }
@@ -597,6 +606,42 @@ function adopt(state: BroadcastState, producer: track.Producer, info: track.Info
 	});
 }
 
+let makeDemand: (state: BroadcastState, filter?: (name: string) => boolean) => Demand;
+
+/**
+ * A watch-only view of whether anyone reads a broadcast, from {@link Producer.demand}, or
+ * {@link Producer.demandWhere} to count only some tracks. Mirrors the Rust `broadcast::Demand`.
+ *
+ * Lets a publisher gate work on its readers without holding every track's producer. Datagram
+ * tracks don't count. It neither keeps the broadcast open nor counts as demand, and needs no
+ * closing.
+ */
+export class Demand {
+	/**
+	 * Whether the broadcast is open and any track it counts is wanted ({@link track.Demand.wanted}),
+	 * one still waiting for a {@link Requests} handler included. Watch it (`effect.get` /
+	 * `.peek()`) to follow demand; it notifies only when the answer changes.
+	 */
+	readonly wanted: Getter<boolean>;
+
+	/** Settles with `null` once the broadcast closes. */
+	readonly closed: GetPromise<null>;
+
+	private constructor(state: BroadcastState, filter?: (name: string) => boolean) {
+		this.closed = state.closed;
+		this.wanted = new Distinct([state.wanted, state.closed], (tracks, closed) => {
+			if (closed !== undefined) return false;
+			if (!filter) return tracks.size > 0;
+			for (const { name } of tracks) if (filter(name)) return true;
+			return false;
+		});
+	}
+
+	static {
+		makeDemand = (state, filter) => new Demand(state, filter);
+	}
+}
+
 /**
  * The write side of a broadcast.
  *
@@ -663,6 +708,24 @@ export class Producer {
 	 */
 	requests(): Requests {
 		return makeRequests(this.#state);
+	}
+
+	/** Watch whether anyone reads the broadcast. See {@link Demand}. */
+	demand(): Demand {
+		return makeDemand(this.#state);
+	}
+
+	/**
+	 * {@link demand} counting only the tracks whose name `filter` returns `true` for, whether
+	 * published or still requested, so readers of a status track don't keep an idle pipeline
+	 * running. `filter` must always answer the same for a name.
+	 *
+	 * ```ts
+	 * const demand = broadcast.demandWhere((name) => !name.startsWith(".status"));
+	 * ```
+	 */
+	demandWhere(filter: (name: string) => boolean): Demand {
+		return makeDemand(this.#state, filter);
 	}
 
 	/** A read handle for this broadcast, named by the path the origin created it at. */

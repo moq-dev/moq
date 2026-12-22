@@ -107,6 +107,7 @@ flume = "0.12"
 kio = { path = "../kio", features = ["manual", "sim"] }
 klaw = { workspace = true }
 kuic = { path = "../kuic", default-features = false, features = ["_fuzz"] }
+log = "0.4"
 # A bufferbloated path for the receive-credit tests and benchmark, and held acknowledgments
 # for the track stats test.
 moq-shaper = { path = "../moq-shaper", features = ["test"] }

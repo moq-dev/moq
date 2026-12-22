@@ -163,6 +163,13 @@ impl Runtime {
 	}
 }
 
+/// Whether the runtime has ever started.
+///
+/// See [`crate::moq_ffi_started`] for what this is for.
+pub(crate) fn started() -> bool {
+	RUNTIME.get().is_some()
+}
+
 /// Stop the runtime workers and wait for them to finish; a no-op when it never started.
 ///
 /// See [`crate::moq_ffi_shutdown`] for what this is for.

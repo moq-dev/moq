@@ -831,7 +831,7 @@ mod tests {
 			for unit in enc.encode_all(&frame, index == 45).unwrap() {
 				assert_eq!(
 					unit.keyframe,
-					super::super::keyframe_annexb(crate::encode::Codec::H264, &unit.payload),
+					super::super::keyframe_unit(crate::encode::Codec::H264, &unit.payload),
 					"frame {index}"
 				);
 				if unit.keyframe {

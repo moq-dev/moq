@@ -362,8 +362,8 @@ async fn retirement_keeps_a_new_fallback() {
 	let dial = client.dialer.take().unwrap();
 	let state = std::sync::Arc::new(std::sync::Mutex::new(None::<Monitor>));
 	let second = state.clone();
-	client.dialer = Some(std::sync::Arc::new(move |addr, moq| {
-		let dialed = dial(addr, moq);
+	client.dialer = Some(std::sync::Arc::new(move |addr, moq, record| {
+		let dialed = dial(addr, moq, record);
 		let monitor = second.lock().unwrap().take();
 		Box::pin(async move {
 			let result = dialed.await?;

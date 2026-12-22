@@ -173,6 +173,11 @@ case $MODE in
             exit 1
         fi
         RUNTIME_WORKERS=$((10#$RUNTIME_WORKERS))
+        # Separate CPU sets keep the generator from stealing the relay's cores.
+        if [[ -n ${BENCH_RELAY_CPUS:-}${BENCH_GENERATOR_CPUS:-} ]]; then
+            python3 "$(dirname "${BASH_SOURCE[0]}")/instructions.py" affinity "$RUNTIME_WORKERS"
+            PIN_CPUS=true
+        fi
         ;;
     *)
         if (($# > 1)); then
@@ -845,8 +850,8 @@ run_fanout() {
 run_profile() {
     local mode=$1 label=$2 relay=$3
     local workers control profiled
-    local INSTRUCTION_AFFINITY=false
-    if [[ $mode == instructions ]]; then INSTRUCTION_AFFINITY=true; fi
+    local PIN_CPUS=false
+    if [[ $mode == instructions ]]; then PIN_CPUS=true; fi
     TRANSPORT=$PROFILE_TRANSPORT
     case $mode in
         lock)

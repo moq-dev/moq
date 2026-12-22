@@ -28,6 +28,8 @@ pub enum VideoCodec {
 	H264,
 	/// H.265 / HEVC (hardware-only).
 	H265,
+	/// AV1 (VA-API on Linux only).
+	Av1,
 }
 
 impl From<VideoCodec> for moq_video::encode::Codec {
@@ -35,6 +37,7 @@ impl From<VideoCodec> for moq_video::encode::Codec {
 		match codec {
 			VideoCodec::H264 => moq_video::encode::Codec::H264,
 			VideoCodec::H265 => moq_video::encode::Codec::H265,
+			VideoCodec::Av1 => moq_video::encode::Codec::Av1,
 		}
 	}
 }
@@ -51,7 +54,7 @@ pub enum Mode {
 	Off,
 }
 
-/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265) maps to
+/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265/AV1) maps to
 /// `moq-video`; audio (microphone/system/WAV file -> Opus) to `moq-audio`. Both are
 /// captured by default; use `--video off` / `--audio off` to publish only one.
 ///
@@ -194,7 +197,8 @@ pub struct CaptureArgs {
 	#[usage(long)]
 	pub audio_bitrate: Option<u32>,
 
-	/// Video mode: on keeps the recent past; demand captures only while subscribed;
+	/// Video mode: on keeps the recent past, except of a file with --rendition, whose
+	/// sizes each encode only while watched; demand captures only while subscribed;
 	/// off publishes no video. Video probes its source once at startup even in demand mode.
 	#[usage(long, value_enum, default = "on")]
 	pub video: Mode,
@@ -1767,8 +1771,7 @@ pub(crate) mod tests {
 		assert_eq!(attempts, 5);
 	}
 
-	#[cfg(feature = "capture")]
-	fn capture_args(flags: &[&str]) -> CaptureArgs {
+	pub(super) fn capture_args(flags: &[&str]) -> CaptureArgs {
 		let mut argv = vec!["moq", "--connect", "http://localhost", "import", "capture"];
 		argv.extend_from_slice(flags);
 		let cli = crate::args::Invocation::try_parse_from(argv).unwrap();

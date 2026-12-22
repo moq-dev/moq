@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 # Nix reports the bare version, upstream releases prefix it with v.
-pinned=3.14.1
+pinned=3.15.0
 version=$(shfmt --version)
 format=true
 if [[ "${version#v}" != "$pinned" ]]; then

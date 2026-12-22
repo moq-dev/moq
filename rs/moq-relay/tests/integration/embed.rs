@@ -368,7 +368,9 @@ async fn internal_bind_failure_fails_load() {
 async fn shared_tokio_custom_route_and_quic() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
-	embed_and_stop(http_and_quic(&cert, &key, "127.0.0.1:0".into())).await;
+	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
+	embed_and_stop(config).await;
 }
 
 /// Thread-per-core Tokio workers. Linux-only: the mode binds with `SO_REUSEPORT`.
@@ -469,7 +471,9 @@ async fn webrtc_feed(mut config: Config) {
 async fn shared_tokio_webrtc_feed() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
-	webrtc_feed(http_and_quic(&cert, &key, "127.0.0.1:0".into())).await;
+	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
+	webrtc_feed(config).await;
 }
 
 #[cfg(target_os = "linux")]

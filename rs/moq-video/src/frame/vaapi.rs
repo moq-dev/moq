@@ -41,6 +41,8 @@ struct Shared {
 	node: PathBuf,
 	/// Whether it also encodes and decodes H.265, which not every node that does H.264 can.
 	h265: bool,
+	/// Whether it also encodes AV1, which `kodecs-vaapi` does not decode.
+	av1: bool,
 }
 
 /// Returns the node shared by the VA-API codecs and resize, or `None` for each to find its own.
@@ -66,11 +68,14 @@ fn shared() -> Option<&'static Shared> {
 				let shareable = codes(Codec::H264) && kodecs_vaapi::vpp::probe(&display).is_ok();
 				shareable.then(|| Shared {
 					h265: codes(Codec::H265),
+					av1: kodecs_vaapi::encode::probe(&display, Codec::Av1).is_ok(),
 					node,
 				})
 			}));
 			match &shared {
-				Some(shared) => tracing::debug!(device = %shared.node.display(), shared.h265, "VA-API render node"),
+				Some(shared) => {
+					tracing::debug!(device = %shared.node.display(), shared.h265, shared.av1, "VA-API render node")
+				}
 				None => tracing::debug!("no VA-API render node encodes, decodes, and scales; each opens its own"),
 			}
 			shared
@@ -91,15 +96,34 @@ fn choose(mut candidates: impl Iterator<Item = Shared>) -> Option<Shared> {
 ///
 /// The `named` node outright, used even when it fails to open, so a typo is an
 /// error rather than a silent fallback. Otherwise the shared node, unless it
-/// does not do H.265: an H.265 codec then opens the first node that offers it,
+/// does not do H.265 or AV1: that codec then opens the first node that offers it,
 /// rather than failing on one that cannot.
 pub(crate) fn device(codec: Codec, named: Option<&Path>) -> Option<PathBuf> {
 	if let Some(node) = named {
 		return Some(node.to_path_buf());
 	}
 	shared()
-		.filter(|shared| codec == Codec::H264 || shared.h265)
+		.filter(|shared| match codec {
+			Codec::H264 => true,
+			Codec::H265 => shared.h265,
+			Codec::Av1 => shared.av1,
+			_ => false,
+		})
 		.map(|shared| shared.node.clone())
+}
+
+/// Returns the first render node that encodes `codec`, or `named` alone when given, and the width
+/// and height multiples its driver codes at. `None` when it cannot, for the open to report.
+pub(crate) fn alignment(codec: Codec, named: Option<&Path>) -> Option<(PathBuf, (u32, u32))> {
+	let probe = |node: PathBuf| {
+		let display = kodecs_vaapi::Display::open_drm_display(&node).ok()?;
+		let limits = kodecs_vaapi::encode::probe(&display, codec).ok()?;
+		Some((node, limits.visible_alignment()))
+	};
+	match named {
+		Some(node) => probe(node.to_path_buf()),
+		None => kodecs_vaapi::DrmDeviceIterator::default().find_map(probe),
+	}
 }
 
 /// Describes `buffer` for a VA-API import, returning the producer lease to hold until the import is done with.
@@ -372,6 +396,8 @@ mod tests {
 		let h265 = kodecs_vaapi::encode::probe(&display, Codec::H265).is_ok()
 			&& kodecs_vaapi::decode::probe(&display, Codec::H265).is_ok();
 		assert_eq!(shared.h265, h265, "whether the shared node does H.265");
+		let av1 = kodecs_vaapi::encode::probe(&display, Codec::Av1).is_ok();
+		assert_eq!(shared.av1, av1, "whether the shared node encodes AV1");
 	}
 
 	/// On two GPUs where only the second does H.265, the second is shared, so
@@ -381,6 +407,7 @@ mod tests {
 		let node = |name: &str, h265| Shared {
 			node: PathBuf::from(name),
 			h265,
+			av1: false,
 		};
 		let chosen = |nodes: Vec<Shared>| choose(nodes.into_iter()).map(|shared| (shared.node, shared.h265));
 

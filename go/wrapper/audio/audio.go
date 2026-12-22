@@ -265,11 +265,11 @@ func (p *Producer) Finish() error { return p.inner.Finish() }
 
 // Encoder encodes PCM without publishing it.
 //
-// AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot declare:
-// 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation (Windows). Stamp
-// packet n at origin + n*1024 - priming samples, as Producer does, or the audio decodes that much
-// late. Producer picks an origin at least the priming past zero and past the previous stream's
-// end, so no packet stamps negative or overlaps it.
+// AAC starts with the encoder's priming, which the AudioSpecificConfig cannot declare: 2112
+// samples on AudioToolbox (macOS and iOS), none on Media Foundation (Windows), and 1024 from the
+// software encoder elsewhere. Stamp packet n at origin + n*1024 - priming samples, as Producer
+// does, or the audio decodes that much late. Producer picks an origin at least the priming past
+// zero and past the previous stream's end, so no packet stamps negative or overlaps it.
 type Encoder struct{ inner *ffi.MoqAudioEncoder }
 
 // NewEncoder opens a codec-only encoder, blocking while it starts.
@@ -309,9 +309,10 @@ func (e *Encoder) Receive() (*Packet, error) { return e.inner.Receive() }
 
 // Flush marks the end of input, so Receive returns every packet the codec still holds, without closing the encoder.
 //
-// Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC on
-// AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from the next frame.
-// Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with Finish instead.
+// Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC drops
+// its priming's worth, the last 2112 samples on AudioToolbox (44 ms at 48 kHz) or 1024 from the
+// software encoder, and primes again from the next frame. Media Foundation's AAC, Opus, and PCM
+// drop nothing. End a stream with Finish instead.
 func (e *Encoder) Flush(ctx context.Context) error { return bridge.CallErr(ctx, nil, e.inner.Flush) }
 
 // Finish pads an optional partial frame, drains the codec, and closes the encoder.

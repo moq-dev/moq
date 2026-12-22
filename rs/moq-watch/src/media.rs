@@ -118,6 +118,12 @@ impl<O: Output> Media<O> {
 				}
 				result = async { playing.as_mut().expect("guarded").await }, if playing.is_some() => {
 					playing = None;
+					// Before going offline, so whoever sees that also sees why.
+					if let Err(err) = &result
+						&& !err.is::<Unplayable>()
+					{
+						self.output.send(Event::Failure(Some(format!("{err:#}"))));
+					}
 					self.output.send(Event::Offline);
 					match result {
 						Ok(()) => tracing::info!(path = %self.path, "broadcast ended"),
@@ -199,6 +205,11 @@ impl<O: Output> Media<O> {
 		// gated by platform and cargo feature (no AV1 without `nvidia`, say), so
 		// this covers gaps the codec flags can't be validated against up front.
 		let mut rejected = Vec::new();
+		// How each half came to have nothing to play, started over once it plays.
+		let (mut video_outcome, mut audio_outcome) = (Outcome::default(), Outcome::default());
+		// The failure last reported, `None` until this identity plays: until then the player still
+		// answers for the one before.
+		let mut failure: Option<Option<String>> = None;
 
 		loop {
 			// A rendition still opening can play yet, even after the catalog ended.
@@ -278,14 +289,22 @@ impl<O: Output> Media<O> {
 						match kind {
 							Kind::Video => {
 								let outranked = video.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
+								let track = video.running().filter(|running| running.task == task).map(|running| running.track.clone());
 								playback.ended(&mut video, task, finished);
+								if let Some(track) = track {
+									video_outcome.finished = playback.finished(&track);
+								}
 								if outranked && !video.busy() {
 									video.repick();
 								}
 							}
 							Kind::Audio => {
 								let outranked = audio.running().is_some_and(|running| running.task == task && running.data.outranked.is_some());
+								let track = audio.running().filter(|running| running.task == task).map(|running| running.track.clone());
 								playback.ended(&mut audio, task, finished);
+								if let Some(track) = track {
+									audio_outcome.finished = playback.finished(&track);
+								}
 								if outranked && !audio.busy() {
 									audio.repick();
 								}
@@ -294,7 +313,13 @@ impl<O: Output> Media<O> {
 					}
 					() = kio::wait(|waiter| tails.poll_next(waiter)), if !tails.is_empty() => {}
 					opened = async { video.opening_mut().expect("guarded").future.as_mut().await }, if video.opening().is_some() => {
-						rejected.extend(opened.rejected);
+						let complete = opened.ready.is_none()
+							&& (playback.latest()).is_some_and(|snapshot| played_out(snapshot.video.enabled(), &source, &playback));
+						let failure = Failure::of(&opened.rejected);
+						// Media that played and then failed is cut short, not unplayable.
+						if !complete && !(video_outcome.finished && failure.is_some()) {
+							rejected.extend(opened.rejected.iter().map(|(_, refusal)| refusal.to_string()));
+						}
 						let outranked = opened.outranked;
 						match opened.ready {
 							// Its track finished while it opened, leaving only its newest group, which
@@ -349,14 +374,26 @@ impl<O: Output> Media<O> {
 								// Stops the rendition it replaces, which played until now.
 								let showing = Showing { demand, decoder: decoder_name, shape: ready.shape, outranked };
 								playback.started(&mut video, Running { task, track: ready.reference, data: showing });
+								video_outcome = Outcome::default();
 								steered = None;
 							}
 							// Nothing to switch to, so what plays keeps playing.
-							None => video.give_up(),
+							None => {
+								if !complete && video.starved() {
+									video_outcome.failure = failure;
+								}
+								video.give_up();
+							}
 						}
 					}
 					opened = async { audio.opening_mut().expect("guarded").future.as_mut().await }, if audio.opening().is_some() => {
-						rejected.extend(opened.rejected);
+						let complete = opened.ready.is_none()
+							&& (playback.latest()).is_some_and(|snapshot| played_out(snapshot.audio.enabled(), &source, &playback));
+						let failure = Failure::of(&opened.rejected);
+						// Media that played and then failed is cut short, not unplayable.
+						if !complete && !(audio_outcome.finished && failure.is_some()) {
+							rejected.extend(opened.rejected.iter().map(|(_, refusal)| refusal.to_string()));
+						}
 						let outranked = opened.outranked;
 						match opened.ready {
 							// Its track finished while it opened, as video's can.
@@ -456,8 +493,14 @@ impl<O: Output> Media<O> {
 								});
 								let listening = Listening { demand, decoder: decoder_name, control, outranked };
 								playback.started(&mut audio, Running { task, track: ready.reference, data: listening });
+								audio_outcome = Outcome::default();
 							}
-							None => audio.give_up(),
+							None => {
+								if !complete && audio.starved() {
+									audio_outcome.failure = failure;
+								}
+								audio.give_up();
+							}
 						}
 					}
 					// A better video rendition's broadcast landed, so it replaces the one playing
@@ -573,6 +616,8 @@ impl<O: Output> Media<O> {
 									audio.drop_next();
 								}
 								selection.retain(&mut snapshot);
+								video_outcome.received(&snapshot.video.renditions);
+								audio_outcome.received(&snapshot.audio.renditions);
 								// Video holds no tail beyond the frames queued for the window, so the
 								// rendition it left plays on until its replacement is ready. Only a move
 								// switches here: a snapshot never turns the picture, even when it adds a
@@ -591,7 +636,10 @@ impl<O: Output> Media<O> {
 									match moved {
 										Some(true) if !moving => video.move_off(),
 										// Moved back onto the track it plays, so nothing replaces it.
-										Some(false) if moving => video.stay(),
+										Some(false) if moving => {
+											video.stay();
+											video_outcome.failure = None;
+										}
 										_ => {}
 									}
 								}
@@ -651,6 +699,21 @@ impl<O: Output> Media<O> {
 				});
 			}
 			reported = playing;
+			if playback.played {
+				// A half still playing what a move left counts only once that ends.
+				let now = [
+					video_outcome.failure.as_ref().filter(|_| video.running().is_none()),
+					audio_outcome.failure.as_ref().filter(|_| audio.running().is_none()),
+				]
+				.into_iter()
+				.flatten()
+				.map(|failure| failure.reason.clone())
+				.reduce(|video, audio| format!("{video}; {audio}"));
+				if failure.as_ref() != Some(&now) {
+					self.output.send(Event::Failure(now.clone()));
+					failure = Some(now);
+				}
+			}
 
 			// Claim only for the media downloading: the best rendition video would switch to, and
 			// the audio it covers.
@@ -837,7 +900,8 @@ impl<O: Output> Media<O> {
 			"video",
 			arranged,
 			|binding, name, config, reference| async move {
-				let decoder = self.output.decoder(&config).await?;
+				let decoder = self.output.decoder(&config).await.map_err(Refusal::Skipped)?;
+				let format = catalog::hang::Wire::try_from(&config).map_err(|err| Refusal::Skipped(err.into()))?;
 				// Retain future groups without increasing the startup delay.
 				let fixed = self.config.fixed_delay();
 				let mut target = Target::video(fixed.map_or(Mode::Auto(Duration::ZERO), Mode::Fixed), &config);
@@ -867,8 +931,8 @@ impl<O: Output> Media<O> {
 						hang::catalog::Reference::track(&config, &name),
 						playout.subscription(moq_net::track::Subscription::default().with_ranges([range])),
 					)
-					.await?;
-				let format = catalog::hang::Wire::try_from(&config)?;
+					.await
+					.map_err(|err| Refusal::Failed(err.into()))?;
 				// The playout delay is the target latency, and the max how late a group may be.
 				let mut track = playout.consumer(subscriber, format);
 				// Ready only once the track answers with media, so a replacement swaps in with
@@ -877,7 +941,10 @@ impl<O: Output> Media<O> {
 				// skip, and the frames that drain a stopped group are padding.
 				let mut stopped = None;
 				let first = loop {
-					let read = track.read().await?.context("the track ended before its first frame")?;
+					let read = track.read().await.map_err(|err| Refusal::Failed(err.into()))?;
+					// It finished, so there was nothing to play rather than something cut short.
+					let read = read
+						.ok_or_else(|| Refusal::Skipped(anyhow::anyhow!("the track ended before its first frame")))?;
 					target.read(&track, &read);
 					match &read {
 						moq_mux::container::Read::Frame { group, .. } if stopped != Some(*group) => break read,
@@ -928,8 +995,13 @@ impl<O: Output> Media<O> {
 					#[cfg(feature = "speaker")]
 					crate::audio::Output::Speaker(_) => {}
 				}
+				let prepared = moq_audio::decode::Consumer::prepare(&config, decode)
+					.map_err(|err| Refusal::Skipped(err.into()))?;
+				// Subscribing reads the container too, but can't tell a bad one from a failed track.
+				catalog::hang::Wire::try_from(&config).map_err(|err| Refusal::Skipped(err.into()))?;
 				// Through the binding, which follows a cold claim onto its job.
-				let consumer = moq_audio::decode::Consumer::from_binding(&binding, &config, &name, decode).await?;
+				let consumer =
+					(prepared.subscribe(&binding, &name).await).map_err(|err| Refusal::Failed(err.into()))?;
 				Ok(AudioReady {
 					name,
 					reference,
@@ -960,7 +1032,7 @@ async fn open_first<C, T, F>(
 ) -> Opened<T>
 where
 	C: hang::catalog::Reference + Clone,
-	F: Future<Output = anyhow::Result<T>>,
+	F: Future<Output = Result<T, Refusal>>,
 {
 	/// Where a candidate is in being tried.
 	#[derive(Clone, Copy, PartialEq, Eq)]
@@ -972,16 +1044,19 @@ where
 	}
 
 	let mut rejected = Vec::new();
-	let mut reject = |name: &str, err: &dyn std::fmt::Display| {
-		tracing::warn!(track = name, %err, "cannot play {kind} rendition");
-		rejected.push(format!("{kind} `{name}`: {err}"));
+	let mut reject = |name: &str, refusal: Refusal| {
+		let refusal = refusal.context(|err| {
+			tracing::warn!(track = name, err, "cannot play {kind} rendition");
+			format!("{kind} `{name}`: {err}")
+		});
+		rejected.push((name.to_string(), refusal));
 	};
 	// Each candidate's broadcast request, issued up front so every one is asked at once.
 	let mut bound = Vec::new();
 	for (name, config, reference) in candidates {
 		match source.bind(config.broadcast()) {
 			Ok(binding) => bound.push((name, config, reference, binding, Attempt::Waiting)),
-			Err(err) => reject(&name, &err),
+			Err(err) => reject(&name, Refusal::Failed(err.into())),
 		}
 	}
 	// The rank of the best attempt opening: only a candidate ranked above it is worth starting.
@@ -1004,7 +1079,7 @@ where
 				Poll::Pending => {}
 				Poll::Ready(Err(err)) => {
 					*attempt = Attempt::Rejected;
-					reject(name, &err);
+					reject(name, Refusal::Failed(err.into()));
 				}
 				Poll::Ready(Ok(_)) => {
 					*attempt = Attempt::Opening;
@@ -1050,10 +1125,10 @@ where
 					outranked: (!pending.is_empty()).then(|| Outranked(Arc::new(pending))),
 				};
 			}
-			Some((index, Err(err))) => {
+			Some((index, Err(refusal))) => {
 				let (name, .., attempt) = &mut bound[index];
 				*attempt = Attempt::Rejected;
-				reject(name, &format!("{err:#}"));
+				reject(name, refusal);
 			}
 		}
 	}
@@ -1123,10 +1198,89 @@ impl Ready for AudioReady {
 struct Opened<T> {
 	/// The first candidate that opened, if any did.
 	ready: Option<T>,
-	/// Why each candidate before it didn't.
-	rejected: Vec<String>,
+	/// The name of each candidate before it that didn't, and why.
+	rejected: Vec<(String, Refusal)>,
 	/// The candidates ranked above `ready` whose broadcasts are still pending.
 	outranked: Option<Outranked>,
+}
+
+/// Why a rendition didn't open.
+#[derive(Debug)]
+enum Refusal {
+	/// Nothing was cut short: this build can't play it, or it finished without media.
+	Skipped(anyhow::Error),
+	/// Its broadcast or track failed before its first frame.
+	Failed(anyhow::Error),
+}
+
+impl Refusal {
+	/// Replace the reason with what `describe` makes of it, causes included.
+	fn context(self, describe: impl FnOnce(String) -> String) -> Self {
+		let describe = |err: anyhow::Error| anyhow::Error::msg(describe(format!("{err:#}")));
+		match self {
+			Self::Skipped(err) => Self::Skipped(describe(err)),
+			Self::Failed(err) => Self::Failed(describe(err)),
+		}
+	}
+}
+
+impl std::fmt::Display for Refusal {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Skipped(err) | Self::Failed(err) => write!(f, "{err}"),
+		}
+	}
+}
+
+/// How a half came to have nothing to play.
+#[derive(Default)]
+struct Outcome {
+	/// The rendition it last played reached the end of its track.
+	finished: bool,
+	/// Its renditions then failed to open.
+	failure: Option<Failure>,
+}
+
+impl Outcome {
+	/// The catalog now lists `renditions`. A publisher ending a ladder retracts it rung by rung, so
+	/// after one played to its end, a rung that failed and then left was ending too.
+	fn received<C>(&mut self, renditions: &std::collections::BTreeMap<String, C>) {
+		let finished = self.finished;
+		self.failure
+			.take_if(|failure| finished && !failure.renditions.iter().any(|name| renditions.contains_key(name)));
+	}
+}
+
+/// Renditions that failed before their first frame.
+struct Failure {
+	renditions: Vec<String>,
+	/// Why each did.
+	reason: String,
+}
+
+impl Failure {
+	/// What failed in `rejected`, if any of it did rather than was skipped.
+	fn of(rejected: &[(String, Refusal)]) -> Option<Self> {
+		let (renditions, reasons): (Vec<_>, Vec<_>) = rejected
+			.iter()
+			.filter(|(_, refusal)| matches!(refusal, Refusal::Failed(_)))
+			.map(|(name, refusal)| (name.clone(), refusal.to_string()))
+			.unzip();
+		(!renditions.is_empty()).then(|| Self {
+			renditions,
+			reason: reasons.join("; "),
+		})
+	}
+}
+
+/// Whether a rendition still in the catalog already played to its end, which leaves the others
+/// nothing it didn't carry. One the catalog replaced ended only for its replacement to play on.
+fn played_out<'a, C: hang::catalog::Reference + 'a>(
+	mut enabled: impl Iterator<Item = (&'a String, &'a C)>,
+	source: &moq_mux::Source,
+	playback: &Playback,
+) -> bool {
+	enabled.any(|(name, config)| playback.finished(&Track::of(source, config, name)))
 }
 
 /// A video rendition subscribed, answering, and with its decoder open, ready to play.
@@ -1917,8 +2071,10 @@ mod tests {
 		);
 	}
 
+	/// A replacement encoder's only group lands later than the age budget allows. No later keyframe
+	/// follows for the player to skip to, so it catches up through the group and shows its tail.
 	#[tokio::test]
-	async fn an_evicted_replacement_gop_gives_way_to_the_next_replacement() {
+	async fn a_replacement_gop_past_the_budget_plays_its_tail() {
 		struct Passthrough(Option<moq_video::Frame>);
 		impl crate::video::Decoder for Passthrough {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
@@ -1987,7 +2143,7 @@ mod tests {
 			let producer = video.as_mut();
 			match at {
 				0 | 20 | 40 => producer.unwrap().write(picture(at, at == 0)).unwrap(),
-				// A burst longer than the age budget evicts this replacement's only keyframe.
+				// A burst longer than the age budget, behind this replacement's only keyframe.
 				1_000 => {
 					let producer = producer.unwrap();
 					producer.discontinuity().unwrap();
@@ -2012,7 +2168,11 @@ mod tests {
 		}
 		video_task.await.unwrap().unwrap();
 		assert_eq!(shown[..3], [0, 20, 40], "{shown:?}");
-		assert_eq!(shown.len(), 6, "the next replacement plays: {shown:?}");
+		assert!(shown.contains(&1_280), "the late group's tail was cut: {shown:?}");
+		assert!(
+			shown.ends_with(&[5_000, 5_020, 5_040]),
+			"the next replacement plays: {shown:?}"
+		);
 	}
 
 	/// A mono PCM rendition, published and named in the catalog until dropped.
@@ -2504,6 +2664,7 @@ mod tests {
 				| Event::Trimmed { .. }
 				| Event::Online(_)
 				| Event::Offline
+				| Event::Failure(_)
 				| Event::Catalog(_)
 				| Event::Rendition { .. }
 				| Event::Grant(_) => {}

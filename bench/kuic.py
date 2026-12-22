@@ -141,9 +141,7 @@ def environment():
         # The benches read it as a nonzero u8, and would panic on anything else after building
         if not (count.isdigit() and 1 <= int(count) <= 255):
             raise Refused(f"KUIC_BENCH_MAX_PATHS={paths} needs a path count from 1 to 255 after `{end}:`")
-    # rind reads VALGRIND_BUG_494162 at compile time to skip the ADX check Valgrind's CPUID fails
-    # (sh/rs/instructions.sh), so Callgrind can run the native builds for attribution.
-    env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0", VALGRIND_BUG_494162="1")
+    env = dict(os.environ, MBX_DISABLE="1", CARGO_INCREMENTAL="0")
     cargo_home = os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")).rstrip("/")
     flags = os.environ.get("RUSTFLAGS", "")
     env["RUSTFLAGS"] = f"{flags + ' ' if flags else ''}--remap-path-prefix={cargo_home}=/cargo"
@@ -322,64 +320,37 @@ def rows(report, touched):
     return result
 
 
-def callgrind(binaries, bench, scratch):
-    """Per-function instructions of one run of `bench` on each side, by Callgrind, largest changes first."""
-    profile = {}
-    for side, binary in binaries.items():
-        out = scratch / f"callgrind.{side}.{bench}"
-        # With no arguments, swole's harness calls each row once after its setup: the same work on each side.
-        run(
-            [
-                "nix",
-                "run",
-                "--inputs-from",
-                ROOT,
-                "swole#valgrind",
-                "--",
-                "--tool=callgrind",
-                "--quiet",
-                f"--callgrind-out-file={out}",
-                binary,
-            ],
-            stdout=subprocess.DEVNULL,
-            cwd=ROOT,
+def inspect(name, base, env):
+    """The hottest functions of one row whose instructions moved from `base`, largest changes first."""
+    env = dict(env, RUSTFLAGS=os.environ.get("RUSTFLAGS", ""))  # As `count` passes it
+    command = [ROOT / "sh/rs/instructions.sh", "inspect", name, base]
+    text = run(command, stdout=subprocess.PIPE, text=True, env=env).stdout
+    log(text)  # The table holds only functions; the source lines and assembly that moved are here
+    return sorted((d for d in functions(text) if d[0]), key=lambda d: -abs(d[0]))
+
+
+def functions(text):
+    """Each function's change in instructions, from the function table `swole inspect` prints against a base."""
+    header = "| function | cycles | instructions | code bytes |\n|---|---:|---:|---:|\n"
+    _, found, table = text.partition(header)
+    if not found:
+        raise Refused("swole inspect printed no function table")
+    result = []
+    for line in table.split("\n\n", 1)[0].splitlines():
+        # From the right, since a function's name can hold an escaped `|`
+        name, _, instructions, _ = line.removeprefix("| ").removesuffix(" |").rsplit(" | ", 3)
+        match = re.fullmatch(
+            r"(?P<was>[\d,]+) → (?P<now>[\d,]+)(?: \(\S+%\))?|(?P<only>[\d,]+) \((?P<side>base|head), \w+\)",
+            instructions,
         )
-        profile[side] = {}
-        # swole's harness dumps a part per row (`out.1`, `out.2`, ...), leaving `out` the empty
-        # remainder, and callgrind_annotate reads only its first file, so each part is summed.
-        for part in [out, *scratch.glob(f"{out.name}.*")]:
-            text = subprocess.run(
-                [
-                    "nix",
-                    "shell",
-                    "--inputs-from",
-                    ROOT,
-                    "swole#valgrind",
-                    "--command",
-                    "callgrind_annotate",
-                    "--inclusive=no",
-                    "--threshold=100",
-                    str(part),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                cwd=ROOT,
-            ).stdout
-            for name, ir in functions(text).items():
-                profile[side][name] = profile[side].get(name, 0) + ir
-    names = set(profile["base"]) | set(profile["head"])
-    deltas = [(profile["head"].get(n, 0) - profile["base"].get(n, 0), n) for n in names]
-    return sorted((d for d in deltas if d[0]), key=lambda d: -abs(d[0]))[:15]
-
-
-def functions(annotate):
-    """callgrind_annotate's per-function Ir, summed over any file a function appears under."""
-    result = {}
-    for line in annotate.splitlines():
-        match = re.match(r"\s*([\d,]+)\s+(?:\([^)]*\)\s+)?(?:[^:]*:)?(\S.*?)(?:\s+\[[^\]]*\])?$", line)
-        if match and "PROGRAM TOTALS" not in line:
-            result[match[2]] = result.get(match[2], 0) + int(match[1].replace(",", ""))
+        if not match:
+            raise Refused(f"swole inspect printed instructions this cannot read: {instructions}")
+        value = lambda group: int(match[group].replace(",", ""))  # noqa: E731
+        if match["side"]:
+            delta = value("only") if match["side"] == "head" else -value("only")
+        else:
+            delta = value("now") - value("was")
+        result.append((delta, name))
     return result
 
 
@@ -948,12 +919,10 @@ def main(argv=None):
             binaries = {"base": build(sides.tree, "base", env), "head": build(Path.cwd(), "head", env)}
         both = [name for name in TARGETS if name in binaries.get("base", {}) and name in binaries.get("head", {})]
         for bench in sorted({target(r.name) for r in missed} & set(both)):
-            # The bench's worst miss stands for it: one Callgrind run a side takes a while.
+            # The bench's worst miss stands for it, since each row is inspected in a run of its own.
+            worst = max((r for r in missed if target(r.name) == bench), key=lambda r: abs(change(r.base, r.head)))
             attribution.append(
-                (
-                    f"Instructions by function, one run of every {bench} row (Callgrind)",
-                    callgrind({s: binaries[s][bench] for s in ("base", "head")}, bench, scratch),
-                )
+                (f"Instructions by function, {local(worst.name)} (SwoleSim)", inspect(worst.name, sides.counted, env))
             )
         if args.mode == "compare":
             sizes = {name: (text_size(binaries["base"][name]), text_size(binaries["head"][name])) for name in both}

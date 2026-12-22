@@ -1654,7 +1654,12 @@ impl Connection {
 		mut client: Client,
 		policy: crate::Result<moq_net::Reconnect<crate::connect::Addr, Error>>,
 	) -> crate::Result<()> {
-		let mut policy = policy?;
+		// What failed in the dial in flight, for the error if it runs out its deadline.
+		let record = crate::failover::Record::default();
+		let mut policy = policy?.with_expired({
+			let record = record.clone();
+			move |failure| Error::expired(failure, record.take())
+		});
 		// The dial in flight, and the address it was asked for. It owns its client, so a
 		// fresh port can replace the loop's between walks.
 		let mut dial: Option<(url::Url, std::pin::Pin<Box<Handshake>>)> = None;
@@ -1719,6 +1724,8 @@ impl Connection {
 							Ok(handshake) => {
 								if policy.probed(kio::clock::now(), Ok(())) {
 									tracing::info!(peer = %Endpoint(&url), "QUIC reachable again; leaving the WebSocket fallback");
+									// The last dial's failures are not this handshake's.
+									record.take();
 									dial = Some((url, handshake));
 								}
 							}
@@ -1772,7 +1779,9 @@ impl Connection {
 				Action::Dial(attempt) => {
 					let url = attempt.target().url().clone();
 					let client = client.clone();
-					dial = Some((url, Box::pin(async move { client.dial(attempt).await })));
+					record.take();
+					let record = record.clone();
+					dial = Some((url, Box::pin(async move { client.dial(attempt, &record).await })));
 				}
 				Action::Established(session) => {
 					if let Some(info) = pending.take() {
@@ -3902,7 +3911,7 @@ mod tests {
 		let mut client = config.init(Default::default()).unwrap();
 		let dial = serve.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let transport = dial(false);
 				Box::pin(async move {
 					let session = connect_session(&moq, transport.await).await?;
@@ -4083,7 +4092,7 @@ mod tests {
 		let mut client = config.init(Default::default()).unwrap();
 		let stall = stalled.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let skips = skips.clone();
 				let withhold = addr.url() == &stall;
 				Box::pin(async move {
@@ -4142,7 +4151,7 @@ mod tests {
 			.with_credentials(vec!["connection".parse().unwrap(), "publish".parse().unwrap()]);
 		let server_dial = server_origin.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |_addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |_addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let server_origin = server_dial.clone();
 				Box::pin(async move {
 					let versions = moq_net::Versions::from(version);
@@ -4231,7 +4240,7 @@ mod tests {
 		let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		let counted = attempts.clone();
 		client.dialer = Some(std::sync::Arc::new(
-			move |_addr: crate::connect::Addr, moq: moq_net::Client| {
+			move |_addr: crate::connect::Addr, moq: moq_net::Client, _| {
 				let attempt = counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 				Box::pin(async move {
 					if attempt == 0 {

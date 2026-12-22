@@ -190,7 +190,7 @@ type TrackProducer struct {
 	inner *ffi.MoqTrackProducer
 }
 
-// Demand returns a watch-only handle to the track's name and the group its subscribers want.
+// Demand returns a watch-only handle to the track's name, its subscribers, and their group requests.
 func (t *TrackProducer) Demand() (*TrackDemand, error) {
 	inner, err := t.inner.Demand()
 	if err != nil {

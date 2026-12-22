@@ -21,11 +21,9 @@ fn eviction_keeps_only_decodable_media_inside_the_age_window() {
 	buffer.pop();
 	assert_eq!(buffer.bytes, 7);
 	buffer.push(frame(260, false), age);
-	assert!(buffer.frames.is_empty(), "no retained keyframe");
-	assert_eq!(buffer.bytes, 0);
 	buffer.push(frame(280, false), age);
-	assert!(buffer.frames.is_empty(), "cannot resume on a dependent picture");
-	buffer.push(frame(300, true), age);
+	assert_eq!(buffer.frames.len(), 3, "no later keyframe to resume at");
+	assert_eq!(buffer.push(frame(300, true), age), 3);
 	assert_eq!(buffer.bytes, 7);
 }
 
@@ -78,13 +76,13 @@ fn age_expiry_finds_a_reordered_picture_behind_the_front() {
 	}
 	buffer.pop();
 	buffer.push(frame(150, false), age);
-	assert!(
-		buffer.frames.is_empty(),
+	buffer.push(frame(160, true), age);
+	assert_eq!(
+		buffer.frames.len(),
+		1,
 		"the 33ms picture expired behind the 99ms reference"
 	);
-	assert_eq!(buffer.bytes, 0);
-	buffer.push(frame(160, true), age);
-	assert_eq!(buffer.frames.len(), 1);
+	assert_eq!(buffer.bytes, 7);
 }
 
 #[test]
@@ -102,4 +100,21 @@ fn shrinking_delay_preserves_references_until_the_decoder_catches_up() {
 	assert_eq!(buffer.push(frame(366, false), short), 0);
 	assert_eq!(buffer.push(frame(433, true), short), 3);
 	assert_eq!(buffer.oldest().unwrap().as_millis().unwrap(), 433);
+}
+
+#[test]
+fn a_backlog_older_than_the_budget_resumes_at_its_newest_keyframe() {
+	let mut buffer = Buffer::default();
+	let age = Duration::from_millis(100);
+	for (ms, keyframe) in [(0, true), (40, false), (50, true), (60, false)] {
+		buffer.push(frame(ms, keyframe), age);
+	}
+	assert_eq!(buffer.push(frame(300, false), age), 2);
+	assert_eq!(buffer.oldest().unwrap().as_millis().unwrap(), 50);
+	assert_eq!(
+		buffer.push(frame(340, false), age),
+		0,
+		"its group is all there is to play"
+	);
+	assert_eq!(buffer.frames.len(), 4);
 }

@@ -377,12 +377,16 @@ impl<T> Tasks<T> {
 			Some(index) => index,
 			None => {
 				let index = self.children.len();
-				// Many sets only ever hold one long-lived task, and a slot never frees its
-				// room, so the first is sized exactly rather than to `Vec`'s minimum of four.
-				// A set that reaches two grows its slot and waker vectors one extra time, once.
+				// Many sets only ever hold one or two long-lived tasks, and a slot never frees
+				// its room, so the slab doubles from one rather than from `Vec`'s minimum of
+				// four. A set that reaches four grows its vectors two extra times, once.
+				if index == self.children.capacity() {
+					self.children.reserve_exact(index.max(1));
+				}
+				if index == self.wakers.capacity() {
+					self.wakers.reserve_exact(index.max(1));
+				}
 				if index == 0 {
-					self.children.reserve_exact(1);
-					self.wakers.reserve_exact(1);
 					self.chunks.reserve_exact(1);
 				}
 				if index.is_multiple_of(CHUNK_SLOTS) {

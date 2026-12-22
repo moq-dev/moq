@@ -88,7 +88,7 @@ export default class MoqWatchUi extends HTMLElement {
 			centerPlay(effect, watch),
 			bufferingIndicator(effect, state.indicators),
 			offlineIndicator(effect, state.indicators),
-			refusedIndicator(effect, state.indicators),
+			refusedIndicator(effect, watch, state.indicators),
 			unsupportedIndicator(effect, state.indicators),
 			hiddenIndicator(effect, watch),
 		);

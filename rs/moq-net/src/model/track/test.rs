@@ -225,14 +225,14 @@ proptest::proptest! {
 					gone.insert(run.clone());
 				}
 			}
-			proptest::prop_assert_eq!(&gone, &state.data.drops.gone);
+			proptest::prop_assert!(gone.iter().eq(state.data.drops.gone.iter()));
 			let mut old = RangeSet::new();
 			for (run, hole) in state.data.drops.map.iter() {
 				if hole.stale_budget().is_some() {
 					old.insert(run.clone());
 				}
 			}
-			proptest::prop_assert_eq!(&old, &state.data.drops.old);
+			proptest::prop_assert!(old.iter().eq(state.data.drops.old.iter()));
 			let finals = state.data.drops.map.iter().filter(|(_, hole)| hole.stale_budget().is_none()).count();
 			proptest::prop_assert_eq!(finals, state.data.drops.finals);
 			let stale = state.data.drops.map.len() - finals;
@@ -6702,6 +6702,159 @@ fn a_received_copy_places_a_live_join_only_from_its_upstreams_answer() {
 	producer.answer_join(0, Some(Duration::from_millis(2)), None, Some(9), Duration::MAX);
 	assert_eq!(placed(&mut later), Some(9));
 	assert_eq!(placed(&mut behind), Some(7), "an earlier reader stays where it started");
+}
+
+/// A waiter that counts its wakes.
+#[cfg(feature = "async")]
+fn counted() -> (Arc<std::sync::atomic::AtomicUsize>, kio::Waiter) {
+	struct Count(Arc<std::sync::atomic::AtomicUsize>);
+	impl std::task::Wake for Count {
+		fn wake(self: Arc<Self>) {
+			self.0.fetch_add(1, Ordering::SeqCst);
+		}
+	}
+	let count = Arc::<std::sync::atomic::AtomicUsize>::default();
+	let waker = std::task::Waker::from(Arc::new(Count(count.clone())));
+	(count, kio::Waiter::new(waker))
+}
+
+/// Each way a reader waits on its live join, as a poll of it that parks until then.
+#[cfg(feature = "async")]
+type JoinWait = (&'static str, fn(&mut Subscriber, &kio::Waiter) -> bool);
+
+#[cfg(feature = "async")]
+const JOIN_WAITS: [JoinWait; 4] = [
+	("group", |reader, waiter| reader.poll_recv_group(waiter).is_pending()),
+	("start", |reader, waiter| reader.poll_start(waiter).is_pending()),
+	("drop", |reader, waiter| reader.poll_drop(waiter).is_pending()),
+	("anchors", |reader, waiter| {
+		reader.poll_place_anchors(waiter);
+		true
+	}),
+];
+
+/// A lite-07 copy holding group 9, whose upstream answers its joins.
+#[cfg(feature = "async")]
+fn answering_copy() -> Producer {
+	let producer = track_producer("test", Info::timed());
+	producer.received();
+	producer.anchored();
+	producer.answers_joins();
+	write_group(&producer, 9);
+	producer
+}
+
+#[cfg(feature = "async")]
+fn join_within(max: Option<Duration>) -> Subscription {
+	Subscription::default().with_ranges([Range::from(Start::Live {
+		min: Some(Duration::ZERO),
+		max,
+	})])
+}
+
+/// An upstream's join answer wakes the readers waiting on one, however each waits, and polls
+/// no reader whose join is settled: an audience would otherwise pay for every viewer that
+/// joins it. Forgetting answers wakes nobody.
+#[test]
+#[cfg(feature = "async")]
+fn a_join_answer_wakes_only_the_readers_waiting_on_one() {
+	for (name, wait) in JOIN_WAITS {
+		let producer = answering_copy();
+		let mut settled: Vec<_> = JOIN_WAITS
+			.map(|(name, wait)| (name, wait, producer.subscribe(join_within(None))))
+			.into();
+		producer.answer_join(0, Some(Duration::ZERO), None, Some(9), Duration::MAX);
+		let settled: Vec<_> = settled
+			.iter_mut()
+			.map(|(settled, wait, reader)| {
+				assert_eq!(drain_groups(reader), [9]);
+				let (wakes, waiter) = counted();
+				// Its start is known, so only the other reads still park.
+				assert_eq!(wait(reader, &waiter), *settled != "start", "{settled}");
+				(*settled, wakes, waiter)
+			})
+			.collect();
+
+		let mut joiner = producer.subscribe(join_within(None));
+		let (wakes, waiter) = counted();
+		assert!(wait(&mut joiner, &waiter), "{name}: waits on its answer");
+		let polled = |case: &str| {
+			for (settled, wakes, _) in &settled {
+				assert_eq!(
+					wakes.load(Ordering::SeqCst),
+					0,
+					"{case}: polled a settled {settled} read"
+				);
+			}
+		};
+		polled("another viewer joined");
+
+		producer.retain_joins(|_, _, _| false);
+		assert_eq!(wakes.load(Ordering::SeqCst), 0, "{name}: forgetting an answer woke it");
+		polled("an answer was forgotten");
+
+		producer.answer_join(1, Some(Duration::ZERO), None, Some(9), Duration::MAX);
+		polled("another viewer's join was answered");
+		assert!(wakes.load(Ordering::SeqCst) > 0, "{name}: its answer woke it");
+		assert_eq!(
+			joiner.resolved_range(0).map(|resolved| resolved.start),
+			Some(9),
+			"{name}"
+		);
+	}
+}
+
+/// An answer that can't place a reader's join, with nothing to deliver or under a budget
+/// narrower than its own, still wakes it, and it waits on: the next answer wakes it again.
+#[test]
+#[cfg(feature = "async")]
+fn a_joiner_an_answer_fails_wakes_and_waits_for_the_next() {
+	for (name, wait) in JOIN_WAITS {
+		let producer = answering_copy();
+		let mut joiner = producer.subscribe(join_within(None));
+		let (wakes, waiter) = counted();
+		for (id, (start, budget)) in [(None, Duration::MAX), (Some(9), Duration::from_secs(1))]
+			.into_iter()
+			.enumerate()
+		{
+			assert!(wait(&mut joiner, &waiter), "{name}");
+			wakes.store(0, Ordering::SeqCst);
+			producer.answer_join(id as u64, Some(Duration::ZERO), None, start, budget);
+			assert!(wakes.load(Ordering::SeqCst) > 0, "{name}: {start:?} within {budget:?}");
+			assert!(
+				joiner.resolved_range(0).is_none(),
+				"{name}: {start:?} within {budget:?}"
+			);
+		}
+		assert!(wait(&mut joiner, &waiter), "{name}");
+		wakes.store(0, Ordering::SeqCst);
+		producer.answer_join(2, Some(Duration::ZERO), None, Some(9), Duration::MAX);
+		assert_eq!(wakes.load(Ordering::SeqCst), 1, "{name}");
+		assert_eq!(
+			joiner.resolved_range(0).map(|resolved| resolved.start),
+			Some(9),
+			"{name}"
+		);
+	}
+}
+
+/// A joiner whose upstream never answers wakes when the track ends, finished or dropped.
+#[test]
+#[cfg(feature = "async")]
+fn an_unanswered_joiner_wakes_when_the_track_ends() {
+	for (name, wait) in JOIN_WAITS {
+		for finished in [true, false] {
+			let mut producer = answering_copy();
+			let mut joiner = producer.subscribe(join_within(None));
+			let (wakes, waiter) = counted();
+			assert!(wait(&mut joiner, &waiter), "{name}");
+			if finished {
+				producer.finish_at(Position::group(10)).unwrap();
+			}
+			drop(producer);
+			assert!(wakes.load(Ordering::SeqCst) > 0, "{name}: finished={finished}");
+		}
+	}
 }
 
 /// A relay's cache ceiling caps the live join its copy asks upstream, so the answer comes
@@ -28546,6 +28699,46 @@ fn unread_window_follows_the_fastest_reader() {
 	write_numbered(&mut live, 2..3, None);
 	let _next = producer.append_next().unwrap();
 	assert_eq!(pool.pinned(), fixed);
+}
+
+/// A copy no flight refills keeps what its fastest reader has yet to take once its writer
+/// paces, so those bytes count as pinned, a reader from before that included. Finishing pins
+/// the whole copy instead, never both.
+#[test]
+#[cfg(feature = "async")]
+fn a_paced_edge_pins_its_unread_window() {
+	let noop = kio::Waiter::noop();
+	let (pool, producer) = pooled(4 * 1024 * 1024);
+	let mut live = producer.append_next().unwrap();
+	let mut reader = live.consume();
+	let fixed = pool.pinned();
+	write_numbered(&mut live, 0..4, None);
+	assert_eq!(pool.pinned(), fixed, "an unpaced writer's copy sheds anything");
+
+	assert!(live.poll_paced(&noop, 0, crate::model::pace::AHEAD).is_ready());
+	let payload = numbered(0).len() as u64;
+	assert!(pool.pinned() >= fixed + 4 * payload, "the reader joined before pacing");
+	pool.resize(0);
+	assert_eq!(live.handle().shed_growing(u64::MAX, u64::MAX), 0, "nothing was taken");
+	assert_eq!(read_numbered(&mut reader), Some(0));
+	assert!(
+		live.handle().shed_growing(u64::MAX, u64::MAX) >= payload,
+		"one was taken"
+	);
+	for index in 1..4 {
+		assert_eq!(read_numbered(&mut reader), Some(index));
+	}
+	assert_eq!(pool.pinned(), fixed, "all of it was taken");
+
+	write_numbered(&mut live, 4..6, None);
+	assert!(pool.pinned() >= fixed + 2 * payload);
+	let handle = live.handle();
+	live.finish().unwrap();
+	assert_eq!(pool.pinned(), handle.cache_size(), "a finished edge counts once");
+	drop(reader);
+	assert_eq!(pool.pinned(), handle.cache_size());
+	drop((handle, producer));
+	assert_eq!((pool.pinned(), pool.used()), (0, 0));
 }
 
 /// Only the last delivery to shed a canonical frame frees its payload.

@@ -559,6 +559,7 @@ tags = ["tooling"]
 paths = [
     "sh/api-diff/scope.test.py",
     "sh/api-diff/scope.py",
+    "sh/api-diff/floors.py",
     "sh/changed.sh",
     "sh/flake-inputs.py",
     "sh/rs/lock-seeds.py",
@@ -572,6 +573,22 @@ paths = [
     ".cargo/",
 ]
 run = "python3 sh/api-diff/scope.test.py"
+
+[tests.tooling-floors]
+tier = "pr"
+tags = ["tooling"]
+paths = [
+    "sh/api-diff/floors.test.py",
+    "sh/api-diff/floors.py",
+    "sh/api-diff/run.sh",
+    "sh/jq.sh",
+    "**/package.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rs/**/Cargo.toml",
+    "**/pyproject.toml",
+]
+run = "python3 sh/api-diff/floors.test.py"
 
 [tests.tooling-reexports]
 tier = "pr"

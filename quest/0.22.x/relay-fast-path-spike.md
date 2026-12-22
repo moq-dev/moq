@@ -29,7 +29,6 @@ Public API: none (spike). Wire: none.
 
 ## Required
 
-- [Join wake](/quest/0.22.x/join-wake.md) - removes a cost the spike's baseline would otherwise include
 - [Idle session polls](/quest/0.22.x/idle-session-polls.md) - removes a cost the spike's baseline would otherwise include
 
 ## Related

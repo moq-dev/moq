@@ -7,9 +7,17 @@
  * network, metadata) for the *active* tile only, read straight off that tile's
  * `<moq-watch>` `broadcast`/decoder signals.
  *
- * Audio policy: only the active tile plays sound. Clicking a tile makes it
- * active (and is the user gesture that lets its audio start); every other tile
- * is muted.
+ * Audio policy: only the active tile plays sound. Clicking a tile, or unmuting it
+ * from its controls, makes it active (and is the user gesture that lets its audio
+ * start); every other tile is muted. No tile is active until the viewer picks one.
+ *
+ * Preview policy: a broadcast advertising a `thumbnail` still shows it while
+ * idle, refreshed each time the tile comes on screen, and plays video only while
+ * the tile is hovered, keyboard-focused or, on touch, tapped (muted unless it is
+ * the active tile, whose sound plays either way). Letting go releases
+ * the video and restores a fresh still. Offscreen tiles drop their connection,
+ * so they hold no subscription at all, except the active tile, which keeps its
+ * sound and stats. See preview.ts.
  *
  * The per-stream metadata rides on a separate `meta.json` track within the active
  * broadcast (advertised in the catalog's `metadata` list); we subscribe to it off
@@ -21,9 +29,10 @@ import { Duration, now } from "@moq/clock";
 import * as Json from "@moq/json";
 import "@moq/watch/element"; // defines <moq-watch>
 import "@moq/watch/ui"; // defines <moq-watch-ui>
-import { Hang, Net, Signals } from "@moq/watch";
+import { Hang, Net, Signals, Thumbnail } from "@moq/watch";
 import type MoqWatch from "@moq/watch/element";
 import MoqWatchSupport from "@moq/watch/support/element";
+import { type Activation, engaged, preview, unmuted } from "./preview";
 import { bufferBars, formatBitrate, formatFps, graph, renderRows } from "./viz";
 
 /** Re-exported so bundlers keep the `<moq-watch-support>` element registration. */
@@ -64,8 +73,8 @@ const prefixInput = new Signals.Signal("");
 // Active broadcasts announced under the prefix (full paths), sorted.
 const broadcasts = new Signals.Signal<string[]>([]);
 
-// The active tile: the only one that plays audio. undefined => all muted.
-const active = new Signals.Signal<string | undefined>(undefined);
+// The active tile: the only one that plays audio, and whether a touch chose it. undefined => all muted.
+const active = new Signals.Signal<Activation | undefined>(undefined);
 
 // The active tile's <moq-watch> element, or undefined when nothing is active.
 // The right-hand stats panel reads everything off this.
@@ -133,13 +142,126 @@ function createTile(name: string): WatchTile {
 
 	const player = document.createElement("moq-watch-ui");
 	player.appendChild(watch);
-	el.append(label, player);
+
+	// The still shown in place of the player while the tile idles.
+	const still = document.createElement("img");
+	still.className = "block w-full h-auto bg-black";
+	still.alt = `Latest still of ${labelText.textContent}`;
+	still.hidden = true;
+	el.append(label, still, player);
+
+	// Focusable, so a keyboard can preview a tile as a pointer does.
+	el.tabIndex = 0;
 
 	const effects = new Signals.Effect();
 
 	// Clicking anywhere in the tile makes it the active audio source. The click
 	// doubles as the user gesture browsers require before audio can start.
-	effects.event(el, "pointerdown", () => active.set(name));
+	// A touch has no hover, so a tap also previews the tile (see preview.ts). A touch commits on
+	// click, which follows only a completed tap: a swipe that scrolls past the tile starts with the
+	// same pointerdown but ends in pointercancel.
+	let touch = false;
+	effects.event(el, "pointerdown", (event) => {
+		touch = (event as PointerEvent).pointerType === "touch";
+		if (!touch) active.set({ name, touch: false });
+	});
+	effects.event(el, "click", () => {
+		if (touch) active.set({ name, touch: true });
+	});
+	effects.event(el, "keydown", (event) => {
+		// A key-driven click on the player's controls is no tap.
+		touch = false;
+		if (event.target === el && (event.key === "Enter" || event.key === " ")) {
+			event.preventDefault();
+			active.set({ name, touch: false });
+		}
+	});
+
+	// What the viewer is doing with the tile, each fed by the browser's own events.
+	const visible = new Signals.Signal(false);
+	const hovered = new Signals.Signal(false);
+	const focused = new Signals.Signal(false);
+	const box = new Signals.Signal<Hang.Catalog.ThumbnailBox | undefined>(undefined);
+	// Entries queue in order, so a batch ends with the current state.
+	const observer = new IntersectionObserver((entries) => {
+		const entry = entries.at(-1);
+		if (entry) visible.set(entry.isIntersecting);
+	});
+	observer.observe(el);
+	effects.cleanup(() => observer.disconnect());
+	// The rendition is chosen to cover the tile's device pixels, following resizes.
+	const resize = new ResizeObserver(([entry]) => {
+		if (entry) box.set({ width: Math.round(entry.contentRect.width * devicePixelRatio) });
+	});
+	resize.observe(el);
+	effects.cleanup(() => resize.disconnect());
+	// Touch fires enter and leave around every tap; taps preview through their activation instead.
+	const hover = (event: Event, on: boolean) => {
+		if ((event as PointerEvent).pointerType !== "touch") hovered.set(on);
+	};
+	effects.event(el, "pointerenter", (event) => hover(event, true));
+	effects.event(el, "pointerleave", (event) => hover(event, false));
+	// Only keyboard focus previews: a click focuses the tile too, and must not keep it playing
+	// once the pointer leaves. Judge the element that holds focus, which may sit in the
+	// player's shadow root, where the tile's own selectors cannot see.
+	effects.event(el, "focusin", (event) => {
+		const target = event.composedPath()[0];
+		focused.set(target instanceof Element && target.matches(":focus-visible"));
+	});
+	effects.event(el, "pointerdown", () => focused.set(false));
+	// Focus moving within the tile is settled by the focusin that follows.
+	effects.event(el, "focusout", (event) => {
+		if (!el.contains((event as FocusEvent).relatedTarget as Node | null)) focused.set(false);
+	});
+
+	const read = new Signals.Signal(false);
+	const thumbnail = new Thumbnail.Source({ broadcast: watch.broadcast, target: box });
+	effects.cleanup(() => thumbnail.close());
+	const reader = new Thumbnail.Reader({ source: thumbnail, enabled: read });
+	effects.cleanup(() => reader.close());
+
+	effects.run((effect) => {
+		const known = effect.get(watch.broadcast.out.catalog) !== undefined;
+		const view = preview({
+			visible: effect.get(visible),
+			thumbnail: known ? effect.get(thumbnail.out.track) !== undefined : undefined,
+			// The active tile keeps its sound while it shows the still; only a preview plays video.
+			engaged: engaged(name, {
+				hovered: effect.get(hovered),
+				focused: effect.get(focused),
+				active: effect.get(active),
+			}),
+			active: effect.get(active)?.name === name,
+		});
+		// Offscreen, a tile drops its connection and with it every subscription.
+		watch.connection.enabled.set(view.connect);
+		read.set(view.read);
+		// "never" releases the video subscription.
+		watch.visible = view.play ? "20%" : "never";
+		// Keep the last view while offscreen or loading, so the tile keeps its size.
+		if (!view.connect || (!view.play && !view.read)) return;
+		player.hidden = !view.play;
+		still.hidden = view.play;
+	});
+
+	// Size the still before it loads, so the tile doesn't jump when it arrives.
+	effects.run((effect) => {
+		const config = effect.get(thumbnail.out.config);
+		if (!config) return;
+		still.width = config.width;
+		still.height = config.height;
+	});
+
+	effects.run((effect) => {
+		const image = effect.get(reader.out.image);
+		if (!image) {
+			still.removeAttribute("src");
+			return;
+		}
+		const url = URL.createObjectURL(image);
+		still.src = url;
+		effect.cleanup(() => URL.revokeObjectURL(url));
+	});
 
 	// Follow the editable relay URL in its own effect. Keeping this separate from
 	// the active-state effect below is important: `watch.url =` reassigns a fresh
@@ -153,15 +275,21 @@ function createTile(name: string): WatchTile {
 	// keeps the video playing. This depends on `active` alone: reading the catalog here
 	// would re-assert `muted` on every catalog frame and clobber the player's mute button.
 	effects.run((effect) => {
-		const isActive = effect.get(active) === name;
+		const isActive = effect.get(active)?.name === name;
 		el.classList.toggle("border-emerald-500", isActive);
 		el.classList.toggle("border-neutral-800", !isActive);
 		watch.muted = !isActive;
 	});
 
+	// Unmuting through the player's own controls, such as from the keyboard, activates the tile,
+	// so only one tile ever plays sound.
+	effects.run((effect) => {
+		if (!effect.get(watch.controls.audio.muted)) active.set(unmuted(name, active.peek()));
+	});
+
 	// Show the speaker badge only while the active tile is downloading audio.
 	effects.run((effect) => {
-		const isActive = effect.get(active) === name;
+		const isActive = effect.get(active)?.name === name;
 		audioBadge.hidden = !(isActive && isDownloading(effect, watch, watch.audio));
 	});
 
@@ -220,7 +348,7 @@ const playersContainer = $("players");
 // (active changed) so `activeWatch` is never left pointing at a stale or
 // not-yet-created tile.
 function syncActiveWatch(): void {
-	const name = active.peek();
+	const name = active.peek()?.name;
 	activeWatch.set(name ? tiles.get(name)?.watch : undefined);
 }
 
@@ -238,10 +366,14 @@ tilesEffect.run((effect) => {
 	for (const name of list) {
 		if (!tiles.has(name)) tiles.set(name, createTile(name));
 	}
-	// Keep DOM order matching the sorted list (append moves existing nodes).
+	// Keep DOM order matching the sorted list. Tiles already in place stay put, since moving a node
+	// drops the keyboard focus inside it, which would end its preview.
+	let next = playersContainer.firstElementChild;
 	for (const name of list) {
 		const t = tiles.get(name);
-		if (t) playersContainer.append(t.el);
+		if (!t) continue;
+		if (t.el === next) next = next.nextElementSibling;
+		else playersContainer.insertBefore(t.el, next);
 	}
 
 	$("players-empty").hidden = list.length > 0;
@@ -270,13 +402,12 @@ const prefixEl = $<HTMLInputElement>("prefix");
 prefixEl.value = prefixInput.peek();
 prefixEl.addEventListener("input", () => prefixInput.set(prefixEl.value));
 
-// Keep the active tile valid: auto-pick the first broadcast and switch away from
-// one that disappears, but never steal focus once the user has chosen.
+// The active tile is only ever the viewer's choice: a tile that disappears drops it.
+// Nothing is picked automatically, so every tile starts on its still.
 ui.run((effect) => {
 	const list = effect.get(broadcasts);
 	const cur = active.peek();
-	if (cur && list.includes(cur)) return;
-	active.set(list[0]);
+	if (cur && !list.includes(cur.name)) active.set(undefined);
 });
 
 // Point `activeWatch` at the selected tile's element whenever the selection
@@ -307,6 +438,7 @@ ui.run((effect) => {
 	else if (stream === "error") setPill("bcast-status", "bcast-text", "Refused", "bad");
 	else if (watch && stream === "loading") setPill("bcast-status", "bcast-text", "Loading", "wait");
 	else if (watch && stream === "connecting") setPill("bcast-status", "bcast-text", "Connecting", "wait");
+	else if (!watch) setPill("bcast-status", "bcast-text", "Pick a broadcast", "idle");
 	else setPill("bcast-status", "bcast-text", "Offline", "bad");
 });
 
@@ -582,10 +714,15 @@ ui.run((effect) => {
 // Small render helpers
 // ---------------------------------------------------------------------------
 
-function setPill(statusId: string, textId: string, label: string, state: "ok" | "wait" | "bad"): void {
+function setPill(statusId: string, textId: string, label: string, state: "ok" | "wait" | "bad" | "idle"): void {
 	$(textId).textContent = label;
 	const dot = $(statusId).querySelector(".dot") as HTMLElement;
-	const color = state === "ok" ? "bg-emerald-500" : state === "wait" ? "bg-amber-400" : "bg-red-500";
+	const color = {
+		ok: "bg-emerald-500",
+		wait: "bg-amber-400",
+		bad: "bg-red-500",
+		idle: "bg-neutral-500",
+	}[state];
 	dot.className = `dot w-2 h-2 rounded-full ${color}`;
 }
 

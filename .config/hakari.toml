@@ -37,4 +37,10 @@ third-party = [
     # Storage consumers declare the backends they need. The full workspace
     # already unifies them through moq-cli; unrelated tests need none.
     { name = "object_store" },
+    # Their consumers hold these below the latest major, and Dependabot bumps the
+    # generated pin anyway, which only adds an unused duplicate to Cargo.lock and
+    # fails the queue's Hakari check. Drop an entry once its consumers catch up.
+    { name = "miniz_oxide" },
+    { name = "num-bigint" },
+    { name = "tower-http" },
 ]

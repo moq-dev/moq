@@ -41,14 +41,14 @@
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
     };
-    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
-    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
-    # preloads into each counted process, starts new Kixel Quest series, since either can
-    # count differently. Bump it with the `swole` rev in Cargo.toml, to the same commit.
+    # swole, which counts each bench's instructions under SwoleSim, its own simulator
+    # (`just rs instructions`). A bump that moves SwoleSim's version, its guest CPU, or
+    # its cycle model starts new Kixel Quest series, since each can count differently.
+    # Bump it with the `swole` rev in Cargo.toml, to the same commit.
     swole = {
       url = "github:kixel-ai/swole";
-      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
-      # would move Valgrind and restart every series.
+      # No `quest` follows: swole's nixpkgs follows its quest, so swole builds from the
+      # inputs its own CI tested.
       inputs.flake-utils.follows = "flake-utils";
     };
     # vango, which lints the Rust manifests (`just rs lint`).

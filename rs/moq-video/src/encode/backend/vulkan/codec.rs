@@ -33,6 +33,7 @@ pub(super) fn profile<T>(codec: Codec, with: impl FnOnce(&vk::VideoProfileInfoKH
 	match codec {
 		Codec::H264 => with(&base.push_next(&mut vk::VideoEncodeH264ProfileInfoKHR::default().std_profile_idc(H264))),
 		Codec::H265 => with(&base.push_next(&mut vk::VideoEncodeH265ProfileInfoKHR::default().std_profile_idc(H265))),
+		Codec::Av1 => unreachable!("refused at open"),
 	}
 }
 
@@ -40,6 +41,7 @@ pub(super) fn operation(codec: Codec) -> vk::VideoCodecOperationFlagsKHR {
 	match codec {
 		Codec::H264 => vk::VideoCodecOperationFlagsKHR::ENCODE_H264,
 		Codec::H265 => vk::VideoCodecOperationFlagsKHR::ENCODE_H265,
+		Codec::Av1 => unreachable!("refused at open"),
 	}
 }
 
@@ -53,6 +55,7 @@ impl Limits {
 		match codec {
 			Codec::H264 => Self::H264(Default::default()),
 			Codec::H265 => Self::H265(Default::default()),
+			Codec::Av1 => unreachable!("refused at open"),
 		}
 	}
 
@@ -360,6 +363,7 @@ impl Rate {
 				info.p_next = std::ptr::from_mut(&mut gop).cast_const().cast();
 				with(&mut info);
 			}
+			Codec::Av1 => unreachable!("refused at open"),
 		}
 	}
 }
@@ -488,6 +492,7 @@ impl Order {
 					.nalu_slice_segment_entries(std::slice::from_ref(&slice));
 				picture.encode(self, previous, &mut setup, dpb.as_mut(), &mut codec);
 			}
+			Codec::Av1 => unreachable!("refused at open"),
 		}
 	}
 }

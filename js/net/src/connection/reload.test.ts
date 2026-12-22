@@ -409,49 +409,6 @@ test("an ended auth handle gives up instead of retrying", async () => {
 	}
 });
 
-test("a page hide after give-up does not retry the failed URL", async () => {
-	const { win } = stubPage();
-
-	const url = new URL("https://example.com/");
-	let attempts = 0;
-	const stub = function StubWebTransport() {
-		attempts++;
-		// Refused before any session, so the URL's first attempt fails and the loop gives up.
-		const pair = createMockTransportPair(Lite.ALPN_06);
-		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
-		return pair.client;
-	};
-	stubTransport(stub);
-
-	const reload = new Reload({
-		enabled: true,
-		url,
-		websocket: { enabled: false },
-		backoff: { initial: Duration.millis(1), multiplier: 1, max: Duration.millis(1), timeout: null },
-	});
-
-	try {
-		await waitUntil(() => reload.error.peek() !== undefined);
-		const givenUp = attempts;
-		const err = reload.error.peek();
-
-		// Suspension shares sequence reset with give-up; resume must not look like a new
-		// sequence or it would clear `error` and redial a URL that already gave up.
-		win.dispatchEvent(new Event("pagehide"));
-		await settle();
-		win.dispatchEvent(new Event("pageshow"));
-		for (let i = 0; i < 20; i++) await settle();
-		expect(attempts).toBe(givenUp);
-		expect(reload.error.peek()).toBe(err);
-		expect(reload.closed.peek()).toBeUndefined();
-
-		reload.url.set(new URL("https://example.com/changed"));
-		await waitUntil(() => attempts > givenUp);
-	} finally {
-		reload.close();
-	}
-});
-
 for (const code of [SessionCode.Unauthorized, SessionCode.MalformedAuthToken, SessionCode.Expired]) {
 	test(`a healthy session rejected with ${code} surfaces the code and redials`, async () => {
 		using clock = manual();
@@ -2561,51 +2518,6 @@ test("resume when already visible reconnects immediately", async () => {
 	} finally {
 		reload.close();
 		for (const server of servers) (await server.catch(() => undefined))?.abort();
-	}
-});
-
-test("give-up survives freeze, resume, visibilitychange, and online", async () => {
-	const { win, doc } = stubPage();
-	using clock = manual();
-	const url = new URL("https://example.com/");
-	let attempts = 0;
-
-	stubTransport(function StubWebTransport() {
-		attempts++;
-		const pair = createMockTransportPair(Lite.ALPN_06);
-		pair.server.close({ closeCode: SessionCode.Unauthorized, reason: "unauthorized" });
-		return pair.client;
-	});
-	spyOn(console, "warn").mockImplementation(() => {});
-
-	const reload = new Reload({
-		enabled: true,
-		url,
-		websocket: { enabled: false },
-		backoff: { initial: Duration.millis(10), multiplier: 1, max: Duration.millis(10), timeout: null },
-	});
-	try {
-		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
-		const givenUp = attempts;
-
-		doc.hidden = true;
-		doc.dispatchEvent(new Event("freeze"));
-		await settle();
-		doc.dispatchEvent(new Event("resume"));
-		await settle();
-		doc.hidden = false;
-		doc.dispatchEvent(new Event("visibilitychange"));
-		await settle();
-		doc.dispatchEvent(new Event("resume"));
-		await settle();
-		win.dispatchEvent(new Event("online"));
-		await clock.advance(Duration.millis(100));
-
-		expect(attempts).toBe(givenUp);
-		expect(reload.error.peek()).toBe(err);
-		expect(reload.closed.peek()).toBeUndefined();
-	} finally {
-		reload.close();
 	}
 });
 

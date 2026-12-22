@@ -85,10 +85,10 @@ bash "$SCRIPT_DIR/package-wrapper.sh" \
     --source-dir "$GO_DIR/wrapper" \
     --output "$WORK/staged" \
     --skip-tidy >"$WORK/package.log" 2>&1 || {
-    cat "$WORK/package.log" >&2
-    echo "publish-wrapper test: packaging failed" >&2
-    exit 1
-}
+        cat "$WORK/package.log" >&2
+        echo "publish-wrapper test: packaging failed" >&2
+        exit 1
+    }
 
 mkdir -p "$WORK/run/go-out"
 cp "$WORK/staged/moq-go-${LINE}-wrapper.tar.gz" "$WORK/run/go-out/"

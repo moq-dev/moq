@@ -1941,6 +1941,8 @@ export class Producer {
 
 	// Whether any subscriber or held info lookup is attached, watched through {@link demand}.
 	#wanted = new Signal(false);
+	// Told of each change to #wanted; see `hooks.onTrackWanted`.
+	#onWanted?: (wanted: boolean) => void;
 	// The info lookups holding the track, which count as demand as subscribers do.
 	#holds = 0;
 	// Whether one asks for a new group now; see {@link Demand.refresh}.
@@ -2782,6 +2784,9 @@ export class Producer {
 			return hooks.groupTimedFrame(group, id, timescale) ?? hooks.groupFrameCount(group);
 		};
 		hooks.acceptedInfo = (producer) => producer.#state.info.peek();
+		hooks.onTrackWanted = (producer, fn) => {
+			producer.#onWanted = fn;
+		};
 		hooks.holdTrack = (producer) => {
 			producer.#renewed = false;
 			producer.#holds++;
@@ -3361,7 +3366,11 @@ export class Producer {
 		// its feed alive until it ends; only a track's own publisher, such as an idle encoder, never
 		// sees one.
 		const reading = this.#copy && this.#apart.size > 0;
-		this.#wanted.set(open && (subscribed || reading || this.#holds > 0));
+		const wanted = open && (subscribed || reading || this.#holds > 0);
+		if (wanted !== this.#wanted.peek()) {
+			this.#wanted.set(wanted);
+			this.#onWanted?.(wanted);
+		}
 		if (open && this.#sinks.size === 0 && !this.#holds && this.#withdrawQueued) {
 			this.#withdrawQueued();
 			return;

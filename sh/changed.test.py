@@ -22,7 +22,7 @@ class ChangedTests(unittest.TestCase):
         self.bin.mkdir()
         # Keep the test independent of installed gh and authentication. Only
         # commands used by changed.sh are visible, including a fake timeout.
-        for command in ("bash", "git", "sort"):
+        for command in ("bash", "git", "sort", "tee"):
             (self.bin / command).symlink_to(shutil.which(command))
         self.timeout = self.bin / "timeout"
         self.timeout.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1" >"$TIMEOUT_LOG"\nshift\nexec "$@"\n')

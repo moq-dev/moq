@@ -17,7 +17,8 @@ export function centerPlay(parent: Effect, watch: MoqWatch): HTMLElement {
 		const sourceError = effect.get(primary(effect, watch).source.out.error);
 		const refused = effect.get(watch.broadcast.out.error);
 		const unsupported = effect.get(watch.broadcast.out.status) === "unsupported";
-		button.style.display = paused && !sourceError && !refused && !unsupported ? "" : "none";
+		const disconnected = effect.get(effect.get(watch.out.connection).error);
+		button.style.display = paused && !sourceError && !refused && !unsupported && !disconnected ? "" : "none";
 	});
 
 	parent.event(button, "click", () => {

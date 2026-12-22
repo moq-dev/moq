@@ -35,8 +35,15 @@ relay_config() {
     local -a runtime_config stream_config
 
     case $runtime in
-        '' | tokio-shared)
+        '')
             runtime_config=()
+            ;;
+        tokio-shared)
+            runtime_config=(
+                ''
+                '[runtime]'
+                'workers = "shared"'
+            )
             ;;
         tokio-workers)
             runtime_config=(
@@ -160,7 +167,7 @@ start_relay() {
         relay_config "$config" "$port" "$runtime" "$workers"
 
         local -a affinity=()
-        if [[ ${INSTRUCTION_AFFINITY:-false} == true ]]; then
+        if [[ ${PIN_CPUS:-false} == true ]]; then
             affinity=(taskset -c "$BENCH_RELAY_CPUS")
         fi
         "$BENCH_XTASK" harness spawn -- env "${environment[@]}" "${affinity[@]}" "$relay" "$config" >"$log" 2>&1 &
@@ -333,7 +340,7 @@ run_workload() {
         # The sampler owns the measurement lifetime. The generator runs until
         # interrupted after sampling, so its normal exit cannot race /proc reads.
         local -a affinity=()
-        if [[ ${INSTRUCTION_AFFINITY:-false} == true ]]; then
+        if [[ ${PIN_CPUS:-false} == true ]]; then
             affinity=(taskset -c "$BENCH_GENERATOR_CPUS")
         fi
         "${affinity[@]}" "${load[@]}" >"$directory/load.log" 2>&1 &

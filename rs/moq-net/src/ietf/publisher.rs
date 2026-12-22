@@ -1643,15 +1643,22 @@ impl SubscribeServe {
 		loop {
 			*self = match std::mem::replace(self, SubscribeServe::Done) {
 				SubscribeServe::Open { mut request, mut state } => match request.poll(waiter, &mut state) {
-					Poll::Ready(Ok(SubscribeEnd::PublishDone(finished))) => request.publish_done(finished),
+					Poll::Ready(Ok(SubscribeEnd::PublishDone(finished))) => {
+						tracing::debug!(id = %request.msg.request_id, streams = finished.streams, "subscribe finished");
+						request.publish_done(finished)
+					}
 					Poll::Ready(Ok(SubscribeEnd::Refuse)) => {
+						tracing::debug!(id = %request.msg.request_id, "subscribe refused");
 						SubscribeServe::Refuse(super::request_stream::Reject::buffered(request.stream, Ok(())))
 					}
-					Poll::Ready(Ok(SubscribeEnd::Release)) => SubscribeServe::Release {
-						publisher: request.publisher,
-						credit: request.credit,
-						_stream: request.stream,
-					},
+					Poll::Ready(Ok(SubscribeEnd::Release)) => {
+						tracing::debug!(id = %request.msg.request_id, "subscribe withdrawn");
+						SubscribeServe::Release {
+							publisher: request.publisher,
+							credit: request.credit,
+							_stream: request.stream,
+						}
+					}
 					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
 					Poll::Pending => {
 						*self = SubscribeServe::Open { request, state };
@@ -3427,11 +3434,12 @@ impl Publisher {
 				}
 				tracing::debug!(message = ?msg, "received subscribe");
 				let gate = this.origin.request_gate(&this.auth, &msg.track_namespace, None);
+				let id = msg.request_id;
 				let mut task = this.serve_subscribe_stream(stream, msg.into_owned(), gate);
 				let mut serve = serve;
 				Box::new(move |waiter: &kio::Waiter| {
 					if let Err(err) = ready!(task.poll(waiter)) {
-						tracing::debug!(%err, "subscribe stream error");
+						tracing::debug!(%id, %err, "subscribe stream error");
 					}
 					drop(serve.take());
 					Poll::Ready(())

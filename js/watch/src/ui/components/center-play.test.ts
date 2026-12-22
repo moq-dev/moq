@@ -3,7 +3,7 @@ import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
 import { centerPlay } from "./center-play.ts";
 
-test("hides the play button while the catalog needs a newer player or audio-only playback fails", async () => {
+test("hides the play button while the catalog needs a newer player, audio-only playback fails, or the connection stopped", async () => {
 	// Effects run asynchronously, so each write to `style.display` resolves the pending wait.
 	let wake = () => {};
 	const written = () => new Promise<void>((resolve) => (wake = resolve));
@@ -36,11 +36,14 @@ test("hides the play button while the catalog needs a newer player or audio-only
 		error: new Signal<Error | undefined>(undefined),
 	};
 	const audio = { error: new Signal<Error | undefined>(undefined) };
+	const refusing = { error: new Signal<Error | undefined>(undefined) };
+	const connection = new Signal(refusing);
 	const watch = {
 		controls: { paused: new Signal(true) },
 		video: { source: { out: video } },
 		audio: { source: { out: audio } },
 		broadcast: { out: { error: new Signal(undefined), status } },
+		out: { connection },
 	} as unknown as MoqWatch;
 
 	const effect = new Effect();
@@ -69,6 +72,17 @@ test("hides the play button while the catalog needs a newer player or audio-only
 
 		next = written();
 		video.catalog.set({ renditions: { hd: {} } });
+		await next;
+		expect(display).toBe("");
+
+		// The connection notice takes the center, on whichever connection is in use.
+		next = written();
+		refusing.error.set(new Error("unreachable"));
+		await next;
+		expect(display).toBe("none");
+
+		next = written();
+		connection.set({ error: new Signal<Error | undefined>(undefined) });
 		await next;
 		expect(display).toBe("");
 	} finally {

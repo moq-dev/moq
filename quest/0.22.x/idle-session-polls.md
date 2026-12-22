@@ -8,7 +8,7 @@ Non-goals: changing wire protocols or public API; the delivery path itself (owne
 
 ## Plan
 
-Decided 2026-12-21 (maintainer, repository audit): ✅ run this and the [join wake](/quest/0.22.x/join-wake.md) before other relay performance work, since both are small and measured (rejected: keeping the earlier order, which starts with track lock contention).
+Decided 2026-12-21 (maintainer, repository audit): ✅ run this and the join wake before other relay performance work, since both are small and measured (rejected: keeping the earlier order, which starts with track lock contention).
 
 - Gate the polls in `rs/moq-net/src/lite/session.rs` and `rs/moq-net/src/driver.rs` with the existing `util::Idle` helper. A throwaway build that did this cut CPU per frame by 7 to 12% and instructions by 5 to 9% across `chat` and `fanout` at 2 and 16 workers (Ryzen 9 9950X, 5 alternating rounds, shared host).
 - The risk is a lost wake: a change that notifies nobody must disarm the gate. List each source of work for the gated half, and check with `klaw` that none is stranded, with a mutant that skips one disarm failing the check.

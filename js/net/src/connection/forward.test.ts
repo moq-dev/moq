@@ -214,10 +214,10 @@ test("the origin holds each identity's claim at a prefix", async () => {
 	origin.close();
 });
 
-test.each([
-	["same text", "pool/a", mint("x"), "pool/a", Identity.parse("x")],
-	["embedded NUL", "pool/a", Identity.parse("b\0x"), "pool/a\0b", Identity.parse("x")],
-] as const)("a claim survives withdrawal of a distinct claim with %s", async (_, first, a, second, b) => {
+test("a claim survives withdrawal of a distinct claim with the same text", async () => {
+	const path = Path.from("pool/a");
+	const a = mint("x");
+	const b = Identity.parse("x");
 	const origin = new OriginProducer();
 	const session = new FakeSession();
 	forwardAnnounced(session.session, origin);
@@ -225,13 +225,13 @@ test.each([
 	await settle();
 	const stream = session.stream("pool");
 	const route = { ...WireRoute.default, identity: a, claimed: true };
-	start(stream, first, route);
-	start(stream, second, { ...route, identity: b });
+	start(stream, path, route);
+	start(stream, path, { ...route, identity: b });
 	stream.synced();
 	await settle();
-	stream.append({ prefix: Path.from(first), kind: "end", route });
+	stream.append({ prefix: path, kind: "end", route });
 	await settle();
-	const request = origin.request(Path.from(second), { identity: b });
+	const request = origin.request(path, { identity: b });
 	await settle();
 	expect(request.active.peek()?.identity).toBe(b);
 	expect(session.pins).toEqual([b]);
@@ -240,6 +240,33 @@ test.each([
 	session.die();
 	origin.close();
 });
+
+test.each(["pool/a\0b", "pool/a\nb", "pool/../b", "pool/*"])(
+	"a peer announcing %j loses only that broadcast",
+	async (refused) => {
+		const origin = new OriginProducer();
+		const session = new FakeSession();
+		forwardAnnounced(session.session, origin);
+		const watch = origin.wireRoutes(Path.from("pool"));
+		const events = record(watch);
+		await settle();
+		const stream = session.stream("pool");
+		start(stream, "pool/before");
+		start(stream, refused);
+		start(stream, "pool/after");
+		stream.synced();
+		await settle();
+		// Its withdrawal is skipped too, and the stream carries on.
+		stream.append({ prefix: Path.from(refused), kind: "end", route: WireRoute.default });
+		start(stream, "pool/late");
+		await settle();
+		expect(events).toEqual(["start pool/before", "start pool/after", "start pool/late"]);
+		expect(session.open()).toEqual(["pool"]);
+		watch.close();
+		session.die();
+		origin.close();
+	},
+);
 
 // A route handed to another request's report of another identity restarts, so its requests
 // consume that identity rather than the one the first report named.

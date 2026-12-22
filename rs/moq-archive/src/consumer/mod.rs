@@ -27,9 +27,8 @@
 //! not found before the record was listed. A fetch of a group past the newest one stored waits
 //! for the recording to reach it. Once the prefix holds `.end`, each track ends as recorded and
 //! refreshing stops, and such a fetch reads as the hole up to the track's end. A track recorded
-//! without an end drops just past its newest stored group, as its recording did: a read past
-//! that ends with [`moq_net::Error::Dropped`], while the track stays listed and its history
-//! stays served until the broadcast closes. Without `.end` the archive stays
+//! without an end, as by a publisher that disconnected, ends cleanly just past its newest stored
+//! group, since nothing more can arrive. Without `.end` the archive stays
 //! live by default. A host that knows the writer has stopped can set [`Config::finished`] when
 //! opening or call [`Finisher::finish`] while serving. Both leave the store untouched.
 //!

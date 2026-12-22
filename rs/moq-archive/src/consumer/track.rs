@@ -11,14 +11,12 @@ use object_store::ObjectStore;
 
 use super::Shared;
 use super::index::{Index, Start};
-use crate::layout::{End, Entry, Frame, Object, SkipSet};
+use crate::layout::{At, End, Entry, Frame, Object, SkipSet};
 use crate::{Error, Info, Result};
 
 /// A track's live feed: its newest stored sequence when found, then everything stored after.
 pub(super) struct Live {
-	/// Dropped once a recording that stopped without finishing has fed its newest stored group,
-	/// so readers past it learn the track dropped while `requests` keeps serving its history.
-	producer: Option<track::Producer>,
+	producer: track::Producer,
 	/// The track's fill handler, through which the feed writes: it starts past history the
 	/// fills still serve, so it creates its groups rather than append them.
 	requests: track::Requests,
@@ -131,7 +129,7 @@ impl Live {
 	pub fn new(producer: track::Producer, requests: track::Requests) -> Self {
 		let timescale = producer.info().timescale;
 		Self {
-			producer: Some(producer),
+			producer,
 			requests,
 			timescale,
 			open: None,
@@ -414,32 +412,23 @@ impl Live {
 		Ok(())
 	}
 
-	/// End the feed as the archive recorded: at its clean end, or for a track that stopped without
-	/// finishing, `None`, by dropping it just past its newest stored group, as its recording did.
-	/// The keys up to a clean end are answered as a hole the newest object bounds.
+	/// End the feed of a complete archive: where the track recorded its end, or for a track that
+	/// recorded none, `None`, just past its newest stored group, since nothing more can arrive.
+	/// The keys between are answered as a hole the newest object bounds.
 	pub fn end(&mut self, end: Option<End>, index: &mut Index) -> Result<()> {
 		self.check_continuation(index)?;
 		self.close(None)?;
 		let next = self.reach.read().next().unwrap_or(0);
-		let Some(producer) = self.producer.as_mut() else {
-			return Ok(());
+		let at = match end {
+			Some(End::Finish(at)) => at,
+			None => At { group: next, frame: 0 },
 		};
-		match end {
-			Some(End::Finish(at)) => {
-				producer.finish_at(Position::new(at.group, at.frame))?;
-				// The end settles over the keys up to it the archive holds nothing for.
-				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				if next < fin {
-					let newest = self.newest.as_deref();
-					self.hole(Hole::new(next..fin, newest, None, index))?;
-				}
-			}
-			// Its broadcast keeps it, readable below the drop, while `requests` serves its
-			// history: the cut sits past the newest stored group fed, even one whose head was
-			// pruned, so every stored group stays fillable once the cache lets it go.
-			None => {
-				self.producer = None;
-			}
+		self.producer.finish_at(Position::new(at.group, at.frame))?;
+		// The end settles over the keys up to it the archive holds nothing for.
+		let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
+		if next < fin {
+			let newest = self.newest.as_deref();
+			self.hole(Hole::new(next..fin, newest, None, index))?;
 		}
 		if let Ok(mut reach) = self.reach.write() {
 			*reach = Reach::Ended;

@@ -116,7 +116,7 @@
 	cursor: default;
 }
 
-/* Small pill-shaped toggle used by latency presets. */
+/* Small pill-shaped button used by latency presets and notices. */
 .chip {
 	padding: var(--spacing-4) var(--spacing-12);
 	font-size: 0.75rem;

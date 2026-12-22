@@ -263,9 +263,9 @@ class Encoder:
     Submit PCM with :meth:`encode` and pop packets with :meth:`receive` until it returns ``None``.
     At the end of input, :meth:`finish` drains the rest and closes it.
 
-    AAC starts with the platform encoder's priming, which the AudioSpecificConfig cannot
-    declare: 2112 samples on AudioToolbox (macOS and iOS) and none on Media Foundation
-    (Windows). Stamp packet ``n`` at ``origin + n * 1024 - priming`` samples, as
+    AAC starts with the encoder's priming, which the AudioSpecificConfig cannot declare: 2112
+    samples on AudioToolbox (macOS and iOS), none on Media Foundation (Windows), and 1024 from
+    the software encoder elsewhere. Stamp packet ``n`` at ``origin + n * 1024 - priming`` samples, as
     :class:`Producer` does, or the audio decodes that much late. :class:`Producer` picks an
     origin at least the priming past zero and past the previous stream's end, so no packet
     stamps negative or overlaps it.
@@ -304,9 +304,9 @@ class Encoder:
         """Mark the end of input, so ``receive`` returns every packet the codec still holds.
 
         Nothing is padded, so the input the codec's lookahead still holds never comes out: AAC
-        on AudioToolbox drops the last 2112 samples (44 ms at 48 kHz) and primes again from the
-        next frame. Media Foundation's AAC, Opus, and PCM drop nothing. End a stream with
-        :meth:`finish` instead.
+        drops its priming's worth, the last 2112 samples on AudioToolbox (44 ms at 48 kHz) or 1024
+        from the software encoder, and primes again from the next frame. Media Foundation's AAC,
+        Opus, and PCM drop nothing. End a stream with :meth:`finish` instead.
         """
         await self._inner.flush()
 

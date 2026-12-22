@@ -1,5 +1,6 @@
 use super::consumer::Debt;
 use super::*;
+use crate::util::WindowSet;
 
 /// How a new group enters the track's cache.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,14 +145,11 @@ impl TrackState {
 		end: Option<u64>,
 		budget: Duration,
 		since: u64,
-	) -> Option<&JoinAnswer> {
-		let answers = self.data.upstream.join_answers.get(&(min, end))?;
+	) -> Option<JoinAnswer> {
 		// Judged as asked: the copy asks a join capped by its cache ceiling, so a reader wanting
 		// more is still placed by an answer to that cap. Nothing wider is ever asked.
 		let budget = clamp_max_delay(budget, self.demand_bound());
-		(answers.values())
-			.filter(|answer| answer.tick > since && budget <= answer.budget)
-			.max_by_key(|answer| answer.tick)
+		(self.data.upstream.join_answers.lock()).newest(min, end, budget, since)
 	}
 
 	/// Whether only its upstream's answer places a reader's live join here: a lite-07 copy
@@ -1235,7 +1233,10 @@ impl TrackState {
 				// Only an explicit history answer gets priority over the next victim.
 				let kept = self.kept_drops();
 				let drops = &mut self.data.drops;
-				let runs = drops.map.overlapping(drops.fresh.scan_from..kept).map(|(run, _)| run);
+				let runs = drops
+					.map
+					.overlapping(&(drops.fresh.scan_from..kept))
+					.map(|(run, _)| run);
 				drops.fresh.victim(runs, kept, answer)
 			};
 			let Some(mut run) = victim else {
@@ -1350,7 +1351,7 @@ impl TrackState {
 
 	/// The lowest verdict in `index` below the edge. Adjacent verdicts can
 	/// share an index entry, so reclaim just the first run of the map.
-	fn reclaimable_drop(&self, index: &RangeSet<u64>, from: u64) -> Option<ops::Range<u64>> {
+	fn reclaimable_drop(&self, index: &WindowSet, from: u64) -> Option<ops::Range<u64>> {
 		let kept = self.kept_drops();
 		if from >= kept {
 			return None;
@@ -1883,9 +1884,19 @@ impl TrackState {
 		}
 	}
 
-	/// The newest started live group's writes are the track's edge signal. A newer group
+	/// Wake `waiter` on what may place a live join besides a change to the track.
+	///
+	/// On a copy whose upstream answers joins, that is the next answer, which wakes nobody else.
+	/// It may land between the reader judging the answers and registering here, so the reader
+	/// syncs its window again before parking.
+	///
+	/// Otherwise the newest started live group's writes are the track's edge signal. A newer group
 	/// arriving or starting switches the watch, without any forwarding work on frame writes.
 	pub(super) fn watch_join(&self, waiter: &kio::Waiter) {
+		// Still watched once the end is declared: an answer places a join even then.
+		if self.data.upstream.answers_joins {
+			self.data.upstream.join_answers.lock().watch(waiter);
+		}
 		let mut measuring = !self.joins_answered() && self.timescale().is_some();
 		for (_, slot) in self.walked(..).rev() {
 			if slot.group.poll_started(waiter).is_ready() && measuring && slot.group.latest().is_some() {
@@ -3857,9 +3868,10 @@ impl TrackState {
 		// whole, the ones being read and then the live edge, so neither grows without bound.
 		// A reflyable copy sheds what every reader took (Tier 3), then what its fastest took
 		// (Tier 2), never what that reader has yet to take (Tier 0), keeping its warm head. Any
-		// other sheds its front, except a finished live edge, which is pinned: it no longer
-		// grows, and a new reader starts from it. A consumer's pin keeps a growing one whole
-		// too, as it keeps any group.
+		// other sheds its front, except the live edge: one a paced writer grows for a reader sheds
+		// only what its fastest took too, since no flight brings the rest back, and a finished one
+		// is pinned: it no longer grows, and a new reader starts from it. A consumer's pin keeps a
+		// growing one whole too, as it keeps any group.
 		let latest = self.sheddable_edge();
 		fresh.extend(latest);
 		let c = &mut self.data;

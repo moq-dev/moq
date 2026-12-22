@@ -63,14 +63,14 @@ Root cause: [moq-dev/moq#9698](https://github.com/moq-dev/moq/pull/9698) (unifie
 - **Second independent verification**:
   - Extend `rs/kuic/src/connection/keep_alive/proofs.rs` with Kani proofs for `Liveness`, `Outbound::Idle`/`InFlight`, and `should_ping_on_ack` (non-ACKing packets never clear `Unanswered` or flap an expired `Unheard`, `stale_deadline` stays bounded by `stale_after(interval)`, `should_ping_on_ack` fires only in `Idle { acked }` once `now >= acked + interval`, and `on_ack_progress` always restores `Live`).
 - **Performance & layout (`rs/kuic/AGENTS.md`)**:
-  - Run `nix develop --command just bench-kuic count` on x86-64 Linux, confirming `sent_packets/*` and `schedule/*` control rows do not move, and paste the Callgrind table + explanation under PR `## Validation`.
+  - Run `nix develop --command just bench-kuic count` on x86-64 Linux, confirming `sent_packets/*` and `schedule/*` control rows do not move, and paste the instruction table + explanation under PR `## Validation`.
   - Report production and test `Connection` sizes (`one_path_layout`) and pass `just ci`.
 
 Public API: none. Wire: none.
 
 ## Hosts
 
-- linux - Callgrind instruction counts (`just bench-kuic count`) run on Linux (`rs/kuic/AGENTS.md`)
+- linux - SwoleSim instruction counts (`just bench-kuic count`) run on Linux (`rs/kuic/AGENTS.md`)
 - x86_64 - `just bench-kuic count` requires x86_64 Linux
 
 ## Closes
