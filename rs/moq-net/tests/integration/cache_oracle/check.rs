@@ -532,11 +532,10 @@ impl Report {
 	fn shared(&self, index: usize) -> bool {
 		let read = &self.reads[index];
 		let join = |read: &Asked| match &read.read {
-			Request::Subscribe(subscription) => (subscription.ranges.iter())
-				.find_map(|range| match range.start {
-					Start::Live { min, .. } => Some((min, range.end)),
-					_ => None,
-				}),
+			Request::Subscribe(subscription) => (subscription.ranges.iter()).find_map(|range| match range.start {
+				Start::Live { min, .. } => Some((min, range.end)),
+				_ => None,
+			}),
 			Request::Fetch(..) => None,
 		};
 		join(read).is_some_and(|asked| {
