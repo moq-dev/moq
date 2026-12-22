@@ -1055,6 +1055,7 @@ mod tests {
 	mod avc;
 	mod catalog_format;
 	mod cursor;
+	mod lineage;
 	mod metadata;
 	mod parts;
 	mod stalled;
