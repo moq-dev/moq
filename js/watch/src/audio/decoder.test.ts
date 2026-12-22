@@ -9,7 +9,7 @@ import { Effect, Signal } from "@moq/signals";
 import { hooks } from "../../../net/src/internal.ts";
 import type { Broadcast } from "../broadcast.ts";
 import { defined } from "../defined.test-util.ts";
-import { DELAY_MAX, type Delay, STRETCH, Sync } from "../sync.ts";
+import { DELAY_MAX, type Delay, STRETCH, Sync, Track } from "../sync.ts";
 import { Decoder as VideoDecoder } from "../video/decoder.ts";
 import { Source as VideoSource } from "../video/source.ts";
 import { waitFor } from "../wait-for.test-util.ts";
@@ -1451,9 +1451,13 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	for (const silent of ["mute", "finish"]) {
-		it(`retires the playing rendition when the selected one signals ${silent} without PCM`, async () => {
-			const playback = await play(Duration.millis(100));
+	for (const [silent, buffered] of [
+		["mute", false],
+		["mute", true],
+		["finish", false],
+	] as const) {
+		it(`retires the playing rendition when the selected one signals ${silent} without PCM${buffered ? " (buffered)" : ""}`, async () => {
+			const playback = await play(Duration.millis(100), buffered);
 			const close = spyOn(AudioDecoder.prototype, "close");
 			try {
 				await playback.play();
@@ -1463,9 +1467,22 @@ describe("Decoder across a rendition's absence", () => {
 				await waitFor(playback.codecs, (n) => n === 2);
 				expect(close).not.toHaveBeenCalled();
 				if (silent === "finish") playback.finish();
-				else playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
+				else {
+					// The end alone could mark where a rendition idled before resuming, so the
+					// playing decoder runs until the clock passes what a resumed one could still play.
+					const wait = spyOn(Track.prototype, "wait");
+					for (let i = 0n; i < 3n; i++) {
+						playback.push({ kind: "end", group: i, end: Duration.ZERO });
+						await playback.caughtUp();
+					}
+					// However many ends a publisher sends, one wait covers them.
+					expect(wait).toHaveBeenCalledTimes(1);
+					expect(close).not.toHaveBeenCalled();
+					// The delay and the stretch, however deep the lookahead.
+					await clock.advance(Duration.millis(100).add(STRETCH));
+				}
 				await waitFor(playback.truncates, (n) => n === 1);
-				// The playing decoder stops at once, but what it already decoded is still due.
+				// The playing decoder stops, but what it already decoded is still due.
 				expect(close).toHaveBeenCalled();
 				expect(ring.length).toBe(held);
 				if (silent === "finish") await waitFor(playback.ended, Boolean);
@@ -1614,10 +1631,11 @@ describe("Decoder across a rendition's absence", () => {
 		});
 	}
 
-	// A publisher that idled the rendition while nobody watched left its newest group ended, so a
-	// switch back reads that stale end before the frames of the group that resumed it.
-	it("keeps the outgoing tail when a switch back opens with a stale end", async () => {
+	// A publisher resuming a rendition nobody watched first marks where it idled, so a switch back reads
+	// that stale end before the resumed audio. The outgoing decoder keeps feeding the ring until then.
+	it("keeps decoding the outgoing audio when a switch back opens with a stale end", async () => {
 		const playback = await play(Duration.millis(100));
+		const close = spyOn(AudioDecoder.prototype, "close");
 		try {
 			await playback.play(8);
 			const [ring] = playback.rings();
@@ -1626,12 +1644,26 @@ describe("Decoder across a rendition's absence", () => {
 			playback.restore({ numberOfChannels: 1 });
 			await waitFor(playback.codecs, (value) => value === 2);
 			playback.push({ kind: "end", group: 0n, end: Duration.ZERO });
-			await waitFor(playback.truncates, (value) => value === 1);
+			await playback.caughtUp();
+			await clock.advance(Duration.millis(100));
+			expect(close).not.toHaveBeenCalled();
+			expect(playback.truncates()).toBe(0);
+
+			// The resumed encoder's first group lands behind the outgoing tail.
 			frameTimestamp = 20_000;
-			await playback.play(2);
+			for (let i = 0; i < 2; i++) {
+				playback.push({ ...frame(), group: 1n });
+				await playback.caughtUp();
+			}
+			expect(close).toHaveBeenCalledTimes(1);
+			expect(playback.truncates()).toBe(1);
 			expect(playback.rings()).toEqual([ring]);
 			expect(ring.length).toBe(held);
-			expect(playback.stalled()).toBe(false);
+			// Its end belonged to the utterance before, so the running ring was never flushed for it.
+			await clock.advance(Duration.secs(2));
+			expect(playback.truncates()).toBe(1);
+			expect(playback.resets()).toBe(0);
+			expect(ring.ring?.silent).toBe(false);
 		} finally {
 			playback.close();
 		}

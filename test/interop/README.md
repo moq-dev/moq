@@ -565,6 +565,9 @@ Each run covers, against a real local relay:
   held to the cold start's tone and sync agreement. A worklet on the player's output
   counts silent render quanta across the switch. More than one decoder frame
   of continuous silence fails the case (20 ms for Opus, 1024 samples for AAC).
+  The failure says how far into the measurement, which opens just before the
+  change, the silence started. That tells a gap at the handoff from an underrun
+  seconds later.
 - **audio rendition switch** - the fixture adds a second Opus rendition of the
   same tone, and the player is pinned to it and back by name. The same grading
   and one-frame silence limit apply as for a format change.
