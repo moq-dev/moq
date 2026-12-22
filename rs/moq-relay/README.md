@@ -50,12 +50,13 @@ The image is the package's nix closure on `scratch`, so it has no shell.
 Primarily for debugging, you can also connect to the relay via HTTP.
 
 - `GET /certificate.sha256`: Returns the fingerprint of the first configured TLS certificate.
-- `GET /announced/*prefix`: Returns all of the announced tracks with the given (optional) prefix.
+- `GET /announced/*prefix`: Returns all of the announced broadcasts with the given (optional) prefix.
 - `GET /fetch/*path`: Returns the latest group of the given track.
 
-The HTTP server listens on the same bind address, but TCP instead of UDP.
-The default is `http://localhost:4443`.
-HTTPS is currently not supported.
+HTTP and HTTPS are off by default. Each listens on its own TCP address:
+
+- `--web-http-listen <addr>` (`listen` under `[web.http]`) serves HTTP.
+- `--web-https-listen <addr>` (`listen` under `[web.https]`) serves HTTPS, using `--web-https-cert` and `--web-https-key`.
 
 ## Clustering
 

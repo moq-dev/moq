@@ -276,8 +276,8 @@ fn session_error(err: &Error) -> moq_net::SessionError {
 		},
 		Error::Forbidden(_) | Error::Unenforced { .. } => SessionError::Unauthorized,
 		// The status is what separates "your credential is bad" from "the auth server is
-		// down". Collapsing both into Unauthorized tells a client to stop reconnecting
-		// through an outage it could have waited out.
+		// down", so the client reports the real cause. Whether it reconnects does not
+		// depend on the code.
 		err => SessionError::App(http::StatusCode::from(err).as_u16()),
 	}
 }
