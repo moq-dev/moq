@@ -107,6 +107,7 @@ fn a_fixed_bug_stays_fixed() {
 		"aborted_copy_unfed",
 		"backfill_verdicts_after_handover",
 		"copy_past_its_max_age",
+		"drop_past_publisher_max_age",
 		"finished_feed_start",
 		"history_below_cache_floor",
 		"oldest_start_from_upstream",
