@@ -119,4 +119,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Recover a browser page after its first connection fails](/quest/0.22.x/browser-first-dial-recovery.md) - shares the Retry button notice pattern in `js/watch/src/ui/`
-- [Stop rendition switches from stepping the picture back](/quest/0.22.x/watch-switch-step-back.md) - overlaps in `js/watch/src/video/decoder.ts` (open PR #13000)

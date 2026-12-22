@@ -121,24 +121,54 @@ function publish(
 	};
 }
 
+// A test's clock and resources, released the moment it ends. Bun starts the next test while a timed-out
+// one is still suspended, so its own `using` and `finally` would run too late.
+function fixture() {
+	const scope = new DisposableStack();
+	const clock = manual();
+	let pending: Promise<unknown> | undefined;
+	onTestFinished(async () => {
+		using _installed = clock;
+		scope.dispose();
+		// Let the in-flight advance finish before draining close notifications.
+		await pending;
+		await clock.advance(Duration.ZERO);
+	});
+	/** Await `work`, never resuming a test that has ended: its next step would land in another test. */
+	async function during<T>(work: Promise<T>): Promise<T> {
+		pending = Promise.allSettled([work]);
+		await pending;
+		if (scope.disposed) await new Promise<never>(() => {});
+		return work;
+	}
+	return { scope, clock, during, advance: (duration: Duration) => during(clock.advance(duration)) };
+}
+
 for (const kind of ["sealed", "growing", "local"]) {
 	const sealed = kind !== "growing";
 	test(`DVR plays a ${kind} recording from its retained opening through a switch`, async () => {
-		using clock = manual();
+		const { scope, clock, during, advance } = fixture();
 		clock.jump(Duration.secs(1));
 		const origin = new Origin.Producer();
+		scope.defer(() => origin.close());
 		const source = kind === "local" ? origin : new Origin.Producer();
-		const recording = publish(source, 1);
-		const url = new URL("https://relay.example/");
-		const link = createMockTransportPair(ALPN_07);
-		using device = browser(undefined);
-		const sessions =
-			source === origin
-				? []
-				: await Promise.all([
-						Connection.accept({ transport: link.server, url, publish: source.consume() }),
-						Connection.connect({ transport: link.client, url, consume: origin }),
-					]);
+		if (source !== origin) scope.defer(() => source.close());
+		// The retained opening is a regular group boundary, and a group per packet costs a stream each.
+		const recording = publish(source, 1, { join: JOIN });
+		scope.defer(() => recording.close());
+		const device = scope.use(browser(undefined));
+		if (source !== origin) {
+			const url = new URL("https://relay.example/");
+			const link = createMockTransportPair(ALPN_07);
+			scope.defer(() => link.server.close());
+			const sessions = await during(
+				Promise.all([
+					Connection.accept({ transport: link.server, url, publish: source.consume() }),
+					Connection.connect({ transport: link.client, url, consume: origin }),
+				]),
+			);
+			for (const session of sessions) scope.defer(() => session.abort());
+		}
 		const first = 3 * GOP;
 		const end = first + 4 * GOP;
 		const write = (from: number, to: number) => {
@@ -162,75 +192,69 @@ for (const kind of ["sealed", "growing", "local"]) {
 			lookahead: kind === "local" ? Duration.ZERO : Duration.millis(460),
 			video: { canvas: device.canvas, visible: "always", backend: "2d", target },
 		});
-		try {
-			await clock.advance(Duration.millis(DECODE));
-			expect(device.refresh()?.timestamp).toBe(first * 1000);
-			expect(player.sync.now()?.asMillis()).toBe(first);
-			expect(player.video.out.ended.peek()).toBe(false);
-			expect(player.video.out.stats.peek()?.frames).toBeLessThan((end - first) / FRAME);
-			expect(player.audio.out.ended.peek()).toBe(false);
-			const audible: number[] = [];
-			const pictures = new Map<number, number>();
-			for (let i = 0; i * QUANTUM_MS < end - first + FRAME; i++) {
-				const elapsed = i * QUANTUM_MS;
-				if (device.quantum()?.some((sample) => sample !== 0)) audible.push(elapsed);
-				const picture = device.refresh();
-				if (picture) pictures.set(picture.timestamp / 1000, picture.displayHeight);
-				if (elapsed > 0 && elapsed % GOP === 0) {
-					expect(player.audio.out.timestamp.peek()?.asMillis()).toBe(first + elapsed);
-					expect(picture?.timestamp).toBe(Math.min(first + elapsed, end - FRAME) * 1000);
-				}
-				if (elapsed === GOP + 5 * FRAME) {
-					target.set({ name: "sd" });
-					if (!sealed) {
-						write(end - GOP, end);
-						recording.finish();
-					}
-				}
-				if (elapsed === GOP + 15 * FRAME) {
-					paused.set(true);
-					await clock.advance(Duration.ZERO);
-					const position = player.sync.now();
-					const frames = player.video.out.stats.peek()?.frames;
-					const stalls = player.video.out.stats.peek()?.stalls;
-					await clock.advance(Duration.secs(10));
-					expect(player.sync.now()).toEqual(position);
-					expect(player.video.out.stats.peek()?.frames).toBe(frames);
-					expect(player.video.out.stalled.peek()).toBe(false);
-					expect(player.video.out.stats.peek()?.stalls).toBe(stalls);
-					paused.set(false);
-				}
-				await clock.advance(Duration.millis(QUANTUM_MS));
+		scope.defer(() => player.close());
+		await advance(Duration.millis(DECODE));
+		expect(device.refresh()?.timestamp).toBe(first * 1000);
+		expect(player.sync.now()?.asMillis()).toBe(first);
+		expect(player.video.out.ended.peek()).toBe(false);
+		expect(player.video.out.stats.peek()?.frames).toBeLessThan((end - first) / FRAME);
+		expect(player.audio.out.ended.peek()).toBe(false);
+		const audible: number[] = [];
+		const pictures = new Map<number, number>();
+		for (let i = 0; i * QUANTUM_MS < end - first + FRAME; i++) {
+			const elapsed = i * QUANTUM_MS;
+			if (device.quantum()?.some((sample) => sample !== 0)) audible.push(elapsed);
+			const picture = device.refresh();
+			if (picture) pictures.set(picture.timestamp / 1000, picture.displayHeight);
+			if (elapsed > 0 && elapsed % GOP === 0) {
+				expect(player.audio.out.timestamp.peek()?.asMillis()).toBe(first + elapsed);
+				expect(picture?.timestamp).toBe(Math.min(first + elapsed, end - FRAME) * 1000);
 			}
-			expect([...pictures.keys()]).toEqual(
-				Array.from({ length: (end - first) / FRAME }, (_, i) => first + i * FRAME),
-			);
-			expect(pictures.get(first)).toBe(1080);
-			expect(pictures.get(end - FRAME)).toBe(360);
-			expect(audible[0]).toBeLessThan(FRAME);
-			expect(audible.at(-1)).toBeGreaterThan(end - first - FRAME);
-			expect(player.audio.out.stats.peek()?.skips).toBe(0);
-			expect(player.video.out.ended.peek()).toBe(true);
-			expect(player.audio.out.ended.peek()).toBe(true);
-			expect(player.broadcast.out.status.peek()).toBe("offline");
-		} finally {
-			player.close();
-			recording.close();
-			for (const session of sessions) session.abort();
-			if (source !== origin) source.close();
-			origin.close();
-			await clock.advance(Duration.ZERO);
+			if (elapsed === GOP + 5 * FRAME) {
+				target.set({ name: "sd" });
+				if (!sealed) {
+					write(end - GOP, end);
+					recording.finish();
+				}
+			}
+			if (elapsed === GOP + 15 * FRAME) {
+				paused.set(true);
+				await advance(Duration.ZERO);
+				const position = player.sync.now();
+				const frames = player.video.out.stats.peek()?.frames;
+				const stalls = player.video.out.stats.peek()?.stalls;
+				await advance(Duration.secs(10));
+				expect(player.sync.now()).toEqual(position);
+				expect(player.video.out.stats.peek()?.frames).toBe(frames);
+				expect(player.video.out.stalled.peek()).toBe(false);
+				expect(player.video.out.stats.peek()?.stalls).toBe(stalls);
+				paused.set(false);
+			}
+			await advance(Duration.millis(QUANTUM_MS));
 		}
+		expect([...pictures.keys()]).toEqual(
+			Array.from({ length: (end - first) / FRAME }, (_, i) => first + i * FRAME),
+		);
+		expect(pictures.get(first)).toBe(1080);
+		expect(pictures.get(end - FRAME)).toBe(360);
+		expect(audible[0]).toBeLessThan(FRAME);
+		expect(audible.at(-1)).toBeGreaterThan(end - first - FRAME);
+		expect(player.audio.out.stats.peek()?.skips).toBe(0);
+		expect(player.video.out.ended.peek()).toBe(true);
+		expect(player.audio.out.ended.peek()).toBe(true);
+		expect(player.broadcast.out.status.peek()).toBe("offline");
 	});
 }
 
 test.each(["marker", "warmup"])("DVR starts across a sparse opening with %s", async (opening) => {
-	using clock = manual();
+	const { scope, clock, advance } = fixture();
 	clock.jump(Duration.secs(1));
-	using device = browser(undefined);
+	const device = scope.use(browser(undefined));
 	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
 	const pruned = opening === "warmup";
 	const recording = publish(origin, 1, { warmup: pruned ? 80 : undefined });
+	scope.defer(() => recording.close());
 	if (pruned) recording.pruneAudio(Duration.millis(GOP));
 	else recording.marker(Duration.millis(100));
 	recording.write(GOP, true, true);
@@ -250,35 +274,31 @@ test.each(["marker", "warmup"])("DVR starts across a sparse opening with %s", as
 		lookahead: Duration.millis(400),
 		video: { canvas: device.canvas, visible: "always", backend: "2d" },
 	});
-	try {
-		await clock.advance(Duration.millis(DECODE));
-		expect(player.sync.now()?.asMillis()).toBe(GOP);
-		expect(device.refresh()?.timestamp).toBe(GOP * 1000);
-		let firstSound: number | undefined;
-		for (let i = 0; i * QUANTUM_MS < 4 * GOP + FRAME; i++) {
-			if (device.quantum()?.some((sample) => sample !== 0)) firstSound ??= i * QUANTUM_MS;
-			await clock.advance(Duration.millis(QUANTUM_MS));
-		}
-		// The fake device reports the end of each quantum before the manual
-		// clock advances. Audio resumes one quantum after the new picture.
-		if (pruned) expect(firstSound).toBe(4 * GOP + QUANTUM_MS);
-		expect(device.refresh()?.timestamp).toBe(5 * GOP * 1000);
-		expect(player.video.out.ended.peek()).toBe(true);
-		expect(player.audio.out.ended.peek()).toBe(true);
-	} finally {
-		player.close();
-		recording.close();
-		origin.close();
-		await clock.advance(Duration.ZERO);
+	scope.defer(() => player.close());
+	await advance(Duration.millis(DECODE));
+	expect(player.sync.now()?.asMillis()).toBe(GOP);
+	expect(device.refresh()?.timestamp).toBe(GOP * 1000);
+	let firstSound: number | undefined;
+	for (let i = 0; i * QUANTUM_MS < 4 * GOP + FRAME; i++) {
+		if (device.quantum()?.some((sample) => sample !== 0)) firstSound ??= i * QUANTUM_MS;
+		await advance(Duration.millis(QUANTUM_MS));
 	}
+	// The fake device reports the end of each quantum before the manual
+	// clock advances. Audio resumes one quantum after the new picture.
+	if (pruned) expect(firstSound).toBe(4 * GOP + QUANTUM_MS);
+	expect(device.refresh()?.timestamp).toBe(5 * GOP * 1000);
+	expect(player.video.out.ended.peek()).toBe(true);
+	expect(player.audio.out.ended.peek()).toBe(true);
 });
 
 test("paused DVR keeps the first audible packet across a mute with delayed decoder output", async () => {
-	using clock = manual();
+	const { scope, clock, advance } = fixture();
 	clock.jump(Duration.secs(1));
-	using device = browser(undefined, Duration.millis(DECODE));
+	const device = scope.use(browser(undefined, Duration.millis(DECODE)));
 	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
 	const recording = publish(origin, 1, { warmup: 80 });
+	scope.defer(() => recording.close());
 	recording.pruneAudio(Duration.millis(GOP));
 	// Four packets prime the decoder. Only the fifth plays before the mute.
 	for (let at = GOP; at < GOP + 5 * PACKET; at += PACKET) recording.write(at, true, at === GOP);
@@ -296,33 +316,29 @@ test("paused DVR keeps the first audible packet across a mute with delayed decod
 		lookahead: Duration.millis(400),
 		video: { canvas: device.canvas, visible: "always", backend: "2d" },
 	});
-	try {
-		await clock.advance(Duration.secs(10));
-		expect(player.sync.now()?.asMillis()).toBe(GOP);
-		expect(player.audio.out.stats.peek()?.frames).toBe(5);
-		paused.set(false);
-		await clock.advance(Duration.ZERO);
-		const audible: number[] = [];
-		for (let i = 0; i * QUANTUM_MS < 4 * GOP + FRAME; i++) {
-			if (device.quantum()?.some((sample) => sample !== 0)) audible.push(i * QUANTUM_MS);
-			await clock.advance(Duration.millis(QUANTUM_MS));
-		}
-		expect(audible[0]).toBe(80);
-		expect(audible.at(-1)).toBeGreaterThan(4 * GOP);
-		expect(player.audio.out.ended.peek()).toBe(true);
-	} finally {
-		player.close();
-		recording.close();
-		origin.close();
-		await clock.advance(Duration.ZERO);
+	scope.defer(() => player.close());
+	await advance(Duration.secs(10));
+	expect(player.sync.now()?.asMillis()).toBe(GOP);
+	expect(player.audio.out.stats.peek()?.frames).toBe(5);
+	paused.set(false);
+	await advance(Duration.ZERO);
+	const audible: number[] = [];
+	for (let i = 0; i * QUANTUM_MS < 4 * GOP + FRAME; i++) {
+		if (device.quantum()?.some((sample) => sample !== 0)) audible.push(i * QUANTUM_MS);
+		await advance(Duration.millis(QUANTUM_MS));
 	}
+	expect(audible[0]).toBe(80);
+	expect(audible.at(-1)).toBeGreaterThan(4 * GOP);
+	expect(player.audio.out.ended.peek()).toBe(true);
 });
 
 test("switching from DVR to live retries untimed renditions", async () => {
-	using clock = manual();
-	using device = browser(undefined);
+	const { scope, advance } = fixture();
+	const device = scope.use(browser(undefined));
 	const origin = new Origin.Producer();
+	scope.defer(() => origin.close());
 	const recording = publish(origin, 1, { timed: false });
+	scope.defer(() => recording.close());
 	const mode = new Signal<"live" | "dvr">("dvr");
 	const player = new Player({
 		origin,
@@ -331,20 +347,14 @@ test("switching from DVR to live retries untimed renditions", async () => {
 		mode,
 		video: { canvas: device.canvas, visible: "always", backend: "2d" },
 	});
-	try {
-		await clock.advance(Duration.ZERO);
-		expect(player.audio.out.error.peek()).toBeDefined();
-		expect(player.video.out.error.peek()).toBeDefined();
-		mode.set("live");
-		await clock.advance(Duration.ZERO);
-		expect(player.audio.out.error.peek()).toBeUndefined();
-		expect(player.video.out.error.peek()).toBeUndefined();
-	} finally {
-		player.close();
-		recording.close();
-		origin.close();
-		await clock.advance(Duration.ZERO);
-	}
+	scope.defer(() => player.close());
+	await advance(Duration.ZERO);
+	expect(player.audio.out.error.peek()).toBeDefined();
+	expect(player.video.out.error.peek()).toBeDefined();
+	mode.set("live");
+	await advance(Duration.ZERO);
+	expect(player.audio.out.error.peek()).toBeUndefined();
+	expect(player.video.out.error.peek()).toBeUndefined();
 });
 
 type Arrival = { at: number; timestamp: number; sound: boolean; picture: boolean };
@@ -377,17 +387,7 @@ async function replay({
 	early,
 	animationHold,
 }: Scenario) {
-	// Bun can move to the next test while advance() is still suspended.
-	const scope = new DisposableStack();
-	const clock = manual();
-	let pending: Promise<PromiseSettledResult<void>[]> | undefined;
-	onTestFinished(async () => {
-		using _installed = clock;
-		scope.dispose();
-		// Let the in-flight advance finish before draining close notifications.
-		await pending;
-		await clock.advance(Duration.ZERO);
-	});
+	const { scope, clock, during } = fixture();
 	clock.jump(Duration.secs(1)); // A performanceTime of zero means the speaker has no position yet.
 	const start = now();
 	const elapsed = () => now().since(start).asMillis();
@@ -546,7 +546,7 @@ async function replay({
 		}
 	};
 	// Finish advancing before teardown even if an individual driver fails.
-	pending = Promise.allSettled([
+	const drivers = Promise.allSettled([
 		periodic(QUANTUM_MS, (at) => {
 			const output = device.quantum();
 			if (output) record(audible, samples(at), output);
@@ -560,10 +560,7 @@ async function replay({
 		}),
 		clock.advance(Duration.millis(to)),
 	]);
-	const results = await pending;
-	// A timed-out test has already failed. Never run its assertions in the next test.
-	if (scope.disposed) return;
-	for (const result of results) if (result.status === "rejected") throw result.reason;
+	for (const result of await during(drivers)) if (result.status === "rejected") throw result.reason;
 	expect(failures).toEqual([]);
 	expect(sessions.length).toBe(links.length);
 	if (early) {
@@ -607,7 +604,7 @@ async function replay({
 	};
 }
 
-type Row = NonNullable<Awaited<ReturnType<typeof replay>>>;
+type Row = Awaited<ReturnType<typeof replay>>;
 
 // The initial poster can stand for the playout delay plus a frame. Grade movement once
 // its successor is due, including any silence/freeze at the trailing edge of the window.
@@ -713,7 +710,6 @@ test("a cold viewer paints the first keyframe without waiting for audio", async 
 	const arrivals = paced(duration);
 	for (const frame of arrivals) frame.sound = frame.at >= STRETCH.asMillis();
 	const row = await replay({ duration, arrivals, latency: Duration.millis(LINK) });
-	if (!row) return;
 	startup(row);
 	expect(row.frames[0].at).toBeLessThan((row.audible[0].start * 1000) / RATE);
 	const from = START + STRETCH.asMillis() + DELAY + FRAME;
@@ -727,7 +723,6 @@ test("a cold viewer paints the first keyframe without waiting for audio", async 
 test("the canvas stays in sync while the browser withholds animation callbacks", async () => {
 	// Chromium can keep running media tasks and canvas reads between long animation frames.
 	const row = await replay({ duration: 3 * GOP, animationHold: { from: GOP, to: 2 * GOP } });
-	if (!row) return;
 	steady(row, PLAYING, row.to);
 });
 
@@ -744,7 +739,6 @@ function downgrade(metrics: ReturnType<typeof video>) {
 
 test("the shared PROBE grant takes the picture down and back up once per step", async () => {
 	const row = await replay({ duration: 5 * GOP, schedule: staircase });
-	if (!row) return;
 	expect(row.jitter).toEqual([FRAME, 2 * FRAME, FRAME]);
 	expect(row.grants).toEqual(staircase.map(({ bps }) => bps));
 	const metrics = video({ ...row, from: PLAYING });
@@ -764,7 +758,6 @@ test("a selector change without a caught-up decoder fails the downgrade budget",
 	});
 	const schedule = staircase.slice(0, 2);
 	const row = await replay({ duration: 3 * GOP, schedule });
-	if (!row) return;
 	expect(handoff).toHaveBeenCalled();
 	expect(row.grants).toEqual(schedule.map(({ bps }) => bps));
 	const metrics = video({ ...row, from: PLAYING });
@@ -804,7 +797,6 @@ for (const [name, arrivals, outage, congestion] of [
 		const blocked = START + 2 * GOP;
 		const clear = blocked + congestion;
 		const row = await replay({ duration: defined(arrivals.at(-1)).at + PACKET, arrivals });
-		if (!row) return;
 		const metrics = video({
 			...row,
 			from: PLAYING,
@@ -830,7 +822,6 @@ for (const [name, arrivals, outage, congestion] of [
 
 test.each(["goaway", "drop", "restart"] as const)("%s recovers on the same player", async (fault) => {
 	const row = await replay({ duration: 4 * GOP, fault });
-	if (!row) return;
 	const metrics = video({ ...row, from: PLAYING });
 	expect(row.sessions).toBe(fault === "restart" ? 1 : 2);
 	steady(row, PLAYING, FAULT);
@@ -864,7 +855,6 @@ test("a video-only stall trips the freeze budget and a stuck live UI fails Never
 		if (frame.at >= GOP && frame.at < 2 * GOP) frame.picture = false;
 	}
 	const row = await replay({ duration, arrivals });
-	if (!row) return;
 	expect(video({ ...row, from: PLAYING }).video_freezes_total).toBe(1);
 	expect(() => steady(row, PLAYING, row.to)).toThrow();
 	const frozen = row.display.filter(
