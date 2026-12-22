@@ -7,10 +7,10 @@ A corrupt source group in `moq-transcode` costs only that group, without opening
 ## Plan
 
 Decided 2026-12-21 (maintainer, `/quest-import` of [moq-dev/moq#12809](https://github.com/moq-dev/moq/issues/12809)):
-- ✅ Reset the existing decoder after a failed group and reopen only if the reset fails (rejected: backoff on corrupt groups, which would drop subsequent good groups after one corrupt packet; folding into [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257); closing).
+- ✅ Reset the existing decoder after a failed group and reopen only if the reset fails (rejected: backoff on corrupt groups, which would drop subsequent good groups after one corrupt packet; folding into [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257), replaced by [moq-dev/moq#12845](https://github.com/moq-dev/moq/pull/12845); closing).
 - ✅ Drop the issue's second proposal, an NVDEC input byte cap: MoQ already refuses frames over 32 MiB (`rs/moq-net/src/model/group.rs:57`, `MAX_CACHE_BYTES`), and no driver limit or failure was cited.
 
-Background: [moq-dev/moq#9706](https://github.com/moq-dev/moq/pull/9706) introduced `decoder = None` on any group error in `rs/moq-transcode/src/feed.rs:446-452`, forcing a fresh hardware decoder session on the next group. Open PR [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257) (`feat(transcode): opt-in decoder pool and warm encoders`) changes how decoders are opened and pooled; if it lands first, coordinate reset-vs-discard with its pool return path.
+Background: [moq-dev/moq#9706](https://github.com/moq-dev/moq/pull/9706) introduced `decoder = None` on any group error in `rs/moq-transcode/src/feed.rs:446-452`, forcing a fresh hardware decoder session on the next group. Open PR [moq-dev/moq#12845](https://github.com/moq-dev/moq/pull/12845) (replacing [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257)) (`feat(transcode): opt-in decoder pool and warm encoders`) changes how decoders are opened and pooled; if it lands first, coordinate reset-vs-discard with its pool return path.
 
 Guidance:
 
