@@ -21,7 +21,7 @@
 		"test/interop/compat/*.ts",
 		"test/audio-quality/clients/js/{analyze,driver,grade,listen,native-av,native,ptt-analyze,ptt,record,replay}.ts",
 		"test/audio-quality/clients/js/src/{mic,ptt,page,recorder,tap-worklet}.ts",
-		"test/interop/clients/js/{cc608,close,driver,media,portrait,whep-sync,whip-whep}.ts",
+		"test/interop/clients/js/{cc608,close,driver,media,portrait,ttml,whep-sync,whip-whep}.ts",
 		"test/cc608/inject.ts",
 		"test/interop/clients/js/*.browser.ts",
 		"test/interop/clients/js/public/gap-worklet.js",

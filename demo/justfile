@@ -433,6 +433,28 @@ pub-cc608 out='media':
         echo "$file: captions match"
     done
 
+# Generate a TTML caption fixture: 90 s of test picture with an fMP4 `stpp` (IMSC1 Text) track,
+# a fragment every 100 ms. Each 10 s period k shows "Caption k" from 2 s to 6 s, its second line from
+# 4 s. The file lands in `out`, by default the gitignored media/.
+[positional-arguments]
+[working-directory("pub")]
+pub-ttml out='media':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    out="$1"
+    mkdir -p "$out"
+    for k in $(seq 0 8); do
+    	printf '%d\n00:%02d:%02d,000 --> 00:%02d:%02d,000\nCaption %d\n\n' "$((2 * k + 1))" \
+    		$((k / 6)) $((k % 6 * 10 + 2)) $((k / 6)) $((k % 6 * 10 + 4)) "$k"
+    	printf '%d\n00:%02d:%02d,000 --> 00:%02d:%02d,000\nCaption %d\nsecond line\n\n' "$((2 * k + 2))" \
+    		$((k / 6)) $((k % 6 * 10 + 4)) $((k / 6)) $((k % 6 * 10 + 6)) "$k"
+    done > "$tmp/captions.srt"
+    ffmpeg -hide_banner -v warning -y -f lavfi -i testsrc2=size=640x360:rate=30 -i "$tmp/captions.srt" -t 90 \
+    	-map 0:v -map 1:s -c:v libx264 -bf 0 -g 30 -c:s ttml -metadata:s:s:0 language=eng \
+    	-f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 100000 "$out/ttml.mp4"
+
 # Publish a video using GStreamer to a relay server.
 [positional-arguments]
 [working-directory("pub")]

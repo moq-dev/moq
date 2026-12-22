@@ -142,6 +142,10 @@ transcode *rows:
 cc608:
     ./cc608/run.sh
 
+# Publish the generated TTML fixture and check moq-watch draws its ttml track on time.
+ttml:
+    ./ttml/run.sh
+
 # Negative control: no publisher, every subscriber must time out (proves the
 
 # harness can actually report failure).
