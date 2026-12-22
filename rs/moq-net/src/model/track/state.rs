@@ -1,5 +1,6 @@
 use super::consumer::Debt;
 use super::*;
+use crate::util::WindowSet;
 
 /// How a new group enters the track's cache.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1232,7 +1233,10 @@ impl TrackState {
 				// Only an explicit history answer gets priority over the next victim.
 				let kept = self.kept_drops();
 				let drops = &mut self.data.drops;
-				let runs = drops.map.overlapping(drops.fresh.scan_from..kept).map(|(run, _)| run);
+				let runs = drops
+					.map
+					.overlapping(&(drops.fresh.scan_from..kept))
+					.map(|(run, _)| run);
 				drops.fresh.victim(runs, kept, answer)
 			};
 			let Some(mut run) = victim else {
@@ -1347,7 +1351,7 @@ impl TrackState {
 
 	/// The lowest verdict in `index` below the edge. Adjacent verdicts can
 	/// share an index entry, so reclaim just the first run of the map.
-	fn reclaimable_drop(&self, index: &RangeSet<u64>, from: u64) -> Option<ops::Range<u64>> {
+	fn reclaimable_drop(&self, index: &WindowSet, from: u64) -> Option<ops::Range<u64>> {
 		let kept = self.kept_drops();
 		if from >= kept {
 			return None;

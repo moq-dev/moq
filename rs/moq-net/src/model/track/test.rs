@@ -225,14 +225,14 @@ proptest::proptest! {
 					gone.insert(run.clone());
 				}
 			}
-			proptest::prop_assert_eq!(&gone, &state.data.drops.gone);
+			proptest::prop_assert!(gone.iter().eq(state.data.drops.gone.iter()));
 			let mut old = RangeSet::new();
 			for (run, hole) in state.data.drops.map.iter() {
 				if hole.stale_budget().is_some() {
 					old.insert(run.clone());
 				}
 			}
-			proptest::prop_assert_eq!(&old, &state.data.drops.old);
+			proptest::prop_assert!(old.iter().eq(state.data.drops.old.iter()));
 			let finals = state.data.drops.map.iter().filter(|(_, hole)| hole.stale_budget().is_none()).count();
 			proptest::prop_assert_eq!(finals, state.data.drops.finals);
 			let stale = state.data.drops.map.len() - finals;

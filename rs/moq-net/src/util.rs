@@ -9,6 +9,7 @@ mod idle;
 mod later;
 mod shrink;
 mod wake;
+mod window;
 pub(crate) use by_id::ById;
 pub(crate) use cell::{SendBox, SendCell};
 pub(crate) use idle::Idle;
@@ -16,6 +17,7 @@ pub(crate) use idle::Idle;
 pub(crate) use later::{Later, Learning};
 pub(crate) use shrink::shrink;
 pub(crate) use wake::QueueWake;
+pub(crate) use window::{WindowMap, WindowSet};
 
 /// A boxed [`kio::Tasks`] task.
 pub(crate) type BoxTask = Box<dyn FnMut(&kio::Waiter) -> Poll<()> + Send>;
