@@ -5,11 +5,11 @@
 // unfinished suite opens its incident or updates the open one, and only a later run that ran the
 // suite and passed closes it. A suite the run skipped has no record, so its incident stays as it
 // is. A run that failed before recording anything is an incident of its own.
-import { readConfig } from "./batch.ts";
+import { jobsPerPage, readConfig, readRecords } from "./batch.ts";
 
 export type Job = { name: string; html_url: string; conclusion: string | null };
-type Record = { suite: string; base: string; head: string; verdict: "green" | "red" | "unfinished" };
 export type Issue = { number: number; title: string; body: string | null; state: "open" | "closed"; html_url: string };
+type Listed = Issue & { pull_request?: object };
 export type Run = { id: number; url: string };
 /** What to do about one suite. */
 export type Change =
@@ -20,17 +20,6 @@ export type Change =
 const LABEL = "nightly-failure";
 /** The suite name standing for a run that failed before it recorded any. */
 const RUN = "batch";
-const marker =
-	/^(?:quest-v1 schedule|(unfinished)) ([\w-]+) (root|[0-9a-f]{40})\.\.([0-9a-f]{40})(?: (green|red) \d+)?$/;
-
-export function readRecords(jobs: Job[]): Record[] {
-	return jobs.flatMap(({ name }) => {
-		const match = marker.exec(name);
-		if (!match) return [];
-		const [, unfinished, suite, base, head, verdict] = match;
-		return [{ suite, base, head, verdict: unfinished ? "unfinished" : (verdict as "green" | "red") }];
-	});
-}
 
 const titleOf = (suite: string) =>
 	suite === RUN ? "Nightly failed before testing anything" : `Nightly suite ${suite} is failing`;
@@ -100,9 +89,14 @@ async function main() {
 		return JSON.parse(text);
 	};
 	const all = ["--paginate", "--slurp"];
-	const [jobs, issues] = await Promise.all([
-		gh<{ jobs: Job[] }[]>(`actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=100`, all),
-		gh<(Issue & { pull_request?: object })[][]>(`issues?state=all&labels=${LABEL}&per_page=100`, all),
+	const [jobs, open, closed] = await Promise.all([
+		gh<{ jobs: Job[] }[]>(
+			`actions/runs/${RUN_ID}/attempts/${RUN_ATTEMPT}/jobs?per_page=${jobsPerPage(Number(RUN_ATTEMPT))}`,
+			all,
+		),
+		gh<Listed[][]>(`issues?state=open&labels=${LABEL}&per_page=100`, all),
+		// Closed ones only tell a rerun of an old run that a newer one answered, so the latest are enough.
+		gh<Listed[]>(`issues?state=closed&labels=${LABEL}&sort=updated&per_page=100`),
 	]);
 	const release = new Set(
 		Object.entries(readConfig().suites)
@@ -114,7 +108,7 @@ async function main() {
 		repository,
 		{ id: Number(RUN_ID), url: RUN_URL },
 		jobs.flatMap((page) => page.jobs),
-		issues.flat().filter((issue) => !issue.pull_request),
+		[...open.flat(), ...closed].filter((issue) => !issue.pull_request).sort((a, b) => b.number - a.number),
 		release,
 	);
 	for (const change of found) {

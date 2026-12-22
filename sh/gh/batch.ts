@@ -3,9 +3,10 @@
 // `select` picks the suites a run is due to test and the range each covers, and cancels a
 // scheduled run that selects none. `verdict` names the records the next `select` reads.
 // `preview` prints what the next scheduled run would select, and `release` the suites a
-// release candidate must pass. .github/suites.toml declares
-// the suites; kixel-ai/quest owns the history format and the range arithmetic, imported from
-// the revision flake.lock pins.
+// release candidate must pass. .github/suites.toml declares the suites. The records keep
+// kixel-ai/quest's format, so its batch.yml can replace this once it takes suite paths and
+// returns ranges (https://github.com/kixel-ai/quest/issues/2317).
+import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 
 /** One suite's table in .github/suites.toml. */
@@ -21,9 +22,9 @@ type Job = { uses?: string; needs?: string | string[]; steps?: { uses?: string }
 export type Workflow = { jobs: Record<string, Job> };
 /** What a suite covers: the commits after `base` (`root` when it never ran) up to `head`. */
 export type Range = { base: string; head: string };
-/** Quest's answer for a suite: `pending` until a run tested `head`. */
-type Tested = Range & { suite: string; verdict: "green" | "red" | "pending" };
-type Request = (path: string, body?: object, method?: string) => unknown;
+/** A suite's range, and whether a run already tested its `head`. */
+export type Tested = Range & { suite: string; tested: boolean };
+export type Verdict = Range & { suite: string; verdict: "green" | "red" | "unfinished" };
 
 const NIGHTLY = ".github/workflows/nightly.yml";
 export const readConfig = () => Bun.TOML.parse(readFileSync(".github/suites.toml", "utf8")) as Config;
@@ -47,23 +48,24 @@ export function definitions(job: Job, read = readWorkflow): string[] {
 	return [...found];
 }
 
+/** Whether a path matches `pattern` or lies under a directory it matches. */
+export function matcher(pattern: string): (path: string) => boolean {
+	const root = pattern.replace(/\/$/, "");
+	const globs = [new Bun.Glob(root), new Bun.Glob(`${root}/**`)];
+	return (path) => globs.some((glob) => glob.match(path));
+}
+
 /**
  * Whether `suite` reads a path, by its declared inputs and the workflow files that run it.
  * It reads what the suites it needs do, since their uploads are its inputs.
  */
-export function reader(
-	config: Config,
-	workflow: Workflow,
-	suite: string,
-	matches: (pattern: string, path: string) => boolean,
-	read = readWorkflow,
-) {
+export function reader(config: Config, workflow: Workflow, suite: string, read = readWorkflow) {
 	const readers = withNeeds(workflow, [suite]).map((id) => {
 		const { groups = [], paths = [], exclude = [] } = config.suites[id];
 		const declared = [...groups.flatMap((name) => config.groups[name]), ...paths];
 		const inputs = [NIGHTLY, ...definitions(workflow.jobs[id], read), ...(declared.length ? declared : ["**"])];
-		return (path: string) =>
-			inputs.some((pattern) => matches(pattern, path)) && !exclude.some((pattern) => matches(pattern, path));
+		const [included, excluded] = [inputs.map(matcher), exclude.map(matcher)];
+		return (path: string) => included.some((has) => has(path)) && !excluded.some((has) => has(path));
 	});
 	return (path: string) => readers.some((reads) => reads(path));
 }
@@ -72,14 +74,14 @@ export function reader(
 export function choose(
 	config: Config,
 	workflow: Workflow,
-	tested: Tested[],
+	ranges: Tested[],
 	weekly: boolean,
 	changed: (range: Tested) => boolean,
 ): string[] {
-	const due = tested.filter(({ suite, base, verdict }, index) => {
-		const { tier } = config.suites[suite];
+	const due = ranges.filter((range) => {
+		const { tier } = config.suites[range.suite];
 		if (weekly && tier.includes("weekly")) return true;
-		return tier.includes("batch") && verdict === "pending" && (base === "root" || changed(tested[index]));
+		return tier.includes("batch") && !range.tested && (range.base === "root" || changed(range));
 	});
 	return withNeeds(
 		workflow,
@@ -109,6 +111,82 @@ export function records(ranges: Record<string, Range>, results: Record<string, {
 	});
 }
 
+const marker =
+	/^(?:quest-v1 schedule|(unfinished)) ([\w-]+) (root|[0-9a-f]{40})\.\.([0-9a-f]{40})(?: (green|red) \d+)?$/;
+
+/** The records {@link records} named a run's jobs with. */
+export function readRecords(jobs: { name: string }[]): Verdict[] {
+	return jobs.flatMap(({ name }) => {
+		const match = marker.exec(name);
+		if (!match) return [];
+		const [, unfinished, suite, base, head, verdict] = match;
+		return [{ suite, base, head, verdict: unfinished ? "unfinished" : (verdict as "green" | "red") }];
+	});
+}
+
+type Run = { id: number; run_attempt: number; head_sha: string };
+type RunJob = { name: string; conclusion: string | null };
+
+/** How many jobs to list at a time: GitHub takes over its own 10 seconds, a 502, for 100 of a rerun's. */
+export const jobsPerPage = (attempt: number) => (attempt > 1 ? 30 : 100);
+
+/**
+ * Each suite's range up to `head`, from its newest record in a scheduled run before `run`.
+ * Runs are read 20 at a time until every suite has one, and only the newest 100, about
+ * three weeks: a suite last tested before that counts as untested.
+ */
+export async function history(
+	get: (path: string) => Promise<unknown>,
+	suites: string[],
+	{ run, head }: { run: number; head: string },
+): Promise<Tested[]> {
+	const listing = "actions/workflows/nightly.yml/runs?event=schedule&branch=main&per_page=100";
+	const { workflow_runs } = (await get(listing)) as { workflow_runs: Run[] };
+	// Runs wait for each other, so an older one has finished. A rerun ignores the newer ones.
+	const runs = workflow_runs.filter(({ id }) => id < run).sort((a, b) => b.id - a.id);
+	const newest = new Map<string, Verdict>();
+	while (runs.length && suites.some((suite) => !newest.has(suite))) {
+		const pages = await Promise.all(
+			runs.splice(0, 20).map(async ({ id, run_attempt, head_sha }) => {
+				const found: RunJob[] = [];
+				const size = jobsPerPage(run_attempt);
+				for (let page = 1; ; page++) {
+					// The latest attempt's: rerunning a failed job reruns `record` for every suite.
+					const path = `actions/runs/${id}/jobs?per_page=${size}&page=${page}`;
+					const { jobs } = (await get(path)) as { jobs: RunJob[] };
+					found.push(...jobs.filter(({ conclusion }) => conclusion === "success"));
+					if (jobs.length < size) break;
+				}
+				return readRecords(found).filter((record) => record.head === head_sha);
+			}),
+		);
+		for (const record of pages.flat())
+			if (record.verdict !== "unfinished" && !newest.has(record.suite)) newest.set(record.suite, record);
+	}
+	return suites.map((suite) => {
+		const record = newest.get(suite);
+		const tested = record?.head === head;
+		return { suite, base: (tested ? record.base : record?.head) ?? "root", head, tested };
+	});
+}
+
+const git = (...args: string[]) =>
+	execFileSync("git", ["-c", "core.quotePath=false", ...args], {
+		encoding: "utf8",
+		maxBuffer: 64 * 1024 * 1024,
+	}).trim();
+
+/** Call this repository's GitHub API. A read tries three times: one 502 would cost every suite its run. */
+const github = async (path: string, args: string[] = [], tries = args.length ? 1 : 3): Promise<unknown> => {
+	const child = Bun.spawn(["gh", "api", `repos/${required("GITHUB_REPOSITORY")}/${path}`, ...args], {
+		stderr: "inherit",
+	});
+	const text = await new Response(child.stdout).text();
+	if ((await child.exited) === 0) return text ? JSON.parse(text) : null;
+	if (tries === 1) throw new Error(`gh api failed: ${path}`);
+	return github(path, args, tries - 1);
+};
+
 const required = (name: string): string => {
 	const value = process.env[name];
 	if (!value) throw new Error(`${name} is unset`);
@@ -134,17 +212,15 @@ const summary = (text: string) => {
 };
 
 /** What landed on main in a range, oldest last: each landing's subject and the paths it changed. */
-function landings(git: (...args: string[]) => string, { base, head }: Range) {
+function landings(range: string) {
 	const log = git(
-		"-c",
-		"core.quotePath=false",
 		"log",
 		"--first-parent",
 		"--diff-merges=first-parent",
 		"--no-renames",
 		"--name-only",
 		"--format=%x00%s",
-		`${base}..${head}`,
+		range,
 	);
 	return log
 		.split("\0")
@@ -155,7 +231,8 @@ function landings(git: (...args: string[]) => string, { base, head }: Range) {
 		});
 }
 
-async function select(preview: boolean) {
+/** Pick what the run `at` tests, and cancel it when that is nothing. `preview` only prints it. */
+async function select(at: { run: number; head: string }, weekly: boolean, preview = false) {
 	const config = readConfig();
 	const workflow = readWorkflow(NIGHTLY);
 	const all = Object.keys(config.suites);
@@ -169,28 +246,17 @@ async function select(preview: boolean) {
 		const suites = withNeeds(workflow, wanted);
 		output("suites", JSON.stringify(suites));
 		output("ranges", "{}");
-		summary(`Dispatched at \`${env.GITHUB_SHA}\`, recording nothing: ${suites.join(", ")}`);
+		summary(`Dispatched at \`${at.head}\`, recording nothing: ${suites.join(", ")}`);
 		return;
 	}
 
-	const quest = env.QUEST_SOURCE;
-	if (!quest) throw new Error("QUEST_SOURCE is unset: run this in the dev shell");
-	const history = await import(`${quest}/scripts/nightly/batch.ts`);
-	const { api, git } = await import(`${quest}/scripts/nightly/github.ts`);
-	const { matches } = await import(`${quest}/packages/core/src/core/paths.ts`);
-
-	env.SUITES = JSON.stringify(all);
-	const run = history.source();
-	const tested: Tested[] = history.select(await prefetch(api, run.workflow, get), run, history.ancestry());
-	const reads = once((suite) => reader(config, workflow, suite, matches));
-	const diff = once((range) =>
-		git("-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", ...range.split("..")).split("\n"),
-	);
-	const landed = once((range) => {
-		const [base, head] = range.split("..");
-		return landings(git, { base, head });
-	});
-	const suites = choose(config, workflow, tested, env.WEEKLY === "true", ({ suite, base, head }) =>
+	// The weekly tier's last records are a week back, so an ordinary run does not look for them.
+	const tiered = all.filter((suite) => weekly || config.suites[suite].tier.includes("batch"));
+	const tested = await history(github, withNeeds(workflow, tiered), at);
+	const reads = once((suite) => reader(config, workflow, suite));
+	const diff = once((range) => git("diff", "--name-only", "--no-renames", ...range.split("..")).split("\n"));
+	const landed = once(landings);
+	const suites = choose(config, workflow, tested, weekly, ({ suite, base, head }) =>
 		diff(`${base}..${head}`).some(reads(suite)),
 	);
 
@@ -216,89 +282,32 @@ async function select(preview: boolean) {
 	output("ranges", JSON.stringify(ranges));
 
 	if (suites.length || preview) return;
-	api(`actions/runs/${env.GITHUB_RUN_ID}/cancel`, {});
+	await github(`actions/runs/${at.run}/cancel`, ["-X", "POST"]);
 	// Hold the job until the cancel arrives, so a run that tested nothing never ends as a success.
 	await Bun.sleep(5 * 60_000);
 	throw new Error("The run was not cancelled");
 }
-
-type Run = { id: number; run_attempt: number; head_branch: string; event: string; conclusion: string | null };
-
-/**
- * Serve Quest's requests from pages read ahead, ten at a time, since it asks for each in
- * turn: a minute against four. Only a workflow's newest 100 runs, about three weeks, are
- * read, so a suite that has not run lately cannot page through years of jobs; one whose
- * last run is older counts as untested. A page not read ahead still goes to `request`.
- */
-export async function prefetch(
-	request: Request,
-	workflow: string,
-	get: (path: string) => Promise<unknown>,
-): Promise<Request> {
-	const listing = `actions/workflows/${workflow}/runs?per_page=100&page=`;
-	const pages = new Map<string, unknown>();
-	const read = async (path: string) => {
-		const page = await get(path);
-		pages.set(path, page);
-		return page;
-	};
-	const { workflow_runs: runs } = (await read(`${listing}1`)) as { workflow_runs: Run[] };
-	pages.set(`${listing}2`, { workflow_runs: [] });
-	const attempts = runs
-		.filter(
-			({ head_branch, event, conclusion }) =>
-				head_branch === "main" && event === "schedule" && ["success", "failure"].includes(conclusion ?? ""),
-		)
-		.flatMap(({ id, run_attempt }) =>
-			Array.from({ length: run_attempt }, (_, index) => `actions/runs/${id}/attempts/${index + 1}/jobs`),
-		);
-	const worker = async () => {
-		for (let path = attempts.pop(); path; path = attempts.pop()) {
-			for (let page = 1; ; page++) {
-				const { jobs } = (await read(`${path}?per_page=100&page=${page}`)) as { jobs: unknown[] };
-				if (jobs.length < 100) break;
-			}
-		}
-	};
-	await Promise.all(Array.from({ length: 10 }, worker));
-	return (path, body, method) => (!body && pages.has(path) ? pages.get(path) : request(path, body, method));
-}
-
-const get = async (path: string) => {
-	const child = Bun.spawn(["gh", "api", `repos/${process.env.GITHUB_REPOSITORY}/${path}`], { stderr: "inherit" });
-	const text = await new Response(child.stdout).text();
-	if ((await child.exited) !== 0) throw new Error(`Cannot read ${path}`);
-	return JSON.parse(text);
-};
 
 function verdict() {
 	const names = records(JSON.parse(required("RANGES")), JSON.parse(required("NEEDS")), Date.now());
 	output("records", JSON.stringify(names));
 	for (const name of names) summary(`- \`${name}\``);
 	const unfinished = names.filter((name) => name.startsWith("unfinished "));
-	// A run that only timed out would conclude `cancelled`, and history skips those with every record in them.
+	// Without this, a run whose only failure was a timeout would conclude `cancelled`, like one that tested nothing.
 	if (unfinished.length) throw new Error(`Suites that timed out or were cancelled: ${unfinished.join("; ")}`);
 }
 
 if (import.meta.main) {
 	const command = process.argv[2];
-	if (command === "select") await select(false);
-	else if (command === "verdict") verdict();
+	if (command === "select") {
+		const at = { run: Number(required("GITHUB_RUN_ID")), head: required("GITHUB_SHA") };
+		await select(at, process.env.WEEKLY === "true");
+	} else if (command === "verdict") verdict();
 	else if (command === "preview") {
-		const head = Bun.spawnSync(["git", "rev-parse", "origin/main"]).stdout.toString().trim();
-		Object.assign(process.env, {
-			GITHUB_REPOSITORY: process.env.GITHUB_REPOSITORY ?? "moq-dev/moq",
-			GITHUB_EVENT_NAME: "schedule",
-			GITHUB_REF: "refs/heads/main",
-			GITHUB_SHA: head,
-			GITHUB_RUN_ID: "0",
-			GITHUB_RUN_ATTEMPT: "1",
-			GITHUB_WORKFLOW_REF: `moq-dev/moq/${NIGHTLY}@refs/heads/main`,
-			GITHUB_OUTPUT: "/dev/null",
-			GITHUB_STEP_SUMMARY: "/dev/null",
-			WEEKLY: String(process.argv[3] === "--weekly"),
-		});
-		await select(true);
+		process.env.GITHUB_REPOSITORY ??= "moq-dev/moq";
+		Object.assign(process.env, { GITHUB_OUTPUT: "/dev/null", GITHUB_STEP_SUMMARY: "/dev/null" });
+		const at = { run: Number.POSITIVE_INFINITY, head: git("rev-parse", "origin/main") };
+		await select(at, process.argv[3] === "--weekly", true);
 	} else if (command === "release") {
 		const { suites } = readConfig();
 		console.log(

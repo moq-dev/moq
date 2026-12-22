@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { choose, definitions, prefetch, type Range, readConfig, reader, readWorkflow, records } from "./batch.ts";
-
-const quest = process.env.QUEST_SOURCE;
-if (!quest) throw new Error("QUEST_SOURCE is unset: run this in the dev shell");
-const { select } = await import(`${quest}/scripts/nightly/batch.ts`);
-const { matches, patternError } = await import(`${quest}/packages/core/src/core/paths.ts`);
+import {
+	choose,
+	definitions,
+	history,
+	matcher,
+	type Range,
+	readConfig,
+	reader,
+	readWorkflow,
+	records,
+	type Tested,
+} from "./batch.ts";
 
 const config = readConfig();
 // biome-ignore lint/suspicious/noExplicitAny: a parsed workflow has no schema here.
@@ -40,8 +46,7 @@ describe("nightly.yml and suites.toml", () => {
 			for (const name of groups) expect(Object.keys(config.groups)).toContain(name);
 		}
 		for (const pattern of patterns) {
-			expect(patternError(pattern)).toBeNull();
-			expect({ pattern, found: tracked.some((path) => matches(pattern, path)) }).toEqual({
+			expect({ pattern, found: tracked.some(matcher(pattern)) }).toEqual({
 				pattern,
 				found: true,
 			});
@@ -90,7 +95,7 @@ test("a suite's workflows and their actions are its inputs", () => {
 	expect(gate).toEqual([".github/workflows/suite-gate.yml", ".github/actions/nix", ".github/actions/rust-cache"]);
 	const nested = definitions(nightly.jobs["release-shared-ffi"]);
 	expect(nested).toContain(".github/workflows/release-ffi.yml");
-	const reads = reader(config, nightly, "video", matches);
+	const reads = reader(config, nightly, "video");
 	expect(reads(".github/workflows/video.yml")).toBe(true);
 	expect(reads(".github/actions/nix/action.yml")).toBe(true);
 	expect(reads(".github/workflows/nightly.yml")).toBe(true);
@@ -98,7 +103,7 @@ test("a suite's workflows and their actions are its inputs", () => {
 });
 
 test("a suite reads what it builds from, and what the suites it needs read", () => {
-	const reads = (suite: string, path: string) => reader(config, nightly, suite, matches)(path);
+	const reads = (suite: string, path: string) => reader(config, nightly, suite)(path);
 	expect(reads("sizes", "sh/py/package.sh")).toBe(true);
 	expect(reads("sizes", ".github/workflows/release-py-ffi.yml")).toBe(true);
 	expect(reads("sizes", "quest/README.md")).toBe(false);
@@ -107,10 +112,23 @@ test("a suite reads what it builds from, and what the suites it needs read", () 
 	expect(reads("release-swift-lib", "rs/moq-ffi/Cargo.toml")).toBe(true);
 });
 
+test("a pattern covers a path or everything under it", () => {
+	const cases: [string, string, boolean][] = [
+		["rs/", "rs/kio/src/lib.rs", true],
+		["rs/", "rsx/lib.rs", false],
+		["sh/*.*", "sh/check.sh", true],
+		["sh/*.*", "sh/gh/batch.ts", false],
+		["rs/**/verify/", "rs/a/b/verify/x.tla", true],
+		["**", ".github/workflows/nightly.yml", true],
+	];
+	for (const [pattern, path, covers] of cases)
+		expect([pattern, path, matcher(pattern)(path)]).toEqual([pattern, path, covers]);
+});
+
 /** A main branch whose commits each change `paths`, and the Nightly runs over it. */
 class Main {
 	commits: { sha: string; paths: string[] }[] = [];
-	runs: { id: number; head_sha: string; event: string; conclusion: string; jobs: string[] }[] = [];
+	runs: { id: number; head_sha: string; jobs: string[] }[] = [];
 
 	land(...paths: string[]) {
 		const sha = (this.commits.length + 1).toString(16).padStart(40, "0");
@@ -118,31 +136,25 @@ class Main {
 	}
 
 	/** Run Nightly at main's head. `results` overrides a suite's success. */
-	run(results: Record<string, string> = {}, weekly = false) {
+	async run(results: Record<string, string> = {}, weekly = false) {
 		const head = this.commits[0].sha;
 		const id = this.runs.length + 1;
-		const api = (path: string) => {
-			const jobs = /^actions\/runs\/(\d+)\/attempts\/1\/jobs/.exec(path);
-			if (!jobs)
-				return { workflow_runs: this.runs.map((run) => ({ ...run, run_attempt: 1, head_branch: "main" })) };
+		const api = async (path: string) => {
+			const jobs = /^actions\/runs\/(\d+)\/jobs/.exec(path);
+			if (!jobs) return { workflow_runs: this.runs };
 			const run = this.runs.find((each) => each.id === Number(jobs[1]));
 			return { jobs: run?.jobs.map((name) => ({ name, conclusion: "success" })) };
 		};
-		const run = { id, run_attempt: 1, head_branch: "main", head_sha: head, event: "schedule", conclusion: null };
 		const main = this.commits.map(({ sha }) => sha);
-		const tested = select(api, { workflow: "nightly.yml", run, named: "", suites: all }, main);
-		const changed = ({ suite, base }: { suite: string } & Range) =>
-			this.commits
-				.slice(0, main.indexOf(base))
-				.some(({ paths }) => paths.some(reader(config, nightly, suite, matches)));
+		const tested = await history(api, all, { run: id, head });
+		const changed = ({ suite, base }: Tested) =>
+			this.commits.slice(0, main.indexOf(base)).some(({ paths }) => paths.some(reader(config, nightly, suite)));
 		const suites = choose(config, nightly, tested, weekly, changed);
 		const ranges: Record<string, Range> = {};
 		for (const { suite, base, head } of tested) if (suites.includes(suite)) ranges[suite] = { base, head };
 		const needs = Object.fromEntries(all.map((suite) => [suite, { result: results[suite] ?? "success" }]));
 		const names = records(ranges, needs, id);
-		const failed = names.some((name) => !name.includes(" green "));
-		const conclusion = !suites.length ? "cancelled" : failed ? "failure" : "success";
-		this.runs.unshift({ id, head_sha: head, event: "schedule", conclusion, jobs: names });
+		this.runs.unshift({ id, head_sha: head, jobs: names });
 		return { suites, ranges };
 	}
 }
@@ -156,71 +168,71 @@ describe("selection", () => {
 	const batch = all.filter((suite) => config.suites[suite].tier.includes("batch"));
 	const weekly = all.filter((suite) => config.suites[suite].tier.includes("weekly"));
 
-	test("the first run tests every batch suite, and a second with nothing landed tests none", () => {
+	test("the first run tests every batch suite, and a second with nothing landed tests none", async () => {
 		const main = started();
-		expect(main.run().suites.sort()).toEqual([...batch].sort());
-		expect(main.run().suites).toEqual([]);
+		expect((await main.run()).suites.sort()).toEqual([...batch].sort());
+		expect((await main.run()).suites).toEqual([]);
 	});
 
-	test("a main that moved only by files no suite reads selects nothing", () => {
+	test("a main that moved only by files no suite reads selects nothing", async () => {
 		const main = started();
-		main.run();
+		await main.run();
 		main.land("quest/0.22.0/ci/example.md");
-		expect(main.run().suites).toEqual([]);
+		expect((await main.run()).suites).toEqual([]);
 	});
 
-	test("one suite's inputs run only it, and the gate, which reads everything", () => {
+	test("one suite's inputs run only it, and the gate, which reads everything", async () => {
 		const main = started();
-		main.run();
+		await main.run();
 		main.land("nix/runner/image.nix");
-		expect(main.run().suites).toEqual(["gate", "runner-vm"]);
+		expect((await main.run()).suites).toEqual(["gate", "runner-vm"]);
 	});
 
-	test("each suite covers the commits since its own newest run", () => {
+	test("each suite covers the commits since its own newest run", async () => {
 		const main = started();
-		main.run();
+		await main.run();
 		const first = main.commits[0].sha;
 		main.land("infra/moq-sh/install.sh");
-		main.run();
+		await main.run();
 		const second = main.commits[0].sha;
 		main.land("nix/runner/image.nix");
-		expect(main.run().ranges).toEqual({
+		expect((await main.run()).ranges).toEqual({
 			gate: { base: second, head: main.commits[0].sha },
 			"runner-vm": { base: first, head: main.commits[0].sha },
 		});
 	});
 
-	test("a red suite is tested, so it waits for its inputs to change", () => {
+	test("a red suite is tested, so it waits for its inputs to change", async () => {
 		const main = started();
-		main.run({ "runner-vm": "failure" });
+		await main.run({ "runner-vm": "failure" });
 		main.land("infra/moq-sh/install.sh");
-		expect(main.run().suites).not.toContain("runner-vm");
+		expect((await main.run()).suites).not.toContain("runner-vm");
 	});
 
-	test("a suite that never finished is still due, with the same base", () => {
+	test("a suite that never finished is still due, with the same base", async () => {
 		const main = started();
-		main.run();
+		await main.run();
 		const base = main.commits[0].sha;
 		main.land("nix/runner/image.nix");
-		main.run({ "runner-vm": "cancelled" });
-		expect(main.run()).toMatchObject({ suites: ["runner-vm"], ranges: { "runner-vm": { base } } });
+		await main.run({ "runner-vm": "cancelled" });
+		expect(await main.run()).toMatchObject({ suites: ["runner-vm"], ranges: { "runner-vm": { base } } });
 	});
 
-	test("the weekly tier runs whether or not main moved, twice at one commit too", () => {
+	test("the weekly tier runs whether or not main moved, twice at one commit too", async () => {
 		const main = started();
-		main.run();
-		expect(main.run({}, true).suites.sort()).toEqual([...weekly].sort());
-		expect(main.run({}, true).suites.sort()).toEqual([...weekly].sort());
-		expect(main.run().suites).toEqual([]);
+		await main.run();
+		expect((await main.run({}, true)).suites.sort()).toEqual([...weekly].sort());
+		expect((await main.run({}, true)).suites.sort()).toEqual([...weekly].sort());
+		expect((await main.run()).suites).toEqual([]);
 		main.land("rs/kio/src/lib.rs");
-		expect(main.run().suites).not.toContain("tla");
+		expect((await main.run()).suites).not.toContain("tla");
 	});
 
-	test("a suite brings those whose uploads it reads", () => {
+	test("a suite brings those whose uploads it reads", async () => {
 		const main = started();
-		main.run();
+		await main.run();
 		main.land("sh/size/report.py");
-		const { suites, ranges } = main.run();
+		const { suites, ranges } = await main.run();
 		const producers = ["release-py-ffi", "release-shared-ffi", "release-libmoq", "release-c", "release-moq-relay"];
 		expect(suites).toEqual(expect.arrayContaining(["sizes", ...producers]));
 		expect(Object.keys(ranges).sort()).toEqual([...suites].sort());
@@ -237,32 +249,84 @@ test("a suite skipped because one it needs failed is not recorded", () => {
 	]);
 });
 
-test("history reads only the newest 100 runs, and every page of the jobs that count", async () => {
-	const run = { head_branch: "main", event: "schedule", conclusion: "failure", run_attempt: 1 };
-	const runs = [
-		{ ...run, id: 1, run_attempt: 2 },
-		{ ...run, id: 2, conclusion: "cancelled" },
-		{ ...run, id: 3, event: "workflow_dispatch" },
-		...Array.from({ length: 97 }, (_, index) => ({ ...run, id: index + 4 })),
-	];
-	const read: string[] = [];
-	const request = await prefetch(
-		(path) => {
-			throw new Error(`unexpected read: ${path}`);
-		},
-		"nightly.yml",
-		async (path) => {
-			read.push(path);
-			if (path.startsWith("actions/workflows/")) return { workflow_runs: runs };
-			const full = path === "actions/runs/1/attempts/2/jobs?per_page=100&page=1";
-			return { jobs: Array(full ? 100 : 1).fill({ name: path }) };
-		},
-	);
-	const jobs = (path: string) => (request(path) as { jobs: unknown[] }).jobs.length;
-	expect(jobs("actions/runs/1/attempts/1/jobs?per_page=100&page=1")).toBe(1);
-	expect(jobs("actions/runs/1/attempts/2/jobs?per_page=100&page=2")).toBe(1);
-	expect(jobs("actions/runs/100/attempts/1/jobs?per_page=100&page=1")).toBe(1);
-	expect(read.some((path) => /runs\/[23]\//.test(path))).toBe(false);
-	expect(request("actions/workflows/nightly.yml/runs?per_page=100&page=2")).toEqual({ workflow_runs: [] });
-	expect(() => request("actions/runs/2/attempts/1")).toThrow("unexpected read");
+describe("history", () => {
+	const [old, sha, head] = ["a", "b", "c"].map((digit) => digit.repeat(40));
+	const mark = (suite: string, verdict = "green", at = sha) =>
+		`quest-v1 schedule ${suite} ${old}..${at} ${verdict} 1`;
+	/** Runs newest first, each its record jobs, or its pages of them. */
+	const read = async (
+		runs: { id: number; run_attempt?: number; head_sha?: string; jobs: (string | object)[] }[],
+		suites = ["gate"],
+		run = 1000,
+	) => {
+		const paths: string[] = [];
+		const ranges = await history(
+			async (path) => {
+				paths.push(path);
+				const [, id, size, page] = /^actions\/runs\/(\d+)\/jobs\?per_page=(\d+)&page=(\d+)$/.exec(path) ?? [];
+				if (!id) return { workflow_runs: runs.map((each) => ({ head_sha: sha, ...each })) };
+				const jobs = runs.find((each) => each.id === Number(id))?.jobs ?? [];
+				return {
+					jobs: jobs
+						.slice((Number(page) - 1) * Number(size), Number(page) * Number(size))
+						.map((job) => (typeof job === "string" ? { name: job, conclusion: "success" } : job)),
+				};
+			},
+			suites,
+			{ run, head },
+		);
+		return { ranges, paths: paths.slice(1) };
+	};
+
+	test("a suite's base is the head of its newest record, and untested without one", async () => {
+		const { ranges } = await read(
+			[
+				{ id: 3, jobs: ["gate / Gate", "unfinished gate x"] },
+				{ id: 2, jobs: [mark("gate", "red")] },
+				{ id: 1, head_sha: old, jobs: [mark("gate", "green", old), mark("c", "green", old)] },
+			],
+			["gate", "c", "tla"],
+		);
+		expect(ranges).toEqual([
+			{ suite: "gate", base: sha, head, tested: false },
+			{ suite: "c", base: old, head, tested: false },
+			{ suite: "tla", base: "root", head, tested: false },
+		]);
+	});
+
+	test("a suite already tested at the head keeps that run's range", async () => {
+		const { ranges } = await read([{ id: 1, head_sha: head, jobs: [mark("gate", "green", head)] }]);
+		expect(ranges).toEqual([{ suite: "gate", base: old, head, tested: true }]);
+	});
+
+	test("records past the first page count, and forged, failed or unfinished ones do not", async () => {
+		const filler = Array(100).fill("gate / Gate");
+		const base = async (jobs: (string | object)[]) => (await read([{ id: 1, jobs }])).ranges[0].base;
+		expect(await base([...filler, mark("gate")])).toBe(sha);
+		const rerun = await read([{ id: 1, run_attempt: 2, jobs: [...filler, mark("gate")] }]);
+		expect(rerun).toMatchObject({ ranges: [{ base: sha }], paths: { length: 4 } });
+		expect(await base([mark("gate", "green", head)])).toBe("root");
+		expect(await base([{ name: mark("gate"), conclusion: "cancelled" }])).toBe("root");
+		expect(await base([`unfinished gate ${old}..${sha}`])).toBe("root");
+	});
+
+	test("a rerun ignores its own first attempt and later runs", async () => {
+		const runs = [7, 6, 5].map((id) => ({
+			id,
+			head_sha: `${id}`.repeat(40),
+			jobs: [mark("gate", "green", `${id}`.repeat(40))],
+		}));
+		const { ranges, paths } = await read(runs, ["gate"], 6);
+		expect(ranges[0].base).toBe("5".repeat(40));
+		expect(paths).toHaveLength(1);
+	});
+
+	test("reading stops once every suite has a record", async () => {
+		const runs = Array.from({ length: 100 }, (_, index) => ({
+			id: 100 - index,
+			jobs: index === 12 ? [mark("gate")] : [],
+		}));
+		expect((await read(runs)).paths).toHaveLength(20);
+		expect((await read(runs, ["c"])).paths).toHaveLength(100);
+	});
 });

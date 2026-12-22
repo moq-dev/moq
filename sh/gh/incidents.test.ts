@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { changes, type Issue, type Job, readRecords } from "./incidents.ts";
+import { readRecords } from "./batch.ts";
+import { changes, type Issue, type Job } from "./incidents.ts";
 
 const [base, head] = ["a".repeat(40), "b".repeat(40)];
 const job = (name: string, conclusion = "success"): Job => ({ name, conclusion, html_url: `https://job/${name}` });

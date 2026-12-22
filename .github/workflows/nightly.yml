@@ -48,10 +48,11 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: blob:none
-      - uses: ./.github/actions/nix
+      - uses: ./.github/actions/just
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - name: Select suites
         id: select
-        run: nix develop .#base --command just gh batch select
+        run: just gh batch select
         env:
           GH_TOKEN: ${{ github.token }}
           WEEKLY: ${{ github.event.schedule == '17 10 * * 0' }}
