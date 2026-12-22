@@ -8,6 +8,7 @@
 #[cfg(test)]
 mod test;
 
+use std::future::Future;
 use std::task::Poll;
 
 use moq_net::track::{Order, Range, Start, Subscription};
@@ -35,23 +36,45 @@ enum Step {
 	Group(moq_net::Result<Option<meta::Group>>),
 }
 
+type Job = Box<dyn FnMut(&kio::Waiter) -> Poll<()> + Send>;
+
+fn job(future: impl Future<Output = ()> + Send + 'static) -> Job {
+	let mut future = Box::pin(future);
+	Box::new(move |waiter| waiter.poll_future(future.as_mut()))
+}
+
+/// Run `work` to its end with `jobs` running beside it.
+async fn beside<T>(jobs: &mut kio::Tasks<Job>, work: impl Future<Output = T>) -> T {
+	let mut work = std::pin::pin!(work);
+	kio::wait(|waiter| {
+		let _ = jobs.poll(waiter);
+		waiter.poll_future(work.as_mut())
+	})
+	.await
+}
+
+/// Run `jobs` until none is left.
+async fn finish(jobs: &mut kio::Tasks<Job>) {
+	kio::wait(|waiter| jobs.poll(waiter)).await
+}
+
 impl Timing {
 	/// Serve the accepted metadata track `producer`, live edge and history, until it closes,
 	/// its rung retires, or the source ends.
 	pub(crate) async fn serve(self, producer: track::Producer, requests: track::Requests, mut retire: Retire) {
 		let (drainer, draining) = Retire::channel();
-		let mut fills = tokio::task::JoinSet::new();
+		let mut fills = kio::Tasks::new();
 		let ended = {
 			let live = self.live(&producer, requests.clone());
 			tokio::pin!(live);
 			loop {
-				while fills.try_join_next().is_some() {}
 				tokio::select! {
 					biased;
 					() = retire.fired() => return,
 					ended = &mut live => break ended,
+					() = finish(&mut fills), if !fills.is_empty() => {}
 					fill = requests.requested_fill() => match fill {
-						Ok(Some(fill)) => drop(fills.spawn(self.clone().fill(fill, draining.clone()))),
+						Ok(Some(fill)) => fills.push(job(self.clone().fill(fill, draining.clone()))),
 						Ok(None) | Err(_) => return,
 					},
 				}
@@ -65,12 +88,12 @@ impl Timing {
 		}
 		drainer.send_replace(true);
 		while let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&kio::Waiter::noop()) {
-			fills.spawn(self.clone().fill(fill, draining.clone()));
+			fills.push(job(self.clone().fill(fill, draining.clone())));
 		}
 		drop(requests);
 		tokio::select! {
 			() = retire.fired() => return,
-			() = async { while fills.join_next().await.is_some() {} } => {}
+			() = finish(&mut fills) => {}
 		}
 		if finished {
 			let _ = producer.finish();
@@ -95,10 +118,11 @@ impl Timing {
 		let mut ending = self.ending.clone();
 		let mut edge = None;
 		// A group ends beside the next one opening, or never, so none waits for another.
-		let mut copies = tokio::task::JoinSet::<()>::new();
+		let mut copies = kio::Tasks::new();
 		loop {
 			tokio::select! {
 				biased;
+				() = finish(&mut copies), if !copies.is_empty() => continue,
 				wanted = until_live(producer, true, edge) => if wanted.is_err() {
 					return Ended::Unfinished;
 				},
@@ -110,7 +134,7 @@ impl Timing {
 				max: Some(SUPERSEDED),
 			});
 			let mut source = tokio::select! {
-				source = self.subscribe(join.with_order(Order::Ascending)) => match source {
+				source = beside(&mut copies, self.subscribe(join.with_order(Order::Ascending))) => match source {
 					Ok(source) => source.ordered(),
 					Err(err) => return self.lost(err),
 				},
@@ -121,7 +145,6 @@ impl Timing {
 			};
 			let (mut skipping, mut ended) = (true, false);
 			loop {
-				while copies.try_join_next().is_some() {}
 				tokio::select! {
 					biased;
 					unused = until_live(producer, false, edge) => match unused {
@@ -129,6 +152,7 @@ impl Timing {
 						Err(_) => return Ended::Unfinished,
 					},
 					step = kio::wait(|waiter| {
+						let _ = copies.poll(waiter);
 						if skipping && let Poll::Ready(groups) = source.poll_next_skip(waiter) {
 							return Poll::Ready(Step::Skip(groups));
 						}
@@ -144,15 +168,15 @@ impl Timing {
 							}
 							let target = self.stamp(group.start).and_then(|start| claims.create_metadata(start));
 							match target {
-								Ok(target) => drop(copies.spawn(copy(group, target, self.same))),
+								Ok(target) => copies.push(job(copy(group, target, self.same))),
 								Err(err) => tracing::debug!(%err, group = group.start, "refused a source group's timing"),
 							}
 						}
 						Step::Group(Ok(None)) => {
-							if let Err(err) = source.finished().await {
+							if let Err(err) = beside(&mut copies, source.finished()).await {
 								return self.lost(err);
 							}
-							while copies.join_next().await.is_some() {}
+							finish(&mut copies).await;
 							return Ended::Finished;
 						}
 						Step::Group(Err(err)) => return self.lost(err),
@@ -191,7 +215,7 @@ impl Timing {
 		let mut watch = fill.clone();
 		let taken = async move { while watch.wanted_changed().await.is_some() {} };
 		tokio::pin!(taken);
-		let mut copies = tokio::task::JoinSet::<()>::new();
+		let mut copies = kio::Tasks::new();
 		let served = {
 			let serve = self.answer(&fill, &mut copies);
 			tokio::select! {
@@ -204,7 +228,7 @@ impl Timing {
 			fill.refuse_groups(fill.floor()..fill.end(), err.clone());
 		}
 		// The live edge leaves a group to the fill holding it, so each is copied to its end.
-		while copies.join_next().await.is_some() {}
+		finish(&mut copies).await;
 		if served.is_some() {
 			// The cache holds what a reader has yet to take only while the fill lives.
 			tokio::select! {
@@ -215,7 +239,7 @@ impl Timing {
 	}
 
 	/// Answer every group `fill` owes, each copied by a task of `copies`.
-	async fn answer(&self, fill: &track::FillGroups, copies: &mut tokio::task::JoinSet<()>) -> moq_net::Result<()> {
+	async fn answer(&self, fill: &track::FillGroups, copies: &mut kio::Tasks<Job>) -> moq_net::Result<()> {
 		let start = fill.start().group;
 		// The first key not answered yet.
 		let mut next = start;
@@ -230,9 +254,9 @@ impl Timing {
 				return Ok(());
 			}
 		}
-		let mut accept = |group: meta::Group| -> moq_net::Result<()> {
+		let accept = |group: meta::Group, copies: &mut kio::Tasks<Job>| -> moq_net::Result<()> {
 			if let Some(target) = fill.accept(group.start, None)? {
-				copies.spawn(copy(group, target, self.same));
+				copies.push(job(copy(group, target, self.same)));
 			}
 			Ok(())
 		};
@@ -243,17 +267,19 @@ impl Timing {
 				.with_order(Order::Ascending)
 		};
 
-		let mut source = self.subscribe(range(next, fill.end() - 1)).await?.ordered();
-		let mut found = source.next_group().await?;
+		let mut source = beside(copies, self.subscribe(range(next, fill.end() - 1)))
+			.await?
+			.ordered();
+		let mut found = beside(copies, source.next_group()).await?;
 		// A time start is answered by the newest group from the floor through it, which the
 		// source passes over when the time lies in the pause after that group.
 		if fill.is_time_start() && next == start && found.as_ref().is_none_or(|group| group.start != start) {
 			let held = match &found {
 				Some(group) if group.start < start => found.clone(),
-				_ => self.newest(fill.floor(), start, fill.priority()).await?,
+				_ => beside(copies, self.newest(fill.floor(), start, fill.priority())).await?,
 			};
 			match held.filter(|held| held.start >= fill.floor()) {
-				Some(held) => accept(held)?,
+				Some(held) => accept(held, copies)?,
 				None => fill.drop_groups(start..start + 1),
 			}
 			next = start + 1;
@@ -263,9 +289,9 @@ impl Timing {
 				// Keys are media times, so most name no group.
 				fill.drop_groups(next..group.start);
 				next = group.start + 1;
-				accept(group)?;
+				accept(group, copies)?;
 			}
-			found = source.next_group().await?;
+			found = beside(copies, source.next_group()).await?;
 		}
 		fill.drop_groups(next..fill.end());
 		Ok(())

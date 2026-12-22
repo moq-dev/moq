@@ -49,7 +49,7 @@ rs/moq-tokio/src/server.rs 6 moq-tokio's tokio edge: public `Server` handshakes 
 rs/moq-tokio/src/worker/group.rs 6 worker groups: each task on its worker's `LocalSet` with a forwarder on the caller's runtime, and joining worker threads, which blocks
 rs/moq-transcode/src/config.rs 1 an open holds its encoder session permit until it ends even if the waiting caller drops
 rs/moq-transcode/src/feed.rs 1 the shared decode loop, which serves listeners that join and leave independently and runs while any remains
-rs/moq-transcode/src/lib.rs 2 each rung's serve in a `JoinSet`, so rungs keep encoding while the catalog loop awaits encoder probes
+rs/moq-transcode/src/lib.rs 3 each served track in a `JoinSet`, so rungs keep encoding and timing keeps flowing while the catalog loop awaits encoder probes
 rs/moq-transcode/src/rung.rs 1 each fill in a `JoinSet`, so fills' synchronous decode and encode run in parallel instead of in turn on one owner
 rs/moq-transcode/src/warm.rs 2 each ladder's warmer, whose opens finish while its ladder awaits probes and whose closes finish after the ladder ends, and the blocking driver work it runs
 rs/moq-uring/src/quic/driver/endpoint.rs 1 moq-uring is a runtime: the endpoint's driver and `Handle::spawn` run on its own worker executor
