@@ -19,6 +19,8 @@ pub(super) struct SendBuffer {
 	///
 	/// Read only while `trimmed` is not zero.
 	trimmed_end: usize,
+	/// What [`Self::settle`] last counted
+	counted: u64,
 	/// The first offset that hasn't been written by the application, i.e. the offset past the end of `unacked`
 	offset: u64,
 	/// The first offset that hasn't been sent
@@ -130,34 +132,39 @@ impl SendBuffer {
 		let mut to_advance = (prefix.end - prefix.start) as usize;
 
 		self.unacked_len -= to_advance;
+		// Consecutive slices of one buffer, such as a write cut short by flow control, hold all of
+		// it until the last is released
+		let mut end = None;
 		while to_advance > 0 {
 			let front = self.unacked_segments.front_mut().expect("Expected buffered data");
+			let start = address(&front.data);
+			if end.is_some_and(|end| end != start) {
+				self.trimmed = 0;
+			}
 
-			if front.data.len() <= to_advance {
-				let len = front.data.len();
-				to_advance -= len;
-				self.trimmed += len;
-				self.trimmed_end = address(&front.data) + len;
-				let released = self.unacked_segments.pop_front().expect("checked above").data;
-				// Consecutive slices of one buffer, such as a write cut short by flow control, hold
-				// all of it until the last is released. Two buffers can also touch, but nothing
-				// else holds the one released here when it is unique.
-				let continues = self
-					.unacked_segments
-					.front()
-					.is_none_or(|next| address(&next.data) == self.trimmed_end);
-				if !continues || released.is_unique() {
-					self.trimmed = 0;
-				}
-
-				if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-					self.unacked_segments.shrink_to_fit();
-				}
-			} else {
+			let len = front.data.len();
+			if len > to_advance {
 				front.data.advance(to_advance);
 				front.offset += to_advance as u64;
 				self.trimmed += to_advance;
-				to_advance = 0;
+				break;
+			}
+			to_advance -= len;
+			self.trimmed += len;
+			end = Some(start + len);
+			let released = self.unacked_segments.pop_front();
+			if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
+				self.unacked_segments.shrink_to_fit();
+			}
+
+			if to_advance == 0 {
+				self.trimmed_end = start + len;
+				// Two buffers can also touch, but nothing else holds a unique one
+				if (self.unacked_segments.front()).is_some_and(|next| address(&next.data) != self.trimmed_end)
+					|| released.is_some_and(|released| released.data.is_unique())
+				{
+					self.trimmed = 0;
+				}
 			}
 		}
 	}
@@ -250,6 +257,7 @@ impl SendBuffer {
 			*self = Self {
 				offset: end,
 				unsent: end,
+				counted: self.counted,
 				..Self::default()
 			};
 			return;
@@ -329,6 +337,15 @@ impl SendBuffer {
 		}
 		let segments = self.unacked_segments.capacity() * size_of::<Segment>();
 		((self.unacked_len + self.trimmed).max(segments) + self.acks.heap() + self.retransmits.heap()) as u64
+	}
+
+	/// Bring `total`, the sum of every stream's [`Self::buffered`], up to date with this one's
+	///
+	/// Due after every call that writes, acknowledges, truncates, or retransmits data.
+	pub(super) fn settle(&mut self, total: &mut u64) {
+		let buffered = self.buffered();
+		*total = *total - self.counted + buffered;
+		self.counted = buffered;
 	}
 
 	/// Whether a transmission may change [`Self::buffered`], as only a retransmission does

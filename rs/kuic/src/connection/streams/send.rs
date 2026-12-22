@@ -534,7 +534,6 @@ impl<'a> Stream<'a> {
 			return Err(self.gone());
 		};
 		let was_pending = stream.is_pending();
-		let buffered = stream.pending.buffered();
 		let written = match stream.write(data, limit) {
 			Ok(written) => written,
 			Err(e) => {
@@ -591,7 +590,7 @@ impl<'a> Stream<'a> {
 			return Ok(Some(0));
 		}
 		self.state.data_sent += written as u64;
-		self.state.buffered_data += stream.pending.buffered() - buffered;
+		stream.pending.settle(&mut self.state.buffered_data);
 		trace!(stream = %self.id, "wrote {} bytes", written);
 		if !was_pending {
 			self.state.pending.push(self.id, &mut stream.slot, stream.priority);
@@ -889,10 +888,9 @@ impl<'a> Stream<'a> {
 		// Restore the portion of the send window consumed by the data that we aren't about to
 		// send. We leave flow control alone because the peer's responsible for issuing additional
 		// credit based on the final offset communicated in the RESET_STREAM frame we send.
-		let buffered = stream.pending.buffered();
 		let send = stream.reset(error_code, reliable_size, ahead);
 		self.state.admission.remove(self.id, &mut stream.blocked);
-		self.state.buffered_data = self.state.buffered_data - buffered + stream.pending.buffered();
+		stream.pending.settle(&mut self.state.buffered_data);
 		// The reset may drop the last of what the peer had yet to acknowledge, which a quiesce
 		// waits for, as a peer's earlier STOP_SENDING has it.
 		let drained = stream.pending.is_fully_acked();

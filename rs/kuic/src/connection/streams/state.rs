@@ -722,12 +722,11 @@ impl StreamsState {
 			_ => None,
 		};
 		let stopped = stream.try_stop(error_code);
-		let buffered = stream.pending.buffered();
 		let reset = match quiesced {
 			Some(code) => stream.reset(code, 0, self.peer_reset_stream_at && !self.ordered),
 			None => stream.abandon_reliable(),
 		};
-		self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
+		stream.pending.settle(&mut self.buffered_data);
 		if reset.is_some() {
 			// The reset dropped what the peer had yet to acknowledge, which a quiesce waits for.
 			self.waits.wake_ended();
@@ -1163,10 +1162,10 @@ impl StreamsState {
 			// Now that we know the `StreamId`, we can better account for how many bytes
 			// are required to encode it.
 			let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
-			let buffered = stream.pending.has_retransmits().then(|| stream.pending.buffered());
+			let retransmits = stream.pending.has_retransmits();
 			let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
-			if let Some(buffered) = buffered {
-				self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
+			if retransmits {
+				stream.pending.settle(&mut self.buffered_data);
 				retransmitted = true;
 			}
 			let fin = offsets.end == stream.pending.offset()
@@ -1275,14 +1274,12 @@ impl StreamsState {
 		};
 
 		let id = frame.id;
-		let buffered = stream.pending.buffered();
 		let was_pending = stream.is_pending();
 		if let Some(observations) = &mut self.observations {
 			observations.ack(&frame);
 		}
 		let finished = stream.ack(frame);
-		// An acknowledged range that splits the data can hold more than it releases
-		self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
+		stream.pending.settle(&mut self.buffered_data);
 		if was_pending && !stream.is_pending() {
 			// A duplicate delivered the last of the data queued for retransmission
 			self.pending.remove(&mut stream.slot);
@@ -1333,9 +1330,8 @@ impl StreamsState {
 		{
 			*fin_pending = true;
 		}
-		let buffered = stream.pending.buffered();
 		stream.pending.retransmit(frame.offsets);
-		self.buffered_data = self.buffered_data - buffered + stream.pending.buffered();
+		stream.pending.settle(&mut self.buffered_data);
 		let pending = stream.is_pending();
 		if !was_pending && pending {
 			self.pending.push(frame.id, &mut stream.slot, stream.priority);
