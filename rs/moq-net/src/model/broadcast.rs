@@ -113,6 +113,15 @@ impl Info {
 type BroadcastState = crate::util::SendCell<BroadcastData>;
 type SharedBroadcast = kio::Shared<BroadcastState>;
 
+/// Which metadata requests a broadcast can answer apart from payload.
+#[derive(Clone, Copy, Default)]
+enum Metadata {
+	#[default]
+	Shared,
+	Separate(crate::meta::Format),
+	Routed,
+}
+
 #[derive(Default)]
 struct BroadcastData {
 	#[cfg(debug_assertions)]
@@ -164,8 +173,8 @@ struct BroadcastData {
 	// [`Consumer::distinguishes_kinds`].
 	kinds: bool,
 	// Whether its handler serves a metadata copy apart from the payload one; see
-	// [`Consumer::track_meta`].
-	meta: bool,
+	// [`Consumer::meta`].
+	meta: Metadata,
 }
 
 /// A front serves only logical tracks. Keep one queue of the right type, so each
@@ -183,6 +192,11 @@ impl Default for TrackRequests {
 impl TrackRequests {
 	fn is_empty(&self) -> bool {
 		dispatch!(self, |queue| queue.is_empty())
+	}
+
+	/// The name of each pending request, once per copy.
+	fn names(&self) -> Vec<Arc<str>> {
+		dispatch!(self, |queue| queue.keys().map(|key| key.name.clone()).collect())
 	}
 
 	fn has_handlers(&self) -> bool {
@@ -250,7 +264,7 @@ impl BroadcastState {
 			self.displaced.push(kept);
 		}
 		#[cfg(debug_assertions)]
-		if !self.relayed && self.datagram_source.is_none() && !weak.key().meta {
+		if !self.relayed && self.datagram_source.is_none() && weak.key().meta.is_none() {
 			self.reuse.attach(&weak);
 		}
 		for cached in self.demands.values_mut() {
@@ -299,7 +313,7 @@ impl BroadcastState {
 		let finished: HashSet<Arc<str>> = self
 			.tracks
 			.values()
-			.filter(|track| !track.key().meta && track.is_finished())
+			.filter(|track| track.key().meta.is_none() && track.is_finished())
 			.map(|track| track.name().clone())
 			.collect();
 		self.listing.close(|name| finished.contains(name));
@@ -328,10 +342,15 @@ impl BroadcastState {
 
 	/// The entry a lookup of `name` reads: the metadata copy only where the handler serves
 	/// one apart, and the payload copy otherwise, whose headers a metadata reader takes.
-	fn key(&self, name: Arc<str>, meta: bool) -> track::Key {
+	fn key(&self, name: Arc<str>, meta: Option<crate::meta::Format>) -> track::Key {
 		track::Key {
 			name,
-			meta: meta && self.meta,
+			meta: match (self.meta, meta) {
+				(Metadata::Routed, _) => meta,
+				(Metadata::Separate(crate::meta::Format::Times), Some(crate::meta::Format::Sizes)) => None,
+				(Metadata::Separate(format), Some(_)) => Some(format),
+				_ => None,
+			},
 		}
 	}
 }
@@ -389,7 +408,7 @@ impl Producer {
 		{
 			let mut state = broadcast.state.lock();
 			state.requests = Backend::Routed(Queue::default());
-			state.meta = true;
+			state.meta = Metadata::Routed;
 		}
 		broadcast
 	}
@@ -430,7 +449,23 @@ impl Producer {
 	/// By default metadata readers take headers from the payload track. A hop that cannot
 	/// carry the mode still asks for payload, even when only metadata readers are downstream.
 	pub fn serve_meta(&self) {
-		self.state.lock().meta = true;
+		self.state.lock().meta = Metadata::Separate(crate::meta::Format::Sizes);
+	}
+
+	/// Serve [metadata subscriptions](crate::meta) with frame timestamps alone, for
+	/// [`Consumer::timestamps`] readers.
+	/// Like [`Self::serve_meta`], but write [`track::Producer::append_metadata`] and
+	/// [`crate::group::Producer::write_timestamp`]. [`Consumer::meta`] readers, which require
+	/// the exact byte lengths, take the payload track instead.
+	pub fn serve_timestamps(&self) {
+		self.state.lock().meta = Metadata::Separate(crate::meta::Format::Times);
+	}
+
+	#[cfg(feature = "async")]
+	pub(crate) fn serve_format(&self, format: Option<crate::meta::Format>) {
+		if let Some(format) = format {
+			self.state.lock().meta = Metadata::Separate(format);
+		}
 	}
 
 	/// Answer track requests only while `validity` holds, ending the broadcast once it
@@ -449,7 +484,26 @@ impl Producer {
 
 	/// A watch-only handle to whether anyone reads the broadcast. See [`Demand`].
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.alive.token.consume().passive(), self.state.clone())
+		Demand::new(self.alive.token.consume().passive(), self.state.clone(), None)
+	}
+
+	/// [`Self::demand`] counting only the tracks whose name `filter` returns `true` for,
+	/// whether published or still requested, so readers of a status track don't keep an
+	/// idle pipeline running.
+	///
+	/// `filter` must always answer the same for a name, since a track may be judged only once.
+	///
+	/// ```
+	/// let broadcast = moq_net::broadcast::Info::new().produce();
+	/// let demand = broadcast.demand_where(|name| !name.starts_with(".status"));
+	/// assert!(!demand.wanted());
+	/// ```
+	pub fn demand_where(&self, filter: impl Fn(&str) -> bool + Send + Sync + 'static) -> Demand {
+		Demand::new(
+			self.alive.token.consume().passive(),
+			self.state.clone(),
+			Some(Filter(Arc::new(filter))),
+		)
 	}
 
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
@@ -1398,26 +1452,41 @@ impl Consumer {
 	/// has ended, and `Error::Stream(StreamError::NotFound)` when nothing publishes the track and no
 	/// [`Requests`] would serve a request for it.
 	pub fn track(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, false).map_err(Unserved::error)
+		self.lookup(name, None).map_err(Unserved::error)
 	}
 
-	/// Get a lazy handle to a track's metadata: its groups and each frame's header, without
-	/// the payload. See [`meta`](crate::meta).
+	/// Get a lazy handle to a track's metadata: its groups and each frame's timestamp and exact
+	/// plain size, without the payload. See [`meta`](crate::meta).
+	///
+	/// A hop or publisher that knows only timestamps, such as any moq-lite-08 session, supplies
+	/// the sizes by sending the payload. Read [`Self::timestamps`] where they are not needed.
 	///
 	/// Fails as [`Self::track`] does.
 	pub fn meta(&self, name: &str) -> Result<crate::meta::Consumer, Error> {
-		self.track_meta(name).map(crate::meta::Consumer::new)
+		self.metadata(name, crate::meta::Format::Sizes)
 	}
 
-	/// [`Self::track`] for what a metadata subscription reads: the metadata copy where the
-	/// broadcast's handler serves one apart, as a lite-07 session does with a metadata
-	/// subscription upstream, and otherwise the payload copy, whose headers the reader takes.
-	pub(crate) fn track_meta(&self, name: &str) -> Result<track::Consumer, Error> {
-		self.lookup(name, true).map_err(Unserved::error)
+	/// Get a lazy handle to a track's timing: its groups and the frame timestamps its publisher
+	/// reports, which may omit any suffix of a group's frames. See [`meta`](crate::meta).
+	///
+	/// Read its groups with [`next_frame`](crate::meta::Group::poll_next_frame). It asks a
+	/// publisher that [serves timestamps](Producer::serve_timestamps) for no payload.
+	///
+	/// Fails as [`Self::track`] does.
+	pub fn timestamps(&self, name: &str) -> Result<crate::meta::Consumer, Error> {
+		self.metadata(name, crate::meta::Format::Times)
 	}
 
-	/// [`Self::track`], or [`Self::track_meta`] with `meta`, saying why it serves no lookup.
-	pub(crate) fn lookup(&self, name: &str, meta: bool) -> Result<track::Consumer, Unserved> {
+	/// The copy a metadata reader of `format` takes: the metadata copy where the broadcast's
+	/// handler serves one apart that supplies it, and otherwise the payload copy.
+	fn metadata(&self, name: &str, format: crate::meta::Format) -> Result<crate::meta::Consumer, Error> {
+		self.lookup(name, Some(format))
+			.map(|track| crate::meta::Consumer::new(track, format))
+			.map_err(Unserved::error)
+	}
+
+	/// [`Self::track`], or the metadata copy a reader of `meta` takes, saying why it serves no lookup.
+	pub(crate) fn lookup(&self, name: &str, meta: Option<crate::meta::Format>) -> Result<track::Consumer, Unserved> {
 		let (key, current) = {
 			let mut state = self.state.lock();
 			// An ended broadcast serves nothing new, not even a track it still has:
@@ -1443,7 +1512,7 @@ impl Consumer {
 		// subscriptions, fetches, and groups are attributed to the same broadcast. A payload
 		// lookup is also attributed to the track on the session reading it; a metadata one
 		// sends no payload, so it counts toward the broadcast alone.
-		let stats = match meta {
+		let stats = match meta.is_some() {
 			true => self.stats.metadata(),
 			false => self.stats.track(name),
 		};
@@ -1733,15 +1802,20 @@ impl super::WeakEntry for WeakConsumer {
 
 /// A cloneable, watch-only handle to whether anyone reads a broadcast.
 ///
-/// Obtained from [`Producer::demand`]. The broadcast is wanted while any of its tracks is
+/// Obtained from [`Producer::demand`], or [`Producer::demand_where`] to count only some
+/// tracks. The broadcast is wanted while any of its tracks is
 /// ([`track::Demand::wanted`] is `Some`) or a track request waits for a [`Requests`]
 /// handler, so a publisher can follow its readers without holding every track's producer.
+/// Datagram tracks don't count.
 /// It's a weak handle: it neither keeps the broadcast alive nor counts as demand.
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
 	alive: kio::ConsumerPassive<CloseReason>,
 	state: SharedBroadcast,
+	// The track names that count, or every name without one. Only called with no lock held,
+	// since it's the application's and may read the broadcast.
+	filter: Option<Filter>,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: u64,
 	// One watcher per track, each counting its track in `wanted` while the track is wanted,
@@ -1752,14 +1826,23 @@ pub struct Demand {
 	prev: Option<bool>,
 }
 
+/// The names a [`Demand`] counts.
+#[derive(Clone)]
+struct Filter(Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+// Keeps `Demand` unwind safe whatever the closure captures. Called with no lock held, a filter
+// that panics costs only its own handle the tracks it was judging, never the broadcast's state.
+impl std::panic::UnwindSafe for Filter {}
+impl std::panic::RefUnwindSafe for Filter {}
+
 impl Clone for Demand {
 	fn clone(&self) -> Self {
-		Self::new(self.alive.clone(), self.state.clone())
+		Self::new(self.alive.clone(), self.state.clone(), self.filter.clone())
 	}
 }
 
 impl Demand {
-	fn new(alive: kio::ConsumerPassive<CloseReason>, state: SharedBroadcast) -> Self {
+	fn new(alive: kio::ConsumerPassive<CloseReason>, state: SharedBroadcast, filter: Option<Filter>) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state
@@ -1773,6 +1856,7 @@ impl Demand {
 		Self {
 			alive,
 			state,
+			filter,
 			inbox,
 			watchers: kio::Tasks::new(),
 			wanted: Arc::default(),
@@ -1780,13 +1864,23 @@ impl Demand {
 		}
 	}
 
-	/// Whether the broadcast is open and any of its tracks is wanted or requested right now.
+	/// Whether the broadcast is open and any track it counts is wanted or requested right now.
 	pub fn wanted(&self) -> bool {
 		if self.alive.is_closed() {
 			return false;
 		}
 		let state = self.state.read();
-		!state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted())
+		let Some(Filter(filter)) = &self.filter else {
+			return !state.requests.is_empty() || state.tracks.values().any(|track| track.is_wanted());
+		};
+		let mut names = state.requests.names();
+		names.extend(
+			(state.tracks.values())
+				.filter(|track| track.is_wanted())
+				.map(|track| track.name().clone()),
+		);
+		drop(state);
+		names.iter().any(|name| filter(name))
 	}
 
 	/// Resolves to [`wanted`](Self::wanted) once it differs from what this handle last
@@ -1811,24 +1905,31 @@ impl Demand {
 		Poll::Ready(Ok(wanted))
 	}
 
-	/// Watch the tracks cached since the last look, returning whether a track request is
-	/// pending. Parks `waiter` on either changing.
+	/// Watch the counted tracks cached since the last look, returning whether a request for
+	/// one is pending. Parks `waiter` on either changing.
 	fn poll_cached(&mut self, waiter: &kio::Waiter) -> bool {
 		loop {
 			let mut requested = false;
+			let mut names = Vec::new();
 			let polled = self.state.poll(waiter, |state| {
-				requested = !state.requests.is_empty();
+				match self.filter {
+					None => requested = !state.requests.is_empty(),
+					Some(_) => names = state.requests.names(),
+				}
 				match state.demands[self.inbox].is_empty() {
 					true => Poll::Pending,
 					false => Poll::Ready(()),
 				}
 			});
 			let Poll::Ready(mut state) = polled else {
-				return requested;
+				return requested || names.iter().any(|name| self.counts(name));
 			};
 			let cached = std::mem::take(&mut state.demands[self.inbox]);
 			drop(state);
 			for track in cached {
+				if !self.counts(track.name()) {
+					continue;
+				}
 				self.watchers.push(Watcher {
 					track: track.demand(),
 					counted: false,
@@ -1836,6 +1937,10 @@ impl Demand {
 				});
 			}
 		}
+	}
+
+	fn counts(&self, name: &str) -> bool {
+		self.filter.as_ref().is_none_or(|Filter(filter)| filter(name))
 	}
 }
 

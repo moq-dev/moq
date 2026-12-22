@@ -158,6 +158,8 @@ type Attempt = {
 	effect: Effect;
 	terminal: Terminal;
 	active: Signal<boolean>;
+	// Whether a declared end is waiting to hand over. See #yield.
+	yielding?: boolean;
 	identity: string;
 	order: Moq.Track.Order;
 	// The DVR origin it reads from, so a seek replaces it.
@@ -1389,6 +1391,27 @@ export class Decoder {
 		this.#truncateDecodeBuffered(cut);
 	}
 
+	// Hand over to a replacement that declared an end before any PCM. It may be muted, with nothing to
+	// play, or its publisher may have just marked where it idled, ahead of the audio this subscription
+	// resumed. Only what follows tells them apart, so the outgoing audio keeps decoding until the clock
+	// passes where a resumed group could still play, unless PCM takes over first. That span leaves out
+	// the lookahead, which moves when audio arrives, not when it plays.
+	async #yield(attempt: Attempt): Promise<void> {
+		if (attempt.yielding) return;
+		attempt.yielding = true;
+		const now = this.sync.now();
+		if (now) {
+			const delay = this.sync.out.delay.peek();
+			const held = this.#ring.peek()?.held(delay) ?? delay;
+			await this.#track.wait(now.add(holeWait(held, this.sync.in.stretch.peek())), attempt.effect.abort);
+		}
+		attempt.yielding = false;
+		// A later utterance retires the end, so its PCM takes over instead.
+		const end = attempt.terminal.end;
+		if (attempt.effect.abort.aborted || attempt.active.peek() || end === undefined) return;
+		this.#takeover(attempt, Duration.micros(Math.max(0, end - attempt.terminal.delay)));
+	}
+
 	#addDecodeBuffered(start: Duration, end: Duration): void {
 		if (start.gt(end)) return;
 
@@ -1444,9 +1467,7 @@ export class Decoder {
 		// lookahead unflushed, so the ring takes the end that early.
 		const reset = attempt.terminal.update(read, attempt.read);
 		if (!attempt.active.peek()) {
-			// A push-to-talk rendition can start with a mute and no packets at all.
-			if (read.kind === "end")
-				this.#takeover(attempt, read.end.saturatingSub(Duration.micros(attempt.terminal.delay)));
+			if (read.kind === "end") attempt.effect.spawn(() => this.#yield(attempt));
 			return reset;
 		}
 		// A new utterance starts before its own end is declared, which can open its group.

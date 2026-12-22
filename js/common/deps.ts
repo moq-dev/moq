@@ -7,7 +7,7 @@
 // Without the preload, a test that waits on the host clock passes silently.
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative as nativeRelative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "@babel/parser";
 
@@ -30,6 +30,11 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SOURCE = /\.(m|c)?(ts|js)x?$/;
 const TEST = /\.test\.(m|c)?(ts|js)x?$/;
 const SKIP = new Set(["node_modules", "dist", "out", "pkg", ".git", ".vite"]);
+
+/** `path` from `dir`, with `/` separators on every platform. */
+function relative(dir: string, path: string): string {
+	return nativeRelative(dir, path).replaceAll(sep, "/");
+}
 
 function manifest(dir: string): Manifest {
 	return JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
@@ -306,7 +311,7 @@ function main() {
 		for (const file of sources(dir)) {
 			// Only files that ship need a runtime dependency; configs, examples, and
 			// tests may lean on a devDependency instead.
-			const shipped = relative(dir, file).startsWith(`src${sep}`) && !TEST.test(file);
+			const shipped = relative(dir, file).startsWith("src/") && !TEST.test(file);
 			const declared = shipped ? shipping : dev;
 
 			for (const specifier of specifiers(readFileSync(file, "utf8"))) {

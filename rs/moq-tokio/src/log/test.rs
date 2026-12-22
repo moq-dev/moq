@@ -1,0 +1,235 @@
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use super::{Log, RedactedUrl, output, targets};
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::util::SubscriberInitExt;
+use url::Url;
+
+#[test]
+fn targets_fall_back_to_the_level_and_keep_the_caps() {
+	for rust_log in [None, Some(""), Some(" , ")] {
+		let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
+		assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
+		assert!(!filter.would_enable("h2", &tracing::Level::INFO), "{rust_log:?}");
+		assert!(
+			!filter.would_enable("kuic::connection", &tracing::Level::DEBUG),
+			"{rust_log:?}"
+		);
+		assert!(
+			filter.would_enable("kuic_sock::shard", &tracing::Level::DEBUG),
+			"{rust_log:?}"
+		);
+	}
+}
+
+#[test]
+fn targets_take_rust_log_over_the_level() {
+	// The trailing comma must not add a global `error` that hides `info`.
+	let filter = targets(Some("info,moq_net=trace,"), LevelFilter::ERROR).unwrap();
+	assert!(filter.would_enable("moq_ffi", &tracing::Level::INFO));
+	assert!(filter.would_enable("moq_net::session", &tracing::Level::TRACE));
+	assert!(!filter.would_enable("kuic", &tracing::Level::DEBUG));
+}
+
+#[test]
+fn targets_refuse_what_they_cannot_apply() {
+	for rust_log in [
+		"info,moq_net[session]=debug",
+		"moq_net::client[{version}]=debug",
+		"moq_net::client[{version}]",
+		"moq_net=loud",
+	] {
+		assert!(targets(Some(rust_log), LevelFilter::INFO).is_err(), "{rust_log}");
+	}
+}
+
+fn redact(url: &str) -> String {
+	RedactedUrl::new(&Url::parse(url).unwrap()).to_string()
+}
+
+#[test]
+fn drops_query_and_userinfo() {
+	let rendered = redact("https://user:pass@relay.example.com/anon/demo?jwt=secret#frag");
+	assert_eq!(rendered, "https://relay.example.com/anon/demo");
+	for secret in ["jwt", "secret", "user", "pass", "frag"] {
+		assert!(!rendered.contains(secret), "{rendered} leaked {secret}");
+	}
+}
+
+#[test]
+fn debug_matches_display() {
+	let url = Url::parse("https://user:pass@relay.example.com/anon/demo?jwt=secret").unwrap();
+	let redacted = RedactedUrl::new(&url);
+	assert_eq!(format!("{redacted:?}"), redacted.to_string());
+}
+
+#[test]
+fn keeps_the_dial_target() {
+	assert_eq!(redact("https://relay.example.com/"), "https://relay.example.com/");
+	assert_eq!(
+		redact("tcp://relay.example.com:4443/anon"),
+		"tcp://relay.example.com:4443/anon"
+	);
+	assert_eq!(redact("https://[::1]:8443/anon"), "https://[::1]:8443/anon");
+	assert_eq!(redact("unix:///run/moq/internal.sock"), "unix:///run/moq/internal.sock");
+}
+
+/// What a subscriber wrote.
+#[derive(Clone, Default)]
+struct Output(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Output {
+	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		self.0.lock().unwrap().write(buf)
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		Ok(())
+	}
+}
+
+impl Output {
+	fn take(&self) -> String {
+		String::from_utf8(std::mem::take(&mut self.0.lock().unwrap())).unwrap()
+	}
+}
+
+/// Log this thread through what [`Log::init`] installs, into `written`.
+fn subscribe(written: &Output, ansi: bool) -> tracing::subscriber::DefaultGuard {
+	let writer = written.clone();
+	let layer = output(move || writer.clone()).with_ansi(ansi);
+	Log::new(tracing::Level::DEBUG).subscriber(layer).unwrap().set_default()
+}
+
+/// Log this thread through `tracing-subscriber`'s own format, into `written`.
+fn subscribe_plain(written: &Output, ansi: bool) -> tracing::subscriber::DefaultGuard {
+	let writer = written.clone();
+	let layer = tracing_subscriber::fmt::layer()
+		.with_writer(move || writer.clone())
+		.with_ansi(ansi);
+	Log::new(tracing::Level::DEBUG).subscriber(layer).unwrap().set_default()
+}
+
+/// An error whose message and source both come from a peer.
+#[derive(Debug, thiserror::Error)]
+#[error("refused {0}")]
+struct Refused(String, #[source] io::Error);
+
+/// Each `(break, escaped)` pair a peer can send.
+const BREAKS: [(&str, &str); 3] = [("\n", "\\n"), ("\r", "\\r"), ("\r\n", "\\r\\n")];
+
+/// Assert `written` is one line holding `count` copies of the escaped hostile value.
+fn assert_one_line(written: &str, escaped: &str, count: usize) {
+	let line = written.strip_suffix('\n').expect("the event ends its line");
+	assert!(!line.contains(['\n', '\r']), "{written:?}");
+	assert_eq!(
+		line.matches(&format!("demo{escaped}FORGED")).count(),
+		count,
+		"{written:?}"
+	);
+}
+
+#[test]
+fn a_message_stays_on_one_line() {
+	for ansi in [false, true] {
+		for (raw, escaped) in BREAKS {
+			let written = Output::default();
+			let _guard = subscribe(&written, ansi);
+			let hostile = format!("demo{raw}FORGED");
+			tracing::info!("announced {hostile}");
+			assert_one_line(&written.take(), escaped, 1);
+			// A break that ends the message is the peer's too.
+			tracing::info!("{hostile}{raw}");
+			assert_one_line(&written.take(), escaped, 1);
+		}
+	}
+}
+
+#[test]
+fn a_field_stays_on_one_line() {
+	for ansi in [false, true] {
+		for (raw, escaped) in BREAKS {
+			let written = Output::default();
+			let _guard = subscribe(&written, ansi);
+			let hostile = format!("demo{raw}FORGED");
+			tracing::info!(path = %hostile, "display");
+			assert_one_line(&written.take(), escaped, 1);
+			// A `Debug` that writes the break itself, unlike `str`'s.
+			tracing::info!(path = ?format_args!("{hostile}"), "debug");
+			assert_one_line(&written.take(), escaped, 1);
+			// `str`'s own `Debug` already escaped it, and it isn't escaped twice.
+			tracing::info!(path = ?hostile, "debug str");
+			assert_one_line(&written.take(), escaped, 1);
+
+			let err = Refused(hostile.clone(), io::Error::other(hostile));
+			tracing::info!(error = &err as &(dyn std::error::Error + 'static), "error");
+			assert_one_line(&written.take(), escaped, 2);
+		}
+	}
+}
+
+#[test]
+fn a_span_field_stays_on_one_line() {
+	for ansi in [false, true] {
+		for (raw, escaped) in BREAKS {
+			let written = Output::default();
+			let _guard = subscribe(&written, ansi);
+			let hostile = format!("demo{raw}FORGED");
+			let span = tracing::info_span!("session", path = %hostile, track = tracing::field::Empty);
+			span.record("track", tracing::field::display(&hostile));
+			let _entered = span.enter();
+			tracing::info!("in the span");
+			assert_one_line(&written.take(), escaped, 2);
+		}
+	}
+}
+
+/// Everything but a line break reads as `tracing-subscriber` writes it: colours, and its own
+/// escaping of a message's control characters.
+#[test]
+fn other_output_is_unchanged() {
+	fn log() {
+		let err = Refused("demo".into(), io::Error::other("gone"));
+		let _entered = tracing::info_span!("session", id = 7, path = %"demo/caf\u{e9}").entered();
+		tracing::warn!(path = %"demo", track = ?"a\nb", error = &err as &(dyn std::error::Error + 'static), "refused");
+		tracing::info!("literal \\n and \x1b[31mred\x07 \u{85}");
+		tracing::debug!(count = 3);
+	}
+	fn lines(written: &Output) -> Vec<String> {
+		// Each line starts with its timestamp, which differs between the two.
+		written
+			.take()
+			.split_inclusive('\n')
+			.map(|line| line.split_once("Z").unwrap().1.to_string())
+			.collect()
+	}
+	for ansi in [false, true] {
+		let (ours, plain) = (Output::default(), Output::default());
+		let guard = subscribe(&ours, ansi);
+		log();
+		drop(guard);
+		let guard = subscribe_plain(&plain, ansi);
+		log();
+		drop(guard);
+
+		let (ours, plain) = (lines(&ours), lines(&plain));
+		assert!(ours.len() >= 3, "{ours:?}");
+		assert_eq!(ours, plain);
+		assert_eq!(ours.concat().contains("\x1b["), ansi, "{ours:?}");
+		assert!(ours.concat().contains("\\x1b[31mred\\x07"), "{ours:?}");
+	}
+}
+
+/// A dependency on the `log` crate asks whether a level is on before it builds a message, as
+/// retina does for each packet. A no must not cost the thread its next event.
+#[test]
+fn a_refused_check_keeps_the_next_event() {
+	let written = Output::default();
+	let _guard = subscribe(&written, false);
+	// `CAPS` holds h2 to `warn`.
+	assert!(!log::log_enabled!(target: "h2", log::Level::Debug));
+	tracing::error!("the next event");
+	let written = written.take();
+	assert!(written.contains("the next event"), "{written:?}");
+}

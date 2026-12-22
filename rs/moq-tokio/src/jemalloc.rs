@@ -84,7 +84,8 @@ pub async fn run() -> crate::Result<()> {
 	listen(|| None).await
 }
 
-/// Include the relay's non-Tokio worker tasks in each heap report.
+/// Include the tasks of the relay's QUIC workers in each heap report, which the runtime this
+/// runs on does not count.
 #[cfg(feature = "_relay")]
 pub async fn run_with_workers(tasks: impl Fn() -> u64) -> crate::Result<()> {
 	listen(|| Some(tasks())).await

@@ -10,7 +10,7 @@ import { hooks, NO_MAX_DELAY, staleHole } from "./internal.ts";
 import { Producer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { budget, DEFAULT_BUDGET, live, Standby, type Verdict } from "./standby.ts";
-import { Timestamp } from "./time.ts";
+import { Timescale, Timestamp } from "./time.ts";
 import type * as track from "./track.ts";
 import { wireOf } from "./wire.ts";
 
@@ -57,14 +57,19 @@ class Copy {
 		cleanups.push(() => this.broadcast.close());
 	}
 
-	/** Write the next frame of the group starting at `start`. */
-	write(start: bigint): void {
+	/** Open the group starting at `start`, if it is not yet, leaving it only a header. */
+	open(start: bigint): GroupProducer {
 		let group = this.#groups.get(start);
 		if (!group) {
 			group = hooks.createEmpty(this.track, start);
 			this.#groups.set(start, group);
 		}
-		group.writeFrame({ payload: enc.encode(`${start}`), timestamp: Timestamp.unscaled(start) });
+		return group;
+	}
+
+	/** Write the next frame of the group starting at `start`. */
+	write(start: bigint): void {
+		this.open(start).writeFrame({ payload: enc.encode(`${start}`), timestamp: Timestamp.unscaled(start) });
 	}
 
 	finish(start: bigint): void {
@@ -78,7 +83,7 @@ function fixture(patience: number) {
 	const clock = manual();
 	const alternate = new Copy();
 	const copy = new Copy();
-	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
+	const feed = alternate.broadcast.consume().timestamps("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, patience);
 	cleanups.push(() => standby.close());
 	const verdict = judge(standby, () => copy.track);
@@ -116,6 +121,102 @@ test("a copy keeping up never lags", async () => {
 			alternate.write(start);
 		}
 		expect(await at(Number(tick) * 100 + 50)).toBe("pending");
+	}
+});
+
+test("an older group's frame ends the stall while the newest group is only a header", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(1n);
+	copy.open(1n);
+	copy.open(2n);
+	expect(await at(1_950)).toBe("pending");
+	copy.write(1n);
+	alternate.write(2n);
+	expect(await at(3_949)).toBe("pending");
+	expect(await at(3_950)).toBe("lagged");
+});
+
+test("a frame given up after it was delivered ends the stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(1n);
+	expect(await at(1_950)).toBe("pending");
+	copy.write(1n);
+	copy.open(2n);
+	hooks.dropTrackGroups(copy.track, 1n, 2n, staleHole(0));
+	alternate.write(2n);
+	expect(await at(3_949)).toBe("pending");
+	expect(await at(3_950)).toBe("lagged");
+});
+
+test("a frame delivered before its report ends the carried stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(1_000)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	copy.write(1n);
+	copy.open(2n);
+	expect(await at(1_500)).toBe("pending");
+	alternate.write(1n);
+	alternate.write(2n);
+	expect(await at(3_499)).toBe("pending");
+	expect(await at(3_500)).toBe("lagged");
+});
+
+test("a delivery past an owed group ends the stall carried from a dropped one", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(500)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	alternate.write(1n);
+	alternate.write(2n);
+	copy.open(1n);
+	copy.open(2n);
+	copy.open(3n);
+	expect(await at(1_000)).toBe("pending");
+	copy.write(2n);
+	expect(await at(2_499)).toBe("pending");
+	expect(await at(2_500)).toBe("lagged");
+});
+
+test("a brief gap between a stale drop and the next report keeps the stall", async () => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	expect(await at(1_000)).toBe("pending");
+	hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	expect(await at(1_040)).toBe("pending");
+	alternate.write(1n);
+	expect(await at(1_999)).toBe("pending");
+	expect(await at(2_000)).toBe("lagged");
+});
+
+test.each(["given up", "ended empty"])("a debt-free budget runs from when the owed group was %s", async (how) => {
+	const { alternate, copy, at } = fixture(4);
+	alternate.write(0n);
+	if (how === "ended empty") {
+		copy.open(0n);
+		copy.open(1n);
+	}
+	expect(await at(500)).toBe("pending");
+	if (how === "ended empty") copy.finish(0n);
+	else hooks.dropTrackGroups(copy.track, 0n, 1n, staleHole(0));
+	expect(await at(3_000)).toBe("pending");
+	alternate.write(1n);
+	expect(await at(4_999)).toBe("pending");
+	expect(await at(5_000)).toBe("lagged");
+});
+
+test("single-frame groups reported after their header never lag", async () => {
+	const { alternate, copy, at } = fixture(4);
+	for (let group = 0n; group < 250n; group++) {
+		const start = Number(group) * 20;
+		copy.open(group);
+		expect(await at(start + 1)).toBe("pending");
+		alternate.write(group);
+		alternate.finish(group);
+		expect(await at(start + 3)).toBe("pending");
+		copy.write(group);
+		copy.finish(group);
+		expect(await at(start + 20)).toBe("pending");
 	}
 });
 
@@ -166,11 +267,31 @@ test("a standby a sweep waits on reports quiet no sooner than its setup allows",
 test("before the track has a copy, every report is owed", async () => {
 	const clock = manual();
 	const alternate = new Copy();
-	const feed = alternate.broadcast.consume().meta("video").subscribe(live(BUDGET));
+	const feed = alternate.broadcast.consume().timestamps("video").subscribe(live(BUDGET));
 	const standby = new Standby(feed, BUDGET, 4);
 	cleanups.push(() => standby.close());
 	const verdict = judge(standby, () => undefined);
 	alternate.write(0n);
+	await clock.advance(Duration.millis(1_999));
+	expect(verdict()).toBe("pending");
+	await clock.advance(Duration.millis(1));
+	expect(verdict()).toBe("lagged");
+});
+
+// A timing publisher may finish a group without listing a frame, yet the group has a first one.
+test("a group finished without frames owes its first", async () => {
+	const clock = manual();
+	const broadcast = new BroadcastProducer();
+	cleanups.push(() => broadcast.close());
+	broadcast.serveTimestamps();
+	const requests = broadcast.requests();
+	cleanups.push(() => requests.close());
+	const feed = broadcast.consume().timestamps("video").subscribe(live(BUDGET));
+	const writer = defined(await requests.requestedTrack()).accept({ timescale: Timescale.MILLI });
+	const standby = new Standby(feed, BUDGET, 4);
+	cleanups.push(() => standby.close());
+	const verdict = judge(standby, () => undefined);
+	writer.appendMetadata(Timestamp.fromMillis(0)).finishAt(10n);
 	await clock.advance(Duration.millis(1_999));
 	expect(verdict()).toBe("pending");
 	await clock.advance(Duration.millis(1));

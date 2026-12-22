@@ -386,6 +386,17 @@ test("a shorter namespace matching the catalog tail names a separate broadcast",
 	}
 });
 
+test("reads the parent rendition moq-mux publishes", async () => {
+	const parent = await Bun.file(new URL("../../../rs/moq-mux/fixtures/msf-parent.json", import.meta.url)).bytes();
+	const base = Path.from("composition/composition");
+	const renditions = toHang(Msf.decode(parent), base).video?.renditions;
+	expect(Object.keys(renditions ?? {}).sort()).toEqual(["parent", "self"]);
+	expect(renditions?.self?.broadcast).toBeUndefined();
+	const reference = renditions?.parent?.broadcast;
+	if (!reference) throw new Error("missing broadcast reference");
+	expect(Path.resolve(base, reference)).toBe(Path.from("composition"));
+});
+
 test("MSF namespaces preserve self and root references and refuse unrepresentable names", () => {
 	const track: Msf.Track = { name: "video", packaging: "loc", role: "video", codec: "vp8" };
 	const base = Path.from("room/catalog");

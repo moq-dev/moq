@@ -249,7 +249,7 @@ impl MediaCodec {
 				"a vendor's rate control may drop frames under CBR",
 			));
 		}
-		let format = encoder_format(config, mime(config.codec))?;
+		let format = encoder_format(config, mime(config.codec)?)?;
 		let codec = start(config.codec, &format)?;
 
 		tracing::info!(
@@ -557,18 +557,19 @@ fn requested_floor(qp: Qp) -> Option<u8> {
 }
 
 /// The MIME type MediaCodec names `codec` by.
-fn mime(codec: Codec) -> &'static str {
+fn mime(codec: Codec) -> Result<&'static str, Error> {
 	// backend::open only routes codecs this backend advertises, so the match is
 	// exhaustive; a new Codec variant won't compile here until it's handled.
 	match codec {
-		Codec::H264 => MIME_H264,
-		Codec::H265 => MIME_H265,
+		Codec::H264 => Ok(MIME_H264),
+		Codec::H265 => Ok(MIME_H265),
+		Codec::Av1 => Err(super::refuse_codec(NAME, codec)),
 	}
 }
 
 /// Create, configure, and start the device's preferred encoder for `codec`.
 fn start(codec: Codec, format: &MediaFormat) -> Result<media_codec::MediaCodec, Error> {
-	let mime = mime(codec);
+	let mime = mime(codec)?;
 	let encoder = media_codec::MediaCodec::from_encoder_type(mime)
 		.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec encoder for {mime}")))?;
 	encoder

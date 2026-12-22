@@ -26,10 +26,12 @@ Each run:
   [Releases](/RELEASE.md#releases) on the candidate: the API diff with
   `--deny`, `just test wire-compat`, package dry-runs, draft checks,
   all-language interop, the smoke clients, and the kuic hardware comparison
-  when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope. Do not
-  run `just version`. Changed JS packages and binding wrappers take patch
-  bumps on `main` before the cut PR; release-plz proposes the Rust patches on
-  `release`.
+  when the cut falls within `rs/kuic/AGENTS.md`'s measurement scope. Attach the
+  report-only relay instructions comparison against `origin/release`
+  (`just bench-profile instructions` for `chat` and `fanout` at 2 and 16
+  workers), which has no pass/fail threshold. Do not run `just version`.
+  Changed JS packages and binding wrappers take patch bumps on `main` before
+  the cut PR; release-plz proposes the Rust patches on `release`.
 - Open the cut PR from a branch pinned at the candidate `main` SHA, attach
   each result to that SHA in its body, and land it through the `release`
   merge queue.
@@ -51,6 +53,10 @@ since that puts more work on the critical path).
 ## Waiting
 
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
+
+## Required
+
+- [Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs](/quest/0.22.0/revert-echo-adaptation-and-deprecate.md) - unreleased PR `#12741` additions must be reverted from `main` before the next additive patch cut publishes them
 
 ## Closes
 

@@ -727,6 +727,113 @@ async fn unusable_framerate_uses_the_standard_fallback_rate() {
 	assert_eq!(decoded[0].duration.unwrap().as_scale(timescale).unwrap(), 3_000);
 }
 
+/// Write a whole group that declares no end, unlike [`crate::container::Producer`]'s, which
+/// estimates one that times the last frame.
+fn write_endless(live: &Live, frames: &[crate::container::Frame]) {
+	use crate::container::Container as _;
+
+	let wire = crate::catalog::hang::Wire::legacy(crate::container::Kind::Video);
+	let mut group = Lazy::new(live.track.track());
+	for frame in frames {
+		wire.write(&mut group.writer(), std::slice::from_ref(frame)).unwrap();
+	}
+	group.finish().unwrap();
+}
+
+/// The sample durations, in 90 kHz ticks, of each fragment of finished VP8 `groups` (in
+/// milliseconds) whose catalog has the given framerate and reorder depth.
+async fn vp8_durations(
+	framerate: Option<f64>,
+	reorder: Option<u8>,
+	cap: Option<std::time::Duration>,
+	groups: &[&[u64]],
+) -> Vec<Vec<Option<u32>>> {
+	use hang::catalog::{Container, VideoCodec, VideoConfig};
+
+	let mut live = Live::new(".vp8", |catalog, name| {
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		config.coded_width = Some(320);
+		config.coded_height = Some(240);
+		config.framerate = framerate;
+		config.reorder = reorder;
+		config.container = Container::Legacy;
+		catalog.modify(None).unwrap().video.renditions.insert(name, config);
+	});
+	for group in groups {
+		let frames: Vec<_> = (group.iter().enumerate())
+			.map(|(index, ms)| raw_frame(ms * 1000, &[0x82, 0x00], index == 0))
+			.collect();
+		write_endless(&live, &frames);
+	}
+	live.track.finish_in_place().unwrap();
+
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await)
+		.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY));
+	if let Some(cap) = cap {
+		exporter = exporter.with_fragment_duration(cap);
+	}
+	chunk_now(&mut exporter).await.init().expect("init");
+	let fragments = drain_now(&mut exporter).await;
+	fragments.iter().map(|f| super::sample_durations(&f.data)).collect()
+}
+
+/// Without a catalog framerate, a group's last frame lasts as long as the ones before it.
+#[tokio::test(start_paused = true)]
+async fn last_frame_without_a_framerate_repeats_the_spacing() {
+	for reorder in [None, Some(0)] {
+		// 25 fps, then 50 fps.
+		let durations = vp8_durations(None, reorder, None, &[&[0, 40, 80], &[120, 140, 160]]).await;
+		assert_eq!(durations, [[Some(3600); 3], [Some(1800); 3]], "reorder {reorder:?}");
+		// One gap may be a pause, which must not push the decode time past the next group.
+		let durations = vp8_durations(None, reorder, None, &[&[0, 5000], &[5040]]).await;
+		assert_eq!(
+			durations,
+			[vec![Some(450_000), Some(3000)], vec![Some(3000)]],
+			"reorder {reorder:?}"
+		);
+		// Nor is a pause right before the last frame its cadence.
+		let durations = vp8_durations(None, reorder, None, &[&[0, 40, 5040]]).await;
+		assert_eq!(
+			durations,
+			[[Some(3600), Some(450_000), Some(3600)]],
+			"reorder {reorder:?}"
+		);
+	}
+}
+
+/// The spacing carries across fragments, down to one sample each.
+#[tokio::test(start_paused = true)]
+async fn last_frame_spacing_carries_across_fragments() {
+	let durations = vp8_durations(None, None, Some(std::time::Duration::ZERO), &[&[0, 40, 80], &[120]]).await;
+	// The next group starts over.
+	assert_eq!(durations, [[Some(3600)], [Some(3600)], [Some(3600)], [Some(3000)]]);
+}
+
+/// The catalog framerate wins, and a lone frame with neither lasts 1/30 s.
+#[tokio::test(start_paused = true)]
+async fn last_frame_prefers_the_catalog_and_defaults_to_30_fps() {
+	let durations = vp8_durations(None, None, None, &[&[0]]).await;
+	assert_eq!(durations, [[Some(3000)]]);
+	// A 50 fps catalog writes a 50 kHz timescale.
+	let durations = vp8_durations(Some(50.0), None, None, &[&[0, 40, 80]]).await;
+	assert_eq!(durations, [[Some(2000), Some(2000), Some(1000)]]);
+}
+
+/// Reordered video's decode-order gaps span several frames, so they never time its last frame.
+#[tokio::test(start_paused = true)]
+async fn reordered_video_without_a_framerate_keeps_the_default() {
+	let mut live = Live::avc3();
+	for config in live.catalog.modify(None).unwrap().video.renditions.values_mut() {
+		config.framerate = None;
+	}
+	write_endless(&live, &[0, 80, 40, 160, 120].map(|ms| video_frame(ms * 1000, ms == 0)));
+	live.track.finish_in_place().unwrap();
+	let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+	chunk_now(&mut exporter).await.init().expect("init");
+	let fragment = chunk_now(&mut exporter).await.fragment().expect("a media fragment");
+	assert_eq!(super::sample_durations(&fragment.data), [Some(3000); 5]);
+}
+
 /// A one-packet audio group is a one-sample fragment, timed by the catalog cadence
 /// rather than by the next group, which may sit across a pause.
 #[tokio::test(start_paused = true)]
@@ -3658,4 +3765,68 @@ async fn check_group_start(mut live: Live, frame: impl Fn(u64, bool) -> crate::c
 		import.decode(&fragment.data).unwrap();
 	}
 	let _finished = import.finish().unwrap();
+}
+
+/// The `mdhd` language states the catalog's, or else a passed-through source's own, and `und`
+/// rather than the zero that reads as English.
+#[tokio::test(start_paused = true)]
+async fn mdhd_states_the_catalog_language() {
+	use hang::catalog::{AudioCodec, AudioConfig, Container, VideoCodec, VideoConfig};
+
+	fn language(init: &Bytes) -> String {
+		let mut cursor = Cursor::new(init.as_ref());
+		while let Some(atom) = mp4_atom::Any::decode_maybe(&mut cursor).unwrap() {
+			if let mp4_atom::Any::Moov(moov) = atom {
+				return moov.trak[0].mdia.mdhd.language.clone();
+			}
+		}
+		panic!("no moov");
+	}
+	let cmaf = |mut trak: mp4_atom::Trak, language: &str| {
+		trak.mdia.mdhd.language = language.into();
+		Container::Cmaf {
+			init: super::encode_init(None, vec![trak], Vec::new()).unwrap(),
+		}
+	};
+
+	// The source's `mdhd` when the rendition is CMAF, the catalog's `lang`, and what is written.
+	for (source, lang, written) in [
+		(None, Some("en"), "eng"),
+		(None, Some("es"), "spa"),
+		(None, Some("es-419"), "spa"),
+		(None, None, "und"),
+		(Some("ger"), Some("es-419"), "spa"),
+		(Some("ger"), None, "ger"),
+		(Some("und"), None, "und"),
+		(Some(""), None, "und"),
+		(Some(""), Some("fr"), "fra"),
+		(Some("eng"), Some("x-dub"), "und"),
+	] {
+		let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		if let Some(source) = source {
+			config.container = cmaf(super::synthesize_audio_trak(1, 48_000, &config).unwrap(), source);
+		}
+		config.lang = lang.map(str::to_owned);
+
+		let muxed = super::Muxer::audio(&config).unwrap().init().unwrap().unwrap();
+		assert_eq!(language(&muxed), written, "muxer: {source:?} {lang:?}");
+
+		let live = Live::new(".audio", |catalog, name| {
+			catalog.modify(None).unwrap().audio.renditions.insert(name, config);
+		});
+		let mut exporter = crate::container::fmp4::Export::new(live.source().await, live.catalog_stream().await);
+		let init = chunk_now(&mut exporter).await.init().expect("the init comes first");
+		assert_eq!(language(&init), written, "export: {source:?} {lang:?}");
+	}
+
+	// Video has no catalog language.
+	for (source, written) in [(None, "und"), (Some(""), "und"), (Some("jpn"), "jpn")] {
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		(config.coded_width, config.coded_height) = (Some(320), Some(240));
+		if let Some(source) = source {
+			config.container = cmaf(super::synthesize_video_trak(1, 90_000, &config, None).unwrap(), source);
+		}
+		let init = super::Muxer::video(&config).unwrap().init().unwrap().unwrap();
+		assert_eq!(language(&init), written, "{source:?}");
+	}
 }

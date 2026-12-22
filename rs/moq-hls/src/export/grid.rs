@@ -45,9 +45,9 @@ pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 /// different media on edges running different rules. Every segment tag leads with it (see
 /// [`segments::tag`](super::segments::tag)), so an edge refuses another rules' URL at once.
 ///
-/// 7 cut each segment into parts, cutting audio on group boundaries (bounded by [`part_step`])
-/// while other renditions use the fewest equal steps no longer than [`MAX_PART`].
-pub(crate) const RULES: u32 = 7;
+/// 8 cuts each segment into the fewest equal parts no longer than [`MAX_PART`], using the shared
+/// decode step for audio and video without an additional group-boundary split.
+pub(crate) const RULES: u32 = 8;
 
 /// The longest part a segment is cut into: Low-Latency HLS plays a part behind the live edge, so
 /// this bounds the latency parts add (maintainer, 2026-12-07).
@@ -311,6 +311,11 @@ impl Grid {
 		self.open.as_ref().map(|open| (open.segment, &open.groups, open.whole))
 	}
 
+	/// The `EXTINF` start of the open segment, for deciding whether a predecessor already covered it.
+	pub fn open_start(&self) -> Option<Timestamp> {
+		self.open.as_ref().map(|open| self.start(open.segment, open.pts))
+	}
+
 	/// The groups of the open segment so far.
 	pub fn open_groups(&self) -> Option<Groups> {
 		self.open.as_ref().map(|open| open.groups.clone())
@@ -375,8 +380,7 @@ impl Grid {
 
 	/// The pts of line `segment`.
 	fn line(&self, segment: u64) -> Timestamp {
-		let nanos = (segment as u128).saturating_mul(self.length);
-		Timestamp::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX)).unwrap_or(Timestamp::ZERO)
+		super::timestamp((segment as u128).saturating_mul(self.length))
 	}
 
 	/// The group keyed `start` is placed at `pts`, after every group already fed, and its first
@@ -1027,6 +1031,31 @@ mod test {
 			Slot::Media { groups, .. } => groups.len() == 1,
 			_ => true,
 		}));
+	}
+
+	/// A publisher's clock may start anywhere, so the same groups fill the same slots however far
+	/// from zero they are, past the 73 years a timestamp counts in nanoseconds included.
+	#[test]
+	fn a_distant_origin_places_alike() {
+		let place = |origin: u64| {
+			let at = |after: u64| ms(origin * 1_000 + after);
+			let mut grid = Grid::new(Duration::from_secs(1), 256);
+			let mut slots = Vec::new();
+			// Audio off the grid: each second's last group straddles the next line.
+			for (sequence, start) in (50..3_050).step_by(100).enumerate() {
+				slots.extend(grid.group(sequence as u64, at(start), at(start)));
+				slots.extend(grid.reach(at(start + 80)));
+				slots.extend(grid.end(at(start + 100)));
+			}
+			(listed(slots).into_iter())
+				.map(|(segment, groups, ..)| (segment - origin, groups))
+				.collect::<Vec<_>>()
+		};
+		let near = place(0);
+		assert_eq!(near, [(0, 0..9), (1, 9..19), (2, 19..29)]);
+		for years in [70, 80, 1_000, 10_000_000] {
+			assert_eq!(place(years * 31_536_000), near, "{years} years");
+		}
 	}
 
 	/// A group's GROUP_END completes its segment at once when it reaches the next line, since no

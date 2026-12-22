@@ -1034,6 +1034,42 @@ async fn a_claim_outside_the_limit_counts_once() {
 	assert_eq!((refused.scope, refused.total()), (1, 1), "{refused:?}");
 }
 
+/// A claim no broadcast may be named by never reaches the node, so no other session hears of
+/// it, and costs its peer nothing else.
+#[kio::test]
+async fn an_unpublishable_claim_is_refused_alone() {
+	for refused in ["live/a\nb", "live/../b", "live/*"] {
+		let (mut subscriber, _consumer) = forwarding();
+		let registry = counted(&mut subscriber);
+		let mut routed = asking(&subscriber, &Permit::default());
+		for msg in [start("live/a"), start(refused), start("live/c")] {
+			routed.receive(msg).unwrap();
+		}
+		pump(&mut routed, &subscriber);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+		assert!(routed.claims[&1].filed.is_empty(), "{refused:?} reached the node");
+		let counts = routes(&registry).refused;
+		assert_eq!((counts.scope, counts.total()), (1, 1), "{counts:?}");
+		routed.receive(Wire::End { id: 1, lost: false }).unwrap();
+		pump(&mut routed, &subscriber);
+		assert_eq!(served(&routed), ["live/a", "live/c"]);
+	}
+}
+
+/// A forwarding neighbour's claim under such a name, from a relay that still admits one, is
+/// not served here, and its session stays up.
+#[kio::test]
+async fn a_routing_neighbours_unpublishable_claim_is_not_served() {
+	let (subscriber, _consumer) = forwarding();
+	let mut routed = routing(&subscriber);
+	routed.receive(route(PEER)).unwrap();
+	routed.receive(start("live/a\nb")).unwrap();
+	routed.receive(start("live/c")).unwrap();
+	routed.receive(Wire::Floor { id: 0, revision: 1 }).unwrap();
+	pump(&mut routed, &subscriber);
+	assert_eq!(served(&routed), ["live/c"]);
+}
+
 /// A routing neighbour's withdrawals count as received, and an input the route layer
 /// refuses counts the session closed by its kind.
 #[kio::test]

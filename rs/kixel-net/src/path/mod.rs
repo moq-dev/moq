@@ -83,6 +83,11 @@ pub enum Error {
 	/// A literal `.` or `..` segment. Refused where a broadcast or route is published.
 	#[error("path contains a navigation segment")]
 	Navigation,
+
+	/// A control character ([`char::is_control`]). Refused where a broadcast or route is
+	/// published.
+	#[error("path contains a control character")]
+	ControlChar,
 }
 
 // How many segments `s` has; an escaped `/` splits none.

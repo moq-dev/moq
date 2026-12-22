@@ -43,7 +43,7 @@
 (* The standby is a separate subscription and never payload demand, so it  *)
 (* is abstracted as `Lag`'s enabling condition: the route is routable, its *)
 (* hop not stalled, the track open, and the origin wrote a frame the       *)
-(* serving copy still waits for, as `owed_from` judges it. The budget is   *)
+(* serving copy still waits for, as `Debt` judges it. The budget is        *)
 (* abstract, so a lag may fire while that frame is merely in flight. The   *)
 (* route a lag leaves is demoted: a `Switch` returns to it only once the   *)
 (* route serving stops being routable, and a `Lag` only on its evidence.   *)
@@ -143,7 +143,7 @@ Lacks(e, g) == Live(e) /\ g \in cp[e].ask \cup cp[e].fetch /\ cp[e].fr[g] = -1
 \* A group handed out and still short of its last frame.
 Short(e, g) == Live(e) /\ cp[e].fr[g] \in 0 .. F - 1 /\ g \notin cp[e].bad
 \* The copy at e still waits for a frame of g the origin wrote, as a standby
-\* judges it (`Consumer::owed_from`), after its subscription ended too: it holds
+\* judges it (`Consumer::debts`), after its subscription ended too: it holds
 \* g unfinished, even below its start (an older stream's group still draining),
 \* or it asks or fetched g and was never handed it (a serving copy asks every
 \* group from its start, so a group fetched outside that is below it, owed only

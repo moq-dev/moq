@@ -312,7 +312,7 @@ pub(crate) struct Direct {
 	pub queue: kio::Queue<DirectRequest>,
 	pub params: crate::origin::DirectParams,
 	pub kinds: bool,
-	pub meta: bool,
+	pub meta: Option<crate::meta::Format>,
 	/// The direct broadcasts still held, shared per path so repeat requests for one path
 	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
 	pub live: kio::Lock<crate::model::WeakCache<DirectKey, crate::model::broadcast::WeakConsumer>>,
@@ -641,7 +641,8 @@ impl Session {
 		self.work.poll_idle(waiter)
 	}
 
-	/// Whether the peer was heard lately, or `None` on a transport that can't probe it, such as
+	/// Whether the peer still hears us and is heard, as far as the transport can tell, or
+	/// `None` on a transport that can't probe it, such as
 	/// browser WebTransport or qmux draft-00; see [`Liveness`].
 	pub fn liveness(&self) -> Option<Liveness> {
 		self.liveness.as_ref().map(|liveness| *liveness.read())
@@ -683,7 +684,8 @@ impl Session {
 	/// its tracks share one subscription each. The broadcast ends with the session.
 	///
 	/// Fails with [`path::Error::Wildcard`](crate::path::Error::Wildcard),
-	/// [`path::Error::Navigation`](crate::path::Error::Navigation), or
+	/// [`path::Error::Navigation`](crate::path::Error::Navigation),
+	/// [`path::Error::ControlChar`](crate::path::Error::ControlChar), or
 	/// [`Error::BoundsExceeded`] if `path` cannot be named on the wire, or with the
 	/// session's close error if the session has already ended.
 	pub fn consume_broadcast(
@@ -759,9 +761,7 @@ impl Session {
 			.create_source(&path),
 			self.direct.kinds,
 		);
-		if self.direct.meta {
-			source.serve_meta();
-		}
+		source.serve_format(self.direct.meta);
 		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 		let consumer = source.consume();
 		let req = DirectRequest {
@@ -923,11 +923,14 @@ impl Session {
 			estimate,
 			probe,
 			sampled: None,
+			resample: None,
 			mode: SamplerMode::Idle,
 			drain: Drain::Idle,
 			unconfirmed: None,
 			auth: auth.clone(),
 			liveness: liveness.clone(),
+			#[cfg(test)]
+			forgets: Default::default(),
 		};
 
 		let session = Self {
@@ -957,6 +960,7 @@ impl Session {
 			crate::driver::State {
 				protocol,
 				supervisor: Some(supervisor),
+				supervising: None,
 				result: None,
 			},
 			session.direct.collect.then(|| session.direct.params.pool.clone()),
@@ -999,6 +1003,8 @@ pub(crate) struct Supervisor {
 	probe: Option<Probing>,
 	/// When the last sample was taken.
 	sampled: Option<crate::clock::Instant>,
+	/// When a poll next owes a sample, while anyone wants one: see [`Self::due`].
+	resample: Option<crate::clock::Instant>,
 	mode: SamplerMode,
 	drain: Drain,
 	/// Set once this side closed the transport: past it, the session ends without the
@@ -1012,6 +1018,9 @@ pub(crate) struct Supervisor {
 	/// Where the transport's report of the peer's liveness is published, on a transport that probes it.
 	/// Dropped with the supervisor, which ends every wait on it.
 	liveness: Option<kio::Producer<Liveness>>,
+	/// Which halves of [`Self::due`], in order, a mutant leaves out.
+	#[cfg(test)]
+	forgets: (bool, bool),
 }
 
 /// A transport's sender and the two targets it probes up to, whichever is larger.
@@ -1098,12 +1107,27 @@ impl Supervisor {
 	}
 	const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+	/// Whether something gave this work without waking the waiter it parked on, so the driver
+	/// must poll it anyway. Everything else [`Self::poll`] reads wakes that waiter.
+	pub(crate) fn due(&self) -> bool {
+		// A close sent from inside the protocol, such as a violation on one stream, starts
+		// the grace the transport has to confirm it.
+		let closing = self.unconfirmed.is_none() && self.session.closing().is_sent();
+		// An estimate consumer samples when the driver runs, never on a timer of its own, and
+		// the stats readers' timer wakes the task directly.
+		let sample = self.resample.is_some_and(|at| self.runtime.now() >= at);
+		#[cfg(test)]
+		let (closing, sample) = (closing && !self.forgets.0, sample && !self.forgets.1);
+		closing || sample
+	}
+
+	/// Run for `task`, which skips this until `waiter` is woken or it is [`due`](Self::due).
+	pub(crate) fn poll(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) -> Poll<()> {
 		if let Poll::Ready(err) = self.poll_ended(waiter) {
 			self.end(err);
 			return Poll::Ready(());
 		}
-		self.poll_running(waiter);
+		self.poll_running(task, waiter);
 		// A close executed this turn starts its grace, which has to register its wakeup.
 		if let Poll::Ready(err) = self.poll_ended(waiter) {
 			self.end(err);
@@ -1189,7 +1213,7 @@ impl Supervisor {
 
 	/// Run everything a live session does: its GOAWAY deadline, the handles' close
 	/// requests, and the samplers.
-	fn poll_running(&mut self, waiter: &kio::Waiter) {
+	fn poll_running(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) {
 		if let Some(goaway) = &mut self.goaway
 			&& let Poll::Ready(timeout) = goaway.poll(waiter)
 		{
@@ -1246,7 +1270,7 @@ impl Supervisor {
 			}
 		}
 
-		self.poll_sampler(waiter);
+		self.poll_sampler(task, waiter);
 
 		if let Some(probe) = &mut self.probe {
 			probe.poll(waiter);
@@ -1356,17 +1380,25 @@ impl Supervisor {
 		}
 	}
 
-	fn poll_sampler(&mut self, waiter: &kio::Waiter) {
-		self.poll_demanded(waiter);
+	fn poll_sampler(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) {
+		self.poll_demanded(task, waiter);
+		let estimated = self.poll_estimated(waiter);
+		self.resample = match &self.mode {
+			SamplerMode::Idle if !estimated => None,
+			_ => self.sampled.and_then(|at| at.checked_add(Self::POLL_INTERVAL)),
+		};
+	}
 
+	/// Sample for an estimate consumer if one is due, returning whether there is one.
+	fn poll_estimated(&mut self, waiter: &kio::Waiter) -> bool {
 		// An estimate consumer (a PROBE stream) samples only when the driver runs
 		// anyway, never on a timer of its own: a session nothing wakes is sending
 		// nothing, so its estimate has nothing new to say. The driver polls this
 		// before the protocol, so the estimate a consumer reads is at most one
 		// interval old.
-		let Some(estimate) = &self.estimate else { return };
-		if estimate.poll_wanted_changed(waiter, false).is_pending() {
-			return;
+		let Some(estimate) = &self.estimate else { return false };
+		if !matches!(estimate.poll_wanted_changed(waiter, false), Poll::Ready(Ok(_))) {
+			return false;
 		}
 		let now = self.runtime.now();
 		if self
@@ -1385,10 +1417,11 @@ impl Supervisor {
 				self.send_bandwidth = None;
 			}
 		}
+		true
 	}
 
 	/// Sample on an interval while a bandwidth consumer or a stats reader wants it.
-	fn poll_demanded(&mut self, waiter: &kio::Waiter) {
+	fn poll_demanded(&mut self, task: &kio::Waiter, waiter: &kio::Waiter) {
 		loop {
 			match &mut self.mode {
 				SamplerMode::Idle => {
@@ -1417,7 +1450,9 @@ impl Supervisor {
 					self.sample_demanded();
 				}
 				SamplerMode::Polling { deadline } => {
-					if deadline.poll(waiter).is_pending() {
+					// On the task: a wake of `waiter` from the clock this same poll advanced
+					// would have the task poll again for nothing.
+					if deadline.poll(task).is_pending() {
 						return;
 					}
 					// The interval elapsed: pause unless someone still cares.

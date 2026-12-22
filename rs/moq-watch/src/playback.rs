@@ -221,6 +221,12 @@ impl<D, O> Half<D, O> {
 		}
 	}
 
+	/// Whether nothing plays once the rendition being picked fails to open: nothing plays now, or
+	/// the catalog moved what does off its track.
+	pub(super) fn starved(&self) -> bool {
+		self.running().is_none() || self.switching() == Some(Switch::Move)
+	}
+
 	/// The rendition being opened, if any.
 	pub(super) fn opening(&self) -> Option<&O> {
 		match &self.phase {

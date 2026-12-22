@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A `--listen` publisher's video encoders each follow the most congested session reading their track, so they back off for it instead of encoding at a fixed rate, and a slow viewer lowers only the video it plays.
+- A `--listen` publisher's video encoders each follow the most congested session reading their track, so they back off for it instead of encoding at a fixed rate, and a slow viewer lowers only the video it plays. A track nobody reads follows the most congested session of all.
 - `moq import capture --video-file <Y4M> --audio-file <WAV>` paces raw files into the encoders in real time, with `--rendition`, `--bitrate`, and bandwidth adaptation as for devices, finishing at the end of the files (`--linger` allowed) or starting over with `--loop`. `moq play --output-video <Y4M> --output-audio <WAV>` plays into files instead of a window and speaker, and `--metrics` then writes a line per presented picture and a manifest of the transport, codecs, and decoders that played. Both need no device and are in every default build.
 - `moq transcode --rung` accepts released `size:bitrate` rungs and explicit comma-separated `key=value` pairs for codec and frame-rate extensions, such as `--rung size=1080,bitrate=8000000,codec=h264` or `--rung size=720,bitrate=2500000,fps=30`.
 - `moq auth sessions` and `moq auth revalidate` take `--identity`, the peer an embedder's transport verified.
@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `moq auth sessions` and `moq auth revalidate` keep a filter already in `--internal-url` alongside their flags, instead of dropping it.
+- `moq play` to files exits with an error, keeping what it decoded, when a track fails before its end, instead of reporting success.
+- `moq play` no longer drops the rest of a video group after a stall when no later keyframe has arrived: it catches up through the group, so the end of a clip is shown.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-cli-v0.22.3...moq-cli-v0.22.4) - 2026-12-13
 

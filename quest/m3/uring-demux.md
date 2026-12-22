@@ -10,7 +10,8 @@ and WebRTC media and SRT reaching their tokio stacks from the same socket.
 
 Decided 2026-10-05: the uring workers host the demux. Rejected: keeping
 non-QUIC traffic on a separate tokio socket or port on uring nodes, which
-reverses the [one-port line](/quest/0.22.x/one-port/README.md)'s point.
+reverses the point of the one-port line, whose tokio half has landed (QUIC,
+WebRTC media, and SRT on one UDP port).
 
 Decided 2026-10-05: it ranks in m2 below the bitrate caps, not right after
 one-port. The uring rollout is a performance change and the caps are a
@@ -49,10 +50,6 @@ same port, proving real WebRTC and SRT traffic reaches each stack and its
 replies return through the owning worker. An echoed packet can test the
 channel but does not prove stack integration. QUIC-bit greasing is already
 off on the ring, from shard steering.
-
-## Required
-
-- [Serve SRT on the shared QUIC demux and abort silent SRT peers](/quest/0.22.x/one-port/srt-demux.md) - the SRT state machines fed through the shared demux
 
 ## Related
 

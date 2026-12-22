@@ -44,13 +44,14 @@ pub struct Options {
 	/// renditions keep their share, and it resumes on a keyframe once the grant recovers. It takes
 	/// the track priority one below the lower rendition's, so the allocator fills that one first.
 	/// Needs a [`bandwidth`](Self::bandwidth) to follow, and a ceiling above the lower one's.
+	/// While nobody watches it, it closes its encoder but still follows the grant, so the catalog
+	/// keeps saying whether the connection could fund it.
 	pub lower: Option<Rung>,
 	/// Encode frames written while nobody watches, so a late viewer or fetch finds the recent
 	/// past in the track's cache, as an always-on capture does.
 	///
-	/// Off by default: an unwatched rendition with no [`lower`](Self::lower) one drops what is
-	/// written and closes its encoder until the next viewer. A simulcast rung ignores this: it
-	/// encodes what is written to it, watched or not, while its grant funds it.
+	/// Off by default: an unwatched rendition drops what is written and closes its encoder until
+	/// the next viewer. One with a [`lower`](Self::lower) rendition ignores this and always does.
 	pub retain: bool,
 }
 
@@ -115,10 +116,10 @@ enum Encoding {
 /// before a frame is written, and follows the [`bandwidth`](Options::bandwidth) grant between
 /// frames. [`Publisher`] is the layer below, for frames you encoded yourself.
 ///
-/// While nobody watches, writes to a rendition with no [`lower`](Options::lower) close its
-/// encoder and leave it advertised. The first write with a viewer reopens on a keyframe at
-/// the current grant. A simulcast rung keeps following its share so it can resume even after
-/// its viewers left.
+/// While nobody watches, writes close the encoder and leave the rendition advertised, unless it
+/// [retains](Options::retain) the recent past. The first write with a viewer reopens on a keyframe
+/// at the current grant. An unwatched [simulcast rung](Options::lower) keeps following its share
+/// without an encoder, so one disabled under congestion is advertised again once it is funded.
 ///
 /// The `async` methods are not cancel-safe, as [`Sink`]'s are not: a cancelled one leaves the
 /// encoder refusing every later call, so drop the producer instead.
@@ -143,7 +144,7 @@ pub struct Producer {
 	grant: Option<rate::Grant>,
 	/// What the encoder produces, or reopens at.
 	target: rate::Target,
-	/// Whether the last write followed a viewer’s grant, to reset it once on departure.
+	/// Whether the last write had a viewer, to mark the break and settle the grant once it leaves.
 	watched: bool,
 	/// Whether nothing has been published since the last break marker, which a second break
 	/// would only repeat.
@@ -413,33 +414,52 @@ impl Producer {
 	///
 	/// Follows any grant change first, so the encoder retunes between frames rather than mid-
 	/// encode. A backend that pipelines publishes an earlier frame's output here, so a call that
-	/// publishes nothing is normal. A disabled rung drops the frame. Without a lower rendition,
-	/// unwatched writes drop the frame and close the encoder until the next viewer.
+	/// publishes nothing is normal. A disabled rung drops the frame. Unless the rendition
+	/// [retains](Options::retain) them, unwatched writes drop the frame and close the encoder until
+	/// the next viewer, so wait for [`demand`](Self::demand) before writing a finite clip.
 	///
 	/// Takes the frame as anything that can become an [`Arc`], like [`Sink::encode`], so a
 	/// source fanning one frame out to a ladder hands each rung a clone of the handle.
 	pub async fn write(&mut self, frame: impl Into<Arc<Frame>>) -> Result<(), Error> {
-		if self.retain {
+		if self.retain && self.lower.is_none() {
 			return self.write_captured(frame.into()).await;
 		}
-		if self.lower.is_none() && !self.demand.wanted() {
-			// Construction already opened an encoder, even before the first viewer. Only a
-			// viewer leaving a running stream needs a break in the timeline.
+		if !self.demand.wanted() {
+			// Construction already opened an encoder, even before the first viewer.
 			let drained = self.close().await;
-			if self.watched {
-				self.rest().await;
-				self.mark()?;
-			}
+			self.unwatched().await?;
 			return drained;
 		}
 		self.write_watched(frame).await
+	}
+
+	/// Keep the rendition ready for its next viewer once its encoder closed.
+	///
+	/// A rung keeps following the grant: one disabled under congestion loses its viewers to the
+	/// rendition below, so it re-enables once funded for them to come back. Its encoder opens on
+	/// the next watched write. A rendition with no [`lower`](Options::lower) one ignores the grant
+	/// until then.
+	async fn unwatched(&mut self) -> Result<(), Error> {
+		// Only a viewer leaving a running stream needs a break in the timeline.
+		if std::mem::take(&mut self.watched) {
+			if self.lower.is_none() {
+				self.rest().await;
+			}
+			self.mark()?;
+		}
+		if self.lower.is_some() {
+			self.unwritten = true;
+			self.follow().await;
+			self.unwritten = false;
+		}
+		Ok(())
 	}
 
 	/// Capture selects its own frames, retaining the always-on source's recent past even
 	/// without viewers. Only that retained history is encoded at the ceiling.
 	pub(super) async fn write_captured(&mut self, frame: Arc<Frame>) -> Result<(), Error> {
 		if self.lower.is_none() && !self.demand.wanted() {
-			if self.watched {
+			if std::mem::take(&mut self.watched) {
 				self.rest().await;
 			}
 			return self.encode(frame).await;
@@ -597,15 +617,26 @@ impl Producer {
 		Ok(())
 	}
 
-	/// [`discontinuity`](Self::discontinuity), for a capture whose source stopped or whose viewers
-	/// left this rendition. A failed drain only logs: it costs the last frames, and the next frame
-	/// written opens a fresh encoder, so it never takes down the renditions beside this one.
-	/// Errors only when the break cannot be marked, as the track has closed.
+	/// [`discontinuity`](Self::discontinuity), for a capture whose source stopped. A failed drain
+	/// only logs, as [`skip`](Self::skip)'s does. Errors only when the break cannot be marked, as
+	/// the track has closed.
 	pub(crate) async fn stop(&mut self) -> Result<(), Error> {
+		self.close_logged().await;
+		self.mark()
+	}
+
+	/// Pass over a source frame nobody watches, as an unwatched [`write`](Self::write) does. A
+	/// failed drain only logs: it costs the last frames, and the next frame written opens a fresh
+	/// encoder, so it never takes down the renditions beside this one.
+	pub(crate) async fn skip(&mut self) -> Result<(), Error> {
+		self.close_logged().await;
+		self.unwatched().await
+	}
+
+	async fn close_logged(&mut self) {
 		if let Err(err) = self.close().await {
 			tracing::warn!(track = %self.demand.name(), error = %err, "failed to drain a stopped rendition's encoder");
 		}
-		self.mark()
 	}
 
 	/// Close the encoder without draining it and mark the break, for a capture that cancelled an
@@ -628,21 +659,6 @@ impl Producer {
 	/// The group a subscriber wants past the largest published; see [`Publisher::wanted`].
 	pub(crate) fn wanted(&self) -> Option<u64> {
 		self.publisher.wanted()
-	}
-
-	/// Follow the grant with nothing written, for a rung nobody watches.
-	///
-	/// A rung the grant disabled re-enables once it is funded again, so a viewer that switched
-	/// down when it disabled can switch back; its encoder opens on the next frame written. Does
-	/// nothing for a rendition with no [`lower`](Options::lower) one, which ignores the grant
-	/// while unwatched.
-	pub(crate) async fn follow_unwritten(&mut self) {
-		if self.lower.is_none() {
-			return;
-		}
-		self.unwritten = true;
-		self.follow().await;
-		self.unwritten = false;
 	}
 
 	/// Report source frames the encoder never saw, in the catalog's stats.
@@ -803,7 +819,6 @@ impl Producer {
 
 	/// Reset the target and rate control for the next viewer, without reopening an idle encoder.
 	async fn rest(&mut self) {
-		self.watched = false;
 		// Retired: the grant is gone, and the encoder holds its rate.
 		if self.grant.is_none() {
 			return;
@@ -952,11 +967,12 @@ fn accepted(
 	}
 }
 
-/// The track name suffix for `codec`: avc3 or hev1, which carry their parameter sets in band.
+/// The track name suffix for `codec`: avc3, hev1 or av01, which carry their parameter sets in band.
 pub(crate) fn suffix(codec: Codec) -> &'static str {
 	match codec {
 		Codec::H264 => ".avc3",
 		Codec::H265 => ".hev1",
+		Codec::Av1 => ".av01",
 	}
 }
 

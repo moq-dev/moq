@@ -1,5 +1,7 @@
 //! [`Color`]: which color space a frame's samples are in.
 
+use hang::catalog::{VideoCodec, VideoConfig};
+
 use crate::Size;
 
 /// Which color space a frame's samples are in: the YUV matrix and range that
@@ -120,6 +122,58 @@ impl Color {
 			true => Self::BT601,
 			false => Self::BT709,
 		}
+	}
+
+	/// The space a catalog declares for a rendition's pictures, or `None` when it names one this
+	/// type cannot hold.
+	///
+	/// Each field comes from the rendition's `color`, else a VP9 or AV1 codec string, else the
+	/// value [`infer`](Self::infer) guesses for the coded size. A rendition with none of them
+	/// gives `None`. A keyframe that signals its own space overrides it.
+	pub fn from_catalog(catalog: &VideoConfig) -> Option<Self> {
+		let coded = catalog
+			.coded_width
+			.zip(catalog.coded_height)
+			.map(|(width, height)| Size::new(width, height));
+		// Those codec strings default an omitted colour to BT.709 limited, so that pairing says
+		// nothing; any other was written on purpose.
+		let written = match &catalog.codec {
+			VideoCodec::VP9(vp9) => Some((
+				vp9.color_primaries,
+				vp9.transfer_characteristics,
+				vp9.matrix_coefficients,
+				vp9.full_range,
+			)),
+			VideoCodec::AV1(av1) => Some((
+				av1.color_primaries,
+				av1.transfer_characteristics,
+				av1.matrix_coefficients,
+				av1.full_range,
+			)),
+			_ => None,
+		}
+		.filter(|written| *written != (1, 1, 1, false));
+		let range = written.map(|written| match written.3 {
+			true => Range::Full,
+			false => Range::Limited,
+		});
+
+		let color = catalog.color.clone().unwrap_or_default();
+		let primaries = color.primaries.or(written.map(|written| written.0));
+		let transfer = color.transfer.or(written.map(|written| written.1));
+		let matrix = color.matrix.or(written.map(|written| written.2));
+		let range = color.range.or(range);
+		if (primaries, transfer, matrix, range) == (None, None, None, None) {
+			return coded.map(Self::infer);
+		}
+		let codes = CodePoints {
+			primaries: primaries.unwrap_or(2),
+			transfer: transfer.unwrap_or(2),
+			matrix: matrix.unwrap_or(2),
+		};
+		// An unspecified field among declared ones takes the guess for the coded
+		// size, or for SD when the catalog has none.
+		Self::from_code_points(Some(codes), range.unwrap_or(Range::Limited), coded.unwrap_or_default())
 	}
 
 	/// The same space in the given range.
@@ -292,6 +346,9 @@ impl Coefficients {
 		[dot(self.y), dot(self.u), dot(self.v)]
 	}
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

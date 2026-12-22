@@ -18,10 +18,6 @@ Public API: none. Wire: none.
 
 - Maintainer (action): run `just dev`, publish from `publish.html` (or `moq import capture`), open `watch.html`, verify idle thumbnail stills, hover/focus muted playback, post-blur still refresh, and offscreen silence, promote if worth sharing, and confirm so this quest can be deleted.
 
-## Required
-
-- [Watch thumbnail previews and hover playback](/quest/0.22.x/watch-thumbnail-preview.md) - redesigned `@moq/watch` thumbnail preview and `demo/web` hover UI
-
 ## Closes
 
 - [#12291](https://github.com/moq-dev/moq/issues/12291)

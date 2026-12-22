@@ -391,7 +391,7 @@ pub struct Config {
 	/// When DNS returns multiple addresses, attempts alternate between IPv6 and
 	/// IPv4, each starting this long after the previous one (or immediately when
 	/// it fails), and the first connection to complete wins. `0s` dials every
-	/// address at once. Defaults to 250ms. Applies to the QUIC, `tcp://`, and `tls://` dials.
+	/// address at once. Defaults to 250ms. Applies to every dial that resolves a host.
 	///
 	/// This staggers the attempts within one connect; `--connect-timeout` bounds that
 	/// call as a whole.
@@ -428,10 +428,9 @@ pub struct Config {
 	/// Maximum time for one connect, covering the dial and the MoQ
 	/// handshake. Defaults to 30 seconds; `none` waits forever, and zero is refused.
 	///
-	/// This has to live above the transports rather than inside one: QUIC bounds its
-	/// own dial, but the WebSocket fallback and the handshake that follows either
-	/// transport have no deadline of their own, so a peer that accepts TCP and then
-	/// never speaks would hang the whole connect. The reconnect loop only re-arms
+	/// This has to live above the transports rather than inside one: each bounds its
+	/// own dial, but the MoQ handshake that follows has no deadline of its own, so a
+	/// peer that connects and then never speaks would hang the whole connect. The reconnect loop only re-arms
 	/// its backoff between attempts, so an attempt that never returns stalls the
 	/// retry loop indefinitely.
 	#[usage(
@@ -446,7 +445,7 @@ pub struct Config {
 	/// Restrict the client to specific MoQ protocol version(s).
 	///
 	/// By default, the client offers every supported version except the work-in-progress
-	/// the partial `moq-transport-23`, newest first, and lets the server choose.
+	/// `moq-lite-08-wip` and the partial `moq-transport-23`, newest first, and lets the server choose.
 	/// Use this to force a specific version, e.g. `--connect-version moq-lite-02`.
 	/// Can be specified multiple times to offer a subset of versions.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -464,6 +463,7 @@ pub struct Config {
 			"moq-lite-05",
 			"moq-lite-06",
 			"moq-lite-07",
+			"moq-lite-08-wip",
 			"moq-transport-18",
 			"moq-transport-20",
 			"moq-transport-22",

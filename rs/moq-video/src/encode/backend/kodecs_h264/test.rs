@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use super::*;
 use crate::frame::{I420, Surface};
 
@@ -70,4 +72,55 @@ fn bitrate_drop_and_recovery_keep_the_encoder_and_gop() {
 		changed_recovery * 20 > changed_drop * 15,
 		"bitrate recovery did not produce larger pictures on average"
 	);
+}
+
+/// Only a frame that takes longer than its interval warns, only the first one does, and timing
+/// never changes the output.
+#[tracing_test::traced_test]
+#[test]
+fn falling_behind_real_time_warns_once() {
+	const WARNING: &str = "slower than real time";
+	let interval = config().framerate.interval();
+	let mut encoder = KodecsH264::new(&config()).unwrap();
+	let mut control = KodecsH264::new(&config()).unwrap();
+
+	let clock = Cell::new(Instant::now());
+	// The clock reads `took` later each time, so that is how long the codec appears to run.
+	let encode = |encoder: &mut KodecsH264, index: u64, took: Duration| {
+		let now = || clock.replace(clock.get().saturating_add(took));
+		encoder.encode_timed(&frame(index), index == 0, now).unwrap();
+		let frames = encoder.receive_all().unwrap();
+		assert_eq!(frames.len(), 1);
+		frames[0].payload.clone()
+	};
+
+	let late = interval + Duration::from_nanos(1);
+	for (index, took, warnings) in [
+		(0, Duration::ZERO, 0),
+		(1, interval, 0),
+		(2, late, 1),
+		(3, interval, 1),
+		(4, late * 10, 1),
+	] {
+		let expected = encode(&mut control, index, Duration::ZERO);
+		assert_eq!(encode(&mut encoder, index, took), expected, "frame {index}");
+		logs_assert(|lines: &[&str]| {
+			let found: Vec<_> = lines.iter().filter(|line| line.contains(WARNING)).collect();
+			if found.len() != warnings {
+				return Err(format!("frame {index}: expected {warnings} warnings, got {found:?}"));
+			}
+			for part in [
+				"width=320",
+				"height=240",
+				"smaller size",
+				"hardware encoder",
+				"`openh264` feature",
+			] {
+				if let Some(line) = found.iter().find(|line| !line.contains(part)) {
+					return Err(format!("warning does not name {part}: {line}"));
+				}
+			}
+			Ok(())
+		});
+	}
 }

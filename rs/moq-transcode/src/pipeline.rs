@@ -14,13 +14,13 @@
 //! replacement is published under a fresh name, because a name always means the
 //! same content (see [`catalog::Names`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use hang::catalog::{Reference, Video, VideoConfig};
 
-use crate::catalog::{self, Names, Published};
+use crate::catalog::{self, Names, Published, Withheld};
 use crate::feed::{self, Feed};
-use crate::{Config, Error, active, decoded, rung};
+use crate::{Config, Error, active, decoded, rung, warm};
 
 /// How many source pictures' worth of probed rung entries a ladder remembers.
 ///
@@ -162,17 +162,31 @@ pub(crate) struct Pipeline {
 	/// before takes its entry without opening an encoder again. Only the probe is
 	/// reused: the rung still takes a fresh name.
 	probed: VecDeque<Published>,
-	/// The retirement signal for each rung name being served. Keyed by name
-	/// rather than reaped when a task exits, since the entry a name maps to is
-	/// always the newest task for it and a signal sent to one that already ended
-	/// goes nowhere.
-	serving: HashMap<String, tokio::sync::watch::Sender<bool>>,
+	/// The rungs the last resolve withheld for their frame rate cap, by unrevised name, so each
+	/// is warned about once until it is offered or withheld for another reason.
+	withheld: BTreeMap<String, Withheld>,
+	/// What the ladder holds for each rung name, from when it is published warm or first
+	/// asked for until it retires. Keyed by name rather than reaped when a task exits, since
+	/// the entry a name maps to is always the newest task for it and a signal sent to one
+	/// that already ended goes nowhere.
+	serving: HashMap<String, Serving>,
 	/// Fires once the source catalog has finished, for every rung served off this ladder.
 	ending: (tokio::sync::watch::Sender<bool>, rung::Retire),
+	/// Opens encoders and decoders ahead of demand, when the config asks for either.
+	warmer: Option<warm::Warmer>,
+}
+
+/// What a ladder holds for one published rung.
+#[derive(Default)]
+struct Serving {
+	/// The retirement signal of the task serving it, once it has been asked for.
+	retired: Option<tokio::sync::watch::Sender<bool>>,
+	/// Its encoder between demand sessions, when the transcoder keeps them warm.
+	warm: Option<warm::Slot>,
 }
 
 /// A ladder that stops serving, the transcoder cancelled included, leaves no
-/// rendition reported as published.
+/// rendition reported as published and no encoder warm.
 impl Drop for Pipeline {
 	fn drop(&mut self) {
 		self.retire_all();
@@ -207,6 +221,7 @@ impl Pipeline {
 			&rendition,
 		);
 
+		let warmer = (config.encoder.warm || config.decoder.pool.is_some()).then(warm::Warmer::new);
 		let mut ladder = Self {
 			source,
 			config,
@@ -222,8 +237,10 @@ impl Pipeline {
 			names: Names::default(),
 			context: catalog::Context::default(),
 			probed: VecDeque::new(),
+			withheld: BTreeMap::new(),
 			serving: HashMap::new(),
 			ending: rung::Retire::channel(),
+			warmer,
 		};
 
 		ladder.observe(context);
@@ -237,11 +254,49 @@ impl Pipeline {
 		// every handle and can bill a pipeline too short to show up as an edge.
 		ladder.active.publish(rungs.iter().map(|published| &published.rung), []);
 		ladder.rungs = rungs;
+		ladder.warm_decoder();
+		ladder.warm_encoders();
 		// Only now that the ladder serves: a failed resolve leaves the slot unbound.
 		if let Some(latest) = &ladder.latest {
 			latest.bind(&ladder.feed);
 		}
 		Ok(ladder)
+	}
+
+	/// Open an idle decoder for the source ahead of demand, when the transcoder pools them.
+	fn warm_decoder(&self) {
+		if let Some(pool) = self.config.decoder.pool.clone()
+			&& let Some(warmer) = &self.warmer
+			&& let Some(codec) = catalog::codec(&self.rendition)
+		{
+			let config = self.config.decoder();
+			warmer.decoder(warm::Decoder { pool, config, codec });
+		}
+	}
+
+	/// Keep an encoder open for every published rung, when the transcoder keeps them warm:
+	/// a fresh rung gets a slot to open one in, and a carried one keeps its own.
+	fn warm_encoders(&mut self) {
+		if !self.config.encoder.warm {
+			return;
+		}
+		let (Some(warmer), Some(width), Some(height)) =
+			(&self.warmer, self.rendition.coded_width, self.rendition.coded_height)
+		else {
+			return;
+		};
+		// The space the source's frames should arrive in: one that differs costs the first
+		// viewer another open.
+		let color = moq_video::Color::from_catalog(&self.rendition)
+			.unwrap_or_else(|| moq_video::Color::infer(moq_video::Size::new(width, height)));
+		let mut encoders = Vec::new();
+		for Published { rung, .. } in &self.rungs {
+			let serving = self.serving.entry(rung.name.clone()).or_default();
+			let slot = serving.warm.get_or_insert_with(warm::Slot::new).clone();
+			let config = rung::encoder_config(&self.config, rung, color);
+			encoders.push((slot, warm::Encoder { config, color }));
+		}
+		warmer.encoders(encoders);
 	}
 
 	/// Resolve the configured rungs against a source rendition.
@@ -262,7 +317,7 @@ impl Pipeline {
 	///
 	/// Nothing is committed here: an error leaves the ladder exactly as it was. The
 	/// probes that succeeded are remembered regardless, since they describe the
-	/// encoder rather than the ladder.
+	/// encoder rather than the ladder, and so are the rungs warned about as withheld.
 	async fn resolve(
 		&mut self,
 		source_name: &str,
@@ -270,16 +325,42 @@ impl Pipeline {
 		carry: &[Published],
 	) -> Result<Vec<Published>, Error> {
 		let refusable = self.rungs.is_empty() && self.decoded.as_ref().is_some_and(decoded::Producer::wanted);
-		let resolved: Vec<_> = catalog::resolve_rungs_with_fallback(
+		let mut resolved = Vec::new();
+		let mut withheld = BTreeMap::new();
+		for (configured, rung) in catalog::resolve_configured(
 			&self.config.ladder,
 			self.config.deinterlace,
 			self.config.codec_fallback,
 			source_name,
 			source,
-		)?
-		.into_iter()
-		.filter(|rung| catalog::paces(rung, self.context.interval))
-		.collect();
+		)? {
+			let reason = match rung {
+				Ok(rung) if catalog::paces(&rung, self.context.interval) => {
+					resolved.push(rung);
+					continue;
+				}
+				Ok(_) => Withheld::ShortGroups,
+				Err(reason) => reason,
+			};
+			let name = catalog::name(configured.output_codec(), configured.short_side, 1);
+			if self.withheld.get(&name) != Some(&reason) {
+				match reason {
+					Withheld::UnknownRate => tracing::warn!(
+						rung = %name,
+						source = %source_name,
+						"withholding a rung with a frame rate cap: the source declares no frame rate"
+					),
+					Withheld::ShortGroups => tracing::warn!(
+						rung = %name,
+						source = %source_name,
+						interval = ?self.context.interval,
+						"withholding a rung with a frame rate cap: the source's groups are too short to meet it"
+					),
+				}
+			}
+			withheld.insert(name, reason);
+		}
+		self.withheld = withheld;
 
 		let mut published = Vec::new();
 		let mut refused = None;
@@ -359,7 +440,8 @@ impl Pipeline {
 	pub(crate) fn rung(&mut self, name: &str) -> Option<rung::Rung> {
 		let published = self.rungs.iter().find(|published| published.rung.name == name)?;
 		let (retired, retire) = rung::Retire::channel();
-		self.serving.insert(published.rung.name.clone(), retired);
+		let serving = self.serving.entry(published.rung.name.clone()).or_default();
+		serving.retired = Some(retired);
 
 		Some(rung::Rung {
 			linger: self.config.effective_linger(),
@@ -374,6 +456,7 @@ impl Pipeline {
 				rendition: self.active.rendition(&published.rung),
 				info: published.rung.clone(),
 				anchor: published.anchor.clone(),
+				warm: serving.warm.clone(),
 			},
 			retire,
 			ending: self.ending.1.clone(),
@@ -436,10 +519,22 @@ impl Pipeline {
 		self.active.publish([], withdrawn.iter().map(String::as_str));
 	}
 
-	/// Tell the task serving `name`, if any, that its rung retired.
+	/// Tell the task serving `name`, if any, that its rung retired, and close the encoder
+	/// kept warm for it.
 	fn stop(&mut self, name: &str) {
-		if let Some(retired) = self.serving.remove(name) {
+		let Some(serving) = self.serving.remove(name) else {
+			return;
+		};
+		if let Some(retired) = serving.retired {
 			let _ = retired.send(true);
+		}
+		self.cool(serving.warm.as_ref());
+	}
+
+	/// Close the encoder in a rung's slot and keep none there again.
+	fn cool(&self, slot: Option<&warm::Slot>) {
+		if let (Some(warmer), Some(slot)) = (&self.warmer, slot) {
+			warmer.retire(slot);
 		}
 	}
 
@@ -451,6 +546,9 @@ impl Pipeline {
 	}
 
 	fn retire_all(&self) {
+		for serving in self.serving.values() {
+			self.cool(serving.warm.as_ref());
+		}
 		self.active
 			.publish([], self.rungs.iter().map(|published| published.rung.name.as_str()));
 	}
@@ -544,10 +642,10 @@ impl Pipeline {
 		};
 
 		if rebuilt {
-			for retired in self.serving.values() {
-				let _ = retired.send(true);
+			let names: Vec<_> = self.serving.keys().cloned().collect();
+			for name in &names {
+				self.stop(name);
 			}
-			self.serving.clear();
 			let (feed, latest) = video_feed(
 				&self.source,
 				&self.config,
@@ -572,24 +670,29 @@ impl Pipeline {
 		// room for, and a height it kept at a picture it is no longer serving,
 		// whose replacement is a fresh name. Either way the track ends, so a
 		// subscriber reselects the way it would on any other rendition change.
-		let mut retired = Vec::new();
-		for published in &self.rungs {
-			if rungs.iter().any(|other| other.rung == published.rung) {
-				continue;
-			}
-			if let Some(retired) = self.serving.remove(&published.rung.name) {
-				let _ = retired.send(true);
-			}
-			retired.push(published.rung.name.as_str());
+		let retired: Vec<_> = self
+			.rungs
+			.iter()
+			.filter(|published| !rungs.iter().any(|other| other.rung == published.rung))
+			.map(|published| published.rung.name.clone())
+			.collect();
+		for name in &retired {
+			self.stop(name);
 		}
 
 		match retired.is_empty() && rungs.len() == self.rungs.len() {
 			true => tracing::debug!(source = %self.name, rungs = rungs.len(), "ladder unchanged"),
 			false => tracing::info!(source = %self.name, rungs = rungs.len(), "source changed; ladder resolved again"),
 		}
-		self.active
-			.publish(rungs.iter().map(|published| &published.rung), retired);
+		self.active.publish(
+			rungs.iter().map(|published| &published.rung),
+			retired.iter().map(String::as_str),
+		);
 		self.rungs = rungs;
+		if rebuilt {
+			self.warm_decoder();
+		}
+		self.warm_encoders();
 	}
 }
 
@@ -649,6 +752,9 @@ pub(crate) fn timescale(
 		Ok(info.timescale.unwrap_or(hang::container::TIMESCALE))
 	}
 }
+
+#[cfg(test)]
+mod withheld_test;
 
 #[cfg(test)]
 mod tests {

@@ -3,7 +3,7 @@
  *
  * @module
  */
-import { type GetPromise, Once, Signal } from "@moq/signals";
+import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type { Audience } from "./bandwidth.ts";
 import * as cache from "./cache.ts";
 import * as datagram from "./datagram.ts";
@@ -26,6 +26,7 @@ import * as Path from "./path.ts";
 import type { Timescale } from "./time.ts";
 import * as track from "./track.ts";
 import { untilAborted } from "./util/abort.ts";
+import { Distinct } from "./util/observed.ts";
 import { checkName } from "./util/utf8.ts";
 import {
 	type Broadcast,
@@ -77,8 +78,11 @@ class BroadcastState {
 	metaRequests = new Map<string, track.Producer>();
 	// Whether its request handler fills a metadata copy apart from the payload one; see
 	// `hooks.serveMeta`. Otherwise a metadata reader takes the payload copy's headers.
-	meta = false;
+	meta?: "sizes" | "times";
 	lookups = new WeakMap<track.Producer, Lookups>();
+	// The produced broadcast's tracks someone wants now, requests still queued included, since a
+	// queued request leaves once nobody wants its track.
+	wanted = new Signal<Set<track.Producer>>(new Set());
 	// Wire owners serve for the broadcast's lifetime. Application handlers have their own lifetime.
 	served = false;
 	// Number of open application request handles.
@@ -99,8 +103,13 @@ class BroadcastState {
 function createProducer(state: BroadcastState, name: string, meta = false): track.Producer {
 	const producer = hooks.pendingTrack(name, state.closed);
 	hooks.poolTrack(producer, state.pool);
-	if (!state.unheld) hooks.homeTrack(producer, state.closed);
-	if (meta) hooks.metaTrack(producer);
+	if (!state.unheld) {
+		hooks.homeTrack(producer, state.closed);
+		hooks.onTrackWanted(producer, (wanted) => {
+			state.wanted.mutate((tracks) => (wanted ? tracks.add(producer) : tracks.delete(producer)));
+		});
+	}
+	if (meta) hooks.metaTrack(producer, state.meta);
 	return producer;
 }
 
@@ -320,7 +329,7 @@ function logical(
 		throw new Error("broadcast is closed");
 	}
 
-	const copy = meta && state.meta;
+	const copy = meta && !!state.meta;
 	const existing = lookup(state, name, copy, read);
 	if (existing) return { producer: existing, requested: false };
 
@@ -440,7 +449,7 @@ async function resolveTrackInfo(
 
 // The newest frame cached for `name`, without subscribing: undefined when nobody serves it yet.
 function largest(state: BroadcastState, name: string, meta = false, timescale?: Timescale) {
-	const producer = lookup(state, name, meta && state.meta);
+	const producer = lookup(state, name, meta && !!state.meta);
 	// One kept after its release serves nothing now, as the Rust `peek` hides it. An inserted track
 	// released finished still serves, as a Rust producer finished but held does (see `lookup`).
 	if (!producer) return undefined;
@@ -465,7 +474,7 @@ async function fetchGroup(
 	options.signal?.throwIfAborted();
 	// A cache-only read of a group nobody holds is a miss now, before a subscription asks upstream.
 	if (options.cached) {
-		const producer = lookup(state, name, meta && state.meta);
+		const producer = lookup(state, name, meta && !!state.meta);
 		if (!producer || !hooks.producerHoldsGroup(producer, key)) throw new NotFound(`group ${key}`);
 	}
 	const range: track.Range = { start: key, end: key };
@@ -566,7 +575,7 @@ function publishes(state: BroadcastState, name: string): boolean {
 
 // What a metadata reader resolves names through where the handler fills metadata copies apart
 // (`state.meta`): undefined elsewhere, where it reads the payload copies through `view` itself.
-function metaView(state: BroadcastState, view: Produced): () => Broadcast | undefined {
+function metaView(state: BroadcastState, view: Produced): (requireSizes?: boolean) => Broadcast | undefined {
 	const meta: Produced = {
 		...view,
 		subscribe: (name, options, audience) => subscribe(state, name, options, true, audience),
@@ -574,7 +583,7 @@ function metaView(state: BroadcastState, view: Produced): () => Broadcast | unde
 		largest: (name) => largest(state, name, true),
 		fetchGroup: (name, key, options) => fetchGroup(state, name, key, options, true),
 	};
-	return () => (state.meta ? meta : undefined);
+	return (requireSizes) => (state.meta && (!requireSizes || state.meta === "sizes") ? meta : undefined);
 }
 
 // Serve `producer` as the broadcast's track for its name, listed with `info`.
@@ -595,6 +604,42 @@ function adopt(state: BroadcastState, producer: track.Producer, info: track.Info
 		if (state.tracks.get(producer.name) === producer && hooks.trackReleased(producer).peek() instanceof Error)
 			state.tracks.delete(producer.name);
 	});
+}
+
+let makeDemand: (state: BroadcastState, filter?: (name: string) => boolean) => Demand;
+
+/**
+ * A watch-only view of whether anyone reads a broadcast, from {@link Producer.demand}, or
+ * {@link Producer.demandWhere} to count only some tracks. Mirrors the Rust `broadcast::Demand`.
+ *
+ * Lets a publisher gate work on its readers without holding every track's producer. Datagram
+ * tracks don't count. It neither keeps the broadcast open nor counts as demand, and needs no
+ * closing.
+ */
+export class Demand {
+	/**
+	 * Whether the broadcast is open and any track it counts is wanted ({@link track.Demand.wanted}),
+	 * one still waiting for a {@link Requests} handler included. Watch it (`effect.get` /
+	 * `.peek()`) to follow demand; it notifies only when the answer changes.
+	 */
+	readonly wanted: Getter<boolean>;
+
+	/** Settles with `null` once the broadcast closes. */
+	readonly closed: GetPromise<null>;
+
+	private constructor(state: BroadcastState, filter?: (name: string) => boolean) {
+		this.closed = state.closed;
+		this.wanted = new Distinct([state.wanted, state.closed], (tracks, closed) => {
+			if (closed !== undefined) return false;
+			if (!filter) return tracks.size > 0;
+			for (const { name } of tracks) if (filter(name)) return true;
+			return false;
+		});
+	}
+
+	static {
+		makeDemand = (state, filter) => new Demand(state, filter);
+	}
 }
 
 /**
@@ -653,7 +698,15 @@ export class Producer {
 	 * Without this call, metadata readers take headers from the payload track.
 	 */
 	serveMeta(): void {
-		this.#state.meta = true;
+		this.#state.meta = "sizes";
+	}
+
+	/**
+	 * Serve metadata with timestamps alone. Call before serving requests. Readers
+	 * requiring exact lengths use the payload copy. See {@link serveMeta}.
+	 */
+	serveTimestamps(): void {
+		this.#state.meta = "times";
 	}
 
 	/**
@@ -663,6 +716,24 @@ export class Producer {
 	 */
 	requests(): Requests {
 		return makeRequests(this.#state);
+	}
+
+	/** Watch whether anyone reads the broadcast. See {@link Demand}. */
+	demand(): Demand {
+		return makeDemand(this.#state);
+	}
+
+	/**
+	 * {@link demand} counting only the tracks whose name `filter` returns `true` for, whether
+	 * published or still requested, so readers of a status track don't keep an idle pipeline
+	 * running. `filter` must always answer the same for a name.
+	 *
+	 * ```ts
+	 * const demand = broadcast.demandWhere((name) => !name.startsWith(".status"));
+	 * ```
+	 */
+	demandWhere(filter: (name: string) => boolean): Demand {
+		return makeDemand(this.#state, filter);
 	}
 
 	/** A read handle for this broadcast, named by the path the origin created it at. */
@@ -845,8 +916,8 @@ export class Consumer {
 		};
 		hooks.unlisted = (target) => target.#unlisted;
 		hooks.endBroadcast = (target) => closeState(target.#state);
-		hooks.serveMeta = (target) => {
-			target.#state.meta = true;
+		hooks.serveMeta = (target, format = "sizes") => {
+			target.#state.meta = format;
 		};
 		hooks.resolveHeld = (target, name, hold) => {
 			const state = target.#state;
@@ -937,11 +1008,25 @@ export class Consumer {
 	}
 
 	/**
-	 * Get a lazy handle to a track's metadata: its groups and each frame's header, without the
-	 * payload. See {@link Meta}.
+	 * Get a lazy handle to a track's metadata: its groups and each frame's timestamp and exact
+	 * plain size, without the payload. See {@link Meta}.
+	 *
+	 * A hop or publisher that knows only timestamps, such as any moq-lite-08 session, supplies the
+	 * sizes by sending the payload. Read {@link timestamps} where they are not needed.
 	 */
 	meta(name: string): Meta.Consumer {
-		return Meta.consumerOf(trackMetaOf(name, this));
+		return Meta.consumerOf(trackMetaOf(name, this, true), true);
+	}
+
+	/**
+	 * Get a lazy handle to a track's timing: its groups and the frame timestamps its publisher
+	 * reports, which may omit any suffix of a group's frames. See {@link Meta}.
+	 *
+	 * Read its groups with `Meta.Group.nextFrame`. It asks a publisher that calls
+	 * {@link Producer.serveTimestamps} for no payload.
+	 */
+	timestamps(name: string): Meta.Consumer {
+		return Meta.consumerOf(trackMetaOf(name, this, false), false);
 	}
 
 	/**

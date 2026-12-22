@@ -9,7 +9,7 @@ Non-goals: real GPU/codec encoding, bitrate or QP tuning, video quality metrics,
 ## Plan
 
 Decided 2026-12-11 (maintainer, `/quest-plan`):
-- ✅ Use `klaw 0.6.0` (`Machine` + `klaw::live`) for the concurrency, drain, and liveness lifecycle, and wait for [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257) (`feat/transcode-warm-sessions`) so warm encoders and the decoder pool are proved together rather than redone (rejected: running before `#11257` merges; waiting on `klaw::history`). If `#11257` closes unmerged, drop the warm-pool transitions and prove the baseline rung, feed, and billing lifecycle.
+- ✅ Use `klaw 0.6.0` (`Machine` + `klaw::live`) for the concurrency, drain, and liveness lifecycle, and wait for [moq-dev/moq#12845](https://github.com/moq-dev/moq/pull/12845) (replacing [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257)) so warm encoders and the decoder pool are proved together rather than redone (rejected: running before warm sessions merge; waiting on `klaw::history`). If `#12845` closes unmerged, drop the warm-pool transitions and prove the baseline rung, feed, and billing lifecycle.
 
 Scope:
 
@@ -28,9 +28,8 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: [feat(transcode): opt-in decoder pool and warm encoders](https://github.com/moq-dev/moq/pull/11257) merges to `main` (check with `gh pr view 11257 -R moq-dev/moq --json state`; if closed unmerged, drop the warm-pool scope and proceed on baseline `moq-transcode`)
+- moq-dev/moq: [feat(transcode): opt-in decoder pool and warm encoders](https://github.com/moq-dev/moq/pull/12845) (replaces [moq-dev/moq#11257](https://github.com/moq-dev/moq/pull/11257)) merges to `main` (check with `gh pr view 12845 -R moq-dev/moq --json state`; if closed unmerged, drop the warm-pool scope and proceed on baseline `moq-transcode`)
 
 ## Related
 
-- [Broadcast transcoding upgrades in moq-transcode](/quest/0.22.x/transcode-broadcast/README.md) - audio rungs and codec compatibility extensions
 - [Keep cold transcode rungs off the GPU](/quest/m4/transcode-cold-rungs.md) - idle resource release

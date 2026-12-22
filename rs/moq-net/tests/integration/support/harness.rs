@@ -190,6 +190,8 @@ pub struct MockConnectOptions {
 	pub stats: MockStats,
 	/// Whether both transports have a sender that probes up to a target.
 	pub probe: bool,
+	/// The context the client records under.
+	pub client_stats: moq_net::stats::Session,
 	/// The context the server records under.
 	pub server_stats: moq_net::stats::Session,
 	/// Count the server driver's woken work into this when supplied.
@@ -225,6 +227,7 @@ impl MockConnectOptions {
 			server_cost: None,
 			stats: MockStats::default(),
 			probe: false,
+			client_stats: Default::default(),
 			server_stats: Default::default(),
 			server_work: None,
 			client_discovers_all: true,
@@ -288,6 +291,7 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 	let transports = (client_transport.clone(), server_transport.clone());
 
 	let mut client = Client::new()
+		.with_stats(opts.client_stats)
 		.with_versions(opts.version.into())
 		.with_solicit(opts.client_extensions.solicit)
 		.with_ietf(opts.client_extensions.ietf);

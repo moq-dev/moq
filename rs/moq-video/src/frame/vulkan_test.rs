@@ -647,6 +647,7 @@ fn decode_rgb(codec: crate::encode::Codec, packets: &[crate::encode::Encoded]) -
 	let format = match codec {
 		crate::encode::Codec::H264 => "h264",
 		crate::encode::Codec::H265 => "hevc",
+		crate::encode::Codec::Av1 => unreachable!("Vulkan Video encodes no AV1"),
 	};
 	let mut ffmpeg = Command::new("ffmpeg")
 		.args([

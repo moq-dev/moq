@@ -48,6 +48,14 @@ fi
 
 cd "$(git rev-parse --show-toplevel)"
 
+# The run's own output goes through tee, never echo or cat: stdout and stderr
+# may be a non-blocking pipe, such as one SSH or a child set up, where a reader
+# that falls behind fails their writes and with them the run. GNU tee waits for
+# the reader instead.
+say() {
+    tee <<<"$1"
+}
+
 changed=$(mktemp)
 selecting=$(mktemp)
 js_changed=$(mktemp)
@@ -67,7 +75,7 @@ else
     # These files hold the map and the recipes that call it, and match no
     # module, so a change to them would otherwise validate none of it.
     if grep -qE '^(justfile|sh/(dispatch|changed)\.sh|sh/local\.(sh|ts))$' "$changed"; then
-        echo "$action: root orchestration changed; running everything." >&2
+        say "$action: root orchestration changed; running everything." >&2
         all=1
     fi
 fi
@@ -431,7 +439,7 @@ for module in "${modules[@]}"; do
     elif [[ -n "${CI_STRICT:-}" ]]; then
         missing+=("${absent[@]}")
     else
-        echo "$action: skipping $module; missing ${absent[*]}" >&2
+        say "$action: skipping $module; missing ${absent[*]}" >&2
     fi
 done
 
@@ -823,7 +831,7 @@ run_lane() {
             lane_cpu
             cpu_began=$cpu
             if github; then echo "::group::$current"; else echo "==> $current"; fi
-            echo "$action: $current started" >&3
+            say "$action: $current started" >&3
             key=${keys["$phase $module"]:-}
             if [[ -n "$key" && -z "${CHECK_RERUN:-}" && -f "$memo_dir/$phase-$module" &&
                 "$(<"$memo_dir/$phase-$module")" == "$key" ]]; then
@@ -872,7 +880,7 @@ record() {
     local seconds=$((SECONDS - began))
     lane_cpu
     echo "$seconds $((cpu - cpu_began)) $current${1:+ ($1)}" >>"$times"
-    echo "$action: $current ${1:-passed} in ${seconds}s" >&3
+    say "$action: $current ${1:-passed} in ${seconds}s" >&3
 }
 cancelled() {
     [[ -n "$current" ]] || return 0
@@ -896,11 +904,13 @@ report() {
     done
     rows+=("$SECONDS $total whole run")
     [[ -z "${CHECK_TIMES:-}" ]] || printf '%s\n' "${rows[@]}" >"$CHECK_TIMES"
-    echo "$action: wall and CPU seconds per module" >&2
-    for row in "${rows[@]}"; do
-        read -r seconds cpu label <<<"$row"
-        printf '%6d %7d  %s\n' "$seconds" "$((cpu / 1000))" "$label" >&2
-    done
+    {
+        echo "$action: wall and CPU seconds per module"
+        for row in "${rows[@]}"; do
+            read -r seconds cpu label <<<"$row"
+            printf '%6d %7d  %s\n' "$seconds" "$((cpu / 1000))" "$label"
+        done
+    } | tee >&2
     [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
     {
         printf '| %s module | Wall seconds | CPU seconds |\n| --- | ---: | ---: |\n' "$action"
@@ -971,10 +981,12 @@ stopped() {
     local pid name
     for pid in "${!running[@]}"; do
         name=${running[$pid]}
-        if github; then echo "::error::$action: lane $name was still running"; else echo "$action: lane $name was still running" >&2; fi
-        processes "$pid"
-        tail -c 65536 "$logs/$name.log"
-        ! github || echo "::endgroup::"
+        if github; then say "::error::$action: lane $name was still running"; else say "$action: lane $name was still running" >&2; fi
+        {
+            processes "$pid"
+            tail -c 65536 "$logs/$name.log"
+            ! github || echo "::endgroup::"
+        } | tee
     done
 }
 
@@ -1032,7 +1044,7 @@ while true; do
             cancel
         fi
     fi
-    ((limit == 1)) || cat "$logs/$name.log"
+    ((limit == 1)) || tee <"$logs/$name.log"
 done
 
 # Name every failed module after all independent work has completed.
@@ -1040,7 +1052,7 @@ if ((${#failed[@]})); then
     for name in "${failed[@]}"; do
         failed_phases=$(sed -n 's/^[0-9]* [0-9]* \(.*\) (failed)$/\1/p' "$logs/$name.times")
         while IFS= read -r phase; do
-            if github; then echo "::error::$action: $phase failed"; else echo "$action: $phase failed" >&2; fi
+            if github; then say "::error::$action: $phase failed"; else say "$action: $phase failed" >&2; fi
         done <<<"${failed_phases:-${members[$name]# }}"
     done
     exit "$failed_status"

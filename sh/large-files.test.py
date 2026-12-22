@@ -23,7 +23,7 @@ class LargeFilesTests(unittest.TestCase):
             shutil.copy(ROOT / "sh" / script, self.repo / "sh" / script)
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for command in ("bash", "git", "sort", "wc", "mktemp", "rm", "cp"):
+        for command in ("bash", "git", "sort", "wc", "mktemp", "rm", "cp", "tee"):
             (self.bin / command).symlink_to(shutil.which(command))
         self.env = dict(os.environ, PATH=str(self.bin), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.env.pop("GITHUB_BASE_REF", None)

@@ -15,7 +15,10 @@ Non-goals: changing the rate a shared rendition is encoded at (it follows its sl
 
 Split by the advisor from [#12876](https://github.com/moq-dev/moq/pull/12876), which shipped `bandwidth::{Lowest, Member}` and the `moq --listen` cutover.
 
-Following the fastest connection while nobody reads the track is not enough. It was built and reverted there (commit `ceeb790f22`): it fixes the first problem, but a slow viewer pinned to the top rendition then switched it 312 times in 20 seconds, where the current rule leaves it off. Switching off removes the slow reader, which is what lets the rate rise again.
+Start from the rule the maintainer suggested on 2026-12-22 for the question under Waiting: switch a shared rendition off only when no connected viewer can carry it. Both simpler rules failed when measured on the real binary, so show that this one avoids both failures:
+
+- Following the fastest connection while nobody reads the track (built and reverted in that PR, commit `ceeb790f22`) made the rendition flap: a slow viewer pinned to it switched it 312 times in 20 seconds. Switching off removes the slow reader, which is what lets the rate rise again.
+- Following the slowest, as today, never flaps there, but one viewer paused on a slow link holds the rendition off for everyone.
 
 Where it is decided: `Fold::followed` in `rs/moq-net/src/model/bandwidth.rs` picks the slice and whether it is `probed`, and `rate::Control::update` in `rs/moq-mux/src/rate.rs` disables a rendition only while it is `probed`.
 
@@ -28,7 +31,7 @@ Use a shaper burst of 1 byte. With a larger one, [#13085](https://github.com/moq
 
 ## Waiting
 
-- Maintainer: when several connections share a simulcast publisher, what may switch a rendition off? The catalog is shared, so off for one viewer is off for all.
+- Maintainer: when several connections share a simulcast publisher, what may switch a rendition off? The catalog is shared, so off for one viewer is off for all. You suggested the first option on 2026-12-22 as the rule to start from.
   - Only when no connection can carry it (Recommended) - fixes both problems, and slow viewers still step down through their own player; a slow viewer that insists on the top rendition lowers its bitrate for others instead
   - Any slow reader, with a growing delay before it is offered again - keeps today's rule and limits the flapping, but one slow viewer still takes the rendition from fast ones for a while
   - Any slow reader, as today - no work, and both problems stay
@@ -39,4 +42,4 @@ Use a shaper burst of 1 byte. With a larger one, [#13085](https://github.com/moq
 
 ## Related
 
-- [Adapt publisher encoder bitrate from viewer .echo reports in Rust and @moq/publish](https://github.com/moq-dev/moq/pull/12741) - complementary publisher bitrate adaptation through relays via viewer `.echo` tracks
+- [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23/feedback-bitrate-adaptation.md) - complementary publisher bitrate adaptation through relays via `LISTEN`/`PUBLISH` feedback tracks

@@ -63,10 +63,13 @@ while let Some(event) = announced.next().await {
 ```
 
 ```rust
-// Publish: create a route on the origin; it owns the broadcast to fill.
-let route = origin.route("my-stream.hang", RouteOptions::default())?;
+// Publish: create a route on the origin; it owns the broadcast to fill. It stays
+// hidden until `announce()`, so no viewer finds it before its tracks exist.
+let route = origin.route("my-stream.hang", RouteOptions::hidden())?;
 // moq-mux (from a container) or moq-video / moq-audio (from a device) fill
-// `route.broadcast()`. Keep the route: dropping it, or closing its broadcast,
+// `route.broadcast()`, creating its tracks and catalog. Then:
+route.announce()?;
+// Keep the route: dropping it, or closing its broadcast,
 // retracts it, and `withdraw()`/`announce()` hide and show the same stream. To
 // serve a whole subtree on demand instead, `origin.claim("room", ..)?` returns
 // a `Claim` that yields each requested path: answer with `request.route(..)`, `serve` a held

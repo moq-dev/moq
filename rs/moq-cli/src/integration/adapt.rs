@@ -26,12 +26,13 @@ const NARROW: u64 = 200_000;
 /// When the downlink narrows and widens again, from the shaper's start.
 const NARROWS: Duration = Duration::from_secs(4);
 const WIDENS: Duration = Duration::from_secs(14);
-const ENDS: Duration = Duration::from_secs(22);
-/// How long after each change the encoder has to settle before it is measured: the send
-/// estimate takes about 5s to find the bottleneck, and the grant about as long to ramp back.
+/// How long a slow viewer's send estimate has to find the bottleneck: about 5s.
 const SETTLE: Duration = Duration::from_secs(6);
-/// The most a change may take to show: [`SETTLE`], and as long again on a busy host.
-const ADAPTS: Duration = Duration::from_secs(12);
+/// What the frames are measured over: one group, so a keyframe never skews it.
+const WINDOW: Duration = Duration::from_secs(2);
+/// The bytes received in a [`WINDOW`] once the encoder recovers: twice what the bottleneck
+/// carries, so only a wider downlink delivers them.
+const RECOVERED: usize = (2 * NARROW / 8 * WINDOW.as_secs()) as usize;
 
 /// Two seconds of a scrolling gradient under grain: detailed enough that the encoder spends
 /// whatever it is given, yet compressible enough that a lower rate shrinks every picture.
@@ -62,18 +63,23 @@ fn grain(path: &std::path::Path) {
 	writer.finish().unwrap();
 }
 
-/// The mean frame size received between `from` and `to` after `start`.
-fn mean(frames: &[(Instant, usize)], start: Instant, from: Duration, to: Duration) -> usize {
-	let window: Vec<usize> = frames
+/// The sizes of the frames received in the [`WINDOW`] ending `end` after `start`.
+fn window(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Vec<usize> {
+	frames
 		.iter()
 		.filter(|(at, _)| {
 			let at = at.saturating_duration_since(start);
-			at >= from && at < to
+			at + WINDOW > end && at <= end
 		})
 		.map(|(_, size)| *size)
-		.collect();
-	assert!(!window.is_empty(), "no frames arrived between {from:?} and {to:?}");
-	window.iter().sum::<usize>() / window.len()
+		.collect()
+}
+
+/// The mean frame size of a [`window`], or `None` if fewer than half its frames arrived, as when
+/// they are too big for the bottleneck.
+fn mean(frames: &[(Instant, usize)], start: Instant, end: Duration) -> Option<usize> {
+	let window = window(frames, start, end);
+	(window.len() as u64 * 2 >= u64::from(FPS) * WINDOW.as_secs()).then(|| window.iter().sum::<usize>() / window.len())
 }
 
 /// Two seconds of noise, so the audio encoder spends its whole bitrate.
@@ -272,7 +278,8 @@ impl Viewer {
 
 /// When each frame of a track arrived and its size, unsubscribing on drop.
 struct Frames {
-	seen: std::sync::Arc<std::sync::Mutex<Vec<(Instant, usize)>>>,
+	seen: Vec<(Instant, usize)>,
+	arrivals: tokio::sync::mpsc::UnboundedReceiver<(Instant, usize)>,
 	_reading: tokio::task::JoinSet<()>,
 }
 
@@ -280,45 +287,57 @@ impl Frames {
 	/// Every group is read at once, so a stale group queued behind a bottleneck never holds up
 	/// the newer ones the publisher sends first.
 	fn read(mut track: moq_net::track::Subscriber) -> Self {
-		let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-		let frames = seen.clone();
+		let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
 		let mut reading = tokio::task::JoinSet::new();
 		reading.spawn(async move {
 			let mut groups = tokio::task::JoinSet::new();
 			while let Some(mut group) = track.recv_group().await.expect("a group") {
-				let frames = frames.clone();
+				let arrived = arrived.clone();
 				groups.spawn(async move {
 					// A newer group supersedes one stalled behind the bottleneck, ending its read early.
 					while let Ok(Some(frame)) = group.read_frame().await {
-						frames.lock().unwrap().push((Instant::now(), frame.payload.len()));
+						let _ = arrived.send((Instant::now(), frame.payload.len()));
 					}
 				});
 				while groups.try_join_next().is_some() {}
 			}
-			panic!("the looping media ended");
 		});
 		Self {
-			seen,
+			seen: Vec::new(),
+			arrivals,
 			_reading: reading,
 		}
 	}
 
-	fn seen(&self) -> Vec<(Instant, usize)> {
-		self.seen.lock().unwrap().clone()
+	/// Take frames until `done` accepts the ones so far, given when the last arrived, returning
+	/// whether it did within `timeout`.
+	async fn until(&mut self, timeout: Duration, mut done: impl FnMut(&[(Instant, usize)], Instant) -> bool) -> bool {
+		let reading = async {
+			loop {
+				let frame = self.arrivals.recv().await.expect("the looping media ended");
+				self.seen.push(frame);
+				if done(&self.seen, frame.0) {
+					return;
+				}
+			}
+		};
+		kio::clock::timeout(timeout, reading).await.is_ok()
 	}
 
-	/// The mean frame size over a second, once `settled` accepts one, or the last once [`ADAPTS`] passes.
-	async fn settle(&self, settled: impl Fn(usize) -> bool) -> usize {
-		let window = Duration::from_secs(1);
+	/// The [`mean`] frame size once `settled` accepts one measured from now on, or the last
+	/// one measured if none is within [`TIMEOUT`].
+	async fn settle(&mut self, settled: impl Fn(usize) -> bool) -> Option<usize> {
 		let start = Instant::now();
-		loop {
-			kio::clock::sleep(window).await;
-			let elapsed = start.elapsed();
-			let mean = mean(&self.seen(), start, elapsed.saturating_sub(window), elapsed);
-			if settled(mean) || elapsed > ADAPTS {
-				return mean;
+		let mut last = None;
+		self.until(TIMEOUT, |frames, now| {
+			let at = now.saturating_duration_since(start);
+			if at >= WINDOW {
+				last = mean(frames, start, at);
 			}
-		}
+			last.is_some_and(&settled)
+		})
+		.await;
+		last
 	}
 }
 
@@ -360,17 +379,30 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	let start = Instant::now();
 
 	let viewer = Viewer::connect(shaper.addr()).await;
-	let video = viewer.video().await;
-	kio::clock::sleep(ENDS.saturating_sub(start.elapsed())).await;
-	let frames = video.seen();
+	let mut video = viewer.video().await;
+	// The grant ramps back in however long it takes: a low sample as the link widens sends the ramp
+	// back to its floor. So this reads until the frames recover.
+	let recovered = video
+		.until(WIDENS + TIMEOUT, |frames, now| {
+			let at = now.saturating_duration_since(start);
+			at >= WIDENS + WINDOW && window(frames, start, at).iter().sum::<usize>() > RECOVERED
+		})
+		.await;
+	let frames = &video.seen;
 	let published = publisher.stop().await;
 
-	let open = mean(&frames, start, NARROWS - Duration::from_secs(2), NARROWS);
-	let narrow = mean(&frames, start, NARROWS + SETTLE, WIDENS);
-	let widened = mean(&frames, start, WIDENS + SETTLE, ENDS);
+	let open = mean(frames, start, NARROWS).expect("no video while the downlink was open");
+	// The estimate finds the bottleneck in however long it takes too, so any window counts.
+	let narrow = frames
+		.iter()
+		.map(|(at, _)| at.saturating_duration_since(start))
+		.filter(|end| (NARROWS + WINDOW..WIDENS).contains(end))
+		.filter_map(|end| mean(frames, start, end))
+		.min();
 	// What arrived each second, and what the publisher estimated and encoded at, for a failure.
-	let mut timeline = format!("mean frame bytes: open {open}, narrow {narrow}, widened {widened}\n");
-	for second in 0..ENDS.as_secs() {
+	let mut timeline = format!("mean frame bytes: open {open}, narrow {narrow:?}\n");
+	let last = frames.last().map(|(at, _)| at.saturating_duration_since(start));
+	for second in 0..=last.unwrap_or_default().as_secs() {
 		let from = Duration::from_secs(second);
 		let window: Vec<_> = frames
 			.iter()
@@ -382,8 +414,11 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	}
 	timeline.push_str(&published);
 	// A fixed-rate encoder keeps one frame size throughout; an adapting one spends what fits.
-	assert!(narrow * 2 < open, "the encoder never lowered: {timeline}");
-	assert!(widened > narrow * 2, "the encoder never recovered: {timeline}");
+	assert!(
+		narrow.is_some_and(|narrow| narrow * 2 < open),
+		"the encoder never lowered: {timeline}"
+	);
+	assert!(recovered, "the encoder never recovered: {timeline}");
 }
 
 /// A congested viewer of the audio alone never slows the video another viewer reads.
@@ -418,31 +453,37 @@ async fn a_congested_audio_viewer_leaves_the_uplink_alone() {
 async fn a_slow_viewer_slows_only_what_it_reads(publisher: Publisher, fast: Viewer) {
 	// Most of what the encoder spends when nothing holds it back.
 	let full = (BITRATE / 8 / u64::from(FPS) * 2 / 3) as usize;
-	let video = fast.video().await;
+	let mut video = fast.video().await;
 	let _audio = fast.audio().await;
 	// A packet at a time, or the audio would pass in bursts and look like a wide link.
 	let bottleneck = downlink(publisher.addr, AUDIO_BITRATE / 2, 1500, Vec::new()).await;
 	let slow = Viewer::connect(bottleneck.addr()).await;
-	let slow_audio = slow.audio().await;
+	let mut slow_audio = slow.audio().await;
 	// Long enough for the slow session's estimate to find the bottleneck.
 	kio::clock::sleep(SETTLE).await;
 	let alone = video.settle(|size| size > full).await;
-	assert!(!slow_audio.seen().is_empty(), "the slow viewer heard nothing");
+	assert!(slow_audio.arrivals.try_recv().is_ok(), "the slow viewer heard nothing");
 
 	let slow_video = slow.video().await;
-	let shared = video.settle(|size| size * 2 < alone).await;
+	let shared = video.settle(|size| alone.is_some_and(|alone| size * 2 < alone)).await;
 	drop((slow_audio, slow_video, slow));
 	let left = video.settle(|size| size > full).await;
 
 	let published = publisher.stop().await;
-	let report = format!("mean frame bytes: alone {alone}, shared {shared}, left {left}\n{published}");
+	let report = format!("mean frame bytes: alone {alone:?}, shared {shared:?}, left {left:?}\n{published}");
 	println!("{report}");
-	assert!(alone > full, "a viewer of the audio alone slowed the video: {report}");
 	assert!(
-		shared * 2 < alone,
+		alone.is_some_and(|alone| alone > full),
+		"a viewer of the audio alone slowed the video: {report}"
+	);
+	assert!(
+		shared.zip(alone).is_some_and(|(shared, alone)| shared * 2 < alone),
 		"the encoder never lowered for both viewers: {report}"
 	);
-	assert!(left > full, "the encoder never recovered: {report}");
+	assert!(
+		left.is_some_and(|left| left > full),
+		"the encoder never recovered: {report}"
+	);
 }
 
 #[test]

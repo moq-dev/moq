@@ -4,11 +4,11 @@
 //! tracks, and shaped the same way. Sits on top of [`moq_mux`] and [`hang`] and
 //! adds the missing piece for native callers: Rust-native Opus and uncompressed
 //! PCM codecs that turn raw samples into HANG audio tracks and back, plus AAC-LC,
-//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. Mono and
-//! stereo AAC-LC decodes in software. On Apple platforms AudioToolbox decodes
-//! every AAC profile plus AC-3, E-AC-3, MP3, and FLAC; on Windows, Media
-//! Foundation decodes HE-AAC signaled in the config and multichannel AAC-LC.
-//! AAC encodes only through a platform encoder.
+//! which is what the gateways (RTMP, SRT, HLS, gstreamer) publish. AAC-LC up to
+//! 7.1 and HE-AAC signaled in the config decode on every platform, in software
+//! where the OS has no decoder. On Apple platforms AudioToolbox also decodes MP3
+//! and FLAC. AAC encodes through a platform encoder, or in software on hosts
+//! without one, such as Linux.
 //!
 //! - `capture` describes an audio source (`capture::Config`) and grabs buffers
 //!   per platform: a microphone via cpal (CoreAudio / WASAPI / ALSA) everywhere,

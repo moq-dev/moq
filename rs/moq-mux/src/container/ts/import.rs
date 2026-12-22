@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use mpeg2ts::es::StreamType;
 use mpeg2ts::ts::{Pid, TsPacket};
@@ -607,7 +608,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			next.offset = pending.offset;
 			next.continuation = true;
 			next.data_len = pending.data_len.map(|len| len - pending.data.len());
+			next.pes_len = pending.pes_len.or(pending.data_len);
+			let pes_len = next.pes_len;
 			let mut piece = std::mem::replace(pending, next);
+			piece.pes_len = pes_len;
 			// This is a piece of a PES, not a truncated end. The remaining length stays in `next`.
 			piece.data_len = None;
 			self.write_pending(pid, piece)?;
@@ -1161,6 +1165,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						rendition.apply(&mut config);
 						Stream::Opus(Box::new(OpusStream {
 							import: opus::Import::new(track, self.reserve(), config)?,
+							declared: false,
 							last: None,
 							group: AudioGroup::default(),
 						}))
@@ -1495,6 +1500,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			dts: pes.dts,
 			data: Vec::with_capacity(header.len() + data.len()),
 			data_len,
+			pes_len: None,
 			span,
 			continuation: false,
 		};
@@ -1580,6 +1586,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			&& matches!(stream, Stream::Aac(_) | Stream::Legacy(_))
 			&& !self.recorded_media.contains_key(&pid))
 		.then(|| self.catalog.reserve());
+		if let Stream::Opus(opus) = stream
+			&& !opus.declared
+		{
+			opus.declare(&pending.data, self.catalog.buffering())?;
+		}
 		let Wrote { units, refused } = stream.write(pending)?;
 		self.published |= units > 0;
 		self.liveness.delivered(pid.as_u16(), units);
@@ -2342,6 +2353,8 @@ struct Pending {
 	data: Vec<u8>,
 	/// Bytes left in a bounded PES, including `data`, else `None` (unbounded video).
 	data_len: Option<usize>,
+	/// The payload length of the bounded PES this is a piece of, `None` for a whole one.
+	pes_len: Option<usize>,
 	/// Where a whole PES sits on the program clock; `None` for every other stream.
 	span: Option<Span>,
 	/// This payload continues the current PES, so audio keeps its next frame timestamp.
@@ -2358,6 +2371,7 @@ impl Pending {
 			dts: None,
 			data: Vec::new(),
 			data_len: None,
+			pes_len: None,
 			span: None,
 			continuation: false,
 		}
@@ -4035,11 +4049,12 @@ trait Framing {
 	fn changed(&self, header: &Self::Header, frame: &[u8]) -> Result<bool>;
 
 	/// Build the importer from its first whole `frame`, minting its track with `track`, or `None`
-	/// for a frame that can't configure one.
+	/// for a frame that can't configure one. `jitter` is the media its PES carried at once.
 	fn open<E: CatalogExt>(
 		&mut self,
 		header: &Self::Header,
 		frame: &[u8],
+		jitter: Option<Duration>,
 		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<Self::Import>>;
@@ -4063,6 +4078,52 @@ struct Parsed<H> {
 	sample_rate: u32,
 	/// Whether the track carries this frame or skips it.
 	carriage: legacy::Carriage,
+}
+
+/// The media the frames beginning in a PES last, which its first waited for: a mux sends a PES once
+/// it is whole. `None` for a PES of one unit, which waited for nothing.
+///
+/// `data` holds the PES from `begins` on, and frames are walked from the boundary at `offset`. A
+/// frame the PES cuts short counts too, since its header is there.
+///
+/// Only a piece of a PES `pes_len` long may have arrived, and the catalog never waits for the rest.
+/// The PES is then taken to hold frames as large as the largest here, since a jitter is never lowered
+/// again and a consumer measures what it leaves out.
+fn burst<F: Framing>(
+	codec: &F,
+	data: &[u8],
+	mut offset: usize,
+	begins: usize,
+	pes_len: Option<usize>,
+) -> Option<Duration> {
+	/// The longest the target decoder may buffer a stream's data (ISO 13818-1 2.4.2.6), so the
+	/// longest an audio PES may span.
+	const MAX_SPAN: Duration = Duration::from_secs(1);
+
+	let mut units = 0;
+	let mut span = Duration::ZERO;
+	// The size, units, and duration of the largest frame.
+	let mut largest = (0, 0, Duration::ZERO);
+	while let Some(frame) = data.get(offset..).and_then(|data| codec.parse(data).ok()) {
+		if (offset >= begins || pes_len.is_some()) && frame.carriage == legacy::Carriage::Carried {
+			let nanos = (u128::from(frame.samples) * 1_000_000_000).checked_div(frame.sample_rate.into())?;
+			let duration = Duration::from_nanos(u64::try_from(nanos).ok()?);
+			let held = u32::from(codec.units(&frame.header));
+			units += held;
+			span += duration;
+			largest = largest.max((frame.len, held, duration));
+		}
+		// A frame of no length would never end the walk.
+		offset += frame.len.max(1);
+	}
+	if let Some(pes_len) = pes_len {
+		let (len, held, duration) = largest;
+		// A PES shorter than its frame carries part of one.
+		let frames = u32::try_from(pes_len.checked_div(len)?).ok()?.max(1);
+		units = frames.saturating_mul(held);
+		span = duration.saturating_mul(frames).min(MAX_SPAN);
+	}
+	(units > 1).then_some(span)
 }
 
 /// The importer a [`FramedStream`] publishes through.
@@ -4174,6 +4235,7 @@ impl Framing for Aac {
 		&mut self,
 		header: &adts::Header,
 		frame: &[u8],
+		jitter: Option<Duration>,
 		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<aac::Import>> {
@@ -4194,6 +4256,7 @@ impl Framing for Aac {
 			&mut block,
 		)?;
 		let mut config = aac::config(&asc)?;
+		config.jitter = jitter;
 		rendition.apply(&mut config);
 		let (track, reserved) = track(self.suffix());
 		let import = aac::Import::new(track, reserved, config)?;
@@ -4274,6 +4337,7 @@ impl Framing for Legacy {
 		&mut self,
 		header: &legacy::Header,
 		_frame: &[u8],
+		jitter: Option<Duration>,
 		rendition: &Rendition,
 		track: impl FnOnce(&'static str) -> (moq_net::track::Producer, crate::catalog::Reserved<E>),
 	) -> Result<Option<legacy::Import>> {
@@ -4281,6 +4345,7 @@ impl Framing for Legacy {
 		// out-of-band config (TS export self-describes; WebCodecs cannot decode these codecs).
 		let mut config =
 			hang::catalog::AudioConfig::new(self.descriptor.codec.clone(), header.sample_rate, header.channel_count);
+		config.jitter = jitter;
 		rendition.apply(&mut config);
 		let (track, reserved) = track(self.suffix());
 		let import = legacy::Import::new(track, reserved, config)?;
@@ -4377,6 +4442,8 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 		let sync = self.codec.sync();
 		let mut published = 0;
 		let mut offset = 0;
+		// Measured at the frame that configures the importer, once: a refused one tries the next.
+		let mut jitter = None;
 		// Earliest candidate passed over for declaring a frame longer than the buffer holds,
 		// carried only if nothing later in the buffer confirms.
 		let mut fallback = None;
@@ -4583,10 +4650,10 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 						let info = reserved.track_info(hang::catalog::PRIORITY.audio);
 						(self.broadcast.unique_track(suffix, info), reserved)
 					};
-					match self
-						.codec
-						.open(&frame.header, &data[offset..end], &self.rendition, track)?
-					{
+					let jitter =
+						*jitter.get_or_insert_with(|| burst(&self.codec, data, offset, carried, pending.pes_len));
+					let whole = &data[offset..end];
+					match self.codec.open(&frame.header, whole, jitter, &self.rendition, track)? {
 						Some(import) => self.import.insert(import),
 						// Skip the frame, and stop withholding the catalog for this track; it
 						// joins the catalog once a frame configures it.
@@ -4733,12 +4800,34 @@ impl<E: CatalogExt, F: Framing> FramedStream<E, F> {
 /// more Opus packets, each prefixed by the Opus-in-TS control header.
 struct OpusStream {
 	import: opus::Import,
+	/// Whether the first PES had its chance to declare the burst.
+	declared: bool,
 	/// The PTS of the last packet `import` published: see [`forward`].
 	last: Option<Timestamp>,
 	group: AudioGroup,
 }
 
 impl OpusStream {
+	/// Declare the packets the first PES holds as the track's burst, as [`burst`] does for
+	/// self-framed audio, if the catalog is still `unpublished`. The descriptors list the track
+	/// before any PES, and that catalog is never held back for one.
+	fn declare(&mut self, data: &[u8], unpublished: bool) -> Result<()> {
+		if std::mem::replace(&mut self.declared, true) || !unpublished {
+			return Ok(());
+		}
+		let packets = opus_packets(data)?;
+		if packets.len() > 1 {
+			let samples: u64 = packets
+				.into_iter()
+				.filter_map(opus::packet_samples)
+				.map(u64::from)
+				.sum();
+			self.import
+				.raise_jitter(Duration::from_nanos(samples * 1_000_000_000 / 48_000))?;
+		}
+		Ok(())
+	}
+
 	fn write(&mut self, pending: Pending) -> Result<u64> {
 		let base = on_clock(pending.pts, pending.offset)?;
 

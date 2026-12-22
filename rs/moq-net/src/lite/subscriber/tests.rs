@@ -7,20 +7,21 @@ use crate::lite::test_transport::SinkSession;
 use crate::model::ProduceTest;
 use futures::FutureExt;
 
+/// The rest of a stream in one read, then its FIN.
+struct Once(Option<bytes::Bytes>);
+
+impl crate::transport::poll::Chunks for Once {
+	type Error = Error;
+	fn poll_read_chunk(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<bytes::Bytes>, Self::Error>> {
+		Poll::Ready(Ok(self.0.take()))
+	}
+	fn stop(&mut self, _: u32) {}
+}
+
 /// A metadata group dropped while its ingest waits to admit a header still finds the
 /// GROUP_END buffered behind it: no payload follows that header, so the drain skips none.
 #[test]
 fn a_paused_metadata_frame_drains_to_its_group_end() {
-	/// The rest of the stream in one read, then its FIN.
-	struct Once(Option<bytes::Bytes>);
-	impl crate::transport::poll::Chunks for Once {
-		type Error = Error;
-		fn poll_read_chunk(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<bytes::Bytes>, Self::Error>> {
-			Poll::Ready(Ok(self.0.take()))
-		}
-		fn stop(&mut self, _: u32) {}
-	}
-
 	let version = Version::Lite07;
 	let info = crate::track::Info::default();
 	// Untimed headers each declaring 4 MiB, more than the whole stream holds, so skipping one
@@ -59,9 +60,61 @@ fn a_paused_metadata_frame_drains_to_its_group_end() {
 	}
 	assert!(matches!(ingest.phase, IngestPhase::Admit { .. }), "paused to admit");
 	assert!(
-		ingest.try_drain_end(&mut reader, false, true).is_some(),
+		ingest
+			.try_drain_end(&mut reader, false, Some(crate::meta::Format::Sizes))
+			.is_some(),
 		"the GROUP_END was lost"
 	);
+}
+
+/// A lite-08 metadata stream leads each record with its type, so it may end before any frame,
+/// and a leading varint past the known types is malformed rather than a length. The ingest and
+/// the drain of a dropped group agree on both.
+#[test]
+fn a_lite08_metadata_record_is_a_type() {
+	let version = Version::Lite08;
+	let info = crate::track::Info::timed();
+	// Each stream, and the end its GROUP_END names, or `None` when it is malformed.
+	for (stream, end) in [
+		(&[0, 5][..], Some(15)),
+		(&[1, 0, 5], Some(15)),
+		(&[1, 1, 3, 0, 5], Some(18)),
+		(&[2, 0, 5], None),
+		(&[1, 2, 3, 0, 5], None),
+	] {
+		let reader = || {
+			let bytes = bytes::Bytes::copy_from_slice(stream);
+			crate::coding::Reader::new(crate::transport::poll::Buffered::new(Once(Some(bytes))), version)
+		};
+		let ingest = || {
+			let framing = lite::Framing::new(&info, version);
+			FrameIngest::new(framing, false, 0, lite::Clock::new(version, 10, 0))
+		};
+		let track = crate::track::Producer::create(
+			Arc::new(crate::broadcast::Info::default()),
+			"test".into(),
+			info.clone(),
+			version.meta_format(),
+		);
+		let mut group = crate::recv::Group::new(track.create_empty(crate::group::Info { start: 10 }).unwrap());
+		let polled = ingest().poll(&mut reader(), &mut group, &kio::Waiter::noop());
+		match end {
+			Some(end) => assert!(
+				matches!(polled, Poll::Ready(Ok(Some(at))) if at == end),
+				"{stream:?}: {polled:?}"
+			),
+			None => assert!(
+				matches!(polled, Poll::Ready(Err(Error::MalformedTrack))),
+				"{stream:?}: {polled:?}"
+			),
+		}
+
+		// The drain reads only what is buffered, so buffer it first.
+		let mut reader = reader();
+		assert!(reader.poll_has_more(&kio::Waiter::noop()).is_ready());
+		let drained = ingest().try_drain_end(&mut reader, false, version.meta_format());
+		assert_eq!(drained, end, "{stream:?}");
+	}
 }
 
 /// A burst's answers naming the same largest position keep it ended if any says so, in
@@ -6303,7 +6356,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6422,7 +6475,7 @@ async fn a_group_that_beats_its_track_info_waits_for_it() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6485,7 +6538,7 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6544,7 +6597,7 @@ async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
 		let tail = kio::Producer::new(Tail::proven());
 		let mut entry = TrackEntry::new(None, tail.clone());
 		let accepted = Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing: lite::Framing::new(track.info(), version),
 		};
@@ -6616,7 +6669,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -9796,7 +9849,7 @@ fn prefix_on(
 	let recv = crate::transport::boxed::RecvStream::new(session.recv());
 	let _ = subscriber
 		.announce_streams
-		.try_push(route_stream::Reader::new(recv, version));
+		.try_push(Box::new(route_stream::Reader::new(recv, version)));
 	let mut routes = route_stream::RouteStream::new(subscriber.clone(), route_stream::Publish::idle());
 	routes.update(std::iter::once(crate::discovery::Change::Open(Path::empty(), snapshot)));
 	(Announcing::Routes(Box::new((routes, subscriber))), consumer)
@@ -9822,7 +9875,7 @@ async fn a_lite07_peer_keeps_one_announce_stream() {
 	};
 	let subscriber = &running.1;
 	let second = crate::transport::boxed::RecvStream::new(session.recv());
-	let _ = (subscriber.announce_streams).try_push(route_stream::Reader::new(second, VERSION));
+	let _ = (subscriber.announce_streams).try_push(Box::new(route_stream::Reader::new(second, VERSION)));
 	let result = routes.poll(&waiter);
 	assert!(
 		matches!(result, Poll::Ready(Err(Error::ProtocolViolation))),
@@ -9938,11 +9991,11 @@ async fn a_widened_grant_flushes_the_claim_it_shows() {
 	});
 	subscriber.peer_setup.set(lite::Setup::default()).unwrap();
 	let recv = crate::transport::boxed::RecvStream::new(session.recv());
-	let _ = (subscriber.announce_streams).try_push(route_stream::Reader::new(recv, VERSION));
+	let _ = (subscriber.announce_streams).try_push(Box::new(route_stream::Reader::new(recv, VERSION)));
 	let mut routes = route_stream::RouteStream::new(
 		subscriber.clone(),
 		route_stream::Publish {
-			origin: publish.consume(),
+			origin: Arc::new(publish.consume()),
 			auth: auth.clone(),
 			withdrawal: Default::default(),
 			start: route_stream::Start::Now,
@@ -10664,5 +10717,6 @@ async fn control_reply_ends() {
 
 mod accounting;
 mod announce_model;
+mod judging_model;
 mod relay_model;
 mod tail_model;

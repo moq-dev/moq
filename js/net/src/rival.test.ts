@@ -76,7 +76,9 @@ function fixture(budgets: Duration[] = [BUDGET]) {
 	/** Open each track's watch on its rival, as the judge does once its rival answered. */
 	const open = (feed = true) => {
 		for (const t of tracks) {
-			const subscriber = feed ? t.rival.broadcast.consume().meta("video").subscribe(live(t.budget)) : undefined;
+			const subscriber = feed
+				? t.rival.broadcast.consume().timestamps("video").subscribe(live(t.budget))
+				: undefined;
 			t.watch = new Watch(subscriber, t.budget, () => {});
 			const watch = t.watch;
 			cleanups.push(() => watch.close());
@@ -128,6 +130,18 @@ test("an advancing copy is never silent", async () => {
 		t.rival.write(BigInt(tick));
 		t.copy.write(BigInt(tick));
 		expect(await at(tick * 100)).toBe(false);
+	}
+});
+
+test("a copy committing between reports is never silent, though each finds only a group's header", async () => {
+	const { tracks, open, at } = fixture();
+	open();
+	const [t] = tracks;
+	for (let tick = 0; tick < 60; tick++) {
+		const group = hooks.createEmpty(t.copy.track, BigInt(tick));
+		t.rival.write(BigInt(tick));
+		expect(await at(tick * 100)).toBe(false);
+		group.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.unscaled(BigInt(tick)) });
 	}
 });
 

@@ -33,13 +33,9 @@ key = "key.pem"
 [web.https]
 # Optionally listen for TCP/HTTPS/WSS connections on port 443.
 listen = "[::]:443"
+# Uses the [listen.tls] certificate and key unless you set both here.
 
-# You'll need to provide a real certificate and key in production.
-# This can be the exact same certificate and key as the QUIC endpoint.
-cert = "cert.pem"
-key = "key.pem"
-
-# See docs/auth.md for more information.
+# See doc/bin/relay/auth.md for more information.
 [auth]
 # The auth server asked once per session event. The policy lives there:
 #

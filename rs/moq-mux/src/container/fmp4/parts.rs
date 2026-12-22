@@ -64,8 +64,6 @@ pub struct Parts {
 	queue: VecDeque<(Frame, usize)>,
 	/// The open part's samples, timed, in decode order.
 	open: Vec<Sample>,
-	/// The group of the samples in `open`, so audio parts also close at group boundaries.
-	open_group: Option<usize>,
 	/// The decode ticks the open part's samples span.
 	elapsed: u64,
 	/// Where the next part's decode timeline starts, once the first part set it.
@@ -179,7 +177,6 @@ impl Parts {
 			group: 0,
 			queue: VecDeque::new(),
 			open: Vec::new(),
-			open_group: None,
 			elapsed: 0,
 			base: None,
 			cut: 0,
@@ -272,16 +269,11 @@ impl Parts {
 		Ok(parts)
 	}
 
-	/// Time each frame that can be, closing the open part once it spans a step (or reaches a new
-	/// audio group) and a frame follows it.
+	/// Time each frame that can be, closing the open part once it spans a step and a frame follows it.
 	fn advance(&mut self, fed: Fed) -> crate::Result<Vec<Part>> {
 		let mut parts = Vec::new();
 		loop {
-			let group_break = self.info.kind == super::Kind::Audio
-				&& self
-					.open_group
-					.is_some_and(|open| self.queue.front().is_some_and(|(_, next)| *next != open));
-			if (self.elapsed >= self.step || group_break) && !self.open.is_empty() && !self.queue.is_empty() {
+			if self.elapsed >= self.step && !self.open.is_empty() && !self.queue.is_empty() {
 				parts.push(self.close(None)?);
 			}
 			if !self.ready(fed) {
@@ -291,7 +283,6 @@ impl Parts {
 			let sample = self.time(frame, group, fed)?;
 			self.elapsed = self.elapsed.saturating_add(ticks(&sample.frame, self.info.timescale)?);
 			self.open.push(sample);
-			self.open_group = Some(group);
 		}
 	}
 
@@ -396,7 +387,6 @@ impl Parts {
 	fn close(&mut self, end: Option<Timestamp>) -> crate::Result<Part> {
 		let scale = self.info.timescale;
 		let mut frames: Vec<Frame> = self.open.drain(..).map(|sample| sample.frame).collect();
-		self.open_group = None;
 		self.elapsed = 0;
 		let base = match self.base {
 			Some(base) => base,

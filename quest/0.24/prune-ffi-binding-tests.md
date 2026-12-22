@@ -10,7 +10,7 @@ Non-goals: weakening `test/interop`, removing `c/moq` or `cpp/moq` sanitizer pro
 
 Decided 2026-12-07 (maintainer, `/quest-plan` on verification and coverage gaps):
 
-- ✅ Gate FFI and binding test pruning on `ffi-exporter` in `0.24.0` (which sequences behind `0.23.0` where `ffi-exporter` moves via `resplit-milestones`), so pruning runs once on the post-exporter `moq-ffi` facade and regenerated wrappers instead of twice (rejected: pruning UniFFI-era `moq-ffi` tests in `0.22.x-later`).
+- ✅ Gate FFI and binding test pruning on `ffi-exporter` in `0.24` (whose [README](/quest/0.24/README.md) requires [0.23](/quest/0.23/README.md), which holds `ffi-exporter`), so pruning runs once on the post-exporter `moq-ffi` facade and regenerated wrappers instead of twice (rejected: pruning UniFFI-era `moq-ffi` tests in `0.22.x-later`).
 
 Implementation guidance (following `/quest/0.22.0/prune-tests/README.md` guardrails):
 

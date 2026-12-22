@@ -1,5 +1,6 @@
 use super::*;
 use crate::clock::Instant;
+use crate::util::{WindowMap, WindowSet};
 
 /// A peer can fragment a track even without an expiry window. Keep the highest final
 /// verdicts independently of the media budget, including across eviction of their groups.
@@ -10,7 +11,7 @@ pub(in super::super) const MAX_FINAL_RUNS: usize = 1024;
 /// Round up from the first insert so contiguous skips cost about 64 dates per lifetime.
 #[derive(Default)]
 pub(super) struct Fresh {
-	pub(super) runs: RangeMap<u64, Instant>,
+	pub(super) runs: WindowMap<Instant>,
 	/// Ranges grouped by expiry deadline so [`Self::prune`] touches only expired buckets
 	/// instead of scanning every fresh run. Rebuilt when overwritten/removed entries accumulate.
 	by_expiry: BTreeMap<Instant, Vec<ops::Range<u64>>>,
@@ -180,22 +181,27 @@ impl Fresh {
 
 /// Keys the upstream publisher or producer gave up, together with their change index, expiry
 /// timestamps, pool billing, and reclaimed-run ledger.
+///
+/// Every index is a flat window rather than a B-tree: a feed with sparse timestamps skips the
+/// keys between any two groups, so each group adds a run at the top of every index and, once
+/// [`MAX_FINAL_RUNS`] fill up, trims one at the bottom. A received copy holds at most that many
+/// final runs and [`ledger::MAX_RUNS`] stale ones, which bounds what a run in the middle shifts.
 #[derive(Default)]
 pub(super) struct Drops {
 	/// Keys the upstream publisher gave up, with why: an incoming SUBSCRIBE_SKIP or
 	/// SUBSCRIBE_DROP, or a producer cut. Kept apart from the cache so reclaiming a slot
 	/// cannot erase a disposition a relay must forward, and as ranges so a wide one costs
 	/// one entry.
-	pub(super) map: RangeMap<u64, Hole>,
+	pub(super) map: WindowMap<Hole>,
 	/// The keys in `map` no budget takes back, skips and final drops, as coalesced runs: a
 	/// stale drop says nothing of a reader wider than the budget it was judged under.
-	pub(super) gone: RangeSet<u64>,
+	pub(super) gone: WindowSet,
 	/// Coalesced union of `gone` and `old`, materialized lazily on the first stale drop and
-	/// cleared only once `map` empties so `cover` stays O(log n) without paying extra B-tree
-	/// churn on tracks with only final drops.
-	keys: Option<RangeSet<u64>>,
+	/// cleared only once `map` empties, so `cover` stays O(log n) and a track with only final
+	/// drops pays nothing for it.
+	keys: Option<WindowSet>,
 	/// Coalesced withdrawable stale runs. Pressure can seek past all final verdicts.
-	pub(super) old: RangeSet<u64>,
+	pub(super) old: WindowSet,
 	/// Number of verdicts in `map` covered by `gone`, including a pre-07 drop with no budget.
 	pub(super) finals: usize,
 	/// Bumped on every insert or removal in `map`, so a cursor rescans it only after a change.
@@ -206,10 +212,10 @@ pub(super) struct Drops {
 	pub(super) changes: ledger::Changes,
 	/// Expiry ticks rounded to a quarter window. Keep the two kinds separate so a
 	/// refresh can split an expiry entry without charging a final run to the pool.
-	pub(super) born: RangeMap<u64, u64>,
+	pub(super) born: WindowMap<u64>,
 	/// A finite publisher Max Age protects fresh skips independently of idle expiry.
 	pub(super) fresh: Fresh,
-	old_born: RangeMap<u64, u64>,
+	old_born: WindowMap<u64>,
 	/// Lower bound on the next expiry in either index.
 	pub(super) oldest: Option<u64>,
 	/// Only stale verdicts and their expiry entries can pay eviction debt.

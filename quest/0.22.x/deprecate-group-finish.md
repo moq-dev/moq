@@ -4,7 +4,7 @@
 
 Deprecate `group::Producer::finish()` and `track::Producer::write_frame(frame)` across the packages that expose them (Rust `moq-net`, JS `@moq/net`, `moq-ffi`, and any language wrappers exposing them) in favor of explicit `finish_at(end)`, and update remaining in-repo live timed producers and `doc/` so a timed track that knows where the next group starts passes that end right away, and one that can't holds the group until the next append, instead of triggering per-group `SUBSCRIBE_SKIP` control frames. Also deprecate Rust's `group::Producer::abort()` in favor of dropping the writer.
 
-Non-goals: removing the deprecated methods, renaming `finish_at(end)` to `finish(end)`, or changing `group::Producer::abort()` semantics (all deferred to [0.23](/quest/0.23/group-finish-end.md) while `version.json` `phase = "additive"`); fabricating a `GROUP_END` for partial/unknown-end groups in `moq-archive`, `moq-transcode`, or `moq-mux`'s unknown-bound branch; touching `moq-e2ee` or `js/e2ee` (scheduled for deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md)); editing published `MIGRATE.md` sections (rejected by `sh/migrate.sh`); redesigning `Drops` (owned by [Drops frontier](/quest/0.22.x/drops-frontier.md)).
+Non-goals: removing the deprecated methods, renaming `finish_at(end)` to `finish(end)`, or changing `group::Producer::abort()` semantics (all deferred to [0.23](/quest/0.23/group-finish-end.md) while `version.json` `phase = "additive"`); fabricating a `GROUP_END` for partial/unknown-end groups in `moq-archive`, `moq-transcode`, or `moq-mux`'s unknown-bound branch; touching `moq-e2ee` or `js/e2ee` (scheduled for deletion in [delete-e2ee](/quest/0.23/delete-e2ee.md)); editing published `MIGRATE.md` sections (rejected by `sh/migrate.sh`); redesigning `Drops`.
 
 ## Plan
 
@@ -45,5 +45,4 @@ Public API: additive deprecations of `group::Producer::finish` and `track::Produ
 
 - [Require an explicit group end on finish and make dropping a group keep its frames](/quest/0.23/group-finish-end.md) - `0.23` removal of `group.finish()`/`track.write_frame()`, rename of `finish_at(end)` → `finish(end)`, and non-evicting drop
 - [Delete moq-e2ee](/quest/0.23/delete-e2ee.md) - deletes `moq-e2ee` and `js/e2ee`, which this quest intentionally leaves untouched
-- [Collapse punctured live-track drops into a monotonic frontier](/quest/0.22.x/drops-frontier.md) - keeps `Drops` O(1) even when external peers still send sparse skips
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - group-open CPU investigation that surfaced the sparse-skip penalty

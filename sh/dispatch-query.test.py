@@ -101,6 +101,7 @@ class QueryTests(unittest.TestCase):
             "realpath",
             "ps",
             "tail",
+            "tee",
             "python3",
         ):
             (self.bin / command).symlink_to(shutil.which(command))
@@ -524,6 +525,39 @@ class QueryTests(unittest.TestCase):
         calls = (self.root / "calls").read_text().splitlines()
         self.assertNotIn("go check", calls)
         self.assertFalse(any(call.startswith("rs cross-lint-changed ") for call in calls), calls)
+
+    def test_a_slow_non_blocking_reader_delays_the_output_instead_of_failing_it(self):
+        # The pipe starts full, and stays full while the run starts its lanes and
+        # after that while it prints a log larger than the 1 MiB a pipe can grow
+        # to, since GNU cat enlarges the pipe it writes to.
+        self.stub_ci('case "$*" in "cpp check") printf "%03000000d\\nlast line\\n" 0 ;; "go check") exit 3 ;; esac\n')
+        self.change("rs/moq-ffi/src/lib.rs")
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        filler = 0
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                filler += os.write(writer, b"." * 4096)
+        run = subprocess.Popen(
+            ["bash", "sh/dispatch.sh", "ci", "origin/main"], cwd=self.repo, env=self.env, stdout=writer, stderr=writer
+        )
+        os.close(writer)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            run.wait(timeout=2)
+        output = b""
+        while chunk := os.read(reader, 65536):
+            output += chunk
+            time.sleep(0.005)
+        text = output[filler:].decode()
+        self.assertEqual(run.wait(timeout=60), 3, text[-2000:])
+        # Lanes announce their phases between chunks of the log, so it is not contiguous.
+        self.assertGreaterEqual(text.count("0"), 3000000)
+        self.assertIn("\nlast line\n", text)
+        self.assertIn("ci: check cpp passed in ", text)
+        self.assertIn("  check go (failed)\n", text)
+        self.assertIn("  whole run\n", text)
+        self.assertIn("ci: check go failed\n", text)
 
     def test_times_record_each_phases_wall_and_child_cpu(self):
         # The busy loop runs in a child of the phase, so only waited-for children count.
@@ -1024,11 +1058,14 @@ esac
         lock = json.loads((ROOT / "flake.lock").read_text())
         (self.repo / "flake.lock").write_text(json.dumps(lock))
         self.commit_base()
+        # Lock node names shift as inputs nest; nixpkgs is a follows path, not a node.
+        root = lock["nodes"]["root"]["inputs"]
+        names = {"quest": root["quest"], "swole": root["swole"], "nixpkgs": "nixpkgs"}
         for nodes in (("quest",), ("swole",), ("nixpkgs",)):
             with self.subTest(nodes=nodes):
                 bumped = json.loads(json.dumps(lock))
                 for node in nodes:
-                    bumped["nodes"][node]["locked"]["rev"] = "0" * 40
+                    bumped["nodes"][names[node]]["locked"]["rev"] = "0" * 40
                 (self.repo / "flake.lock").write_text(json.dumps(bumped))
                 calls = self.run_ci()
                 (self.repo / "flake.lock").write_text(json.dumps(lock))

@@ -104,15 +104,8 @@ pub(super) struct Logical {
 /// [`Subscriber::poll_peek_group`]. It holds the group and the step that moves past it,
 /// so taking it never asks the cursor again: a route or bound that moved meanwhile cannot
 /// lose it.
-#[cfg_attr(
-	not(target_arch = "wasm32"),
-	expect(
-		clippy::large_enum_variant,
-		reason = "a plain read, the hot path, passes its group on the stack instead of allocating"
-	)
-)]
 pub(in super::super) enum Reserved {
-	Plain(Peeked),
+	Plain(Reservation),
 	Resume(Box<super::super::resume::Candidate>),
 }
 
@@ -3121,7 +3114,7 @@ impl Request {
 	/// Whether this request is for the metadata copy, which takes frame headers alone.
 	/// See [`broadcast::Producer::serve_meta`].
 	pub fn meta(&self) -> bool {
-		self.state.read().meta
+		self.state.read().meta.is_some()
 	}
 }
 

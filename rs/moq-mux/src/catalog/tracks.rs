@@ -198,11 +198,13 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::BinaryConfig {
 /// Caller-provided catalog fields for a video track: a starting point for what the importer detects.
 ///
 /// Every field is optional and fills only a gap the stream leaves; a value the stream reveals (the
-/// dimensions from an SPS, ...) always wins, so a detected change just updates the catalog. A
-/// [`codec`](Self::codec) alone is enough to publish the catalog before the first keyframe (the
-/// decoder config then arrives in band). Use it for fields the stream can't reveal (bitrate) or to
-/// skip that wait. The catalog measures no estimates (`bitrate`, `framerate`, `jitter`, `delay`) at
-/// runtime, so a track carries only those the stream or this hint declares.
+/// dimensions from an SPS, ...) always wins, so a detected change just updates the catalog. Two differ:
+/// the [`bitrate`](Self::bitrate) outranks the stream's, and the [`jitter`](Self::jitter) raises it.
+/// A [`codec`](Self::codec) alone is enough to publish the catalog before the first keyframe (the
+/// decoder config then arrives in band). Use it for fields the stream may not reveal (bitrate) or to
+/// skip that wait. Unless the catalog [waits for estimates](super::Config::with_estimate_wait), a
+/// track carries only the `bitrate`, `framerate`, `jitter`, and `delay` that the stream, its
+/// container, or this hint declares.
 ///
 /// Video importers take one because they build the [`VideoConfig`](hang::catalog::VideoConfig)
 /// themselves, out of the bitstream, so the caller never holds the config to set these on. An audio
@@ -228,7 +230,8 @@ pub struct VideoHint {
 	pub display_aspect_height: Option<u32>,
 	/// The colour the pixels carry. Each field the stream signals outranks the hint's.
 	pub color: Option<hang::catalog::Color>,
-	/// The maximum bitrate in bits per second.
+	/// The maximum bitrate in bits per second. It outranks the one the stream declares, which bounds
+	/// the encoder's rate control and may sit far above what it was asked for.
 	pub bitrate: Option<u64>,
 	/// The frame rate in frames per second.
 	pub framerate: Option<f64>,
@@ -236,7 +239,8 @@ pub struct VideoHint {
 	pub reorder: Option<u8>,
 	/// If true, the decoder optimizes for latency.
 	pub optimize_for_latency: Option<bool>,
-	/// The maximum jitter before the next frame is emitted.
+	/// The maximum jitter before the next frame is emitted. The larger of this and the reordering the
+	/// stream declares is published, since each is a floor for the consumer's buffer.
 	pub jitter: Option<Duration>,
 	/// How far this rendition trails the broadcast's earliest rendition.
 	pub delay: Option<Duration>,
@@ -302,11 +306,11 @@ impl VideoHint {
 		fill(&mut config.display_aspect_width, self.display_aspect_width);
 		fill(&mut config.display_aspect_height, self.display_aspect_height);
 		crate::codec::color::fill(&mut config.color, self.color.as_ref(), "hint");
-		fill(&mut config.bitrate, self.bitrate);
+		config.bitrate = self.bitrate.or(config.bitrate);
 		fill(&mut config.framerate, self.framerate);
 		fill(&mut config.reorder, self.reorder);
 		fill(&mut config.optimize_for_latency, self.optimize_for_latency);
-		fill(&mut config.jitter, self.jitter);
+		config.jitter = config.jitter.max(self.jitter);
 		fill(&mut config.delay, self.delay);
 		config.container = self.container.clone();
 		config.preference = self.preference;
@@ -392,6 +396,16 @@ impl<E: CatalogExt> RenditionConfig<E> for hang::catalog::TextConfig {
 		self.jitter = estimate.jitter;
 		self.delay = estimate.delay;
 	}
+}
+
+/// `declared` with the fields it leaves unset taken from `measured`. Jitter is a floor, so the larger
+/// of the two stands.
+fn fill_measured(mut declared: Estimate, measured: &Estimate) -> Estimate {
+	declared.jitter = declared.jitter.max(measured.jitter);
+	fill(&mut declared.bitrate, measured.bitrate);
+	fill(&mut declared.delay, measured.delay);
+	fill(&mut declared.framerate, measured.framerate);
+	declared
 }
 
 /// Write `config` under `name`, refusing it before any change if it redefines the rendition's
@@ -632,7 +646,32 @@ pub(crate) struct Rendition<E: CatalogExt, C: RenditionConfig<E>> {
 	/// Whether a config has been published, so a lazily-configured importer (e.g. H.264 before its
 	/// SPS) holds the handle without a catalog entry, and drops without a spurious removal.
 	present: bool,
+	/// Whether the initial publish waits for this rendition's measurement.
+	wait: Wait,
+	/// What that measurement supplied, kept across reconfiguration.
+	measured: Estimate,
 	_config: PhantomData<fn() -> C>,
+}
+
+/// A rendition's part in the initial publish's [wait](super::Config::with_estimate_wait).
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+	/// It holds nothing back, and never will.
+	Off,
+	/// The publish waits for its measurement.
+	Measuring,
+	/// It was measured, or declared its rates, but another rendition wasn't, so its media still counts
+	/// toward the timeout, past what it had written `from` when that started.
+	Counting { from: Duration },
+}
+
+/// What a track measured so far.
+pub(crate) struct Measurement {
+	pub estimate: Estimate,
+	/// Whether it closed a whole window, or the track ended.
+	pub settled: bool,
+	/// How much media the track wrote.
+	pub media: Duration,
 }
 
 /// A single video track's catalog rendition. See [`Rendition`].
@@ -672,6 +711,8 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			gate,
 			name,
 			present: false,
+			wait: Wait::Off,
+			measured: Estimate::default(),
 			_config: PhantomData,
 		})
 	}
@@ -699,10 +740,14 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	/// across reconfiguration.
 	pub(crate) fn set(&mut self, mut config: C) -> crate::Result<()> {
 		let mut estimate = config.estimate();
+		let listing = !self.present;
+		let measurable = Self::measurable(&estimate);
 		if self.present {
 			let published = self.config()?.estimate();
 			estimate.jitter = estimate.jitter.or(published.jitter);
 			estimate.delay = estimate.delay.or(published.delay);
+			// What was measured above the caller's own numbers is no decrease of theirs.
+			estimate = fill_measured(estimate, &self.measured);
 			Self::check_decrease(&published, &estimate)?;
 		}
 		config.set_estimate(estimate);
@@ -711,10 +756,91 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 			write(&mut guard, &self.name, config)?;
 			self.present = true;
 			guard.list::<C>(&self.name);
+			if listing && Self::timed() {
+				if measurable {
+					guard.wait();
+				}
+				self.wait = match guard.waiting() {
+					None => Wait::Off,
+					Some(_) if measurable => Wait::Measuring,
+					Some(_) => Wait::Counting { from: Duration::ZERO },
+				};
+			}
 			guard.commit()?;
 		}
 		self.gate = None;
 		Ok(())
+	}
+
+	fn is<T: 'static>() -> bool {
+		std::any::TypeId::of::<C>() == std::any::TypeId::of::<T>()
+	}
+
+	/// Whether the track's media counts toward the wait: text and data tracks have no rate worth
+	/// waiting for.
+	fn timed() -> bool {
+		Self::is::<hang::catalog::VideoConfig>() || Self::is::<hang::catalog::AudioConfig>()
+	}
+
+	/// Whether a config declaring only `estimate` leaves a rate for the track's media to measure.
+	fn measurable(estimate: &Estimate) -> bool {
+		Self::timed() && estimate.bitrate.is_none()
+			|| Self::is::<hang::catalog::VideoConfig>() && estimate.framerate.is_none()
+	}
+
+	/// Whether the initial publish still reads this rendition's [`measure`](Self::measure).
+	pub(crate) fn measuring(&self) -> bool {
+		self.wait != Wait::Off
+	}
+
+	/// Take what the track measured so far toward the initial publish, which goes out if it was
+	/// waiting only for this. Does nothing without a [wait](super::Config::with_estimate_wait).
+	pub(crate) fn measure(&mut self, measurement: Measurement) {
+		if !self.measuring() {
+			return;
+		}
+		// A closed catalog has no initial publish left to wait.
+		let Ok(mut guard) = self.catalog.edit() else {
+			self.wait = Wait::Off;
+			return;
+		};
+		let Some(wait) = guard.waiting() else {
+			self.wait = Wait::Off;
+			return;
+		};
+		let from = match &mut self.wait {
+			Wait::Counting { from } => {
+				// A break in the timeline starts its media over.
+				*from = match wait.armed() {
+					true => (*from).min(measurement.media),
+					false => measurement.media,
+				};
+				*from
+			}
+			Wait::Off | Wait::Measuring => Duration::ZERO,
+		};
+		if measurement.settled && self.wait == Wait::Measuring {
+			self.wait = Wait::Counting { from: Duration::ZERO };
+			// A direct edit may have removed the entry, leaving nothing to fill.
+			if let Some(config) = C::get_mut(&mut guard, &self.name) {
+				config.set_estimate(fill_measured(config.estimate(), &measurement.estimate));
+			}
+			self.measured = measurement.estimate;
+			guard.measured();
+		}
+		guard.outlast(measurement.media - from);
+	}
+
+	/// Advertise at least `jitter`, leaving every other field as published.
+	pub(crate) fn raise_jitter(&mut self, jitter: Duration) -> crate::Result<()> {
+		let mut config = self.config()?;
+		let mut estimate = config.estimate();
+		if estimate.jitter >= Some(jitter) {
+			return Ok(());
+		}
+		estimate.jitter = Some(jitter);
+		config.set_estimate(estimate);
+		self.replace(config)
 	}
 
 	/// Refuse a config that lowers the jitter or delay already advertised to subscribers.
@@ -793,6 +919,9 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Drop for Rendition<E, C> {
 		// opens). A closed catalog has nothing left to release from.
 		if let Ok(mut catalog) = self.catalog.edit() {
 			catalog.release::<C>(&self.name, self.present);
+			if self.wait == Wait::Measuring {
+				catalog.measured();
+			}
 		}
 		// Our reservation (`gate`) drops here. If still held (never set), its release flushes any
 		// staged change; if already released by `set`, this is a no-op.

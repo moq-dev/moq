@@ -224,6 +224,29 @@ fn narrow(bench: &mut GrantBench) {
 	bench.narrow();
 }
 
+/// Peers of one origin.
+const SESSIONS: [usize; 3] = [1, 10, 100];
+
+fn limited_by_sessions(sessions: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(sessions, 100))
+}
+
+/// One change to a route limited to exact paths, moving two claims of each peer.
+#[bench(args = SESSIONS, setup = limited_by_sessions, items = |sessions: usize| 2 * sessions)]
+fn limited_sessions(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
+fn limited_by_claims(claims: usize) -> Box<dyn FnMut()> {
+	Box::new(GrantBench::limited(1, claims))
+}
+
+/// The same change for one peer, over the unrelated claims it was told.
+#[bench(args = CLAIMS, setup = limited_by_claims, items = |_: usize| 2)]
+fn limited_claims(bench: &mut Box<dyn FnMut()>) {
+	bench();
+}
+
 fn main() {
 	swole::main();
 }

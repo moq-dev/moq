@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- MKV import accepts a video `Block` followed by other `BlockGroup` fields, as `ffmpeg -c copy` writes variable-frame-rate video. It holds the block, at most 32 MiB, until its group ends, and refuses a larger one with the new `mkv::Error::HeldBlockTooLarge`. `mkv::Error::TrailingReference` is no longer returned and is deprecated.
+- The MSF catalog lists a rendition whose `broadcast` is a shorter suffix of the catalog's path, such as `composition` from `composition/composition`, instead of leaving it out. Readers before `moq-mux` 0.22.5 and `@moq/watch` 0.22.1 play such a track from the catalog's own broadcast, so upgrade players first.
 - A legacy, LOC, or raw AC-3 or E-AC-3 track's frames state their duration from each syncframe header, as FLV import already did, so a decoder that releases two periods together no longer stretches the second one's timing.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-mux-v0.22.3...moq-mux-v0.22.4) - 2026-12-13

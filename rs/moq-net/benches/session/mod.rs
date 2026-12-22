@@ -42,6 +42,11 @@
 //! `session_join_*` times a new viewer connecting, resolving a broadcast, and
 //! receiving its latest group, swept over what the relays already announce.
 //!
+//! `relay_join_audience` times viewers joining one track that others already watch, swept over
+//! that audience and over how many join together. Nothing is written meanwhile, so the audience
+//! costs only what a join wakes it for: a slope over `audience` is work every viewer repeats
+//! per join.
+//!
 //! `session_announce` times one broadcast announced and withdrawn beside many a publisher
 //! already announces, until every viewer session saw both, swept over those broadcasts and
 //! the viewers: a change's cost grows with the viewers it reaches, never with the claims held.
@@ -1943,6 +1948,97 @@ pub(crate) fn join_stale() -> Vec<Case> {
 
 pub(crate) fn join_relays() -> Vec<Case> {
 	cases([1, 2, 8].map(|relays| Shape { relays, ..Shape::BASE }), false)
+}
+
+/// `joins` viewers joining together on one track `audience` others already watch, over
+/// moq-lite-07, whose upstream answers each join.
+#[derive(Clone, Copy)]
+pub(crate) struct Audience {
+	audience: usize,
+	joins: usize,
+}
+
+impl fmt::Display for Audience {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "audience={}/joins={}", self.audience, self.joins)
+	}
+}
+
+impl Audience {
+	pub(crate) fn joins(self) -> usize {
+		self.joins
+	}
+}
+
+pub(crate) fn audiences() -> Vec<Audience> {
+	[1, 100, 500, 2000]
+		.into_iter()
+		.flat_map(|audience| [1, 8, 32].map(|joins| Audience { audience, joins }))
+		.collect()
+}
+
+/// An audience that read the latest group and waits for the next.
+pub(crate) struct Watched<B: Backend> {
+	cluster: Cluster<B>,
+	joins: usize,
+	_audience: Vec<Viewer>,
+	/// The viewers the last call joined, left after the measurement.
+	joined: Vec<Viewer>,
+}
+
+impl<B: Backend> Watched<B> {
+	/// Connect `count` viewers, then subscribe them all at once and read each one's latest group.
+	async fn join(cluster: &mut Cluster<B>, count: usize) -> Vec<Viewer> {
+		let mut viewers = Vec::with_capacity(count);
+		for _ in 0..count {
+			viewers.push(cluster.join(0, false).await);
+		}
+		futures::future::join_all(viewers.iter_mut().map(async |viewer| {
+			viewer.watch(&path(0), &[TRACK], None).await;
+			assert_eq!(read_group(&mut viewer.subscribers[0]).await, Shape::BASE.frame);
+		}))
+		.await;
+		viewers
+	}
+}
+
+pub(crate) fn watching<B: Backend>(case: Audience) -> Running<Watched<B>> {
+	let shape = Shape {
+		publishers: 1,
+		..Shape::BASE
+	};
+	Running::retired(runtime(), async move {
+		let mut cluster = Cluster::<B>::new("moq-lite-07", shape, false).await;
+		let payload = Bytes::from(vec![0; shape.frame]);
+		let group = cluster.tracks[0]
+			.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), payload))
+			.unwrap();
+		group.finish().unwrap();
+		let audience = Watched::join(&mut cluster, case.audience).await;
+		Watched {
+			cluster,
+			joins: case.joins,
+			_audience: audience,
+			joined: Vec::new(),
+		}
+	})
+}
+
+pub(crate) fn join_watched<B: Backend>(fixture: &mut Running<Watched<B>>) {
+	let (runtime, fixture) = fixture.parts();
+	fixture.joined = runtime.block_on(Watched::join(&mut fixture.cluster, fixture.joins));
+}
+
+/// Let the joined viewers leave, and everything they wake settle, outside the measurement.
+pub(crate) fn leave_watched<B: Backend>(fixture: &mut Running<Watched<B>>) {
+	let (runtime, fixture) = fixture.parts();
+	let joined = std::mem::take(&mut fixture.joined);
+	runtime.block_on(async {
+		drop(joined);
+		for _ in 0..16 {
+			tokio::task::yield_now().await;
+		}
+	});
 }
 
 /// One more broadcast announced and withdrawn beside `broadcasts` a publisher already

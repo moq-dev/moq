@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `moq_encode_video_frame` closes the encoder of a rung with a `lower` rendition while nobody watches it, and reopens it on a keyframe for the next viewer, as it already did without one ([#12782](https://github.com/moq-dev/moq/issues/12782)).
 - A metadata reader also reads in start order and reports the groups it skipped as gaps, as a raw reader does.
 - A `moq_publish_track_requests` handler no longer ends when its track is freed: it goes on serving the groups below where the track ended until the broadcast closes, or a reader still on the track renews it, which ends it with code 0. Call `moq_publish_requests_cancel` to stop it sooner.
 

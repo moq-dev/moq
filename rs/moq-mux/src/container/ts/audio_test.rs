@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use super::catalog::Ext;
 use super::fixture::{Mux, clock_field, pes_bare, pes_with};
+use crate::catalog::Stream;
 use crate::codec::aac::adts;
 use moq_net::Timestamp;
 
@@ -636,4 +637,94 @@ async fn private_pes_pts_leave_the_media_clock_alone() {
 	let imported = import(&mux.bytes());
 	let published = imported.frames("mp4a.40.2").await;
 	assert_eq!(published.first().map(|frame| frame.timestamp), Some(at(0)));
+}
+
+/// Small opening frames, such as an encoder's priming, don't inflate the burst of a PES still
+/// arriving, and nothing takes it past the second a decoder may buffer.
+#[test]
+fn a_pes_in_pieces_never_overstates_its_burst() {
+	let _clock = crate::clock::mock();
+	let frame = |size: usize| adts_frame(&[&vec![0x30; size]], false);
+	let varied = [vec![frame(23); 2], vec![frame(363); 6]].concat().concat();
+	let silent = [vec![frame(8); 30], vec![frame(500); 5]].concat().concat();
+	for (payload, expected) in [(varied, 127), (silent, 1000)] {
+		let mut mux = program(&[(0x0f, AUDIO_PID, b"")]);
+		pes(&mut mux, AUDIO_PID, 90_000, &payload);
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		for data in mux.bytes().chunks(188) {
+			import.decode_at(data, None).unwrap();
+		}
+		let snapshot = catalog.snapshot();
+		let jitter = snapshot.audio.renditions.values().next().unwrap().jitter.unwrap();
+		assert_eq!(jitter.as_millis(), expected);
+	}
+}
+
+/// The first PES declares the audio it holds: the frames wait for the last of them to be muxed.
+/// Arriving packet by packet, frames of one size still give the same answer, at once.
+#[kio::test]
+async fn the_first_pes_declares_its_burst() {
+	let ms = Duration::from_millis;
+	for (kind, frame, count, expected) in [
+		(0x0f, adts_frame(&[&[0x30; 300]], false), 8, Some(171)),
+		(0x0f, adts_frame(&[&[0x30; 300]], false), 7, Some(150)),
+		(0x0f, adts_frame(&[&[0x30; 300]], false), 2, Some(43)),
+		(0x0f, adts_frame(&[&[0x30; 300]], false), 1, None),
+		(0x04, mp2_frame(1), 10, Some(720)),
+		(0x81, ac3_frame(1), 4, Some(128)),
+	] {
+		let mut mux = program(&[(kind, AUDIO_PID, b"")]);
+		pes(&mut mux, AUDIO_PID, 90_000, &frame.repeat(count));
+		// A PES of one frame is confirmed by the next, which is no part of its burst.
+		pes(&mut mux, AUDIO_PID, 180_000, &frame.repeat(count));
+		for chunk in [188, mux.bytes().len()] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+			let mut consumer = catalog.consume().unwrap();
+			let mut import = super::Import::new(broadcast, catalog.reserve());
+			let mut first = None;
+			for data in mux.bytes().chunks(chunk) {
+				import.decode_at(data, None).unwrap();
+				if let std::task::Poll::Ready(next) = Stream::poll_next(&mut consumer, &kio::Waiter::noop()) {
+					first.get_or_insert(next.unwrap().unwrap().value);
+				}
+			}
+			let first = first.expect("published without waiting for an estimate");
+			let config = first.audio.renditions.values().next().unwrap();
+			assert_eq!(config.jitter, expected.map(ms), "{kind:#04x} x{count} in {chunk}");
+		}
+	}
+}
+
+/// Opus is listed by its descriptors, so its first PES declares a burst only while something else
+/// still withholds the catalog.
+#[test]
+fn opus_declares_its_burst_before_the_catalog_goes_out() {
+	let _clock = crate::clock::mock();
+	let descriptors = [0x05, 4, b'O', b'p', b'u', b's', 0x7f, 2, 0x80, 2];
+	// Six 20 ms packets, each behind its control header.
+	let packets = [0x7f, 0xe0, 3, 0xf8, 1, 2].repeat(6);
+	for (alone, expected) in [(false, Some(Duration::from_millis(120))), (true, None)] {
+		let mut mux = match alone {
+			true => program(&[(0x06, AUDIO_PID, &descriptors)]),
+			false => program(&[(0x06, AUDIO_PID, &descriptors), (0x0f, OTHER_PID, b"")]),
+		};
+		pes(&mut mux, AUDIO_PID, 90_000, &packets);
+		pes(
+			&mut mux,
+			OTHER_PID,
+			90_000,
+			&adts_frame(&[&[0x30; 300]], false).repeat(2),
+		);
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut import = super::Import::new(broadcast, catalog.reserve());
+		import.decode_at(&mux.bytes(), None).unwrap();
+		let snapshot = catalog.snapshot();
+		let opus = &snapshot.audio.renditions;
+		let opus = opus.values().find(|audio| audio.codec.to_string() == "opus").unwrap();
+		assert_eq!(opus.jitter, expected);
+	}
 }

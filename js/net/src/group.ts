@@ -129,6 +129,10 @@ class GroupState {
 	// The source copy's access record in its track's cache, while cached. A mirror shares its
 	// source's, so its reads count as accesses.
 	charge?: Charge;
+	// The budget in milliseconds of the fill that delivered the source copy, infinite for one that
+	// asked under none, or false for the live feed's: undefined for a group no track has taken.
+	// Mirrors the Rust `Alive::filled`.
+	filled?: number | false;
 	compressed?: boolean;
 	flate?: Compression;
 	// The owning track's info, which every frame's timestamp must `rescaleIn` to: a timed track's
@@ -222,9 +226,9 @@ class Landed implements Frame {
 class Header implements Frame {
 	readonly payload = EMPTY;
 	readonly timestamp: Timestamp;
-	readonly size: number;
+	readonly size: number | undefined;
 	readonly created: Instant;
-	constructor(timestamp: Timestamp, size: number, created: Instant) {
+	constructor(timestamp: Timestamp, size: number | undefined, created: Instant) {
 		this.timestamp = timestamp;
 		this.size = size;
 		this.created = created;
@@ -426,7 +430,7 @@ export class Producer {
 	#appended = 0;
 	#starts = new Queue<number>();
 	// A metadata copy, holding each frame's header alone (see `hooks.metaGroup`).
-	#meta = false;
+	#meta?: "sizes" | "times";
 
 	constructor(start: bigint) {
 		if (checkKey(start) >= RESERVED) throw new RangeError(`group start out of range: ${start}`);
@@ -528,6 +532,7 @@ export class Producer {
 				}
 				mirror.from = mirror.total.peek();
 				mirror.charge = state.charge;
+				mirror.filled = state.filled;
 				if (state.compressed) {
 					mirror.flate = state.flate;
 					mirror.open = state.open;
@@ -549,11 +554,11 @@ export class Producer {
 			state.total.set(start);
 		};
 		hooks.writeGroupFrame = (group, frame, inflated) => group.#writeFrame(frame, inflated);
-		hooks.metaGroup = (group) => {
+		hooks.metaGroup = (group, format = "sizes") => {
 			const state = group.#state;
 			if (state.total.peek() !== 0 || state.closed.peek() !== undefined || state.compressed !== undefined)
 				throw new Error("group already started");
-			group.#meta = true;
+			group.#meta = format;
 		};
 		hooks.groupMeta = (group) => group.#meta;
 		hooks.keyGroup = (group) => {
@@ -624,6 +629,9 @@ export class Producer {
 		hooks.chargeGroup = (group, charge) => {
 			group.#state.charge = charge;
 		};
+		hooks.markFilled = (group, filled) => {
+			group.#state.filled = filled;
+		};
 		hooks.limitGroup = (group, frames) => {
 			// A closed group takes no more frames, but one already past the cap still
 			// contradicts the end.
@@ -664,6 +672,7 @@ export class Producer {
 		dst.open = this.#state.open;
 		dst.compressed = this.#state.compressed;
 		dst.charge = this.#state.charge;
+		dst.filled = this.#state.filled;
 		// A track restamps its own mirror with when the group joined it.
 		dst.created = this.#state.created;
 		if (this.#state.index === this.#state.offset && !headShed(this.#state.frames.peek().first)) {
@@ -726,6 +735,7 @@ export class Producer {
 		dst.open = state.open;
 		dst.compressed = state.compressed;
 		dst.charge = state.charge;
+		dst.filled = state.filled;
 		dst.track = state.track;
 		dst.created = state.created;
 		dst.offset = state.index;
@@ -891,10 +901,16 @@ export class Producer {
 		this.#writeHeader(info.timestamp, info.size);
 	}
 
+	/** Write the next timestamp into a metadata copy without sizes. */
+	writeTimestamp(timestamp: Timestamp): void {
+		this.#writeHeader(timestamp, undefined);
+	}
+
 	// Write the header of a frame of `size` plain bytes into a metadata copy: no payload, so it
 	// costs the cache only its slot.
-	#writeHeader(timestamp: Timestamp, size: number) {
-		if (!this.#meta) throw new Error("a payload group takes no header alone");
+	#writeHeader(timestamp: Timestamp, size: number | undefined) {
+		if (this.#meta !== (size === undefined ? "times" : "sizes"))
+			throw new Error("header does not match the group subscription mode");
 		const frame = this.#rescale({ payload: EMPTY, timestamp });
 		const commits = this.#admit(frame);
 		this.#append(new Header(frame.timestamp, size, now()), commits);
@@ -1859,6 +1875,7 @@ export class Consumer {
 			group.#expiry = expiry;
 		};
 		hooks.groupExpiry = (group) => group.#expiry;
+		hooks.groupFilled = (group) => group.#state.filled;
 		hooks.groupFailed = (group) => group.#failed();
 		hooks.recoverGroup = (group, recover) => {
 			group.#recover = recover;
@@ -2060,11 +2077,12 @@ export class Consumer {
 		}
 		if (mode === "finish") {
 			// Keep only the plain headers. The replacement repeats the prefix, so skip it.
-			const keep = ({ timestamp, size }: FrameInfo) => {
+			const keep = ({ timestamp, size }: { timestamp: Timestamp; size: number | undefined }) => {
 				this.#headers ??= new Queue();
 				this.#headers.push({
 					index: index++,
 					frame: { timestamp, payload: EMPTY },
+					timestampsOnly: size === undefined,
 					inflated: size,
 				});
 			};
@@ -2192,7 +2210,12 @@ export class Consumer {
 		this.#delivered = index + 1;
 		this.#refresh();
 		this.#state.charge?.touch();
-		return { index, frame, inflated: buffered instanceof Header ? buffered.size : slice?.inflated };
+		return {
+			index,
+			frame,
+			timestampsOnly: buffered instanceof Header && buffered.size === undefined,
+			inflated: buffered instanceof Header ? buffered.size : slice?.inflated,
+		};
 	}
 
 	/** True once no further frames can be read: this handle or the group has closed, and every buffered frame is read. */

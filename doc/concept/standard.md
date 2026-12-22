@@ -39,6 +39,8 @@ To test draft 23 explicitly, pass `--connect-version moq-transport-23` (or `vers
 
 The MoQ Streaming Format is the IETF catalog, overlapping with the [hang catalog](/concept/hang). Broadcasts ending in `.msf` select it automatically (or override with `--catalog-format msf|hang`).
 
+A catalog can list tracks from another broadcast by namespace. Readers before `moq-mux` 0.22.5 and `@moq/watch` 0.22.1 play such a track from the catalog's own broadcast instead, so upgrade players before publishing one.
+
 ## LOC
 
 The Low Overhead Container carries per-frame timestamps and properties without CMAF overhead. Select it where supported (for example `container=loc` in [GStreamer](/bin/gstreamer)).

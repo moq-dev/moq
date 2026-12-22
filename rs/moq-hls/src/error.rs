@@ -49,8 +49,8 @@ pub enum Error {
 	#[error("no usable variants found in master playlist")]
 	NoVariants,
 
-	/// A media playlist had no `EXT-X-MAP`, so there is no CMAF init segment.
-	#[error("playlist missing EXT-X-MAP")]
+	/// A media playlist had no `EXT-X-MAP`, so its segments are not fMP4 (most likely MPEG-TS).
+	#[error("only fMP4 HLS segments are supported, not MPEG-TS: playlist has no EXT-X-MAP")]
 	MissingMap,
 
 	/// A media segment had an empty URI.

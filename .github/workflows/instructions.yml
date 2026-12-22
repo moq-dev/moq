@@ -1,7 +1,7 @@
 name: Instructions
 
-# Nightly instruction counts for the deterministic benches, under stock
-# Valgrind through swole (`just rs instructions`). Kixel Quest reads them
+# Nightly instruction counts for the deterministic benches, under
+# SwoleSim, swole's simulator (`just rs instructions`). Kixel Quest reads them
 # and bisects a regression to its landing; nothing gates on them, and Nightly's
 # paired timing still measures every bench. See bench/README.md.
 on:
@@ -35,9 +35,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Each benchmark counts once, as none starts another thread: 1,320 jobs
-    # took 17 minutes of Valgrind on a 32-core desktop, so a hosted runner's
-    # build and count fit about an hour.
+    # Each benchmark counts once, as none starts another thread: a hosted
+    # runner built them in 17 minutes and counted 1,806 jobs in 40.
     timeout-minutes: 120
 
     steps:
@@ -66,7 +65,7 @@ jobs:
           fi
           nix develop .#rs --command just rs instructions "${args[@]}"
 
-      # swole keeps a failed job's output and Valgrind log here.
+      # swole keeps a failed job's output and SwoleSim log here.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:

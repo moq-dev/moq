@@ -253,7 +253,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		let (existing_client, existing_server) = kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_a0.connect(&tls_a0, protected_url.clone().into(), &versions);
+			let dial = client_a0.connect(&tls_a0, protected_url.clone().into(), &versions, Default::default());
 			let accept = async {
 				let (incoming, permit) = protected.accept_with_admission().await.expect("existing incoming");
 				let accepted = super::accept(incoming, versions.alpns(), protected.tls.clone()).await;
@@ -276,7 +276,9 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 		let versions_a1 = versions.clone();
 		let url_a1 = protected_url.clone();
 		let _in_flight_a1 = kio::clock::sim::spawn(async move {
-			let _ = client_a1.connect(&tls_a1, url_a1.into(), &versions_a1).await;
+			let _ = client_a1
+				.connect(&tls_a1, url_a1.into(), &versions_a1, Default::default())
+				.await;
 		});
 		let (held_incoming, held_permit) =
 			kio::clock::timeout(Duration::from_secs(5), protected.accept_with_admission())
@@ -292,7 +294,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		let res_a2 = kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_a2.connect(&tls_a2, protected_url.clone().into(), &versions);
+			let dial = client_a2.connect(&tls_a2, protected_url.clone().into(), &versions, Default::default());
 			let accept = protected.accept_with_admission();
 			tokio::select! {
 				res = dial => res,
@@ -310,7 +312,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_b.connect(&tls_b, protected_url.clone().into(), &versions);
+			let dial = client_b.connect(&tls_b, protected_url.clone().into(), &versions, Default::default());
 			let accept = async {
 				let (incoming, permit) = protected.accept_with_admission().await.expect("second peer incoming");
 				assert_eq!(incoming.remote_address().ip(), source_b);
@@ -332,7 +334,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			public.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_pub.connect(&tls_pub, public_url.into(), &versions);
+			let dial = client_pub.connect(&tls_pub, public_url.into(), &versions, Default::default());
 			let accept = async {
 				let (incoming, permit) = public.accept_with_admission().await.expect("public incoming");
 				assert!(matches!(permit, PreHandshakePermit::Backlog(_)));
@@ -351,7 +353,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			remote.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = outbound.connect(&outbound_tls, remote_url.into(), &versions);
+			let dial = outbound.connect(&outbound_tls, remote_url.into(), &versions, Default::default());
 			let accept = async {
 				let (incoming, _) = remote.accept_with_admission().await.expect("remote incoming");
 				super::accept(incoming, versions.alpns(), remote.tls.clone()).await
@@ -390,7 +392,7 @@ fn pre_handshake_saturation_refuses_source_without_blocking_peers_sessions_dials
 			protected.certificates().fingerprints(),
 		);
 		kio::clock::timeout(Duration::from_secs(5), async {
-			let dial = client_a3.connect(&tls_a3, protected_url.into(), &versions);
+			let dial = client_a3.connect(&tls_a3, protected_url.into(), &versions, Default::default());
 			let accept = async {
 				let (incoming, permit) = protected.accept_with_admission().await.expect("post-release incoming");
 				assert!(matches!(permit, PreHandshakePermit::Source(_)));
@@ -429,7 +431,7 @@ fn sim_dial(
 	let dial = kio::clock::sim::spawn(async move {
 		let start = kio::clock::Instant::now();
 		let versions = moq_net::Versions::default();
-		client.connect(&tls, url.into(), &versions).await?;
+		client.connect(&tls, url.into(), &versions, Default::default()).await?;
 		Ok(kio::clock::Instant::now() - start)
 	});
 	async move { dial.await.expect("dial task") }
@@ -581,9 +583,12 @@ async fn http_dial_needs_no_installed_provider() {
 		Client::new(&config, &crate::quic::Config::default(), tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
 	let versions = moq_net::Versions::default();
-	let result = kio::clock::timeout(Duration::from_secs(5), client.connect(&tls, url.into(), &versions))
-		.await
-		.expect("dial timed out");
+	let result = kio::clock::timeout(
+		Duration::from_secs(5),
+		client.connect(&tls, url.into(), &versions, Default::default()),
+	)
+	.await
+	.expect("dial timed out");
 	assert!(
 		matches!(result, Err(Error::FingerprintStatus(404))),
 		"the fetch should reach the server"
@@ -645,7 +650,7 @@ async fn one_port_serves_quic_and_webrtc() {
 	let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("moqt://localhost:{port}/test").parse().unwrap();
 	let versions = moq_net::Versions::default();
-	let dial = client.connect(&tls, url.into(), &versions);
+	let dial = client.connect(&tls, url.into(), &versions, Default::default());
 	let accept = async {
 		let incoming = server.accept().await.expect("incoming connection");
 		super::accept(incoming, versions.alpns(), server.tls.clone()).await
@@ -724,7 +729,7 @@ async fn pinned_connection(bind: &str, host_name: Option<&str>) {
 	let client = Client::new(&config, &quic, tls.crypto_provider().clone()).expect("client init");
 	let url: Url = format!("moqt://{addr}/.cluster/test").parse().unwrap();
 	let versions = moq_net::Versions::default();
-	let dial = client.connect(&tls, url.into(), &versions);
+	let dial = client.connect(&tls, url.into(), &versions, Default::default());
 	let accept = async {
 		let (incoming, _permit) = server.accept_with_admission().await.expect("incoming connection");
 		super::accept(incoming, versions.alpns(), server.tls.clone()).await
@@ -860,7 +865,7 @@ async fn live(quic: crate::quic::Config) -> Live {
 	// instead of stalling CI.
 	kio::clock::timeout(Duration::from_secs(5), async move {
 		let session = client
-			.connect(&tls, url.into(), &moq_net::Versions::default())
+			.connect(&tls, url.into(), &moq_net::Versions::default(), Default::default())
 			.await
 			.expect("connect failed")
 			.session;

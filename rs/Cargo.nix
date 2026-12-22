@@ -16292,6 +16292,10 @@ rec {
             packageId = "core_affinity";
           }
           {
+            name = "foldhash";
+            packageId = "foldhash";
+          }
+          {
             name = "kio";
             packageId = "kio";
             usesDefaultFeatures = false;
@@ -18011,6 +18015,10 @@ rec {
             ];
           }
           {
+            name = "oxideav-aac";
+            packageId = "oxideav-aac";
+          }
+          {
             name = "oxideav-ac3";
             packageId = "oxideav-ac3";
           }
@@ -18984,6 +18992,10 @@ rec {
             name = "tokio";
             packageId = "tokio";
             features = [ "test-util" ];
+          }
+          {
+            name = "tracing-subscriber";
+            packageId = "tracing-subscriber";
           }
           {
             name = "vt100";
@@ -20449,10 +20461,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "crossbeam-epoch";
-            packageId = "crossbeam-epoch";
-          }
-          {
             name = "futures";
             packageId = "futures";
           }
@@ -20949,6 +20957,12 @@ rec {
           {
             name = "pem";
             packageId = "pem";
+          }
+          {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
           }
           {
             name = "rcgen";
@@ -21452,6 +21466,12 @@ rec {
             features = [ "async" ];
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.5";
           }
@@ -21493,7 +21513,10 @@ rec {
           {
             name = "moq-srt";
             packageId = "moq-srt";
-            features = [ "_sim" ];
+            features = [
+              "_sim"
+              "demux"
+            ];
           }
           {
             name = "swole";
@@ -21508,6 +21531,10 @@ rec {
             packageId = "tracing-test";
           }
           {
+            name = "url";
+            packageId = "url";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -21519,10 +21546,12 @@ rec {
             "kuic/sim"
             "kio/sim"
           ];
+          "demux" = [ "dep:moq-tokio" ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
           "_sim"
+          "demux"
         ];
       };
       "moq-stats" = rec {
@@ -21870,6 +21899,10 @@ rec {
             features = [ "_fuzz" ];
           }
           {
+            name = "log";
+            packageId = "log";
+          }
+          {
             name = "moq-shaper";
             packageId = "moq-shaper";
             features = [ "test" ];
@@ -22096,6 +22129,10 @@ rec {
               "full"
               "test-util"
             ];
+          }
+          {
+            name = "tracing-test";
+            packageId = "tracing-test";
           }
           {
             name = "url";
@@ -40283,6 +40320,23 @@ rec {
           "std"
           "variable-fonts"
         ];
+      };
+      "oxideav-aac" = rec {
+        crateName = "oxideav-aac";
+        version = "0.2.0";
+        edition = "2024";
+        sha256 = "0p8pq0bd2s3ksi3365p7h7v9i9mabwph6nnza34d5wrq602xmapi";
+        libName = "oxideav_aac";
+        authors = [
+          "Mark Karpeles"
+        ];
+        dependencies = [
+          {
+            name = "oxideav-core";
+            packageId = "oxideav-core";
+          }
+        ];
+
       };
       "oxideav-ac3" = rec {
         crateName = "oxideav-ac3";
@@ -63107,24 +63161,6 @@ rec {
             packageId = "memchr";
           }
           {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
             name = "mio";
             packageId = "mio";
             features = [
@@ -63178,10 +63214,6 @@ rec {
             name = "nom";
             packageId = "nom 8.0.0";
             rename = "nom-181b0d20215bb231";
-          }
-          {
-            name = "num-bigint";
-            packageId = "num-bigint";
           }
           {
             name = "num-complex";
@@ -63758,46 +63790,6 @@ rec {
             features = [
               "retry"
               "timeout"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
             ];
           }
           {
@@ -64667,24 +64659,6 @@ rec {
             packageId = "memchr";
           }
           {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
-            name = "miniz_oxide";
-            packageId = "miniz_oxide 0.8.9";
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "simd" ];
-          }
-          {
             name = "mio";
             packageId = "mio";
             features = [
@@ -64738,10 +64712,6 @@ rec {
             name = "nom";
             packageId = "nom 8.0.0";
             rename = "nom-181b0d20215bb231";
-          }
-          {
-            name = "num-bigint";
-            packageId = "num-bigint";
           }
           {
             name = "num-complex";
@@ -65316,46 +65286,6 @@ rec {
             features = [
               "retry"
               "timeout"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
-            ];
-          }
-          {
-            name = "tower-http";
-            packageId = "tower-http 0.6.11";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [
-              "decompression-gzip"
-              "follow-redirect"
             ];
           }
           {

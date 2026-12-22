@@ -52,7 +52,7 @@ describe("caughtUp", () => {
 		expect(caughtUp({ playhead: ms(10_500), active: ms(10_000) })).toBe(true);
 	});
 
-	it("never lets a switch replay more than the slack", () => {
+	it("does not promote a rendition trailing by more than the slack", () => {
 		// Selecting a coarser rendition grows the sync buffer, which drops the live edge below the
 		// outgoing playhead. Promoting at the live edge would replay everything in between, so the
 		// bar stays the outgoing playhead however far live falls behind it.

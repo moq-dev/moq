@@ -892,6 +892,7 @@ mod tests {
 	/// needing a network.
 	#[tokio::test]
 	async fn resolves_localhost() {
+		kio::clock::host_time(); // the real resolver
 		let url = url::Url::parse("https://localhost").unwrap();
 		let candidates = Candidates::resolve(url.host().unwrap(), 443, DEFAULT_RESOLUTION_DELAY);
 		let addrs = drain(candidates).await;
