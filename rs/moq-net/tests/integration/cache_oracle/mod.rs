@@ -126,6 +126,7 @@ fn a_fixed_bug_stays_fixed() {
 		"parked_stream_failed",
 		"partly_received_drop",
 		"passed_run_owed_to_waiting_range",
+		"raised_start_asked_once",
 		"raised_start_over_skips",
 		"raised_start_past_end",
 		"reached_group_evicted",

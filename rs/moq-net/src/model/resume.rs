@@ -741,6 +741,7 @@ impl Consumer {
 				skipped: RangeSet::new(),
 				resumed: None,
 				refused: None,
+				asked_early: None,
 				window,
 				groups: (0, None),
 				capped: kio::WaiterList::new(),

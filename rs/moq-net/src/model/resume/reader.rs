@@ -71,6 +71,9 @@ pub(super) struct Reader {
 	/// asked for again until the route or the reader's preferences change: a backfill it
 	/// refuses would only fail again, and asking each poll would spin.
 	pub(super) refused: Option<(u64, std::ops::Range<u64>)>,
+	/// The raised start asked of route `generation` through the resume point while other ranges
+	/// waited to be placed, which each poll until then would ask again.
+	pub(super) asked_early: Option<(Option<u64>, std::ops::Range<u64>)>,
 	/// The reader's ranges resolved; see [`Reader::window`].
 	pub(super) window: Window,
 	/// The local floor and exclusive cap; see [`track::Subscriber::with_range`].
@@ -504,6 +507,7 @@ impl Reader {
 			};
 			// New preferences may ask what a backfill failed to get.
 			self.refused = None;
+			self.asked_early = None;
 			for copy in &mut self.copies {
 				copy.update(&self.mirrored, &change);
 			}
@@ -2619,8 +2623,13 @@ impl Reader {
 		if placed.is_none() && (raised.is_empty() || raised.len() != self.window.unsettled().len()) {
 			// The gaps wait for the other ranges to place, but an owed raised start is asked
 			// now: its backfill places it whatever they wait on, and a later ask finds it.
+			// Asked once: a cache may answer it at once, on every poll until the others place.
 			if let (Some(resumed), Some(start)) = (resumed, owed.values().min()) {
-				self.backfill(*start..resumed, true, delivered);
+				let asked = (self.generation, *start..resumed);
+				if self.asked_early.as_ref() != Some(&asked) {
+					self.backfill(asked.1.clone(), true, delivered);
+					self.asked_early = Some(asked);
+				}
 			}
 			return;
 		}
