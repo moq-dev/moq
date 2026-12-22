@@ -96,16 +96,20 @@ struct Attempt {
 	estimate: u64,
 	/// The packet number whose acknowledgment ends the round in progress
 	round: u64,
-	/// Rounds acknowledged in full since the attempt began or last raised the estimate
+	/// When that round began, and the bytes the path had delivered by then
+	began: (Instant, u64),
+	/// Rounds acknowledged in full since the attempt began or last raised the estimate, that
+	/// delivered no faster than it
 	flat: u32,
 }
 
 impl Attempt {
-	/// An attempt from `estimate`, whose first round ends once packet `next` is acknowledged
-	fn new(estimate: u64, next: u64) -> Self {
+	/// An attempt from `estimate`, whose first round begins at `now`
+	fn new(estimate: u64, rounds: Rounds, now: Instant) -> Self {
 		Self {
 			estimate,
-			round: next,
+			round: rounds.next,
+			began: (now, rounds.delivered),
 			flat: 0,
 		}
 	}
@@ -118,6 +122,8 @@ struct Rounds {
 	acked: Option<u64>,
 	/// The packet number sent next
 	next: u64,
+	/// The bytes the path has delivered
+	delivered: u64,
 }
 
 /// Whether a probe packet may be sent now
@@ -201,10 +207,16 @@ impl BandwidthProbe {
 			}
 			Phase::Probing(attempt) => {
 				if estimate > attempt.estimate {
-					*attempt = Attempt::new(estimate, rounds.next);
+					*attempt = Attempt::new(estimate, rounds, now);
 				} else if rounds.acked.is_some_and(|acked| acked >= attempt.round) {
+					// BBR3 raises its estimate only once a run of delivery outweighs a burst
+					// allowance, so a round that outran the estimate is still making its case
+					let (since, delivered) = attempt.began;
+					let round = u128::from(rounds.delivered - delivered) * 1_000_000_000;
+					let explained = u128::from(attempt.estimate + attempt.estimate * std::env::var("JUDGE").map_or(125, |v| v.parse().unwrap()) / 1000) * (now - since).as_nanos();
 					attempt.round = rounds.next;
-					attempt.flat += 1;
+					attempt.began = (now, rounds.delivered);
+					attempt.flat = if round > explained { if std::env::var_os("RESET").is_some() { 0 } else { attempt.flat } } else { attempt.flat + 1 };
 				}
 				if probing && attempt.flat < 2 {
 					return true;
@@ -306,6 +318,7 @@ impl<R: Route> Conn<R> {
 		let rounds = Rounds {
 			acked: space.largest_acked_packet,
 			next: space.next_packet_number,
+			delivered: self.paths[path].data.delivery.delivered(),
 		};
 		if !self
 			.bandwidth_probe
@@ -316,7 +329,7 @@ impl<R: Route> Conn<R> {
 		let Some(inflight) = metrics.probe_inflight else {
 			return Ready::Idle;
 		};
-		if !self.find_bandwidth_probe_source(path) {
+		if !self.find_bandwidth_probe_source(path) && !(matches!(self.bandwidth_probe.phase, Phase::Probing(_)) && std::env::var_os("NOPAD").is_none()) {
 			return Ready::Idle;
 		}
 		// The packet that reaches the bound may cross it. Holding each one under it would leave a
@@ -337,13 +350,13 @@ impl<R: Route> Conn<R> {
 		// target would cap the reading; the cluster's size bounds the duplicates instead
 		let mtu = data.current_mtu();
 		if !paces_probe(&*data.congestion)
-			&& let Some(at) = self.bandwidth_probe.pacing.delay(target, untracked + segment, mtu, now)
+			&& let Some(at) = self.bandwidth_probe.pacing.delay(pace(target), untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));
 		}
 		let estimate = metrics.bandwidth_estimate.unwrap_or(0);
 		if matches!(self.bandwidth_probe.phase, Phase::Idle) {
-			self.bandwidth_probe.phase = Phase::Probing(Attempt::new(estimate, rounds.next));
+			self.bandwidth_probe.phase = Phase::Probing(Attempt::new(estimate, rounds, now));
 		}
 		Ready::Send
 	}
@@ -389,7 +402,7 @@ impl<R: Route> Conn<R> {
 	pub(crate) fn bandwidth_probe_credit(&mut self, now: Instant) -> u64 {
 		let mtu = self.paths[R::data_path(self)].data.current_mtu();
 		let probe = &mut self.bandwidth_probe;
-		probe.pacing.delay(probe.target, 0, mtu, now);
+		probe.pacing.delay(pace(probe.target), 0, mtu, now);
 		probe.pacing.tokens()
 	}
 
@@ -401,6 +414,15 @@ impl<R: Route> Conn<R> {
 			.filter(|(_, packet)| packet.bandwidth_probe)
 			.flat_map(|(_, packet)| packet.stream_frames.iter().map(|frame| (packet.time_sent, frame.id)))
 	}
+}
+
+/// The rate a probe to `target` sends at, in bytes per second: past it by BBR3's probing gain
+///
+/// Sent at the target alone, delivery could never outrun an estimate just short of it, which is
+/// how a controller tells a rate the path sustains from a burst it lets through.
+fn pace(target: u64) -> u64 {
+	let k: u64 = std::env::var("PACE").map_or(25, |v| v.parse().unwrap());
+	target.saturating_add(target * k / 100)
 }
 
 /// A token bucket refilled at the probe's target
@@ -503,6 +525,7 @@ mod tests {
 		Rounds {
 			acked: (n > 0).then(|| n * ROUND),
 			next: (n + 1) * ROUND,
+			delivered: 0,
 		}
 	}
 
@@ -512,7 +535,7 @@ mod tests {
 			probe.judge(true, Some(estimate), round(n), now),
 			"sitting out at {now:?}"
 		);
-		probe.phase = Phase::Probing(Attempt::new(estimate, round(n).next));
+		probe.phase = Phase::Probing(Attempt::new(estimate, round(n), now));
 	}
 
 	/// Miss two round trips after `now`, with an attempt whose duplicates raised nothing

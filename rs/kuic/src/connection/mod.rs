@@ -5734,10 +5734,11 @@ impl<R: Route> Conn<R> {
 					buf,
 					max_size,
 				);
-				debug_assert!(
-					!sent.stream_frames.is_empty(),
-					"a probe found no in-flight data to resend"
-				);
+				if sent.stream_frames.is_empty() {
+					buf.write(frame::FrameType::PING);
+					buf.resize(max_size, 0);
+					sent.non_retransmits = true;
+				}
 				sent.bandwidth_probe = true;
 			}
 			self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
