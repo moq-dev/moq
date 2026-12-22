@@ -54,8 +54,10 @@ pub fn same(report: &Report) {
 				let more = match cold.groups.get(&start) {
 					None => true,
 					Some((from, frames, end)) => {
+						let longer = group.frames.len() > frames.len() || matches!(group.end, Some(Closed::Clean(_)));
 						matches!(end, Some(Closed::Failed(_)))
-							&& *from == group.from && group.frames.starts_with(frames)
+							&& longer && *from == group.from
+							&& group.frames.starts_with(frames)
 					}
 				};
 				if !more {
@@ -292,13 +294,6 @@ fn complete(case: &Case, report: &Report, name: &str, read: &Asked, answer: &Ans
 /// What a relay was told, and what it told its readers.
 fn verdicts(report: &Report) {
 	let truth = &report.truth;
-	let widest = report
-		.exchanges
-		.iter()
-		.flat_map(|exchange| &exchange.live)
-		.flatten()
-		.max()
-		.copied();
 	for exchange in &report.exchanges {
 		let link = &exchange.link;
 		let mut named: Vec<std::ops::Range<u64>> = Vec::new();
@@ -334,12 +329,14 @@ fn verdicts(report: &Report) {
 						exchange.live.iter().any(|asked| asked.is_some()),
 						"{link}: gave up {span:?} as old to a reader with no max age"
 					);
-					// A relay forwards what its upstream judged for a wider reader, which holds
-					// for a narrower one, but no verdict is wider than every join there was.
-					assert!(
-						widest.is_some_and(|widest| *max_age <= widest),
-						"{link}: gave up {span:?} past {max_age:?}, but the widest join asked for {widest:?}"
-					);
+					// A relay forwards what its upstream judged for a wider reader, but only of
+					// groups that old.
+					for (&start, _) in truth.groups.range(span.clone()) {
+						assert!(
+							report.superseded(start).is_some_and(|age| age >= *max_age),
+							"{link}: gave up {start} past {max_age:?}, which it never was"
+						);
+					}
 					if let Some((&start, _)) = truth.groups.last_key_value() {
 						let newest = span.contains(&start) && truth.groups[&start].end.is_some();
 						assert!(!newest, "{link}: gave up the newest group {start} as old");

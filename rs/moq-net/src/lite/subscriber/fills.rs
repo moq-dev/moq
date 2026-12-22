@@ -1110,6 +1110,10 @@ impl Recovery {
 								_ => finish.group,
 							};
 							given_up(end.max(groups.start)..groups.end, Refusal::Lost, None);
+							// An empty track's end is the answer to every range, so no START follows.
+							if end == 0 {
+								self.start.get_or_insert(None);
+							}
 							active.end = Some(finish);
 						}
 						Recv::Message(lite::SubscribeResponse::Ok(_)) => {}

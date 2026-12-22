@@ -6458,18 +6458,19 @@ impl TrackRun {
 	/// The message naming `groups` given up as `hole` (see [`lite::SubscribeResponse::given_up`]).
 	/// An `OLD` drop with no verdict of its own names the narrowest `Max Age` its live ranges
 	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
-	/// wider settles on it.
+	/// wider settles on it. One that asked none has no staleness of its own, whatever a relay's
+	/// upstream judged for another reader, so there it is a plain drop.
 	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
-		let unjudged = if matches!(hole, Hole::Old { max_age: None, .. }) {
-			let held = match &self.answer {
-				Answer::Ranges(ranges) => ranges.held_narrowest,
-				_ => Duration::MAX,
-			};
-			crate::track::max_of(self.track.subscription().narrowest().min(held))
-		} else {
-			None
+		let held = match &self.answer {
+			Answer::Ranges(ranges) => ranges.held_narrowest,
+			_ => Duration::MAX,
 		};
-		lite::SubscribeResponse::given_up(groups, hole, unjudged, self.ctx.version)
+		let asked = crate::track::max_of(self.track.subscription().narrowest().min(held));
+		let hole = match hole {
+			Hole::Old { .. } if self.ctx.version.has_skip() && asked.is_none() => &Hole::Drop,
+			hole => hole,
+		};
+		lite::SubscribeResponse::given_up(groups, hole, asked, self.ctx.version)
 	}
 
 	/// Send `groups` given up as `hole`, or hold it until a lite-07 subscription's first

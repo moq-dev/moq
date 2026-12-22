@@ -611,7 +611,7 @@ impl TrackState {
 			self.data
 				.eviction
 				.departed
-				.insert(key, Departed { arrived: slot.arrived });
+				.insert(key, Departed { arrived: slot.succeeded });
 			self.forget_departed_above(key);
 		}
 	}
@@ -2078,7 +2078,7 @@ impl TrackState {
 		let arrival = self.arrival(key, servable);
 		match self.departed_above(key, servable, arrival.map(|slot| slot.group.start)) {
 			Some((gone, record)) => Some((gone, record.arrived)),
-			None => arrival.map(|slot| (slot.group.start, slot.arrived)),
+			None => arrival.map(|slot| (slot.group.start, slot.succeeded)),
 		}
 	}
 
@@ -2130,7 +2130,7 @@ impl TrackState {
 		superseded: Option<&Superseded>,
 	) -> Option<crate::clock::Instant> {
 		let Some(superseded) = superseded else {
-			return arrival.map(|slot| slot.arrived);
+			return arrival.map(|slot| slot.succeeded);
 		};
 		let mut last = superseded.0.lock().unwrap_or_else(PoisonError::into_inner);
 		if let Some(recorded) = &*last
@@ -2142,10 +2142,10 @@ impl TrackState {
 		}
 		*last = arrival.map(|slot| Successor {
 			key: slot.group.start,
-			arrived: slot.arrived,
+			arrived: slot.succeeded,
 			fate: slot.group.fate(),
 		});
-		arrival.map(|slot| slot.arrived)
+		arrival.map(|slot| slot.succeeded)
 	}
 
 	/// Whether the group at `key` has drifted further behind `edge` than `budget`
@@ -3470,6 +3470,9 @@ impl TrackState {
 		}
 		self.data.cached += 1;
 		let cached = self.data.cached;
+		let held = self.data.lookup.get(&key).filter(|slot| slot.succeeds());
+		let departed = self.data.eviction.departed.get(&key).map(|gone| gone.arrived);
+		let succeeded = held.map(|slot| slot.succeeded).or(departed).unwrap_or(now);
 		let replaced = self.data.lookup.insert(
 			key,
 			Slot {
@@ -3479,6 +3482,7 @@ impl TrackState {
 				visible,
 				filled,
 				arrived: now,
+				succeeded,
 				#[cfg(feature = "_archive")]
 				expires: None,
 				head: None,
