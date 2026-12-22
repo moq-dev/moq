@@ -1,11 +1,11 @@
-//! Hardware H.264 backend via the V4L2 stateful M2M encoder (Linux).
+//! Hardware H.264 and H.265 backend via the V4L2 stateful M2M encoder (Linux).
 //!
 //! The encoder most ARM SoCs ship: a Raspberry Pi's VideoCore (`bcm2835-codec`),
 //! and the equivalent block on Rockchip, Amlogic, Allwinner, and Samsung parts.
 //! Without it a Pi either republishes what `rpicam-vid` already encoded or
 //! spends its CPU on openh264.
 //!
-//! Behind the opt-in `v4l2` feature. It costs nothing at build or run time (the
+//! Behind the `v4l2` feature. It costs nothing at build or run time (the
 //! interface is ioctls on a device node and `kodecs-v4l` checks its bindings in),
 //! and a host with no M2M node fails at open so automatic selection falls
 //! through to the next encoder.

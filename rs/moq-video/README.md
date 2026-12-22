@@ -171,7 +171,11 @@ only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
 enable it wherever that fallback is expected. `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
 (`kodecs-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
-no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
+no build-time toolkit, since `kodecs-v4l` checks its bindings in. It also drives
+an NVIDIA Jetson's codecs, by loading the `libnvv4l2` that ships with the board
+at runtime. Automatic selection first codes one picture on a Jetson's engine,
+once per process, and moves on if none comes back, as in a container that was
+not given the engine; naming `v4l2` skips that test. `vpx` is opt-in because
 libvpx comes from the build host through pkg-config (set `VPX_STATIC=1` to link
 the archive, as the Nix dev shell does). `render` is also opt-in so codec-only
 consumers do not compile wgpu.

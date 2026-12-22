@@ -81,7 +81,9 @@ vpx = ["dep:libvpx-native-sys"]
 vaapi = ["dep:kodecs-vaapi"]
 # The V4L2 stateful memory-to-memory hardware codecs on Linux: the H.264 encoder
 # and decoder most ARM SoCs expose (a Raspberry Pi's VideoCore, and the
-# equivalent block on Rockchip / Amlogic / Allwinner / Exynos). One feature
+# equivalent block on Rockchip / Amlogic / Allwinner / Exynos), and an NVIDIA
+# Jetson's through the `libnvv4l2` its board support ships, dlopen'd at runtime
+# so nothing links it. One feature
 # because they are one dependency and one code path: both drive the same device
 # node through `src/v4l2.rs`, so splitting them would save no build. Both have
 # run on a Raspberry Pi 4 (bcm2835-codec, Raspberry Pi OS Bookworm): the encoder

@@ -23,8 +23,8 @@ Selection is automatic and hardware first. GPU libraries are loaded at
 runtime, so one binary starts anywhere and warns when it falls back to
 software. openh264 is the H.264 fallback, behind the opt-in `openh264`
 feature (vendored C++); the published bindings and binaries enable it. H.265 is
-hardware-only, AV1 decodes through NVDEC and MediaCodec, and VP8 and VP9
-decode in software through the opt-in `vpx` feature.
+hardware-only, AV1 decodes through NVDEC, MediaCodec, and a Jetson's V4L2
+engine, and VP8 and VP9 decode in software through the opt-in `vpx` feature.
 
 `encode::publish_capture` advertises the track up front and returns a
 `Publication` that reports its status, plus the `Driver` that captures. Running
@@ -35,9 +35,9 @@ way the driver first opens the camera once to learn its mode, which can raise a
 permission prompt before anyone subscribes. A viewer who joins
 once the current group's deltas outweigh twice its keyframe gets a fresh
 keyframe, so `encode::Config::join` is only the longest a group runs. Through a moq-lite
-relay, only the join that opens the relay's upstream subscription counts. A
-build with the `v4l2` feature keeps every `Auto` or `Hardware` selection to its
-GOP, whichever encoder it lands on, since a V4L2 driver may refuse the request.
+relay, only the join that opens the relay's upstream subscription counts. Where
+a V4L2 node encodes the codec, an `Auto` or `Hardware` selection keeps to its
+GOP, whichever encoder it lands on, since that driver may refuse the request.
 Backends that can
 change bitrate live follow the connection's send estimate while someone
 watches, and return to the configured bitrate while nobody does.
@@ -57,7 +57,8 @@ allows it, frames stay on the GPU between capture, decode, encode, and render.
 
 Opt-in features: `capture`, `pipewire` (Linux portal capture and PipeWire
 cameras; links libpipewire), and `vpx` (links libvpx). `vaapi` (Intel and AMD on
-Linux), `v4l2` (ARM SoC codecs such as a Raspberry Pi's), `nvidia`, and
+Linux), `v4l2` (ARM SoC codecs such as a Raspberry Pi's or an NVIDIA Jetson's),
+`nvidia` (desktop and server GPUs, not a Jetson), and
 `mediacodec` (Android) are enabled by default. On Linux, enable both `render`
 and `vulkan-video` so
 `render::export::Exporter` can use Vulkan Video to scale and encode H.264 or

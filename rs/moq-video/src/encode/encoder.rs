@@ -254,6 +254,8 @@ impl Applied {
 ///   a ceiling of 0, which libva reads as no ceiling.
 /// - V4L2: `V4L2_CID_MPEG_VIDEO_H264_MIN_QP` and `MAX_QP`, or the `HEVC` pair
 ///   for H.265, read back from the driver, which may clamp them to its range.
+///   A Jetson takes them through its own `QP_RANGE` control, which cannot be
+///   read back.
 /// - MediaCodec: `video-qp-min` and `video-qp-max`, which Android 12 (API 31)
 ///   added and a codec may ignore. The codec's floor cannot be read before it
 ///   starts, so a ceiling alone also asks for a floor of 0.
