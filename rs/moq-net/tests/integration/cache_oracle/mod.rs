@@ -15,7 +15,7 @@ mod script;
 mod wire;
 mod world;
 
-use kio::clock::sim::Replay;
+use kio::clock::sim::{Assertions, Replay};
 use proptest::strategy::Strategy;
 use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestError, TestRng, TestRunner};
 use script::{Case, Pace};
@@ -23,6 +23,27 @@ use script::{Case, Pace};
 /// The seed and cases of a run no sweep sizes.
 const SEED: u64 = 7;
 const CASES: u32 = 24;
+
+/// How many racing cases reach every branch of [`RECOVERY`], whatever the seed: the rarest comes
+/// up about once in ten.
+const SWEEP: u32 = 200;
+
+/// The recovery branches a cache takes that must stay reachable.
+const RECOVERY: [&str; 10] = [
+	"a backfill asks a new route for what lies under its resume point",
+	"a fetch asks upstream",
+	FROM_CACHE,
+	"a group is evicted under pressure",
+	"a group outlives its max age with no feed",
+	"a group read moves to another route partway",
+	"a route is replaced while it serves",
+	"a subscription is told SUBSCRIBE_DROP",
+	"a subscription is told SUBSCRIBE_OLD",
+	"a subscription is told SUBSCRIBE_SKIP",
+];
+
+/// The one no fixed case needs.
+const FROM_CACHE: &str = "a fetch is answered from the cache";
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
 	std::env::var(name).map_or(default, |value| {
@@ -71,7 +92,6 @@ async fn judge(case: Case) {
 
 /// With no max age and room for everything, neither a relay nor what it holds shows.
 #[test]
-#[ignore = "fails until the relay bugs it finds are fixed"]
 fn a_cache_changes_no_answer() {
 	let replay = Replay::new(judge);
 	sweep(&replay, script::quiet(proptest::strategy::Just(None)));
@@ -79,7 +99,6 @@ fn a_cache_changes_no_answer() {
 
 /// A max age lets a warm relay serve a group its publisher moved past, but never beyond it.
 #[test]
-#[ignore = "fails until the relay bugs it finds are fixed"]
 fn a_cache_serves_nothing_past_its_max_age() {
 	let replay = Replay::new(judge);
 	sweep(&replay, script::quiet(script::finite()));
@@ -87,10 +106,13 @@ fn a_cache_serves_nothing_past_its_max_age() {
 
 /// Whatever races, every answer is the publisher's own content, ends, and verdicts.
 #[test]
-#[ignore = "fails until the relay bugs it finds are fixed"]
 fn a_racing_cache_stays_lawful() {
 	let replay = Replay::new(judge);
-	sweep(&replay, script::racing());
+	let mut coverage = Assertions::new(RECOVERY);
+	coverage.observe(|| sweep(&replay, script::racing()));
+	if env("MOQ_CACHE_CASES", CASES) >= SWEEP {
+		coverage.verify();
+	}
 }
 
 macro_rules! cases {
@@ -103,6 +125,7 @@ macro_rules! cases {
 #[test]
 fn a_fixed_bug_stays_fixed() {
 	let replay = Replay::new(judge);
+	let mut coverage = Assertions::new(RECOVERY.into_iter().filter(|site| *site != FROM_CACHE));
 	let cases: &[(&str, &str)] = &cases![
 		"aborted_copy_unfed",
 		"aborted_group_under_a_join",
@@ -156,10 +179,11 @@ fn a_fixed_bug_stays_fixed() {
 	];
 	for (name, case) in cases {
 		let case = serde_json::from_str(case).unwrap_or_else(|err| panic!("{name}: {err}"));
-		let run = std::panic::AssertUnwindSafe(|| replay.run(SEED, &case));
+		let run = std::panic::AssertUnwindSafe(|| coverage.observe(|| replay.run(SEED, &case)));
 		if let Err(panic) = std::panic::catch_unwind(run) {
 			eprintln!("cases/{name}.json failed");
 			std::panic::resume_unwind(panic);
 		}
 	}
+	coverage.verify();
 }

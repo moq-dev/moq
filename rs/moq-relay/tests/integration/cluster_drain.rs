@@ -127,7 +127,10 @@ async fn mesh(net: &Net) -> (Relay, [(cluster::Cluster, moq_net::origin::Route);
 
 #[test]
 fn draining_relay_keeps_its_peers_until_it_restarts() {
-	memory::run(draining_relay_keeps_its_peers_until_it_restarts_inner);
+	memory::run_reaching(
+		&["a drain closes a peer that never left"],
+		draining_relay_keeps_its_peers_until_it_restarts_inner,
+	);
 }
 
 async fn draining_relay_keeps_its_peers_until_it_restarts_inner() {

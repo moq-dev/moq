@@ -20,6 +20,7 @@ questions to a harness. For builds and CI selection, see the
 | WHIP and WHEP | `just test whip-whep` | Chromium and Firefox publish fake camera video through the WebRTC gateways and decode it after a relay hop |
 | [failure drills](drill/README.md) | `just test drill` | relay and transport failures terminate or recover as expected |
 | [routing simulations](route.md) | `just test route-sweep`, `just test route-bench` | prefix resolution and forwarding after failures, discovery traffic with and without viewers, and track sharing in the warm routing prototype |
+| [cache oracle](../rs/moq-net/tests/integration/cache_oracle/mod.rs) | `just test cache-oracle` | nightly random scripts get the same answers from relays that cached as from ones that never did; a failure prints its shrunk script and seed |
 | [mesh replay](mesh-replay/README.md) | `just test mesh-replay` | how long a mesh of real relays takes to feed every reader again and go quiet after link reopens, a crash, and a roll between the newest release and this checkout, and the control traffic each costs; the guide lists what fails a run |
 | [ts](ts/README.md) | `just test ts` | the subscriber's `export ts` output is IRD-compliant |
 | [native-play](native-play/README.md) | `just test native-play` | the shipped headless player follows overlapping publishers and fallback through decoded PCM on a private Linux null audio device |

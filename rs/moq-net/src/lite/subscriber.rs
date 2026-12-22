@@ -7479,6 +7479,7 @@ impl ServeLoop {
 				if groups.is_empty() {
 					return Ok(());
 				}
+				kio::sim_sometimes!("a subscription is told SUBSCRIBE_DROP");
 				let now = serve.subscriber.runtime.now();
 				let version = serve.subscriber.version;
 				if !version.has_track_stream() {
@@ -7520,6 +7521,7 @@ impl ServeLoop {
 				if groups.is_empty() {
 					return Ok(());
 				}
+				kio::sim_sometimes!("a subscription is told SUBSCRIBE_SKIP");
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
@@ -7547,6 +7549,7 @@ impl ServeLoop {
 				if groups.is_empty() {
 					return Ok(());
 				}
+				kio::sim_sometimes!("a subscription is told SUBSCRIBE_OLD");
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}

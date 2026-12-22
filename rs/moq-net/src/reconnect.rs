@@ -1481,6 +1481,7 @@ where
 		if let Some(old) = self.predecessor.take() {
 			self.io.retire(&old.session);
 		}
+		kio::sim_sometimes!("a session told GOAWAY serves until its replacement does");
 		self.predecessor = Some(Predecessor {
 			deadline: now.saturating_add(self.config.goaway.handover(msg.timeout())),
 			session: live.session,

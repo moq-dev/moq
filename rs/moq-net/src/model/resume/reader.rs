@@ -2505,6 +2505,7 @@ impl Reader {
 		// Resolved as the reader first had them: the newest copy's resolution starts at its
 		// resume point, and a bounded copy's own ends at its earlier cap.
 		let resolved = self.window().resolved_by_key();
+		kio::sim_sometimes!("a backfill asks a new route for what lies under its resume point");
 		// A later resume point widens the route's backfill rather than asking again, so flaps
 		// over a gap keep one per route, reading again one that ran out. Waited for as long as a
 		// new one would be.
