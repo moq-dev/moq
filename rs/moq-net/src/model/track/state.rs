@@ -1496,6 +1496,7 @@ impl TrackState {
 	/// Account `run`, which the upstream subscription dropped for itself alone: an ordered
 	/// read need not wait on those keys, and a reader still owed one asks for history.
 	pub(super) fn account_dropped(&mut self, run: ops::Range<u64>) {
+		self.close_log();
 		self.account_given(run.clone(), &RangeSet::new());
 		// Nothing at or past the end exists to ask for.
 		let run = run.start..run.end.min(self.final_key().unwrap_or(u64::MAX));

@@ -84,7 +84,12 @@ impl Subscriber {
 				// Groups land under this lock, so the reader misses none between the two paths.
 				if !matches!(state.outcome, Outcome::Open)
 					|| cursor.index != state.data.next_arrival
-					|| !(state.data.newest_produced).is_some_and(|key| cursor.record.delivered.contains(key))
+					|| !(state.data.newest_produced).is_some_and(|key| {
+						// A verdict past the newest group may be told later, on a deadline the
+						// general path holds.
+						cursor.record.delivered.contains(key)
+							&& state.data.drops.map.overlapping(&(key..u64::MAX)).next().is_none()
+					})
 				{
 					return None;
 				}
