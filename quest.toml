@@ -655,6 +655,12 @@ tags = ["tooling"]
 paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh", "sh/jq.sh"]
 run = "python3 sh/rs/sort.test.py"
 
+[tests.tooling-tsan]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/tsan.test.sh", "sh/rs/tsan.sh", "sh/rs/nightly.sh", "sh/rs/nextest.sh", "sh/local.sh", "flake.nix"]
+run = "sh/rs/tsan.test.sh"
+
 [tests.tooling-standalone-locks]
 tier = "pr"
 tags = ["tooling"]
