@@ -2099,7 +2099,9 @@ impl Reader {
 			}
 			let open = match err {
 				track::Hole::Skip => feeding.gaps(&run).next()?,
-				track::Hole::Drop if !key_order && delivered.covers(run.clone()) => {
+				track::Hole::Drop | track::Hole::Old { max_age: Some(_), .. }
+					if !key_order && delivered.covers(run.clone()) =>
+				{
 					feeding.gaps(&Self::folded(record, &run)).next()?
 				}
 				// A superseded run an arrival-order reader passed without telling, which `passes`
@@ -2381,7 +2383,7 @@ impl Reader {
 			_ if !record.delivered.covers(run.clone()) => false,
 			_ if !record.delivered.judged(run.clone()) && self.places_over(record, run) => false,
 			track::Hole::Old { max_age: None, .. } if !key_order => record.first_untold(run.clone()).is_none(),
-			track::Hole::Drop if !key_order => Self::folded(record, run).is_empty(),
+			_ if !key_order => Self::folded(record, run).is_empty(),
 			_ => true,
 		}
 	}
@@ -2405,8 +2407,7 @@ impl Reader {
 	/// after the read passed it, which only a new upstream subscription can bring. A run the reader's own budget judged
 	/// stale stays untold, so a group landing in it late is still a gap. An arrival-order
 	/// reader's record is a publisher's wire record, which only what its wire was told may
-	/// enter. What an arrival-order reader's own budget fold passed untold goes back to the
-	/// copies, which owe it to a range that asks for it later.
+	/// enter.
 	pub(super) fn pass_drop(
 		&mut self,
 		record: &mut Record,
@@ -2414,11 +2415,7 @@ impl Reader {
 		run: std::ops::Range<u64>,
 		hole: &track::Hole,
 	) {
-		let folded = Self::folded(record, &run);
 		self.remove_drop(run.clone());
-		if !key_order && !folded.is_empty() {
-			self.untell(folded, Some(hole));
-		}
 		if !key_order || !matches!(hole, track::Hole::Old { max_age: None, .. }) {
 			return;
 		}
