@@ -360,6 +360,12 @@ impl Copy {
 		}
 	}
 
+	/// Whether this asks the route of `serving`, the copy serving now, for what lies under that
+	/// copy's resume point.
+	pub(super) fn backfills(&self, serving: &track::Consumer) -> bool {
+		self.replaced && self.fills && self.track.same_channel(serving)
+	}
+
 	/// The subscription, once the copy answered. `Err` once it refused.
 	pub(super) fn poll_ready(
 		&mut self,

@@ -104,6 +104,7 @@ macro_rules! cases {
 fn a_fixed_bug_stays_fixed() {
 	let replay = Replay::new(judge);
 	let cases: &[(&str, &str)] = &cases![
+		"backfill_verdicts_after_handover",
 		"history_below_cache_floor",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
