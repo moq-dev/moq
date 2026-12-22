@@ -48,23 +48,18 @@ export type CueStore = {
 };
 
 /**
- * Neutralize a cue payload before the renderer splices it into `innerHTML`.
+ * Neutralize a plain-text `utf8` cue before the renderer splices it into `innerHTML`.
  *
  * [media-captions](https://github.com/vidstack/captions) decodes a fixed set of HTML entities in
  * cue text *after* tokenizing it, then concatenates the result into an HTML string and assigns that
  * to `innerHTML`. So `&amp;lt;img src=x onerror=…&amp;gt;` never presents a literal `<` for the
  * tokenizer to intercept, gets decoded once it is too late, and becomes a live element whose
- * `onerror` runs script in the page's origin. Its tag allowlist does not help, and
- * `pointer-events: none` does not stop a load handler. Annotation values (`<v Name>`) are also
- * interpolated into attributes without quote escaping.
+ * `onerror` runs script in the page's origin.
  *
  * Escaping one level deeper than usual means that single decode pass lands on the ordinary escape,
  * so the text renders exactly as the publisher wrote it and no markup survives. `&amp;` becomes
  * `&amp;amp;amp;`, decodes to `&amp;amp;`, and displays as `&amp;`. Since no raw `<` is left, no tags
- * are built and the attribute hole closes with it.
- *
- * VTT styling tags are lost, which is the same trade the publish side already makes when it escapes
- * outgoing cues. Rendering an allowlist of WebVTT elements as real DOM nodes is the upgrade path.
+ * are built. `utf8` has no markup, so a literal `<b>` is text; WebVTT cues go through `parseVtt`.
  *
  * @internal
  */
@@ -528,7 +523,7 @@ export class Renderer {
 	// Parse one cue payload into the cue/region store. The frame timestamp is the authoritative cue
 	// start on the media clock; a VTT payload also carries its own absolute timing.
 	async #ingest(format: string, sample: Container.Frame, store: CueStore): Promise<void> {
-		const { VTTCue, parseText } = await import("./captions.ts");
+		const { VTTCue, parseVtt } = await import("./captions.ts");
 		const text = new TextDecoder().decode(sample.payload);
 		const start = sample.timestamp.asSecs();
 
@@ -549,9 +544,9 @@ export class Renderer {
 		if (text.length === 0) return;
 
 		// vtt: a self-contained WEBVTT segment. `strict: false` (the default) tolerates a missing header.
-		let parsed: Awaited<ReturnType<typeof parseText>>;
+		let cues: VTTCue[];
 		try {
-			parsed = await parseText(text, { type: "vtt" });
+			cues = await parseVtt(text);
 		} catch (err) {
 			console.warn("captions: failed to parse VTT cue", err);
 			return;
@@ -560,7 +555,7 @@ export class Renderer {
 		// The spec requires the payload's timing to be absolute on the same clock as the frame
 		// timestamp. A publisher emitting segment-relative times (the usual WebVTT-in-fMP4 habit)
 		// would otherwise place every cue silently wrong, so say so once rather than never.
-		const first = parsed.cues.at(0);
+		const first = cues.at(0);
 		if (!this.#skewWarned && first && Math.abs(first.startTime - start) > SKEW_TOLERANCE.asSecs()) {
 			this.#skewWarned = true;
 			console.warn(
@@ -569,9 +564,7 @@ export class Renderer {
 			);
 		}
 
-		// The payload is untrusted, and the renderer builds HTML out of this text.
-		for (const cue of parsed.cues) cue.text = sanitizeCue(cue.text);
-		insertCues(store, parsed.cues);
+		insertCues(store, cues);
 	}
 
 	/** Stop and release everything this holds. */
