@@ -29,8 +29,8 @@ static NESTING: LazyLock<kio::Mutex<()>> = LazyLock::new(kio::Mutex::default);
 ///
 /// Hand [`allocator`](Self::allocator) to the senders and [`add`](Self::add) each connection
 /// for as long as the returned [`Member`] lives. A reservation, whenever it was made, claims
-/// on every member there is and follows the lowest slice among the ones reading its track,
-/// exactly as [`Allocator::lowest`] does.
+/// on every member there is and follows the lowest slice among the ones reading its track, or
+/// the highest among them all while nobody reads it, exactly as [`Allocator::lowest`] does.
 ///
 /// While no member has an estimate, reservations report `None`, telling a sender to hold its
 /// rate until one does, unless something other than a member reads the track, when they report

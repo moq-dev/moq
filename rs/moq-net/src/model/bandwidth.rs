@@ -526,9 +526,10 @@ impl Allocator {
 	/// claims nothing from its siblings and sets no ceiling, so losing the connection its
 	/// readers watched through hands the sender the next one's slice rather than holding
 	/// the last slice it was granted. While nobody reads the track, the reservation reports
-	/// the lowest slice it would get back, as an idle one on a single connection does. While
-	/// it is read only some other way, such as locally, none of these connections carries it,
-	/// so the reservation reports its ceiling.
+	/// the highest slice it would get back on any of them, so a slow connection never keeps a
+	/// sender from offering a track that a faster one could carry. While it is read only some
+	/// other way, such as locally, none of these connections carries it, so the reservation
+	/// reports its ceiling.
 	///
 	/// A connection's readers are the subscriptions its own sessions serve, so take each
 	/// allocator from its session or connection. A connection whose estimate is gone for
@@ -833,14 +834,14 @@ impl Drop for Claim {
 
 /// What a combined reservation follows, folded over its connections' slices: the lowest
 /// among those reading the track while any does, else the ceiling while anyone else does,
-/// else the lowest among every one with an estimate.
+/// else the highest among every one with an estimate.
 #[derive(Default)]
 struct Fold {
 	/// An independent cap does not count as another network reader.
 	cap: Option<Rate>,
 	/// The lowest slice of a connection reading the track, and whether every such one probes.
 	read: Option<(Rate, bool)>,
-	/// The lowest slice of any connection with an estimate, and whether every one probes.
+	/// The highest slice of any connection with an estimate, and whether that one probes.
 	any: Option<(Rate, bool)>,
 	/// Whether any connection reads the track, estimate or not: one without an estimate
 	/// says to hold the rate, never to follow an idle connection's would-be slice.
@@ -881,18 +882,18 @@ impl Fold {
 		let Some(rate) = reading.rate else {
 			return;
 		};
-		let fold = |current: Option<(Rate, bool)>| match current {
-			Some((lowest, all)) => (lowest.min(rate), all && probed),
-			None => (rate, probed),
-		};
-		self.any = Some(fold(self.any));
+		self.any = self.any.max(Some((rate, probed)));
 		if reads {
-			self.read = Some(fold(self.read));
+			self.read = Some(match self.read {
+				Some((lowest, all)) => (lowest.min(rate), all && probed),
+				None => (rate, probed),
+			});
 		}
 	}
 
-	/// The readers' lowest while any connection reads the track, else every connection's. A
-	/// track read only elsewhere is not idle, and no connection here limits it: an idle one's
+	/// The readers' lowest while any connection reads the track, else the highest of any: the
+	/// next reader may be on the fastest, which the slowest must not keep it from. A track read
+	/// only elsewhere is not idle, and no connection here limits it: an idle one's
 	/// would-be slice must not, nor may it stay at what a reader that left was granted.
 	fn followed(&self) -> Option<(Rate, bool)> {
 		match (self.reader, self.elsewhere) {
