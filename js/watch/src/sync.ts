@@ -44,7 +44,7 @@ export const DELAY_MAX = Container.DELAY_MAX;
 const FOLLOW = 2000;
 
 // Cover a cold join on a Bluetooth output, but don't spend tens of seconds easing a catalog jump.
-const MAX_RISE = Duration.millis(500);
+const MAX_EASE = Duration.millis(500);
 
 /** Join the live edge or play from the oldest retained media. */
 export type Mode = "live" | "dvr";
@@ -92,7 +92,7 @@ export type SyncInput = {
 	 *
 	 * Zero turns the time stretch off: received audio plays unaltered, late audio is skipped, an
 	 * underrun is silence, and drift against the publisher's clock is corrected by a small skip or
-	 * pad. Video follows a rise immediately when established audio cannot stretch onto it.
+	 * pad. Video follows a change in the delay immediately when established audio cannot stretch onto it.
 	 */
 	stretch: Getter<Duration>;
 };
@@ -414,17 +414,25 @@ export class Clock {
 		return this.floor !== undefined && timestamp.asMillis() < this.floor;
 	}
 
-	// Only presentation eases into a higher target. Audio needs the full output lead from
-	// its first read, and subscriptions and buffer sizes must follow the target immediately.
+	// Only presentation eases onto a moved target, so video neither freezes on a rise nor releases its
+	// parked frames at once on a fall. Audio needs the full output lead from its first read, and
+	// subscriptions and buffer sizes must follow the target immediately.
 	#pacing: "manual" | "steady" | { at: number; from: number; sounding: boolean } = "manual";
 	#network = Duration.ZERO;
 	#output = Duration.ZERO;
+	// The reference the delay was last set against.
+	#reference: number | undefined;
 
 	setDelay(delay: Duration, network: Duration, output: Duration, auto: boolean): void {
 		const previous = this.out.delay.peek();
 		const deviceRise = output.saturatingSub(this.#output).asMillis();
 		this.#network = network;
 		this.#output = output;
+		const reference = this.out.reference.peek();
+		// A reference handed to a later track moves the playhead back as the delay it no longer needs
+		// moves it forward, so only the rest of the fall is left to ease.
+		const absorbed = Math.max(0, (reference ?? 0) - (this.#reference ?? reference ?? 0));
+		this.#reference = reference;
 		const pacing = this.#pacing;
 		if (auto && pacing !== "manual" && previous.eq(delay)) return;
 		const at = wall();
@@ -436,21 +444,22 @@ export class Clock {
 				: this.parts.peek().some(({ props }) => props.sounding?.());
 		// The ring renders further ahead when the device gets slower. Only the remaining
 		// rise slows established audio, so video must take the device step immediately.
-		const from = current + (sounding ? deviceRise : 0);
+		const depth = current + (sounding ? deviceRise : 0);
+		const from = Math.max(depth - absorbed, Math.min(depth, delay.asMillis()));
 		const gap = delay.asMillis() - from;
 		const cap = sounding
 			? bound({ delay, maxDelay: delay.add(this.in.lookahead.peek()), stretch: this.in.stretch.peek() }).min(
-					MAX_RISE,
+					MAX_EASE,
 				)
-			: MAX_RISE;
+			: MAX_EASE;
 		this.#pacing =
 			auto &&
 			pacing !== "manual" &&
 			this.phase.peek() === "playing" &&
-			this.out.reference.peek() !== undefined &&
+			reference !== undefined &&
 			current > 0 &&
-			gap > 0 &&
-			gap <= cap.asMillis()
+			gap !== 0 &&
+			Math.abs(gap) <= cap.asMillis()
 				? { at, from, sounding }
 				: auto
 					? "steady"
@@ -461,7 +470,9 @@ export class Clock {
 	#presentation(at: number): number {
 		const target = this.out.delay.peek().asMillis();
 		const pacing = this.#pacing;
-		return typeof pacing === "string" ? target : Math.min(target, pacing.from + (at - pacing.at) * CAP);
+		if (typeof pacing === "string") return target;
+		const eased = (at - pacing.at) * CAP;
+		return pacing.from < target ? Math.min(target, pacing.from + eased) : Math.max(target, pacing.from - eased);
 	}
 
 	now(): Duration | undefined {
@@ -521,12 +532,15 @@ export class Clock {
 			// NOTE: This function runs in parallel for each frame.
 			const at = wall();
 			const remaining = reference + timestamp.asMillis() - at;
-			// The playhead runs at 1 - CAP until the target catches it, then at real time.
-			// Whichever line reaches this frame first gives its deadline, even across the bend.
-			const sleep = Math.min(
-				remaining + this.out.delay.peek().asMillis(),
-				(remaining + this.#presentation(at)) / (1 - CAP),
-			);
+			// The playhead eases at 1 - CAP onto a higher delay or 1 + CAP onto a lower one, then runs at
+			// real time. A rise is due on whichever line reaches this frame first and a fall on whichever
+			// reaches it last, even across the bend.
+			const delay = this.out.delay.peek().asMillis();
+			const presentation = this.#presentation(at);
+			const sleep =
+				presentation > delay
+					? Math.max(remaining + delay, (remaining + presentation) / (1 + CAP))
+					: Math.min(remaining + delay, (remaining + presentation) / (1 - CAP));
 
 			// Skip the timer for small sleeps; the host's timer resolution (~4ms) would overshoot. A
 			// window wait only paces a read ahead, and a sub-millisecond sleep can round to a timer that
@@ -852,7 +866,7 @@ export class Sync {
 	}
 
 	/**
-	 * Audio's target position in milliseconds, including the whole delay during a presentation rise.
+	 * Audio's target position in milliseconds, including the whole delay while presentation eases onto it.
 	 * Negative before the opening is due.
 	 * @internal
 	 */

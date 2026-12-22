@@ -28,9 +28,10 @@
 //!
 //! A connection encrypts with the `Import::encryption` or `Export::encryption` it was
 //! accepted with, which an embedder may pick per connection from its stream id. A caller whose
-//! encryption does not match is refused during the handshake with libsrt's reason, failing with
-//! [`Error::Refused`], and the listener keeps serving everyone else. To learn that outcome before
-//! the session runs, [`Publish::handshake`] or [`Play::handshake`] first, then `serve` the
+//! encryption does not match, or whose AES key is shorter than [`Encryption::key_size`], is
+//! refused during the handshake with libsrt's reason, failing with [`Error::Refused`], and the
+//! listener keeps serving everyone else. To learn that outcome before the session runs,
+//! [`Publish::handshake_encryption`] or [`Play::handshake_encryption`] first, then `serve` the
 //! handle it returns.
 //!
 //! An embedder caps a publisher's bitrate with the [`Import::rate`] it was accepted with, a

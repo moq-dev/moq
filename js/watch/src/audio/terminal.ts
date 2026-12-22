@@ -16,6 +16,19 @@ type Update =
 // timestamps' rounding, and is shorter than any codec frame (Opus's shortest is 2.5 ms).
 const PREROLL_SLACK = 1_000;
 
+/** The span of output a join or a gap discards while the codec warms up, in microseconds. */
+interface Warmup {
+	/** Where the first frame's output lands. */
+	readonly start: number;
+	/** Where output may start. */
+	readonly end: number;
+	/**
+	 * Whether the first frame is now known to be the encoder's first packet, which owes no warmup.
+	 * Asked until some of its output is trimmed: dropping the warmup after that would leave a hole.
+	 */
+	readonly waived?: () => boolean;
+}
+
 /** An encoded frame handed to the decoder, on the timeline the decoder saw it. */
 export interface Encoded {
 	/** Microseconds. */
@@ -51,7 +64,7 @@ export class Terminal {
 	#prime = true;
 	// Whether anything was read since `clear`: only the first read can be the track's start.
 	#read = false;
-	#before?: number;
+	#before?: Warmup;
 	// The newest frames decoded, back to back and covering the warmup, which re-prime the decoder a
 	// gap restarts. Their output is pre-roll for the warmup to trim instead of the audio after the gap.
 	#history: Encoded[] = [];
@@ -97,7 +110,8 @@ export class Terminal {
 	/**
 	 * Apply one ordered consumer read and report whether a codec epoch ended before it. When the
 	 * publisher skipped every group below the first frame's (`track`), that frame is the encoder's
-	 * first packet: the codec's pre-skip is all the priming it owes, so it takes no warmup.
+	 * first packet: the codec's pre-skip is all the priming it owes, so it takes no warmup. That skip
+	 * can arrive after the frame, so `track` is asked again until its output is trimmed.
 	 */
 	update(read: Update, track: { isSkipped(start: bigint, end: bigint): boolean }): boolean {
 		if (read.kind === "gap") {
@@ -128,10 +142,16 @@ export class Terminal {
 		this.#epoch ??= timestamp;
 		if (this.#prime) {
 			const primed = this.#reprime(timestamp);
-			const warmup = first && track.isSkipped(0n, read.group) ? 0 : Math.max(0, this.#warmup - primed);
+			const { group } = read;
 			// On the timeline `span` maps output onto, where this frame's output lands: a pre-skip early,
 			// since an Opus packet decodes to the encoder's lookahead before its timestamp.
-			this.#before = timestamp - this.delay + warmup;
+			const start = timestamp - this.delay;
+			this.#before = {
+				start,
+				end: start + Math.max(0, this.#warmup - primed),
+				waived: first ? () => track.isSkipped(0n, group) : undefined,
+			};
+			this.#waive();
 			this.#prime = false;
 		}
 		return reset;
@@ -218,6 +238,7 @@ export class Terminal {
 
 	/** Whether a submitted packet can leave audio after the trims applied by span(). */
 	playable(timestamp: Duration, duration: Duration | undefined): boolean {
+		this.#waive();
 		const start = timestamp.asMicros() - this.delay;
 		const first = Math.max(start, this.#epoch ?? start, this.#first ?? start);
 		if (this.#end !== undefined && first >= this.#end) return false;
@@ -227,6 +248,7 @@ export class Terminal {
 
 	/** Remove codec pre-skip and terminal padding from one decoded sample. */
 	span(sample: SampleSpan): DecodedSpan {
+		this.#waive();
 		const epoch = this.#epoch ?? sample.timestamp;
 		this.#epoch = epoch;
 
@@ -241,6 +263,7 @@ export class Terminal {
 		const first = this.#first;
 		if (first !== undefined && timestamp < first) {
 			const trim = Math.min(frames, Math.ceil(((first - timestamp) * sample.sampleRate) / 1_000_000));
+			if (trim > 0 && this.#before) this.#before = { ...this.#before, waived: undefined };
 			frameOffset += trim;
 			frames -= trim;
 			timestamp = timestamp + Math.round((trim * 1_000_000) / sample.sampleRate);
@@ -258,10 +281,16 @@ export class Terminal {
 		return { timestamp, frameOffset, frames };
 	}
 
+	// Drop a warmup the first frame turns out not to owe.
+	#waive(): void {
+		if (this.#before?.waived?.()) this.#before = { start: this.#before.start, end: this.#before.start };
+	}
+
 	// Where output starts: past both the warmup and the cutoff.
 	get #first(): number | undefined {
-		if (this.#cutoff === undefined) return this.#before;
-		return Math.max(this.#before ?? this.#cutoff, this.#cutoff);
+		const before = this.#before?.end;
+		if (this.#cutoff === undefined) return before;
+		return Math.max(before ?? this.#cutoff, this.#cutoff);
 	}
 
 	#resetEpoch(): void {
