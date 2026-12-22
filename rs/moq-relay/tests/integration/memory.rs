@@ -191,6 +191,21 @@ pub fn run<F: std::future::Future<Output = ()> + 'static>(test: fn() -> F) {
 		.expect("test thread panicked");
 }
 
+/// [`run`], failing unless `test` takes every recovery branch in `sites`.
+#[cfg(feature = "test-support")]
+pub fn run_reaching<F: std::future::Future<Output = ()> + 'static>(sites: &'static [&'static str], test: fn() -> F) {
+	std::thread::Builder::new()
+		.stack_size(32 * 1024 * 1024)
+		.spawn(move || {
+			let mut coverage = kio::clock::sim::Assertions::new(sites.iter().copied());
+			coverage.observe(|| kio::clock::sim::run(test()));
+			coverage.verify();
+		})
+		.expect("spawn test thread")
+		.join()
+		.expect("test thread panicked");
+}
+
 /// Run `test` on a fixed simulator seed for a reproducible regression.
 #[cfg(feature = "test-support")]
 pub fn run_seeded<F: std::future::Future<Output = ()> + 'static>(seed: u64, test: fn() -> F) {

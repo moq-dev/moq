@@ -47,7 +47,11 @@ const DEADLINE: Duration = Duration::from_secs(600);
 
 #[test]
 fn random_workloads() {
-	check(case(link(true), limits()), |_| Ok(()));
+	reaching(["a loss proves spurious", "a probe timeout fires"], || {
+		sweep(case(link(true), limits()), |case| {
+			kio::clock::sim::run(async move { run(&case) }).map(|_| ())
+		})
+	});
 }
 
 /// Only a path that never loses or reorders keeps arrivals in the order the sender chose
@@ -89,8 +93,10 @@ fn handshake_under_loss() {
 		},
 	);
 	let cases = (any::<u64>(), 0u64..=50_000, link.clone(), link);
-	sweep(cases, |(seed, latency, to_server, to_client)| {
-		handshake(seed, Duration::from_micros(latency), to_server, to_client)
+	reaching(["lost handshake CRYPTO is recovered before a probe timeout"], || {
+		sweep(cases, |(seed, latency, to_server, to_client)| {
+			kio::clock::sim::run(async move { handshake(seed, Duration::from_micros(latency), to_server, to_client) })
+		})
 	});
 }
 
@@ -207,6 +213,14 @@ fn probability(max: f64) -> impl Strategy<Value = f64> + Clone {
 /// Runs the cases `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick, then `property` on each outcome
 fn check(cases: impl Strategy<Value = Case>, property: impl Fn(&Outcome) -> TestCaseResult) {
 	sweep(cases, |case| property(&run(&case)?));
+}
+
+/// Runs `sweep`, failing unless its runs, each on kio's simulator so the branches it takes count,
+/// take every recovery branch in `sites`
+fn reaching<const N: usize>(sites: [&str; N], sweep: impl FnOnce()) {
+	let mut coverage = kio::clock::sim::Assertions::new(sites);
+	coverage.observe(sweep);
+	coverage.verify();
 }
 
 /// Runs `test` on the cases `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick

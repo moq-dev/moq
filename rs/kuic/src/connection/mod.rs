@@ -6917,7 +6917,6 @@ fn detect_lost_packets(cx: LossContext<'_>) -> bool {
 			stats.congestion_events += 1;
 			let mut event = congestion::Loss::new(now, &lost, data.in_flight.bytes);
 			event.persistent = in_persistent_congestion;
-			kio::sim_sometimes!(in_persistent_congestion, "congestion persists");
 			data.delivery.on_loss(&event);
 			data.congestion.on_loss(event, &data.delivery);
 		}

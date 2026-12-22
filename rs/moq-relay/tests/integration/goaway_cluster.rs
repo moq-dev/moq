@@ -92,7 +92,10 @@ fn cluster_migrates_on_upstream_goaway() {
 
 #[test]
 fn cluster_diamond_goaway_seamless_failover() {
-	memory::run(cluster_diamond_goaway_seamless_failover_inner);
+	memory::run_reaching(
+		&["a session told GOAWAY serves until its replacement does"],
+		cluster_diamond_goaway_seamless_failover_inner,
+	);
 }
 
 #[test]
