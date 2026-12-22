@@ -275,7 +275,7 @@ struct Sent {
 
 /// Answers the prefixes a lite-07 peer asks for.
 pub(in crate::lite) struct Answer {
-	origin: origin::Consumer,
+	origin: Arc<origin::Consumer>,
 	auth: crate::auth::Link,
 	permit: crate::auth::View,
 	allowed: crate::auth::Members,
@@ -302,8 +302,9 @@ pub(in crate::lite) struct Answer {
 	/// What the prefixes in effect take as the Adds of one ANNOUNCE_REQUEST.
 	size: lite::RequestSize,
 	next_prefix: u64,
-	/// The edit the node has yet to put in effect.
-	request: Option<Request>,
+	/// The edit the node has yet to put in effect. Boxed, like `parts` and `regrant`, so an
+	/// answer with none in flight keeps no room for one.
+	request: Option<Box<Request>>,
 	/// What the session's key asks the node for: each prefix's reads.
 	reads: BTreeSet<Path>,
 	/// Absolute regions both directions allow. The root represents an unrestricted read.
@@ -317,7 +318,7 @@ pub(in crate::lite) struct Answer {
 	/// again is kept. Every prefix's SYNCED waits for that too.
 	regranting: Option<usize>,
 	/// The ANNOUNCE_REQUESTs of an edit that continues.
-	parts: Option<Parts>,
+	parts: Option<Box<Parts>>,
 	encoder: lite::AnnounceEncoder,
 	/// The routes a routing peer holds.
 	routes: HashMap<NodeName, Sent>,
@@ -338,7 +339,7 @@ pub(in crate::lite) struct Answer {
 	/// net change since the last one issued: several in a row read once, so the node holds no
 	/// snapshot for each, however fast the grant changes or slow the peer reads. One that
 	/// cancels out still waits, so what it made stale is brought in line at its marker.
-	regrant: Option<crate::auth::Delta>,
+	regrant: Option<Box<crate::auth::Delta>>,
 	/// How many grant changes the session's key was asked to put in effect.
 	#[cfg(test)]
 	regrants: usize,
@@ -354,7 +355,7 @@ impl Answer {
 	/// Answer the peer from `origin` through the session's key `main` on its node. With
 	/// `routing`, the peer forwards and is trusted with the whole tree.
 	pub(in crate::lite) fn new(
-		origin: origin::Consumer,
+		origin: Arc<origin::Consumer>,
 		auth: crate::auth::Link,
 		main: Arc<node::Stream>,
 		routing: bool,
@@ -436,10 +437,12 @@ impl Answer {
 		if self.request.is_some() {
 			return Err(Error::ProtocolViolation);
 		}
-		let mut parts = self.parts.take().unwrap_or_else(|| Parts {
-			remove: Vec::new(),
-			add: Vec::new(),
-			size: lite::RequestSize::new(Version::Lite07),
+		let mut parts = self.parts.take().unwrap_or_else(|| {
+			Box::new(Parts {
+				remove: Vec::new(),
+				add: Vec::new(),
+				size: lite::RequestSize::new(Version::Lite07),
+			})
 		});
 		parts.remove.extend(remove);
 		for (path, _) in &add {
@@ -462,7 +465,7 @@ impl Answer {
 			self.poll_permit(&kio::Waiter::noop())?;
 			self.reread()?;
 		}
-		let Parts { remove, add, .. } = parts;
+		let Parts { remove, add, .. } = *parts;
 		// The set after the edit, checked against what it changes alone: the prefixes in
 		// effect already fit and never nest, so an edit costs what it carries, however many
 		// the peer holds.
@@ -523,7 +526,7 @@ impl Answer {
 		// The node refuses a routing peer that asks for part of the tree.
 		self.ask(edit, Marker::Request)?;
 		self.next_prefix = next;
-		self.request = Some(Request { remove, add: added });
+		self.request = Some(Box::new(Request { remove, add: added }));
 		Ok(())
 	}
 
@@ -1446,7 +1449,7 @@ impl Answer {
 			role: relay::Role::Scoped(Vec::new()),
 		};
 		let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
-		Self::new(origin, auth, Arc::new(main), false)
+		Self::new(Arc::new(origin), auth, Arc::new(main), false)
 	}
 
 	/// Send everything the node queued for the peer.

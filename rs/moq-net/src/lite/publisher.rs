@@ -78,7 +78,8 @@ struct Shared {
 	client: bool,
 	withdrawal: crate::session::Withdrawal,
 	session: Transport,
-	origin: origin::Consumer,
+	// Shared with the route layer: the handle is large, and a session holds it in several places.
+	origin: Arc<origin::Consumer>,
 	self_origin: Hop,
 	// The peer's SETUP, read for the origin id it declared. Used to serve the
 	// peer from a source whose chain excludes them, keeping the data plane on
@@ -90,8 +91,9 @@ struct Shared {
 	// origin, so a peer that names itself nowhere on the wire is still split-horizoned.
 	peer_node: crate::NodeId,
 	// The excluded origin handle, resolved once: the peer sends exactly one
-	// SETUP, so its declared id never changes for the session.
-	serving: std::sync::OnceLock<origin::Consumer>,
+	// SETUP, so its declared id never changes for the session. Boxed, so a session
+	// that was asked for nothing keeps no room for it.
+	serving: std::sync::OnceLock<Box<origin::Consumer>>,
 	priority: PriorityQueue,
 	version: Version,
 	goaway: crate::goaway::Protocol,
@@ -249,21 +251,19 @@ impl Shared {
 	/// sends exactly one SETUP per session.
 	fn poll_serving_origin(&self, waiter: &kio::Waiter) -> Poll<origin::Consumer> {
 		if let Some(origin) = self.serving.get() {
-			return Poll::Ready(origin.clone());
+			return Poll::Ready(origin::Consumer::clone(origin));
 		}
 		// Pre-SETUP versions never declare an id, so only the assigned one applies.
 		let declared = match self.version.has_setup_stream() {
 			true => ready!(self.peer_setup.poll_hop(waiter)),
 			false => None,
 		};
-		let origin = self
-			.origin
-			.clone()
+		let origin = origin::Consumer::clone(&self.origin)
 			.ingress(self.peer_node)
 			.excluding(declared.unwrap_or(self.peer_node.into()));
 		// A concurrent first resolution may have won the race; either value is
 		// identical, so keep whichever landed.
-		Poll::Ready(self.serving.get_or_init(|| origin).clone())
+		Poll::Ready(origin::Consumer::clone(self.serving.get_or_init(|| Box::new(origin))))
 	}
 }
 
@@ -273,9 +273,6 @@ pub(super) struct Publisher {
 	shared: Arc<Shared>,
 	// Cloned into each control-stream child that arms timers (PROBE, announce linger).
 	runtime: crate::clock::Deadlines,
-	// A dedicated accept handle: the poll interface takes `&mut self`, and the
-	// shared context stays behind the Arc for the per-stream children.
-	accept: Transport,
 	// Each control child reaches the whole track model: the cell proves `Send + Sync` once
 	// here, so the session driver's proof stays within the default recursion limit.
 	children: SendCell<kio::Tasks<Control>>,
@@ -291,7 +288,6 @@ impl Publisher {
 		// origin we're consuming so it matches the local relay identity
 		// across every session, required for cross-session loop detection.
 		let self_origin = crate::Hop::from(config.origin.node());
-		let accept = config.session.clone();
 		// A cluster link serves every broadcast its origin holds, so a grant narrower than
 		// that only bounds what crosses: the answer leaves the rest out.
 		let enforce = (config.client && config.version.has_auth() && config.origin.link() == origin::Link::Local)
@@ -305,7 +301,7 @@ impl Publisher {
 				withdrawal: Default::default(),
 				session: config.session,
 				// Serving the peer is not a local reader asking to discover anything.
-				origin: config.origin.serving(),
+				origin: Arc::new(config.origin.serving()),
 				self_origin,
 				peer_setup: config.peer_setup,
 				peer_node: config.peer_node,
@@ -325,7 +321,6 @@ impl Publisher {
 				held_datagrams: Default::default(),
 			}),
 			runtime: config.runtime,
-			accept,
 			children: SendCell::default(),
 		}
 	}
@@ -344,6 +339,11 @@ impl Publisher {
 			withdrawal: self.shared.withdrawal.clone(),
 			start,
 		}
+	}
+
+	/// The session's transport.
+	pub fn session(&self) -> &Transport {
+		&self.shared.session
 	}
 
 	/// The peer's latest PROBE target, or zero while it asks for none.
@@ -366,10 +366,10 @@ impl Publisher {
 		// the task, and this always ends Pending, so the children below still run.
 		let mut budget = kio::coop::Budget::new(32);
 		while budget.poll_yield(waiter).is_ready() {
-			match Stream::poll_accept(&self.accept, self.shared.version, waiter) {
+			match Stream::poll_accept(&self.shared.session, self.shared.version, waiter) {
 				Poll::Ready(Ok(stream)) => {
 					let stream = stream
-						.with_log(self.accept.control_log())
+						.with_log(self.shared.session.control_log())
 						.with_stats(self.shared.origin.stats());
 					self.children.push(Control {
 						shared: self.shared.clone(),
@@ -424,21 +424,21 @@ struct Control {
 	state: ControlState,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
+/// The peer's AUTH stream lives as long as the session, in a slot as large as the largest
+/// state. So the requests, each larger, are boxed, and an idle session keeps no room for one.
 enum ControlState {
 	/// Reading the stream's type.
 	Start {
 		stream: Stream<Transport, Version>,
 	},
-	Announce(AnnounceServe),
-	Subscribe(RequestServe<SubscribeServe>),
-	Fetch(RequestServe<FetchServe>),
-	TrackInfo(RequestServe<TrackInfoServe>),
-	Tracks(RequestServe<TracksServe>),
-	Datagrams(RequestServe<DatagramServe>),
+	Announce(Box<AnnounceServe>),
+	/// The deepest request: the cell proves `Send + Sync` here, so the proof of the tasks
+	/// holding it stays within the default recursion limit.
+	Subscribe(Box<SendCell<RequestServe<SubscribeServe>>>),
+	Fetch(Box<RequestServe<FetchServe>>),
+	TrackInfo(Box<RequestServe<TrackInfoServe>>),
+	Tracks(Box<RequestServe<TracksServe>>),
+	Datagrams(Box<RequestServe<DatagramServe>>),
 	Probe(ProbeServe),
 	Auth(AuthServe),
 	/// Decoding the peer's GOAWAY, surfaced through [`crate::Session::draining`].
@@ -504,20 +504,22 @@ impl Control {
 					};
 					self.state = match kind {
 						lite::ControlType::Announce => {
-							ControlState::Announce(AnnounceServe::new(self.shared.clone(), stream))
+							ControlState::Announce(Box::new(AnnounceServe::new(self.shared.clone(), stream)))
 						}
-						lite::ControlType::Subscribe => {
-							ControlState::Subscribe(RequestServe::new(self.shared.clone(), stream))
+						lite::ControlType::Subscribe => ControlState::Subscribe(Box::new(SendCell::new(
+							RequestServe::new(self.shared.clone(), stream),
+						))),
+						lite::ControlType::Fetch => {
+							ControlState::Fetch(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
-						lite::ControlType::Fetch => ControlState::Fetch(RequestServe::new(self.shared.clone(), stream)),
 						lite::ControlType::Track => {
-							ControlState::TrackInfo(RequestServe::new(self.shared.clone(), stream))
+							ControlState::TrackInfo(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
 						lite::ControlType::Tracks => {
-							ControlState::Tracks(RequestServe::new(self.shared.clone(), stream))
+							ControlState::Tracks(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
 						lite::ControlType::Datagrams => {
-							ControlState::Datagrams(RequestServe::new(self.shared.clone(), stream))
+							ControlState::Datagrams(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
 						lite::ControlType::Probe => {
 							ControlState::Probe(ProbeServe::new(self.shared.clone(), self.runtime.clone(), stream))

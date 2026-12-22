@@ -1175,7 +1175,12 @@ fn withdrawn_routed_claims_give_back_their_room() {
 		}),
 	};
 	let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
-	let mut answer = Answer::new(origin.consume(), crate::auth::Link::new(false), Arc::new(main), true);
+	let mut answer = Answer::new(
+		Arc::new(origin.consume()),
+		crate::auth::Link::new(false),
+		Arc::new(main),
+		true,
+	);
 	let (mut writer, mut peer) = stream();
 	answer.request(false, Vec::new(), vec![(path(""), true)]).unwrap();
 	sent(&mut answer, &mut writer, &mut peer);
