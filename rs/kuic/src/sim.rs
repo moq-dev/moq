@@ -67,7 +67,9 @@ pub struct Bottleneck {
 	/// Whether the queue is bounded in time rather than bytes, as moq-shaper's is, so a rate
 	/// change keeps `max_queue`
 	timed: bool,
-	/// When the link finishes serving everything queued so far
+	/// The bytes that may pass at line rate ahead of the rate after an idle spell
+	burst: u32,
+	/// When the link finishes serving everything queued so far, its burst allowance refilled
 	busy_until: Option<Instant>,
 	/// What the queue has dropped, marked, and delayed so far
 	pub stats: QueueStats,
@@ -85,6 +87,7 @@ impl Bottleneck {
 			max_queue: buffer_size * time_per_byte,
 			marks_ce,
 			timed: false,
+			burst: 0,
 			busy_until: None,
 			stats: QueueStats::default(),
 			trace: None,
@@ -98,6 +101,13 @@ impl Bottleneck {
 		bottleneck.max_queue = max_queue;
 		bottleneck.timed = true;
 		bottleneck
+	}
+
+	/// Let `bytes` pass at line rate after an idle spell, as a token-bucket shaper does
+	#[cfg(test)]
+	pub(crate) fn with_burst(mut self, bytes: u32) -> Self {
+		self.burst = bytes;
+		self
 	}
 
 	/// Serve at `bytes_per_second` from now on, keeping the queue's size in bytes, or in time
@@ -116,7 +126,8 @@ impl Bottleneck {
 	/// were marked CE, or `None` if the full queue dropped them
 	fn enqueue(&mut self, now: Instant, bytes: usize) -> Option<(Instant, bool)> {
 		let busy_until = self.busy_until.unwrap_or(now).max(now);
-		let delay = busy_until - now;
+		let allowance = self.burst * self.time_per_byte;
+		let delay = (busy_until - now).saturating_sub(allowance);
 		if delay > self.max_queue {
 			self.stats.dropped += 1;
 			return None;
@@ -132,8 +143,9 @@ impl Bottleneck {
 			self.stats.congested += service;
 		}
 
-		let done = busy_until.saturating_add(service);
-		self.busy_until = Some(done);
+		let served = busy_until.saturating_add(service);
+		self.busy_until = Some(served);
+		let done = now.saturating_add((served - now).saturating_sub(allowance));
 		let marked = self.marks_ce && done > now.saturating_add(self.max_queue / 2);
 		self.stats.marked += marked as u64;
 		Some((done, marked))

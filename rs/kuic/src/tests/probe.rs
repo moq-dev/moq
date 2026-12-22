@@ -92,8 +92,9 @@ fn frame_size(scenario: &Scenario, media: u64, index: u64) -> u64 {
 enum Media {
 	/// A constant bitrate, in bytes per second
 	Constant(u64),
-	/// The shaped viewer, switching from HD to SD during congestion.
-	Watch,
+	/// A viewer switching from one bitrate to a lower one at an instant, its keyframes a second
+	/// apart.
+	Switch { at: Duration, from: u64, to: u64 },
 	/// A simulcast sender picking a [`LADDER`] rung from the estimate, each switch starting a group
 	Ladder,
 }
@@ -122,6 +123,10 @@ struct Scenario {
 	rates: Vec<(Duration, u64)>,
 	/// The bottleneck queue in bytes
 	buffer: u32,
+	/// The bottleneck queue in time instead, as moq-shaper bounds it
+	queue: Option<Duration>,
+	/// The bytes the bottleneck lets through at line rate after an idle spell
+	burst: u32,
 	/// The probe target; zero for the baseline
 	target: u64,
 	media: Media,
@@ -149,6 +154,8 @@ impl Default for Scenario {
 			latency: Duration::from_millis(20),
 			rates: vec![(Duration::ZERO, 375_000)],
 			buffer: 75_000,
+			queue: None,
+			burst: 0,
 			target: TARGET,
 			media: Media::Constant(MEDIA),
 			keyframe: 50_000,
@@ -382,11 +389,11 @@ fn run(scenario: &Scenario) -> Outcome {
 	});
 
 	let (_, first) = scenario.rates[0];
-	pair.to_server.bottleneck = Some(if matches!(scenario.media, Media::Watch) {
-		Bottleneck::timed(first, Duration::from_millis(500))
-	} else {
-		Bottleneck::new(first, scenario.buffer, false)
-	});
+	let bottleneck = match scenario.queue {
+		Some(queue) => Bottleneck::timed(first, queue),
+		None => Bottleneck::new(first, scenario.buffer, false),
+	};
+	pair.to_server.bottleneck = Some(bottleneck.with_burst(scenario.burst));
 	pair.client_conn_mut(client_ch).set_probe_target(scenario.target);
 
 	if scenario.warmup > 0 {
@@ -435,8 +442,8 @@ fn run(scenario: &Scenario) -> Outcome {
 		}
 		let media = match scenario.media {
 			Media::Constant(rate) => rate,
-			Media::Watch if now - start < Duration::from_secs(14) => 125_000,
-			Media::Watch => 31_250,
+			Media::Switch { at, from, .. } if now - start < at => from,
+			Media::Switch { to, .. } => to,
 			Media::Ladder => LADDER[rung],
 		};
 
@@ -552,7 +559,7 @@ fn write_frame(
 	n: u64,
 	now: Instant,
 ) -> u64 {
-	let gop = if matches!(scenario.media, Media::Watch) {
+	let gop = if matches!(scenario.media, Media::Switch { .. }) {
 		FPS
 	} else {
 		GOP
@@ -905,7 +912,12 @@ fn sparse_reopens_above_target() {
 	for seed in SEEDS {
 		let scenario = Scenario {
 			seed,
-			media: Media::Watch,
+			media: Media::Switch {
+				at: Duration::from_secs(14),
+				from: 125_000,
+				to: 31_250,
+			},
+			queue: Some(Duration::from_millis(500)),
 			target: 156_250,
 			keyframe: 0,
 			latency: Duration::from_millis(10),
@@ -918,13 +930,65 @@ fn sparse_reopens_above_target() {
 			..Scenario::default()
 		};
 		let outcome = run(&scenario);
+		outcome.report(&format!("watch seed {seed}"));
 		let before = outcome.at(wide).estimate;
+		eprintln!("WATCH seed {seed} rise {:?} redundant {}", outcome.rise(wide, scenario.target), outcome.redundant);
 		assert!(before < scenario.target, "seed {seed} never stepped down: {before}");
 		let rise = outcome.rise(wide, scenario.target);
 		assert!(
 			rise.is_some_and(|d| d <= RISE),
 			"seed {seed} from {before} B/s reached target after {rise:?}"
 		);
+	}
+}
+
+#[test]
+fn bucket_table() {
+	let ms = Duration::from_millis;
+	for (rate, burst, delay, target) in [
+		(25_000, 0, 0, 500_000),
+		(25_000, 0, 10_000, 500_000),
+		(25_000, 1500, 0, 125_000),
+		(25_000, 1500, 0, 500_000),
+		(25_000, 1500, 10_000, 500_000),
+		(25_000, 1500, 40_000, 500_000),
+		(25_000, 16384, 0, 500_000),
+		(25_000, 16384, 10_000, 500_000),
+		(25_000, 16384, 40_000, 500_000),
+		(25_000, 1500, 0, 0),
+		(25_000, 1500, 10_000, 0),
+		(25_000, 16384, 10_000, 0),
+		(25_000, 6000, 100_000, 500_000),
+		(25_000, 16384, 200_000, 500_000),
+		(25_000, 32768, 20_000, 500_000),
+		(25_000, 65536, 20_000, 500_000),
+		(125_000, 16384, 40_000, 500_000),
+		(125_000, 32768, 40_000, 500_000),
+		(125_000, 65536, 40_000, 500_000),
+		(125_000, 16384, 200_000, 500_000),
+		(625_000, 32768, 20_000, 1_250_000),
+		(625_000, 131072, 20_000, 1_250_000),
+	] {
+		let mut worst = (0, 0, 0u64);
+		for seed in 1..=4 {
+			let outcome = run(&Scenario {
+				seed,
+				rates: vec![(Duration::ZERO, rate)],
+				queue: Some(ms(200)),
+				burst,
+				latency: Duration::from_micros(delay / 2 + 100),
+				target,
+				media: Media::Switch { at: ms(8000), from: rate * 5, to: rate * 8 / 25 },
+				keyframe: 0,
+				duration: ms(30_000),
+				..Scenario::default()
+			});
+			let max = |from: u64, to: u64| {
+				outcome.samples.iter().filter(|s| (ms(from)..ms(to)).contains(&s.at)).map(|s| s.estimate).max().unwrap() * 8 / 1000
+			};
+			worst = (worst.0.max(max(5000, 8000)), worst.1.max(max(9000, 30_000)), worst.2.max(outcome.redundant));
+		}
+		eprintln!("ROW rate {:>5}k burst {burst:>6} delay {:>3}ms target {:>5}k: busy {:>6}k light {:>6}k redundant {}", rate * 8 / 1000, delay / 1000, target * 8 / 1000, worst.0, worst.1, worst.2);
 	}
 }
 
