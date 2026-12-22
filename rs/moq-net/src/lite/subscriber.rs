@@ -6439,6 +6439,11 @@ impl TrackServeRun {
 							}
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
+							// Where its feed started bounds no range asked from here on, and nothing
+							// is left to say it if the publisher ended the track first.
+							if self.serve.subscriber.version.has_ranges() {
+								let _ = serve_loop.serving.start_at(None);
+							}
 							// Before lite-05: nothing but the live subscription fills a group.
 							if self.serve.subscriber.version.has_track_stream() {
 								// The time starts readers waited on already, which the live loop saw.

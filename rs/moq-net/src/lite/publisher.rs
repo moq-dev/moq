@@ -4850,6 +4850,8 @@ impl Unstarted {
 			},
 			_ if resolved.floored && (self.history() || matches!(placer, Placer::Upstream(_))) => Some(resolved.start),
 			Placer::Upstream(feed) => match feed {
+				// Nothing feeds the copy any more, so it asks for what this range misses itself.
+				Poll::Ready(None) if self.oldest => Some(resolved.start),
 				Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
 				Poll::Pending if finished => Some(resolved.start.max(from)),
 				Poll::Pending => return Poll::Pending,
