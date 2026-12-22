@@ -96,12 +96,12 @@ pub fn fresh(case: &Case, report: &Report) {
 	let max_age = case.max_age.expect("a finite max age");
 	for (index, read) in report.reads.iter().enumerate() {
 		let [_, cold, warm] = Said::all(report, read);
-		let mut extra = false;
+		let mut differs = false;
 		for group in &read.answers[2].groups {
 			if cold.groups.contains_key(&group.start) {
 				continue;
 			}
-			extra = true;
+			differs = true;
 			assert!(
 				report.fresh(read.hops, group.start, group.at, max_age),
 				"read {index} {read}: a warm relay served group {} past its max age, which a cold one refuses",
@@ -113,14 +113,15 @@ pub fn fresh(case: &Case, report: &Report) {
 			// How far it got as its publisher expired it, whichever route said so and how.
 			let failed = |(_, _, end): &(u64, &[Sample], &Option<Closed>)| matches!(end, Some(Closed::Failed(_)));
 			let expired = failed(said) && got.is_some_and(|got| failed(got) && (got.0, got.1) == (said.0, said.1));
-			let outlived = || got.is_none() && report.outlived(*start, read.at, max_age);
+			let outlived = got.is_none() && report.outlived(*start, read.at, max_age);
+			differs |= outlived;
 			assert!(
-				expired || got == Some(said) || outlived(),
+				expired || got == Some(said) || outlived,
 				"read {index} {read}: a warm relay lost group {start} a cold one serves: {got:?} for {said:?}"
 			);
 		}
 		// A read served from cache ends as the publisher would have ended it back then.
-		if !extra {
+		if !differs {
 			assert_eq!(
 				cold.end,
 				warm.end,

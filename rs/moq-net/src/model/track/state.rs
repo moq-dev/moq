@@ -4937,13 +4937,16 @@ impl TrackState {
 		let now = self.cache.pool().now_wall();
 		self.data.production.arrivals.demand(0..u64::MAX, now);
 		self.refresh_tail(now);
-		// An answer past the newest group still cached leaves a gap after it.
+		// An answer past the newest group still cached leaves a gap after it, unless that is the
+		// publisher's largest: then the feed starts where the next group will.
 		let cached = self.idle_cached();
+		let caught_up = largest.is_some_and(|largest| Some(largest.group) == cached);
 		// A feed asked from the cache's head resends what follows it, newest first on a
 		// descending track, so its largest alone would read as a gap.
 		let start = start.or(largest.map(|largest| largest.group));
 		if let (Some(start), Some(cached)) = (start, cached)
 			&& start > cached.saturating_add(1)
+			&& !caught_up
 		{
 			self.data.upstream.live_floor = Some(cached + 1);
 		}
