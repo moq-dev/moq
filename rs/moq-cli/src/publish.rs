@@ -28,6 +28,8 @@ pub enum VideoCodec {
 	H264,
 	/// H.265 / HEVC (hardware-only).
 	H265,
+	/// AV1 (VA-API on Linux only).
+	Av1,
 }
 
 impl From<VideoCodec> for moq_video::encode::Codec {
@@ -35,6 +37,7 @@ impl From<VideoCodec> for moq_video::encode::Codec {
 		match codec {
 			VideoCodec::H264 => moq_video::encode::Codec::H264,
 			VideoCodec::H265 => moq_video::encode::Codec::H265,
+			VideoCodec::Av1 => moq_video::encode::Codec::Av1,
 		}
 	}
 }
@@ -51,7 +54,7 @@ pub enum Mode {
 	Off,
 }
 
-/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265) maps to
+/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265/AV1) maps to
 /// `moq-video`; audio (microphone/system/WAV file -> Opus) to `moq-audio`. Both are
 /// captured by default; use `--video off` / `--audio off` to publish only one.
 ///

@@ -967,11 +967,12 @@ fn accepted(
 	}
 }
 
-/// The track name suffix for `codec`: avc3 or hev1, which carry their parameter sets in band.
+/// The track name suffix for `codec`: avc3, hev1 or av01, which carry their parameter sets in band.
 pub(crate) fn suffix(codec: Codec) -> &'static str {
 	match codec {
 		Codec::H264 => ".avc3",
 		Codec::H265 => ".hev1",
+		Codec::Av1 => ".av01",
 	}
 }
 

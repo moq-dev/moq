@@ -131,6 +131,10 @@ impl Capture {
 		let mut configs = Vec::with_capacity(self.renditions.len() + 1);
 		let mut captured = self.encoder(source.width, source.height, framerate);
 		captured.color = color;
+		// A window or display is any even size, and an AV1 encoder can need a coarser one.
+		if self.codec == Codec::Av1 {
+			captured.resize = Some(crate::resize::Config::default());
+		}
 		for rendition in &self.renditions {
 			configs.push(rendition.config(&captured)?);
 		}

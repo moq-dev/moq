@@ -91,7 +91,7 @@ rungs in one codec sharing a bitrate have no lower one, and a rung that costs mo
 having a larger short side means bitrate and resolution disagree about which rendition is
 below which. Filtering against the source drops rungs but never reorders them.
 
-A rung can set `codec` (H.264 by default, or H.265) and `max_framerate`:
+A rung can set `codec` (H.264 by default, H.265, or AV1) and `max_framerate`:
 
 ```rust
 let mut compat = moq_transcode::Rung::new(1080, moq_net::bandwidth::Rate::from_bps(8_000_000));
@@ -101,6 +101,11 @@ low.max_framerate = Some(moq_video::FrameRate::new(30, 1)?);
 config.ladder = moq_transcode::Ladder::new([compat, low])?;
 config.codec_fallback = true;
 ```
+
+An AV1 rung needs a VA-API GPU that encodes AV1. Since AV1 cannot crop, the rung is
+scaled to the nearest size below that the GPU codes: 852x480 becomes 848x480 on AMD
+RDNA4 and 832x480 on RDNA3. The catalog carries the coded size. A host whose encoder
+refuses a rung leaves that rung out and serves the rest.
 
 Set `Config::codec_fallback` to make every rung in a codec other than the source's a fallback
 for players that can't decode the source. Fallbacks skip the bitrate rules, so an H.264

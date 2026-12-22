@@ -119,10 +119,11 @@ Requires the `transcode` Cargo feature. Publishes `<broadcast>/transcode.hang` r
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode
 moq ... transcode --rung 720:2500000 --rung 360:600000 --encoder nvenc --decoder nvdec
 moq ... transcode --rung size=1080,bitrate=8000000,codec=h264,fps=30 --codec-fallback
+moq ... transcode --rung size=720,bitrate=1500000,codec=av1 --rung 360:600000
 moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=mono
 ```
 
-Rung sizes refer to the short side (preserving portrait/landscape orientation). Use `--encoder-sessions N` to cap concurrent hardware encoder sessions on shared GPUs.
+Rung sizes refer to the short side (preserving portrait/landscape orientation). AV1 encoding, here and in `import capture --codec av1`, needs a Linux VA-API GPU that supports it; a rung the host can't encode is left out. Use `--encoder-sessions N` to cap concurrent hardware encoder sessions on shared GPUs.
 
 ## Announced
 

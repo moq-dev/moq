@@ -117,10 +117,19 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 |---|---|---|---|---|---|
 | H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
-H.265), so the matching `moq_mux::codec` importer handles framing and catalog
-registration directly. There is no software H.265 encoder (it's hardware-only).
+H.265), or AV1 OBUs with a sequence header on every keyframe, so the matching
+`moq_mux::codec` importer handles framing and catalog registration directly.
+There is no software H.265 or AV1 encoder (they're hardware-only).
+
+AV1 needs a GPU that encodes it (Intel Arc or Meteor Lake and later, AMD RDNA3
+and later) and fails with `Error::NoEncoder` elsewhere. AV1 cannot crop, so the
+size must be a multiple of the driver's alignment: under Mesa, 8x2 on RDNA4 and
+64x16 on RDNA3. With `Config::resize` set, as capture and `moq-transcode` do, the
+encoder scales to the nearest size below that fits (1920x1072 for 1080p on RDNA3);
+otherwise it refuses. One tile limits it to 4096x2304.
 
 `encode::Encoder::encode` takes a raw `Frame` (a timestamp plus a `Surface`
 holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
@@ -246,8 +255,8 @@ Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
 (NVDEC / Intel / AMD). H.264 falls back to openh264 (with the `openh264` feature) on a GPU-less host; H.265 has
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
-H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames; AV1 is decode-only and is useful
-for AV1 source to H.264/H.265 transcode rungs. VA-API decodes H.264 and H.265
+H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames. VA-API encodes AV1 but does not
+decode it. VA-API decodes H.264 and H.265
 to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
 Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
 libvpx decodes VP8 and VP9

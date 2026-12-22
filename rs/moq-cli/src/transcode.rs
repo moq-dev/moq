@@ -406,6 +406,13 @@ mod tests {
 				Some(moq_video::encode::Codec::H265),
 				fps(25),
 			),
+			(
+				"size=720,bitrate=1500000,codec=av1",
+				720,
+				1_500_000,
+				Some(moq_video::encode::Codec::Av1),
+				None,
+			),
 		] {
 			let mut expected = moq_transcode::Rung::new(size, moq_net::bandwidth::Rate::from_bps(bitrate));
 			expected.codec = codec;
