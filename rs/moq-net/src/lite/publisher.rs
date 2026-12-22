@@ -6120,17 +6120,19 @@ impl TrackRun {
 			}) => !skipped.is_empty(),
 			_ => false,
 		};
-		if held
-			&& let Poll::Ready(source) = self.track.poll_start(waiter)
-			&& self.largest(waiter) != lite::Edge::Unknown
-		{
-			// A copy placing each range upstream can vouch for history below its feed.
-			let floor = if self.per_range(waiter) {
-				self.floor
-			} else {
-				source.unwrap_or(self.floor)
+		if held {
+			let floor = match self.track.poll_start(waiter) {
+				// A copy placing each range upstream can vouch for history below its feed.
+				Poll::Ready(source) if self.largest(waiter) != lite::Edge::Unknown => match self.per_range(waiter) {
+					true => Some(self.floor),
+					false => Some(source.unwrap_or(self.floor)),
+				},
+				// A range already placed waits on no live join yet to be, as above.
+				_ => self.places_any(waiter).then_some(self.floor),
 			};
-			if self.resolve_held(floor, None, writer)? {
+			if let Some(floor) = floor
+				&& self.resolve_held(floor, None, writer)?
+			{
 				return Poll::Ready(Ok(ControlFlow::Continue(())));
 			}
 		}
@@ -6626,11 +6628,13 @@ impl TrackRun {
 
 	/// While the source has yet to say where its whole feed starts: whether a range still
 	/// unanswered, one the SUBSCRIBE carried or an update added since, names a group the
-	/// copy placed as its upstream answered (see [`Self::per_range`]), so [`Self::resolve`]
-	/// answers it now rather than wait on a live join or older history upstream still places.
-	/// Registers `waiter` for the copy's placements and the feed going live.
+	/// copy placed as its upstream answered (see [`Self::per_range`]), or as the track's own
+	/// publisher, so [`Self::resolve`] answers it now rather than wait on a live join or older
+	/// history yet to be placed. Registers `waiter` for the copy's placements and the feed going
+	/// live.
 	fn places_any(&mut self, waiter: &kio::Waiter) -> bool {
-		if !self.per_range(waiter) {
+		let vouches = self.per_range(waiter) || (self.ctx.version.has_ranges() && self.track.places_as_source(waiter));
+		if !vouches {
 			return false;
 		}
 		let known = self.largest(waiter) != lite::Edge::Unknown;

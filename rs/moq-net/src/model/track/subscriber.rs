@@ -1605,6 +1605,18 @@ impl Subscriber {
 		}
 	}
 
+	/// [`Self::reads_source`], once where the track's whole feed starts is known too, whatever this
+	/// subscriber's own live joins still wait on.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn places_as_source(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.state.read().own_publisher() && Consumer::poll_state_start(&cursor.state, waiter).is_ready()
+			}
+			Inner::Resume(resume, _) => resume.places_as_source(waiter),
+		}
+	}
+
 	/// Where the source starts a range from `start`, below `end` when bounded, for a reader
 	/// told of its misses from `reach`, read on the track's own publisher's copy (see
 	/// [`Self::reads_source`]).
