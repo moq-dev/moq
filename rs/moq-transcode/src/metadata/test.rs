@@ -114,21 +114,42 @@ async fn history_stays_available_behind_a_live_join() {
 	assert_eq!(boundary(&mut history).await, Some((10, Some(20))));
 }
 
-/// A pause between groups is no group, and neither is a skip the source declared.
+/// A pause between groups is no group: a reader starting in one gets the group after it, even
+/// while only an older one than the group before it is held here.
 #[tokio::test]
 async fn a_pause_is_passed_over() {
 	let source = broadcast::Info::new().produce();
 	let track = source.create_track(NAME, info()).unwrap();
-	write(&track, 0, 10);
-	write(&track, 50, 60);
-	write(&track, 60, 70);
+	for start in [0, 10, 50, 60] {
+		write(&track, start, start + 10);
+	}
 	let (rig, mut live) = Rig::over(source, track, Range::from(Start::LATEST)).await;
 	assert_eq!(boundary(&mut live).await, Some((60, Some(70))));
+	let mut oldest = rig.read(Range::from(Start::Time(0)).with_end(5)).await;
+	assert_eq!(boundary(&mut oldest).await, Some((0, Some(10))));
 	let mut history = rig.read(Range::from(Start::Time(30)).with_end(55)).await;
 	assert_eq!(boundary(&mut history).await, Some((50, Some(60))));
 	assert_eq!(boundary(&mut history).await, None);
 	let mut pause = rig.read(Range::from(Start::Time(30)).with_end(40)).await;
 	assert_eq!(boundary(&mut pause).await, None);
+}
+
+/// An older group held here with no declared end could reach a pause it knows nothing of, so the
+/// source's own placement decides.
+#[tokio::test]
+async fn an_endless_older_group_does_not_reach_a_pause() {
+	let source = broadcast::Info::new().produce();
+	let track = source.create_track(NAME, info()).unwrap();
+	open(&track, 0).finish().unwrap();
+	for start in [10, 60] {
+		write(&track, start, start + 10);
+	}
+	let (rig, mut live) = Rig::over(source, track, Range::from(Start::LATEST)).await;
+	assert_eq!(boundary(&mut live).await, Some((60, Some(70))));
+	let mut oldest = rig.read(Range::from(Start::Time(0)).with_end(5)).await;
+	assert_eq!(boundary(&mut oldest).await, Some((0, None)));
+	let mut history = rig.read(Range::from(Start::Time(30))).await;
+	assert_eq!(boundary(&mut history).await, Some((60, Some(70))));
 }
 
 /// A group the source loses ends early here too, without ending the track or holding back the

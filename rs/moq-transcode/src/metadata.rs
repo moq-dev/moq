@@ -95,7 +95,7 @@ impl Timing {
 		let mut ending = self.ending.clone();
 		let mut edge = None;
 		// A group ends beside the next one opening, or never, so none waits for another.
-		let mut copies = tokio::task::JoinSet::new();
+		let mut copies = tokio::task::JoinSet::<()>::new();
 		loop {
 			tokio::select! {
 				biased;
@@ -191,7 +191,7 @@ impl Timing {
 		let mut watch = fill.clone();
 		let taken = async move { while watch.wanted_changed().await.is_some() {} };
 		tokio::pin!(taken);
-		let mut copies = tokio::task::JoinSet::new();
+		let mut copies = tokio::task::JoinSet::<()>::new();
 		let served = {
 			let serve = self.answer(&fill, &mut copies);
 			tokio::select! {
@@ -244,37 +244,28 @@ impl Timing {
 		};
 
 		let mut source = self.subscribe(range(next, fill.end() - 1)).await?.ordered();
-		let mut placed = !fill.is_time_start() || next > start;
-		while let Some(group) = source.next_group().await? {
-			if !placed {
-				placed = true;
-				// A time start is answered by the newest group from the floor through it, which
-				// the source passes over when the time lies in the pause after that group.
-				if group.start != start {
-					let held = match group.start < start {
-						true => Some(group.clone()),
-						false => self.newest(fill.floor(), start, fill.priority()).await?,
-					};
-					match held.filter(|held| held.start >= fill.floor()) {
-						Some(held) => accept(held)?,
-						None => fill.drop_groups(start..start + 1),
-					}
-					next = start + 1;
-				}
+		let mut found = source.next_group().await?;
+		// A time start is answered by the newest group from the floor through it, which the
+		// source passes over when the time lies in the pause after that group.
+		if fill.is_time_start() && next == start && found.as_ref().is_none_or(|group| group.start != start) {
+			let held = match &found {
+				Some(group) if group.start < start => found.clone(),
+				_ => self.newest(fill.floor(), start, fill.priority()).await?,
+			};
+			match held.filter(|held| held.start >= fill.floor()) {
+				Some(held) => accept(held)?,
+				None => fill.drop_groups(start..start + 1),
 			}
-			if group.start < next {
-				continue;
-			}
-			// Keys are media times, so most name no group.
-			if next < group.start {
-				fill.drop_groups(next..group.start);
-			}
-			next = group.start + 1;
-			accept(group)?;
-		}
-		if !placed && let Some(group) = self.newest(fill.floor(), start, fill.priority()).await? {
-			accept(group)?;
 			next = start + 1;
+		}
+		while let Some(group) = found {
+			if group.start >= next {
+				// Keys are media times, so most name no group.
+				fill.drop_groups(next..group.start);
+				next = group.start + 1;
+				accept(group)?;
+			}
+			found = source.next_group().await?;
 		}
 		fill.drop_groups(next..fill.end());
 		Ok(())
