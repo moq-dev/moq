@@ -764,6 +764,30 @@ that takes over 15 s). `jeprof`, from the dev shell, symbolizes them:
 All are jemalloc's sampled estimates. A run without resolved MoQ frames in its
 churn is refused.
 
+The `idle` workload, for this mode only, reports what each connection costs the
+relay before it carries anything:
+
+```bash
+nix develop --command just bench-profile heap idle 4
+```
+
+It dials 2,000 connections over 10 s that neither publish nor subscribe, then
+measures once their count has held for 15 s: RSS is flat within 3 s of the last
+connect, and the rest outlasts the relay's 10 s idle timeout. The control and the profiled run
+each write `idle.json`; both must find the relay's `/sessions` list holding
+exactly as many connections as the generator counts, and divide by that. Each
+figure is the growth since a baseline taken before dialing:
+
+- `control-RSS/c`: resident bytes per connection without heap profiling, the
+  number to quote. `profiled-RSS/c` adds jemalloc's sampling records.
+- `heap/c`: sampled heap per connection, also `heap_bytes_per_connection` in
+  `heap.json`. It repeats more closely than RSS, so compare this one first.
+- `heap/growth.folded`: that growth by stack, sampled every 4 KiB. Divide a
+  stack by `connections` for its bytes per connection.
+
+An idle relay may allocate nothing in the steady window, so this workload needs
+resolved MoQ frames in the growth instead of the churn.
+
 ## Workloads
 
 The `workloads/` TOML files contain only traffic shape. The harness supplies the
@@ -775,6 +799,7 @@ interval, and output paths so every runtime receives the same load.
 - `video-heavy`: multicore many-to-many video traffic.
 - `fanout-heavy`: multicore one-to-many traffic near saturation.
 - `chat`: one broadcast to 2,000 viewers, one small message per group.
+- `idle`: 2,000 connections and no traffic, for `bench-profile heap` alone.
 - `audio` and `audio-fanout`: small, 50 fps audio-shaped frames; `bench-audio`
   sweeps grouping and load shape through command-line overrides.
 

@@ -110,8 +110,8 @@ relay_config() {
         '[auth]' \
         'public = ""' \
         "${runtime_config[@]}" >"$path"
-    if [[ $PROFILE == heap ]]; then
-        # Its /sessions list shows when the relay has dropped every session after the load.
+    if [[ $PROFILE == heap || ${IDLE:-false} == true ]]; then
+        # Its /sessions list counts live sessions, and shows when the load's have all gone.
         printf '%s\n' '' '[internal]' "listen = \"$RELAY_HOST:$((port + 1))\"" >>"$path"
     fi
 }
@@ -149,8 +149,11 @@ start_relay() {
         # Sample from startup, so the first snapshot holds the idle heap, and accumulate
         # allocations so two snapshots bound the churn between them. One sample per 64 KiB
         # allocated, not jemalloc's 512 KiB default, gives a 5 s window enough stacks.
+        # An idle relay allocates little, so it affords 4 KiB: sites of a few hundred bytes show.
         mkdir -p "$directory/heap"
-        environment+=("MALLOC_CONF=prof:true,prof_active:true,prof_accum:true,lg_prof_sample:16,prof_prefix:$directory/heap/jeprof")
+        local sample=16
+        if [[ ${IDLE:-false} == true ]]; then sample=12; fi
+        environment+=("MALLOC_CONF=prof:true,prof_active:true,prof_accum:true,lg_prof_sample:$sample,prof_prefix:$directory/heap/jeprof")
     fi
 
     if ! command -v lsof >/dev/null; then
@@ -318,6 +321,12 @@ run_workload() {
         return 1
     fi
 
+    # An idle workload delivers nothing: it reports memory per connection, not throughput.
+    local IDLE=false startup=2s
+    if [[ $workload == idle ]]; then
+        IDLE=true startup=10s
+    fi
+
     mkdir -p "$directory"
     start_relay "$relay" "$directory" "$runtime" "$workers"
 
@@ -330,11 +339,18 @@ run_workload() {
     url=${dial[0]}
     dial=("${dial[@]:1}")
     local -a load=("$LOAD_BIN" --file "$config"
-        --connect "$url" "${dial[@]}" --name "bench-$label-$workload" --startup 2s --report 500ms
+        --connect "$url" "${dial[@]}" --name "bench-$label-$workload" --startup "$startup" --report 500ms
         --output "$stats" "${overrides[@]}")
 
+    local sessions="http://$RELAY_HOST:$((RELAY_PORT + 1))/sessions"
+    local -a report=() dumps=()
+    if [[ $IDLE == true ]]; then
+        python3 "$ROOT/bench/profile.py" baseline "$relay_pid" "$directory"
+        report=(--idle "$directory/idle.json")
+    fi
     if [[ $PROFILE == heap ]]; then
         python3 "$ROOT/bench/profile.py" snapshot "$relay_pid" "$profile" before
+        dumps=(--heap "$profile")
     fi
     if [[ $(uname -s) == Linux ]]; then
         # The sampler owns the measurement lifetime. The generator runs until
@@ -348,24 +364,27 @@ run_workload() {
         generator_pid=$LOAD_PID
         local duration=10s
         if [[ $PROFILE == instructions ]]; then duration=19s; fi
-        "${HOST_CMD[@]}" --pid "$relay_pid" --pid "$generator_pid" --threads \
-            --interval 500ms --duration "$duration" --output "$host" \
-            >"$directory/host.log" 2>&1 &
+        local -a sampler=("${HOST_CMD[@]}" --pid "$relay_pid" --pid "$generator_pid" --threads
+            --interval 500ms --duration "$duration" --output "$host")
+        if [[ $IDLE == true ]]; then
+            sampler=(python3 "$ROOT/bench/profile.py" idle "$relay_pid" "$directory" "$stats" "$sessions" "${dumps[@]}")
+        fi
+        "${sampler[@]}" >"$directory/host.log" 2>&1 &
         HOST_PID=$!
         # The second half of the host window, matching the summary's throughput window.
         # Its own process group, so cleanup also stops perf and its workload.
-        case $PROFILE in
-            instructions)
+        case $IDLE/$PROFILE in
+            false/instructions)
                 setsid python3 "$ROOT/bench/instructions.py" capture "$relay_pid" "$profile" \
                     --delay 7 --duration 5 >"$directory/profile.log" 2>&1 &
                 PROFILE_PID=$!
                 ;;
-            lock | cpu)
+            false/lock | false/cpu)
                 setsid python3 "$ROOT/bench/profile.py" "$PROFILE" "$relay_pid" "$profile" --delay 5 --duration 5 \
                     >"$directory/profile.log" 2>&1 &
                 PROFILE_PID=$!
                 ;;
-            heap)
+            false/heap)
                 setsid python3 "$ROOT/bench/profile.py" snapshot "$relay_pid" "$profile" steady-start steady-end \
                     --delay 5 --interval 5 >"$directory/profile.log" 2>&1 &
                 PROFILE_PID=$!
@@ -380,7 +399,7 @@ run_workload() {
             return 1
         fi
         HOST_PID=
-        if [[ -n $PROFILE ]]; then
+        if [[ -n ${PROFILE_PID:-} ]]; then
             if ! wait "$PROFILE_PID"; then
                 cat "$directory/profile.log" >&2
                 return 1
@@ -398,16 +417,20 @@ run_workload() {
         return 1
     fi
     if [[ $PROFILE == heap ]]; then
-        python3 "$ROOT/bench/profile.py" snapshot "$relay_pid" "$profile" teardown \
-            --settled "http://$RELAY_HOST:$((RELAY_PORT + 1))/sessions"
+        # Thousands of closed QUIC connections drain briefly after their sessions leave the list.
+        local drain=0
+        if [[ $IDLE == true ]]; then drain=2; fi
+        python3 "$ROOT/bench/profile.py" snapshot "$relay_pid" "$profile" teardown --delay "$drain" \
+            --settled "$sessions"
     fi
     stop_relay
     if [[ $PROFILE == instructions ]]; then
         python3 "$ROOT/bench/instructions.py" report "$profile" "$stats"
     fi
     if [[ $PROFILE == heap ]]; then
-        python3 "$ROOT/bench/profile.py" heap "$relay" "$profile"
+        python3 "$ROOT/bench/profile.py" heap "$relay" "$profile" "${report[@]}"
     fi
+    if [[ $IDLE == true ]]; then return; fi
 
     if [[ -s $host ]]; then
         python3 "$ROOT/bench/summary.py" align "$host" "$stats" "$directory/load-window.jsonl"

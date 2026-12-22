@@ -223,6 +223,8 @@ class Runtime(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         for environment, diagnostic in [
             ({"BENCH_PROFILE_RUNTIME": "tokio-shared"}, "profile runtime"),
+            ({"BENCH_PROFILE_WORKLOAD": "idle"}, "no traffic to profile"),
+            ({"BENCH_PROFILE_WORKLOAD": "idle", "BENCH_PROFILE_MODES": "cpu heap"}, "no traffic to profile"),
             ({"BENCH_PROFILE_WORKERS": "0"}, "profile workers"),
             ({"BENCH_PROFILE_WORKERS": "1 257"}, "profile workers"),
             ({"BENCH_PROFILE_WORKERS": "1 nope"}, "profile workers"),
@@ -232,7 +234,7 @@ class Runtime(unittest.TestCase):
             with self.subTest(environment=environment):
                 result = subprocess.run(
                     ["bash", str(root / "bench/run.sh"), "--profile"],
-                    env=dict(os.environ, BENCH_PROFILE_MODES="cpu", **environment),
+                    env={**os.environ, "BENCH_PROFILE_MODES": "cpu", **environment},
                     capture_output=True,
                     text=True,
                 )
@@ -664,11 +666,109 @@ class Heap(unittest.TestCase):
             # A teardown snapshot of live sessions would read as a leak; none is taken.
             kill.assert_not_called()
 
+    def report(self, stacks, connections):
+        """Report 1 MiB retained before the load and 5 MiB at the end, with these stacks by sample type."""
+
+        def jeprof(binary, dump, *args):
+            kind = "--alloc_space" if "--alloc_space" in args else "--inuse_space"
+            if "--collapsed" in args:
+                return stacks[kind]
+            if not stacks[kind]:
+                return "Using local file relay.\n"
+            return f"Total: {(1 if dump.name == 'before.heap' else 5) << 20} B\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "snapshots.tsv").write_text(
+                "".join(f"{label}\t{at}\n" for at, label in enumerate(profile.SNAPSHOTS))
+            )
+            with patch.object(profile, "jeprof", side_effect=jeprof):
+                profile.heap(Path("relay"), directory, connections)
+            return json.loads((directory / "heap.json").read_text())
+
+    def test_only_an_idle_run_may_churn_no_moq_frames(self):
+        moq, other = "moq_relay::main;alloc 4096\n", "tokio::main;alloc 4096\n"
+        quiet = {"--alloc_space": other, "--inuse_space": moq}
+        result = self.report(quiet, connections=2048)
+        self.assertEqual(result["connections"], 2048)
+        # The growth since before the load, not the whole process.
+        self.assertEqual(result["heap_bytes_per_connection"], 2048)
+        # jeprof prints no total when nothing was allocated in the window.
+        silent = self.report({"--alloc_space": "", "--inuse_space": moq}, connections=2048)
+        self.assertEqual(silent["churn_bytes_per_s"], 0)
+        with self.assertRaisesRegex(ValueError, "resolved MoQ frames"):
+            self.report(quiet, connections=None)
+        with self.assertRaisesRegex(ValueError, "resolved MoQ frames"):
+            self.report({"--alloc_space": moq, "--inuse_space": other}, connections=2048)
+
     def test_missing_snapshot_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "snapshots.tsv").write_text("before\t0\n")
             with self.assertRaisesRegex(ValueError, "missing heap snapshots: steady-start, steady-end, teardown"):
                 profile.heap(Path("relay"), Path(directory))
+
+
+class Idle(unittest.TestCase):
+    def measure(self, counts, live):
+        """Measure a relay holding `live` sessions, one second of generator samples per poll."""
+        self.dumps = []
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "idle.json").write_text('{"rss_bytes": {"before": 1000}}')
+            stats = directory / "load.jsonl"
+            samples, clock = iter(enumerate(counts)), [0]
+
+            def sleep(_):
+                clock[0] += 1
+                if sample := next(samples, None):
+                    at, count = sample
+                    row = {"timestamp_ms": at * 1000, "connections": {"target": 100, "established": count}}
+                    with stats.open("a") as file:
+                        file.write(json.dumps(row) + "\n")
+
+            def resident(_):
+                self.measured = clock[0] - 1
+                return 91000
+
+            with (
+                patch.object(profile.time, "monotonic", side_effect=lambda: clock[0]),
+                patch.object(profile.time, "sleep", side_effect=sleep),
+                patch.object(profile, "resident", side_effect=resident),
+                patch.object(profile, "sessions", return_value=live),
+                patch.object(profile, "snapshot", side_effect=lambda *args: self.dumps.append((args[2], clock[0] - 1))),
+            ):
+                profile.idle(1, directory, stats, "http://relay/sessions", directory)
+            return json.loads((directory / "idle.json").read_text())
+
+    def test_measures_the_live_connections_once_the_last_connect_settles(self):
+        # The hold restarts at the last connect, and ten of the hundred asked for never arrive.
+        result = self.measure([0, 50] + [80] * profile.SETTLE + [90] * 50, live=90)
+        self.assertEqual(self.measured, 2 + 2 * profile.SETTLE)
+        # The churn window restarts with the hold, so it never spans the late connects.
+        window = self.measured - profile.IDLE_WINDOW
+        self.assertEqual(self.dumps[-2:], [(["steady-start"], window), (["steady-end"], self.measured)])
+        self.assertEqual(result["connections"], 90)
+        self.assertEqual(result["rss_bytes_per_connection"], 1000)
+
+    def test_refuses_a_count_the_relay_does_not_hold(self):
+        with self.assertRaisesRegex(ValueError, "the relay holds 89, the generator 90"):
+            self.measure([90] * 50, live=89)
+
+    def test_refuses_connections_that_never_arrive_or_settle(self):
+        for counts in [[0] * 200, list(range(1, 200))]:
+            with self.assertRaisesRegex(ValueError, "never held"):
+                self.measure(counts, live=counts[-1])
+
+    def test_skips_a_sample_still_being_written(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stats = Path(directory) / "load.jsonl"
+            self.assertEqual(profile.established(stats), [])
+            stats.write_text('{"timestamp_ms": 1, "connections": {"established": 2}}\n{"timestamp_ms": 5')
+            self.assertEqual(profile.established(stats), [(1, 2)])
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_resident_matches_the_kernel(self):
+        self.assertGreater(profile.resident(os.getpid()), 1 << 20)
 
 
 class Require(unittest.TestCase):
