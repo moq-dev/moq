@@ -580,7 +580,7 @@ impl RangeFills {
 		// still being read or nobody reads the track, and a group is recovered once for the
 		// fills owing it now: a later request for it may recover it again.
 		self.recoveries
-			.retain(|recovery| owed.overlaps(&recovery.groups) || (read && recovery.reading()));
+			.retain(|recovery| owed.overlaps(&recovery.groups) || (read && recovery.reading(waiter)));
 		self.cover();
 		let recovered: Vec<_> = self.recovered.iter().cloned().collect();
 		self.recovered = RangeSet::new();
@@ -887,9 +887,15 @@ impl Recovery {
 	}
 
 	/// Whether a stream of the subscription is still being read, which cancelling would cut.
-	pub(super) fn reading(&self) -> bool {
+	/// Parks `waiter` until none is.
+	pub(super) fn reading(&self, waiter: &kio::Waiter) -> bool {
 		match &self.state {
-			RecoveryState::Active { sub, .. } => sub.tail.read().is_reading(),
+			RecoveryState::Active { sub, .. } => (sub.tail)
+				.poll_ref(waiter, |tail| match tail.is_reading() {
+					true => Poll::Pending,
+					false => Poll::Ready(()),
+				})
+				.is_pending(),
 			_ => false,
 		}
 	}
