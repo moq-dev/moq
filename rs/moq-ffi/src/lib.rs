@@ -46,6 +46,17 @@ pub extern "C" fn moq_ffi_shutdown() {
 	ffi::shutdown();
 }
 
+/// Whether the runtime workers have ever started, which [`moq_ffi_shutdown`] does not undo.
+///
+/// The Python binding asks after a `fork`, whose child inherits a started runtime with none of
+/// its threads: any call that needs it, [`moq_ffi_shutdown`] included, would wait forever. This
+/// one only reads an atomic, so it is safe there. A runtime that has not started is still
+/// usable in the child, which starts its own.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_ffi_started() -> bool {
+	ffi::started()
+}
+
 /// Start the runtime on a clock that moves only by [`moq_ffi_test_clock_advance`].
 ///
 /// Test builds only (the `testing` feature), for host test suites that keep native time in

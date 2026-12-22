@@ -91,6 +91,7 @@ asyncio.run(main())
 See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/lib/layers) for the shared API (`moq`, `moq.media`, `moq.json`, `moq.audio`, `moq.video`).
 
 - **Async & lifecycle**: `async with` on a client/session drains gracefully on clean exit and cancels on exception. Await one `video.write()` at a time per encoder (`moq.Error.Busy` on overlap). Drop decoded `moq.video.Consumer` frames promptly to avoid stalling hardware decoder buffers.
+- **Fork before using moq**: a process forked after its parent used moq can't use it, and every new call raises `RuntimeError`. Fork first (importing moq and building a config are fine), or start workers with `multiprocessing.get_context("spawn")`, since `fork` is the Linux default before Python 3.14.
 - **Timestamps**: exact `moq.Timestamp(value, scale)` records (or `Timestamp.unscaled(key)` on untimed tracks); use `CatalogProducer.now()` for the broadcast clock.
 - **Stats**: `session.stats()` reports `version`, `rtt`, `estimated_send_rate_bps`, `bytes_sent`, `bytes_received`, `bytes_lost`, `packets_sent`, `packets_received`, `packets_lost`, and `datagrams_unrouted` (`None` when unavailable). Use `session.recv_bandwidth()` or `session.viewers()` for receive-rate estimates.
 - **Errors**: check `moq.is_auth(err)` and `moq.retry(err)` (`Retry.SAME`, `Retry.REROUTE`, `Retry.NEVER`); inspect `err.reason` and `err.details`. Exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKind.TOO_MANY_REQUESTS`.

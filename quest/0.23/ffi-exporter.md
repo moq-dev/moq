@@ -215,6 +215,14 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   [kixel-ai/rust2#364](https://github.com/kixel-ai/rust2/pull/364) mirrors it
   into the maintenance fork. The exporter's Python generator must retain this
   behavior too, rechecking against its design before the switch.
+- Python after `fork` (2026-12-21, from
+  [moq-dev/moq#12940](https://github.com/moq-dev/moq/issues/12940)): in a child
+  forked after the runtime started, every new call raises `RuntimeError`,
+  releasing an inherited handle does nothing, and the exit hook is skipped, so
+  the child exits. A call already awaiting at the fork is not covered. A child
+  forked earlier works normally. `moq_ffi/__init__.py` does this by replacing
+  the generated `_UniffiLib`, asking `moq_ffi_started`; the exporter's Python package must keep the behavior, and
+  `py/moq-ffi/tests/test_fork.py` must pass unchanged but for generated names.
 - Update the quests that name a `kixelated/uniffi-*` fork
   ([Generated C bindings](/quest/0.23/c/README.md)) to point at rust2, then
   archive the three forks.
