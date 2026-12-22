@@ -634,6 +634,49 @@ async fn an_unanswered_session_times_out_at_the_connect_deadline() {
 	}
 }
 
+/// The caller words the error of a dial past its deadline, whether the dial never connected or
+/// its session went unanswered, and that error is what the retry, the next dial, and giving up
+/// report. A dial that was never answered never started, so it keeps the policy's own.
+#[kio::test]
+async fn an_expired_dial_reports_the_callers_error() {
+	const TIMEOUT: Duration = Duration::from_secs(1);
+	for stalled in [Peer::Hang, Peer::Withhold] {
+		let peer = url("tcp://peer:1/");
+		let dials = Dials::new();
+		let failures = answer(&dials, |n| match n {
+			2 => Reply::Hold,
+			_ => Reply::Sign,
+		});
+		let mut config = config(Duration::ZERO, Some(TIMEOUT * 3));
+		config.timeout = Some(TIMEOUT);
+		let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let record = seen.clone();
+		let mut machine = established(
+			Reconnect::new(config, vec![peer.clone()], kio::clock::now())
+				.unwrap()
+				.with_dials(dials)
+				.with_expired(move |failure| {
+					record.lock().unwrap().push(failure);
+					TestError::Dial
+				}),
+		);
+		let ended = drive(&mut machine, &[(peer, stalled)], &mut Run::default(), |_| false).await;
+		let last = TestError::Dial.to_string();
+		assert!(
+			matches!(&ended, Some(Err(TestError::Policy(Failure::Exhausted { last: Some(cause), .. }))) if *cause == last),
+			"{ended:?}"
+		);
+		assert_eq!(
+			*seen.lock().unwrap(),
+			[Failure::Timeout(TIMEOUT), Failure::Timeout(TIMEOUT)]
+		);
+		assert_eq!(
+			*failures.lock().unwrap(),
+			[None, Some(last), Some(Failure::Timeout(TIMEOUT).to_string())]
+		);
+	}
+}
+
 /// A GOAWAY establishes the policy however soon it comes, since a refusal never drains a
 /// session. A client started while its relay drains follows the GOAWAY, and when the relay
 /// then exits, the replacement's close and the failed walks after it retry rather than end.

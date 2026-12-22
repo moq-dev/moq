@@ -24,9 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tls::Listen::configured` is public, so a listener given a shared `tls::Serve` can refuse other `listen.tls` settings.
 
 - `Connection::peer_identity`, the server certificate chain the live session's TLS dial (QUIC, WebTransport, `tls://`, or `wss://`) verified against `tls::Connect`'s trust, tracing `lineage()` to the custom root it verified against. `None` off TLS, with `insecure`, and for an `http://` dial that pinned a fingerprint fetched over plaintext. `tls::Connect::peer` builds the same identity for a dialer outside MoQ.
+- `Error::ConnectTimeoutFailures`, a connect timeout naming each address or transport that had already failed (`failover::Failure`), such as a rejected certificate on IPv4 while IPv6 never answers. It retries like `Error::ConnectTimeout`, which now means nothing had failed yet.
 
 ### Changed
 
+- WebSocket dials race the host's addresses and report each one that failed, as QUIC and TCP dials do. `connect.race` and `connect.resolution_delay` now apply to them.
 - Dedicated `tls://` listeners now report the negotiated ALPN in `Request::link().alpn`. Plain `tcp://` still reports `None`.
 - `Client::close` closes every QUIC endpoint when called, and the returned future only waits for the closes to go out, so the client's close stands over the cancel of a session dropped just before it.
 - `tls::Listen::server_config` builds through `load()`, so its certificate files reload in place like the QUIC listener's, each call starts a reload watcher that can fail with `Error::Watch`, and client roots always disable session resumption.

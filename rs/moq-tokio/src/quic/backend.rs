@@ -587,6 +587,7 @@ impl Client {
 		tls: &rustls::ClientConfig,
 		addr: crate::connect::Addr,
 		versions: &moq_net::Versions,
+		arm: crate::failover::Arm,
 	) -> Result<crate::client::Reached<web::Session>> {
 		let mut url = addr.url().clone();
 		let mut config = tls.clone();
@@ -684,7 +685,7 @@ impl Client {
 		// Race only the QUIC handshake: the winner alone performs the WebTransport
 		// CONNECT below, so the server sees a single request no matter how many
 		// addresses were dialed.
-		let connection = crate::failover::race(candidates, self.failover_delay, |addr| {
+		let connection = crate::failover::race(candidates, self.failover_delay, arm.race(), |addr| {
 			let connecting = self.quic.connect(&config, addr, &host_name);
 			if let Ok(connecting) = &connecting {
 				self.dialed(connecting);

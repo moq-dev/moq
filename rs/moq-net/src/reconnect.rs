@@ -40,7 +40,7 @@ mod tests;
 pub use dials::{Dial, Dials};
 pub use redirect::Redirect;
 
-use std::{collections::VecDeque, task::Poll, time::Duration};
+use std::{collections::VecDeque, panic::AssertUnwindSafe, task::Poll, time::Duration};
 
 use rand::RngExt;
 use url::Url;
@@ -684,11 +684,26 @@ impl<A: Clone, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Recon
 		self
 	}
 
+	/// Make the error of a dial that ran out its deadline with `expired`, in place of `E::from`.
+	///
+	/// The caller knows what a dial tried before its deadline, such as an address that refused
+	/// it, and the [`Failure`] does not. Called with [`Failure::Timeout`] or [`Failure::Attempt`]
+	/// once per expired dial, before [`Action::Abandon`] or, for a session its peer never
+	/// answered, before the next dial. The error then stands wherever the policy reports that
+	/// failure: [`Action::Retrying`], [`Action::Done`], [`Dial::failure`], and the message in
+	/// [`Failure::Exhausted`]. A dial still waiting on its [`Dial`] answer never started, so it
+	/// keeps `E::from`.
+	pub fn with_expired(mut self, expired: impl FnMut(Failure) -> E + Send + Sync + 'static) -> Self {
+		self.core.io.expired = Some(AssertUnwindSafe(Box::new(expired)));
+		self
+	}
+
 	fn build(config: Config, targets: Vec<A>, now: Instant, urls: Option<Urls<A>>) -> Result<Self, ConfigError> {
 		let io = Runtime {
 			urls,
 			tokens: None,
 			dials: None,
+			expired: None,
 		};
 		Ok(Self {
 			core: Core::new(config, targets, now, io)?,
@@ -900,8 +915,8 @@ where
 				}
 				Phase::Dialing(dialing) => match &dialing.deadline {
 					Some((at, failure)) if now >= *at => {
-						let failure = failure.clone();
-						self.fail(now, failure.into(), Verdict::Retry);
+						let err = self.io.expired(failure.clone());
+						self.fail(now, err, Verdict::Retry);
 						return Step::Abandon;
 					}
 					deadline => return Step::Wait(earliest(deadline.as_ref().map(|(at, _)| *at), handover)),
@@ -965,11 +980,11 @@ where
 					if let Some((at, failure)) = deadline
 						&& now >= *at
 					{
-						let failure = failure.clone();
+						let err = self.io.expired(failure.clone());
 						let index = live.index;
 						self.io.timeout(&live.session);
 						self.phase = Phase::Start;
-						self.attempt_failed(now, index, failure.into(), Verdict::Retry);
+						self.attempt_failed(now, index, err, Verdict::Retry);
 						continue;
 					}
 					let deadline = deadline.map(|(at, _)| *at);
@@ -1676,6 +1691,8 @@ trait Signer<A, E, P, D> {
 	fn answer(&mut self, pending: &P, waiter: &kio::Waiter) -> Poll<Result<Vec<auth::Token>, E>>;
 	fn attempt(&mut self, target: A, signed: Option<Vec<auth::Token>>) -> (Attempt<A>, Option<D>);
 	fn commit(&mut self, presented: Option<&D>);
+	/// The error of a started dial whose deadline passed.
+	fn expired(&mut self, failure: Failure) -> E;
 	fn close(&mut self);
 }
 
@@ -1683,7 +1700,14 @@ struct Runtime<A, E> {
 	urls: Option<Urls<A>>,
 	tokens: Option<auth::Tokens>,
 	dials: Option<Dials<E>>,
+	/// Makes an expired dial's error, from [`Reconnect::with_expired`].
+	///
+	/// Asserted so the policy stays unwind safe without asking it of the caller: the policy
+	/// changes nothing around the call that a panic could leave half done.
+	expired: Option<AssertUnwindSafe<Box<Expired<E>>>>,
 }
+
+type Expired<E> = dyn FnMut(Failure) -> E + Send + Sync;
 
 impl<A, E: Clone + From<Failure>> Signer<A, E, dials::Pending<E>, auth::Dial> for Runtime<A, E> {
 	fn urls(&self) -> Option<&Urls<A>> {
@@ -1708,6 +1732,12 @@ impl<A, E: Clone + From<Failure>> Signer<A, E, dials::Pending<E>, auth::Dial> fo
 		self.dials
 			.as_ref()
 			.map(|dials| dials.request(url.clone(), failure.cloned()))
+	}
+	fn expired(&mut self, failure: Failure) -> E {
+		match &mut self.expired {
+			Some(expired) => expired(failure),
+			None => failure.into(),
+		}
 	}
 	fn answer(&mut self, pending: &dials::Pending<E>, waiter: &kio::Waiter) -> Poll<Result<Vec<auth::Token>, E>> {
 		poll_answer(pending, waiter)
