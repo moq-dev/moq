@@ -800,7 +800,8 @@ impl<E: super::Catalog> Passthrough<E> {
 
 	fn pat_packet(&mut self, pkt: &[u8; TsPacket::SIZE]) -> crate::Result<()> {
 		// A section with a bad CRC is dropped: the passthrough reports no table health.
-		let Some(pat) = self.pat.push(pkt, &mut 0) else {
+		// The programs already follow a repeated table.
+		let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(pkt, &mut 0) else {
 			return Ok(());
 		};
 		let programs: Vec<_> = pat

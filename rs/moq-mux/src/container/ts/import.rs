@@ -567,7 +567,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}
 			}
 			let Some(packet) = demux.next() else { break };
-			self.packet(&packet)?;
+			let pat = packet.pat.is_some();
+			if let Err(err) = self.packet(&packet) {
+				if pat {
+					demux.refuse_pat();
+				}
+				return Err(err);
+			}
 		}
 		// Every packet this chunk completed is read: grade the input through its arrival.
 		self.health.flush();
@@ -798,7 +804,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			return Ok(());
 		};
 		if pid.as_u16() == Pid::PAT {
-			if let Some(pat) = &packet.pat {
+			// A repeated table is the one already followed.
+			if let Some(psi::PatUpdate::Changed(pat)) = &packet.pat {
 				self.handle_pat(pat)?;
 			}
 		} else if self.pmt.as_ref().is_some_and(|(pmt, _)| *pmt == pid) {
@@ -1845,7 +1852,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// reassembles that PMT and no other. A PAT naming another PID for the program moves the
 	/// reassembler there, and the catalog's `program.pmtPid` with it.
 	///
-	/// Every PAT is checked, so a program added mid-stream ends an unselected import, a
+	/// Every PAT that changed is checked, so a program added mid-stream ends an unselected import, a
 	/// selected program that disappears ends a selected one; media already published stays. A
 	/// PAT naming the program under another identity never reaches a [`decode_at`](Self::decode_at),
 	/// which restarts at it, so only an import reading one program of several refuses it.
@@ -3103,7 +3110,7 @@ impl Framer {
 }
 
 /// Reads whole PATs off PID 0: reassembles its sections, drops any whose CRC fails, and
-/// collects the rest until every section of a version is in.
+/// collects the rest until every section of a version is in. A clone shares what is collected.
 #[derive(Clone, Default)]
 pub(super) struct PatReader {
 	sections: SectionReassembler,
@@ -3112,23 +3119,27 @@ pub(super) struct PatReader {
 
 impl PatReader {
 	/// Consume one packet on PID 0, counting each section dropped for a bad CRC into
-	/// `crc_error`. Returns the whole PAT if this packet completed one.
-	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE], crc_error: &mut u64) -> Option<psi::Pat> {
+	/// `crc_error`. Returns whether the whole PAT this packet completed, if any, changed.
+	pub(super) fn push(&mut self, pkt: &[u8; TsPacket::SIZE], crc_error: &mut u64) -> Option<psi::PatUpdate> {
 		let mut sections = Vec::new();
 		self.sections.push(pkt, &mut sections);
-		let mut pat = None;
-		for section in sections {
+		sections.retain(|section| {
 			if section.first() != Some(&psi::PAT_TABLE_ID) {
-				continue;
+				return false;
 			}
-			if !psi::crc_ok(&section) {
+			let good = psi::crc_ok(section);
+			if !good {
 				*crc_error += 1;
 				tracing::warn!(pid = Pid::PAT, "dropped a PSI section with a bad CRC");
-				continue;
 			}
-			pat = self.table.section(&section).or(pat);
-		}
-		pat
+			good
+		});
+		self.table.push(sections.iter().map(Vec::as_slice))
+	}
+
+	/// Forget the table collected, so it reads as a change once every section comes round again.
+	pub(super) fn forget(&mut self) {
+		self.table = psi::PatAssembler::default();
 	}
 }
 
