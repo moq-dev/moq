@@ -545,9 +545,14 @@ impl Subscriber {
 	}
 
 	/// Whether an ordered read of a copy the reader keeps still waits for a group in `groups`,
-	/// past where that copy starts and under its cap; see [`track::Subscriber::owes`].
+	/// past where that copy starts and under its cap, or this read parked before handing one out;
+	/// see [`track::Subscriber::owes`].
 	pub(in super::super) fn owes(&self, groups: std::ops::Range<u64>, waiter: &kio::Waiter) -> bool {
-		self.reader().copies.iter().any(|copy| {
+		let reader = self.reader();
+		if reader.withheld.is_some_and(|withheld| groups.contains(&withheld)) {
+			return true;
+		}
+		reader.copies.iter().any(|copy| {
 			let groups = copy.start(groups.start)..groups.end.min(copy.end().unwrap_or(u64::MAX));
 			!groups.is_empty()
 				&& match &copy.sub {

@@ -4974,6 +4974,39 @@ fn a_group_landing_during_the_backfill_check_reopens_the_read() {
 	}
 }
 
+/// A front's ordered read parked before handing out 3, since a fill still owes 2, holds 3 back:
+/// an outer front that knows 2 was skipped counts 3 as owed rather than pass it.
+#[test]
+#[cfg(feature = "async")]
+fn a_front_owes_a_group_it_holds_behind_a_fill() {
+	let routes = Producer::new();
+	let logical = logical(&routes);
+	let a = received_copy();
+	routes.serve(a.consume());
+	let mut sub = subscribe(&logical, HOUR);
+	write(&a, 0);
+	assert_eq!(drain(&mut sub, true), [0]);
+	for key in 1..4 {
+		write(&a, key);
+	}
+	a.evict_expired_group(2);
+	let mut b = received_copy();
+	let fills = b.requests();
+	b.start_at(3).unwrap();
+	write(&b, 3);
+	routes.serve(b.consume());
+	assert_eq!(drain(&mut sub, true), [1]);
+	assert!(sub.owes(3..4, &fresh()));
+	fills
+		.poll_requested_fill(&fresh())
+		.map(|fill| fill.unwrap().unwrap().drop_groups(2..3))
+		.is_ready()
+		.then_some(())
+		.expect("2 is asked");
+	assert_eq!(drain(&mut sub, true), [3]);
+	assert!(!sub.owes(3..4, &fresh()));
+}
+
 #[test]
 #[cfg(feature = "async")]
 fn an_ordered_read_rechecks_a_drain_lost_to_a_route_failure() {

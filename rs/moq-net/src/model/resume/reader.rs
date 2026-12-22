@@ -81,6 +81,9 @@ pub(super) struct Reader {
 	pub(super) capped: kio::WaiterList,
 	/// Whether groups were ever asked for; until then the reader keeps no replaced copy.
 	pub(super) groups_read: bool,
+	/// The group the last ordered read parked before handing out, since a fill owed one below
+	/// it. A front reading this one as a copy counts it as owed; see [`Subscriber::owes`].
+	pub(super) withheld: Option<u64>,
 	/// The index of the serving copy's live groups its replaced copies are judged by; see
 	/// [`Serving`].
 	pub(super) live: Arc<track::Live>,
@@ -1382,6 +1385,7 @@ impl Reader {
 		let ordered = scan.ordered();
 		self.sync(waiter);
 		self.groups_read = true;
+		self.withheld = None;
 		let delivered = &mut record.delivered;
 		if !ordered && !record.skipped.is_empty() {
 			let bound = self.copies.last().and_then(|copy| copy.track.max_age_bound());
@@ -1592,7 +1596,10 @@ impl Reader {
 				match self.fill_owes_below(&waiting, &first, floor, delivered, waiter) {
 					Below::Clear => {}
 					// The fill's answer, its track giving the group up, or the budget wakes the read.
-					Below::Owed => return Some(Poll::Pending),
+					Below::Owed => {
+						self.withheld = Some(first.key());
+						return Some(Poll::Pending);
+					}
 					Below::Landed => return None,
 				}
 			}
