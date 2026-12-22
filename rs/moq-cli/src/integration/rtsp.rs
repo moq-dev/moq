@@ -5,7 +5,6 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use moq_rtsp::fake::{self, Media, Server};
-use tokio::io::AsyncReadExt;
 use tokio::process::Child;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -21,8 +20,25 @@ async fn running<T>(child: &mut Child, what: &str, step: impl Future<Output = T>
 	}
 }
 
+/// The importer's stderr, in a file so that a failure anywhere in the test can print all of it.
+struct Log(tempfile::NamedTempFile);
+
+impl Log {
+	fn read(&self) -> String {
+		std::fs::read_to_string(self.0.path()).expect("read the importer's stderr")
+	}
+}
+
+impl Drop for Log {
+	fn drop(&mut self) {
+		if std::thread::panicking() {
+			eprintln!("importer stderr:\n{}", self.read());
+		}
+	}
+}
+
 /// Start `moq import rtsp`, publishing `camera` from `rtsp` to the relay at `url`.
-fn import(url: &str, fingerprint: &str, rtsp: &str) -> Child {
+fn import(url: &str, fingerprint: &str, rtsp: &str, log: &Log) -> Child {
 	let mut command = super::moq();
 	// The guards on the host clock are for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
@@ -46,9 +62,10 @@ fn import(url: &str, fingerprint: &str, rtsp: &str) -> Child {
 			"--connect",
 			rtsp,
 		])
-		.env("RUST_LOG", "info")
+		// The publisher logs why a subscription ended only at debug.
+		.env("RUST_LOG", "info,moq_net::lite::publisher=debug")
 		.env("NO_COLOR", "1")
-		.stderr(Stdio::piped())
+		.stderr(Stdio::from(log.0.reopen().expect("open the importer's stderr")))
 		.kill_on_drop(true)
 		.spawn()
 		.expect("spawn moq")
@@ -152,13 +169,8 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 	ready.wait().await.expect("relay ready");
 
 	let server = Server::bind(vec![Media::H264 { sprop: true }, Media::Aac]).await;
-	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, server.url().as_str());
-	let mut stderr = child.stderr.take().expect("stderr");
-	let log = tokio::spawn(async move {
-		let mut log = String::new();
-		stderr.read_to_string(&mut log).await.expect("read stderr");
-		log
-	});
+	let log = Log(tempfile::NamedTempFile::new().expect("create the importer's stderr"));
+	let mut child = import(fixture.url.as_str(), &fixture.fingerprint, server.url().as_str(), &log);
 
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume();
@@ -175,7 +187,9 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 		.await
 		.expect("subscriber connects");
 
-	// The first session, whose RTP clock then resets mid-stream.
+	// The first session, whose RTP clock then resets mid-stream. Each prints its name, so a
+	// failure says which one it was in.
+	eprintln!("first session");
 	let mut session = running(&mut child, "the first PLAY", server.accept(90_000)).await;
 	start(&mut session, 90_000, b"first").await;
 	let catalogs = next_broadcast(&mut child, &consumer, &mut announced).await;
@@ -183,6 +197,7 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 	finished(&mut child, catalogs).await;
 
 	// The jump ends the run, and the import redials: a new session from RTP time zero.
+	eprintln!("second session, after the RTP clock reset");
 	let mut session = running(&mut child, "the second PLAY", server.accept(0)).await;
 	start(&mut session, 0, b"second").await;
 	let catalogs = next_broadcast(&mut child, &consumer, &mut announced).await;
@@ -190,12 +205,13 @@ async fn every_rtsp_session_is_a_fresh_broadcast() {
 	// The camera restarts: the session ends, and the import reconnects after its backoff.
 	session.close().await;
 	finished(&mut child, catalogs).await;
+	eprintln!("third session, after the camera restarted");
 	let mut session = running(&mut child, "the third PLAY", server.accept(0)).await;
 	start(&mut session, 0, b"third").await;
 	next_broadcast(&mut child, &consumer, &mut announced).await;
 
 	child.kill().await.expect("kill moq");
-	let log = log.await.expect("stderr task");
+	let log = log.read();
 	let mut identities: Vec<&str> = log
 		.lines()
 		.filter(|line| line.contains("publishing RTSP broadcast"))

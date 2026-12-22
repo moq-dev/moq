@@ -3,18 +3,12 @@ import { yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element.ts";
 import { waitFor } from "../../wait-for.test-util.ts";
+import { fake, stubDocument } from "../dom.test-util.ts";
 import { observeIndicators } from "../indicators.ts";
 import { unsupportedIndicator } from "./unsupported-indicator.ts";
 
 test("reports unsupported audio only when the broadcast has no video", async () => {
-	// The only DOM the component touches: a container holding a text span.
-	const container = { style: { display: "" }, setAttribute: () => {}, appendChild: () => {} };
-	const text = { textContent: "" };
-	const original = globalThis.document;
-	let created = 0;
-	globalThis.document = {
-		createElement: () => (created++ === 0 ? container : text),
-	} as unknown as Document;
+	using _document = stubDocument();
 
 	const video = {
 		catalog: new Signal<{ renditions: Record<string, { codec: string }> } | undefined>(undefined),
@@ -37,7 +31,8 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 
 	const effect = new Effect();
 	try {
-		unsupportedIndicator(effect, observeIndicators(effect, watch));
+		const container = fake(unsupportedIndicator(effect, observeIndicators(effect, watch)));
+		const text = container.children[0];
 		await waitFor(
 			() => container.style.display === "none",
 			(value) => value,
@@ -84,6 +79,5 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 		expect(text.textContent).toBe("This video codec is not supported by your browser: avc1.640028");
 	} finally {
 		effect.close();
-		globalThis.document = original;
 	}
 });

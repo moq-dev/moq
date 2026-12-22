@@ -66,7 +66,8 @@ export class Dial {
  * WebTransport, so none presents tokens signed for another.
  *
  * A URL never reached stops at its first failure, as with fixed tokens, reported on the
- * connection's `error` with no further dial to ask. Once a session was established, answering is
+ * connection's `error`, and asks again only when the connection retries, as on its `retry()` or a
+ * browser page coming back. Once a session was established, answering is
  * how a connection retries: it backs off and asks again, with the reason on
  * {@link Dial.failure}, until a dial {@link Dial.fail}s.
  */

@@ -121,7 +121,7 @@ struct Running {
 }
 
 /// A relay admitting through [`Tenants`], serving QUIC from one io_uring worker
-/// when `io_uring`, else from the shared Tokio listener.
+/// when `io_uring`, else from the default Tokio runtime.
 async fn start(io_uring: bool) -> Running {
 	let _ = rind_rustls::default_provider().install_default();
 	let tenants = Tenants::new();

@@ -165,6 +165,8 @@ test-env = { path = "../test-env" }
 # `test-util` enables `tokio::time::pause` so the TS round-trip test simulates the
 # exporter drain timeouts instantly instead of waiting on the wall clock.
 tokio = { workspace = true, features = ["test-util"] }
+# Prints the relay and client logs of a failed `integration::identities` test.
+tracing-subscriber = { workspace = true }
 # Plays the `announced` view's frames on a virtual terminal, scrolling included.
 vt100 = "0.18.1"
 workspace-hack = { path = "../workspace-hack" }

@@ -1,13 +1,13 @@
 //! The driver for [`kodecs_srt`]'s sans-io state machines.
 //!
-//! A [`Listener`] owns a UDP socket and feeds its datagrams to a [`MultiplexListener`].
-//! It hands each handshake to [`Server`](crate::Server) as an [`Incoming`] and forwards
+//! A [`Listener`] reads a UDP socket, or its share of a port demuxed beside QUIC, and feeds the
+//! datagrams to a [`MultiplexListener`]. It hands each handshake to [`Server`](crate::Server) as an [`Incoming`] and forwards
 //! each open connection's datagrams to its own task. [`call`] dials a listener from a
 //! socket of its own. A [`Connection`] is the handle to a task driving one [`DuplexConnection`].
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use bytes::Bytes;
 use kio::clock::{self, Instant};
 use kodecs_srt::access::RejectReason;
 use kodecs_srt::caller::{ConclusionStep, Connect, InductionStep};
-use kodecs_srt::connection::{self, ConnectionSettings, DuplexConnection};
+use kodecs_srt::connection::{self, Close, ConnectionSettings, DuplexConnection};
 use kodecs_srt::listener::{
 	AccessControlRequest, AccessControlResponse, Action, Input, MultiplexListener, NextInputContext, SessionId,
 };
@@ -27,8 +27,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 mod udp;
 
-pub(crate) use udp::Network;
-use udp::Socket;
+use udp::Route;
+pub(crate) use udp::{Network, Socket};
+#[cfg(test)]
+pub(crate) use udp::{SHARED_PAYLOAD, SRT_PAYLOAD};
 
 /// Payloads queued each way between a [`Connection`] and its task.
 const DATA_QUEUE: usize = 128;
@@ -83,25 +85,39 @@ impl Clock {
 /// Dropping it closes the connection once what was sent has been delivered or given up on.
 pub(crate) struct Connection {
 	settings: ConnectionSettings,
+	max_payload: usize,
 	send: mpsc::Sender<(Instant, Bytes)>,
 	received: mpsc::Receiver<(Instant, Bytes)>,
 	statistics: watch::Receiver<SocketStatistics>,
 	/// Ends the connection at once instead of draining it; see [`abort`](Self::abort).
 	abort: oneshot::Sender<()>,
+	/// Why the connection closed, sent before `received` ends; see [`ended`](Self::ended).
+	closed: oneshot::Receiver<Close>,
 }
 
 impl Connection {
-	fn spawn(connection: connection::Connection, clock: Clock, socket: Arc<Socket>, packets: Packets) -> Self {
+	/// Drive `connection` on its own task, answering from `local` until the peer reaches another
+	/// local address.
+	fn spawn(
+		connection: connection::Connection,
+		clock: Clock,
+		socket: Arc<Socket>,
+		local: Option<IpAddr>,
+		packets: Packets,
+	) -> Self {
 		let settings = connection.settings.clone();
+		let max_payload = socket.max_payload();
 		let (send, outgoing) = mpsc::channel(DATA_QUEUE);
 		let (released, received) = mpsc::channel(DATA_QUEUE);
 		let (report, statistics) = watch::channel(SocketStatistics::default());
 		let (abort, aborted) = oneshot::channel();
+		let (close, closed) = oneshot::channel();
 		let task = Task {
 			connection: DuplexConnection::new(connection),
 			clock,
 			socket,
 			buffer: Vec::new(),
+			local,
 			packets,
 			outgoing,
 			released,
@@ -109,7 +125,10 @@ impl Connection {
 			aborted,
 		};
 		udp::spawn(async move {
-			let (held, released) = task.run().await;
+			let (held, released, cause) = task.run().await;
+			if let Some(cause) = cause {
+				let _ = close.send(cause);
+			}
 			// The connection is over and has let go of its socket, the network and the handle's
 			// sends, so the last payload waits only for the handle to take it or drop.
 			if let Some((at, payload)) = held {
@@ -118,10 +137,12 @@ impl Connection {
 		});
 		Self {
 			settings,
+			max_payload,
 			send,
 			received,
 			statistics,
 			abort,
+			closed,
 		}
 	}
 
@@ -135,6 +156,11 @@ impl Connection {
 	/// What the handshake settled on, including each direction's TSBPD latency.
 	pub fn settings(&self) -> &ConnectionSettings {
 		&self.settings
+	}
+
+	/// The most a payload should carry to reach the peer, a whole number of TS packets.
+	pub fn max_payload(&self) -> usize {
+		self.max_payload
 	}
 
 	/// Queue `payload` to go out with `at` as its origin time, which the receiver's TSBPD
@@ -158,6 +184,17 @@ impl Connection {
 		self.received.recv().await
 	}
 
+	/// Once [`recv`](Self::recv) has ended, whether the peer meant it to: an error unless the
+	/// peer shut the connection down.
+	pub async fn ended(&mut self) -> io::Result<()> {
+		let (kind, reason) = match (&mut self.closed).await {
+			Ok(Close::Shutdown) => return Ok(()),
+			Ok(Close::PeerIdle) => (io::ErrorKind::TimedOut, "the SRT peer went silent"),
+			_ => (io::ErrorKind::ConnectionAborted, "the SRT connection failed"),
+		};
+		Err(io::Error::new(kind, reason))
+	}
+
 	/// The connection's statistics, reported every statistics interval and once more as it ends.
 	pub fn statistics(&self) -> watch::Receiver<SocketStatistics> {
 		self.statistics.clone()
@@ -166,27 +203,45 @@ impl Connection {
 
 /// Where a connection's task reads its datagrams from.
 enum Packets {
-	/// A caller's own socket, whether it is IPv6, and a buffer to read into.
-	Socket(Arc<Socket>, bool, Vec<u8>),
+	/// A caller's own socket, and a buffer to read into.
+	Socket(Arc<Socket>, Vec<u8>),
 	/// A listener's socket, through the listener's task, which closes it to end the connection.
-	Listener(mpsc::Receiver<(Packet, SocketAddr)>),
+	Listener {
+		packets: mpsc::Receiver<Delegated>,
+		/// Keeps a demuxed port routing the caller to SRT until the connection ends.
+		_route: Route,
+	},
 }
 
+/// A datagram the listener hands an open connection, with the local address it arrived on
+/// where a demuxed port reports it.
+type Delegated = (Packet, SocketAddr, Option<IpAddr>);
+
 impl Packets {
-	/// The next datagram, or `None` once the listener drops the connection.
-	async fn recv(&mut self) -> Option<ReceivePacketResult> {
+	/// The next datagram, with its local address where known, or `None` once the listener drops
+	/// the connection.
+	async fn recv(&mut self) -> Option<(ReceivePacketResult, Option<IpAddr>)> {
 		match self {
-			Self::Socket(socket, ipv6, buffer) => Some(receive(socket, *ipv6, buffer).await),
-			Self::Listener(packets) => Some(Ok(packets.recv().await?)),
+			Self::Socket(socket, buffer) => receive(socket, buffer).await,
+			Self::Listener { packets, .. } => {
+				let (packet, from, local) = packets.recv().await?;
+				Some((Ok((packet, from)), local))
+			}
 		}
 	}
 }
 
-/// Send one packet. The protocol recovers from a send failure as it would from a lost datagram.
-async fn send(socket: &Socket, buffer: &mut Vec<u8>, (packet, to): &(Packet, SocketAddr)) -> io::Result<()> {
+/// Send one packet, from `local` where given. The protocol recovers from a send failure as it
+/// would from a lost datagram.
+async fn send(
+	socket: &Socket,
+	buffer: &mut Vec<u8>,
+	(packet, to): &(Packet, SocketAddr),
+	local: Option<IpAddr>,
+) -> io::Result<()> {
 	buffer.clear();
 	packet.serialize(buffer);
-	let sent = socket.send_to(buffer, *to).await;
+	let sent = socket.send_to(buffer, *to, local).await;
 	if let Err(err) = &sent {
 		tracing::debug!(%to, %err, "failed to send an SRT packet");
 	}
@@ -198,12 +253,17 @@ fn invalid_options(err: OptionsError) -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidInput, err)
 }
 
-/// Receive and parse one datagram on a socket bound to an IPv6 address if `ipv6`.
-async fn receive(socket: &Socket, ipv6: bool, buffer: &mut Vec<u8>) -> ReceivePacketResult {
+/// Receive and parse one datagram, with the local address it arrived on where known, or `None`
+/// once a demuxed port is released.
+async fn receive(socket: &Socket, buffer: &mut Vec<u8>) -> Option<(ReceivePacketResult, Option<IpAddr>)> {
 	buffer.resize(MAX_DATAGRAM, 0);
-	let (size, from) = socket.recv_from(buffer).await?;
-	let packet = Packet::parse(&mut &buffer[..size], ipv6)?;
-	Ok((packet, from))
+	let (size, from, local) = match socket.recv_from(buffer).await {
+		Ok(received) => received?,
+		Err(err) => return Some((Err(err.into()), None)),
+	};
+	// A handshake's addresses are laid out by the family its sender reached us over.
+	let packet = Packet::parse(&mut &buffer[..size], from.is_ipv6());
+	Some((packet.map(|packet| (packet, from)).map_err(Into::into), local))
 }
 
 /// The task behind a [`Connection`].
@@ -213,6 +273,8 @@ struct Task {
 	socket: Arc<Socket>,
 	/// Reused to serialize each packet.
 	buffer: Vec<u8>,
+	/// The local address the peer last reached, which a demuxed wildcard port answers from.
+	local: Option<IpAddr>,
 	packets: Packets,
 	outgoing: mpsc::Receiver<(Instant, Bytes)>,
 	released: mpsc::Sender<(Instant, Bytes)>,
@@ -227,8 +289,15 @@ impl Task {
 	/// the handle's sends: a handle that stops reading backs the peer off through flow control
 	/// rather than stalling the connection.
 	///
-	/// Returns the payload still waiting for room when the connection ended, with where it goes.
-	async fn run(mut self) -> (Option<(kodecs_srt::Instant, Bytes)>, mpsc::Sender<(Instant, Bytes)>) {
+	/// Returns the payload still waiting for room when the connection ended, with where it goes,
+	/// and why it closed, or `None` if the listener dropped it first.
+	async fn run(
+		mut self,
+	) -> (
+		Option<(kodecs_srt::Instant, Bytes)>,
+		mpsc::Sender<(Instant, Bytes)>,
+		Option<Close>,
+	) {
 		// Until the handle drops, which asks the connection to flush and close.
 		let mut sending = true;
 		// A payload TSBPD released, waiting for room in `released`.
@@ -245,7 +314,7 @@ impl Task {
 				continue;
 			}
 			if let Some(packet) = self.connection.next_packet(now) {
-				let _ = send(&self.socket, &mut self.buffer, &packet).await;
+				let _ = send(&self.socket, &mut self.buffer, &packet, self.local).await;
 				continue;
 			}
 			if held.is_none() {
@@ -264,7 +333,8 @@ impl Task {
 					}
 				}
 				packet = self.packets.recv() => match packet {
-					Some(packet) => {
+					Some((packet, local)) => {
+						self.local = local.or(self.local);
 						self.connection.handle_packet_input(self.clock.now(), packet);
 					}
 					None => break,
@@ -289,7 +359,7 @@ impl Task {
 		self.report.send_replace(self.connection.statistics().clone());
 		#[cfg(feature = "_sim")]
 		crate::sim::ended(self.connection.statistics());
-		(held, self.released)
+		(held, self.released, self.connection.close_cause())
 	}
 
 	/// Send the peer a shutdown and stop. kodecs-srt has no public abort, and its idle timeout
@@ -298,7 +368,7 @@ impl Task {
 		let now = self.clock.now();
 		self.connection.on_peer_idle_timeout(now);
 		while let Some(packet) = self.connection.next_packet(now) {
-			let _ = send(&self.socket, &mut self.buffer, &packet).await;
+			let _ = send(&self.socket, &mut self.buffer, &packet, self.local).await;
 		}
 	}
 }
@@ -309,6 +379,8 @@ impl Task {
 pub(crate) struct Incoming {
 	/// Which of its address's handshakes this is: kodecs-srt applies no answer to a later one.
 	session: SessionId,
+	/// The local address it arrived on, where a demuxed port reports it.
+	local: Option<IpAddr>,
 	request: AccessControlRequest,
 	/// Taken by the answer, so the handshake is answered at most once.
 	responses: Option<mpsc::UnboundedSender<Response>>,
@@ -320,6 +392,7 @@ type Opened = oneshot::Sender<Result<Connection, RejectReason>>;
 /// An answer to an [`Incoming`], and where to deliver its connection if it opens.
 struct Response {
 	session: SessionId,
+	local: Option<IpAddr>,
 	answer: AccessControlResponse,
 	accepted: Option<Opened>,
 }
@@ -354,6 +427,7 @@ impl Incoming {
 	fn answer(&mut self, answer: AccessControlResponse, accepted: Option<Opened>) -> io::Result<()> {
 		let response = Response {
 			session: self.session,
+			local: self.local,
 			answer,
 			accepted,
 		};
@@ -372,7 +446,7 @@ impl Drop for Incoming {
 	}
 }
 
-/// An SRT listener on one UDP socket, yielding each handshake as an [`Incoming`].
+/// An SRT listener on one UDP port, yielding each handshake as an [`Incoming`].
 ///
 /// Its task outlives it while any connection it opened, or handshake it yielded, is still
 /// around, so dropping the listener stops only new handshakes.
@@ -385,7 +459,20 @@ impl Listener {
 	/// Bind `addr` on `network` and start listening, with `options` for every connection.
 	pub async fn bind(network: &Network, addr: SocketAddr, options: SocketOptions) -> io::Result<Self> {
 		let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
-		let socket = Arc::new(network.bind(addr).await?);
+		Self::start(network.bind(addr).await?, settings)
+	}
+
+	/// Listen on the SRT share of a demuxed port, with `options` for every connection, on the
+	/// current tokio runtime.
+	#[cfg(feature = "demux")]
+	pub fn feed(srt: moq_tokio::quic::demux::Srt, options: SocketOptions) -> io::Result<Self> {
+		let settings = ConnInitSettings::try_from(options).map_err(invalid_options)?;
+		// Its task runs on the caller's runtime, which a synchronous constructor can't assume.
+		tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+		Self::start(Socket::Fed(srt), settings)
+	}
+
+	fn start(socket: Socket, settings: ConnInitSettings) -> io::Result<Self> {
 		let local_addr = socket.local_addr()?;
 		let (requests_tx, requests) = mpsc::channel(REQUEST_QUEUE);
 		let (responses_tx, responses) = mpsc::unbounded_channel();
@@ -393,8 +480,7 @@ impl Listener {
 		let task = ListenerTask {
 			listener: MultiplexListener::new(clock.now(), local_addr, settings, &mut rand::rng()),
 			clock,
-			socket,
-			ipv6: local_addr.is_ipv6(),
+			socket: Arc::new(socket),
 			requests: requests_tx,
 			responses_tx,
 			responses,
@@ -409,7 +495,7 @@ impl Listener {
 		self.local_addr
 	}
 
-	/// The next handshake.
+	/// The next handshake, or `None` once a demuxed port is released.
 	pub async fn accept(&mut self) -> Option<Incoming> {
 		self.requests.recv().await
 	}
@@ -420,13 +506,12 @@ struct ListenerTask {
 	listener: MultiplexListener,
 	clock: Clock,
 	socket: Arc<Socket>,
-	ipv6: bool,
 	requests: mpsc::Sender<Incoming>,
 	/// Cloned into each [`Incoming`]; unbounded because each holds one answer at most.
 	responses_tx: mpsc::UnboundedSender<Response>,
 	responses: mpsc::UnboundedReceiver<Response>,
 	/// Each open connection's datagram queue.
-	open: HashMap<SessionId, mpsc::Sender<(Packet, SocketAddr)>>,
+	open: HashMap<SessionId, mpsc::Sender<Delegated>>,
 }
 
 impl ListenerTask {
@@ -437,15 +522,18 @@ impl ListenerTask {
 		// Where an acceptance in `input` delivers its connection: the listener opens it, or
 		// refuses it, in answer to that input alone.
 		let mut accepted = None;
+		// The local address `input` arrived on, or its handshake did, which its answer leaves from.
+		let mut local = None;
 		loop {
 			let action = self.listener.handle_input(self.clock.now(), input);
 			let opening: Option<(SessionId, Opened)> = accepted.take();
 			let next = NextInputContext::for_action(&action);
 			let result = match action {
-				Action::SendPacket(packet) => send(&self.socket, &mut out, &packet).await.map_err(drop),
+				Action::SendPacket(packet) => send(&self.socket, &mut out, &packet, local).await.map_err(drop),
 				Action::RequestAccess(session, request) => {
 					let incoming = Incoming {
 						session,
+						local,
 						request,
 						responses: Some(self.responses_tx.clone()),
 					};
@@ -464,17 +552,28 @@ impl ListenerTask {
 					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
 						let _ = accepted.send(Err(reason));
 					}
-					send(&self.socket, &mut out, &packet).await.map_err(drop)
+					send(&self.socket, &mut out, &packet, local).await.map_err(drop)
 				}
 				Action::OpenConnection(session, opened) => {
 					let (packet, connection) = *opened;
+					// Before answering, so nothing the caller sends after the answer reaches another
+					// stack on a demuxed port.
+					let route = self.socket.route(connection.settings.remote);
 					// Conclude before the connection can send anything the caller isn't ready for.
 					if let Some(packet) = packet {
-						let _ = send(&self.socket, &mut out, &packet).await;
+						let _ = send(&self.socket, &mut out, &packet, local).await;
 					}
 					let (packets, queue) = mpsc::channel(PACKET_QUEUE);
-					let connection =
-						Connection::spawn(connection, self.clock, self.socket.clone(), Packets::Listener(queue));
+					let connection = Connection::spawn(
+						connection,
+						self.clock,
+						self.socket.clone(),
+						local,
+						Packets::Listener {
+							packets: queue,
+							_route: route,
+						},
+					);
 					// If the acceptor gave up, dropping the connection closes it.
 					if let Some((_, accepted)) = opening.filter(|(accepted, _)| *accepted == session) {
 						let _ = accepted.send(Ok(connection));
@@ -485,7 +584,8 @@ impl ListenerTask {
 				Action::DelegatePacket(session, packet) => match self.open.get(&session) {
 					Some(packets) if !packets.is_closed() => {
 						// A full queue drops the datagram, as a congested network would.
-						let _ = packets.try_send(packet);
+						let (packet, from) = packet;
+						let _ = packets.try_send((packet, from, local));
 						Ok(())
 					}
 					// The connection ended; the listener drops its session.
@@ -505,15 +605,24 @@ impl ListenerTask {
 						biased;
 						// kodecs-srt applies no answer that outlived its handshake.
 						Some(response) = self.responses.recv() => {
+							local = response.local;
 							accepted = response.accepted.map(|accepted| (response.session, accepted));
 							Input::AccessResponse(Some((response.session, response.answer)))
 						}
 						// Ahead of the socket, so sustained traffic can't starve it.
 						_ = clock::sleep_until(self.clock.to_kio(deadline)) => {
 							self.open.retain(|_, packets| !packets.is_closed());
+							local = None;
 							Input::Timer
 						}
-						packet = receive(&self.socket, self.ipv6, &mut buffer) => Input::Packet(packet),
+						received = receive(&self.socket, &mut buffer) => match received {
+							Some((packet, at)) => {
+								local = at;
+								Input::Packet(packet)
+							}
+							// The demuxed port is gone, and every session on it.
+							None => break,
+						},
 					};
 					continue;
 				}
@@ -547,12 +656,12 @@ pub(crate) async fn call(
 	options: SocketOptions,
 ) -> io::Result<Connection> {
 	let (connection, clock, socket) = connect(network, remote, stream_id, options).await?;
-	let ipv6 = remote.is_ipv6();
 	Ok(Connection::spawn(
 		connection,
 		clock,
 		socket.clone(),
-		Packets::Socket(socket, ipv6, Vec::new()),
+		None,
+		Packets::Socket(socket, Vec::new()),
 	))
 }
 
@@ -579,22 +688,21 @@ async fn handshake(
 	let clock = Clock::start();
 	let connect = Connect::new(remote, local.ip(), settings, stream_id, &mut rand::rng());
 
-	let ipv6 = local.is_ipv6();
 	let handshake = async {
 		let mut buffer = Vec::new();
 		let mut out = Vec::new();
 		let (mut induction, packet) = connect.start();
-		let _ = send(socket, &mut out, &packet).await;
+		let _ = send(socket, &mut out, &packet, None).await;
 		let mut tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
 		let mut conclusion = loop {
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
 					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
-					let _ = send(socket, &mut out, &induction.retransmit()).await;
+					let _ = send(socket, &mut out, &induction.retransmit(), None).await;
 				}
-				packet = receive(socket, ipv6, &mut buffer) => match induction.handle_packet(packet, clock.now()) {
+				Some((packet, _)) = receive(socket, &mut buffer) => match induction.handle_packet(packet, clock.now()) {
 					InductionStep::Concluding(next, packet) => {
-						let _ = send(socket, &mut out, &packet).await;
+						let _ = send(socket, &mut out, &packet, None).await;
 						break next;
 					}
 					InductionStep::Pending(next) => induction = next,
@@ -611,9 +719,9 @@ async fn handshake(
 			tokio::select! {
 				_ = clock::sleep_until(tick) => {
 					tick = Instant::now().saturating_add(HANDSHAKE_RETRY);
-					let _ = send(socket, &mut out, &conclusion.retransmit(clock.now())).await;
+					let _ = send(socket, &mut out, &conclusion.retransmit(clock.now()), None).await;
 				}
-				packet = receive(socket, ipv6, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
+				Some((packet, _)) = receive(socket, &mut buffer) => match conclusion.handle_packet(packet, clock.now()) {
 					ConclusionStep::Connected(connection) => return Ok(connection),
 					ConclusionStep::Rejected(reject) => {
 						return Err(io::Error::new(io::ErrorKind::ConnectionRefused, reject));

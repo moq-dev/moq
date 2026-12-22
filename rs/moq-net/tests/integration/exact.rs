@@ -329,6 +329,36 @@ async fn disjoint(version: &str) {
 	assert!(read.is_err(), "{version}: read {read:?}");
 }
 
+/// The peer may ask only for `room/a/b`, which a claim filed at exact `room/a` alone never serves:
+/// it is told of the path while a copy of the same identity covering `room` serves it, and loses
+/// it with the copy, though the more specific claim, which it is told by, never changes.
+#[kio::test]
+async fn a_lite07_peer_is_told_an_exact_claim_only_while_a_copy_serves_it() {
+	let source = produce_origin(1);
+	let viewer = produce_origin(2);
+	let options = || origin::RouteOptions::default().with_identity("shared".parse().unwrap(), 0);
+	let at = |path: &str| vec![Path::new(path).unwrap()];
+	let _alone = source
+		.scope_exact("", &at("room/a"))
+		.unwrap()
+		.claim("room/a", options())
+		.unwrap();
+	let answered = source.consume().scope_exact("", &at("room/a/b")).unwrap();
+	let _link = link("moq-lite-07".parse().unwrap(), answered, &viewer).await;
+	let listed = async || {
+		// Past the debounce a lost claim waits out.
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		listed(&mut viewer.consume().routes()).await
+	};
+	assert!(listed().await.is_empty());
+	for _ in 0..2 {
+		let copy = source.claim("room", options()).unwrap();
+		assert_eq!(listed().await, ["room/a/b"]);
+		drop(copy);
+		assert!(listed().await.is_empty());
+	}
+}
+
 /// The viewer reads through a relay that takes the source through a handle limited to exact
 /// `room`, each hop on its own version.
 async fn relayed(first: &str, second: &str) {

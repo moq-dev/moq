@@ -129,6 +129,10 @@ class GroupState {
 	// The source copy's access record in its track's cache, while cached. A mirror shares its
 	// source's, so its reads count as accesses.
 	charge?: Charge;
+	// The budget in milliseconds of the fill that delivered the source copy, infinite for one that
+	// asked under none, or false for the live feed's: undefined for a group no track has taken.
+	// Mirrors the Rust `Alive::filled`.
+	filled?: number | false;
 	compressed?: boolean;
 	flate?: Compression;
 	// The owning track's info, which every frame's timestamp must `rescaleIn` to: a timed track's
@@ -528,6 +532,7 @@ export class Producer {
 				}
 				mirror.from = mirror.total.peek();
 				mirror.charge = state.charge;
+				mirror.filled = state.filled;
 				if (state.compressed) {
 					mirror.flate = state.flate;
 					mirror.open = state.open;
@@ -624,6 +629,9 @@ export class Producer {
 		hooks.chargeGroup = (group, charge) => {
 			group.#state.charge = charge;
 		};
+		hooks.markFilled = (group, filled) => {
+			group.#state.filled = filled;
+		};
 		hooks.limitGroup = (group, frames) => {
 			// A closed group takes no more frames, but one already past the cap still
 			// contradicts the end.
@@ -664,6 +672,7 @@ export class Producer {
 		dst.open = this.#state.open;
 		dst.compressed = this.#state.compressed;
 		dst.charge = this.#state.charge;
+		dst.filled = this.#state.filled;
 		// A track restamps its own mirror with when the group joined it.
 		dst.created = this.#state.created;
 		if (this.#state.index === this.#state.offset && !headShed(this.#state.frames.peek().first)) {
@@ -726,6 +735,7 @@ export class Producer {
 		dst.open = state.open;
 		dst.compressed = state.compressed;
 		dst.charge = state.charge;
+		dst.filled = state.filled;
 		dst.track = state.track;
 		dst.created = state.created;
 		dst.offset = state.index;
@@ -1859,6 +1869,7 @@ export class Consumer {
 			group.#expiry = expiry;
 		};
 		hooks.groupExpiry = (group) => group.#expiry;
+		hooks.groupFilled = (group) => group.#state.filled;
 		hooks.groupFailed = (group) => group.#failed();
 		hooks.recoverGroup = (group, recover) => {
 			group.#recover = recover;

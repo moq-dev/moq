@@ -942,7 +942,9 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 		other => return Err(Error::UnsupportedSynthesis(format!("audio codec {:?}", other))),
 	};
 
-	Ok(build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry))
+	let mut trak = build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry);
+	trak.mdia.mdhd.language = crate::container::lang::terminology(config.lang.as_deref());
+	Ok(trak)
 }
 
 /// All-ones: the ISO/IEC 14496-12 spelling of "duration not known up front", which is always
@@ -1077,6 +1079,8 @@ fn build_mdia(timescale: u32, handler: &[u8; 4], is_video: bool, sample_entry: m
 	mp4_atom::Mdia {
 		mdhd: mp4_atom::Mdhd {
 			timescale,
+			// An empty language packs to 0, the old Macintosh code for English.
+			language: crate::container::lang::UNDETERMINED.into(),
 			..Default::default()
 		},
 		hdlr: mp4_atom::Hdlr {
@@ -1475,7 +1479,7 @@ mod tests {
 						)
 						.unwrap();
 						let mut traks = Vec::new();
-						extract_init(&Bytes::from(init), 1, &mut None, &mut traks, &mut Vec::new()).unwrap();
+						extract_init(&Bytes::from(init), 1, None, &mut None, &mut traks, &mut Vec::new()).unwrap();
 						trak = traks.pop().unwrap();
 					}
 					let init = encode_init(None, vec![trak], Vec::new()).unwrap();

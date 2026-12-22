@@ -3,7 +3,7 @@
 `main` is the trunk; `release` is what ships, and release-plz and every branch-triggered publish run only there.
 
 After the `0.22.0` cut, which still waits on every break planned for it, each release cycle runs in two phases by kind of change, recorded as `phase` in `version.json`: `additive` work first, then `breaking` changes (API and wire together).
-An API break is what a published consumer adapts to when it rebuilds: the public Rust, JS, or bindings API, CLI flags, config keys, and environment variables.
+An API break is what a published consumer adapts to when it rebuilds: the public Rust, JS, or bindings API, a raised minimum runtime or toolchain (`requires-python`, `rust-version`, `engines`), CLI flags, config keys, and environment variables.
 A wire change is what a deployed peer adapts to without rebuilding: a frozen wire version, the hang catalog JSON, or a stored or exported container format.
 The maintainer opens the next phase with a PR that changes `phase`. After the `0.22.0` cut, and after the breaking cut that ends each cycle, a PR on `main` sets it to `additive` once the cut has merged into `release` and every package it bumps is published (crates.io, npm, and the `libmoq-v*`/`moq-ffi-v*` GitHub releases): the cut PR itself carries breaks, so its API diff must only report, and the API diff's baselines are those published versions, so an earlier reset fails Nightly's `--deny` on every break the cut shipped.
 `main` can be cut on demand in the additive phase; in the breaking phase it is cut only once its API and wire changes are final, so breaking work comes last and stays short.

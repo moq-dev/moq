@@ -69,7 +69,8 @@ export async function generate(
 	// typedoc-vitepress-theme declares `docsRoot` without typing it.
 	const options: TypeDocOptions & PluginOptions & { docsRoot: string } = {
 		entryPointStrategy: "packages",
-		entryPoints: packages,
+		// Globs, so `/` separators even on Windows.
+		entryPoints: packages.map(normalizePath),
 		// Each package converts with these alone.
 		packageOptions: {
 			// `@internal` is how the workspace hides a symbol (`stripInternal`).
@@ -112,7 +113,7 @@ export async function generate(
 	app.renderer.on(MarkdownPageEvent.END, finish);
 
 	const dirs = new Map<string, string>();
-	for (const dir of packages) dirs.set(manifest(dir).name, relative(root, dir));
+	for (const dir of packages) dirs.set(manifest(dir).name, normalizePath(relative(root, dir)));
 	app.on(Application.EVENT_PROJECT_REVIVE, (project) => {
 		// Packages mode names a package's `.` entrypoint "" and the rest by subpath; name each by its import specifier.
 		for (const pkg of project.children ?? []) {

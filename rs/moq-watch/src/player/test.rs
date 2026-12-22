@@ -755,3 +755,195 @@ async fn lookahead_plays_through_a_blackout() {
 	writer.await.unwrap();
 	assert_eq!(count, 401 * PACKET);
 }
+
+/// List a video rendition whose track nothing serves, so subscribing to it fails.
+fn missing(catalog: &mut catalog::Producer, name: &str, height: u32) {
+	let mut config = VideoConfig::new(VideoCodec::VP8);
+	config.container = hang::catalog::Container::Legacy;
+	config.coded_width = Some(height * 16 / 9);
+	config.coded_height = Some(height);
+	catalog
+		.mutate(
+			|catalog| {
+				catalog.video.renditions.insert(name.to_string(), config);
+			},
+			None,
+		)
+		.unwrap();
+}
+
+/// A track failing takes the player offline with the reason, which another publisher clears
+/// once it plays, not as soon as it comes online.
+#[tokio::test(start_paused = true)]
+async fn a_failure_lasts_until_another_publisher_plays() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, catalog) = publish(&origin);
+	let mut rendition = video(&route, &catalog, "video", 360, None);
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	assert_eq!(player.failure(), None);
+
+	drop(rendition);
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert!(player.failure().is_some());
+	drop((route, catalog));
+
+	let (route, catalog) = publish(&origin);
+	let mut rendition = video(&route, &catalog, "video", 360, None);
+	until(&mut player, |player| player.catalog().is_some()).await;
+	assert!(player.failure().is_some(), "nothing played yet");
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| player.failure().is_none()).await;
+	assert!(player.stats().video.is_some());
+	drop((route, catalog));
+}
+
+/// A half whose only rendition failed before its first frame is a failure while the other
+/// plays on, and once it finishes.
+#[tokio::test(start_paused = true)]
+async fn a_half_that_never_opens_is_a_failure() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	missing(&mut catalog, "video", 360);
+	let mut speech = audio(&route, &catalog);
+	speech.write(packet(0)).unwrap();
+	until(&mut player, |player| player.failure().is_some()).await;
+	assert!(player.failure().unwrap().contains("video `video`"));
+	assert!(matches!(player.status(), Status::Online(_)));
+
+	let _finished = speech.finish().unwrap();
+	catalog.finish().unwrap();
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert!(player.failure().is_some());
+}
+
+/// Falling back past a rendition that failed is no failure, nor is a codec nothing decodes or a
+/// container nothing reads.
+#[tokio::test(start_paused = true)]
+async fn a_fallback_or_an_unplayable_rendition_is_no_failure() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	missing(&mut catalog, "high", 1080);
+	let mut low = video(&route, &catalog, "low", 360, None);
+	catalog
+		.mutate(
+			|catalog| {
+				let config = AudioConfig::new(AudioCodec::Unknown("nothing".into()), SAMPLE_RATE, 1);
+				catalog.audio.renditions.insert("codec".to_string(), config);
+				let mut config = AudioConfig::new(AudioCodec::Opus, SAMPLE_RATE, 1);
+				config.container = hang::catalog::Container::Cmaf {
+					init: b"garbage".as_slice().into(),
+				};
+				catalog.audio.renditions.insert("container".to_string(), config);
+			},
+			None,
+		)
+		.unwrap();
+	low.write(picture(0)).unwrap();
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	assert_eq!(player.failure(), None);
+
+	let _finished = low.finish().unwrap();
+	catalog.finish().unwrap();
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert_eq!(player.failure(), None);
+}
+
+/// What the catalog does around a rendition that plays to its end.
+#[derive(Clone, Copy)]
+enum Ladder {
+	/// Lists it throughout, beside the other.
+	Kept,
+	/// Drops it before it ends, leaving the other to play on.
+	Replaced,
+	/// Drops it, and then the other too.
+	Retracted,
+}
+
+/// Play one video rendition to its end, with another listed that fails to open once the half
+/// picks again, and return the failure reported. `speech` plays audio throughout.
+async fn after_a_finish(ladder: Ladder, speech: bool) -> Option<String> {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	let speech = speech.then(|| audio(&route, &catalog)).map(|mut speech| {
+		speech.write(packet(0)).unwrap();
+		speech
+	});
+	let mut rendition = video(&route, &catalog, "video", 1080, None);
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| {
+		player.stats().video.is_some() && player.stats().audio.is_some() == speech.is_some()
+	})
+	.await;
+
+	let retract = |catalog: &mut catalog::Producer, name: &str| {
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.remove(name);
+				},
+				None,
+			)
+			.unwrap();
+	};
+	missing(&mut catalog, "other", 360);
+	if !matches!(ladder, Ladder::Kept) {
+		retract(&mut catalog, "video");
+	}
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let _finished = rendition.finish().unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	if matches!(ladder, Ladder::Retracted) {
+		retract(&mut catalog, "other");
+		kio::clock::sleep(Duration::from_secs(1)).await;
+	}
+	let _finished_speech = speech.map(|speech| speech.finish().unwrap());
+	catalog.finish().unwrap();
+	until(&mut player, |player| !matches!(player.status(), Status::Online(_))).await;
+	assert_eq!(player.status(), Status::Offline);
+	player.failure()
+}
+
+/// A rendition that played to its end leaves nothing for the rest of its ladder to lose, unless
+/// the catalog replaced it.
+#[tokio::test(start_paused = true)]
+async fn only_a_replacement_failing_after_a_finish_is_a_failure() {
+	for speech in [false, true] {
+		assert_eq!(after_a_finish(Ladder::Kept, speech).await, None);
+		assert!(after_a_finish(Ladder::Replaced, speech).await.is_some());
+		assert_eq!(after_a_finish(Ladder::Retracted, speech).await, None);
+	}
+}
+
+/// A rendition moved to a track that fails, then back onto the one it still plays, lost nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_move_taken_back_is_no_failure() {
+	let origin = moq_tokio::origin::spawn();
+	let mut player = play(&origin, config(Duration::from_millis(100)));
+	let (route, mut catalog) = publish(&origin);
+	let mut rendition = video(&route, &catalog, "video", 360, None);
+	rendition.write(picture(0)).unwrap();
+	until(&mut player, |player| player.stats().video.is_some()).await;
+	for track in [Some("nowhere"), None] {
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.get_mut("video").unwrap().track = track.map(Into::into);
+				},
+				None,
+			)
+			.unwrap();
+		kio::clock::sleep(Duration::from_secs(1)).await;
+	}
+	assert_eq!(player.failure(), None);
+
+	let _finished = rendition.finish().unwrap();
+	catalog.finish().unwrap();
+	until(&mut player, |player| player.status() == Status::Offline).await;
+	assert_eq!(player.failure(), None);
+}

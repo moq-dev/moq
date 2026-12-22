@@ -1364,6 +1364,65 @@ final class SmokeTests: XCTestCase {
         try broadcast.close()
     }
 
+    /// `close()` releases a producer or encoder ahead of its handle, whose later calls throw.
+    func testClosedProducersAndEncodersRefuseCalls() async throws {
+        let broadcast = try BroadcastProducer()
+        func track(_ name: String) throws -> TrackProducer {
+            try broadcast.publishTrack(name: name, info: TrackInfo(maxAge: 0, timescale: 1_000_000))
+        }
+        func assertClosed(_ call: @autoclosure () throws -> Void, line: UInt = #line) {
+            XCTAssertThrowsError(try call(), line: line) { error in
+                guard case MoqError.Closed = error else {
+                    return XCTFail("expected Closed, got \(error)", line: line)
+                }
+            }
+        }
+
+        let snapshot = try Json.SnapshotProducer<Int>(broadcast: broadcast, track: track("snapshot"))
+        snapshot.close()
+        snapshot.close()
+        assertClosed(try snapshot.update(1, timestamp: micros(0)))
+        let stream = try Json.StreamProducer<Int>(broadcast: broadcast, track: track("stream"))
+        stream.close()
+        assertClosed(try stream.append(1, timestamp: micros(0)))
+        let window = try Json.WindowProducer<Int>(track: track("window"))
+        window.close()
+        assertClosed(try window.push(1, timestamp: micros(0)))
+
+        let raw = try Media.TrackStreamProducer.video(
+            broadcast: broadcast, initData: Media.VideoInit(format: .h264(), data: Data()))
+        raw.close()
+        assertClosed(try raw.write(Data([0])))
+        let timebase = try Media.Timebase(broadcast: broadcast)
+        timebase.close()
+        assertClosed(
+            _ = try Media.ContainerProducer(
+                broadcast: broadcast,
+                initData: Media.ContainerInit(format: .fmp4(), data: Data(), timebase: timebase)))
+
+        let catalog = try Media.CatalogProducer(broadcast: broadcast)
+        let opus = Audio.EncoderOutput(codec: Audio.Codec.opus())
+        let audio = try Audio.Producer(
+            catalog: catalog, input: Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1),
+            output: opus)
+        audio.close()
+        assertClosed(try audio.reanchor())
+        let audioEncoder = try await Audio.Encoder(output: opus)
+        audioEncoder.close()
+        assertClosed(_ = try audioEncoder.receive())
+
+        let pictures = Video.EncoderInput(
+            format: .i420(), width: 64, height: 48, framerate: Video.FrameRate(numerator: 30, denominator: 1))
+        let h264 = Video.EncoderOutput(codec: Video.Codec.h264(), backend: .software)
+        let video = try await Video.Producer(catalog: catalog, input: pictures, output: h264)
+        video.close()
+        assertClosed(_ = try video.demand())
+        let videoEncoder = try await Video.Encoder(input: pictures, output: h264)
+        videoEncoder.close()
+        assertClosed(_ = try videoEncoder.receive())
+        try broadcast.close()
+    }
+
     func testEncodeAudioWithOpusObject() throws {
         // The config retains the codec, so releasing either first must still encode.
         let input = Audio.EncoderInput(format: .f32(), sampleRate: 48_000, channels: 1)

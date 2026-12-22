@@ -187,7 +187,8 @@ impl MoqDatagramProducer {
 
 	/// Wait until the aggregate subscriber priority differs from `last`.
 	pub async fn priority_changed(&self, last: Option<i8>) -> Result<Option<i8>, MoqError> {
-		self.inner
+		let result = self
+			.inner
 			.wait(|producer, waiter| {
 				// The producer compares against what it last returned, which another call on this
 				// shared handle may have moved past `last`. Register first, then compare to `last`,
@@ -206,13 +207,20 @@ impl MoqDatagramProducer {
 					}
 				}
 			})
-			.await
+			.await;
+		// The wait ends as cancelled both when the producer is gone and when the runtime stops.
+		if result.is_err() && self.inner.peek(|_| ()).is_none() {
+			return Err(MoqError::Closed);
+		}
+		result
 	}
 
 	/// Finish the track; existing consumers drain their unread datagrams before its end.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
-		self.inner.take(|_| Ok(()))?.finish();
+		// Only a producer already gone refuses.
+		let producer = self.inner.take(|_| Ok(())).map_err(|_| MoqError::Closed)?;
+		producer.finish();
 		Ok(())
 	}
 

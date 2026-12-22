@@ -39,8 +39,5 @@ epic. The `bench-profile lock` bullet moved here from the former
   raised the perf buffer by hand (`SPIKE_PERF_BUFFER`). Size the buffer for
   high-switch shapes, report the lost count, and cover both in
   `bench/profile.test.py`.
-- Folded 2026-12-07 from deleted `route-lock.md`: make `bench/profile.py lock`
-  also accept `tokio-rt-worker` threads (flagged in
-  [moq-dev/moq#7493](https://github.com/moq-dev/moq/pull/7493)).
 
 Public API: none. Wire: none.

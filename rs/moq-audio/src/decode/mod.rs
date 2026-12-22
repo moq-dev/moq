@@ -14,7 +14,8 @@
 //! platform decoder first where one takes the track (AudioToolbox on macOS and
 //! iOS; Media Foundation on Windows, for HE-AAC v1 and v2 signaled in the config
 //! and AAC-LC with three or more channels), then software (libopus, PCM,
-//! symphonia for mono and stereo AAC-LC, and oxideav for AC-3 and E-AC-3).
+//! symphonia for mono and stereo AAC-LC, oxideav-aac for multichannel AAC-LC and
+//! HE-AAC signaled in the config, and oxideav for AC-3 and E-AC-3).
 
 mod backend;
 mod backpressure;

@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::DisplayFromStr;
 use tracing::Level;
 use tracing::level_filters::LevelFilter;
-use tracing_subscriber::Layer;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::Registry;
+use tracing_subscriber::layer::{Layered, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
 
@@ -25,6 +25,13 @@ pub struct Log {
 	)]
 	pub level: Level,
 }
+
+/// The registry under [`Log`]'s filter.
+#[cfg(feature = "env-filter")]
+type Filtered = Layered<tracing_subscriber::EnvFilter, Registry>;
+/// The registry under [`Log`]'s filter.
+#[cfg(not(feature = "env-filter"))]
+type Filtered = Layered<tracing_subscriber::filter::Targets, Registry>;
 
 impl Default for Log {
 	fn default() -> Self {
@@ -51,33 +58,31 @@ impl Log {
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
 	pub fn init(&self) -> crate::Result<()> {
-		let filter = self.filter()?;
-
-		let registry = tracing_subscriber::registry();
-
 		// On Android, route logs to logcat so they can be inspected via ADB/Android Studio.
 		// Everywhere else, format to stderr.
 		#[cfg(target_os = "android")]
-		let registry = {
-			let logcat_layer = tracing_android::layer("MoQNative")
-				.map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?
-				.with_filter(filter);
-			registry.with(logcat_layer)
-		};
-
+		let subscriber = self.subscriber(
+			tracing_android::layer("MoQNative").map_err(|e| crate::Error::Logcat(std::sync::Arc::new(e)))?,
+		)?;
 		#[cfg(not(target_os = "android"))]
-		let registry = {
-			let fmt_layer = tracing_subscriber::fmt::layer()
-				.with_writer(std::io::stderr)
-				.with_filter(filter);
-			registry.with(fmt_layer)
-		};
+		let subscriber = self.subscriber(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))?;
 
-		registry
+		subscriber
 			.try_init()
 			.map_err(|e| crate::Error::SetSubscriber(e.to_string()))?;
 
 		Ok(())
+	}
+
+	/// What [`init`](Self::init) installs, logging through `output`.
+	///
+	/// The filter covers the whole subscriber rather than sitting on `output` with `with_filter`:
+	/// there, a `log::log_enabled!` it refuses also drops the thread's next event.
+	fn subscriber<L>(&self, output: L) -> crate::Result<impl tracing::Subscriber + Send + Sync + use<L>>
+	where
+		L: tracing_subscriber::Layer<Filtered> + Send + Sync,
+	{
+		Ok(tracing_subscriber::registry().with(self.filter()?).with(output))
 	}
 
 	/// `RUST_LOG`, else the configured level, under [`CAPS`].
@@ -194,77 +199,4 @@ impl std::fmt::Display for RedactedUrl<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::{RedactedUrl, targets};
-	use tracing::level_filters::LevelFilter;
-	use url::Url;
-
-	#[test]
-	fn targets_fall_back_to_the_level_and_keep_the_caps() {
-		for rust_log in [None, Some(""), Some(" , ")] {
-			let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
-			assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
-			assert!(!filter.would_enable("h2", &tracing::Level::INFO), "{rust_log:?}");
-			assert!(
-				!filter.would_enable("kuic::connection", &tracing::Level::DEBUG),
-				"{rust_log:?}"
-			);
-			assert!(
-				filter.would_enable("kuic_sock::shard", &tracing::Level::DEBUG),
-				"{rust_log:?}"
-			);
-		}
-	}
-
-	#[test]
-	fn targets_take_rust_log_over_the_level() {
-		// The trailing comma must not add a global `error` that hides `info`.
-		let filter = targets(Some("info,moq_net=trace,"), LevelFilter::ERROR).unwrap();
-		assert!(filter.would_enable("moq_ffi", &tracing::Level::INFO));
-		assert!(filter.would_enable("moq_net::session", &tracing::Level::TRACE));
-		assert!(!filter.would_enable("kuic", &tracing::Level::DEBUG));
-	}
-
-	#[test]
-	fn targets_refuse_what_they_cannot_apply() {
-		for rust_log in [
-			"info,moq_net[session]=debug",
-			"moq_net::client[{version}]=debug",
-			"moq_net::client[{version}]",
-			"moq_net=loud",
-		] {
-			assert!(targets(Some(rust_log), LevelFilter::INFO).is_err(), "{rust_log}");
-		}
-	}
-
-	fn redact(url: &str) -> String {
-		RedactedUrl::new(&Url::parse(url).unwrap()).to_string()
-	}
-
-	#[test]
-	fn drops_query_and_userinfo() {
-		let rendered = redact("https://user:pass@relay.example.com/anon/demo?jwt=secret#frag");
-		assert_eq!(rendered, "https://relay.example.com/anon/demo");
-		for secret in ["jwt", "secret", "user", "pass", "frag"] {
-			assert!(!rendered.contains(secret), "{rendered} leaked {secret}");
-		}
-	}
-
-	#[test]
-	fn debug_matches_display() {
-		let url = Url::parse("https://user:pass@relay.example.com/anon/demo?jwt=secret").unwrap();
-		let redacted = RedactedUrl::new(&url);
-		assert_eq!(format!("{redacted:?}"), redacted.to_string());
-	}
-
-	#[test]
-	fn keeps_the_dial_target() {
-		assert_eq!(redact("https://relay.example.com/"), "https://relay.example.com/");
-		assert_eq!(
-			redact("tcp://relay.example.com:4443/anon"),
-			"tcp://relay.example.com:4443/anon"
-		);
-		assert_eq!(redact("https://[::1]:8443/anon"), "https://[::1]:8443/anon");
-		assert_eq!(redact("unix:///run/moq/internal.sock"), "unix:///run/moq/internal.sock");
-	}
-}
+mod test;

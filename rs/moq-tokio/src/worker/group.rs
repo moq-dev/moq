@@ -203,6 +203,12 @@ impl Workers {
 		server.dialer().expect("a worker always serves QUIC")
 	}
 
+	/// Each worker's runtime in worker order, for the relay to count their tasks.
+	#[cfg(feature = "_relay")]
+	pub fn runtimes(&self) -> Vec<tokio::runtime::Handle> {
+		self.workers.iter().map(|worker| worker.handle.clone()).collect()
+	}
+
 	/// How many workers share the port.
 	pub fn len(&self) -> usize {
 		self.workers.len()

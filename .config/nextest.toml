@@ -25,6 +25,11 @@ retries = 0
 # Nightly executes them through cargo bench smokes.
 default-filter = "not kind(bench)"
 
+# Each search replays thousands of recovery histories, on `THREADS` threads.
+[[profile.default.overrides]]
+filter = "package(moq-net) & test(/::stale_model::a_(narrow|wide)_reader_(missing_the_head_)?ends_as_its_upstream_would$/)"
+threads-required = 4
+
 # Each socket axis occupies the whole ring budget, keeping it exclusive with
 # other axes and ring tests while its offered load is measured.
 [[profile.default.overrides]]
@@ -55,7 +60,7 @@ test-group = "nvenc"
 threads-required = 6
 
 [[profile.default.overrides]]
-filter = "test(/::nvidia::(vulkan_cuda_(convert_resize_encode|auto_external_encode)|live_multi_rung_hardware)$/)"
+filter = "test(/::nvidia::(vulkan_cuda_(convert_resize_encode|auto_external_encode)|live_multi_rung_hardware|live_warm_pooled_hardware)$/)"
 test-group = "nvenc"
 threads-required = 2
 

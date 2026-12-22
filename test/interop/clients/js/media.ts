@@ -728,6 +728,9 @@ function assertMedia(samples: Sample[], label: string): void {
 	);
 }
 
+/** What `gap-worklet.js` measured: frames rendered, the longest silence, and when it started, in ms. */
+type GapReport = { rendered: number; millis: number; at: number };
+
 /**
  * Change the audio a player is receiving and grade one window across the change: the player has to
  * follow onto `arrived` and stay there, with the window's tone and sync held to the same agreement
@@ -753,7 +756,7 @@ async function followAudio(
 		};
 		// Wait for the audio thread to start measuring before triggering the change.
 		const ready = Promise.withResolvers<void>();
-		const report = Promise.withResolvers<{ rendered: number; millis: number } | undefined>();
+		const report = Promise.withResolvers<GapReport | undefined>();
 		node.onprocessorerror = () => {
 			ready.resolve();
 			report.resolve(undefined);
@@ -774,7 +777,7 @@ async function followAudio(
 		};
 	}, AUDIBLE_RMS);
 	let window: Awaited<ReturnType<typeof observe>>;
-	let report: { rendered: number; millis: number } | undefined;
+	let report: GapReport | undefined;
 	try {
 		await change();
 		window = await observe(player, playerErrors, label);
@@ -792,7 +795,12 @@ async function followAudio(
 		check(!!report?.rendered, "audio gap", () => `${label}: audio output replaced, suspended or tap failed`);
 		// Both test publishers use 20 ms Opus and AAC-LC's fixed 1024 samples per packet.
 		const limit = now.audioCodec?.startsWith("mp4a") && now.audioSampleRate ? 1024000 / now.audioSampleRate : 20;
-		check(gap <= limit, "audio gap", () => `${label}: ${gap}ms of silence exceeds one frame (${limit}ms)`);
+		check(
+			gap <= limit,
+			"audio gap",
+			() =>
+				`${label}: ${gap}ms of silence ${report?.at.toFixed(0)}ms into the measurement exceeds one frame (${limit}ms)`,
+		);
 	});
 	console.error(
 		`  ${label}: ${before.audioRendition}:${before.audioTrack} ${before.audioCodec} ${before.audioSampleRate}Hz x${before.audioChannels} ` +

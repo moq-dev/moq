@@ -8,6 +8,10 @@ pub enum Error {
 	#[error("config.linger and config.sessions cannot both be set")]
 	LingerWithSessions,
 
+	/// Warm encoders hold sessions a budget keeps for viewers.
+	#[error("config.encoder.warm and config.sessions cannot both be set")]
+	WarmWithSessions,
+
 	/// The source ended before offering usable media.
 	#[error("no transcodable rendition in the source catalog")]
 	NoSource,

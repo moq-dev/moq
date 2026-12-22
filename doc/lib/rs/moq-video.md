@@ -13,12 +13,12 @@ Native Rust equivalent of `getUserMedia` + WebCodecs + GPU rendering, with no FF
 | Module | Role | Backends |
 | --- | --- | --- |
 | `capture` | Camera, display, window, or app capture (apps on macOS only; on iOS, a display is the app's own screen) | AVFoundation + ScreenCaptureKit (macOS), AVFoundation + ReplayKit (iOS), V4L2 + X11/Portal/PipeWire (Linux), Media Foundation + Windows.Graphics.Capture (Windows) |
-| `encode` | Raw frames to H.264/H.265 tracks | VideoToolbox, Media Foundation, NVENC, Vulkan Video, VA-API, V4L2 M2M, MediaCodec (Android), OpenH264 (software fallback) |
+| `encode` | Raw frames to H.264/H.265/AV1 tracks | VideoToolbox, Media Foundation, NVENC, Vulkan Video, VA-API (the only AV1 encoder), V4L2 M2M, MediaCodec (Android), OpenH264 (software fallback) |
 | `decode` | Subscribed tracks back to frames | VideoToolbox, Media Foundation/DXVA, NVDEC, VA-API, V4L2 M2M, MediaCodec (Android), OpenH264, libvpx (VP8/VP9) |
 | `render` | Zero-copy `wgpu` texture rendering | Metal, Vulkan, DX12 |
 
 - **Hardware first, loaded dynamically**: selects GPU codecs automatically at runtime and keeps frames GPU-resident across capture, encode, decode, and render where supported. Pin a specific Linux GPU via `Device::Render("/dev/dri/renderD128".into())`.
-- **Adaptive bitrate & simulcast**: `encode::publish_capture` and `encode::Producer` follow the connection's send estimate once you set `Capture::bandwidth` or `Options::bandwidth` to its allocator (the default holds the configured bitrate); chain simulcast rungs via `Options::lower` (higher rungs pause cleanly under congestion, and otherwise encode whether or not anyone watches). Set `on_demand` to open cameras only when watched, after one brief open at startup to learn the mode (which can raise the permission prompt).
+- **Adaptive bitrate & simulcast**: `encode::publish_capture` and `encode::Producer` follow the connection's send estimate once you set `Capture::bandwidth` or `Options::bandwidth` to its allocator (the default holds the configured bitrate); chain simulcast rungs via `Options::lower` (higher rungs pause cleanly under congestion). `Producer::write` drops frames and closes the encoder while nobody watches, so wait for `demand` before writing a finite clip; `Options::retain` keeps a rendition with no `lower` encoding so late viewers can fetch the recent past. For captures, set `on_demand` to open cameras only when watched, after one brief open at startup to learn the mode (which can raise the permission prompt).
 - **Cargo features**: hardware backends (`vaapi`, `v4l2`, `nvidia`, `mediacodec`) are on by default; opt-in features are `capture`, `pipewire` (Linux Wayland portals & PipeWire cameras), `openh264` (software H.264), `vpx` (software VP8/VP9), `render`, and `vulkan-video`.
 
 Pair with [`moq-audio`](/lib/rs/moq-audio). API: [docs.rs/moq-video](https://docs.rs/moq-video).

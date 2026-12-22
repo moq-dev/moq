@@ -715,7 +715,7 @@ pub(crate) struct Engine<K, T> {
 	/// of its decode time a source sends each track belongs to its mux, not to one generation,
 	/// so a new generation keeps the track sent latest at the delay even before that track
 	/// reaches it, and a step that does not hear that track still measures against it.
-	leads: BTreeMap<K, VecDeque<f64>>,
+	leads: BTreeMap<K, Leads>,
 	timer: Option<Pin<Box<Sleep>>>,
 	dropped: u64,
 	trimmed: u64,
@@ -768,6 +768,32 @@ struct Behind {
 	since: Instant,
 	/// How far behind, in seconds: the feed's backlog may drain that far ahead of the clock.
 	lagged: f64,
+}
+
+/// A track's last [`LEADS`] leads and their median, which is read several times a frame but
+/// moves only as a steering step adds a lead.
+struct Leads {
+	recent: VecDeque<f64>,
+	median: f64,
+}
+
+impl Leads {
+	fn new(lead: f64) -> Self {
+		Self {
+			recent: VecDeque::from([lead]),
+			median: lead,
+		}
+	}
+
+	fn push(&mut self, lead: f64) {
+		self.recent.push_back(lead);
+		if self.recent.len() > LEADS {
+			self.recent.pop_front();
+		}
+		let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
+		let middle = sorted.len() / 2;
+		self.median = *sorted.select_nth_unstable_by(middle, f64::total_cmp).1;
+	}
 }
 
 /// How long a lag must keep growing through one hold after another, at the least, before
@@ -1694,7 +1720,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		for (key, frame) in acquire.freshest() {
 			if let Some(deadline) = self.deadline(&clock, frame.decode) {
 				let lead = since(frame.read, deadline) as f64 / 1e9 - self.delay.as_secs_f64();
-				self.leads.entry(key.clone()).or_insert_with(|| VecDeque::from([lead]));
+				self.leads.entry(key.clone()).or_insert_with(|| Leads::new(lead));
 			}
 		}
 		// A moved timeline starts afresh, and a skip heard while acquiring it is on it, so is heard as
@@ -1998,11 +2024,11 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			base = unheard + (phase - placed);
 		}
 		for (key, (track, _)) in &floor.tracks {
-			let leads = self.leads.entry(key.clone()).or_default();
-			leads.push_back(track - phase + base);
-			if leads.len() > LEADS {
-				leads.pop_front();
-			}
+			let lead = track - phase + base;
+			self.leads
+				.entry(key.clone())
+				.and_modify(|leads| leads.push(lead))
+				.or_insert_with(|| Leads::new(lead));
 		}
 		self.steer.steered += elapsed * clock.drift;
 		let window = |series: &mut VecDeque<(f64, f64)>| {
@@ -2269,9 +2295,7 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	/// How much more slack a track has than the track sent latest, in seconds: the median of
 	/// its last [`LEADS`], so a spell of queueing does not move it.
 	fn lead(&self, key: &K) -> Option<f64> {
-		let mut leads: Vec<f64> = self.leads.get(key)?.iter().copied().collect();
-		leads.sort_by(f64::total_cmp);
-		Some(leads[leads.len() / 2])
+		Some(self.leads.get(key)?.median)
 	}
 
 	/// When `acquire` ends: a track not yet heard from may be the one sent latest, so until
@@ -2442,6 +2466,21 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 	{
 		let (_, _, _, item, ..) = self.tracks.get(key)?.queue.front()?;
 		Some(item)
+	}
+
+	/// Every frame of `key` held, in arrival order: those queued, then those a clock is still
+	/// being acquired for.
+	pub fn held<'a, Q: Ord + ?Sized>(&'a self, key: &'a Q) -> impl Iterator<Item = &'a T>
+	where
+		K: Borrow<Q>,
+	{
+		let queued = self.tracks.get(key).into_iter().flat_map(|track| &track.queue);
+		let acquiring = self.acquire.iter().flat_map(|acquire| &acquire.frames);
+		queued.map(|(_, _, _, item, ..)| item).chain(
+			acquiring
+				.filter(move |(held, _)| held.borrow() == key)
+				.map(|(_, arrival)| &arrival.item),
+		)
 	}
 
 	/// Whether the next frame queued of `key` follows one this buffer dropped after the track
@@ -2708,6 +2747,10 @@ mod turnaround;
 #[cfg(test)]
 #[path = "jitter/backlog.rs"]
 mod backlog;
+
+#[cfg(test)]
+#[path = "jitter/leads.rs"]
+mod leads;
 
 #[cfg(test)]
 mod tests {
@@ -5913,7 +5956,7 @@ mod tests {
 			!buffer.full(&2, &kio::Waiter::noop()),
 			"the future tail only stops its own track"
 		);
-		buffer.leads.insert(1, VecDeque::from([0.2]));
+		buffer.leads.insert(1, Leads::new(0.2));
 		assert!(
 			!buffer.full(&1, &kio::Waiter::noop()),
 			"a track sent ahead keeps its measured lead"

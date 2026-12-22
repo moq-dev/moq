@@ -170,8 +170,8 @@ pub(super) struct Shared {
 	/// Direct unannounced broadcasts requested through [`crate::Session::consume_broadcast`].
 	pub(super) direct: kio::Queue<crate::session::DirectRequest>,
 	/// Lite-07: the Announce Streams the peer opened, for the route layer to read. It
-	/// allows the peer one.
-	announce_streams: kio::Queue<route_stream::Reader>,
+	/// allows the peer one. Boxed, since the queue keeps room for several once it held one.
+	announce_streams: kio::Queue<Box<route_stream::Reader>>,
 	/// Whether this session's routes rank as draining: the peer sent a GOAWAY or is stale.
 	draining: crate::goaway::Draining,
 	auth: crate::auth::Link,
@@ -311,9 +311,21 @@ impl TrackEntry {
 struct Accepted {
 	producer: track::Producer,
 	/// A separate recovery supplies history even where the feed overlaps it.
-	recovery: bool,
+	/// Holds the budget it asked under, `Duration::MAX` for none.
+	recovery: Option<Duration>,
 	/// How to read the track, from its TRACK_INFO.
 	framing: lite::Framing,
+}
+
+impl Accepted {
+	/// Create the group a stream whose header is `hdr` carries.
+	fn receive(&self, hdr: &lite::Group) -> Result<track::Received, Error> {
+		let info = group::Info { start: hdr.key };
+		match self.recovery {
+			Some(budget) => self.producer.fill_group_at(info, hdr.frame_start, budget),
+			None => self.producer.create_group_at(info, hdr.frame_start, 0..0),
+		}
+	}
 }
 
 /// Group streams that beat their subscription's TRACK_INFO, each parked unread after its
@@ -338,7 +350,8 @@ enum Open {
 	/// once SETUP has settled, so callers never observe a half-created group before its frames
 	/// and Group State are read.
 	Fill(Reading),
-	Duplicate(Duplicate),
+	/// Boxed: the rare arm, and the largest.
+	Duplicate(Box<Duplicate>),
 }
 
 #[expect(clippy::large_enum_variant, reason = "transient return value matching Open")]
@@ -467,7 +480,7 @@ impl TrackEntry {
 			Some(Accepted {
 				producer,
 				framing,
-				recovery: false,
+				recovery: None,
 			}),
 			tail,
 		)
@@ -563,16 +576,15 @@ impl TrackEntry {
 
 	/// Open the group of a stream whose header is `hdr` in the copy or fill.
 	fn open(&mut self, hdr: &lite::Group, version: Version, now: crate::clock::Instant) -> Result<Open, Error> {
-		let producer = match &mut self.target {
+		let copy = match &self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(Reading::open(&self.tail, Some(hdr.key), now))),
-			TrackTarget::Copy(Accepted { producer, .. }) => producer,
+			TrackTarget::Copy(copy) => copy,
 			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
-		let group_info = group::Info { start: hdr.key };
 		// Stats (groups/frames/bytes) are counted in the model as the group
 		// is written, through the tagged `track::Producer`. The track counts
 		// it as content once its first frame lands.
-		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		// The subscription's end waits until this stream is read. Counted
 		// whatever the cache said, since the publisher counts every stream it
 		// opens (a resubscribe resends a cached group), and only after the
@@ -590,13 +602,12 @@ impl TrackEntry {
 		version: Version,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let producer = match &mut self.target {
+		let copy = match &self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(reading)),
-			TrackTarget::Copy(Accepted { producer, .. }) => producer,
+			TrackTarget::Copy(copy) => copy,
 			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
-		let group_info = group::Info { start: hdr.key };
-		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		self.finish_open(hdr, version, received, reading, now)
 	}
 
@@ -670,10 +681,10 @@ impl TrackEntry {
 		reading: Reading,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let TrackTarget::Copy(Accepted { producer, .. }) = &self.target else {
+		let TrackTarget::Copy(copy) = &self.target else {
 			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
-		let received = producer.create_group_at(group::Info { start: hdr.key }, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		self.place(hdr, version, received, reading, now)
 	}
 
@@ -697,11 +708,11 @@ impl TrackEntry {
 		let mut group = match received {
 			Ok(track::Received::Group(group)) => group,
 			Ok(track::Received::Held(arriving)) => {
-				return Ok(Open::Duplicate(Duplicate {
+				return Ok(Open::Duplicate(Box::new(Duplicate {
 					arriving,
 					track: producer.clone(),
 					reading,
-				}));
+				})));
 			}
 			// The group is at or past the end the publisher declared, which no
 			// later stream can repair. Before lite-05 only a local finish sets
@@ -727,7 +738,7 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
-		if *recovery {
+		if recovery.is_some() {
 			group.historical();
 		}
 		if version.has_track_stream() {
@@ -1521,8 +1532,6 @@ impl Drop for SubscriberDriver {
 /// each as a child machine. Resolves only on a transport error.
 struct UniAccept {
 	subscriber: Subscriber,
-	// A dedicated accept handle: the poll interface takes `&mut self`.
-	accept: Transport,
 	children: kio::Tasks<UniServe>,
 }
 
@@ -1532,7 +1541,6 @@ impl UniAccept {
 		early: Vec<Reader<crate::transport::boxed::RecvStream, Version>>,
 		trailing: Option<Reader<crate::transport::boxed::RecvStream, Version>>,
 	) -> Self {
-		let accept = subscriber.session.clone();
 		let mut children = kio::Tasks::new();
 		if let Some(reader) = trailing {
 			children.push(UniServe {
@@ -1548,11 +1556,7 @@ impl UniAccept {
 				},
 			});
 		}
-		Self {
-			subscriber,
-			accept,
-			children,
-		}
+		Self { subscriber, children }
 	}
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -1563,7 +1567,7 @@ impl UniAccept {
 		// the task, and this always ends Pending, so the children below still run.
 		let mut budget = kio::coop::Budget::new(32);
 		while budget.poll_yield(waiter).is_ready() {
-			match self.accept.poll_accept_uni(waiter) {
+			match self.subscriber.session.poll_accept_uni(waiter) {
 				Poll::Ready(Ok(stream)) => {
 					self.children.push(UniServe {
 						subscriber: self.subscriber.clone(),
@@ -1674,7 +1678,7 @@ impl UniServe {
 							let mut reader = reader;
 							// The route layer reads it, and closes the session on a second.
 							reader.set_priority(crate::priority::RECV_CONTROL);
-							let _ = self.subscriber.announce_streams.try_push(reader);
+							let _ = self.subscriber.announce_streams.try_push(Box::new(reader));
 							return Poll::Ready(Ok(()));
 						}
 					};
@@ -1872,7 +1876,7 @@ impl GroupRecv {
 					};
 					let Duplicate {
 						arriving, mut reading, ..
-					} = duplicate;
+					} = *duplicate;
 					// Taking the group, this stream alone holds the end open for it.
 					reading.resume();
 					let reopened = entry.reopen(hdr, self.subscriber.version, reading, self.subscriber.runtime.now());
@@ -2570,8 +2574,6 @@ impl FrameIngest {
 /// down the session (best-effort); only a transport-level failure ends the loop.
 struct DatagramRecv {
 	subscriber: Subscriber,
-	// A dedicated receive handle: the poll interface takes `&mut self`.
-	recv: Transport,
 	enabled: bool,
 	/// The datagrams with no known track before the sources ran, routed once they have. At
 	/// most one pass's budget, and empty again by the end of each driver poll.
@@ -2583,11 +2585,9 @@ struct DatagramRecv {
 
 impl DatagramRecv {
 	fn new(subscriber: Subscriber) -> Self {
-		let recv = subscriber.session.clone();
-		let enabled = subscriber.version.has_datagrams() && recv.max_datagram_size() > 0;
+		let enabled = subscriber.version.has_datagrams() && subscriber.session.max_datagram_size() > 0;
 		Self {
 			subscriber,
-			recv,
 			enabled,
 			held: Vec::new(),
 			caught_up: true,
@@ -2614,7 +2614,7 @@ impl DatagramRecv {
 			self.caught_up = false;
 			ready!(budget.poll_yield(waiter));
 			self.caught_up = true;
-			let payload = match ready!(self.recv.poll_recv_datagram(waiter)) {
+			let payload = match ready!(self.subscriber.session.poll_recv_datagram(waiter)) {
 				Ok(payload) => payload,
 				Err(err) => {
 					// The session ends without the sources' answers: what is held finds no track.
@@ -2665,8 +2665,9 @@ enum BandwidthState {
 	Gate,
 	/// Wait until at least one consumer is interested in the estimate.
 	WaitUsed,
-	/// Race the last consumer leaving against the probe stream ending.
-	Probing(ProbeStream),
+	/// Race the last consumer leaving against the probe stream ending. Boxed, so a session
+	/// nobody reads the estimate of keeps no room for the stream.
+	Probing(Box<ProbeStream>),
 }
 
 impl RecvBandwidth {
@@ -2702,7 +2703,7 @@ impl RecvBandwidth {
 				BandwidthState::WaitUsed => {
 					let bandwidth = self.subscriber.recv_bandwidth.as_ref().expect("gated above");
 					match ready!(bandwidth.poll_wanted_changed(waiter, false)) {
-						Ok(_) => self.state = BandwidthState::Probing(ProbeStream::new(&self.subscriber)),
+						Ok(_) => self.state = BandwidthState::Probing(Box::new(ProbeStream::new(&self.subscriber))),
 						Err(_) => return Poll::Ready(Ok(())),
 					}
 				}
@@ -3066,7 +3067,9 @@ struct SourceServe {
 	/// Answers listings of the source with the peer's TRACKS.
 	lister: crate::broadcast::Lister,
 	/// The peer's listing, while anyone lists the source.
-	listing: Option<TracksRecv>,
+	///
+	/// Boxed: a poll takes it out while it runs, and most sources have none.
+	listing: Option<Box<TracksRecv>>,
 }
 
 /// Forwards the peer's TRACKS listing of a source into the source's lister.
@@ -3280,7 +3283,7 @@ impl SourceServe {
 						self.lister.abort(Error::Stream(crate::StreamError::NotSupported));
 						continue;
 					}
-					listing = Some(TracksRecv {
+					listing = Some(Box::new(TracksRecv {
 						open: Default::default(),
 						session: self.subscriber.session.clone(),
 						stream: None,
@@ -3289,7 +3292,7 @@ impl SourceServe {
 						budget: kio::coop::Budget::new(32),
 						gate: self.gate(),
 						unanswered: Some(self.dynamic.validity().start()),
-					});
+					}));
 				}
 				Some(_) if self.lister.poll_unwanted(waiter).is_ready() => {
 					// Dropping the stream resets it.
@@ -5410,7 +5413,7 @@ impl TrackServe {
 		let mut establish = self.register(
 			request,
 			Some(Accepted {
-				recovery: false,
+				recovery: None,
 				producer: producer.clone(),
 				framing,
 			}),
@@ -5445,7 +5448,7 @@ impl TrackServe {
 			return;
 		};
 		let copy = Accepted {
-			recovery: false,
+			recovery: None,
 			producer: producer.clone(),
 			framing,
 		};

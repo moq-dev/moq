@@ -39,12 +39,13 @@ export function indicators(input: Input) {
 		if (codec.names.length) unsupported += `: ${codec.names.join(", ")}`;
 	}
 
-	// A connection that gave up explains more than an older refusal of the broadcast.
+	// A connection that gave up explains more than an older refusal of the broadcast. Its error means
+	// nothing to a viewer, and the connection already logged it.
 	let refused: string | undefined;
-	if (connectionError || broadcastError) {
-		refused = connectionError ? "Could not connect" : "This broadcast was refused";
-		const message = (connectionError ?? broadcastError)?.message;
-		if (message) refused += `: ${message}`;
+	if (connectionError) refused = "Could not connect";
+	else if (broadcastError) {
+		refused = "This broadcast was refused";
+		if (broadcastError.message) refused += `: ${broadcastError.message}`;
 	}
 
 	return {

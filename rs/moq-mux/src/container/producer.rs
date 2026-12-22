@@ -384,6 +384,9 @@ trait Rendition<R>: Send + Sync {
 	fn replace(&mut self, config: R) -> crate::Result<()>;
 	fn replace_on_drop(&mut self, config: R) -> crate::Result<()>;
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
+	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()>;
+	fn measuring(&self) -> bool;
+	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement);
 	fn fresh(
 		&self,
 		container: crate::catalog::hang::Wire,
@@ -432,6 +435,18 @@ where
 
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()> {
 		self.supply_bitrate(bitrate)
+	}
+
+	fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		self.raise_jitter(jitter)
+	}
+
+	fn measuring(&self) -> bool {
+		self.measuring()
+	}
+
+	fn measure(&mut self, measurement: crate::catalog::tracks::Measurement) {
+		self.measure(measurement)
 	}
 }
 
@@ -522,11 +537,37 @@ where
 		}
 	}
 
-	/// Report the longest group measured so far into the broadcast's join interval.
-	fn report_interval(&mut self) {
+	/// Report the longest group measured so far into the broadcast's join interval, and every
+	/// estimate into an initial catalog waiting for them, or not again once the track `ended`.
+	fn report(&mut self, ended: bool) {
 		if let Some(member) = self.member.as_mut() {
 			member.report(self.estimator.interval());
+			// A track that ended before measuring declares what it saw, and no longer holds the join
+			// interval back.
+			if ended {
+				member.finish(self.estimator.partial_interval());
+				self.member = None;
+			}
 		}
+		self.measure(ended);
+	}
+
+	/// Report every estimate, and how much media they cover, into an initial catalog waiting for them.
+	fn measure(&mut self, ended: bool) {
+		if let Some(rendition) = self.rendition.as_mut().filter(|rendition| rendition.measuring()) {
+			rendition.measure(self.estimator.measurement(ended));
+		}
+	}
+
+	/// Advertise at least `jitter`, which the container says its frames arrive late by.
+	pub(crate) fn raise_jitter(&mut self, jitter: std::time::Duration) -> crate::Result<()> {
+		let rendition = self.rendition.as_mut().ok_or(crate::Error::NotPublished)?;
+		rendition.raise_jitter(jitter)
+	}
+
+	/// The config the catalog holds for this track, once one is published.
+	pub(crate) fn config(&self) -> crate::Result<R> {
+		self.rendition.as_ref().ok_or(crate::Error::NotPublished)?.config()
 	}
 
 	/// The catalog key owned by this producer.
@@ -722,7 +763,9 @@ where
 
 	/// The jitter, bitrate, delay, and framerate measured from the frames written so far.
 	///
-	/// The catalog doesn't publish it: declare a value on the config to advertise it.
+	/// The catalog doesn't publish it unless its initial publish
+	/// [waits](crate::catalog::Config::with_estimate_wait): declare a value on the config to
+	/// advertise it.
 	pub fn estimate(&self) -> crate::catalog::Estimate {
 		self.estimator.estimate()
 	}
@@ -949,6 +992,8 @@ where
 				self.flush_buffer(None)?;
 			}
 		}
+		// The group may outlast the wait, which is bounded by the media written rather than cut.
+		self.measure(false);
 
 		Ok(())
 	}
@@ -1273,7 +1318,7 @@ where
 				return Err(err);
 			}
 		};
-		self.report_interval();
+		self.report(false);
 		Ok(closing)
 	}
 
@@ -1594,12 +1639,7 @@ where
 		}
 		// The producer keeps its own clone, whose appends the end refuses.
 		drop(self.inner.clone().finish()?);
-		self.report_interval();
-		// A track that ended before measuring declares what it saw, and no longer holds the join
-		// interval back.
-		if let Some(mut member) = self.member.take() {
-			member.finish(self.estimator.partial_interval());
-		}
+		self.report(true);
 		// A finished track may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
 		Ok(())

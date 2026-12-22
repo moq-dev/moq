@@ -67,11 +67,22 @@ sudo dnf install moq-relay moq gstreamer1-moq
 
 ### Running `moq-relay` as a systemd service
 
-The `.deb` and `.rpm` packages install a systemd unit reading `/etc/moq-relay/relay.toml` with `CAP_NET_BIND_SERVICE` (so port 443 works without root). Place certs/keys under `/var/lib/moq-relay/`, then:
+The `.deb` and `.rpm` packages install a systemd unit reading `/etc/moq-relay/relay.toml` with `CAP_NET_BIND_SERVICE` (so port 443 works without root), and one for its [auth server](/bin/relay/auth) in the `moq` package. Neither starts on its own. Install your certificate and key, then enable both:
 
 ```bash
-sudo systemctl enable --now moq-relay
-sudo journalctl -u moq-relay -f
+sudo mkdir -p /var/lib/moq-relay
+sudo cp fullchain.pem /var/lib/moq-relay/cert.pem
+sudo cp privkey.pem /var/lib/moq-relay/key.pem
+sudo systemctl enable --now moq-auth moq-relay
+sudo journalctl -u moq-auth -u moq-relay -f
+```
+
+`moq-auth` mints a signing key on its first start and admits only sessions with a token signed by it:
+
+```bash
+TOKEN=$(sudo moq auth sign --key /var/lib/moq-auth/root.jwk --publish demo --subscribe demo)
+ffmpeg -re -i video.mp4 -c copy -f mpegts -pes_payload_size 0 -muxdelay 0 - | \
+    moq --connect https://relay.example.com/demo --connect-token "$TOKEN" --broadcast my-stream.hang import ts
 ```
 
 ## Windows

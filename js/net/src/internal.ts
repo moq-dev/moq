@@ -1106,6 +1106,18 @@ export function finalKey(end: Position): bigint {
 	return end.group + (end.frame === 0 ? 0n : 1n);
 }
 
+/** What a copy owes of a run of one group's frames. Mirrors the Rust `Debt`. */
+interface Debt {
+	/**
+	 * The first frame from the run's start on that the copy's readers still wait on, or undefined
+	 * when they wait on none of it: the group finished, was given up, arrived and left the cache, or
+	 * lies below where the copy's feed began.
+	 */
+	lacking: number | undefined;
+	/** Whether the copy committed a frame of the run, rather than giving it all up. */
+	delivered: boolean;
+}
+
 /** The package-internal hooks, each assigned in its owning class's `static {}` block. */
 interface Hooks {
 	/** The other routes of `identity` that could serve `path` on `origin`, as a standby picks among them. */
@@ -1199,6 +1211,8 @@ interface Hooks {
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/** How many runs a track's own publisher keeps settled past its last append. Tests only. */
 	producedRuns: (producer: Producer) => number;
+	/** How many exact fill-drop records a track retains. Tests only. */
+	fillDropRuns: (producer: Producer) => number;
 	/** Counts of retained publisher skip runs and freshness deadlines for cache tests. */
 	skipHistory: (producer: Producer) => { fresh: number; retired: number };
 	/**
@@ -1341,7 +1355,7 @@ interface Hooks {
 	 * Create a received group at its wire offset before publishing it to readers; `fill` marks one a
 	 * fill's subscription answered, which the feed never promised. Assigned by `track.ts`.
 	 */
-	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: boolean }) => GroupProducer;
+	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: number }) => GroupProducer;
 	/**
 	 * Hold the copy of `key` still arriving, if one is, for a duplicate to wait on: until
 	 * released, that copy's failure leaves its readers open for the duplicate to continue. Assigned
@@ -1479,12 +1493,13 @@ interface Hooks {
 	cachedLargest: (producer: Producer, timescale?: Timescale) => MessageLocation | undefined;
 	/** Snapshot the publisher’s edge and read its cache without making a live request. */
 	fetchState: (producer: Producer) => FetchState;
+	/** What a producer owes of frames `first..=last` of group `key`; assigned by `track.ts`. */
+	cachedDebt: (producer: Producer, key: bigint, first: number, last: number) => Debt;
 	/**
-	 * The first frame of group `key`, from `from` on, that a producer's readers still wait on, or
-	 * undefined when they wait on none of it: it finished, was given up, arrived and left the cache,
-	 * or lies below where the copy's feed began. Mirrors the Rust `owed_from`; assigned by `track.ts`.
+	 * Call `fn` synchronously whenever a producer commits a frame, gives groups up, or otherwise
+	 * may owe less than it did, with whether it committed a frame, until disposed; assigned by `track.ts`.
 	 */
-	cachedOwed: (producer: Producer, key: bigint, from: number) => number | undefined;
+	watchDebt: (producer: Producer, fn: (committed: boolean) => void) => Dispose;
 	/**
 	 * The newest group a producer holds and how many of its frames it committed, as one comparable
 	 * string, or undefined while that group has none: whether the copy moved. Mirrors the Rust
@@ -1505,6 +1520,8 @@ interface Hooks {
 	dropRequest: (request: Request) => void;
 	/** The producer owned by a queued request. */
 	queuedRequestProducer: (request: Request) => Producer;
+	/** Call `fn` as `demand().wanted` changes, in the same turn; one listener per producer. Assigned by `track.ts`. */
+	onTrackWanted: (producer: Producer, fn: (wanted: boolean) => void) => void;
 	/** Count an info lookup as the track's demand until the returned release, called once, runs; assigned by `track.ts`. */
 	holdTrack: (producer: Producer) => () => void;
 	/** The publisher priority from a demanded track's committed {@link Info}; assigned by `track.ts`. */
@@ -1894,8 +1911,12 @@ interface Hooks {
 	 * asked, undefined while none asked one. Mirrors the Rust `track::Consumer::judged_under`.
 	 */
 	judgedUnder: (subscriber: Subscriber) => number | undefined;
-	/** Whether the cached group was delivered by a fill request. */
-	filled: (subscriber: Subscriber, key: bigint) => boolean;
+	/**
+	 * The budget in milliseconds of the fill that delivered this copy, infinite for one that asked
+	 * under none, or false for the live feed's: what a too-old verdict on it answers. Undefined if no
+	 * track took it. Mirrors the Rust `group::Consumer::filled`.
+	 */
+	groupFilled: (group: GroupConsumer) => number | false | undefined;
 	/** The max age carried by the copy's OLD drop for `key`, if any. */
 	staleDrop: (subscriber: Subscriber, key: bigint) => number | undefined;
 	/**
@@ -2008,6 +2029,8 @@ interface Hooks {
 	groupCacheBytes: (group: GroupProducer) => number;
 	/** Record a cached group's accesses to `charge` from now on, or stop with undefined. */
 	chargeGroup: (group: GroupProducer, charge: Charge | undefined) => void;
+	/** Record what delivers a copy a track takes; see {@link groupFilled}. */
+	markFilled: (group: GroupProducer, filled: number | false) => void;
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**

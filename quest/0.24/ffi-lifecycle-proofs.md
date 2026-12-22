@@ -10,7 +10,7 @@ Non-goals: proving UniFFI-era `moq-ffi`, proving retiring `rs/libmoq`, duplicati
 
 Decided 2026-12-07 (maintainer, `/quest-plan` on verification and coverage gaps):
 
-- ✅ Gate FFI lifecycle proofs on `ffi-exporter` by placing this quest in `0.24.0` (which stays parked until `resplit-milestones` moves `ffi-exporter` into `0.23.0` and wires `0.24.0/README.md` to require `0.23.0/README.md`), so proofs target the shrunk `rust2-ffi` facade rather than UniFFI-era `moq-ffi` code (rejected: running proofs on UniFFI-era `moq-ffi` in `0.22.x-later` and rewriting them after `ffi-exporter`).
+- ✅ Gate FFI lifecycle proofs on `ffi-exporter` by placing this quest in `0.24` (whose [README](/quest/0.24/README.md) requires [0.23](/quest/0.23/README.md), which holds `ffi-exporter`), so proofs target the shrunk `rust2-ffi` facade rather than UniFFI-era `moq-ffi` code (rejected: running proofs on UniFFI-era `moq-ffi` in `0.22.x-later` and rewriting them after `ffi-exporter`).
 
 Implementation guidance:
 

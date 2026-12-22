@@ -156,7 +156,7 @@ async fn an_open_segment_streams_part_by_part() {
 
 // A range waits for the parts holding its bytes. An open-ended one on an open segment answers
 // the part holding its start, its length still unknown. AVPlayer asks a preload hint's
-// open-ended range with an end of 2^53 - 1: closed, so it waits for the segment to finish.
+// open-ended range with the RFC-recommended end of 2^53 - 1, which has the same behavior.
 #[tokio::test(start_paused = true)]
 async fn a_range_waits_for_its_parts() {
 	let mut live = Live::new().await;
@@ -214,28 +214,23 @@ async fn a_range_waits_for_its_parts() {
 	);
 	let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 	assert_eq!(body, [&first[first.len() - 5..], &second[..10]].concat());
-	kio::clock::sleep(Duration::from_millis(100)).await;
-	assert!(
-		avplayer.iter().all(|request| !request.is_finished()),
-		"a huge end waits for the segment to finish"
-	);
 
-	frames(&mut live.media, 3_400, 4_200);
-	let parts = live.parts(1).await;
-	let whole = parts.concat();
-	let total = whole.len() as u64;
-	assert_eq!(parts[1], second);
 	for request in avplayer {
 		let response = request.await.unwrap();
 		assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
 		assert_eq!(
 			header_of(&response, header::CONTENT_RANGE),
-			Some(format!("bytes {len}-{}/{total}", total - 1).as_str()),
-			"the rest of the finished segment"
+			Some(format!("bytes {len}-{}/*", len + second.len() as u64 - 1).as_str()),
+			"the recommended open range answers the hinted part"
 		);
 		let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-		assert_eq!(body, whole[len as usize..]);
+		assert_eq!(body, second);
 	}
+
+	frames(&mut live.media, 3_400, 4_200);
+	let parts = live.parts(1).await;
+	let whole = parts.concat();
+	let total = whole.len() as u64;
 
 	// Listed, every range knows the length.
 	for (range, first, last) in [

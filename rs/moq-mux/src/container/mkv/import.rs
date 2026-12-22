@@ -20,6 +20,9 @@ const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 /// The longest DocType or CodecID the importer supports, so a longer one is never read.
 const NAME_LEN: u64 = "V_MPEGH/ISO/HEVC".len() as u64;
 
+/// The buffer RFC 5646 section 4.4.1 recommends for a BCP-47 tag. A longer language is never read.
+const LANGUAGE_MAX_LEN: u64 = 35;
+
 /// An `A_FLAC` CodecPrivate holding only STREAMINFO: the `fLaC` marker, the block header, and the
 /// 34-byte body (RFC 9639 §8.2).
 const FLAC_PRIVATE_LEN: u64 = 4 + 4 + 34;
@@ -435,6 +438,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			(Some(TRACKS), TRACK_ENTRY) => Action::Collect,
 			(Some(TRACK_ENTRY), VIDEO | AUDIO) => Action::Collect,
 			(Some(TRACK_ENTRY), TRACK_NUMBER | TRACK_TYPE | DEFAULT_DURATION) => Action::Read,
+			(Some(TRACK_ENTRY), LANGUAGE | LANGUAGE_IETF)
+				if header.size.is_some_and(|size| size <= LANGUAGE_MAX_LEN) =>
+			{
+				Action::Read
+			}
 			// A longer CodecID is no supported codec, so it is skipped and recorded in `start`.
 			(Some(TRACK_ENTRY), CODEC_ID) if header.size.is_some_and(|size| size <= NAME_LEN) => Action::Read,
 			(Some(TRACK_ENTRY), CODEC_PRIVATE) => self.codec_private(header)?,
@@ -649,6 +657,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let mut audio_children: Option<Vec<MatroskaSpec>> = None;
 		let mut video_children: Option<Vec<MatroskaSpec>> = None;
 		let mut default_duration = None;
+		let mut language: Option<String> = None;
+		let mut language_ietf: Option<String> = None;
 
 		for c in children {
 			match c {
@@ -659,6 +669,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				MatroskaSpec::TrackType(v) => track_type = Some(v),
 				MatroskaSpec::CodecID(v) => codec_id = Some(v),
 				MatroskaSpec::CodecPrivate(v) => codec_private = Some(Bytes::from(v)),
+				MatroskaSpec::Language(v) => language = Some(v),
+				MatroskaSpec::LanguageIETF(v) => language_ietf = Some(v),
 				MatroskaSpec::Audio(Master::Full(v)) => audio_children = Some(v),
 				MatroskaSpec::Video(Master::Full(v)) => video_children = Some(v),
 				_ => {}
@@ -741,6 +753,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			TrackKind::Audio => {
 				let mut config = build_audio_config(&codec_id, codec_private.as_ref(), audio_children.as_deref())?;
 				config.container = self.container.clone();
+				config.lang = matroska_lang(language.as_deref(), language_ietf.as_deref());
 				(Media::Audio(reserved.audio(track, wire, config)?), None)
 			}
 		};
@@ -1174,10 +1187,14 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 }
 
 /// Decode a field the importer reads into its Matroska element.
-fn field(id: u32, data: Vec<u8>) -> Result<MatroskaSpec> {
-	let id = u64::from(id);
+fn field(header: u32, data: Vec<u8>) -> Result<MatroskaSpec> {
+	let id = u64::from(header);
 	let invalid = |_| Error::MatroskaParse;
 	let value = match MatroskaSpec::get_tag_data_type(id) {
+		// A language only describes its track, so an undecodable one reads as no language.
+		Some(TagDataType::Utf8) if matches!(header, id::LANGUAGE | id::LANGUAGE_IETF) => {
+			MatroskaSpec::get_utf8_tag(id, String::from_utf8_lossy(&data).into_owned())
+		}
 		Some(TagDataType::UnsignedInt) => {
 			MatroskaSpec::get_unsigned_int_tag(id, ebml_iterable::tools::arr_to_u64(&data).map_err(invalid)?)
 		}
@@ -1525,6 +1542,17 @@ pub(super) fn matroska_color(children: &[MatroskaSpec]) -> Result<Option<hang::c
 		});
 	}
 	Ok((color != Color::default()).then_some(color))
+}
+
+/// The BCP-47 tag a TrackEntry states, `None` for `und`. `LanguageIETF` replaces `Language`, an
+/// ISO 639-2 code that may carry a country (`fre-ca`), unless it is empty or malformed.
+fn matroska_lang(language: Option<&str>, ietf: Option<&str>) -> Option<String> {
+	// An EBML string ends at its first NUL.
+	let text = |value: &str| value.split('\0').next().unwrap_or_default().to_owned();
+	match ietf.map(text).filter(|tag| crate::container::lang::well_formed(tag)) {
+		Some(tag) => Some(tag).filter(|tag| !tag.eq_ignore_ascii_case(crate::container::lang::UNDETERMINED)),
+		None => crate::container::lang::iso639(text(language?).split('-').next()?.as_bytes()),
+	}
 }
 
 fn build_audio_config(
@@ -2030,7 +2058,7 @@ mod tests {
 	fn unused_track_fields_are_discarded_as_they_arrive() {
 		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
-		// Name, Language, and LanguageIETF have no effect on output.
+		// Name has no effect on output, nor does a Language or LanguageIETF past any tag's length.
 		for id in [&[0x53, 0x6e][..], &[0x22, 0xb5, 0x9c], &[0x22, 0xb5, 0x9d]] {
 			let (mut import, _catalog, _consumer) = import();
 			import.decode(&entry_ending_in(&header(id, SIZE), SIZE)).unwrap();

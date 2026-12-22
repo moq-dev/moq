@@ -14,7 +14,8 @@ description: Public and internal HTTP endpoints exposed by moq-relay
 | `GET /announced/<prefix>` | Snapshot of currently announced broadcasts under `<prefix>`, one path per line. |
 | `GET /fetch/<broadcast>/<track>?group=N` | Raw payload bytes of group `N` (or the latest group if omitted). Returns `404` if missing or `504` after 30s if waiting past the live edge. |
 | `GET /certificate.sha256` | SHA-256 fingerprint of the TLS certificate (for local self-signed dev certs). |
-| `GET /health` | `200 ok`, unauthenticated, for load balancers. |
+| `GET /health` | `200 ok` while the process runs, even while draining. Unauthenticated, for liveness probes. |
+| `GET /ready` | `200 ok` while serving, `503` once a [shutdown drain](/bin/relay/config#shutdown) starts. Unauthenticated, for load balancers. |
 
 ```bash
 curl http://localhost:4443/announced/demo
@@ -22,6 +23,8 @@ curl http://localhost:4443/fetch/demo/bbb.hang/catalog.json
 ```
 
 `/announced` and `/fetch` use the same path-based authentication as MoQ sessions; use HTTPS in production when passing `?jwt=`. See [Inspect a relay](/bin/inspect) for the live MoQ CLI equivalents (`moq announced`, `moq fetch`).
+
+WebSocket clients cannot connect at the paths `/health` and `/ready`.
 
 ## Internal
 
@@ -31,6 +34,10 @@ listen = "127.0.0.1:9101"
 ```
 
 Keep `[internal]` private: it requires no auth, rejects requests with an `Origin` header, and only accepts literal IP or `localhost` `Host` headers to prevent DNS rebinding.
+
+### GET /health, GET /ready
+
+The same probes as on the public listener, for checks that stay off the public port.
 
 ### GET /metrics
 

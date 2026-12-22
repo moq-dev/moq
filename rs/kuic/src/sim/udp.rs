@@ -8,7 +8,7 @@ use std::{
 	fmt, io,
 	net::SocketAddr,
 	sync::{Arc, Mutex},
-	task::Poll,
+	task::{Poll, ready},
 };
 
 /// Totals across all directions, including paths without a bottleneck.
@@ -42,8 +42,10 @@ struct State {
 	paths: HashMap<(SocketAddr, SocketAddr), Path>,
 	totals: Totals,
 	/// Datagrams on the wire, keyed by arrival then send order, so arrivals tied on one instant
-	/// land in the order they were sent however the scheduler orders their delivery tasks
+	/// land in the order they were sent
 	in_flight: BTreeMap<(Instant, u64), (SocketAddr, Datagram)>,
+	/// While a [`Delivery`] runs, its waiter, woken by a send that arrives before all of `in_flight`
+	delivery: Option<kio::WaiterList>,
 	/// The send order of the next datagram
 	sent: u64,
 	/// Where the search for a free ephemeral port starts, so a port is not reused soon after it closes
@@ -83,6 +85,7 @@ impl Network {
 			paths: HashMap::new(),
 			totals: Totals::default(),
 			in_flight: BTreeMap::new(),
+			delivery: None,
 			sent: 0,
 			ephemeral: EPHEMERAL,
 		})))
@@ -128,15 +131,40 @@ impl Network {
 	pub fn path<R>(&self, from: SocketAddr, to: SocketAddr, f: impl FnOnce(&mut Path) -> R) -> R {
 		f(self.0.lock().unwrap().paths.entry((from, to)).or_default())
 	}
+}
 
-	/// Hand every datagram due by now to its destination, in arrival then send order.
-	fn deliver(&self) {
-		let mut state = self.0.lock().unwrap();
+/// The one task that lands a network's datagrams, alive while any is in flight.
+///
+/// One per network rather than per datagram, since a simulator run probing for lost wakeups
+/// polls every parked task at every stall.
+struct Delivery(Network);
+
+impl Delivery {
+	async fn run(self) {
+		let mut sleep = std::pin::pin!(kio::clock::sleep_until(kio::clock::now()));
+		kio::wait(|waiter| {
+			while let Some(next) = self.deliver(waiter) {
+				sleep.as_mut().reset(next);
+				ready!(waiter.poll_future(sleep.as_mut()));
+			}
+			Poll::Ready(())
+		})
+		.await;
+	}
+
+	/// Hand every datagram due by now to its destination, in arrival then send order. Returns the
+	/// next arrival, with `waiter` registered for a send that lands sooner.
+	fn deliver(&self, waiter: &kio::Waiter) -> Option<Instant> {
+		let mut state = self.0.0.lock().unwrap();
 		let now = kio::clock::now();
 		let mut receivers = Vec::new();
-		while let Some(entry) = state.in_flight.first_entry() {
-			if entry.key().0 > now {
-				break;
+		let next = loop {
+			let Some(entry) = state.in_flight.first_entry() else {
+				break None;
+			};
+			let arrival = entry.key().0;
+			if arrival > now {
+				break Some(arrival);
 			}
 			let (to, datagram) = entry.remove();
 			// Nobody bound the destination, or it closed since: the datagram is lost.
@@ -145,9 +173,20 @@ impl Network {
 			};
 			host.inbound.push_back(datagram);
 			receivers.push(host.receivers.take());
+		};
+		if next.is_some() {
+			waiter.register(state.delivery.as_mut().expect("set while a delivery runs"));
 		}
 		drop(state);
 		receivers.iter_mut().for_each(kio::WaiterList::wake);
+		next
+	}
+}
+
+/// Also when the run ends with datagrams in flight, so a network that outlives it still delivers.
+impl Drop for Delivery {
+	fn drop(&mut self) {
+		self.0.0.lock().unwrap().delivery = None;
 	}
 }
 
@@ -174,37 +213,42 @@ impl Socket {
 	pub fn send(&self, to: SocketAddr, ecn: Option<EcnCodepoint>, contents: &[u8]) -> Vec<Instant> {
 		let from = self.addr;
 		let now = kio::clock::now();
-		let (marked, arrivals) = {
-			let state = &mut *self.network.0.lock().unwrap();
-			state.totals.wire_bytes += contents.len() as u64;
-			let path = state.paths.entry((from, to)).or_default();
-			let drops = |link: &Link| link.bottleneck.as_ref().map_or(0, |b| b.stats.dropped);
-			let before = drops(&path.link);
-			let outcome = path.link.transmit(&mut state.rng, now, path.latency, contents.len());
-			state.totals.queue_drops += drops(&path.link) - before;
-			outcome
-		};
+		let mut guard = self.network.0.lock().unwrap();
+		let state = &mut *guard;
+		state.totals.wire_bytes += contents.len() as u64;
+		let path = state.paths.entry((from, to)).or_default();
+		let drops = |link: &Link| link.bottleneck.as_ref().map_or(0, |b| b.stats.dropped);
+		let before = drops(&path.link);
+		let (marked, arrivals) = path.link.transmit(&mut state.rng, now, path.latency, contents.len());
+		state.totals.queue_drops += drops(&path.link) - before;
 		// Only an ECN-capable datagram can carry the bottleneck's mark, as at a router.
 		let ecn = match ecn {
 			Some(_) if marked => Some(EcnCodepoint::Ce),
 			ecn => ecn,
 		};
+		let batch = state.sent;
 		for &arrival in &arrivals {
 			let datagram = Datagram {
 				from,
 				ecn,
 				contents: contents.to_vec(),
 			};
-			{
-				let state = &mut *self.network.0.lock().unwrap();
-				state.in_flight.insert((arrival, state.sent), (to, datagram));
-				state.sent += 1;
+			state.in_flight.insert((arrival, state.sent), (to, datagram));
+			state.sent += 1;
+		}
+		let lands_first = matches!(state.in_flight.first_key_value(), Some((&(_, sent), _)) if sent >= batch);
+		match &mut state.delivery {
+			None if !arrivals.is_empty() => {
+				state.delivery = Some(kio::WaiterList::new());
+				drop(guard);
+				drop(kio::clock::sim::spawn(Delivery(self.network.clone()).run()));
 			}
-			let network = self.network.clone();
-			drop(kio::clock::sim::spawn(async move {
-				kio::clock::sleep_until(arrival).await;
-				network.deliver();
-			}));
+			Some(delivery) if lands_first => {
+				let mut delivery = delivery.take();
+				drop(guard);
+				delivery.wake();
+			}
+			_ => {}
 		}
 
 		arrivals
@@ -230,31 +274,4 @@ impl Drop for Socket {
 }
 
 #[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// A path without `reorder` delivers in send order, including datagrams that arrive on the
-	/// same instant, whatever order the schedule polls their delivery tasks in.
-	#[test]
-	fn tied_arrivals_keep_send_order() {
-		const SENT: u8 = 16;
-		for seed in 0..32 {
-			kio::clock::sim::run_seeded(seed, async move {
-				let network = Network::new(seed);
-				let a = network.bind("10.0.0.1:1".parse().unwrap()).unwrap();
-				let b = network.bind("10.0.0.2:1".parse().unwrap()).unwrap();
-				network.path(a.local_addr(), b.local_addr(), |path| {
-					path.latency = Duration::from_millis(10)
-				});
-				for i in 0..SENT {
-					a.send(b.local_addr(), None, &[i]);
-				}
-				let mut received = Vec::new();
-				while received.len() < SENT as usize {
-					received.extend(kio::wait(|waiter| b.poll_recv(waiter)).await.contents);
-				}
-				assert_eq!(received, (0..SENT).collect::<Vec<_>>(), "seed {seed}");
-			});
-		}
-	}
-}
+mod test;

@@ -103,7 +103,7 @@ impl ClaimBench {
 	/// asked for, as an answer judges each claim it tells a lite-07 peer.
 	pub fn serves(&self) -> bool {
 		let identity = self.last.as_ref().expect("a claim started");
-		(self.subscriber.origin.consume()).serves(&Self::shared(self.bytes), identity, None)
+		(self.subscriber.origin.consume()).serves(&Self::shared(self.bytes), identity, None) != Some(false)
 	}
 
 	/// Narrow then restore our limit without disturbing any stacked claim.

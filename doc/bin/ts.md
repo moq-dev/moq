@@ -53,8 +53,7 @@ PMT stream additions/removals and PAT updates are followed automatically. If the
 
 ## Passthrough mode
 
-`import ts --passthrough` carries 188-byte packets verbatim from its first group on: it drops whatever precedes the PAT, PMT, PCR, and a group start, and an export drops runs that miss their `--delay` rather than bursting them. It groups on video `random_access_indicator` or every second, and paces export on the source PCR (`--pcr-pid` picks a clock PID other than the first program's; the PAT and PMT are still required).
-
+`import ts --passthrough` carries 188-byte packets verbatim from its first group on: it drops whatever precedes the PAT, PMT, PCR, and a group start, and an export drops runs that miss their `--delay` rather than bursting them. It groups on video `random_access_indicator` or every second, and paces export on the source PCR (`--pcr-pid` picks a clock PID other than the first program's; the PAT and PMT are still required). With `--stitch`, packets added ahead of a replacement publisher's declare the seam, so receivers reset there instead of reporting a clock jump and packet loss. A PID that returns later than `--delay` has buffered, such as a rarely repeated table, is not marked and shows a continuity error.
 For SMPTE ST 2022-7 redundant output from a constant-rate source, add `--rtp udp://HOST:PORT --rtp-rate <bps>`. Two independent legs emit identical 7-packet RTP datagrams, sequence numbers, and 90 kHz timestamps when they share the same `--rtp-rate` and SSRC and their wall clocks agree within a minute. The SSRC defaults to a hash of the broadcast's full path, so set `--ssrc` on both when the legs reach it by different paths. See [Redundant ingest](/setup/redundancy).
 
 For wire details, see [draft-lcurley-moq-mpegts](/draft/moq-mpegts) and `moq import ts --help` / `moq export ts --help`.

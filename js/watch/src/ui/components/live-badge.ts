@@ -5,7 +5,7 @@ import type { UiState } from "../state.ts";
 
 /**
  * Compact status pill. Shows a pulsing dot + LIVE when streaming, plus the
- * current buffer latency. Clicking jumps to the Latency tab.
+ * player's buffer. Clicking jumps to the Latency tab.
  */
 export function liveBadge(parent: Effect, watch: MoqWatch, state: UiState): HTMLElement {
 	const button = document.createElement("button");
@@ -31,10 +31,9 @@ export function liveBadge(parent: Effect, watch: MoqWatch, state: UiState): HTML
 	});
 
 	parent.run((effect) => {
-		// Show the total added latency (jitter buffer + codec frame overhead),
-		// which is what the viewer actually experiences.
-		const total = effect.get(watch.sync.out.delay);
-		latency.textContent = `+${formatMillis(total.asMillis())} latency`;
+		// Only what the player holds back. Capture, encoding, and the network add latency it can't see.
+		const delay = effect.get(watch.sync.out.delay);
+		latency.textContent = `+${formatMillis(delay.asMillis())} buffer`;
 	});
 
 	parent.event(button, "click", () => {

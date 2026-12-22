@@ -134,7 +134,7 @@ test("discovery, catalog updates and independently draining audio and video", ()
 			)
 				throw new Error("NeverFrozenSilently");
 			if (offline && (s.source === "live" || s.net !== "synced")) throw new Error("OfflineMeansOffline");
-			if (s.net === "refused" && (offline || !refused?.includes(relay.message)))
+			if (s.net === "refused" && (offline || refused !== "Could not connect"))
 				throw new Error("RefusalIsExplained");
 			if (
 				finished &&

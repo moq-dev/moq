@@ -107,21 +107,23 @@ pub struct Relay {
 	/// Live sessions on this node, listed and nudged from the internal listener.
 	sessions: crate::session::Registry,
 	/// The thread-per-core QUIC workers, already bound and waiting to be split
-	/// and run. `None` unless `runtime.workers` is configured, in which case
-	/// `server` carries no QUIC listener of its own.
+	/// and run. `None` on the shared runtime, where `server` carries the QUIC
+	/// listener instead.
 	workers: Option<moq_tokio::worker::Workers>,
 	/// The io_uring QUIC workers, already bound and waiting for
-	/// [`serve`](crate::uring::Spawned::serve). `None` unless both
-	/// `runtime.workers` and `runtime.io_uring` are configured, in which case
-	/// they own the QUIC listen address instead of `workers`.
+	/// [`serve`](crate::uring::Spawned::serve). `None` unless `runtime.io_uring`
+	/// is set, in which case they own the QUIC listen address instead of `workers`.
 	#[cfg(uring)]
 	uring: Option<crate::uring::Workers>,
 	/// The cluster's own QUIC listener, requiring a client certificate. `None`
 	/// unless `cluster.listen.bind` is set.
 	peers: Option<moq_tokio::Listener>,
-	/// The tokio QUIC listener's demux, which every worker shares. `None` when
-	/// nothing on tokio serves QUIC: a stream-only relay, or the io_uring workers.
+	/// The tokio QUIC listener's demux, which every worker shares, until its WebRTC
+	/// feed is taken. `None` when nothing on tokio serves QUIC: a stream-only relay, or
+	/// the io_uring workers.
 	demux: Option<moq_tokio::quic::demux::Demux>,
+	/// The same demux, which hands out one SRT feed at a time.
+	srt: Option<moq_tokio::quic::demux::Demux>,
 	/// The sockets this relay hands to the relay that replaces it. `None` unless
 	/// `handoff.socket` is set.
 	handoff: Option<crate::handoff::Handoff>,
@@ -437,6 +439,7 @@ impl Relay {
 			workers,
 			#[cfg(uring)]
 			uring,
+			srt: demux.clone(),
 			demux,
 			handoff,
 			alone,
@@ -500,6 +503,17 @@ impl Relay {
 		self.demux.take().map(|demux| demux.webrtc())
 	}
 
+	/// SRT arriving on the QUIC port, for an embedder's SRT listener (`moq_srt::Server::feed`)
+	/// to serve and answer through the same port: each caller's handshake request, then its
+	/// session once the listener pins it.
+	///
+	/// Until it is taken, and once it is dropped, that traffic is dropped and counted.
+	/// `None` while a feed taken earlier on the same listening sockets is alive, or when no
+	/// tokio listener serves QUIC, as for [`Self::webrtc`].
+	pub fn srt(&self) -> Option<moq_tokio::quic::demux::Srt> {
+		self.srt.as_ref().and_then(moq_tokio::quic::demux::Demux::srt)
+	}
+
 	/// The RTMP and RTMPS connections the public web listeners classify, for the
 	/// embedder to serve; see [`web::Web::rtmp`]. Untaken, they are logged and closed.
 	/// `None` once taken.
@@ -538,7 +552,7 @@ impl Relay {
 		&self.web
 	}
 
-	/// The internal (ops) surface: `/metrics`, `/health`, `/nodes`, `/sessions`.
+	/// The internal (ops) surface: `/metrics`, `/health`, `/ready`, `/nodes`, `/sessions`.
 	/// Call [`internal::Internal::routes`] and hand extras to [`Self::with_internal`].
 	pub fn internal(&self) -> &internal::Internal {
 		&self.internal
@@ -568,7 +582,7 @@ impl Relay {
 	///
 	/// Build `routes` from [`web::Web::routes`] plus whatever the
 	/// application nests or merges; this replaces the router, so a bare
-	/// `Router::new()` drops every built-in route (health, certificate
+	/// `Router::new()` drops every built-in route (health, ready, certificate
 	/// fingerprint, announced, fetch, WebSocket). [`Self::run`] still owns the
 	/// listeners.
 	#[must_use = "the relay with the extra routes is returned"]
@@ -582,7 +596,7 @@ impl Relay {
 	///
 	/// Build `routes` from [`internal::Internal::routes`] plus extras;
 	/// this replaces the router, so a bare `Router::new()` drops `/metrics`,
-	/// `/health`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
+	/// `/health`, `/ready`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
 	#[must_use = "the relay with the extra routes is returned"]
 	pub fn with_internal(mut self, routes: Router) -> Self {
 		self.internal_routes = Some(routes);
@@ -702,6 +716,8 @@ impl Relay {
 		// release the units depending on a relay that is about to exit.
 		#[cfg(all(uring, feature = "jemalloc"))]
 		let worker_metrics = uring.as_ref().map(crate::uring::Workers::metrics);
+		#[cfg(feature = "jemalloc")]
+		let worker_runtimes = workers.as_ref().map(moq_tokio::worker::Workers::runtimes);
 
 		#[cfg(uring)]
 		let mut uring = uring
@@ -764,17 +780,20 @@ impl Relay {
 			let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 		}
 
-		#[cfg(all(uring, feature = "jemalloc"))]
+		#[cfg(feature = "jemalloc")]
 		let jemalloc = async move {
-			match worker_metrics {
+			#[cfg(uring)]
+			if let Some(workers) = worker_metrics {
+				return moq_tokio::jemalloc::run_with_workers(|| workers.iter().map(|w| w.tasks()).sum()).await;
+			}
+			match worker_runtimes {
 				Some(workers) => {
-					moq_tokio::jemalloc::run_with_workers(|| workers.iter().map(|w| w.tasks()).sum()).await
+					let tasks = || workers.iter().map(|w| w.metrics().num_alive_tasks() as u64).sum();
+					moq_tokio::jemalloc::run_with_workers(tasks).await
 				}
 				None => moq_tokio::jemalloc::run().await,
 			}
 		};
-		#[cfg(all(not(uring), feature = "jemalloc"))]
-		let jemalloc = moq_tokio::jemalloc::run();
 		#[cfg(not(feature = "jemalloc"))]
 		let jemalloc = std::future::pending::<anyhow::Result<()>>();
 

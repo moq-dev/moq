@@ -68,6 +68,8 @@ moq repair mp4 recording.mp4
 
 `export mp4` writes fragmented MP4 while recording so a crash remains playable, then finalizes a standard MP4 index on Ctrl-C or broadcast end (run `moq repair mp4 <file>` to finalize after a crash). See [MPEG-TS export](/bin/ts#export) for TS options.
 
+`flv` and the RTMP exports carry on when a source changes its codec configuration, such as its resolution: the old track ends, and the rendition that starts after it follows under a new sequence header. A change of codec, such as H.264 to HEVC, ends the export with an error, unless the RTMP peer can't play the new codec: then only that medium ends. Media that ends with nothing after it leaves the rest playing.
+
 ## Play
 
 Requires the `play` Cargo feature. H.264 falls back to a built-in software decoder without hardware; H.265 and AV1 need hardware, and VP8/VP9 the `vpx` feature:
@@ -89,6 +91,8 @@ moq ... play --output-video out.y4m --output-audio out.wav --metrics play.ndjson
 
 Files are written at playout pace. A medium without a file is not played, and a Y4M file holds one size, so pick one rendition with `--video-name`. `--metrics` logs each picture's presentation time plus a final manifest of the codecs, decoders, and transport used, enough to measure glass-to-glass latency and lip sync.
 
+Playback ends once the broadcast's media ends. If a track is cut short, the files keep what was decoded and `moq play` exits with an error. A publisher that drops without finishing may come back, so `moq play` keeps waiting for it.
+
 ## Capture
 
 Capturing devices requires the `capture` Cargo feature (plus `pipewire` on Linux for portal screen/window and per-app audio capture). Uses hardware encoders automatically, encoding Opus audio on demand by default and video continuously (`--video demand` encodes video only while watched):
@@ -109,20 +113,21 @@ moq ... import capture --video-file in.y4m --audio-file in.wav
 moq ... import capture --video-file in.y4m --audio off --loop    # publish a clip forever
 ```
 
-Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. Files and devices can't be mixed, so give both files or turn the other medium off.
+Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. Files and devices can't be mixed, so give both files or turn the other medium off. With `--rendition`, the file's own size also encodes only while watched, even under `--video on`.
 
 ## Transcode
 
-Requires the `transcode` Cargo feature. Publishes `<broadcast>/transcode.hang` referencing the source rendition and encoding additional rungs on demand only while someone subscribes. AAC output needs macOS or Windows; Linux encodes Opus and PCM:
+Requires the `transcode` Cargo feature. Publishes `<broadcast>/transcode.hang` referencing the source rendition and encoding additional rungs on demand only while someone subscribes. Add `--audio-rung codec=aac` for HLS on Safari and for RTMP, which need AAC-LC:
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode
 moq ... transcode --rung 720:2500000 --rung 360:600000 --encoder nvenc --decoder nvdec
 moq ... transcode --rung size=1080,bitrate=8000000,codec=h264,fps=30 --codec-fallback
+moq ... transcode --rung size=720,bitrate=1500000,codec=av1 --rung 360:600000
 moq ... transcode --no-video-rungs --audio-rung codec=opus,bitrate=32000,layout=mono
 ```
 
-Rung sizes refer to the short side (preserving portrait/landscape orientation). Use `--encoder-sessions N` to cap concurrent hardware encoder sessions on shared GPUs.
+Rung sizes refer to the short side (preserving portrait/landscape orientation). AV1 encoding, here and in `import capture --codec av1`, needs a Linux VA-API GPU that supports it; a rung the host can't encode is left out. Use `--encoder-sessions N` to cap concurrent hardware encoder sessions on shared GPUs.
 
 ## Announced
 

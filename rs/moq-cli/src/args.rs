@@ -1439,7 +1439,8 @@ pub struct Transport {
 	/// Write the multiplex an `import ts --passthrough` published back out byte-identical,
 	/// paced on its own PCR, `--delay` behind it. Packets a stall made later than that are
 	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
-	/// packets verbatim from its first group, so the seam shows as each PID's continuity break.
+	/// packets verbatim from its first group, behind added packets that declare the
+	/// seam on each PID buffered across it.
 	#[usage(long, conflicts("--mux-rate"))]
 	pub passthrough: bool,
 

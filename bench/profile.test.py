@@ -126,6 +126,16 @@ class Instructions(unittest.TestCase):
                 ):
                     instructions.settings("1")
 
+    def test_pinning_gives_every_worker_a_relay_cpu(self):
+        with (
+            patch.object(os, "sched_getaffinity", return_value=set(range(8)), create=True),
+            patch.object(instructions.Path, "exists", return_value=False),
+            patch.dict(os.environ, BENCH_RELAY_CPUS="0-3", BENCH_GENERATOR_CPUS="4-7"),
+        ):
+            self.assertEqual(instructions.affinity("4"), ({0, 1, 2, 3}, {4, 5, 6, 7}))
+            with self.assertRaisesRegex(ValueError, "fewer CPUs than workers"):
+                instructions.affinity("5")
+
     def test_summary_reports_each_revision_across_rounds(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
@@ -418,6 +428,14 @@ class Classify(unittest.TestCase):
         self.assertEqual(profile.classify(stacks[ALLOCATOR]), "futex")
         self.assertEqual(profile.classify(stacks[IDLE]), "other")
 
+    def test_kio_lock_wait_is_a_mutex_wait(self):
+        # A thread blocked in parking_lot 0.13's Mutex, as kio::Lock is.
+        waiting = ["syscall", "raw_futex_syscall", "futex_syscall", "futex_wait", "park", "{closure#0}", "park"]
+        self.assertEqual(profile.classify([*waiting, "<parking_lot::raw_mutex::RawMutex>::lock_slow"]), "mutex")
+        # Its condvar and its own hash table's lock park the same way.
+        for other in ["<parking_lot::condvar::Condvar>::wait", "<parking_lot_core::word_lock::WordLock>::lock_slow"]:
+            self.assertEqual(profile.classify([*waiting, other]), "futex")
+
     def test_spinning_is_not_a_wait(self):
         self.assertEqual(
             profile.classify(["<std::sys::sync::mutex::futex::Mutex>::lock_contended", "moq_net::serve"]), "other"
@@ -436,7 +454,7 @@ class Reduce(unittest.TestCase):
 
     def test_recorded_cpu_ignores_outer_schedstat_window(self):
         result, _ = profile.reduce({"1": "kuic-0"}, self.records(), {"1": 0}, {"1": 999})
-        self.assertEqual(result["version"], 3)
+        self.assertEqual(result["version"], 4)
         self.assertEqual(result["window_ns"], 30)
         # CPU ends at the sampled switch-out, where the wait begins, so the two tile the window.
         self.assertEqual(result["workers"]["1"]["cpu_ns"], 10)
@@ -506,6 +524,25 @@ class Reduce(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no resolved MoQ frames"):
             profile.reduce({"1": "kuic-0", "2": "kuic-1"}, records, {"1": 0, "2": 0}, {"1": 1, "2": 1})
 
+    def test_barely_seen_shared_threads_do_not_refuse_the_capture(self):
+        waiting = ["futex_wait", "<parking_lot::raw_mutex::RawMutex>::lock_slow", "moq_relay::serve"]
+        records = [*self.records(), *self.records("2", waiting), *self.records("3", ["tokio::runtime::park"])]
+        records += [("4", 25, "PERF_RECORD_SWITCH IN", []), *self.records("6"), *self.records("7", waiting)]
+        names = {"1": "kuic-0", **dict.fromkeys("2346", "tokio-rt-worker"), "5": "moq-tokio", "7": "moq-relay"}
+        # 4 only switched in, 5 ran outside the window, 6 exited and 7 is the main thread.
+        before = dict.fromkeys(names, 0)
+        after = {tid: 1 for tid in names if tid != "6"}
+        result, folded = profile.reduce(names, records, before, after)
+        self.assertEqual(set(result["workers"]), {"1", "2", "3", "7"})
+        for tid in "27":
+            self.assertEqual(result["workers"][tid]["mutex_wait_ns"], 20)
+        self.assertEqual(result["ambiguous"], ["moq-tokio"] + ["tokio-rt-worker"] * 2)
+        self.assertEqual(len(folded), 1)
+        with self.assertRaisesRegex(ValueError, "no worker has resolved MoQ frames"):
+            profile.reduce({"3": "tokio-rt-worker"}, records, before, after)
+        with self.assertRaisesRegex(ValueError, "kuic-1 .6. exited"):
+            profile.reduce({"6": "kuic-1"}, records, before, after)
+
     def test_duplicate_same_switch_is_idempotent(self):
         records = self.records()
         expected, _ = profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
@@ -516,8 +553,9 @@ class Reduce(unittest.TestCase):
 
     def test_invalid_switch_stream_refused(self):
         records = self.records() + [("1", 15, "PERF_RECORD_SWITCH IN", [])]
-        with self.assertRaisesRegex(ValueError, "nonalternating"):
-            profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})
+        for name in ["kuic-0", "tokio-rt-worker"]:
+            with self.assertRaisesRegex(ValueError, "nonalternating"):
+                profile.reduce({"1": name}, records, {"1": 0}, {"1": 1})
         for records in [[], [("1", 10, "PERF_RECORD_SWITCH IN", [])]]:
             with self.assertRaisesRegex(ValueError, "no recorded switch window"):
                 profile.reduce({"1": "kuic-0"}, records, {"1": 0}, {"1": 1})

@@ -121,6 +121,10 @@ impl Discovery {
 	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Change> {
 		loop {
 			if let Some(change) = self.changes.pop_front() {
+				// Most sessions only ever decide their first changes, so keep no room for more.
+				if self.changes.is_empty() {
+					self.changes = VecDeque::new();
+				}
 				return Poll::Ready(change);
 			}
 			if let Some(interests) = &self.interests {

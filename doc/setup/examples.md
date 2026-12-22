@@ -33,6 +33,9 @@ README or recipe describes its tools and inputs.
 | Sign and verify a token in TypeScript | [@moq/auth](/lib/js/auth) | [`sign-and-verify.ts`](https://github.com/moq-dev/moq/blob/main/js/auth/examples/sign-and-verify.ts) |
 | Publish or consume media in Rust | [Rust quick start](/lib/rs/#quick-start) | [`video.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/video.rs), [`subscribe.rs`](https://github.com/moq-dev/moq/blob/main/rs/hang/examples/subscribe.rs) |
 | Publish a clock, serve clients, or discover broadcasts in Python | [Python](/lib/py/) | [`py/moq-rs/examples`](https://github.com/moq-dev/moq/tree/main/py/moq-rs/examples) |
+| Publish, serve, or discover broadcasts in Go | [Go](/lib/go/) | [`example_test.go`](https://github.com/moq-dev/moq/blob/main/go/wrapper/example_test.go) |
+| Publish or subscribe in Kotlin, Swift, or C++ | [Kotlin](/lib/kt/), [Swift](/lib/swift/), [C++](/lib/cpp/) | Interop clients: [`Main.kt`](https://github.com/moq-dev/moq/blob/main/test/interop/clients/kt/src/main/kotlin/Main.kt), [`main.swift`](https://github.com/moq-dev/moq/blob/main/test/interop/clients/swift/main.swift), [`main.cpp`](https://github.com/moq-dev/moq/blob/main/test/interop/clients/cpp/main.cpp) |
+| Subscribe in C | [C](/lib/c/) | Interop client: [`subscribe.c`](https://github.com/moq-dev/moq/blob/main/test/interop/clients/c/subscribe.c) |
 | Use a native language binding | [Libraries](/lib/), then [Layers](/lib/layers) | Language guides contain samples checked by the [documentation sample harness](https://github.com/moq-dev/moq/blob/main/doc/lib/samples.sh) |
 
 For a feature not covered by a standalone example, the

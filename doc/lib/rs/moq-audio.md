@@ -13,8 +13,8 @@ Native audio capture, processing, encoding/decoding, mixing, and synchronized pl
 | Module | Role |
 | --- | --- |
 | `capture` | Microphones (CoreAudio, WASAPI, ALSA/PipeWire), system audio (macOS, Windows, Linux PipeWire), and per-app audio (Windows, Linux PipeWire). |
-| `encode` | Opus (voice or music), raw PCM, plus platform AAC-LC (AudioToolbox on Apple, Media Foundation on Windows). |
-| `decode` | Opus, PCM, AAC-LC, AC-3/E-AC-3 (plus HE-AAC, MP3, FLAC via platform decoders on Apple/Windows). |
+| `encode` | Opus (voice or music), raw PCM, and AAC-LC (AudioToolbox on Apple, Media Foundation on Windows, software elsewhere). |
+| `decode` | Opus, PCM, AAC-LC, HE-AAC signaled in the AudioSpecificConfig, AC-3/E-AC-3 (plus MP3 and FLAC via AudioToolbox on Apple). |
 | `playback` & `playout` | Non-blocking output mixer with click-free ramps and [audio jitter](/concept/audio-jitter) playout synced to video. |
 | `filter` & `aec` | Noise suppression (WebRTC + RNNoise), gate, compressor, limiter, ducking (`filter` feature), and WebRTC acoustic echo cancellation. |
 | `bus` | Multi-mix audio routing with metering and mix-minus. |

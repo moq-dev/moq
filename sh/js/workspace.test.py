@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -192,6 +192,37 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(list(self.plan(["doc/index.md"])["packages"]), ["docs"])
         self.assertEqual(selector.unmapped(self.root, ["doc/corpus", "js/view/src/index", "missing"]), [])
 
+    def test_windows_separators_still_match_readers(self):
+        self.reader('const corpus = join(import.meta.dir, "../../../doc/corpus");\nimport "./own";\n')
+        relpath = os.path.relpath
+        with patch.object(selector.os.path, "relpath", lambda *args: relpath(*args).replace("/", "\\")):
+            self.assertEqual(self.plan(None)["inputs"], ["doc/corpus"])
+            self.assertEqual(set(self.plan(["doc/corpus/case.json"])["packages"]), {"docs", "reader"})
+
+    def test_the_launcher_path_keeps_its_directory_on_windows(self):
+        # sh/local.sh finds local.ts by stripping its own path at the last `/`.
+        with (
+            patch.object(selector, "ROOT", PureWindowsPath("D:\\moq")),
+            patch.object(selector, "selection", return_value={"packages": {"@example/core": {}}}),
+            patch.object(selector, "launch", side_effect=SystemExit) as launch,
+            patch.object(sys, "argv", ["workspace.py", "check", "--all"]),
+            patch.dict(os.environ, GITHUB_ACTIONS="", LOCAL_SUPERVISED=""),
+            self.assertRaises(SystemExit),
+        ):
+            selector.main()
+        self.assertEqual(launch.call_args.args[0][:2], ["bash", "D:/moq/sh/local.sh"])
+
+    def test_a_windows_launch_exits_with_its_childs_status(self):
+        with (
+            patch.object(selector.os, "name", "nt"),
+            patch.object(selector.shutil, "which", return_value="bash.exe"),
+            patch.object(selector.subprocess, "run", return_value=MagicMock(returncode=3)) as run,
+            self.assertRaises(SystemExit) as exit,
+        ):
+            selector.launch(["bash", "script"])
+        run.assert_called_once_with(["bash.exe", "script"])
+        self.assertEqual(exit.exception.code, 3)
+
     def test_deleted_cross_tree_inputs_keep_their_readers(self):
         # The diff removed the directory and the file, but the reader still names them.
         self.reader(
@@ -263,7 +294,7 @@ class SelectionTest(unittest.TestCase):
                 # The real subprocess.run, as for git, starts its process through here.
                 return popen(args, **kwargs)
             # A package script, named by its directory.
-            directory = str(Path(kwargs["cwd"]).relative_to(self.root))
+            directory = Path(kwargs["cwd"]).relative_to(self.root).as_posix()
             calls.append([*args, directory])
             process = MagicMock(stdout=[b"output\n"], returncode=1 if (args[2], directory) in failing else 0)
             process.__enter__.return_value = process

@@ -103,6 +103,10 @@ uses the existing peer limit so the large broadcast sweeps exercise routing
 rather than ordinary-client admission caps. These settings are benchmark-only.
 The relay target has its own Weekly leg.
 
+`relay_join_audience` joins 1, 8, or 32 viewers together on a track 1, 100, 500, or 2,000
+others already watch, over moq-lite-07, with nothing written meanwhile: a slope over the
+audience is work a join wakes every viewer for. It runs only through the relay.
+
 Timing excludes setup and cache-clock advancement; swole reports the user and
 system CPU time beside each time. Constrained
 cases hold data after the first transport write and release it only after a
@@ -225,7 +229,7 @@ lost; losses within that second are its `skipped_groups`. Each case runs one
 seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
 returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
 weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long
-outgrows the hour. It stays out of the Valgrind instruction count for the same reason; count it
+outgrows the hour. It stays out of the nightly instruction count for the same reason; count it
 locally with `nix run .#swole -- sim -- -p moq-relay --features test-support --bench relay_sim`.
 
 The ingest and egress gateways each publish or serve through one origin, run weekly in
@@ -376,6 +380,14 @@ Runtime comparison requires Linux because io\_uring and relay process metrics
 come from Linux interfaces. The default worker count is the number of logical
 CPUs the run may use.
 
+Set both CPU sets to keep the load generator off the relay's cores, with at
+least one relay CPU per worker. Otherwise groups skipped by a starved generator
+read as relay loss:
+
+```bash
+BENCH_RELAY_CPUS=0-7 BENCH_GENERATOR_CPUS=8-31 nix develop --command just bench-runtime 5 8
+```
+
 `moq-uring`'s `worker_turns` target also measures QUIC request/reply on one
 worker, sweeping 1 or 16 connections against 64 B or 256 KiB replies. It
 records the worker's turns, passes, enters and received datagrams per round as
@@ -413,7 +425,7 @@ with the granted receive buffer and the peak queued bytes. A nonzero
 `sock-drops` is local starvation; loss with zero drops happened elsewhere.
 
 Profile the relay under a workload, in one or more capture modes: `lock`
-(worker std mutex waits by stack), `cpu` (CPU stacks of every relay thread),
+(worker mutex waits by stack), `cpu` (CPU stacks of every relay thread),
 or `heap` (jemalloc retained heap and allocation churn):
 
 ```bash
@@ -448,17 +460,23 @@ During the profiled run's steady window, `perf record` samples every
 worker switch-out (the `context-switches` event with a period of 1) with a
 DWARF-unwound stack, plus each switch-in, so every off-CPU interval has an
 exact duration. glibc's `syscall` wrapper keeps no frame pointer, so
-frame-pointer unwinding alone would drop `Mutex::lock_contended`; without
+frame-pointer unwinding alone would drop the contended lock; without
 frame pointers in the relay, perf's DWARF unwinder stops at the first relay
 frame. Both are needed. An interval counts as a mutex wait only when the worker is blocked in
-the futex under std's `Mutex::lock_contended` (`kio::Lock`). Condvar,
+the futex under parking_lot's `RawMutex::lock_slow` (`kio::Lock`) or std's
+`Mutex::lock_contended`. Condvar,
 allocator and parking waits are counted separately, and spinning is excluded.
 CPU runs from each switch-in to the sampled switch-out, where the next wait
 begins, clipped to the same recorded window as waits.
 `/proc` schedstat only identifies workers that slept throughout: a silent worker
 whose counter advanced is ambiguous and refused. A worker with switch records
-but no sampled switch-out is refused too. `lock.json` version 3 uses this
+but no sampled switch-out is refused too. `lock.json` version 4 uses this
 recorded CPU denominator; wait/CPU can exceed one.
+The relay's shared Tokio runtime (`tokio-rt-worker`, which its blocking pool shares, and
+`moq-tokio`) and main thread (`moq-relay`) are captured beside the QUIC workers. The table's wait
+covers them all. The runtime's threads come and go, so one that exits or is barely seen in the
+window is listed under `ambiguous` instead of refused, and the table says how many it left out.
+Switch records that stop alternating refuse the capture on any thread.
 `lock/mutex.folded` holds the blocking stacks, weighted by microseconds
 waited, in flamegraph folded format.
 
@@ -602,7 +620,7 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
 
 1. **Instructions**, always: `sh/rs/instructions.sh compare <base> --package
    kuic` counts every row of the `endpoint`, `receive`, `sent_packets`, and
-   `streams` targets under Callgrind, without `mbx`. A row has no bound
+   `streams` targets under SwoleSim, without `mbx`. A row has no bound
    against its base: the table marks each row that rose, for the PR to
    explain (`rs/kuic/AGENTS.md`), and fails none of them. A row of a bench that runs no connection code
    (`schedule/*`, `sent_packets/*`) may not move at all unless the change
@@ -659,9 +677,10 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    copies may not exceed the base's by more than that. A relay case misses
    when every pair finds it slower in CPU per frame, by more than its A/A's
    widest pair.
-4. **Attribution**, on a miss: for each bench with a missed count, a Callgrind
-   run of its target, every row once a side, lists the functions whose
-   instructions moved most. `nm` lists the functions whose size
+4. **Attribution**, on a miss: for each bench with a missed count,
+   `sh/rs/instructions.sh inspect` profiles its worst row on both sides and
+   lists which of the row's hottest functions moved; stderr has the source
+   lines and assembly that did. `nm` lists the functions whose size
    moved.
 
 It refuses rather than reports when a build could reuse another tree's
@@ -1045,6 +1064,23 @@ and payload size; CMAF also varies track count, with rates in frames.
 Fixture generation, publisher setup and destruction stay outside timing.
 Weekly times `prefixes` in the `rust-bench` group and `containers` in `rust-shared`.
 
+## Media path copies
+
+`moq-mux`'s `media_paths` target shows how often each media path buffers a payload: LOC
+encode and decode, FLV, H.265 and AV1 import, MPEG-TS passthrough, and MKV export.
+
+```bash
+nix develop --command just bench -- -p moq-mux --bench media_paths
+nix develop --command nix run .#swole -- sim origin/main -- -p moq-mux --bench media_paths
+```
+
+Throughput counts payload bytes (the whole file for FLV audio and TS), so at 64 KiB frames,
+where fixed costs vanish, `alloc_bytes/byte` reads as how many times a path allocates for each
+payload. Copies into a buffer it reuses show only in instructions. `sim` on x86-64 Linux gives
+both exactly; `bench` counts no allocations on ARM Linux. Frames are captures from the
+repository's fixtures, plus the same frames or synthetic H.264 padded to 4 and 64 KiB, and every
+setup checks the path's whole output. Weekly times it in `rust-extra`.
+
 ## Auth verification
 
 `moq-auth`'s `verify` target measures what `moq auth serve` spends on one JWT:
@@ -1226,17 +1262,17 @@ next run; delete the directory, then `git worktree prune`, to reclaim them.
 ### Instruction counts
 
 The Instructions workflow counts each deterministic bench's instructions every
-night on `main`, under stock Valgrind on a hosted runner, through
+night on `main`, on a hosted runner, under SwoleSim, the simulator in
 [swole](https://github.com/kixel-ai/swole). Each
-benchmark runs alone in its own Valgrind process and counts once, so a change of
-a few percent shows without pairing. swole pins each counted process's randomness
-and clock and launches it from constant-length paths, so the same code counts the
+benchmark runs alone in its own SwoleSim process and counts once, so a change of
+a few percent shows without pairing. SwoleSim pins each counted process's randomness,
+clock, and addresses, so the same code counts the
 same at any `--jobs`, host load, or checkout path. Beside
-each count, swole writes its estimated cycles, which weigh Callgrind's simulated
+each count, swole writes its estimated cycles, which weigh SwoleSim's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and
 holds whatever another thread ran beside the call, which swole counts five
 times to take the median, so `sh/rs/instructions.sh` selects only
-single-threaded targets without I/O, and Weekly keeps timing every bench.
+single-threaded targets without real I/O, and Weekly keeps timing every bench.
 Nothing gates on it.
 
 Instruction builds bypass the `mbx` Cargo shim, including both sides of a
@@ -1258,17 +1294,18 @@ of full 1-RTT packets on a connection warmed past its first key update.
 merge-base with `main` (see [kuic](#kuic)).
 
 Each count's measure names the environment it ran in, such as `instructions
-(x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
-simulated CPU, glibc's tunables, the Valgrind version, the library swole preloads
-into each counted process to pin its randomness and clock, and the cache and
-branch simulation with its cycle model, which swole's flake input pins. Counts
-compare only within one fingerprint, and a bump that moves any of them starts
-new series. A matching fingerprint reproduces CI's counts exactly. On x86-64 Linux:
+(x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: SwoleSim's
+version and guest CPU (the host's, less the features it hides), glibc's tunables,
+the libc the benches link, from moq's dev shell, and the cache and branch
+simulation with its cycle model. Counts compare only within one fingerprint, and a
+bump that moves any of them starts new series, as the switch from Valgrind to
+SwoleSim did. A matching fingerprint reproduces CI's counts exactly. On x86-64 Linux:
 
 ```bash
 nix develop --command just rs instructions fingerprint
 nix develop --command just rs instructions run --out metrics.json
 nix develop --command just rs instructions compare origin/main  # a table of each bench's change
+nix develop --command just rs instructions inspect <benchmark> origin/main  # the functions and lines that moved it
 ```
 
 Add `--benchmarks <file>`, one name a line, to count only those benchmarks and

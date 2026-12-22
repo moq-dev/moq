@@ -54,7 +54,7 @@ Sync commit: `a943b7156746e28f5990b866debc8f760868811c`, plus the re-armed backf
 | `rs/moq-net/src/lite/subscriber.rs` `TrackServe::close_if_ending`, `SubscriberDriver::abort` | `Shows`, `Withdraw`, `FrontFail` |
 | `rs/moq-net/src/model/resume.rs` `Route::answering`, `Phase::Finished` | `Answering`, `LetGo` |
 | `rs/moq-net/src/model/front.rs` `Action::Forget`, `Front::track_needs`; `rs/moq-net/src/model/track/producer.rs` `TrackWeak::is_held`, `TrackWeak::poll_held_changed` | `Forget`, `Reads`, `Park` |
-| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::owed_from`; `rs/moq-net/src/model/track/state.rs` `owed_from`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
+| `rs/moq-net/src/model/front.rs` `Front::lagged`, `Front::standby_route`, `Front::watch_for`, `Track::demoted`; `rs/moq-net/src/model/standby.rs` `Standby::poll`, `Evidence::report`, `Evidence::settle`; `rs/moq-net/src/model/track/consumer.rs` `Consumer::debts`; `rs/moq-net/src/model/track/state.rs` `debt`; `rs/moq-net/src/model/track/fill.rs` `FillState::awaits` | `Lag`, `OwedFrom`, `Returns`, `NoReturn` |
 | `rs/moq-net/tests/integration/route_health.rs` `Stall` | `Stall`, `Flows`, `Stuck` |
 
 ## Not covered

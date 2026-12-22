@@ -117,10 +117,19 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 |---|---|---|---|---|---|
 | H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
 
 Every backend emits Annex-B with in-band parameter sets (SPS/PPS, plus VPS for
-H.265), so the matching `moq_mux::codec` importer handles framing and catalog
-registration directly. There is no software H.265 encoder (it's hardware-only).
+H.265), or AV1 OBUs with a sequence header on every keyframe, so the matching
+`moq_mux::codec` importer handles framing and catalog registration directly.
+There is no software H.265 or AV1 encoder (they're hardware-only).
+
+AV1 needs a GPU that encodes it (Intel Arc or Meteor Lake and later, AMD RDNA3
+and later) and fails with `Error::NoEncoder` elsewhere. AV1 cannot crop, so the
+size must be a multiple of the driver's alignment: under Mesa, 8x2 on RDNA4 and
+64x16 on RDNA3. With `Config::resize` set, as capture and `moq-transcode` do, the
+encoder scales to the nearest size below that fits (1920x1072 for 1080p on RDNA3);
+otherwise it refuses. One tile limits it to 4096x2304.
 
 `encode::Encoder::encode` takes a raw `Frame` (a timestamp plus a `Surface`
 holding the pixels) and returns `encode::Encoded`s: one whole access unit each,
@@ -159,8 +168,9 @@ Public entry points:
   connection's bandwidth allocator, it retunes the encoder to its grant between
   frames; given the next lower rendition as `Options::lower`, it is a simulcast
   rung that stops encoding while the grant cannot fund it and resumes on a
-  keyframe. `finish()` drains the encoder and returns a `Finished` that keeps the
-  track published.
+  keyframe. While nobody watches, it closes its encoder unless
+  `Options::retain` keeps a rendition with no lower one encoding. `finish()`
+  drains the encoder and returns a `Finished` that keeps the track published.
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 
@@ -220,7 +230,8 @@ downloads it through I420 for you. Every frame carries a `Surface`, a
 or CPU `I420`). Match
 it to take a GPU path for a representation you recognize, and fall back to
 `Surface::into_i420()` for readback-capable surfaces. GPU-only
-`Surface::Vulkan` refuses CPU conversion. On macOS `Surface::into_pixel_buffer()`
+`Surface::Vulkan` refuses CPU conversion. A CUDA consumer copies a `Surface::Cuda`
+frame into its own device memory with `copy_to_device`. On macOS `Surface::into_pixel_buffer()`
 is the mirror: free for a hardware-decoded frame, an upload for a CPU one.
 `Surface::into_i420()` returns typed pixels with size and color intact;
 `I420::into_data()` explicitly extracts the packed bytes. `Surface::to_rgba(config)`
@@ -244,8 +255,8 @@ Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
 (NVDEC / Intel / AMD). H.264 falls back to openh264 (with the `openh264` feature) on a GPU-less host; H.265 has
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
-H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames; AV1 is decode-only and is useful
-for AV1 source to H.264/H.265 transcode rungs. VA-API decodes H.264 and H.265
+H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames. VA-API encodes AV1 but does not
+decode it. VA-API decodes H.264 and H.265
 to DMA-BUF surfaces the renderer imports without a download. It accepts H.265
 Main and Main 10 with 8-bit 4:2:0 samples and rejects 10-bit samples.
 libvpx decodes VP8 and VP9

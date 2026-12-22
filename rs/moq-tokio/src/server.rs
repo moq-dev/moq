@@ -245,7 +245,8 @@ pub struct Config {
 	pub stats: moq_net::stats::Session,
 
 	/// What the QUIC socket diverts from the shared port and drops; keep a clone to
-	/// take its [`webrtc`](crate::quic::demux::Demux::webrtc) feed or read its counters.
+	/// take its [`webrtc`](crate::quic::demux::Demux::webrtc) feed, its
+	/// [`srt`](crate::quic::demux::Demux::srt) feed once the port is bound, or read its counters.
 	pub demux: crate::quic::demux::Demux,
 
 	/// Stream listeners the caller already holds, served in place of binding the

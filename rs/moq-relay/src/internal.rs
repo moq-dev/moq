@@ -18,6 +18,8 @@
 //!   crossing it, so they have no place on the `moq-stats` wire.
 //! - `/health` - a liveness mirror of the public probe, for internal checks
 //!   that don't want to hit the customer port.
+//! - `/ready` - a readiness mirror of the public probe: `503` once a shutdown drain
+//!   starts ([`with_shutdown`](Internal::with_shutdown)).
 //! - `/nodes` - configured outbound cluster peers, live transports, and connect history.
 //! - `/sessions` and `/sessions/revalidate` - list or nudge live sessions on
 //!   this node. A push only causes a re-check, so a caller on this trusted
@@ -68,7 +70,7 @@ type UringWorker = std::convert::Infallible;
 #[non_exhaustive]
 pub struct Config {
 	/// Socket address for the internal listener (plain HTTP), serving the ops
-	/// endpoints (`/metrics`, `/health`, `/nodes`, `/sessions`, and
+	/// endpoints (`/metrics`, `/health`, `/ready`, `/nodes`, `/sessions`, and
 	/// `/sessions/revalidate`).
 	///
 	/// These endpoints are unauthenticated, so bind it only to a trusted plane:
@@ -171,12 +173,7 @@ impl Internal {
 	/// Serve `listener`, already bound, in place of binding `internal.listen`.
 	pub(crate) fn with_bound(mut self, listener: Option<net::TcpListener>) -> anyhow::Result<Self> {
 		if let Some(listener) = listener {
-			self.addr = Some(
-				listener
-					.local_addr()
-					.context("failed to resolve internal bind address")?,
-			);
-			self.listener = Some(listener);
+			self.listening(listener)?;
 		}
 		Ok(self)
 	}
@@ -187,13 +184,24 @@ impl Internal {
 			&& self.listener.is_none()
 		{
 			let listener = moq_tokio::bind::tcp(listen).context("failed to bind internal listener")?;
-			let addr = listener
-				.local_addr()
-				.context("failed to resolve internal bind address")?;
-			self.addr = Some(addr);
-			self.listener = Some(listener);
+			self.listening(listener)?;
 		}
 		Ok(self)
+	}
+
+	/// Keep the bound `listener`, logging its address and warning when other hosts may reach it.
+	fn listening(&mut self, listener: net::TcpListener) -> anyhow::Result<()> {
+		let addr = listener
+			.local_addr()
+			.context("failed to resolve internal bind address")?;
+		tracing::info!(%addr, kind = "internal", "listening");
+		// Canonical, so an IPv4-mapped loopback counts as loopback.
+		if !addr.ip().to_canonical().is_loopback() {
+			tracing::warn!(%addr, "internal listener is unauthenticated and not on loopback; expose it only to a trusted network");
+		}
+		self.addr = Some(addr);
+		self.listener = Some(listener);
+		Ok(())
 	}
 
 	/// The bound address after [`bind`](Self::bind) or [`crate::Relay::load`], if configured.
@@ -246,7 +254,8 @@ impl Internal {
 		self
 	}
 
-	/// Report the sessions a shutdown drain is still waiting on at `/metrics`.
+	/// Report the sessions a shutdown drain is still waiting on at `/metrics`, and
+	/// answer `503` at `/ready` once it starts.
 	pub fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
 		self.shutdown = Some(shutdown);
 		self
@@ -269,7 +278,7 @@ impl Internal {
 		self
 	}
 
-	/// Build the ops router (`/metrics`, `/health`, `/nodes`, `/sessions`),
+	/// Build the ops router (`/metrics`, `/health`, `/ready`, `/nodes`, `/sessions`),
 	/// returning a state-erased [`Router`] an embedder can extend (`merge`/`nest`
 	/// its own ops routes) before handing it to [`crate::Relay::with_internal`] or
 	/// [`serve`](Self::serve).
@@ -281,6 +290,7 @@ impl Internal {
 		Router::new()
 			.route("/metrics", get(serve_metrics))
 			.route("/health", get(serve_health))
+			.route("/ready", get(serve_ready))
 			.route("/nodes", get(serve_nodes))
 			.route("/sessions", get(serve_sessions))
 			.route("/sessions/revalidate", post(revalidate_sessions))
@@ -445,6 +455,12 @@ fn owns_authority(authority: &http::uri::Authority, local: net::SocketAddr) -> b
 /// without touching the public port.
 async fn serve_health() -> Response {
 	(StatusCode::OK, "ok\n").into_response()
+}
+
+/// Readiness probe mirror for the internal listener. Always ready without a
+/// shutdown observer, since no drain is known.
+async fn serve_ready(State(state): State<InternalState>) -> Response {
+	crate::web::ready_response(state.shutdown.is_some_and(|shutdown| shutdown.is_draining()))
 }
 
 /// OpenMetrics text metrics for this node's own MoQ traffic counters
@@ -650,9 +666,9 @@ impl CacheUsage {
 	}
 }
 
-/// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC feed,
-/// one row per reason from zero. `unclaimed` is WebRTC traffic while no embedder
-/// takes the feed, which is every WebRTC datagram on a bare relay.
+/// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC or SRT feed,
+/// one row per reason from zero. `unclaimed` is WebRTC or SRT traffic while no embedder
+/// takes its feed, which is every such datagram on a bare relay.
 fn encode_demux(encoder: &mut DescriptorEncoder, counters: &moq_tokio::quic::demux::Counters) -> std::fmt::Result {
 	counter(
 		encoder,

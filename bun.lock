@@ -107,6 +107,7 @@
         "@moq/common": "workspace:*",
         "@tailwindcss/typography": "^0.5.20",
         "@tailwindcss/vite": "^4.3.5",
+        "@types/bun": "^1.5.0",
         "highlight.js": "^11.13.0",
         "open": "^11.0.4",
         "tailwindcss": "^4.1.13",
@@ -374,6 +375,8 @@
         "@moq/signals": "workspace:^",
       },
       "devDependencies": {
+        "@moq/clock": "workspace:^",
+        "@moq/common": "workspace:*",
         "@types/bun": "^1.5.0",
         "typescript": "7.1.2",
         "vite": "^8.4.4",
@@ -445,6 +448,7 @@
     "test/interop/clients/js": {
       "name": "@moq/interop-browser",
       "dependencies": {
+        "@moq/browser": "workspace:*",
         "@moq/clock": "workspace:*",
         "@moq/hang": "workspace:*",
         "@moq/json": "workspace:*",

@@ -803,9 +803,9 @@ async fn sibling_tags_unify_hls_and_dash_and_named_policy_enforces_at_bind_time(
 }
 
 /// On a mixed broadcast with a 2 s video GOP and 100 ms audio groups, audio packs into 2 s
-/// segments while each 100 ms audio group maps to its own LL-HLS part.
+/// segments while its LL-HLS parts use the shared decode-step boundaries.
 #[tokio::test(start_paused = true)]
-async fn mixed_broadcast_cuts_short_audio_groups_into_individual_parts() {
+async fn mixed_broadcast_aligns_audio_parts_to_decode_step() {
 	let origin = moq_tokio::origin::spawn();
 	let broadcast = origin.route("live", run()).expect("publish");
 	let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), hls_config()).unwrap();
@@ -857,8 +857,8 @@ async fn mixed_broadcast_cuts_short_audio_groups_into_individual_parts() {
 	while let Some(part) = parts.next().await.unwrap() {
 		cut.push(part);
 	}
-	assert_eq!(cut.len(), 20, "each 100 ms audio group maps to one LL-HLS part");
-	assert!(cut.iter().all(|part| part.duration == Duration::from_millis(100)));
+	assert_eq!(cut.len(), 4, "audio parts close at the decode step");
+	assert!(cut.iter().all(|part| part.duration == Duration::from_millis(500)));
 	assert!(cut.iter().all(|part| part.independent));
 
 	let whole = rendition.segment(&id).await.unwrap().expect("segment 0 bytes");

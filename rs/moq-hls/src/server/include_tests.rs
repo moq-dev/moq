@@ -620,6 +620,13 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert!(!include.audio.demand().wanted());
 	assert!(include.catalog.demand().wanted());
 
+	let root_media = format!("/room/live/@{root_url}/video/same/media.m3u8?jwt=viewer&_HLS_skip=YES");
+	let (status, root_playlist) = request(&server, &root_media).await;
+	assert_eq!(status, StatusCode::OK, "{root_playlist}");
+	assert!(!root_playlist.contains("RENDITION-REPORT"));
+	assert!(!include.video.demand().wanted());
+	assert!(!include.audio.demand().wanted());
+
 	let uri = format!("/room/live/{prefix}/video/same/@{child_url}/media.m3u8");
 	let mut pending = Box::pin(request(&server, &uri));
 	assert!(futures::poll!(pending.as_mut()).is_pending());
@@ -631,12 +638,30 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	tokio::time::advance(Duration::from_secs(21)).await;
 	assert!(futures::poll!(pending.as_mut()).is_pending());
 	assert!(include.video.demand().wanted());
+	// Renew the root after its index went idle. Reports may read an existing
+	// index, but must never start the other included track.
+	assert_eq!(request(&server, &root_media).await.0, StatusCode::OK);
 	frames(&include.video, 0);
 	let (status, playlist) = pending.await;
 	assert_eq!(status, StatusCode::OK, "{playlist}");
 	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:0"));
 	assert!(playlist.contains("#EXT-X-TARGETDURATION:4"));
 	assert!(!playlist.contains("#EXT-X-ENDLIST"));
+	assert!(
+		playlist.contains(&format!(
+			"#EXT-X-RENDITION-REPORT:URI=\"../../../../../../@{root_url}/video/same/media.m3u8\",LAST-MSN="
+		)),
+		"{playlist}"
+	);
+	let (_, root_playlist) = request(&server, &root_media).await;
+	assert!(
+		root_playlist.contains(&format!(
+			"#EXT-X-RENDITION-REPORT:URI=\"../../../{prefix}/video/same/@{child_url}/media.m3u8?jwt=viewer\",LAST-MSN="
+		)),
+		"{root_playlist}"
+	);
+	assert!(!root_playlist.contains("_HLS_"));
+	assert!(!include.audio.demand().wanted());
 	let held = server
 		.router()
 		.oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())

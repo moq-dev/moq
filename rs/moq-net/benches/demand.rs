@@ -11,6 +11,9 @@
 //!   beside the readers already on it, while a parked [`broadcast::Demand`] handle counts
 //!   its wakes. Swept over the tracks the broadcast holds and the readers on the track; a
 //!   live lookup only reads the table, so any wake fails the bench.
+//! - excluded: a filtered [`broadcast::Demand`] handle reads a request it doesn't count
+//!   beside others still waiting for a handler. Swept over the requests waiting and the
+//!   handles watching.
 //!
 //! Run with `cargo bench -p moq-net --bench demand`.
 
@@ -127,6 +130,48 @@ mod demand {
 		for demand in &mut input.demands {
 			assert_eq!(changed(demand, &waiter), Some(false));
 		}
+	}
+
+	struct Excluded {
+		_producer: broadcast::Producer,
+		_requests: broadcast::Requests,
+		_waiting: Vec<kio::Pending<track::Subscribing>>,
+		consumer: broadcast::Consumer,
+		demands: Vec<broadcast::Demand>,
+	}
+
+	/// Each `tracks` is a request waiting for a handler.
+	fn excluded_setup(shape: Shape) -> Excluded {
+		let producer = broadcast::Info::new().produce();
+		let _requests = producer.requests();
+		let consumer = producer.consume();
+		let _waiting = (0..shape.tracks)
+			.map(|i| consumer.track(&format!(".t{i}")).unwrap().subscribe(None))
+			.collect();
+		let waiter = kio::Waiter::noop();
+		let mut demands: Vec<_> = (0..shape.handles)
+			.map(|_| producer.demand_where(|name| !name.starts_with('.')))
+			.collect();
+		for demand in &mut demands {
+			assert_eq!(changed(demand, &waiter), Some(false));
+		}
+		Excluded {
+			_producer: producer,
+			_requests,
+			_waiting,
+			consumer,
+			demands,
+		}
+	}
+
+	#[bench(args = shapes([(1, 1), (100, 1), (10_000, 1), (1, 100), (100, 100)]), setup = excluded_setup)]
+	fn excluded(input: &mut Excluded) -> kio::Pending<track::Subscribing> {
+		let waiter = kio::Waiter::noop();
+		let reader = input.consumer.track(".status").unwrap().subscribe(None);
+		for demand in &mut input.demands {
+			assert_eq!(changed(demand, &waiter), None);
+		}
+		reader
 	}
 
 	struct Churn {

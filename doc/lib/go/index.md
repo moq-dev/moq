@@ -101,7 +101,7 @@ broadcast.Close()
 
 See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/lib/layers) for the shared API (`moq.dev/moq`, `media`, `json`, `audio`, `video`).
 
-- **Context & lifecycle**: cancelling `ctx` cancels the underlying native work. Keep `Route` and `Claim` handles reachable while they should stay announced (GC reclamation withdraws them). Call `Close()` promptly on decoded `video.DecodedFrame` values. Make one video encoder call at a time (`moq.ErrBusy` on overlap).
+- **Context & lifecycle**: cancelling `ctx` cancels the underlying native work. Keep `Route` and `Claim` handles reachable while they should stay announced (GC reclamation withdraws them). Call `Close()` promptly on decoded `video.DecodedFrame` values. Any goroutine may `Close()` a producer or encoder: calls that race or follow it return `moq.ErrClosed`. Make one video encoder call at a time (`moq.ErrBusy` on overlap).
 - **Timestamps**: exact `moq.Timestamp` (`TimestampFromScale`, `TimestampFromDuration`, or `moq.Unscaled(key)` on untimed tracks); use `CatalogProducer.Now()` for the broadcast clock.
 - **Stats**: `Session().Stats()` reports `Version`, `RTT`, `EstimatedSendRateBps`, `BytesSent`, `BytesReceived`, `BytesLost`, `PacketsSent`, `PacketsReceived`, `PacketsLost`, and `DatagramsUnrouted` (`nil` when unavailable). Use `Session().RecvBandwidth()` or `Session().Viewers()` for receive-rate estimates.
 - **Errors**: check `moq.IsAuth(err)` and `moq.RetryOf(err)` (`RetrySame`, `RetryReroute`, `RetryNever`). Exceeding relay [session limits](/bin/relay/config#session-and-peer) reports `ProtocolKindTooManyRequests`.

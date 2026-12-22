@@ -51,7 +51,7 @@ function refusedByNet(error: RangeError): boolean {
 		?.split("\n")
 		.slice(1)
 		.find((line) => !line.includes("(unknown"));
-	return frame?.includes("/js/net/src/") ?? false;
+	return frame?.replaceAll("\\", "/").includes("/js/net/src/") ?? false;
 }
 
 /** Run `parse`, returning its result, or `undefined` if it refused the input with an `Error`. */

@@ -2746,3 +2746,70 @@ async fn truncated_cc_data_keeps_media_flowing() {
 		3
 	);
 }
+
+/// `LanguageIETF` replaces `Language`, and a language that names none, or is no tag, publishes none.
+#[test]
+fn audio_lang_from_the_track_entry() {
+	let long = "a".repeat(36);
+	for (language, ietf, published) in [
+		(Some("ger"), None, Some("de")),
+		(Some("deu"), None, Some("de")),
+		(Some("fre-ca"), None, Some("fr")),
+		(Some("yue"), None, Some("yue")),
+		(Some("und"), None, None),
+		(Some(""), None, None),
+		(Some("eng\0\0"), None, Some("en")),
+		(Some("spa"), Some("es-419"), Some("es-419")),
+		(None, Some("pt-BR"), Some("pt-BR")),
+		(Some("eng"), Some("und"), None),
+		// An empty, malformed, or overlong tag leaves the Language to state it.
+		(Some("spa"), Some(""), Some("es")),
+		(Some("spa"), Some("not a tag"), Some("es")),
+		(Some("spa"), Some(long.as_str()), Some("es")),
+		(Some(long.as_str()), None, None),
+		(None, None, None),
+	] {
+		let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+		let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+			unreachable!()
+		};
+		children.extend(language.map(|v| MatroskaSpec::Language(v.into())));
+		children.extend(ietf.map(|v| MatroskaSpec::LanguageIETF(v.into())));
+		let data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![entry])
+			.segment_end()
+			.build();
+		let catalog = run(&data);
+		let config = catalog.audio.renditions.values().next().unwrap();
+		assert_eq!(config.lang.as_deref(), published, "{language:?} {ietf:?}");
+	}
+}
+
+/// A language that is not UTF-8 is no language, on any track, rather than a failed import.
+#[test]
+fn undecodable_language_keeps_the_track() {
+	for ietf in [false, true] {
+		let mut entry = track_entry_audio_opus(1, 48_000.0, 2);
+		let MatroskaSpec::TrackEntry(Master::Full(children)) = &mut entry else {
+			unreachable!()
+		};
+		children.push(match ietf {
+			false => MatroskaSpec::Language("QQQ".into()),
+			true => MatroskaSpec::LanguageIETF("QQQ".into()),
+		});
+		let mut data = MkvBuilder::new()
+			.header("matroska")
+			.segment_start()
+			.info(1_000_000)
+			.tracks(vec![entry])
+			.segment_end()
+			.build();
+		let at = data.windows(3).position(|window| window == b"QQQ").unwrap();
+		data[at..at + 3].fill(0xff);
+		let catalog = run(&data);
+		assert_eq!(catalog.audio.renditions.values().next().unwrap().lang, None);
+	}
+}

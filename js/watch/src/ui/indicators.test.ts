@@ -36,7 +36,7 @@ test("indicators follow a swapped connection while the broadcast is unchanged", 
 	try {
 		const indicators = observeIndicators(effect, viewer);
 		await yieldNow();
-		expect(indicators.peek()?.refused).toBe("Could not connect: unauthorized");
+		expect(indicators.peek()?.refused).toBe("Could not connect");
 		active.set(healthy);
 		await yieldNow();
 		expect(indicators.peek()?.refused).toBeUndefined();

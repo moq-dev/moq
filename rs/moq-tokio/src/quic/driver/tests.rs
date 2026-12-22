@@ -2320,7 +2320,14 @@ async fn a_dead_driver_reports_drained_once() {
 
 	// The next connection takes the freed handle, and survives the dead one's drop.
 	let (conn, accepted) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
-		server.accept().await.unwrap().accept().unwrap().await
+		// The first dial still retransmits its Initial, which arrives as another attempt.
+		loop {
+			let incoming = server.accept().await.unwrap();
+			if incoming.remote_address() == client.local_addr() {
+				break incoming.accept().unwrap().await;
+			}
+			incoming.refuse();
+		}
 	})
 	.unwrap();
 	drop(dead);

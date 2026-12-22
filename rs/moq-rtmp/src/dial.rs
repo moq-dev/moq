@@ -629,10 +629,13 @@ impl<S: Stream> Client<S> {
 							.push(flv::TAG_AUDIO, timestamp.value, &data)
 							.map_err(crate::Error::session)?;
 					}
-					// Codec config arrives in the sequence-header tags, so script
-					// data isn't forwarded.
-					ClientSessionEvent::StreamMetadataReceived { .. }
-					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					// Codec config arrives in the sequence-header tags, so only the rates are read.
+					ClientSessionEvent::StreamMetadataReceived { metadata } => {
+						if !publisher.describe(&metadata).map_err(crate::Error::session)? {
+							self.metadata.record();
+						}
+					}
+					ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
 					// An error level or failure code fails the play, even on a completion code.
 					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
 						if error || is_status_failure(&code) =>
@@ -662,19 +665,33 @@ impl<S: Stream> Client<S> {
 	async fn await_event(&mut self, direction: Direction) -> Result<()> {
 		kio::clock::timeout(crate::server::REQUEST_TIMEOUT, async {
 			let mut buffer = [0u8; READ_BUFFER];
+			let mut described = None;
 			loop {
 				while let Some(result) = self.work.pop_front() {
 					match result {
 						ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
 						ClientSessionResult::RaisedEvent(event) => match (direction, event) {
 							(Direction::Publish, ClientSessionEvent::PublishRequestAccepted)
-							| (Direction::Play, ClientSessionEvent::PlaybackRequestAccepted) => return Ok(()),
-							// Script data can precede Play.Start; count it without keeping the payload.
-							(
-								Direction::Play,
-								ClientSessionEvent::StreamMetadataReceived { .. }
-								| ClientSessionEvent::UnhandleableAmf0Data { .. },
-							) => self.metadata.record(),
+							| (Direction::Play, ClientSessionEvent::PlaybackRequestAccepted) => {
+								// Read again ahead of the media it describes.
+								if let Some(metadata) = described {
+									let event = ClientSessionEvent::StreamMetadataReceived { metadata };
+									self.work.push_front(ClientSessionResult::RaisedEvent(event));
+								}
+								return Ok(());
+							}
+							// Script data can precede Play.Start: keep only the last description stating a
+							// rate, and count the rest without its payload.
+							(Direction::Play, ClientSessionEvent::StreamMetadataReceived { metadata }) => {
+								if crate::metadata::Rates::of(&metadata).is_none()
+									|| described.replace(metadata).is_some()
+								{
+									self.metadata.record();
+								}
+							}
+							(Direction::Play, ClientSessionEvent::UnhandleableAmf0Data { .. }) => {
+								self.metadata.record()
+							}
 							// A refused publish/play arrives as an `_error`, or as an onStatus
 							// *failure* code; surface it instead of hanging until the peer closes.
 							(Direction::Publish, ClientSessionEvent::PublishRequestRejected { code, description })
@@ -983,6 +1000,16 @@ impl Publisher {
 	fn push(&mut self, tag_type: u8, timestamp: u32, body: &Bytes) -> anyhow::Result<()> {
 		self.media_deadline = kio::clock::Instant::now().saturating_add(crate::server::PUBLISH_IDLE_TIMEOUT);
 		flv::import(&mut self.importer, tag_type, timestamp, body)
+	}
+
+	/// Declare the rates the remote's `onMetaData` states, returning whether it states any. Not media,
+	/// so it leaves the deadline alone.
+	fn describe(&mut self, metadata: &kodecs_rtmp::sessions::StreamMetadata) -> anyhow::Result<bool> {
+		let Some(rates) = crate::metadata::Rates::of(metadata) else {
+			return Ok(false);
+		};
+		flv::import(&mut self.importer, flv::TAG_SCRIPT, 0, &rates.script())?;
+		Ok(true)
 	}
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the

@@ -484,6 +484,7 @@ impl Web {
 			}));
 		let app = Router::new()
 			.route("/health", get(serve_health))
+			.route("/ready", get(serve_ready))
 			.route("/certificate.sha256", get(serve_fingerprint))
 			.merge(granted);
 
@@ -947,11 +948,33 @@ async fn serve_landing() -> Response {
 	landing_response()
 }
 
-/// Liveness probe. Always returns `200 ok`. Unauthenticated so load-balancer
+/// Liveness probe. Always returns `200 ok`, even while draining, so a supervisor
+/// never restarts a relay that is still serving its sessions. Unauthenticated so
 /// probes don't need a JWT. Host overload monitoring belongs in a separate
 /// process, not the relay.
 async fn serve_health() -> Response {
 	(StatusCode::OK, "ok\n").into_response()
+}
+
+/// Readiness probe for load balancers, unauthenticated like `/health`.
+async fn serve_ready(State(state): State<Arc<WebState>>) -> Response {
+	ready_response(state.shutdown.is_draining())
+}
+
+/// The `/ready` answer on both the public and internal listeners.
+///
+/// A draining relay closes the connection too: after a handoff, a prober reusing it
+/// would keep reading this process's drain instead of reaching the relay that replaced it.
+pub(crate) fn ready_response(draining: bool) -> Response {
+	match draining {
+		false => (StatusCode::OK, "ok\n").into_response(),
+		true => (
+			StatusCode::SERVICE_UNAVAILABLE,
+			[(http::header::CONNECTION, "close")],
+			"draining\n",
+		)
+			.into_response(),
+	}
 }
 
 async fn serve_fingerprint(State(state): State<Arc<WebState>>) -> Response {

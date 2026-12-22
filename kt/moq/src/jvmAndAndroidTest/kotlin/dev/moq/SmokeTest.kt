@@ -131,7 +131,7 @@ class SmokeTest {
                         runCatching { producer.priorityChanged(producer.priority()) }
                     }
                 producer.end()
-                assertIs<MoqException.Cancelled>(wait.await().exceptionOrNull())
+                assertIs<MoqException.Closed>(wait.await().exceptionOrNull())
                 assertFailsWith<MoqException.Dropped> { reader.recv() }
                 assertFailsWith<MoqException.Closed> { producer.priority() }
             }
@@ -925,6 +925,32 @@ class SmokeTest {
                 next.append("\"served again\"", Timestamp(0uL, 1_000uL))
                 assertEquals("\"served again\"", late.next()?.value)
                 late.cancel()
+            }
+        }
+    }
+
+    /** `end()` releases the track while the handle lives on, refusing later calls. */
+    @Test
+    fun `an ended producer refuses calls`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            val info = TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000uL)
+            StreamProducer(broadcast, broadcast.publishTrack("events", info)).use { producer ->
+                val demand = producer.demand()
+                producer.end()
+                producer.end()
+                assertFailsWith<MoqException.Closed> { while (true) demand.wantedChanged() }
+                assertFailsWith<MoqException.Closed> {
+                    producer.append("1", Timestamp(0uL, 1_000uL))
+                }
+            }
+            Timebase(broadcast).use { timebase ->
+                timebase.end()
+                assertFailsWith<MoqException.Closed> {
+                    ContainerProducer(
+                        broadcast,
+                        ContainerInit(ContainerFormat.fmp4(), ByteArray(0), timebase),
+                    )
+                }
             }
         }
     }

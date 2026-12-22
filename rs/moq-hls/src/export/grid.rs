@@ -45,9 +45,9 @@ pub(crate) const MIN_SEGMENT: Duration = Duration::from_secs(1);
 /// different media on edges running different rules. Every segment tag leads with it (see
 /// [`segments::tag`](super::segments::tag)), so an edge refuses another rules' URL at once.
 ///
-/// 7 cut each segment into parts, cutting audio on group boundaries (bounded by [`part_step`])
-/// while other renditions use the fewest equal steps no longer than [`MAX_PART`].
-pub(crate) const RULES: u32 = 7;
+/// 8 cuts each segment into the fewest equal parts no longer than [`MAX_PART`], using the shared
+/// decode step for audio and video without an additional group-boundary split.
+pub(crate) const RULES: u32 = 8;
 
 /// The longest part a segment is cut into: Low-Latency HLS plays a part behind the live edge, so
 /// this bounds the latency parts add (maintainer, 2026-12-07).
@@ -309,6 +309,11 @@ impl Grid {
 	/// [`Slot::Media`]'s `whole`).
 	pub fn opened(&self) -> Option<(u64, &Groups, bool)> {
 		self.open.as_ref().map(|open| (open.segment, &open.groups, open.whole))
+	}
+
+	/// The `EXTINF` start of the open segment, for deciding whether a predecessor already covered it.
+	pub fn open_start(&self) -> Option<Timestamp> {
+		self.open.as_ref().map(|open| self.start(open.segment, open.pts))
 	}
 
 	/// The groups of the open segment so far.

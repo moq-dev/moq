@@ -104,6 +104,9 @@ import {
 } from "./window.ts";
 import { type Broadcast as BroadcastWire, registerTrackConsumer } from "./wire.ts";
 
+// Exact fill-drop records a track keeps before joining them into one span. Matches the Rust cap.
+const MAX_FILL_DROPS = 64;
+
 export { FillGroups, Requests } from "./fill.ts";
 export { rescale, rescaleIn } from "./rescale.ts";
 
@@ -1941,6 +1944,8 @@ export class Producer {
 
 	// Whether any subscriber or held info lookup is attached, watched through {@link demand}.
 	#wanted = new Signal(false);
+	// Told of each change to #wanted; see `hooks.onTrackWanted`.
+	#onWanted?: (wanted: boolean) => void;
 	// The info lookups holding the track, which count as demand as subscribers do.
 	#holds = 0;
 	// Whether one asks for a new group now; see {@link Demand.refresh}.
@@ -1995,6 +2000,8 @@ export class Producer {
 	#onHistoryEnd: (() => void)[] = [];
 	// Told once, released, it keeps nothing to read; see `hooks.onUnkept`.
 	#onUnkept: (() => void)[] = [];
+	// Called on whatever may lower what this copy owes; see `hooks.watchDebt`.
+	#debtWatchers = new Set<(committed: boolean) => void>();
 	// Ends its history once its broadcast closes, disposed as the history ends otherwise.
 	#homeWatch?: () => void;
 	// The keys the live feed delivered as a group, and the drops a reclaim forgot, which `drops`
@@ -2013,10 +2020,9 @@ export class Producer {
 	// this window so old produced groups stay writable.
 	#retiredSkips: Run[] = [];
 	#retiredFresh = new Fresh();
-	// The span of keys at or above `#appended` this track's own publisher dropped through a fill,
-	// kept as one span so readers asking disjoint keys cost no state: settling reports what in it
-	// nothing produced or gave up not found rather than skipped. Mirrors the Rust `dropped_span`.
-	#droppedSpan?: Run;
+	// Exact runs at or above `#appended` this track's own publisher dropped through fills. They
+	// collapse to one conservative span after the cap.
+	#fillDrops: Run[] = [];
 	// A metadata copy, whose groups hold each frame's header alone: a broadcast entry apart from
 	// the payload copy, which no payload reader is ever handed. Fixed before any group.
 	#meta = false;
@@ -2250,6 +2256,11 @@ export class Producer {
 		}
 		this.#trimDrops(source && !(source instanceof Instant) ? { span: source, key: start } : undefined);
 		this.#account.dropsChanged();
+		if (hole) this.#debtChanged();
+	}
+
+	#debtChanged(committed = false): void {
+		for (const fn of this.#debtWatchers) fn(committed);
 	}
 
 	// Keep the highest runs below the edge. Which payloads are still cached
@@ -2439,6 +2450,7 @@ export class Producer {
 			return makeSubscriber(producer.name, sink);
 		};
 		hooks.producedRuns = (producer) => producer.#produced.length;
+		hooks.fillDropRuns = (producer) => producer.#fillDrops.length;
 		hooks.poolTrack = (producer, pool) => {
 			if (!producer.#account.empty || producer.#state.drops.size > 0)
 				throw new Error("track already caches groups");
@@ -2502,7 +2514,7 @@ export class Producer {
 			producer.#state.closed.peek() !== undefined ||
 			producer.#state.end.peek() !== undefined;
 		hooks.receiveGroup = (producer, { start: sequence, offset: start, fill }) =>
-			producer.#createGroup(sequence, start, { fetched: fill });
+			producer.#createGroup(sequence, start, { fetched: fill !== undefined, budget: fill });
 		hooks.arrivingGroup = (producer, key) => {
 			const group = producer.#cached.get(key)?.group;
 			if (!group || group.closed.peek() !== undefined) return undefined;
@@ -2702,6 +2714,8 @@ export class Producer {
 			producer.#wire.served = served;
 			producer.#owe();
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
+			// The feed it declares may not cover a key owed until now.
+			producer.#debtChanged();
 		};
 		hooks.restateTrack = (producer) => {
 			const served = producer.#wire?.served;
@@ -2749,7 +2763,18 @@ export class Producer {
 				group: (key) => cachedSource(producer, key),
 			};
 		};
-		hooks.cachedOwed = (producer, key, from) => producer.#owedFrom(key, from);
+		hooks.cachedDebt = (producer, key, first, last) => {
+			const lacking = producer.#owedFrom(key, first);
+			const group = producer.#cached.get(key)?.group;
+			if (!group) return { lacking, delivered: false };
+			// Judged whatever the drops say: a group given up after it delivered still delivered.
+			const from = Math.max(first, hooks.groupOffset(group));
+			return { lacking, delivered: from <= last && hooks.groupFrameCount(group) > from };
+		};
+		hooks.watchDebt = (producer, fn) => {
+			producer.#debtWatchers.add(fn);
+			return () => producer.#debtWatchers.delete(fn);
+		};
 		hooks.cachedProgress = (producer) => {
 			const key = producer.#state.latest;
 			const group = key === undefined ? undefined : producer.#cached.get(key)?.group;
@@ -2762,6 +2787,9 @@ export class Producer {
 			return hooks.groupTimedFrame(group, id, timescale) ?? hooks.groupFrameCount(group);
 		};
 		hooks.acceptedInfo = (producer) => producer.#state.info.peek();
+		hooks.onTrackWanted = (producer, fn) => {
+			producer.#onWanted = fn;
+		};
 		hooks.holdTrack = (producer) => {
 			producer.#renewed = false;
 			producer.#holds++;
@@ -3341,7 +3369,11 @@ export class Producer {
 		// its feed alive until it ends; only a track's own publisher, such as an idle encoder, never
 		// sees one.
 		const reading = this.#copy && this.#apart.size > 0;
-		this.#wanted.set(open && (subscribed || reading || this.#holds > 0));
+		const wanted = open && (subscribed || reading || this.#holds > 0);
+		if (wanted !== this.#wanted.peek()) {
+			this.#wanted.set(wanted);
+			this.#onWanted?.(wanted);
+		}
 		if (open && this.#sinks.size === 0 && !this.#holds && this.#withdrawQueued) {
 			this.#withdrawQueued();
 			return;
@@ -3895,7 +3927,7 @@ export class Producer {
 		return largest;
 	}
 
-	// See `hooks.cachedOwed`. Unlike the Rust `owed_from`, a key below where the feed began, or one
+	// See `Debt.lacking`. Unlike the Rust `lacking`, a key below where the feed began, or one
 	// its feed does not cover, is owed nothing even while a fill waits on it: a standby reports the
 	// live edge alone, which such a feed never asked for. Until its publisher declares the feed, the
 	// end its subscription asks bounds it.
@@ -3962,6 +3994,7 @@ export class Producer {
 		group: GroupProducer,
 		fetched = false,
 		succeeds?: { failed: GroupProducer; kept?: Map<TrackState, GroupConsumer> },
+		budget = Number.POSITIVE_INFINITY,
 	): void {
 		this.#settle();
 		const entry: CachedGroup = {
@@ -3972,6 +4005,7 @@ export class Producer {
 			fetched: fetched || undefined,
 		};
 		hooks.chargeGroup(group, entry.charge);
+		hooks.markFilled(group, fetched && budget);
 		if (succeeds) hooks.succeedGroup(group, succeeds.failed);
 		this.#undrop(group, fetched);
 		hooks.onGroupAbort(group, (error) => {
@@ -4056,9 +4090,11 @@ export class Producer {
 			// A frame can change an owed hole's reach or drift edge without adding a group.
 			for (const sink of this.#sinks)
 				if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
+			this.#debtChanged(total > hooks.groupOffset(group));
 		});
 		void group.closed.then((closed) => {
 			stop();
+			this.#debtChanged();
 			for (const sink of this.#sinks)
 				if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
 			if (closed === null) this.#finishLargest(group.start);
@@ -4120,16 +4156,17 @@ export class Producer {
 		}
 	}
 
-	// Whether a group may still be written at `key`: while the track is open, or below where a
+	// Whether a fill may still be written at `key`: while the track is open, or below where a
 	// release cut it while its history is served.
 	#takes(key: bigint): boolean {
 		if (this.#state.closed.peek() === undefined) return true;
 		return this.#servesHistory && this.#edge !== undefined && key < this.#edge;
 	}
 
-	// Refuse a write once the track is closed, but for its history, or at or past its declared end.
-	#writable(key: bigint): void {
-		if (!this.#takes(key)) throw new Error("track is closed");
+	// Refuse a write once the track is closed, but for a `fill` of its history, or at or past its
+	// declared end. Mirrors the Rust `Writer::admit_group`.
+	#writable(key: bigint, fill = false): void {
+		if (fill ? !this.#takes(key) : this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 		const end = this.#state.end.peek()?.at;
 		if (end !== undefined && key >= finalKey(end)) {
 			throw new Error(`sequence ${key} is at or past the track's end ${end.group}/${end.frame}`);
@@ -4280,6 +4317,7 @@ export class Producer {
 		this.#settleHead(key);
 		this.#appended = key + 1n;
 		this.#produced = removeRun(this.#produced, 0n, key + 1n);
+		this.#fillDrops = removeRun(this.#fillDrops, 0n, key + 1n);
 	}
 
 	// Skip every key below `end` this track's own publisher never produced, skipped, or dropped,
@@ -4292,7 +4330,11 @@ export class Producer {
 	#settleHead(end: bigint, taken: readonly Run[] = []): void {
 		// A received copy records nothing it produced, so it settles nothing before its first append.
 		const from = this.#appended ?? (this.#wire ? undefined : 0n);
-		if (from === undefined || from >= end) return;
+		if (from === undefined) return;
+		if (from >= end) {
+			this.#fillDrops = removeRun(this.#fillDrops, 0n, end);
+			return;
+		}
 		const kept = this.#kept(from, end);
 		for (const run of taken) insertRun(kept, run.start, run.end);
 		for (const run of this.#state.drops.overlapping(from, end)) insertRun(kept, run.start, run.end);
@@ -4300,39 +4342,39 @@ export class Producer {
 		// A fill still out may yet create a key there, which the boundary would call settled.
 		if (taken.some((run) => run.start < end && from < run.end)) return;
 		this.#produced = removeRun(this.#produced, 0n, end);
+		this.#fillDrops = removeRun(this.#fillDrops, 0n, end);
 		this.#appended = end;
-		const span = this.#droppedSpan;
-		if (span) this.#droppedSpan = span.end > end ? { start: max(span.start, end), end: span.end } : undefined;
 	}
 
-	// Inside a fill's lost span only a retained skip proves a key never existed.
+	// Inside a fill's lost records only a retained skip proves a key never existed.
 	#settleRun(start: bigint, end: bigint): void {
-		const span = this.#droppedSpan;
-		const lost = span ? { start: max(span.start, start), end: min(span.end, end) } : undefined;
-		if (lost === undefined || lost.start >= lost.end) {
-			this.#drop(start, end, skipHole());
-			return;
+		let from = start;
+		for (const lost of this.#fillDrops.filter((drop) => drop.start < end && start < drop.end)) {
+			const drop = { start: max(lost.start, start), end: min(lost.end, end) };
+			this.#drop(from, drop.start, skipHole());
+			let inside = drop.start;
+			for (const gap of runGaps(this.#retiredSkips, drop.start, drop.end)) {
+				this.#drop(inside, gap.start, skipHole());
+				this.#drop(gap.start, gap.end, dropHole());
+				inside = gap.end;
+			}
+			this.#drop(inside, drop.end, skipHole());
+			from = drop.end;
 		}
-		this.#drop(start, lost.start, skipHole());
-		// A fill's coarse lost span cannot override a known skip.
-		let from = lost.start;
-		for (const gap of runGaps(this.#retiredSkips, lost.start, lost.end)) {
-			this.#drop(from, gap.start, skipHole());
-			this.#drop(gap.start, gap.end, dropHole());
-			from = gap.end;
-		}
-		this.#drop(from, lost.end, skipHole());
-		this.#drop(lost.end, end, skipHole());
+		this.#drop(from, end, skipHole());
 	}
 
-	// Widen `#droppedSpan` over `[start, end)`, which this track's own publisher dropped through a
-	// fill. Mirrors the Rust `TrackState::record_lost`.
+	// Record `[start, end)`, which this track's own publisher dropped through a fill. Mirrors the Rust `TrackState::record_lost`.
 	#recordLost(start: bigint, end: bigint): void {
 		if (this.#wire) return;
 		const from = this.#appended !== undefined && start < this.#appended ? this.#appended : start;
 		if (from >= end) return;
-		const span = this.#droppedSpan;
-		this.#droppedSpan = span ? { start: min(span.start, from), end: max(span.end, end) } : { start: from, end };
+		insertRun(this.#fillDrops, from, end);
+		if (this.#fillDrops.length > MAX_FILL_DROPS) {
+			this.#fillDrops = [
+				{ start: this.#fillDrops[0].start, end: this.#fillDrops[this.#fillDrops.length - 1].end },
+			];
+		}
 	}
 
 	// The keys of `[from, end)` this track's own publisher produced, or still caches.
@@ -4391,10 +4433,11 @@ export class Producer {
 			fetched = false,
 			replace = false,
 			first = false,
-		}: { fetched?: boolean; replace?: boolean; first?: boolean } = {},
+			budget,
+		}: { fetched?: boolean; replace?: boolean; first?: boolean; budget?: number } = {},
 	): GroupProducer {
 		checkKey(key);
-		this.#writable(key);
+		this.#writable(key, fetched);
 		// A skip says the key will never be produced, so it is final. A drop is not: a
 		// publisher may re-create a group it cut or aborted.
 		this.#refuseSkipped(key);
@@ -4430,7 +4473,7 @@ export class Producer {
 		hooks.startGroup(group, start);
 		this.#bind(group);
 		this.#cap(group);
-		this.#publish(group, fetched, failed && { failed, kept });
+		this.#publish(group, fetched, failed && { failed, kept }, budget);
 		return group;
 	}
 
@@ -4542,6 +4585,7 @@ export class Producer {
 		// Only a gap folds, so an in-order feed never reads the subscription.
 		if (this.#arrivals.hasGaps()) this.#arrivals.expire(at, this.#grace());
 		this.#owe();
+		this.#debtChanged();
 	}
 
 	// The grace the session's tail uses, from the widest budget the track's subscribers ask for,
@@ -4739,7 +4783,7 @@ export class Producer {
 			const kept = this.#kept(next, end);
 			for (const run of this.#state.drops.overlapping(next, end)) insertRun(kept, run.start, run.end);
 			// Skipped outright, not through `#settleRun`: a local track keeps every drop at or above its
-			// edge, so widening `#droppedSpan` over these keys would report them lost.
+			// edge, so adding these keys to `#fillDrops` would report them lost.
 			for (const gap of runGaps(kept, next, end)) this.#drop(gap.start, gap.end, skipHole());
 		}
 		return this;
@@ -8057,10 +8101,6 @@ export class Subscriber {
 		hooks.judgedUnder = (subscriber) => {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
-		};
-		hooks.filled = (subscriber, key) => {
-			const producer = subscriber.#state.producer;
-			return producer !== undefined && filledAt(producer, key);
 		};
 		hooks.staleDrop = (subscriber, key) => subscriber.#state.drops.at(key)?.maxAge;
 		hooks.givenUp = (subscriber, key, lost) => {

@@ -38,7 +38,7 @@ See [Examples](/setup/examples) for runnable code and [Layers](/lib/layers) for 
 Python, Swift, Kotlin, Go, and C++ wrap the same Rust core (`moq-ffi` via UniFFI), and `libmoq` exposes the same core over C (C is maintenance-only on 0.22 until `moq-c` replaces it). Every binding shares one feature set and behavior:
 
 - **Connect or serve**: dial relays with TLS/mTLS options and JWT tokens (`tokens` array rather than `?jwt=` in the URL), or accept incoming sessions with path-based admission.
-- **Automatic reconnect**: fails fast if the very first dial is refused (e.g., bad URL or auth), then reconnects with backoff after any established session drops.
+- **Automatic reconnect**: fails fast if the very first dial is refused (e.g., bad URL or auth), then reconnects with backoff after any established session drops. In a browser, `@moq/net` also tries a failed first dial once more each time the page comes back online or into view, or when you call `Connection.retry()`.
 - **Discovery & on-demand routing**: list broadcasts by prefix (`announced`), follow publisher restarts (`follow`), request one stream (`request`), announce routes (`route`), or serve paths lazily (`claim`).
 - **Media & codecs**: publish/subscribe encoded media (catalog populated automatically from bitstreams), import container streams (`fmp4`, etc.), or pass raw pixels/PCM to built-in hardware codecs (VideoToolbox, Media Foundation, MediaCodec, NVENC/NVDEC, VAAPI, V4L2) with OpenH264 software fallback.
 - **Adaptive bitrate & simulcast**: track send-rate estimates, chain simulcast video rungs via `lower`, and divide receive-rate estimates across watched broadcasts via `viewers()`.

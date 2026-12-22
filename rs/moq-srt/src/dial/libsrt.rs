@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::KeySize;
-use crate::libsrt::{cases, receive, receive_peer, receiver, send, sender};
+use crate::libsrt::{cases, listening, receive, receive_peer, receiver, send, sender, unused_addr};
 
 /// Parse the advertised key length and KM response key length from an SRT HSv5 conclusion response.
 fn conclusion_key_lens(datagram: &[u8]) -> Option<(usize, usize)> {
@@ -82,10 +82,8 @@ async fn key_size_tap(
 async fn call_ffmpeg() {
 	kio::clock::host_time();
 	for (remote, key, rejection) in cases("passphrase=shared-secret&pbkeylen=16") {
-		// FFmpeg needs a concrete port. SRT retransmits the induction while it starts.
-		let addr = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+		let (addr, mut peer) = listening(unused_addr(), async |addr| sender(addr, "listener", remote).await).await;
 		let client = Client::new(addr, "live", Config::default()).unwrap();
-		let mut peer = sender(addr, "listener", remote).await;
 		let encryption = key.map(crate::Encryption::new);
 		let result = client.call(Mode::Request, encryption.as_ref()).await;
 		if rejection.is_none() {
@@ -100,6 +98,19 @@ async fn call_ffmpeg() {
 	}
 }
 
+/// Another process can take FFmpeg's port before it binds, which moves it to another one.
+#[tokio::test]
+async fn call_ffmpeg_whose_port_was_taken() {
+	kio::clock::host_time();
+	let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let first = taken.local_addr().unwrap();
+	let (addr, mut peer) = listening(first, async |addr| sender(addr, "listener", "").await).await;
+	assert_ne!(addr, first);
+	let client = Client::new(addr, "live", Config::default()).unwrap();
+	receive(client.call(Mode::Request, None).await.unwrap()).await;
+	peer.kill().await.unwrap();
+}
+
 #[tokio::test]
 async fn call_ffmpeg_key_sizes() {
 	kio::clock::host_time();
@@ -110,10 +121,10 @@ async fn call_ffmpeg_key_sizes() {
 
 		// Pull (m=request): libsrt listener sends encrypted data to our caller.
 		{
-			let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+			let (listener, mut peer) =
+				listening(unused_addr(), async |addr| sender(addr, "listener", &remote).await).await;
 			let (tap_addr, negotiated, tap) = key_size_tap(listener).await;
 			let client = Client::new(tap_addr, "live", Config::default()).unwrap();
-			let mut peer = sender(listener, "listener", &remote).await;
 			let socket = client.call(Mode::Request, Some(&encryption)).await.unwrap();
 			let (header_len, km_len) = kio::clock::timeout(Duration::from_secs(3), negotiated)
 				.await
@@ -128,10 +139,9 @@ async fn call_ffmpeg_key_sizes() {
 
 		// Push (m=publish): our caller sends encrypted data to the libsrt listener.
 		{
-			let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+			let (listener, mut peer) = listening(unused_addr(), async |addr| receiver(addr, "listener", &remote)).await;
 			let (tap_addr, negotiated, tap) = key_size_tap(listener).await;
 			let client = Client::new(tap_addr, "live", Config::default()).unwrap();
-			let mut peer = receiver(listener, "listener", &remote);
 			let mut socket = client.call(Mode::Publish, Some(&encryption)).await.unwrap();
 			let (header_len, km_len) = kio::clock::timeout(Duration::from_secs(3), negotiated)
 				.await

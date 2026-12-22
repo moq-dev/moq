@@ -10,7 +10,7 @@
 //! final sample without a declared end. A successor can bound an unavailable group,
 //! but a failed final group fails the rendition instead of publishing an end list.
 //! These probes and the live index are unmetered. A segment request fetches and transmuxes
-//! its rendition's groups to CMAF. Playlists require the catalog's `sync.interval`, or
+//! its rendition's groups to CMAF. Live HTTP playlists drive the same cuts for recent segments. Playlists require the catalog's `sync.interval`, or
 //! [`Config::fallback_interval`] while it declares none.
 //!
 //! Every rendition numbers its groups into segments on the grid the interval draws (see the
@@ -116,8 +116,8 @@ impl Source {
 /// Distinct broadcasts supplying a resource, ordered by path and stream identity.
 ///
 /// Masters and DASH manifests name the root catalog and the sources of visible variants.
-/// A media playlist names the owners of its listed segments, or its binding when ended
-/// without segments. Included resources also name the included catalog. A catalog-only
+/// A media playlist names the owners of its listed segments and any reported sibling renditions,
+/// or its binding when ended without segments. Included resources also name the included catalog. A catalog-only
 /// init can name the catalog before its media resolves.
 ///
 /// Share a cache entry only when [`is_shareable`](Self::is_shareable) and after authorizing
@@ -476,6 +476,35 @@ impl Broadcaster {
 	/// it while the catalog declares none.
 	pub fn rendition(&self, kind: Kind, name: &str) -> Option<Arc<Rendition>> {
 		self.renditions.get(kind, name)
+	}
+
+	/// The same visible renditions as the master, with URIs relative to the requesting
+	/// media playlist. An include nests three more directories below the master.
+	#[cfg(feature = "server")]
+	pub(crate) fn playlists(&self, query: Option<&str>, included: bool) -> Vec<(Arc<Rendition>, String)> {
+		let mut listed: Vec<_> = self
+			.renditions
+			.snapshot()
+			.into_iter()
+			.filter(|r| r.is_enabled() && r.is_advertised())
+			.map(|r| {
+				let uri = master::rendition_uri(&self.token, r.kind, &r.name, query);
+				(r, uri)
+			})
+			.collect();
+		if let Some(include) = &self.include {
+			listed.extend(
+				include
+					.playlists(&self.token, query)
+					.into_iter()
+					.map(|(r, uri, _)| (r, uri)),
+			);
+		}
+		let prefix = if included { "../../../../../../" } else { "../../../" };
+		for (_, uri) in &mut listed {
+			*uri = format!("{prefix}{}", master::quoted_string(uri));
+		}
+		listed
 	}
 
 	/// A cursor over rendition add/remove events, for a consumer that mirrors or records the

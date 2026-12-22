@@ -10,7 +10,7 @@ use moq_mux::catalog::hang::Wire;
 use moq_mux::sync;
 use moq_net::frame::Frame;
 
-use super::fake::Recorder;
+use super::fake::{Device, PERIOD, Recorder};
 use super::*;
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -1179,4 +1179,215 @@ async fn lookahead_plays_every_packet_at_media_pace() {
 		assert_eq!(part.from - start, latency + PACKET_DURATION * index);
 	}
 	assert!(packets.next().is_none());
+}
+
+/// What one broadcast's audio and video did on a device whose latency changed under them.
+struct Lipsync {
+	/// How far the media sounding trails the clock video presents on, in ms, by when it sounded
+	/// after the start.
+	skew: Vec<(Duration, i64)>,
+	/// How long after the start each new picture went up.
+	pictures: Vec<Duration>,
+	/// How far the clock's delay rose at most past what video alone asked for.
+	rise: Duration,
+}
+
+impl Lipsync {
+	/// The furthest the speaker strayed from the pictures while `range` played.
+	fn worst(&self, range: std::ops::Range<Duration>) -> Duration {
+		let skews = self.skew.iter().filter(|(at, _)| range.contains(at));
+		let worst = skews.map(|(_, skew)| skew.unsigned_abs()).max();
+		Duration::from_millis(worst.expect("audio sounded"))
+	}
+
+	/// The longest a picture stood while `range` played.
+	fn longest(&self, range: std::ops::Range<Duration>) -> Duration {
+		let gaps = self.pictures.windows(2).filter(|pair| range.contains(&pair[1]));
+		gaps.map(|pair| pair[1] - pair[0]).max().expect("pictures went up")
+	}
+}
+
+const LIPSYNC_SECS: u64 = 16;
+const PICTURE_DURATION: Duration = Duration::from_millis(40);
+const SPEAKER: Duration = Duration::from_millis(10);
+
+/// Play a live broadcast's audio, joined at `join`, beside its video. The device's latency moves
+/// as `delays` says, and each packet arrives as late as `late` says.
+async fn lipsync(join: Duration, delays: &[(Duration, Duration)], late: impl Fn(Duration) -> Duration) -> Lipsync {
+	let broadcast = moq_net::broadcast::Info::new().produce();
+	let track = broadcast
+		.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+		.unwrap();
+	let mut producer = moq_mux::container::Producer::new(track, Wire::legacy(moq_mux::container::Kind::Audio));
+	let clock = sync::Producer::new(MIN_LATENCY);
+	let presentation = clock.consume();
+	let video = clock.track(moq_mux::container::Kind::Video);
+	video.set_delay(sync::Delay {
+		network: MIN_LATENCY,
+		extra: Duration::ZERO,
+	});
+	let device = Device::new(SPEAKER);
+	let start = Instant::now();
+	// Each packet carries its own level, which says what part of the timeline sounds.
+	let level = |index: u64| 0.1 + index as f32 / 2000.0;
+	let source = broadcast.consume();
+	let mut task = None;
+	let (mut sent, mut pictures) = (0, std::collections::VecDeque::new());
+	let (mut shown, mut clocked) = (Vec::new(), Vec::new());
+	let mut rise = Duration::ZERO;
+	let ticks = LIPSYNC_SECS * 1000 / PERIOD.as_millis() as u64;
+	for tick in 0..ticks {
+		let now = PERIOD * tick as u32;
+		kio::clock::sleep_until(start.saturating_add(now)).await;
+		if let Some((_, delay)) = delays.iter().rev().find(|(at, _)| *at <= now) {
+			device.set_delay(*delay);
+		}
+		loop {
+			let at = PACKET_DURATION * sent as u32;
+			if at + late(at) > now {
+				break;
+			}
+			producer.write(packet(sent, level(sent))).unwrap();
+			if at.as_millis().is_multiple_of(PICTURE_DURATION.as_millis()) {
+				let timestamp = packet(sent, 0.0).timestamp;
+				video.received(timestamp, Instant::now());
+				pictures.push_back(timestamp);
+			}
+			sent += 1;
+		}
+		if task.is_none() && now >= join {
+			let mut options = decode::Options::new();
+			options.start = decode::Start::Latest;
+			options.delay.max = Some(REACH);
+			let config = AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1);
+			let consumer = decode::Consumer::new(&source, &config, "audio", options).await.unwrap();
+			let playout = Playout::new(consumer, clock.clone(), device.clone(), Config::default()).unwrap();
+			task = Some(tokio::spawn(playout.run()));
+		}
+		// The playout runs on what just landed before the device takes its period.
+		for _ in 0..8 {
+			tokio::task::yield_now().await;
+		}
+		device.read();
+		clocked.push(presentation.position(Instant::now()));
+		rise = rise.max(presentation.delay().saturating_sub(MIN_LATENCY));
+		if let Some(index) = presentation.present(pictures.iter().copied(), Instant::now()) {
+			pictures.drain(..=index);
+			shown.push(now);
+		}
+	}
+	task.expect("joined").abort();
+	let skew = device.heard().into_iter().filter(|(_, sample)| *sample > 0.09);
+	let skew = skew.filter_map(|(at, sample)| {
+		let at = at - start;
+		let clock = (*clocked.get((at.as_millis() / PERIOD.as_millis()) as usize)?)?;
+		let media = (f64::from(sample) - 0.1) * 2000.0 * PACKET_DURATION.as_millis() as f64;
+		Some((at, clock.as_millis() as i64 - media.round() as i64))
+	});
+	Lipsync {
+		skew: skew.collect(),
+		pictures: shown,
+		rise,
+	}
+}
+
+/// How closely the speaker is known to follow the clock: a packet's level says where in 20 ms the
+/// media is, a device period says when in 10 ms it sounded, and the ring leaves alone what is
+/// less than one 30 ms stretch window off.
+const IN_SYNC: Duration = Duration::from_millis(60);
+/// What A2DP headsets take to sound what they are sent.
+const BLUETOOTH: [Duration; 3] = [
+	Duration::from_millis(200),
+	Duration::from_millis(250),
+	Duration::from_millis(300),
+];
+const END: Duration = Duration::from_secs(LIPSYNC_SECS);
+/// When the change under test happens, once playback has settled.
+const CHANGE: Duration = Duration::from_secs(4);
+
+/// Audio joining live video on a headset, as unmuting does, sounds in sync from its first packet.
+/// The picture holds once, for no longer than the clock's delay grew by.
+#[tokio::test(start_paused = true)]
+async fn a_cold_join_on_a_bluetooth_output_sounds_in_sync() {
+	for latency in BLUETOOTH {
+		let row = lipsync(CHANGE, &[(Duration::ZERO, latency)], |_| Duration::ZERO).await;
+		let (first, _) = row.skew[0];
+		assert!(first >= CHANGE + latency, "{latency:?}: sounded at {first:?}");
+		assert!(
+			row.worst(CHANGE..END) <= IN_SYNC,
+			"{latency:?}: {:?}",
+			row.worst(CHANGE..END)
+		);
+		let (held, hold) = (row.longest(CHANGE..END), row.rise + PICTURE_DURATION + PERIOD);
+		assert!(held <= hold, "{latency:?}: held {held:?}");
+		assert!(row.longest(CHANGE + hold + PICTURE_DURATION..END) <= PICTURE_DURATION + PERIOD);
+	}
+}
+
+/// Playing audio moved to a headset takes the picture with it: it holds once, for the time the
+/// sound itself is late, and the two carry on together.
+#[tokio::test(start_paused = true)]
+async fn audio_moved_to_a_bluetooth_output_takes_the_picture_with_it() {
+	for latency in BLUETOOTH {
+		let row = lipsync(Duration::ZERO, &[(CHANGE, latency)], |_| Duration::ZERO).await;
+		assert!(row.worst(Duration::ZERO..CHANGE) <= IN_SYNC);
+		let held = row.longest(CHANGE..END);
+		assert!(
+			held <= latency + PICTURE_DURATION + PERIOD,
+			"{latency:?}: held {held:?}"
+		);
+		let after = CHANGE + latency;
+		assert!(
+			row.worst(after..END) <= IN_SYNC,
+			"{latency:?}: {:?}",
+			row.worst(after..END)
+		);
+		assert!(row.longest(after + PICTURE_DURATION..END) <= PICTURE_DURATION + PERIOD);
+	}
+}
+
+/// Audio moved off a headset holds the clock for the peak's window, then both return to the live
+/// edge. Each move is off by the latency at most, which the 10% stretch makes up at a tenth of it.
+#[tokio::test(start_paused = true)]
+async fn audio_moved_off_a_bluetooth_output_returns_to_sync() {
+	for latency in BLUETOOTH {
+		let row = lipsync(Duration::ZERO, &[(Duration::ZERO, latency), (CHANGE, SPEAKER)], |_| {
+			Duration::ZERO
+		})
+		.await;
+		let glide = latency * 10;
+		let expired = CHANGE + OUTPUT_WINDOW;
+		for range in [
+			Duration::from_secs(1)..CHANGE - latency,
+			CHANGE + glide..expired,
+			expired + glide..END,
+		] {
+			let worst = row.worst(range.clone());
+			assert!(worst <= IN_SYNC, "{latency:?}: {worst:?} in {range:?}");
+		}
+		assert!(row.longest(CHANGE..END) <= PICTURE_DURATION + PERIOD);
+	}
+}
+
+/// A path that starts delivering in bursts raises the target under a headset, and the speaker and
+/// the picture move back together: nothing about the device changed.
+#[tokio::test(start_paused = true)]
+async fn a_network_rise_under_bluetooth_keeps_the_picture_with_the_speaker() {
+	const BURST: u64 = 120;
+	let burst = |at: Duration| {
+		let into = if at < CHANGE { 0 } else { at.as_millis() as u64 % BURST };
+		Duration::from_millis((BURST - into) % BURST)
+	};
+	let row = lipsync(Duration::ZERO, &[(Duration::ZERO, BLUETOOTH[1])], burst).await;
+	assert!(
+		row.worst(Duration::from_secs(1)..END) <= IN_SYNC,
+		"{:?}",
+		row.worst(Duration::from_secs(1)..END)
+	);
+	let held = row.longest(CHANGE..END);
+	assert!(held > PICTURE_DURATION + PERIOD, "the bursts never raised the target");
+	assert!(
+		held <= Duration::from_millis(BURST) + PICTURE_DURATION + PERIOD,
+		"held {held:?}"
+	);
 }

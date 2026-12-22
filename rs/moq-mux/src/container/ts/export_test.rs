@@ -9118,7 +9118,7 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 }
 
 /// Every PCR in `ts`: its packet index and value in system clock ticks, unwrapped.
-fn pcr_positions(ts: &[u8]) -> Vec<(usize, u64)> {
+pub(super) fn pcr_positions(ts: &[u8]) -> Vec<(usize, u64)> {
 	const WRAP: u64 = (1 << 33) * 300;
 	let mut out: Vec<(usize, u64)> = Vec::new();
 	for (index, packet) in ts.chunks(188).enumerate() {

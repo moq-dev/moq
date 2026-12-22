@@ -12,6 +12,7 @@ fn config() -> Config {
 		decoder: crate::Decoder {
 			backend: moq_video::decode::Backend::Named("vaapi".to_string()),
 			device,
+			..Default::default()
 		},
 		source: None,
 		..Default::default()
@@ -21,12 +22,13 @@ fn config() -> Config {
 /// An HEVC 1080p60 source at 6 Mbps gets an H.264 fallback at its own size and rate though that
 /// costs 8 Mbps, and a 720p30 rung with no codec set that it opts into H.264's fallback tier, both
 /// ranked below the source; an H.265 720p30 rung beside
-/// the H.264 one is probed, named and served in its own codec at the source's rank. VA-API decodes
-/// and encodes every codec here, so the whole ladder runs through the hardware.
+/// the H.264 one is probed, named and served in its own codec at the source's rank. An AV1 720p30
+/// rung is another fallback, left out alone on a device that encodes no AV1. VA-API decodes the
+/// source and encodes every rung, so the whole ladder runs through the hardware.
 #[ignore = "requires VA-API H.265 encode and decode; run just rs gpu"]
 #[tokio::test]
 async fn an_hevc_source_feeds_h264_fallback_rungs() {
-	use moq_video::encode::Codec::{H264, H265};
+	use moq_video::encode::Codec::{Av1, H264, H265};
 	kio::clock::host_time(); // Real hardware codecs, timed on the host clock.
 	const FPS: u64 = 60;
 	const FRAMES: u64 = 8;
@@ -67,6 +69,15 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		.unwrap();
 	media_group(&track, Open::Append, frames).finish().unwrap();
 
+	let mut probe = moq_video::encode::Config::new(1280, 720, moq_video::FrameRate::new(30, 1).unwrap());
+	probe.codec = Av1;
+	probe.backend = encode.backend.clone();
+	probe.device = device.clone();
+	let av1 = probe.probe().await;
+	if let Err(err) = &av1 {
+		eprintln!("no AV1 encoder, so its rung must be left out: {err}");
+	}
+
 	let rung = |short_side, bps, codec, max: Option<u32>| {
 		let mut rung = Rung::new(short_side, moq_net::bandwidth::Rate::from_bps(bps));
 		rung.codec = codec;
@@ -77,6 +88,7 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		rung(1080, 8_000_000, Some(H264), None),
 		rung(720, 2_500_000, None, Some(30)),
 		rung(720, 2_500_000, Some(H265), Some(30)),
+		rung(720, 1_500_000, Some(Av1), Some(30)),
 	])
 	.unwrap();
 	let config = Config {
@@ -90,6 +102,7 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		decoder: crate::Decoder {
 			backend: moq_video::decode::Backend::Named("vaapi".to_string()),
 			device,
+			..Default::default()
 		},
 		source: None,
 		..Default::default()
@@ -99,17 +112,23 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 	let transcoder = Transcoder::new(broadcast.consume(), output, config).unwrap();
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::hang(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
 	let task = tokio::spawn(transcoder.run());
-	let derived = await_catalog(&mut catalogs, |snapshot| snapshot.video.renditions.len() == 3).await;
+	let derived = await_catalog(&mut catalogs, |snapshot| !snapshot.video.renditions.is_empty()).await;
+	assert_eq!(derived.video.renditions.len(), if av1.is_ok() { 4 } else { 3 });
 
-	for (name, codec, size, framerate, preference, divisor) in [
+	let mut expected = vec![
 		("video/1080p", H264, (1920, 1080), 60.0, -1, 1),
 		("video/720p", H264, (1280, 720), 30.0, -1, 2),
 		("video/720p-h265", H265, (1280, 720), 30.0, 0, 2),
-	] {
+	];
+	if av1.is_ok() {
+		expected.push(("video/720p-av1", Av1, (1280, 720), 30.0, -1, 2));
+	}
+	for (name, codec, size, framerate, preference, divisor) in expected {
 		let entry = &derived.video.renditions[name];
 		let advertised = match entry.codec {
 			hang::catalog::VideoCodec::H264(_) => H264,
 			hang::catalog::VideoCodec::H265(_) => H265,
+			hang::catalog::VideoCodec::AV1(_) => Av1,
 			ref other => panic!("{name} advertises {other}"),
 		};
 		assert_eq!(advertised, codec, "{name}");
@@ -135,6 +154,7 @@ async fn an_hevc_source_feeds_h264_fallback_rungs() {
 		let first = first.expect("an empty group");
 		let opens = match codec {
 			H264 => nal_types(&first).contains(&5),
+			Av1 => moq_mux::codec::av1::config(&first).is_ok(),
 			// The first slice, past the parameter sets, is IDR_W_RADL or IDR_N_LP.
 			_ => (0..first.len() - 3)
 				.filter(|&i| first[i..i + 3] == [0, 0, 1])

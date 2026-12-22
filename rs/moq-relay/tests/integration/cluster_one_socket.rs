@@ -74,9 +74,10 @@ async fn dials_from_the_listener(mut config: Config) {
 }
 
 #[tokio::test]
-async fn a_relay_dials_and_redials_from_its_listener() {
+async fn a_shared_relay_dials_and_redials_from_its_listener() {
 	let dir = tempfile::tempdir().expect("tempdir");
-	let config = relay_config(dir.path(), "127.0.0.1:0".parse().unwrap(), Vec::new());
+	let mut config = relay_config(dir.path(), "127.0.0.1:0".parse().unwrap(), Vec::new());
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
 	dials_from_the_listener(config).await;
 }
 
@@ -107,14 +108,6 @@ async fn a_relay_refuses_a_dial_bind_it_cannot_use() {
 	assert!(format!("{err:#}").contains("connect.bind"), "{err:#}");
 }
 
-/// A free loopback UDP port, for two relays that must name each other before either binds.
-fn free_port() -> SocketAddr {
-	std::net::UdpSocket::bind("127.0.0.1:0")
-		.expect("bind")
-		.local_addr()
-		.expect("addr")
-}
-
 /// A peer that only exports `name`, so a broadcast reaching the other side proves
 /// this dial carried it.
 fn exporting(url: String, name: &str) -> moq_relay::cluster::Peer {
@@ -128,15 +121,21 @@ async fn relays_dialing_each_other_hold_their_links_on_their_listeners() {
 	kio::clock::host_time();
 	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
-	let (a, b) = (free_port(), free_port());
-
 	let a_dir = dir.path().join("a");
 	let b_dir = dir.path().join("b");
 	std::fs::create_dir_all(&a_dir).expect("dir");
 	std::fs::create_dir_all(&b_dir).expect("dir");
-	let peer = |addr: SocketAddr, name: &str| vec![exporting(format!("moql://{addr}/"), name)];
-	let (a_addr, a_relay) = start(relay_config(&a_dir, a, peer(b, "a"))).await;
-	let (b_addr, b_relay) = start(relay_config(&b_dir, b, peer(a, "b"))).await;
+	let listen = "127.0.0.1:0".parse().unwrap();
+	let (a_addr, a_relay) = start(relay_config(&a_dir, listen, Vec::new())).await;
+	let (b_addr, b_relay) = start(relay_config(&b_dir, listen, Vec::new())).await;
+
+	// Each names the other's bound address, so they dial only once both listen.
+	let dial = |relay: &Relay, addr: SocketAddr, name: &str| {
+		let peer = exporting(format!("moql://{addr}/"), name);
+		relay.cluster().connect(peer).expect("dial")
+	};
+	let _a_dial = dial(&a_relay, b_addr, "a");
+	let _b_dial = dial(&b_relay, a_addr, "b");
 
 	let cluster = a_relay.cluster().clone();
 	let (a_origin, b_origin) = (a_relay.cluster().origin.clone(), b_relay.cluster().origin.clone());

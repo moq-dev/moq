@@ -3,6 +3,7 @@ use hang::catalog::{AudioConfig, Container, VideoConfig};
 use moq_net::Timestamp;
 use mp4_atom::{Atom, DecodeMaybe, Encode, Moof, Moov, Trak};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use super::{Error, Kind, edit::Edit, sample};
 use crate::Result;
@@ -104,10 +105,35 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 }
 
 /// The catalog entry for one passthrough track, whichever section it lives in, retired on drop.
-#[expect(dead_code, reason = "held only to retire the entry on drop")]
 enum Rendition<E: crate::catalog::hang::CatalogExt> {
 	Video(crate::catalog::VideoTrack<E>),
 	Audio(crate::catalog::AudioTrack<E>),
+}
+
+impl<E: crate::catalog::hang::CatalogExt> Rendition<E> {
+	fn raise_jitter(&mut self, jitter: Duration) -> crate::Result<()> {
+		match self {
+			Self::Video(rendition) => rendition.raise_jitter(jitter),
+			Self::Audio(rendition) => rendition.raise_jitter(jitter),
+		}
+	}
+
+	/// See [`Output::batches`].
+	fn batches(&self) -> crate::Result<bool> {
+		match self {
+			Self::Video(rendition) => Ok(rendition.config()?.reorder.is_some()),
+			Self::Audio(_) => Ok(true),
+		}
+	}
+
+	/// Take what the track measured toward an initial catalog waiting for it.
+	fn measure(&mut self, estimator: &Estimator, ended: bool) {
+		match self {
+			Self::Video(rendition) if rendition.measuring() => rendition.measure(estimator.measurement(ended)),
+			Self::Audio(rendition) if rendition.measuring() => rendition.measure(estimator.measurement(ended)),
+			_ => {}
+		}
+	}
 }
 
 struct Fmp4Track<E: crate::catalog::hang::CatalogExt> {
@@ -160,10 +186,23 @@ enum Output<E: crate::catalog::hang::CatalogExt> {
 	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
+impl<E: crate::catalog::hang::CatalogExt> Output<E> {
+	/// Whether the track's `jitter` may cover its fragments' span. Exporters read the `jitter` of
+	/// video that declares no `reorder` as how deep it reorders, and would hold every frame, or
+	/// shift its decode time, by a whole fragment.
+	fn batches(&self) -> crate::Result<bool> {
+		match self {
+			Self::Passthrough(output) => output.rendition.batches(),
+			Self::Video(producer) => Ok(producer.config()?.reorder.is_some()),
+			Self::Audio(_) => Ok(true),
+		}
+	}
+}
+
 /// A track republishing its source fragments whole, writing groups by hand.
 struct Passthrough<E: crate::catalog::hang::CatalogExt> {
 	/// The catalog entry, which removes itself on drop.
-	_rendition: Rendition<E>,
+	rendition: Rendition<E>,
 
 	track: moq_net::track::Producer,
 	group: Group,
@@ -225,13 +264,15 @@ struct Plan {
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
-	/// Claim the measured bitrate and report the longest group into the join interval.
+	/// Claim the measured bitrate, and report the longest group into the join interval and every
+	/// estimate into an initial catalog waiting for them.
 	fn report(&mut self) {
 		self.claim
 			.update(&self.track.demand(), self.estimator.estimate().bitrate);
 		if let Some(member) = self.member.as_mut() {
 			member.report(self.estimator.interval());
 		}
+		self.rendition.measure(&self.estimator, false);
 	}
 
 	/// Stop appending to this group and wait to see where its successor starts.
@@ -304,6 +345,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		if let Some(mut member) = self.member.take() {
 			member.finish(self.estimator.partial_interval());
 		}
+		self.rendition.measure(&self.estimator, true);
 		// The importer may be kept around, but its media stops holding the other tracks back.
 		self.estimator.discontinuity();
 		Ok(())
@@ -387,6 +429,16 @@ struct Run {
 }
 
 impl Run {
+	/// How late the fragment's earliest sample is, having waited for every other to be muxed: the
+	/// media it spans. `None` for a lone sample, which waited for nothing.
+	fn jitter(&self) -> Result<Option<Duration>> {
+		if self.samples.len() < 2 {
+			return Ok(None);
+		}
+		let span: Duration = self.end.checked_sub(self.earliest)?.try_into()?;
+		Ok((!span.is_zero()).then_some(span))
+	}
+
 	/// After both trims, use the same durations for the written trun and the content end.
 	fn normalize(&mut self, scale: moq_net::Timescale, cadence: Option<Timestamp>) -> Result<Option<Timestamp>> {
 		// The resolver requires every duration before the final sample, so the source reach
@@ -829,7 +881,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 		Ok(Passthrough {
 			sent: self.catalog.counters(track.name()),
-			_rendition: rendition,
+			rendition,
 			track,
 			group: Group::Empty,
 			plan: Plan::default(),
@@ -1156,6 +1208,20 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		mdat.chunks
 			.make_contiguous()
 			.sort_unstable_by_key(|chunk| chunk.range.start);
+		for pending in &mdat.tracks {
+			let Some(jitter) = pending.run.jitter()? else {
+				continue;
+			};
+			let track = self.tracks.get_mut(&pending.id).expect("planned media track");
+			if !track.output.batches()? {
+				continue;
+			}
+			media!(&mut track.output, producer => producer.reorder(jitter), output => output.estimator.burst(jitter));
+			// The catalog is static: only the fragment it waited for declares the source's cadence.
+			if self.initial_reservation.is_some() {
+				media!(&mut track.output, producer => producer.raise_jitter(jitter)?, output => output.rendition.raise_jitter(jitter)?);
+			}
+		}
 		if anchored {
 			self.initial_reservation = None;
 		}
@@ -1779,7 +1845,12 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			Kind::Video => run.samples.iter().filter(|sample| sample.sync).count() as u64,
 			Kind::Audio => 0,
 		};
-		self.estimator.write(timestamp, pending.size);
+		let frames = run
+			.samples
+			.iter()
+			.map(|sample| pending.placement.offset.apply(sample.timestamp));
+		self.estimator
+			.batch(timestamp, pending.size, frames.collect::<Result<Vec<_>>>()?);
 		let bytes = run.samples.iter().map(|sample| sample.range.len()).sum();
 		self.sent.add(run.samples.len() as u64, bytes, keyframes);
 		self.estimator.reach(end);
@@ -2154,6 +2225,8 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 
 #[cfg(test)]
 mod tests {
+	mod jitter;
+
 	use super::*;
 
 	fn importer() -> Import {

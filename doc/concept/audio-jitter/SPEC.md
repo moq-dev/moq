@@ -629,7 +629,7 @@ and speaker. The output latency is the most the device reported over the last
 
 | | Placed at | `output` |
 | --- | --- | --- |
-| Browser | `getOutputTimestamp()`, the context time sounding at a page instant, against which the clock is paired at the greatest offset, falling 0.1 ms a report | `baseLatency` plus the peak `outputLatency` |
+| Browser | `getOutputTimestamp()`, the context time sounding at a page instant, no later than `outputLatency` behind `currentTime` since Safari's timestamp leaves that latency out, against which the clock is paired at the greatest offset, falling 0.1 ms a report | `baseLatency` plus the peak `outputLatency` |
 | Native | the callback's playback timestamp | the host's reported delay plus one device period |
 
 A fixed browser delay is still taken literally, and a fixed native delay is

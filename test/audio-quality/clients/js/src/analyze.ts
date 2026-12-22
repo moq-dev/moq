@@ -362,6 +362,7 @@ export function analyze(input: Input): Summary {
 		video_bursts_per_min: pictures.video_bursts_total === null ? null : perMin(pictures.video_bursts_total),
 		video_late_total: videoLate,
 		video_late_per_min: videoLate === null ? null : perMin(videoLate),
+		video_skew_ms_p5: round(percentile(pictures.video_skew_ms, 5)),
 		video_skew_ms_p50: round(percentile(pictures.video_skew_ms, 50)),
 		video_skew_ms_p95: round(percentile(pictures.video_skew_ms, 95)),
 		video_recover_ms_max: round(pictures.video_recover_ms_max),
