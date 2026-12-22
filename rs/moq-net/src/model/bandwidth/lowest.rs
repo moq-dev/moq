@@ -15,7 +15,7 @@ use std::{
 	task::Poll,
 };
 
-use super::{Allocator, Claim, Combined, Consumer, Divider, Inner, Kind, Rate, Share, Source, next_id, poll_lowest};
+use super::{Allocator, Claim, Combined, Consumer, Divider, Inner, Fold, Kind, Rate, Share, Source, next_id, poll_lowest};
 use crate::track;
 
 /// Orders changes to what the sets nest and to their target overrides, so no two threads
@@ -31,7 +31,8 @@ static NESTING: LazyLock<kio::Mutex<()>> = LazyLock::new(kio::Mutex::default);
 /// exactly as [`Allocator::lowest`] does.
 ///
 /// While no member has an estimate, reservations report `None`, telling a sender to hold its
-/// rate until one does. Clones share one set. Once the last is dropped nothing more can join:
+/// rate until one does, unless something other than a member reads the track, when they report
+/// their ceiling. Clones share one set. Once the last is dropped nothing more can join:
 /// the members there are keep counting until they leave, and then reservations report the
 /// estimate as gone.
 #[derive(Clone)]
@@ -315,9 +316,9 @@ impl Nested {
 pub(super) struct Dynamic(Arc<Links>);
 
 impl Dynamic {
-	/// The connections followed right now.
-	pub(super) fn view(&self) -> View {
-		self.0.state.read().view.clone()
+	/// The slice followed right now.
+	pub(super) fn rate(&self) -> Option<Rate> {
+		self.0.fold(|_| false).rate()
 	}
 
 	/// Follow the claims as they come and go.
@@ -325,13 +326,13 @@ impl Dynamic {
 		let View {
 			generation,
 			shares,
-			open,
-		} = self.view();
+			vacant,
+		} = self.0.view();
 		Following {
 			links: self.0.clone(),
 			generation,
 			shares: shares.to_vec(),
-			open,
+			vacant,
 		}
 	}
 
@@ -341,6 +342,10 @@ impl Dynamic {
 		state.max = max;
 		for link in state.links.values() {
 			link.claim.update(max);
+		}
+		if let Vacant::Open(ceiling) = &mut state.view.vacant {
+			*ceiling = Some(max);
+			state.view.generation += 1;
 		}
 	}
 }
@@ -353,6 +358,10 @@ impl Drop for Dynamic {
 		// released reservation's do.
 		for link in state.links.values() {
 			link.claim.release();
+		}
+		if let Vacant::Open(ceiling) = &mut state.view.vacant {
+			*ceiling = None;
+			state.view.generation += 1;
 		}
 	}
 }
@@ -395,9 +404,18 @@ struct Link {
 pub(super) struct View {
 	/// Bumped whenever the rest may have changed.
 	generation: u64,
-	pub(super) shares: Arc<[Share]>,
-	/// Whether another connection can still join.
-	open: bool,
+	shares: Arc<[Share]>,
+	vacant: Vacant,
+}
+
+/// What a reservation reports once none of its connections is left.
+#[derive(Copy, Clone)]
+enum Vacant {
+	/// Another can still join. Until then, the reservation's ceiling while anyone reads the
+	/// track, or `None` once it is released.
+	Open(Option<Rate>),
+	/// None can, so nothing ever will be.
+	Closed,
 }
 
 impl Links {
@@ -431,7 +449,7 @@ impl Links {
 				view: View {
 					generation: 0,
 					shares: Arc::default(),
-					open: false,
+					vacant: Vacant::Closed,
 				},
 			}),
 		});
@@ -522,9 +540,30 @@ impl Links {
 		let view = View {
 			generation: state.view.generation + 1,
 			shares: state.links.values().map(|link| link.claim.share.clone()).collect(),
-			open,
+			vacant: match open {
+				true => Vacant::Open((!state.released).then_some(state.max)),
+				false => Vacant::Closed,
+			},
 		};
 		_replaced = std::mem::replace(&mut state.view, view);
+	}
+
+	/// The connections followed right now.
+	fn view(&self) -> View {
+		self.state.read().view.clone()
+	}
+
+	/// [`Fold::of`] the connections followed right now.
+	fn fold(&self, probed: impl Fn(&Share) -> bool) -> Fold {
+		let view = self.view();
+		let mut fold = Fold::of(&*view.shares, probed);
+		if !fold.network
+			&& let Vacant::Open(ceiling) = view.vacant
+			&& self.track.is_wanted()
+		{
+			fold.elsewhere = ceiling;
+		}
+		fold
 	}
 }
 
@@ -545,24 +584,29 @@ pub(super) struct Following {
 	generation: u64,
 	/// This consumer's own cursors over [`View::shares`].
 	shares: Vec<Share>,
-	open: bool,
+	vacant: Vacant,
 }
 
 impl Following {
-	/// The connections followed right now.
-	pub(super) fn view(&self) -> View {
-		self.links.state.read().view.clone()
+	/// The slice followed right now.
+	pub(super) fn rate(&self) -> Option<Rate> {
+		self.links.fold(|_| false).rate()
+	}
+
+	/// Whether every connection counted toward [`Self::rate`] is probed.
+	pub(super) fn probed(&self) -> bool {
+		self.links.fold(Share::probed).probed()
 	}
 
 	/// Whether every connection is gone for good and none can join.
 	pub(super) fn is_closed(&self) -> bool {
-		let view = self.view();
-		!view.open && view.shares.iter().all(Share::gone)
+		let view = self.links.view();
+		matches!(view.vacant, Vacant::Closed) && view.shares.iter().all(Share::gone)
 	}
 
 	/// [`poll_lowest`] over whichever connections there are, arming `waiter` for them
 	/// changing too. `None` once every one is gone for good and none can join.
-	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Option<(Option<Rate>, bool)> {
+	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Option<Fold> {
 		loop {
 			let generation = self.generation;
 			let polled = self
@@ -579,8 +623,17 @@ impl Following {
 			drop(state);
 			self.generation = view.generation;
 			self.shares = view.shares.to_vec();
-			self.open = view.open;
+			self.vacant = view.vacant;
 		}
-		poll_lowest(&mut self.shares, waiter).or(self.open.then_some((None, false)))
+		let fold = poll_lowest(&mut self.shares, waiter);
+		let Vacant::Open(ceiling) = self.vacant else {
+			return fold;
+		};
+		let mut fold = fold.unwrap_or_default();
+		// No connection watches the track on this reservation's behalf.
+		if !fold.network && self.links.track.poll_state(waiter) == track::DemandState::Active {
+			fold.elsewhere = ceiling;
+		}
+		Some(fold)
 	}
 }

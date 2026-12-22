@@ -41,12 +41,12 @@ const VIDEO: i8 = 60;
 /// Divide `estimate` among `wants`, returning the slice for `id`, or `None` when `id`
 /// isn't among them.
 fn allocate(estimate: Rate, wants: &[Want], id: u64) -> Option<Rate> {
-	let entries = wants.iter().map(|want| (*want, track::DemandState::Active));
+	let entries = wants.iter().map(|want| (*want, track::AudienceState::Active));
 	plan(estimate, entries).grant(id)
 }
 
 /// A division of `estimate` among `entries`, in registration order, with no tracks to watch.
-fn plan(estimate: Rate, entries: impl IntoIterator<Item = (Want, track::DemandState)>) -> Plan {
+fn plan(estimate: Rate, entries: impl IntoIterator<Item = (Want, track::AudienceState)>) -> Plan {
 	let entries = entries
 		.into_iter()
 		.map(|(want, state)| Planned { want, state, grant: 0 })
@@ -211,8 +211,8 @@ fn one_division_matches_each_share_dividing_alone() {
 			estimate,
 			entries.iter().map(|(want, active)| {
 				let state = match active {
-					true => track::DemandState::Active,
-					false => track::DemandState::Idle,
+					true => track::AudienceState::Active,
+					false => track::AudienceState::Idle,
 				};
 				(*want, state)
 			}),
@@ -1303,6 +1303,46 @@ fn updating_a_set_reservation_reaches_later_members() {
 	assert_eq!(grant.peek(), None);
 }
 
+/// A track read some other way than through a member, as by a local export, is not held to
+/// what a member that doesn't read it would get, nor to what one that left was granted.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_reader_outside_the_set_sets_no_ceiling() {
+	let set = Lowest::new();
+	let slow = Connection::new(500_000);
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+	let fixed = Allocator::lowest([slow.allocator.clone()]).reserve(&producer.demand(), bps(4_000_000));
+	let mut grant = reservation.consume();
+
+	let member = set.add(slow.allocator.clone());
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(500_000)), "nobody reads it");
+	let outside = producer.subscribe(None);
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(4_000_000)));
+	assert_eq!(fixed.rate(), Some(bps(4_000_000)));
+	assert!(!grant.probed(), "no member probes for a reader it doesn't carry");
+
+	// The member's own readers still decide, estimate or not, until it leaves.
+	let inside = watched_by(&producer, slow.audience);
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(250_000)), "shared with the other claim");
+	slow.estimate.set(None).unwrap();
+	assert_eq!(grant.changed().await.unwrap(), None);
+	slow.estimate.set(Some(bps(500_000))).unwrap();
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(250_000)));
+	drop((inside, member));
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(4_000_000)), "nothing left to hold it");
+
+	// With no member at all, it still follows the ceiling and the reader.
+	reservation.update(bps(3_000_000));
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(3_000_000)));
+	drop(outside);
+	assert_eq!(grant.changed().await.unwrap(), None);
+	let _outside = producer.subscribe(None);
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(3_000_000)));
+	drop(reservation);
+	assert_eq!(grant.changed().await.unwrap(), None, "released");
+}
+
 /// A connection reached several ways is claimed once, until the last way is gone.
 #[test]
 fn a_connection_joining_twice_counts_once() {
@@ -1332,7 +1372,11 @@ fn a_connection_joining_twice_counts_once() {
 		drop(member);
 	}
 	assert_eq!(registered(&connection.allocator), 1);
-	assert_eq!(reservation.rate(), None);
+	assert_eq!(
+		reservation.rate(),
+		Some(bps(4_000_000)),
+		"still read, but not through the set"
+	);
 	assert_eq!(fixed.rate(), Some(bps(2_000_000)), "the fixed connection stays");
 }
 
@@ -1550,6 +1594,8 @@ mod oracle {
 		pub(super) max: u64,
 		/// How many subscriptions each connection holds.
 		pub(super) readers: Vec<usize>,
+		/// How many readers use no connection here.
+		pub(super) outside: usize,
 		/// Whether the track closed.
 		pub(super) closed: bool,
 	}
@@ -1642,9 +1688,14 @@ mod oracle {
 			let (caps, networks): (Vec<_>, Vec<_>) = live.into_iter().partition(|(_, cap)| *cap);
 			let reads = |connection: usize| reservation.readers[connection] > 0;
 			let anyone = networks.iter().any(|(connection, _)| reads(*connection));
+			// Read, but by nothing followed: there is no slice to follow.
+			let joinable = sets.iter().any(|set| !self.sets[*set].closed);
+			let elsewhere = !anyone
+				&& (reservation.outside > 0 || reservation.readers.iter().any(|readers| *readers > 0))
+				&& (joinable || !networks.is_empty());
 			// Every one reading it, or every one at all while none does, that has an estimate.
 			let followed: Vec<(u64, bool)> = (networks.iter())
-				.filter(|(connection, _)| reads(*connection) || !anyone)
+				.filter(|(connection, _)| reads(*connection) || !(anyone || elsewhere))
 				.filter_map(|(connection, _)| {
 					let state = &self.connections[*connection];
 					let probed = state.probing && state.target != Some(0);
@@ -1655,7 +1706,11 @@ mod oracle {
 				.iter()
 				.map(|(connection, _)| self.slice(*connection, index).unwrap_or(reservation.max));
 			Expected {
-				rate: followed.iter().map(|(rate, _)| *rate).chain(capped).min().map(bps),
+				rate: (followed.iter().map(|(rate, _)| *rate))
+					.chain(elsewhere.then_some(reservation.max))
+					.chain(capped)
+					.min()
+					.map(bps),
 				probed: !followed.is_empty() && followed.iter().all(|(_, probed)| *probed),
 				gone,
 			}
@@ -1682,6 +1737,7 @@ fn a_set_matches_the_stateless_oracle() {
 		_broadcast: broadcast::Producer,
 		track: track::Producer,
 		readers: Vec<Vec<track::Subscriber>>,
+		outside: Vec<track::Subscriber>,
 		/// What `grant` last reported, or `None` once it ended.
 		seen: Option<(Option<Rate>, bool)>,
 		parked: Option<(std::sync::Arc<Woken>, kio::Waiter)>,
@@ -1780,6 +1836,7 @@ fn a_set_matches_the_stateless_oracle() {
 						_broadcast: broadcast,
 						track,
 						readers: (0..CONNECTIONS).map(|_| Vec::new()).collect(),
+						outside: Vec::new(),
 						seen: Some((None, false)),
 						parked: None,
 					}));
@@ -1788,6 +1845,7 @@ fn a_set_matches_the_stateless_oracle() {
 						priority,
 						max,
 						readers: vec![0; CONNECTIONS],
+						outside: 0,
 						closed: false,
 					}));
 				}
@@ -1802,11 +1860,14 @@ fn a_set_matches_the_stateless_oracle() {
 						&& let (Some(held), Some(model)) = (&mut held[slot], &mut model.reservations[slot])
 						&& !model.closed
 					{
-						match next(2) {
-							0 => drop(held.readers[connection].pop()),
+						match next(6) {
+							0 => drop(held.outside.pop()),
+							1 => held.outside.push(watched_by(&held.track, track::Audience::new())),
+							2 | 3 => drop(held.readers[connection].pop()),
 							_ => held.readers[connection].push(watched_by(&held.track, live[connection].audience)),
 						}
 						model.readers[connection] = held.readers[connection].len();
+						model.outside = held.outside.len();
 					}
 				}
 				17 => {

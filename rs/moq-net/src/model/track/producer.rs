@@ -3101,20 +3101,23 @@ impl Demand {
 		}
 	}
 
-	/// [`Self::poll_state`] counting only the subscriptions `audience`'s connection holds, or
-	/// every consumer without one.
-	pub(in super::super) fn poll_state_in(&self, audience: Option<Audience>, waiter: &kio::Waiter) -> DemandState {
-		let state = self.poll_state(waiter);
-		match (state, audience) {
+	/// [`Self::poll_state`] telling the subscriptions `audience`'s connection holds from the
+	/// other consumers. Without an audience, every consumer counts as its own.
+	pub(in super::super) fn poll_state_in(&self, audience: Option<Audience>, waiter: &kio::Waiter) -> AudienceState {
+		match self.poll_state(waiter) {
+			DemandState::Closed => AudienceState::Closed,
 			// A connection's subscription is a consumer, so an idle track has none of them.
-			(DemandState::Active, Some(audience)) => {
+			DemandState::Idle => AudienceState::Idle,
+			DemandState::Active => {
+				let Some(audience) = audience else {
+					return AudienceState::Active;
+				};
 				let subscriptions = dispatch!(&self.state, |channel| channel.read().subscriptions.clone());
 				match subscriptions.lock().poll_seated(audience, waiter) {
-					true => DemandState::Active,
-					false => DemandState::Idle,
+					true => AudienceState::Active,
+					false => AudienceState::Elsewhere,
 				}
 			}
-			_ => state,
 		}
 	}
 
@@ -3153,6 +3156,19 @@ pub(in super::super) enum DemandState {
 	/// At least one subscriber.
 	Active,
 	/// No subscribers, but the track is still open.
+	Idle,
+	/// The track is gone; it will never be demanded again.
+	Closed,
+}
+
+/// What [`Demand::poll_state_in`] found.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(in super::super) enum AudienceState {
+	/// The audience's connection subscribes.
+	Active,
+	/// Only others consume it: another connection, or something local.
+	Elsewhere,
+	/// Nobody consumes it, but the track is still open.
 	Idle,
 	/// The track is gone; it will never be demanded again.
 	Closed,

@@ -525,8 +525,10 @@ impl Allocator {
 	/// outruns any connection carrying it. A connection nobody reads the track through
 	/// claims nothing from its siblings and sets no ceiling, so losing the connection its
 	/// readers watched through hands the sender the next one's slice rather than holding
-	/// the last slice it was granted. While no connection reads the track, the reservation
-	/// reports the lowest slice it would get back, as an idle one on a single connection does.
+	/// the last slice it was granted. While nobody reads the track, the reservation reports
+	/// the lowest slice it would get back, as an idle one on a single connection does. While
+	/// it is read only some other way, such as locally, none of these connections carries it,
+	/// so the reservation reports its ceiling.
 	///
 	/// A connection's readers are the subscriptions its own sessions serve, so take each
 	/// allocator from its session or connection. A connection whose estimate is gone for
@@ -732,8 +734,8 @@ impl Reservation {
 	pub fn rate(&self) -> Option<Rate> {
 		match &self.0 {
 			Claims::One(claim) => claim.share.grant(),
-			Claims::Lowest(claims) => Fold::rate_of(claims.iter().map(|claim| &claim.share)),
-			Claims::Dynamic(dynamic) => Fold::rate_of(&*dynamic.view().shares),
+			Claims::Lowest(claims) => Fold::of(claims.iter().map(|claim| &claim.share), |_| false).rate(),
+			Claims::Dynamic(dynamic) => dynamic.rate(),
 		}
 	}
 
@@ -830,7 +832,8 @@ impl Drop for Claim {
 }
 
 /// What a combined reservation follows, folded over its connections' slices: the lowest
-/// among those reading the track while any does, else among every one with an estimate.
+/// among those reading the track while any does, else the ceiling while anyone else does,
+/// else the lowest among every one with an estimate.
 #[derive(Default)]
 struct Fold {
 	/// An independent cap does not count as another network reader.
@@ -842,25 +845,22 @@ struct Fold {
 	/// Whether any connection reads the track, estimate or not: one without an estimate
 	/// says to hold the rate, never to follow an idle connection's would-be slice.
 	reader: bool,
+	/// The reservation's ceiling, while the track is read some other way than through the
+	/// connection that reported it.
+	elsewhere: Option<Rate>,
+	/// Whether any connection counts, other than as a cap.
+	network: bool,
 }
 
 impl Fold {
-	/// The slice followed across `shares` right now, dropping out the ones gone for good.
-	fn rate_of<'a>(shares: impl IntoIterator<Item = &'a Share>) -> Option<Rate> {
+	/// Fold `shares` as they are right now, dropping out the ones gone for good, with whether
+	/// each is `probed`.
+	fn of<'a>(shares: impl IntoIterator<Item = &'a Share>, probed: impl Fn(&Share) -> bool) -> Self {
 		let mut fold = Self::default();
 		for share in shares {
-			fold.add(share.live(), false);
+			fold.add(share.live(), probed(share));
 		}
-		fold.rate()
-	}
-
-	/// Whether every one of `shares` counted toward [`Self::rate_of`] is probed.
-	fn probed_of(shares: &[Share]) -> bool {
-		let mut fold = Self::default();
-		for share in shares {
-			fold.add(share.live(), share.probed());
-		}
-		fold.probed()
+		fold
 	}
 
 	/// Count one connection's reading, `None` once it dropped out, and whether it is probed.
@@ -872,7 +872,12 @@ impl Fold {
 			self.cap = self.cap.into_iter().chain(reading.rate).min();
 			return;
 		}
-		self.reader |= reading.read;
+		self.network = true;
+		let reads = reading.state == track::AudienceState::Active;
+		self.reader |= reads;
+		if reading.state == track::AudienceState::Elsewhere {
+			self.elsewhere = Some(reading.max);
+		}
 		let Some(rate) = reading.rate else {
 			return;
 		};
@@ -881,16 +886,19 @@ impl Fold {
 			None => (rate, probed),
 		};
 		self.any = Some(fold(self.any));
-		if reading.read {
+		if reads {
 			self.read = Some(fold(self.read));
 		}
 	}
 
-	/// The readers' lowest while any connection reads the track, else every connection's.
+	/// The readers' lowest while any connection reads the track, else every connection's. A
+	/// track read only elsewhere is not idle, and no connection here limits it: an idle one's
+	/// would-be slice must not, nor may it stay at what a reader that left was granted.
 	fn followed(&self) -> Option<(Rate, bool)> {
-		match self.reader {
-			true => self.read,
-			false => self.any,
+		match (self.reader, self.elsewhere) {
+			(true, _) => self.read,
+			(false, Some(max)) => Some((max, false)),
+			(false, None) => self.any,
 		}
 	}
 
@@ -1252,7 +1260,8 @@ impl Share {
 		Some(Reading {
 			cap: self.cap,
 			rate: estimate.map(|_| slice.rate).or(self.cap.then_some(slice.max)),
-			read: slice.read,
+			max: slice.max,
+			state: slice.state,
 		})
 	}
 
@@ -1320,8 +1329,10 @@ struct Reading {
 	cap: bool,
 	/// Its slice, `None` while the connection has no estimate.
 	rate: Option<Rate>,
-	/// Whether the connection reads the claim's track.
-	read: bool,
+	/// The claim's ceiling.
+	max: Rate,
+	/// Who reads the claim's track.
+	state: track::AudienceState,
 }
 
 /// One claim's slice of its connection's estimate.
@@ -1329,9 +1340,9 @@ struct Reading {
 struct Slice {
 	rate: Rate,
 	max: Rate,
-	/// Whether the connection reads the claim's track, so it counts toward the others'
-	/// division rather than reporting what it would get back.
-	read: bool,
+	/// Who reads the claim's track: it counts toward the others' division while the
+	/// connection does, and reports what it would get back otherwise.
+	state: track::AudienceState,
 }
 
 /// One demanded track's claim, snapshotted out of the [`Registry`] so no lock is
@@ -1420,7 +1431,7 @@ impl Wake for Watch {
 #[derive(Copy, Clone)]
 struct Planned {
 	want: Want,
-	state: track::DemandState,
+	state: track::AudienceState,
 	/// Its slice, for an active entry; the others are worked out when read.
 	grant: u64,
 }
@@ -1487,7 +1498,7 @@ impl Plan {
 			.into_iter()
 			.map(|(want, demand)| Planned {
 				want,
-				state: demand.map_or(track::DemandState::Active, |demand| {
+				state: demand.map_or(track::AudienceState::Active, |demand| {
 					demand.poll_state_in(audience, &waiter)
 				}),
 				grant: 0,
@@ -1502,7 +1513,7 @@ impl Plan {
 		let mut order: Vec<_> = entries
 			.iter()
 			.enumerate()
-			.filter(|(_, entry)| entry.state == track::DemandState::Active)
+			.filter(|(_, entry)| entry.state == track::AudienceState::Active)
 			.map(|(index, entry)| Served {
 				entry: index,
 				want: entry.want,
@@ -1559,19 +1570,16 @@ impl Plan {
 	fn slice(&self, id: u64) -> Option<Slice> {
 		let at = self.entries.binary_search_by_key(&id, |entry| entry.want.id).ok()?;
 		let entry = &self.entries[at];
-		match entry.state {
-			track::DemandState::Active => Some(Slice {
-				rate: Rate::from_bps(entry.grant),
-				max: entry.want.max,
-				read: true,
-			}),
-			track::DemandState::Idle => Some(Slice {
-				rate: Rate::from_bps(self.rejoin(entry.want)),
-				max: entry.want.max,
-				read: false,
-			}),
-			track::DemandState::Closed => None,
-		}
+		let rate = match entry.state {
+			track::AudienceState::Active => entry.grant,
+			track::AudienceState::Elsewhere | track::AudienceState::Idle => self.rejoin(entry.want),
+			track::AudienceState::Closed => return None,
+		};
+		Some(Slice {
+			rate: Rate::from_bps(rate),
+			max: entry.want.max,
+			state: entry.state,
+		})
 	}
 
 	/// The rate of [`Self::slice`].
@@ -1602,10 +1610,9 @@ impl Plan {
 	}
 }
 
-/// The slice a combined reservation follows (see [`lowest`]) and whether every connection
-/// counted toward it probes, arming `waiter` on every connection. A connection whose estimate
-/// or registry is gone for good drops out; `None` once every one has.
-fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rate>, bool)> {
+/// Fold a combined reservation's connections (see [`lowest`]), arming `waiter` on each. One
+/// whose estimate or registry is gone for good drops out; `None` once every one has.
+fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<Fold> {
 	let mut live = false;
 	let mut fold = Fold::default();
 	for share in shares.iter_mut() {
@@ -1615,7 +1622,7 @@ fn poll_lowest(shares: &mut [Share], waiter: &kio::Waiter) -> Option<(Option<Rat
 			fold.add(share.reading(), share.probed());
 		}
 	}
-	live.then(|| (fold.rate(), fold.probed()))
+	live.then_some(fold)
 }
 
 /// Consumes bandwidth estimates, allowing reads and async change notifications.
@@ -1658,8 +1665,8 @@ impl Consumer {
 		match &self.inner {
 			Inner::Whole(state) => state.read().bitrate,
 			Inner::Share(share) => share.grant(),
-			Inner::Lowest(shares) => Fold::rate_of(shares),
-			Inner::Following(following) => Fold::rate_of(&*following.view().shares),
+			Inner::Lowest(shares) => Fold::of(shares, |_| false).rate(),
+			Inner::Following(following) => following.rate(),
 			Inner::Unavailable => None,
 		}
 	}
@@ -1678,8 +1685,8 @@ impl Consumer {
 	pub fn probed(&self) -> bool {
 		match &self.inner {
 			Inner::Share(share) => share.probed(),
-			Inner::Lowest(shares) => Fold::probed_of(shares),
-			Inner::Following(following) => Fold::probed_of(&following.view().shares),
+			Inner::Lowest(shares) => Fold::of(shares, Share::probed).probed(),
+			Inner::Following(following) => following.probed(),
 			Inner::Whole(_) | Inner::Unavailable => false,
 		}
 	}
@@ -1727,11 +1734,11 @@ impl Consumer {
 				Err(err) => return Poll::Ready(Err(err)),
 			},
 			Inner::Lowest(shares) => match poll_lowest(shares, waiter) {
-				Some(lowest) => lowest,
+				Some(fold) => (fold.rate(), fold.probed()),
 				None => return Poll::Ready(Err(Error::Dropped)),
 			},
 			Inner::Following(following) => match following.poll(waiter) {
-				Some(lowest) => lowest,
+				Some(fold) => (fold.rate(), fold.probed()),
 				None => return Poll::Ready(Err(Error::Dropped)),
 			},
 		};
