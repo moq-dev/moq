@@ -5902,7 +5902,7 @@ impl FinishedServe {
 		// Its readers placed or gone, a probe stays only while its group is still arriving to
 		// someone reading the copy, which ending it would cut.
 		self.probes.retain(|time, probe| {
-			let keep = asked(time) || (read && probe.reading());
+			let keep = asked(time) || (read && probe.reading(waiter));
 			if !keep {
 				probe.end(crate::StreamError::Cancel);
 			}

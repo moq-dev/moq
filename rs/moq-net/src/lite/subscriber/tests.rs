@@ -4629,6 +4629,48 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 	);
 }
 
+/// A recovery kept only for a stream still being read is let go as that stream ends: whoever
+/// keeps it is woken then, not by whatever happens to poll it next.
+#[kio::test]
+async fn a_recovery_wakes_its_keeper_once_its_last_stream_is_read() {
+	#[derive(Default)]
+	struct Wakes(std::sync::atomic::AtomicUsize);
+	impl std::task::Wake for Wakes {
+		fn wake(self: Arc<Self>) {
+			self.0.fetch_add(1, atomic::Ordering::Relaxed);
+		}
+	}
+	let version = Version::Lite07;
+	let responses = encode_responses(
+		version,
+		[lite::SubscribeResponse::Start(lite::SubscribeStart {
+			id: 0,
+			start: Some(2),
+			largest: lite::Edge::Unknown,
+		})],
+	);
+	let serve = serve_over(crate::lite::test_transport::ScriptedSession::new(responses), version);
+	let copy = track::Producer::new(Default::default(), "video", track::Info::default());
+	let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0, Duration::MAX);
+	assert!(
+		recovery.poll(&kio::Waiter::noop()).is_pending(),
+		"the publisher owes it"
+	);
+	let tail = {
+		let subscribes = serve.subscriber.subscribes.lock();
+		let (_, entry) = subscribes.iter().next().expect("the recovery subscribed");
+		entry.tail.clone()
+	};
+	let stream = crate::tail::Reading::open(&tail, Some(2), serve.subscriber.runtime.now());
+	let wakes = Arc::new(Wakes::default());
+	let keeper = kio::Waiter::new(std::task::Waker::from(wakes.clone()));
+	assert!(recovery.reading(&keeper));
+	assert_eq!(wakes.0.load(atomic::Ordering::Relaxed), 0);
+	drop(stream);
+	assert_eq!(wakes.0.load(atomic::Ordering::Relaxed), 1, "nothing is left to read");
+	assert!(!recovery.reading(&kio::Waiter::noop()));
+}
+
 /// A lite-07 recovery whose group stream was evicted before its GROUP_END refuses, once the
 /// rest lands, only the start the span's lost proof named, with a retryable UNROUTABLE, rather
 /// than waiting for good for a SKIP the publisher may never send again.
