@@ -24,6 +24,10 @@ impl<'a> Said<'a> {
 	fn all(report: &Report, read: &'a Asked) -> [Self; 3] {
 		// Whether it was skipped, dropped or never heard of, no group is no group.
 		const ABSENT: &Option<Result<(), String>> = &None;
+		// Not settled yet: a warm relay may call a track that ended with no group not found, where a
+		// cold one ends it: see <https://github.com/moq-dev/moq/issues/13236>.
+		const OVER: &Option<Result<(), String>> = &Some(Ok(()));
+		let empty = report.truth.finished.is_some() && report.truth.groups.is_empty();
 		let absent = matches!(read.read, Request::Fetch(start, _) if !report.truth.groups.contains_key(&start));
 		read.answers.each_ref().map(|answer| Self {
 			groups: (answer.groups.iter())
@@ -31,6 +35,7 @@ impl<'a> Said<'a> {
 				.collect(),
 			end: match &answer.end {
 				Some(Err(_)) if absent => ABSENT,
+				Some(Err(_)) if empty => OVER,
 				end => end,
 			},
 		})
@@ -141,6 +146,13 @@ pub fn same(case: &Case, report: &Report) {
 			&& let Some(&start) = cold.groups.keys().next()
 		{
 			warm.groups.retain(|key, _| *key >= start);
+			// Its own max age may run out meanwhile on a group the earlier one still waited for.
+			let narrowest = read.narrowest().unwrap_or(Duration::MAX);
+			for said in [&mut direct, &mut cold] {
+				said.groups.retain(|start, _| {
+					warm.groups.contains_key(start) || !report.outlived(*start, report.ended, narrowest)
+				});
+			}
 		}
 		// Not settled yet: a copy whose track ended on a route asked only for history places a live
 		// join by the groups it holds, not the final one: see
@@ -515,14 +527,16 @@ impl Report {
 		})
 	}
 
-	/// Whether an earlier read of the same join was still waiting on its first group when read
-	/// `index` began.
+	/// Whether an earlier read of the same join, under whatever max age, was still waiting on its
+	/// first group when read `index` began.
 	fn shared(&self, index: usize) -> bool {
 		let read = &self.reads[index];
 		let join = |read: &Asked| match &read.read {
 			Request::Subscribe(subscription) => (subscription.ranges.iter())
-				.map(|range| (range.start, range.end))
-				.find(|(start, _)| matches!(start, Start::Live { .. })),
+				.find_map(|range| match range.start {
+					Start::Live { min, .. } => Some((min, range.end)),
+					_ => None,
+				}),
 			Request::Fetch(..) => None,
 		};
 		join(read).is_some_and(|asked| {
