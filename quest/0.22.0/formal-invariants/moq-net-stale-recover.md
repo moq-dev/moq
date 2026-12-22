@@ -33,5 +33,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove moq-net resume reader invariants with klaw and retire ResumeReader.tla](/quest/0.22.0/formal-invariants/moq-net-resume-reader.md) - sibling quest retiring `ResumeReader.tla` and the rest of `verify-resume`
+- [Prove moq-net's one-track feed with klaw and retire ResumeReader.tla](/quest/0.22.0/formal-invariants/moq-net-one-track-feed.md) - sibling quest retiring `ResumeReader.tla` and the rest of `verify-resume`
 - [Prove moq-net multi-hop failover and source-closure ordering with klaw and retire FailoverChain.tla](/quest/0.22.0/formal-invariants/moq-net-failover-chain.md) - sibling quest retiring `FailoverChain.tla`

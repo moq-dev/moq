@@ -8,6 +8,8 @@ Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalizati
 
 ## Plan
 
+Decided 2026-12-22 (spike [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull/13050), `quest advise` while the maintainer was away): ✅ prove this over the [one-track feed](/quest/0.22.0/one-track-failover/README.md), once per-reader failover is gone. The scenarios and invariants below stand; `resume` in them means the front's feeder.
+
 Decided 2026-12-22 (maintainer, [moq-dev/moq#12660](https://github.com/moq-dev/moq/pull/12660#issuecomment-7933918780)): ✅ split the former `moq-net-resume-failover` quest into three smaller quests, one per TLA+ spec, retiring each spec only after its `klaw` replacement on the real Rust state covers the same cases (rejected: keeping all three specs in one `[L]` quest).
 
 Carried forward from the prior epic decisions (2026-11-28, 2026-12-01, 2026-12-12):
@@ -32,10 +34,10 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Spike: one logical track per front](/quest/0.22.0/failover-one-track-spike.md) - decides whether this engine stays or is replaced before anyone proves it
+- [Delete per-reader failover](/quest/0.22.0/one-track-failover/delete-reader-failover.md) - leaves only the engine worth proving
 
 ## Related
 
 - [A route's forwarding and advertising decide reachability in one place](/quest/m4/route-forward-states.md) - extends this failover machine with disappearing claims and returning routes
 - [Prove moq-net stale-copy recovery and provenance with klaw and retire StaleRecover.tla](/quest/0.22.0/formal-invariants/moq-net-stale-recover.md) - sibling quest retiring `StaleRecover.tla`
-- [Prove moq-net resume reader invariants with klaw and retire ResumeReader.tla](/quest/0.22.0/formal-invariants/moq-net-resume-reader.md) - sibling quest retiring `ResumeReader.tla`
+- [Prove moq-net's one-track feed with klaw and retire ResumeReader.tla](/quest/0.22.0/formal-invariants/moq-net-one-track-feed.md) - sibling quest retiring `ResumeReader.tla`
