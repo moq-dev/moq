@@ -659,7 +659,7 @@ four crates; Drop).
   (`c0dd38ba69`). That change hands crate2nix builds their target features, so `rind` now builds its native backend.
   `libmoq.a`'s `rind` symbols went from 0.64 MB to 3.86 MB, almost all of it `rind::low::x86_64` replacing
   `rind::low::generic`. The faster crypto is intended. The next run compares against this point. The 30-day
-  comparison belongs to the [first shipping size comparison](https://github.com/moq-dev/moq/issues/12035).
+  comparison belongs to the [first shipping size comparison](https://github.com/moq-dev/moq/pull/12859).
 
 Triaged 2026-12-04 (agent, scheduled /quest-plan run), from Nightly
 [47365344448](https://github.com/moq-dev/moq/actions/runs/47365344448) (`01c79c6a8a`, read while its release

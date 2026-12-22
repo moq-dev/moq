@@ -159,6 +159,12 @@ oss-scanner *args:
 version *args:
     python3 sh/version.py "$@"
 
+# Print the crate bumps release-plz proposes for a commit, run in a throwaway clone:
+# `just release-audit [REV] [-- RELEASE_PLZ_OPTIONS]`.
+[positional-arguments]
+release-audit *args:
+    python3 sh/release-audit.py "$@"
+
 # Delete this checkout's build artifacts and caches; `all` includes agent worktrees.
 clean SCOPE="here":
     sh/clean.sh {{ SCOPE }}

@@ -6,10 +6,10 @@ import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys } fro
 import type { VTTCue, VTTRegion } from "media-captions";
 import { mediaOrder, nextMedia, resolving, subscribeDvr, subscribeMedia } from "../media.ts";
 import type { Sync, Track } from "../sync.ts";
-import * as Cea608 from "./cea608/index.ts";
-import * as Grid from "./grid.ts";
-import { renderable, type Source } from "./source.ts";
-import { DEFAULT_DELAY_MS, TranscriptOverlay } from "./transcript.ts";
+import type * as Cea608 from "./cea608/index.ts";
+import { rendition } from "./cea608/model.ts";
+import { DEFAULT_DELAY_MS, renderable, type Source } from "./source.ts";
+import type { TranscriptOverlay } from "./transcript.ts";
 
 // Drop cues whose end is more than this far behind the playhead, to bound memory on a long stream.
 const PRUNE_BEHIND = Duration.millis(30_000);
@@ -268,7 +268,7 @@ export class Renderer {
 			if (!config || !renderable(config)) return undefined;
 			const { broadcast, track, format, container } = config;
 			// A `cea608` track decodes the channel it names, which a catalog update may change.
-			const channel = format === "cea608" ? Cea608.rendition(config) : undefined;
+			const channel = format === "cea608" ? rendition(config) : undefined;
 			return { broadcast, track, format, container, channel };
 		});
 		this.#signals.run(this.#run.bind(this));
@@ -327,11 +327,14 @@ export class Renderer {
 
 		if (config.format === "cea608") {
 			effect.spawn(async () => {
+				// Each format's decoder and renderer load only once a track selects it.
+				const { Feed, Grid } = await import("./cea608/index.ts");
+				if (effect.abort.aborted) return;
 				const { sub, refill } = await subscribe();
 				if (!sub || effect.abort.aborted) return;
 				const consumer = new Container.Consumer(sub, { format, delay, refill });
 				effect.cleanup(() => consumer.close());
-				this.#runCea608(effect, container, config.channel, consumer);
+				this.#runCea608(effect, container, new Feed(config.channel), Grid, consumer);
 			});
 			return;
 		}
@@ -355,6 +358,8 @@ export class Renderer {
 			if (config.format === "transcript") {
 				overlay.style.cssText +=
 					";display:flex;flex-direction:column;justify-content:flex-end;padding-bottom:5%";
+				const { TranscriptOverlay } = await import("./transcript.ts");
+				if (abort.aborted) return;
 				transcript = new TranscriptOverlay(overlay, MAX_RETAINED);
 			} else {
 				const { CaptionsRenderer, OVERLAY_CSS } = await import("./captions.ts");
@@ -463,14 +468,13 @@ export class Renderer {
 	#runCea608(
 		effect: Effect,
 		container: HTMLElement,
-		channel: Cea608.Channel | undefined,
+		feed: Cea608.Feed,
+		Grid: typeof Cea608.Grid,
 		consumer: Container.Consumer,
 	): void {
 		const grid = Grid.create();
 		container.appendChild(grid);
 		effect.cleanup(() => grid.remove());
-
-		const feed = new Cea608.Feed(channel);
 
 		let shown: Cea608.Caption | undefined;
 		const tick = () => {

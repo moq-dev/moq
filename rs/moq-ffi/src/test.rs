@@ -9815,6 +9815,26 @@ fn shutdown_child(test: &str) -> bool {
 	false
 }
 
+/// The test host must drain the runtime even when the test never calls shutdown.
+#[cfg(unix)]
+#[test]
+fn test_exit_drains_the_runtime() {
+	if !shutdown_child("test_exit_drains_the_runtime") {
+		return;
+	}
+
+	static TASK: std::sync::OnceLock<tokio::task::JoinHandle<()>> = std::sync::OnceLock::new();
+	extern "C" fn check() {
+		assert!(TASK.get().unwrap().is_finished(), "runtime still alive at exit");
+	}
+
+	// Exit handlers run in reverse order, so register the check before starting the runtime.
+	// SAFETY: the callback and the task handle live for the rest of the process.
+	assert_eq!(unsafe { libc::atexit(check) }, 0);
+	crate::ffi::start_host_clock();
+	TASK.set(crate::ffi::runtime().spawn(std::future::pending())).unwrap();
+}
+
 #[tokio::test]
 async fn shutdown_cancels_and_drops_cleanly() {
 	crate::ffi::start_host_clock();
