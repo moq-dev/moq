@@ -3588,18 +3588,18 @@ dependencies = [
 
 [[package]]
 name = "kodecs-h264"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fc19611b132c0c25814b9cdaf9a97360323609132a05c2f8e0eadca5b1ef22c"
+checksum = "de4f39d576a997821a11f045b836c40a6d8bbbec7a8159382a20218570eb9fbc"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "kodecs-h265"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72100f1356657dddce5b8e99850ccfc7811e73647f2c25593776e830bf2e5919"
+checksum = "4488e91672d9cd2e38f7d743fe4904e36ff7adbdc0f351a06afd0ebddc329f96"
 dependencies = [
  "kodecs-h264",
  "thiserror 2.0.21",
@@ -3627,9 +3627,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-rtmp"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a534a9814ccb7f92df585a766c719c704f7114b7fe2ab04b535d8cf75601f157"
+checksum = "62e5b3956f13d859795bf87052af9bb04065c2c7fc1add729a8939a4c282f186"
 dependencies = [
  "byteorder",
  "bytes",
@@ -3676,9 +3676,9 @@ dependencies = [
 
 [[package]]
 name = "kodecs-vaapi"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac9659105a5a7c55f0a05d442a88dc48e9b04ddfcdd35c0d31c7e0c07b43eabe"
+checksum = "1e48fcfa0e667f7ef72d25c1b7e3083169e10b8698a8225ad1875c9651f13003"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -3797,9 +3797,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libcrux-hacl-rs"
@@ -9478,9 +9478,9 @@ dependencies = [
 
 [[package]]
 name = "usage-rs"
-version = "7.6.1"
+version = "7.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "401034445ce3a18a2e5b9035e26ec2a93e8bfddc019958e6fea3d38046153eec"
+checksum = "d10b12451a970e55fc7033f15e4dd7d097f575eae64450aab3f5d335cfe76294"
 dependencies = [
  "usage-argv",
  "usage-config",
