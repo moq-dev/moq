@@ -1819,6 +1819,8 @@ impl Cursor {
 	/// every other key of them is: `None` while one this cursor reads is not. A key its
 	/// publisher has yet to produce, skip, or drop is not accounted for, on a copy or on the
 	/// track's own publisher alike, since that publisher may still create it.
+	/// On a wire copy those below a time start placed before every group are: its publisher
+	/// answered that none is left there (see [`TrackState::containing_received`]).
 	pub(super) fn unproven(&self, gaps: &[ops::Range<u64>]) -> Option<RangeSet<u64>> {
 		let window = &self.filter.window;
 		let end = window.end().filter(|_| !window.is_pending() && !self.awaits_fill())?;
@@ -1869,11 +1871,14 @@ impl Cursor {
 			}
 			true
 		};
+		let read = match state.data.upstream.anchors {
+			Anchors::Wire => window.missable_groups(),
+			_ => window.groups(),
+		}?;
 		gaps.iter()
 			.flat_map(|gap| {
 				let gap_end = gap.end.min(end);
-				window
-					.runs(gap.start)
+				read.runs(gap.start)
 					.take_while(move |run| *run.start() < gap_end)
 					.map(move |run| (*run.start()).max(gap.start)..run.end().saturating_add(1).min(gap_end))
 			})
