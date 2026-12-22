@@ -54,6 +54,10 @@ since that puts more work on the critical path).
 
 - Maintainer (action): ask for the next on-demand patch cut once the fixes waiting on publication are worth shipping; the cut never starts on its own, and the run that executes it restores this item when it re-creates the quest
 
+## Required
+
+- [Revert unreleased echo bitrate adaptation and deprecate 0.22 .echo APIs](/quest/0.22.0/revert-echo-adaptation-and-deprecate.md) - unreleased PR `#12741` additions must be reverted from `main` before the next additive patch cut publishes them
+
 ## Closes
 
 - [#11073](https://github.com/moq-dev/moq/issues/11073)
