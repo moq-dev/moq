@@ -1435,7 +1435,7 @@ impl Reader {
 		// What a drained or backfill copy holds is past the reader's budget a full budget after
 		// that started. A copy is let go as a whole, so it waits out the widest budget any group
 		// gets. Each group a switch's copy offers is judged on its own; see [`Self::superseded`].
-		if spent || copy.lapsed(widest, waiter) {
+		if spent || (!copy.places(&self.window) && copy.lapsed(widest, waiter)) {
 			return None;
 		}
 		Some(ran_out)

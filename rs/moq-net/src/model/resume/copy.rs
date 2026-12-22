@@ -472,6 +472,19 @@ impl Copy {
 				})
 	}
 
+	/// Whether this backfill still owes the placement of a time start it was asked from, which
+	/// no reader's budget gives up: only the groups it may then deliver are late.
+	pub(super) fn places(&self, window: &Window) -> bool {
+		self.backfill
+			&& self.done.is_none()
+			&& !window.is_settled()
+			&& self.floor.zip(self.end()).is_some_and(|(floor, end)| {
+				(window.unsettled().into_iter())
+					.filter_map(|key| window.range(key)?.time())
+					.any(|time| (floor..end).contains(&time))
+			})
+	}
+
 	/// How a reader still needs this copy, once replaced.
 	pub(super) fn retains(&mut self, reader: &Retain<'_>) -> Retains {
 		// Only groups keep a copy: a reader that never read one keeps none, whatever its budget.
@@ -485,6 +498,9 @@ impl Copy {
 			true => Duration::MAX,
 			false => ledger::grace(budget),
 		};
+		if self.places(reader.window) && self.track.poll_complete(reader.waiter).is_pending() {
+			return Retains::Wait;
+		}
 		if self.done.is_none()
 			&& let Some(end) = self.end()
 			&& !self.lapsed(budget, reader.waiter)
@@ -509,11 +525,6 @@ impl Copy {
 							self.may_land(open, floor.is_some(), grace, Some(reader.delivered), reader.waiter)
 						})
 					}) {
-					return Retains::Wait;
-				}
-				if self.places_folded(reader.window, reader.delivered, end)
-					&& self.track.poll_complete(reader.waiter).is_pending()
-				{
 					return Retains::Wait;
 				}
 				// A time start no copy placed at a group yet waits on the group holding its time,

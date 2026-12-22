@@ -106,6 +106,7 @@ fn a_fixed_bug_stays_fixed() {
 	let cases: &[(&str, &str)] = &cases![
 		"aborted_copy_unfed",
 		"answered_edge_given_up",
+		"backfill_places_time",
 		"backfill_verdicts_after_handover",
 		"bounded_beside_waiting_feed",
 		"copy_ends_bounded_read",
