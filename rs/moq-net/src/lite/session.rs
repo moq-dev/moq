@@ -5,6 +5,7 @@ use crate::{
 	Error, Hop, SessionError, bandwidth,
 	coding::{Reader, Recv, ResetKind, Stream, Writer},
 	lite::SessionInfo,
+	util::Idle,
 };
 
 use std::task::{Poll, ready};
@@ -458,6 +459,8 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 		ended: None,
 		publisher,
 		subscriber: SubscriberDriver::new(subscriber, early, trailing, client, route_publish),
+		control: None,
+		receiving: None,
 	};
 
 	Ok(SessionStart {
@@ -492,6 +495,11 @@ pub(crate) struct Driver {
 	ended: Option<Result<(), Error>>,
 	publisher: Publisher,
 	subscriber: SubscriberDriver,
+	/// Skips auth, SETUP, GOAWAY and the legacy session stream while nothing they wait on
+	/// changed: most polls only move the publisher's streams.
+	pub(crate) control: Option<Box<Idle>>,
+	/// Skips the subscriber likewise.
+	pub(crate) receiving: Option<Box<Idle>>,
 }
 
 impl Driver {
@@ -567,54 +575,35 @@ impl Driver {
 	}
 
 	fn poll_protocol(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		// Presenting tokens ends the session only when the peer breaks the protocol.
-		if let Poll::Ready(err) = self.auth.poll(self.publisher.session(), waiter) {
-			return Poll::Ready(Err(err));
-		}
+		// Everything the gated halves wait on wakes them, so neither gate is ever disarmed. Work
+		// one half's own arms hand each other settles within its read or wakes it again.
+		let control = Idle::poll(&mut self.control, waiter, |waiter| {
+			let session = self.publisher.session();
+			// Presenting tokens ends the session only when the peer breaks the protocol.
+			if let Poll::Ready(err) = self.auth.poll(session, waiter) {
+				return Poll::Ready(err);
+			}
 
-		// The send-side machines never end the session; completion just retires them.
-		if let Some(setup) = &mut self.setup
-			&& setup.poll(waiter).is_ready()
-		{
-			self.setup = None;
-		}
-		self.poll_goaway(waiter);
+			// The send-side machines never end the session; completion just retires them.
+			if let Some(setup) = &mut self.setup
+				&& setup.poll(waiter).is_ready()
+			{
+				self.setup = None;
+			}
+			self.goaway.poll(session, &self.auth, waiter);
 
-		if let Some(stream) = &mut self.session_stream
-			&& let Poll::Ready(err) = poll_session_stream(stream, waiter)
-		{
+			match &mut self.session_stream {
+				Some(stream) => poll_session_stream(stream, waiter),
+				None => Poll::Pending,
+			}
+		});
+		if let Poll::Ready(err) = control {
 			return Poll::Ready(Err(err));
 		}
 		if let Poll::Ready(res) = self.publisher.poll(waiter) {
 			return Poll::Ready(res);
 		}
-		if let Poll::Ready(res) = self.subscriber.poll(waiter) {
-			return Poll::Ready(res);
-		}
-		Poll::Pending
-	}
-
-	/// Send our GOAWAY once the drain trigger fires.
-	fn poll_goaway(&mut self, waiter: &kio::Waiter) {
-		if let Drain::Idle(goaway) = &self.goaway {
-			let Poll::Ready(payload) = goaway.poll_triggered(waiter) else {
-				return;
-			};
-			self.goaway = match payload {
-				Some(payload) if self.auth.version.has_goaway() => Drain::Sending(Box::new(SendGoaway::new(
-					self.publisher.session().clone(),
-					payload,
-					self.auth.version,
-					self.auth.stats.clone(),
-				))),
-				_ => Drain::Done,
-			};
-		}
-		if let Drain::Sending(goaway) = &mut self.goaway
-			&& goaway.poll(waiter).is_ready()
-		{
-			self.goaway = Drain::Done;
-		}
+		Idle::poll(&mut self.receiving, waiter, |waiter| self.subscriber.poll(waiter))
 	}
 }
 
@@ -933,6 +922,31 @@ enum Drain {
 	/// Boxed, so a session that is not draining keeps no room for the stream.
 	Sending(Box<SendGoaway>),
 	Done,
+}
+
+impl Drain {
+	/// Send our GOAWAY once the drain trigger fires.
+	fn poll(&mut self, session: &Transport, auth: &Present, waiter: &kio::Waiter) {
+		if let Self::Idle(goaway) = self {
+			let Poll::Ready(payload) = goaway.poll_triggered(waiter) else {
+				return;
+			};
+			*self = match payload {
+				Some(payload) if auth.version.has_goaway() => Self::Sending(Box::new(SendGoaway::new(
+					session.clone(),
+					payload,
+					auth.version,
+					auth.stats.clone(),
+				))),
+				_ => Self::Done,
+			};
+		}
+		if let Self::Sending(goaway) = self
+			&& goaway.poll(waiter).is_ready()
+		{
+			*self = Self::Done;
+		}
+	}
 }
 
 /// Send our single GOAWAY, once the drain trigger fired.
