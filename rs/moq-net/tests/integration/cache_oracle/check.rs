@@ -179,7 +179,7 @@ pub fn lawful(case: &Case, report: &Report) {
 			complete(case, report, &name, read, topology);
 		}
 	}
-	verdicts(report);
+	verdicts(case, report);
 }
 
 /// A delivered group is what the publisher wrote: its frames in order, and only its own end.
@@ -310,7 +310,7 @@ fn complete(case: &Case, report: &Report, name: &str, read: &Asked, topology: To
 }
 
 /// What a relay was told, and what it told its readers.
-fn verdicts(report: &Report) {
+fn verdicts(case: &Case, report: &Report) {
 	let truth = &report.truth;
 	for exchange in &report.exchanges {
 		let link = &exchange.link;
@@ -349,7 +349,7 @@ fn verdicts(report: &Report) {
 					);
 					// A relay forwards what its upstream judged for a wider reader, but only of
 					// groups that old, or past the publisher's own max age, which no reader's outlasts.
-					let least = (*max_age).min(report.case.max_age);
+					let least = case.max_age.map_or(*max_age, |own| own.min(*max_age));
 					for (&start, _) in truth.groups.range(span.clone()) {
 						assert!(
 							report.superseded(start).is_some_and(|age| age >= least),
