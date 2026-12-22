@@ -2604,12 +2604,16 @@ impl Reader {
 		let placed = self.window().floor();
 		let raised = self.raised();
 		let resumed = self.copies.last().and_then(|copy| copy.floor);
-		// A raised start whose groups from its time the reader already holds or passed owes
-		// nothing under the resume point: placed at its time, it hands out what the group
-		// holding it would, as none under it goes out.
+		// A raised start whose groups from its time, through its range's end, the reader already
+		// holds or passed owes nothing under the resume point: placed at its time, it hands out
+		// what the group holding it would, as none under it goes out.
+		let ranges = self.mirrored.ranges();
+		let through = |key: &u64| ranges[key].end.map_or(u64::MAX, |end| end.saturating_add(1));
 		let owed: BTreeMap<u64, u64> = raised
 			.iter()
-			.filter(|(_, time)| resumed.is_some_and(|resumed| !delivered.judged(**time..resumed)))
+			.filter(|(key, time)| {
+				resumed.is_some_and(|resumed| !delivered.judged(**time..resumed.min(through(key)).max(**time)))
+			})
 			.map(|(key, time)| (*key, *time))
 			.collect();
 		// Kept until a copy places the ranges, but those whose start the resume point raised,
