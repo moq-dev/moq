@@ -113,17 +113,17 @@ pub fn same(case: &Case, report: &Report) {
 					said.groups.remove(&start);
 				}
 			}
-			// A join its first route went away before placing is placed anew by the next, whose
-			// newest group may leave it later than where it was asked.
-			if case.twin && report.unplaced() {
-				for said in [&mut direct, &mut cold] {
-					said.groups.retain(|start, _| warm.groups.contains_key(start));
-				}
-			}
 			if let Some(max_age) = max_age {
 				let warm = &warm.groups;
 				(cold.groups).retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
 				(direct.groups).retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
+			}
+		}
+		// A join its first route went away before placing is placed anew by the next, whose
+		// newest group may leave it later than where it was asked.
+		if case.twin && read.live().is_some() && report.unplaced() {
+			for said in [&mut direct, &mut cold] {
+				said.groups.retain(|start, _| warm.groups.contains_key(start));
 			}
 		}
 		assert_eq!(

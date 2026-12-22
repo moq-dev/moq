@@ -153,6 +153,8 @@ pub(super) struct Misses {
 	/// newest group: awaited from the feed rather than missed (see
 	/// [`TrackState::bounded_misses`]).
 	awaited: RangeSet<u64>,
+	/// Whether every range of the window judged last ends.
+	ends: bool,
 	/// Whether the reader is a fetch, as of the last probe: only a fetch asks for the groups no
 	/// subscription feeds, since a subscriber's own ranges feed it once the upstream catches up.
 	fetch: bool,
@@ -1261,7 +1263,9 @@ impl Misses {
 		// forces the next probe to judge whole.
 		let refed = self.fetch && self.fed_revision != state.data.upstream.fed_revision;
 		self.fed_revision = state.data.upstream.fed_revision;
-		let reawait = refed || self.awaited != awaited;
+		// Under an unresolved start, what is judged also rests on whether the window ends.
+		let reawait = refed || self.awaited != awaited || (unresolved.is_some() && self.ends != ends);
+		self.ends = ends;
 		if reawait {
 			self.awaited = awaited.clone();
 		}
