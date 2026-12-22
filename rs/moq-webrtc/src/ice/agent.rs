@@ -118,6 +118,9 @@ pub struct Agent {
 	/// The peer's ICE password, to complete its answers to checks that leave out
 	/// XOR-MAPPED-ADDRESS (see [`super::answer`]).
 	peer_password: Option<String>,
+	/// Whether ICE ever connected. The only producer, so dropping the agent ends the wait
+	/// of anyone still watching.
+	connected: kio::Producer<bool>,
 }
 
 /// The part of the drive loop that needs neither an Rtc nor a socket.
@@ -311,6 +314,7 @@ impl Agent {
 			socket_v6,
 			selected: None,
 			peer_password: None,
+			connected: kio::Producer::new(false),
 		};
 		// str0m's ICE has no clock, and asks for no timeout, until its first one. Without
 		// it a side that hears no checks, such as one facing an ICE-lite peer, would never
@@ -327,6 +331,11 @@ impl Agent {
 	/// `password`, its ICE password from signaling.
 	pub fn set_peer_password(&mut self, password: Option<String>) {
 		self.peer_password = password;
+	}
+
+	/// Watch for ICE connecting: `true` from then on, and closed once the agent drops.
+	pub fn connected(&self) -> kio::Consumer<bool> {
+		self.connected.consume()
 	}
 
 	/// The connection being driven, read only.
@@ -506,6 +515,11 @@ impl Agent {
 					if let str0m::Event::IceConnectionStateChange(state) = &event {
 						tracing::debug!(?state, "ice state");
 						let confirmed = self.driver.ice(*state);
+						if matches!(self.driver.phase, Phase::Connected { .. })
+							&& let Ok(mut connected) = self.connected.write()
+						{
+							*connected = true;
+						}
 						if let Some(route) = &self.socket.sender.route {
 							for addr in confirmed {
 								route.confirm(addr);

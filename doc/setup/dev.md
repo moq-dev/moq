@@ -60,7 +60,7 @@ language runners. In the dev shell, outside GitHub Actions, the JS packages, the
 bindings, and the repository lints over every file run as the tasks
 [quest.toml](https://github.com/moq-dev/moq/blob/main/quest.toml) declares,
 through `quest test`, which skips a task or JS package whose inputs match a pass
-recorded on this host. `CHECK_RERUN=1 just check` runs them anyway.
+recorded on this host or found in the shared task cache. `CHECK_RERUN=1 just check` runs them anyway.
 
 Repository gates and checks use `quest` on `PATH`. Install [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) before entering the dev shell. Use
 `bash sh/quest.sh review --base origin/main` for a local review,

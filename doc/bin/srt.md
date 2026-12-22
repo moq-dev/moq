@@ -37,9 +37,13 @@ of 10 to 79 bytes. It applies to every SRT stage and keeps the secret out
 of shell history and process listings. A listener requires the same value
 from every caller. For separate passphrases, use `--passphrase` per stage.
 A dial also accepts `?passphrase=…` in its SRT `--connect` URL, which
-conflicts with the flag or environment variable. Encrypted dials default to
-AES-128 (`16` bytes) and can choose AES-192 or AES-256 with `--pbkeylen`,
-`MOQ_SRT_PBKEYLEN`, or `?pbkeylen=16|24|32` in the URL (caller-only).
+conflicts with the flag or environment variable.
+
+`--pbkeylen` or `MOQ_SRT_PBKEYLEN` sets the AES key length in bytes: `16`
+(AES-128, the default), `24` (AES-192), or `32` (AES-256). A dial encrypts
+with it, and also accepts `?pbkeylen=…` in its URL. A listener takes it as a
+minimum: `--listen` with `--pbkeylen 32` refuses AES-128 and AES-192 callers
+during the handshake. Both need a passphrase.
 
 ## Choosing a mode
 

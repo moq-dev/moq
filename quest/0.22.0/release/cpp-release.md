@@ -13,9 +13,16 @@ The version is `cpp/moq/VERSION`. Delete this quest once the release exists.
 [moq-dev/obs](https://github.com/moq-dev/obs) builds and releases its OBS
 plugin against these archives once they publish.
 
-Decided 2026-12-14 (afk, /quest-afk): Dispatch `release-cpp.yml` on the
-ref to be tagged with `prebuilt-test` off. This exercises the shared C/C++
-release pin in `cpp/moq/FFI_VERSION` (or a source build after a minor cut)
-and checks all four packaged archives without publishing. Nightly uses
-same-run inputs. This quest owns the dry run, tagging, and verification
-of the published downloads.
+The [first dry run](https://github.com/moq-dev/moq/actions/runs/50960716386)
+on `release` failed on all four targets: the consumer probe uses
+`Tokens::watch`, which the pinned `moq-ffi` 0.22.3 lacks. `main` now pins
+0.22.5, the first release with it. Remaining:
+
+- Get the 0.22.5 pin (`cpp/moq/FFI_VERSION` and `cpp/moq/FFI_SHA256.json`)
+  onto `release`, by backport or the next cut.
+- Dispatch `release-cpp.yml` on `release` with `prebuilt-test` off. This
+  checks all four packaged archives against the pin without publishing.
+  Nightly uses same-run inputs, so it does not test the pin.
+- If all four pass, push `cpp-v0.22.1` on the commit the dry run tested, then
+  download each published archive, verify it against `SHA256SUMS`, and build
+  a consumer on its own platform.

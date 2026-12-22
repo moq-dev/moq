@@ -34,6 +34,10 @@ acceptor: tokio_rustls::TlsAcceptor, tcp: tokio::net::TcpStream, peer: std::net:
 @@ rs/moq-rtmp/README.md#4
 origin: moq_net::origin::Producer, publish: moq_rtmp::Publish, path: moq_net::Path, url: url::Url, tls: std::sync::Arc<tokio_rustls::rustls::ClientConfig>, remote_stream_key: &str
 use std::time::Duration;
+@@ rs/moq-rtmp/README.md#5
+origin: moq_net::origin::Producer, publish: moq_rtmp::Publish, path: moq_net::Path, dial: impl Future<Output = moq_rtmp::Result<moq_rtmp::Forward>>
+@@ rs/moq-rtmp/README.md#6
+mut publish: moq_rtmp::Publish, dial: impl Future<Output = moq_rtmp::Result<moq_rtmp::Forward>>
 @@ rs/moq-rtsp/README.md#1
 origin: moq_net::origin::Producer
 @@ rs/moq-srt/README.md#1

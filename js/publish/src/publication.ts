@@ -19,6 +19,9 @@ export class Slot<Config = unknown> {
 		{ track: Moq.Track.Producer; identity: Identity; ready: Signal<boolean> } | undefined
 	>(undefined);
 
+	/** The replaced track its producer still encodes, and ends itself once its subscribers move on. */
+	outgoing?: Moq.Track.Producer;
+
 	/** Retire an unlisted replacement superseded by another config or owner. */
 	discard(): void {
 		const pending = this.prepared.peek();
@@ -194,6 +197,8 @@ export class Publication {
 		for (const { slot, track } of this.#entries.values()) {
 			slot.prepare = undefined;
 			slot.discard();
+			slot.outgoing?.finish();
+			slot.outgoing?.close();
 			track?.finish();
 		}
 		for (const { track } of this.#entries.values()) track?.close();

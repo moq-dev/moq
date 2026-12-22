@@ -19,7 +19,3 @@ Steps:
 - `just api-diff js` reports the `@moq/auth` break; the PR title takes `!`.
 
 Public API: breaking for `@moq/auth` (`Transport` gains a member). Wire: none (Rust relays already send `"embedded"`).
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#10696](https://github.com/moq-dev/moq/pull/10696) adds `Transport::Embedded` and the notes this quest removes; check that it merged, or close this quest if it was closed unmerged.

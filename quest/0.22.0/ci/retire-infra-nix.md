@@ -58,5 +58,4 @@ Tests: clean container test substituting both the current `devShells.default` an
 
 ## Related
 
-- [R2's Rust cache is torn down](/quest/0.22.0/ci/mbx-b2.md) - finishes tearing down the older per-repo R2 `mbx-moq-dev` bucket
 - [Verify the shared R2 Rust cache](/quest/0.22.0/ci/mbx-b2-verify.md) - verifies the shared R2 `mbx-public` cache with conditional writes re-enabled

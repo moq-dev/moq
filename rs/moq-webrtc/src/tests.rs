@@ -1,4 +1,5 @@
 mod clean_end;
+mod connected;
 mod ffmpeg;
 mod shared_port;
 mod wire;

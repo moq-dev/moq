@@ -1284,21 +1284,20 @@ them.
 
 ### Kixel Quest
 
-Nightly's Instructions and weekly benchmarks upload what they measured as
-`kixel-metrics-instructions` and `kixel-metrics-bench`, which [Kixel Quest](https://kixel.quest) reads when
-the run finishes and turns a regression into an investigation quest in
-`quest/0/`. It bisects one to the landing that caused it by dispatching the
+Nightly's Instructions and weekly benchmarks post what they measured to
+[Kixel Quest](https://kixel.quest) with `quest ci post` (`just gh ci-post`), which
+turns a regression into an investigation quest in `quest/0/`. It bisects one to the landing that caused it by dispatching the
 Instructions workflow on a `kixel-bisect/<run>/<commit>` branch, with its
 `benchmarks` input naming the suspects, so each step builds and counts only
 those. A step at a commit lacking some suspects counts the rest
 (`--allow-missing`), and Kixel Quest reads the missing ones as skipped there,
-not clean. The Instructions workflow uploads swole's `metrics.json`, which
+not clean. The Instructions workflow posts swole's `metrics.json`, which
 swole checks against Kixel Quest's limits as it writes it; the benchmarks report
-every successful source's report, without its `bench-*` prefix, and each paired
-comparison's base as a second observation of that commit (`just gh
-benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of
+every successful source's report, without its `bench-*` prefix (`just gh
+benchmark-report nightly-metrics`). Only samples measured at the run's own commit
+are posted, so a paired comparison's base is left out. A benchmark CSV column becomes a measure of
 its row. Kixel Quest reads at most 8 MiB of each metrics file, and a full benchmark run
-writes about 0.87 MiB, so the step fails rather than upload more.
+writes about 0.87 MiB, so the step fails rather than post more.
 
 ## JS edit loop
 

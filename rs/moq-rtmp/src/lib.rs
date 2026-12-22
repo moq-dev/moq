@@ -40,6 +40,7 @@
 //! included) to that remote as received. Nothing is transcoded, so the remote must take the client's
 //! codecs and framing. A data message [`kodecs_rtmp`] cannot decode as AMF0 (an AMF3 body, or
 //! AMF0 values such as dates and long strings) ends the publish, as it does for [`Publish::accept`].
+//! [`Publish::forward_with`] picks whether the remote outlives a failure of the local broadcast.
 //!
 //! A command-line interface is provided by the `moq-cli` binary, on top of this
 //! library.
@@ -84,5 +85,6 @@ pub use dial::{Client, Connect, Forward, Message, MessageKind, Pull, Push};
 pub use error::{Error, Result};
 pub use receive::Receive;
 pub use server::{
-	Conn, Export, Import, Importer, Play, Publish, Published, Request, Server, Stream, Tls, configure_socket,
+	Conn, Export, Forwarded, Import, Importer, Isolation, Play, Publish, Published, Request, Server, Stream, Tls,
+	configure_socket,
 };

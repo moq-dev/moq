@@ -37,7 +37,7 @@ WebCodecs, writes the catalog, and publishes a hang broadcast.
 | `backend` | How a `<canvas>` preview is drawn; see [WebGPU or Canvas2D](/lib/js/watch#webgpu-or-canvas2d). `auto` (default), `webgpu`, or `2d`. |
 | `announce` | When to advertise: once the `source` is live (default), or `always`. Nobody can see or subscribe to the broadcast until it is announced. To keep it out of discovery, use a hidden name with a `.`-prefixed segment; it is still subscribable by name. |
 | `stats` | Publish a [stats track](/concept/stats#media-reports) named in the catalog. Off by default. |
-| `echo-path` | Solicit viewer feedback under this path, relative to the broadcast as a rendition reference is: from `room/live`, `viewers` is `room/viewers`. Sets the catalog's `echo` section; absent solicits none. |
+| `echo-path` | Adapt to a single reporter under this relative path. From `room/live`, `viewers` resolves to `room/viewers`. |
 
 Every attribute is also a reactive property, and property or UI changes reflect
 back into the attributes. An invalid value is refused rather than defaulted: the
@@ -76,11 +76,11 @@ reports through its rendition's `stats` signal. The `Broadcast` takes the same
 options as `stats`, `probe`, and `echoPath` inputs, and `broadcast.out.renditions`
 lists each registered rendition's kind, config and `stats`, read-only.
 
-`echo-path` only asks for feedback: a `<moq-watch echo="alice">` that reads the
-catalog publishes `room/viewers/alice.echo`, and `moq export echo` or a dashboard
-reads it there. Issue tokens that let viewers publish under that path. A path
-that walks above the root from the broadcast name is left out of the catalog
-with a warning, since every viewer would refuse it.
+With `echo-path="viewers"`, `<moq-watch echo="alice">` publishes
+`room/viewers/alice.echo`. Grant viewers publish access and the publisher
+subscribe access under `room/viewers`. A sole reporter's receive rate caps
+encoder bandwidth until it leaves, its estimate goes stale or another reporter
+appears. Viewers who send no feedback do not count.
 
 ## Encoding
 
@@ -175,7 +175,9 @@ after that, and jumps with a suspend. Stamp your own tracks (e.g. text cues) wit
 can serve its own tracks alongside the media. It is recreated when the origin, name,
 `enabled`, or `maxAge` changes, so acquire it from an effect and create each
 track once per producer. Names under a rendition's ID, such as `video/1`, are
-reserved for that rendition's replacement tracks. A track name always means
+reserved for that rendition's replacement tracks. A replaced audio track keeps
+carrying the capture until its subscribers move to the replacement, for at most
+10 seconds. A track name always means
 the same content, so a track re-created on the same producer throws on an append
 that would reuse its sequences:
 

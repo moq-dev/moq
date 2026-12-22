@@ -11,7 +11,12 @@
 //! which carries where its group starts, so the range starts at the stored group containing it
 //! or the oldest retained group for an earlier time, and a time end stops just past the group containing it.
 //!
-//! Every [`Config::refresh`], one delimiter LIST of a growing archive finds added tracks,
+//! A growing archive is listed only while something reads the broadcast. Once it has gone a
+//! [`Config::refresh`] unread, listing stops until the next reader, whose arrival lists it at once
+//! and moves each track's live feed on to its newest stored group. What was stored meanwhile is
+//! served on demand, and a track added meanwhile is found then.
+//!
+//! Every [`Config::refresh`] while read, one delimiter LIST finds added tracks,
 //! and one LIST per track finds new objects. With retention it also includes the last media
 //! object and any end-only continuation the recorder may have refreshed. That LIST
 //! covers the whole track instead once the objects added since its last whole listing outnumber
@@ -51,6 +56,7 @@ mod track;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -71,7 +77,8 @@ use index::{Index, Start};
 pub struct Config {
 	/// Treat the opening listing as final even without `.end`. Defaults to false.
 	pub finished: bool,
-	/// How often a growing archive is listed for new objects and tracks.
+	/// How often a growing archive is listed for new objects and tracks while something reads it.
+	/// An unread archive is not listed.
 	pub refresh: Duration,
 	/// The most object bytes kept in memory, so neighbouring groups come from one GET.
 	pub cache: u64,
@@ -132,6 +139,8 @@ pub struct Consumer<S> {
 	/// Tracks skipped since a listing confirmed their `.info` gone.
 	expired: HashSet<String>,
 	finish: kio::Producer<()>,
+	/// When the last listing completed.
+	listed: kio::clock::Instant,
 	/// Every track has ended and nothing is refreshed.
 	ended: bool,
 }
@@ -142,7 +151,7 @@ pub struct Finisher {
 }
 
 impl Finisher {
-	/// Ask [`Consumer::run`] to take a final listing after any refresh in progress and end
+	/// Ask [`Consumer::run`] to take a final listing after any refresh in progress, read or not, and end
 	/// tracks as if `.end` were present. Returns immediately. Replay keeps serving history
 	/// without writing to the store. Has no effect once the archive has ended.
 	pub fn finish(self) {
@@ -162,6 +171,18 @@ struct Track {
 	dynamic: moq_net::track::Requests,
 }
 
+/// Where a serving [`Consumer`]'s listing of its archive stands.
+enum Listing {
+	/// Due a refresh interval after the last, to run if the archive is read by then.
+	Scheduled(Pin<Box<kio::clock::Sleep>>),
+	/// Went a refresh interval unread, so the next reader starts one at once.
+	Paused,
+	/// Always run to completion, since it advances index cursors before its result feeds the tracks.
+	Running(BoxFuture<'static, Result<Refreshed>>),
+	/// The archive grows no more.
+	Ended,
+}
+
 /// What one refresh found, applied to the served tracks at once.
 #[derive(Default)]
 struct Refreshed {
@@ -177,11 +198,14 @@ struct Refreshed {
 	expired: HashSet<String>,
 }
 
-/// A track as a refresh starts: where its listing resumes and whether its feed started.
+/// A track as a refresh starts: where its listing resumes and where its feed stands.
 struct Snapshot {
 	name: String,
 	index: Arc<Mutex<Index>>,
+	/// Whether the feed takes every new object, rather than only the newest stored group.
 	started: bool,
+	/// The newest group fed before the feed paused, which it never goes back below.
+	paused: Option<u64>,
 }
 
 impl<S: ObjectStore> Consumer<S> {
@@ -209,6 +233,7 @@ impl<S: ObjectStore> Consumer<S> {
 			tracks: HashMap::new(),
 			expired: HashSet::new(),
 			finish: kio::Producer::new(()),
+			listed: kio::clock::now(),
 			ended: false,
 		};
 		let refreshed = refresh(consumer.shared.clone(), Vec::new(), HashSet::new(), config.finished).await?;
@@ -242,30 +267,22 @@ impl<S: ObjectStore> Consumer<S> {
 
 	async fn serve(&mut self) -> Result<()> {
 		let mut fills = kio::Tasks::new();
-		let mut refreshing: Option<BoxFuture<'static, Result<Refreshed>>> = None;
+		let mut listing = self.schedule();
+		let mut demand = self.broadcast.demand();
+		let mut wanted = false;
 
 		enum Event {
+			List { finished: bool },
+			Pause,
 			Refreshed(Result<Refreshed>),
 			Closed,
 		}
 
 		loop {
-			if refreshing.is_none() && !self.ended {
-				let snapshots = self.snapshots();
-				let (shared, period, expired) = (self.shared.clone(), self.refresh, self.expired.clone());
-				let finish = self.finish.clone();
-				refreshing = Some(
-					async move {
-						// A refresh advances index cursors before apply feeds the live tracks.
-						// Interrupt only the sleep, never discard a listing already underway.
-						let finished = kio::clock::timeout(period, finish.closed()).await.is_ok();
-						refresh(shared, snapshots, expired, finished).await
-					}
-					.boxed(),
-				);
-			}
-
 			let event = kio::wait(|waiter| {
+				while let Poll::Ready(Ok(now)) = demand.poll_wanted_changed(waiter) {
+					wanted = now;
+				}
 				for track in self.tracks.values() {
 					while let Poll::Ready(Ok(Some(fill))) = track.dynamic.poll_requested_fill(waiter) {
 						let serve = track::serve(
@@ -279,22 +296,56 @@ impl<S: ObjectStore> Consumer<S> {
 					}
 				}
 				let _ = fills.poll(waiter);
-				if let Some(future) = refreshing.as_mut()
-					&& let Poll::Ready(refreshed) = waiter.poll_future(future.as_mut())
-				{
-					return Poll::Ready(Event::Refreshed(refreshed));
+				let due = match &mut listing {
+					Listing::Running(refresh) => match waiter.poll_future(refresh.as_mut()) {
+						Poll::Ready(refreshed) => return Poll::Ready(Event::Refreshed(refreshed)),
+						Poll::Pending => None,
+					},
+					Listing::Ended => None,
+					Listing::Scheduled(_) | Listing::Paused if self.finish.poll_closed(waiter).is_ready() => {
+						Some(Event::List { finished: true })
+					}
+					Listing::Scheduled(at) => waiter.poll_future(at.as_mut()).is_ready().then_some(match wanted {
+						true => Event::List { finished: false },
+						false => Event::Pause,
+					}),
+					Listing::Paused => wanted.then_some(Event::List { finished: false }),
+				};
+				if let Some(event) = due {
+					return Poll::Ready(event);
 				}
 				self.closed.poll_closed(waiter).map(|()| Event::Closed)
 			})
 			.await;
 
 			match event {
+				Event::List { finished } => {
+					let (shared, expired) = (self.shared.clone(), self.expired.clone());
+					listing = Listing::Running(refresh(shared, self.snapshots(), expired, finished).boxed());
+				}
+				// Nobody reads, so nobody loses the live copies let go of.
+				Event::Pause => {
+					listing = Listing::Paused;
+					for track in self.tracks.values_mut() {
+						track.live.pause(self.shared.retention.is_some());
+					}
+				}
 				Event::Refreshed(refreshed) => {
-					refreshing = None;
 					self.apply(refreshed?)?;
+					listing = self.schedule();
 				}
 				Event::Closed => return Ok(()),
 			}
+		}
+	}
+
+	/// The next listing, a refresh interval after the last.
+	fn schedule(&self) -> Listing {
+		match self.ended {
+			true => Listing::Ended,
+			false => Listing::Scheduled(Box::pin(kio::clock::sleep_until(
+				self.listed.saturating_add(self.refresh),
+			))),
 		}
 	}
 
@@ -305,6 +356,7 @@ impl<S: ObjectStore> Consumer<S> {
 				name: name.clone(),
 				index: track.index.clone(),
 				started: track.live.is_started(),
+				paused: track.live.paused(),
 			})
 			.collect()
 	}
@@ -333,6 +385,10 @@ impl<S: ObjectStore> Consumer<S> {
 				track.live.push(&objects, from, &mut index)?;
 			}
 		}
+		// The listing is in, so a feed it found nothing for stands where it paused.
+		for track in self.tracks.values_mut() {
+			track.live.resume();
+		}
 		// A skip supersedes the drop that answered the key before its record was listed, so every
 		// later read agrees with a consumer opened after.
 		for (name, late) in refreshed.late {
@@ -351,6 +407,7 @@ impl<S: ObjectStore> Consumer<S> {
 			}
 			self.ended = true;
 		}
+		self.listed = kio::clock::now();
 		Ok(())
 	}
 }
@@ -408,6 +465,7 @@ async fn refresh<S: ObjectStore>(
 			name,
 			index,
 			started: false,
+			paused: None,
 		});
 	}
 
@@ -453,6 +511,9 @@ async fn refresh<S: ObjectStore>(
 						continue;
 					};
 					let sequence = newest.entries.last().ok_or(Error::Empty)?.sequence;
+					if Some(sequence) < track.paused {
+						continue 'tracks;
+					}
 					let holding = track.index.lock().unwrap().holding(sequence, 0).0;
 					break (holding, sequence, Some((start, newest)));
 				}

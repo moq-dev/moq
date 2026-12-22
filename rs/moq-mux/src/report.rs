@@ -35,8 +35,14 @@ impl<T: serde::Serialize> Writer<T> {
 		})
 	}
 
-	fn wanted(&self) -> bool {
+	/// Whether a reader currently subscribes to the report track.
+	pub fn wanted(&self) -> bool {
 		self.track.as_ref().is_some_and(|track| track.demand().wanted())
+	}
+
+	/// A passive handle that reports whether this track has a subscriber.
+	pub fn demand(&self) -> Option<moq_net::track::Demand> {
+		self.track.as_ref().map(|track| track.demand())
 	}
 
 	/// Publish `value`, unless nobody subscribes.

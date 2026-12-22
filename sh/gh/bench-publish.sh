@@ -17,7 +17,6 @@ site=$(realpath -m "$2")
 cd "$(git rev-parse --show-toplevel)"
 source sh/gh/pages-bucket.sh
 
-sh/gh/pages-migrate.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 commit=$(git rev-parse HEAD)

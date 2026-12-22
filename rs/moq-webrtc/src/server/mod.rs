@@ -16,6 +16,7 @@ pub(crate) use mux::fuzz::{seeds as stun_seeds, stun};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 #[cfg(feature = "server")]
@@ -40,11 +41,46 @@ pub struct Response {
 }
 
 impl Response {
+	/// A handle that tells when the session connects, or that it ended first.
+	///
+	/// Take it before [`Self::run`], which consumes the response. It resolves only while
+	/// `run` is polled, or once the response is dropped.
+	pub fn connected(&self) -> Connected {
+		Connected(self.session.session.connected())
+	}
+
 	/// Run until peer disconnect, DELETE, ingest stop, or error.
 	/// A WHEP session also ends `Ok` once its broadcast ends cleanly and it has sent the last
 	/// frames, closing the peer connection.
 	pub async fn run(self) -> Result<()> {
 		self.session.run().await
+	}
+}
+
+/// Whether an accepted session connected, from [`Response::connected`].
+///
+/// Connected means ICE connected: the peer completed connectivity checks. It does not confirm
+/// that the peer shares the HTTP client's address, and the DTLS handshake may still be
+/// unfinished and can still fail.
+#[derive(Clone)]
+pub struct Connected(kio::Consumer<bool>);
+
+impl Connected {
+	/// Wait until the session connects (`true`), or ends without ever connecting (`false`).
+	///
+	/// A session that connected stays `true`, even for a first wait after it ended.
+	/// [`Response::run`] returns why a session ended.
+	pub async fn wait(&self) -> bool {
+		self.0
+			.wait(|connected| if **connected { Poll::Ready(()) } else { Poll::Pending })
+			.await
+			.is_ok()
+	}
+}
+
+impl std::fmt::Debug for Connected {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Connected").finish_non_exhaustive()
 	}
 }
 

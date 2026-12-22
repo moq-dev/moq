@@ -1496,7 +1496,9 @@ it.each(["keyframe", "group"])("holds the picture when the cached %s arrives bef
 			playback.release();
 			await clock.advance(0);
 		}
-		expect(frame.peek()?.timestamp).toBe(1_122_000);
+		// Hiding video dropped its delay, and the playhead eases toward that instead of jumping: 10 ms at
+		// 110% speed past the 1088 ms it paused at.
+		expect(frame.peek()?.timestamp).toBe(1_089_000);
 		expect(presented.every((timestamp) => timestamp > retained.timestamp)).toBe(true);
 		expect(presented.every((timestamp, index) => index === 0 || timestamp > presented[index - 1])).toBe(true);
 	} finally {

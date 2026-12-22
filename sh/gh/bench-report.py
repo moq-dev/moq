@@ -541,39 +541,6 @@ def record(path, report, commit, timestamp, date=None):
     save(path, stored)
 
 
-# Labels that moved from rust-extra to rust-standalone keep their stored history. Temporary:
-# delete with migrate once gh-pages is gone.
-MOVED = {
-    f"bench-rust-extra/rust/{label}/": f"bench-rust-standalone/rust/{label}/"
-    for label in ("qmux", "msf", "gst", "auth")
-}
-DATA_PREFIX = "window.BENCHMARK_DATA = "
-
-
-def renamed(name):
-    for old, new in MOVED.items():
-        if name.startswith(old):
-            return new + name[len(old) :]
-    return name
-
-
-def migrate(sources, path):
-    """Convert github-action-benchmark's data.js files into the compact history. Temporary: delete with gh-pages."""
-    runs = []
-    for source in sources:
-        text = source.read_text()
-        if not text.startswith(DATA_PREFIX):
-            raise ValueError(f"unrecognized benchmark history: {source}")
-        for stored_runs in json.loads(text[len(DATA_PREFIX) :])["entries"].values():
-            runs += stored_runs
-    stored = {"commits": {}, "series": {}}
-    # Oldest run first, so a re-run's later points replace its earlier ones.
-    for run in sorted(runs, key=lambda run: order({"timestamp": run["commit"]["timestamp"], "date": run["date"]})):
-        entries = [{**bench, "name": renamed(bench["name"])} for bench in run["benches"]]
-        store(stored, run["commit"]["id"], run["commit"]["timestamp"], run["date"], entries)
-    save(path, stored)
-
-
 def history(path):
     """Read the stored history into each series' points, oldest first."""
     stored = load(path)
@@ -868,9 +835,6 @@ def main():
     sub.add_argument("--paired", type=Path, help="the night's prepared paired comparisons")
     sub = commands.add_parser("root", help="write the site's landing page")
     sub.add_argument("site", type=Path)
-    sub = commands.add_parser("migrate", help="convert github-action-benchmark data.js files into the history")
-    sub.add_argument("history", type=Path)
-    sub.add_argument("sources", type=Path, nargs="+")
     args = parser.parse_args()
     if args.command == "rust":
         write(args.output, rust(args.directory))
@@ -904,10 +868,8 @@ def main():
         record(args.history, args.report, args.commit, args.timestamp)
     elif args.command == "index":
         index(args.history, args.output, args.commit, args.paired)
-    elif args.command == "root":
-        root(args.site)
     else:
-        migrate(args.sources, args.history)
+        root(args.site)
 
 
 if __name__ == "__main__":

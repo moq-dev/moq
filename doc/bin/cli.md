@@ -429,7 +429,7 @@ on audio-only broadcasts. Repeat the flag for more targets. Choose `mono` (1) or
 `stereo` (2), as in `layout=mono` or `bitrate=96000,layout=stereo`.
 Each language and label keeps its originals. A source with the requested codec
 and layout suffices if it meets the bitrate cap. Use `--no-video-rungs` to
-reference the original video without opening video codecs on this host. AAC output requires macOS or Windows. Linux supports Opus and PCM. Linux AAC support awaits the clean-room `kodecs-aac` encoder.
+reference the original video without opening video codecs on this host. AAC output requires macOS or Windows. Linux supports Opus and PCM. Linux has no AAC encoder yet.
 
 Video rung sizes are the coded frame's short side. A 1080x1920 portrait source
 produces 720x1280 and 360x640 rungs. Catalog rotation is preserved.
@@ -529,7 +529,7 @@ prefix `export archive` wrote, as an ordinary broadcast under a new identity: ev
 track, the catalog included, with its original groups, frames, timescale, and
 priority. Each track is live from its newest stored group and serves older
 groups from the store on request, with no max age, so the whole recording stays
-reachable. A recording still being made is followed, checked every `--refresh`
+reachable. A recording still being made is followed, checked every `--refresh` while read
 (default 1 s), until `export archive` marks it complete; one whose export
 stopped early stays live, so a fetch past its newest stored group waits for one
 that never comes until the reader gives up. It refuses a prefix with no recording, or with keys
@@ -762,15 +762,16 @@ with the connection's RTT, estimated send rate, and loss. The stdin imports, cap
 HLS, RTMP, SRT, RTSP, and RTC gateways publish reports. Capture includes
 the encoder target bitrate and skipped audio or video frames.
 
-`import --echo-path <path>` solicits feedback from the same imports: it sets
-the catalog's `echo` path, resolved against the broadcast like a relative URL,
-so `viewers` from `room/event` is `room/viewers`. A path above the connection
-root is refused, since readers would refuse the catalog, and so is one no
-viewer could publish beneath: a segment holding `*`, or past 32 segments.
+`import --echo-path <path>` asks for feedback under a relative path.
+From `room/event`, `viewers` resolves to `room/viewers`. Grant viewers publish
+access there. Capture also needs subscribe access there to adapt its encoders
+to a sole reporting player's receive rate. A second reporter, stale rate or
+departure releases the cap. Other imports only solicit feedback.
 `export --echo <name>` answers: under the catalog's `echo` path it publishes
 `<name>.echo`, reporting what each rendition the export reads has received and
 its newest arrival, until the export ends. It covers the stdout container
-exports and `export ts --passthrough --rtp`. `play --echo <name>` also reports decoder and playout counters.
+exports and `export ts --passthrough --rtp`. `play --echo <name>` also reports
+the receive rate, decoder and playout counters.
 Both read feedback solicitations from a hang catalog.
 
 Archive imports replay the recorded tracks verbatim, including any publisher

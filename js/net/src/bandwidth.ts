@@ -151,6 +151,7 @@ declare const audienceBrand: unique symbol;
 
 interface Entry {
 	id: number;
+	cap: boolean;
 	/** The track whose demand gates the claim, or undefined for a claim that is always active. */
 	demand?: Demand;
 	priority: number;
@@ -223,6 +224,11 @@ function shareOf(plan: Plan, entry: Entry, audience: Audience | undefined): Slic
 /** Whether `entry`'s track is read through this connection, as {@link shareOf} would say. */
 function reading(entry: Entry, audience: Audience | undefined): boolean {
 	return entry.demand?.closed.peek() === undefined && demanded(entry, audience);
+}
+
+// An absent cap releases its previous limit even on an uplink without an estimate.
+function uncapped(entry: Entry): number | undefined {
+	return entry.cap && entry.demand?.closed.peek() === undefined ? entry.max : undefined;
 }
 
 function ceiling(max: number): number {
@@ -303,7 +309,7 @@ class Divider {
 	}
 
 	/** {@link claim} without the reservation around it, for {@link Allocator.lowest} to combine. */
-	enter(demand: Demand | undefined, priority: number, max: number): Claim {
+	enter(demand: Demand | undefined, priority: number, max: number, cap = false): Claim {
 		max = ceiling(max);
 		this.#prune();
 
@@ -315,7 +321,7 @@ class Divider {
 		// A closed registry hands back an inert reservation, so its target stays zero.
 		if (this.#alive.peek()) {
 			this.#mutate((entries) => {
-				entries.push({ id, demand, priority, max, rate, read });
+				entries.push({ id, demand, priority, max, rate, read, cap });
 			});
 		}
 
@@ -394,7 +400,7 @@ class Divider {
 		const audience = this.#audience.peek();
 		for (const entry of entries) {
 			const slice = plan && shareOf(plan, entry, audience);
-			entry.rate.set(slice?.rate);
+			entry.rate.set(plan ? slice?.rate : uncapped(entry));
 			// Read without an estimate too, which a combined reservation tells from idle.
 			entry.read.set(plan ? (slice?.read ?? false) : reading(entry, audience));
 		}
@@ -411,7 +417,7 @@ class Divider {
 		if (!entry) return undefined;
 		const audience = this.#audience.peek();
 		const estimate = this.#estimate?.peek();
-		if (estimate == null) return { rate: undefined, read: reading(entry, audience) };
+		if (estimate == null) return { rate: uncapped(entry), read: reading(entry, audience) };
 		return shareOf(this.#plan(estimate, entries), entry, audience);
 	}
 
@@ -465,7 +471,11 @@ let reservedOf: (allocator: Allocator) => Getter<boolean>;
 let audienceOf: (allocator: Allocator) => Audience;
 
 /** The dividers each handle this module made claims on, which {@link Allocator.lowest} follows. */
-const dividersOf = new WeakMap<Handle, readonly Divider[]>();
+interface Budget {
+	divider: Divider;
+	cap: boolean;
+}
+const dividersOf = new WeakMap<Handle, readonly Budget[]>();
 
 /**
  * The audience the session `allocator` is handed to counts its subscriptions in, adopting one on
@@ -513,7 +523,7 @@ export class Allocator implements Handle {
 	 */
 	constructor(estimate?: Getter<number | undefined>) {
 		this.#divider = new Divider(estimate);
-		dividersOf.set(this, [this.#divider]);
+		dividersOf.set(this, [{ divider: this.#divider, cap: false }]);
 	}
 
 	static {
@@ -545,16 +555,39 @@ export class Allocator implements Handle {
 	 * @throws {TypeError} for a handle neither an {@link Allocator} nor another `lowest`.
 	 */
 	static lowest(allocators: Iterable<Handle>): Handle {
-		const dividers: Divider[] = [];
+		const dividers: Budget[] = [];
 		for (const allocator of allocators) {
 			const of = dividersOf.get(allocator);
 			if (!of) throw new TypeError("Allocator.lowest follows only allocators and other lowest handles");
 			// A connection passed twice claims once, or its track would compete with itself.
-			for (const divider of of) if (!dividers.includes(divider)) dividers.push(divider);
+			for (const budget of of) {
+				const found = dividers.findIndex((other) => other.divider === budget.divider);
+				if (found < 0) dividers.push(budget);
+				else if (!budget.cap) dividers[found] = budget;
+			}
 		}
 		const lowest = new Lowest(dividers);
 		dividersOf.set(lowest, dividers);
 		return lowest;
+	}
+
+	/**
+	 * Limit an uplink by a second budget divided among the same reservations.
+	 * A cap does not count as a connection reading a track. Without a cap estimate
+	 * the uplink's own selection of active connections still applies. If neither
+	 * has an estimate, the reservation gets its ceiling back.
+	 */
+	static capped(uplink: Handle, cap: Handle): Handle {
+		const budgets = dividersOf.get(uplink);
+		const limits = dividersOf.get(cap);
+		if (!budgets || !limits) throw new TypeError("Expected bandwidth allocator handles");
+		const combined = [...budgets];
+		for (const { divider } of limits) {
+			if (!combined.some((known) => known.divider === divider)) combined.push({ divider, cap: true });
+		}
+		const handle = new Lowest(combined);
+		dividersOf.set(handle, combined);
+		return handle;
 	}
 
 	/**
@@ -690,34 +723,36 @@ export class Viewers {
 
 /** {@link Allocator.lowest}'s handle: claims on every divider, following the lowest slice read. */
 class Lowest implements Handle {
-	readonly #dividers: readonly Divider[];
+	readonly #dividers: readonly Budget[];
 
-	constructor(dividers: readonly Divider[]) {
+	constructor(dividers: readonly Budget[]) {
 		this.#dividers = dividers;
 	}
 
 	reserve(track: Demand, max: number): Reservation {
 		const priority = hooks.demandPriority(track);
-		const claims: Claim[] = [];
+		const claims: (Claim & { cap: boolean })[] = [];
 		try {
-			for (const divider of this.#dividers) claims.push(divider.enter(track, priority, max));
+			for (const { divider, cap } of this.#dividers) {
+				claims.push({ ...divider.enter(track, priority, max, cap), cap });
+			}
 		} catch (err) {
 			for (const claim of claims) claim.divider.release(claim.id);
 			throw err;
 		}
 
 		// Seeded now, as a single claim's is, rather than a microtask later when the effect first runs.
-		const rate = new Signal(lowestOf(claims.map((claim) => [claim.rate.peek(), claim.read.peek()])));
+		const rate = new Signal(lowestOf(claims.map((claim) => [claim.rate.peek(), claim.read.peek(), claim.cap])));
 		const signals = new Effect();
 		signals.run((effect) => {
-			rate.set(lowestOf(claims.map((claim) => [effect.get(claim.rate), effect.get(claim.read)])));
+			rate.set(lowestOf(claims.map((claim) => [effect.get(claim.rate), effect.get(claim.read), claim.cap])));
 		});
 		const registry: Registry = {
 			peek: () =>
 				lowestOf(
 					claims.map((claim) => {
 						const slice = claim.divider.slice(claim.id);
-						return [slice?.rate, slice?.read ?? false];
+						return [slice?.rate, slice?.read ?? false, claim.cap];
 					}),
 				),
 			update: (_, max) => {
@@ -736,18 +771,24 @@ class Lowest implements Handle {
  * The lowest slice among the connections that read the track while any does, else among those
  * with an estimate; `undefined` when none of those has one. Mirrors the Rust `Lowest`.
  */
-function lowestOf(slices: readonly (readonly [number | undefined, boolean])[]): number | undefined {
+function lowestOf(slices: readonly (readonly [number | undefined, boolean, boolean])[]): number | undefined {
 	let read: number | undefined;
 	let any: number | undefined;
 	// A reader without an estimate still counts, so the sender holds rather than follows an idle one.
 	let reader = false;
-	for (const [rate, reading] of slices) {
+	let cap: number | undefined;
+	for (const [rate, reading, limit] of slices) {
+		if (limit) {
+			if (rate !== undefined) cap = cap === undefined ? rate : Math.min(cap, rate);
+			continue;
+		}
 		reader ||= reading;
 		if (rate === undefined) continue;
 		any = any === undefined ? rate : Math.min(any, rate);
 		if (reading) read = read === undefined ? rate : Math.min(read, rate);
 	}
-	return reader ? read : any;
+	const uplink = reader ? read : any;
+	return cap === undefined ? uplink : uplink === undefined ? cap : Math.min(cap, uplink);
 }
 
 let makeViewer: (reservation: Reservation) => Viewer;

@@ -406,6 +406,16 @@ impl Player {
 		Self::start(origin, path, config, Sinks)
 	}
 
+	/// Play test streams with an immediate decoder accepting arbitrary video payloads.
+	#[cfg(feature = "test-support")]
+	pub fn test(
+		origin: moq_net::origin::Consumer,
+		path: moq_net::Path,
+		config: Config,
+	) -> Result<(Self, Driver), Error> {
+		Self::start(origin, path, config, fakes::Fakes)
+	}
+
 	/// [`new`](Self::new), decoding video with `decoders`.
 	pub(crate) fn start<D: Decoders>(
 		origin: moq_net::origin::Consumer,
@@ -641,6 +651,9 @@ impl Drop for Driver {
 		self.finish();
 	}
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod fakes;
 
 #[cfg(test)]
 mod test;

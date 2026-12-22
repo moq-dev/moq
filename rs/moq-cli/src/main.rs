@@ -205,7 +205,7 @@ struct Serving {
 impl Serving {
 	async fn serve_client(&self, mut request: moq_tokio::server::Request) -> anyhow::Result<()> {
 		let origin = &self.cluster.origin;
-		let directions = self.directions;
+		let directions = &self.directions;
 		let auth_request = moq_relay::auth::request_for(&self.auth, &request);
 		// The listener's handshake deadline covers admission; `expired` closes a session
 		// it gives up on with the timeout code.
@@ -228,10 +228,11 @@ impl Serving {
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
 			.flatten();
-		let subscribe = directions
-			.consume
-			.then(|| origin.scope(&token.root, &token.publish.path).ok())
-			.flatten();
+		// Restrict the local origin before re-rooting it at the peer's grant.
+		let subscribe = origin
+			.scope("", &directions.consume)
+			.and_then(|origin| origin.scope(&token.root, &token.publish.path))
+			.ok();
 		if publish.is_none() && subscribe.is_none() {
 			request.reject(moq_net::SessionError::Unauthorized);
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
@@ -482,26 +483,40 @@ async fn run() -> anyhow::Result<()> {
 }
 
 /// Which directions the stages need on the shared MoQ attachment.
-#[derive(Clone, Copy, Default)]
-pub struct Directions {
-	/// Any `import`, or an `export --echo`: the Origin is published outward.
-	pub publish: bool,
-	/// Any `export` or `play`: the Origin is filled from the network.
-	pub consume: bool,
+#[derive(Clone, Default)]
+struct Directions {
+	publish: bool,
+	consume: moq_net::Prefixes,
+}
+
+fn feedback_prefix(name: &str, path: &moq_net::path::Relative) -> anyhow::Result<moq_net::Path> {
+	moq_net::Path::new(name)?
+		.try_resolve(path)
+		.context("echo path walks above the broadcast root")
 }
 
 impl Directions {
-	/// The union of what the stages need, so one attachment serves them all.
-	fn of(stages: &[Command]) -> Self {
-		let publishes = |stage: &Command| match stage {
-			Command::Import(_) => true,
-			Command::Export(export) => export.echo.is_some(),
-			_ => false,
-		};
-		Self {
-			publish: stages.iter().any(publishes),
-			consume: stages.iter().any(|stage| matches!(stage, Command::Export(_))),
+	fn of(moq: &MoqSide, stages: &[Command]) -> anyhow::Result<Self> {
+		let mut directions = Self::default();
+		for stage in stages {
+			match stage {
+				Command::Import(import) => {
+					directions.publish = true;
+					if import.source.is_capture()
+						&& let Some(path) = &import.echo_path
+					{
+						let prefix = feedback_prefix(&stage.broadcast(moq), &moq_net::path::Relative::new(path)?)?;
+						directions.consume.insert(moq_net::Prefix::try_from(prefix.as_str())?);
+					}
+				}
+				Command::Export(export) => {
+					directions.publish |= export.echo.is_some();
+					directions.consume = moq_net::Prefixes::all();
+				}
+				_ => {}
+			}
 		}
+		Ok(directions)
 	}
 }
 
@@ -552,7 +567,8 @@ async fn spawn_moq(
 
 	// Only a listener that publishes has encoders to follow its subscribers.
 	let inbound = (moq.serves() && directions.publish).then(inbound::Inbound::new);
-	let (started, shutdown) = boxed(|| spawn_server(tasks, moq, &cluster, net, directions, inbound.clone())).await?;
+	let (started, shutdown) =
+		boxed(|| spawn_server(tasks, moq, &cluster, net, directions.clone(), inbound.clone())).await?;
 	// Even standalone: it is what reports a panic in a critical task.
 	tasks.spawn(boxed(|| started.run()));
 
@@ -567,8 +583,8 @@ async fn spawn_moq(
 		if directions.publish {
 			dialer = dialer.with_publisher(origin.consume());
 		}
-		if directions.consume {
-			dialer = dialer.with_subscriber(origin.clone());
+		if !directions.consume.is_empty() {
+			dialer = dialer.with_subscriber(origin.scope("", &directions.consume)?);
 		}
 
 		// Both directions ride one connection.
@@ -630,7 +646,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 	tasks.spawn(driver.run());
 
 	let directions = Directions {
-		consume: true,
+		consume: moq_net::Prefixes::all(),
 		publish: args.echo.is_some(),
 	};
 	let Attached {
@@ -645,6 +661,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		origin: origin.clone(),
 		name,
 		connection: connection.as_ref().map(moq_tokio::Connecting::monitor),
+		recv_bandwidth: connection.as_ref().map(moq_tokio::Connecting::recv_bandwidth_weak),
 	});
 	let playing = play::Connection {
 		monitor: connection.as_ref().map(moq_tokio::Connecting::monitor),
@@ -676,6 +693,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 	let mut client = None;
 	let mut connection = None;
 	let local = tokio::task::LocalSet::new();
+	let directions = Directions::of(&moq, &stages)?;
 	let result = boxed(|| async {
 		let Attached {
 			bandwidth,
@@ -683,7 +701,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 			client: dialer,
 			connection: attached,
 			shutdown,
-		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), Directions::of(&stages), &mut tasks)).await?;
+		} = boxed(|| spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks)).await?;
 		client = dialer;
 		connection = attached;
 		// A signal while attaching drains once `drive` takes it, with no READY first.
@@ -755,6 +773,14 @@ fn spawn_stages(
 					.map(moq_net::path::Relative::new)
 					.transpose()?
 					.map(hang::catalog::Echo::new);
+				if import.source.is_capture()
+					&& let Some(section) = &echo
+				{
+					let prefix = feedback_prefix(&name, &section.path)?;
+					let mut echo = moq_mux::echo::EchoBandwidth::new(origin.consume(), prefix)?;
+					ingest.bandwidth = bandwidth.capped(&echo.allocator());
+					tasks.spawn(async move { Ok(echo.run().await?) });
+				}
 				if import.source.stdin_format().is_none() && !import.source.is_capture() {
 					ingest.echo = echo.clone();
 					if report {
@@ -782,9 +808,8 @@ fn spawn_stages(
 				if export.sink.is_stdout() {
 					claim("stdout", &mut stdout, &name)?;
 				}
-				let monitor = connection.map(moq_tokio::Connecting::monitor);
 				let ssrc = default_ssrc(moq.target.url.as_ref(), &name);
-				spawn_export(origin, export, name, ssrc, monitor, tasks, finishing)?;
+				spawn_export(origin, export, name, ssrc, connection, tasks, finishing)?;
 			}
 			other => unreachable!("`{}` is not a stage", other.name()),
 		}
@@ -1023,7 +1048,7 @@ fn spawn_export(
 	export: Export,
 	name: String,
 	ssrc: u32,
-	connection: Option<moq_tokio::connection::Monitor>,
+	connection: Option<&moq_tokio::Connecting>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 	finishing: &mut Finishing,
 ) -> anyhow::Result<()> {
@@ -1060,7 +1085,10 @@ fn spawn_export(
 		let echo = export.echo.map(|name| report::EchoTarget {
 			origin: origin.clone(),
 			name,
-			connection,
+			connection: connection.map(moq_tokio::Connecting::monitor),
+			// Unlike play, a container export has no Viewers probe target.
+			// Its application-limited rate could hold the encoder down indefinitely.
+			recv_bandwidth: None,
 		});
 		tasks.spawn(async move { run_container(consumer, name, args, echo, finish, stop).await });
 	} else {
@@ -1600,7 +1628,7 @@ mod tests {
 					auth,
 					directions: Directions {
 						publish: true,
-						consume: false,
+						consume: Default::default(),
 					},
 					shutdown: observer.clone(),
 					lan: false,
@@ -1863,7 +1891,7 @@ mod tests {
 		let mut tasks = JoinSet::new();
 		let directions = Directions {
 			publish: true,
-			consume: false,
+			consume: Default::default(),
 		};
 		let Err(err) = spawn_moq(&invocation.moq, &net, cluster, directions, &mut tasks).await else {
 			panic!("the occupied port must fail startup");
@@ -1892,7 +1920,7 @@ mod tests {
 			&net,
 			Directions {
 				publish: true,
-				consume: false,
+				consume: Default::default(),
 			},
 			None,
 		)
@@ -1932,7 +1960,7 @@ mod tests {
 			&net,
 			Directions {
 				publish: true,
-				consume: false,
+				consume: Default::default(),
 			},
 			None,
 		)
@@ -2011,7 +2039,7 @@ mod tests {
 			cluster,
 			Directions {
 				publish: true,
-				consume: false,
+				consume: Default::default(),
 			},
 			&mut tasks,
 		)

@@ -255,14 +255,18 @@ android *args:
 android-test *args:
     sh/rs/android-test.sh "$@"
 
-# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
-# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
-bans:
-    cargo deny --locked --log-level error check bans
+# `lint` runs this. The bans include one rind per binary, which only a fat-LTO release link
+# would otherwise catch. Advisories change without a diff, so they stay in `audit`.
 
-# Audit dependencies against deny.toml. Nightly: advisories land without a diff.
+# Check deny.toml's bans and licenses, for workspace and third-party crates.
+bans:
+    cargo deny --locked --log-level error check bans licenses
+
+# Weekly, since advisories land without a diff.
+
+# Audit dependencies against deny.toml, plus every standalone Cargo.lock's advisories.
 audit:
-    bash sh/local.sh cargo deny check --show-stats
+    bash sh/local.sh bash sh/rs/audit.sh
 
 # Outside nextest because the staticlib link alone outlasts its hang budget.
 
@@ -597,6 +601,10 @@ rung-disable:
 # Prove `moq-watch` switches a two-rung ladder down and back up over a bufferbloated receiver leg.
 watch-shaped:
     just rs test -p moq-watch --lib --run-ignored only --no-capture -E 'test(/^player::test::shaped::/)'
+
+# Prove publisher echo adaptation through a real relay and receiver-leg bufferbloat.
+echo-shaped:
+    just rs test -p moq-cli --bin moq --run-ignored only --no-capture -E 'test(/^integration::echo_shaped::/)'
 
 # Prove the session driver and downstream futures are Send at the default recursion limit on the
 # flake's pinned nightly. `just ci` (CI_STRICT) runs it when sh/rs/select.sh selects it; Nightly runs it too.
