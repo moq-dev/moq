@@ -218,11 +218,12 @@ impl Object {
 		self.entries.first().is_some_and(|entry| entry.frames.is_empty())
 	}
 
-	/// Its payload bytes plus a small per-frame overhead, for a byte-bounded cache.
+	/// The memory it takes, its table included, for a byte-bounded cache.
 	pub(crate) fn weight(&self) -> u64 {
 		let frames = self.entries.iter().flat_map(|entry| &entry.frames);
-		let skips = self.skips.as_ref().map_or(0, |skips| skips.len() as u64 * 16);
-		frames.map(|frame| frame.payload.len() as u64 + 32).sum::<u64>() + skips + 64
+		let payload: usize = frames.map(|frame| frame.payload.len() + size_of::<Frame>()).sum();
+		let skips = self.skips.as_deref().map_or(0, size_of_val);
+		(size_of::<Self>() + size_of_val(self.entries.as_slice()) + skips + payload) as u64
 	}
 
 	/// Where recording resumes: after the last frame or, if its end is known, after its group.
@@ -289,7 +290,8 @@ impl Object {
 	}
 
 	/// Decode a whole table before slicing any payload; `timed` is whether the track's `.info`
-	/// declares a timescale, which says whether each frame stores a timestamp.
+	/// declares a timescale, which says whether each frame stores a timestamp. Entries share no
+	/// payload buffer.
 	pub(crate) fn decode(mut buf: impl Buf, timed: bool) -> Result<Self> {
 		let version = read(&mut buf)?;
 		if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
@@ -345,22 +347,30 @@ impl Object {
 			return Err(Error::Table);
 		}
 
-		let mut lengths = lengths.into_iter();
+		// Each length fits in `usize`, since their total is the payload's.
+		let mut lengths = lengths.into_iter().map(|len| len as usize);
+		let shared = raw.len() > 1;
 		let entries = raw
 			.into_iter()
-			.map(|(sequence, end, timestamps)| Entry {
-				sequence,
-				end,
-				frames: timestamps
-					.into_iter()
-					.map(|timestamp| {
-						let len = lengths.next().expect("one length per frame") as usize;
-						Frame {
+			.map(|(sequence, end, timestamps)| {
+				let lengths: Vec<usize> = lengths.by_ref().take(timestamps.len()).collect();
+				let mut payload = payload.split_to(lengths.iter().sum());
+				// A group outlives its object in the track cache, where it should keep only itself.
+				if shared {
+					payload = Bytes::copy_from_slice(&payload);
+				}
+				Entry {
+					sequence,
+					end,
+					frames: timestamps
+						.into_iter()
+						.zip(lengths)
+						.map(|(timestamp, len)| Frame {
 							timestamp,
 							payload: payload.split_to(len),
-						}
-					})
-					.collect(),
+						})
+						.collect(),
+				}
 			})
 			.collect();
 
@@ -771,6 +781,32 @@ mod tests {
 			skips: None,
 		};
 		assert_eq!(split.next().unwrap(), Position::group(4));
+	}
+
+	/// A cached group pins its own payloads, never the other groups of the object it came from.
+	#[test]
+	fn entries_share_no_buffer() {
+		let entry = |sequence| Entry {
+			sequence,
+			end: None,
+			frames: vec![frame(None, b"abcd"), frame(None, b"efgh")],
+		};
+		for count in [1, 3] {
+			let object = Object {
+				frame_start: 0,
+				entries: (0..count).map(entry).collect(),
+				skips: None,
+			};
+			let stored = object.encode(2, false).unwrap();
+			let decoded = Object::decode(stored.clone(), false).unwrap();
+			assert_eq!(decoded, object);
+			let within = |payload: &Bytes| stored.as_ptr_range().contains(&payload.as_ptr());
+			let mut frames = decoded.entries.iter().flat_map(|entry| &entry.frames);
+			assert!(
+				frames.all(|frame| within(&frame.payload) == (count == 1)),
+				"{count} entries"
+			);
+		}
 	}
 
 	#[test]

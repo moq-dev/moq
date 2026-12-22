@@ -1,6 +1,8 @@
 //! Two immutable media objects, separated by a hole. PUT visibility advances
 //! in order. Each deleted key may independently linger in any LIST. Once the
 //! store heals, a fair fill retries in place and a full refresh converges.
+use std::collections::BTreeSet;
+
 use super::{Index, Listing, confirmation};
 use crate::consumer::track::Hole;
 use crate::layout::{Entry, Frame, Name, Object};
@@ -116,12 +118,14 @@ impl Machine for Reader {
 				self.retry |= 1 << i;
 				let (start, object) = listing(i);
 				// None is a LIST failure, never an exhausted listing.
-				let gone = response.and_then(|stale| {
+				let gone = response.map(|stale| {
+					let mut pending = BTreeSet::from([object.path]);
 					self.snapshot(stale)
 						.iter()
 						.map(|(_, stored)| Some(&stored.path))
 						.chain([None])
-						.find_map(|next| confirmation(&object.path, next))
+						.find(|next| confirmation(&mut pending, *next));
+					!pending.is_empty()
 				});
 				if self.mutation == Mutation::DropOnGetError {
 					self.index.remove(start);

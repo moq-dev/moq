@@ -34,6 +34,8 @@ pub(super) struct Listed {
 	pub objects: Vec<Listing>,
 	/// The track's `end`, when asked for.
 	pub end: Option<End>,
+	/// Where the cursor stood before, for [`Index::rewind`].
+	from: Option<Path>,
 }
 
 /// A track's stored objects, by where each starts.
@@ -80,6 +82,8 @@ pub(super) struct Index {
 	/// The keys of holes every version 3 bound answered as not found, which a skip-only record
 	/// listed later turns skipped.
 	pub lost: SkipSet,
+	/// The objects a read failed on that no confirming listing has answered for.
+	failed: BTreeSet<Start>,
 }
 
 impl Index {
@@ -93,6 +97,7 @@ impl Index {
 			skips_cursor: None,
 			skips_due: false,
 			lost: SkipSet::default(),
+			failed: BTreeSet::new(),
 			timescale: info.timescale,
 			objects: BTreeMap::new(),
 			retention: None,
@@ -277,6 +282,13 @@ impl Index {
 		self.lost.remove(0..oldest);
 	}
 
+	/// Put the cursor back, so the next refresh returns the objects of `listed` again.
+	pub fn rewind(&mut self, listed: Listed) {
+		if let Some(from) = listed.from {
+			self.cursor = from;
+		}
+	}
+
 	pub fn torn(&self, start: Start) -> Option<u64> {
 		self.torn.get(&start).copied()
 	}
@@ -342,10 +354,52 @@ impl Index {
 	}
 }
 
+/// A track's [`Index`] as its reads and refreshes share it, with at most one listing in flight to
+/// confirm what the store pruned.
+pub(super) struct Shared {
+	index: Mutex<Index>,
+	confirming: futures::lock::Mutex<()>,
+}
+
+impl Shared {
+	pub fn new(index: Index) -> Self {
+		Self {
+			index: Mutex::new(index),
+			confirming: Default::default(),
+		}
+	}
+
+	/// Confirm whether the object starting at `start`, which a read failed on, is gone, and if so
+	/// drop it; see [`pruned`]. One listing answers for every read that failed before it began.
+	pub async fn pruned<S: ObjectStore>(&self, store: &S, start: Start) -> Result<bool> {
+		self.lock().unwrap().failed.insert(start);
+		let _confirming = self.confirming.lock().await;
+		let failed = self.lock().unwrap().failed.clone();
+		if failed.contains(&start) {
+			let answered = pruned(store, self, &failed).await;
+			self.lock().unwrap().failed.retain(|start| !failed.contains(start));
+			answered?;
+		}
+		Ok(!self.lock().unwrap().contains(start))
+	}
+}
+
+impl ops::Deref for Shared {
+	type Target = Mutex<Index>;
+
+	fn deref(&self) -> &Mutex<Index> {
+		&self.index
+	}
+}
+
+/// What reading the store found, or the store's own failure, which a later refresh retries. A
+/// key or object the layout does not name is the outer error instead, which no retry mends.
+pub(super) type Outcome<T> = Result<object_store::Result<T>>;
+
 /// Take in the objects new since `index`'s cursor and return them, with the track's `end` when
 /// `end` is set. When the index is due, the listing covers the whole directory, dropping what
-/// the store pruned.
-pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end: bool) -> Result<Listed> {
+/// the store pruned. A store failure leaves the index as it was.
+pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end: bool) -> Outcome<Listed> {
 	let (dir, from, cursor, through) = {
 		let index = index.lock().unwrap();
 		let through = index.due();
@@ -370,7 +424,10 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 		};
 		(index.dir.clone(), from, index.cursor.clone(), through)
 	};
-	let mut listed = list(store, &dir, &from, end).await?;
+	let mut listed = match list(store, &dir, &from, end).await? {
+		Ok(listed) => listed,
+		Err(err) => return Ok(Err(err)),
+	};
 	let mut index = index.lock().unwrap();
 	if let Some(through) = through {
 		index.reconcile(through, &listed.objects);
@@ -387,28 +444,30 @@ pub(super) async fn refresh<S: ObjectStore>(store: &S, index: &Mutex<Index>, end
 	if let Some((_, stored)) = listed.objects.last() {
 		index.cursor = stored.path.clone();
 	}
-	Ok(listed)
+	listed.from = Some(cursor);
+	Ok(Ok(listed))
 }
 
-/// Only exhaustion proves absence. A matching key wins immediately, even on an
-/// unordered stream that might fail later.
-fn confirmation(path: &Path, next: Option<&Path>) -> Option<bool> {
+/// Take the next listed key, or `None` at the end, off `pending`, and return whether the listing
+/// has nothing more to say of it. Only exhaustion proves absence: a matching key wins immediately,
+/// even on an unordered stream that might fail later.
+fn confirmation(pending: &mut BTreeSet<Path>, next: Option<&Path>) -> bool {
 	match next {
-		None => Some(true),
-		Some(key) if key == path => Some(false),
-		Some(_) => None,
+		None => true,
+		Some(key) => pending.remove(key) && pending.is_empty(),
 	}
 }
 
+/// Leave in `pending` the keys an exhausted `listing` lacks.
 async fn missing(
 	mut listing: futures::stream::BoxStream<'_, object_store::Result<ObjectMeta>>,
-	path: &Path,
+	pending: &mut BTreeSet<Path>,
 	mut collect: Option<&mut Vec<ObjectMeta>>,
-) -> Result<bool> {
+) -> object_store::Result<()> {
 	loop {
 		let next = listing.try_next().await?;
-		if let Some(gone) = confirmation(path, next.as_ref().map(|meta| &meta.location)) {
-			return Ok(gone);
+		if confirmation(pending, next.as_ref().map(|meta| &meta.location)) {
+			return Ok(());
 		}
 		if let (Some(metas), Some(meta)) = (&mut collect, next) {
 			metas.push(meta);
@@ -416,13 +475,34 @@ async fn missing(
 	}
 }
 
+/// GET the key at `path`, or `None` once a listing of its directory `dir` confirms it gone.
+///
+/// A store scoped to a prefix may refuse a GET of a missing key rather than report it missing,
+/// so only a listing that ends without it confirms it, as in [`pruned`]; one that holds it lets
+/// the GET's error stand.
+async fn get<S: ObjectStore>(store: &S, dir: &Path, path: &Path) -> object_store::Result<Option<bytes::Bytes>> {
+	let err = match store.get(path).await {
+		Ok(got) => return Ok(Some(got.bytes().await?)),
+		Err(err) => err,
+	};
+	let mut pending = BTreeSet::from([path.clone()]);
+	missing(store.list(Some(dir)), &mut pending, None).await?;
+	match pending.is_empty() {
+		true => Err(err),
+		false => Ok(None),
+	}
+}
+
 /// Take in the skip-only records new since `index`'s skip cursor, in write order, and return the
 /// runs they turn skipped among the keys [`Index::lost`] holds. After objects were pruned, the
 /// listing covers the whole directory, dropping the runs of each record retention deleted too.
 ///
-/// A record that fails to read fails the refresh, unless a listing confirms retention deleted it
-/// since it was listed.
-pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index>) -> Result<Vec<ops::Range<u64>>> {
+/// Any record that fails to read, unless a listing confirms retention deleted it since it was
+/// listed, stops there with the store's failure beside the runs of the records before it.
+pub(super) async fn refresh_skips<S: ObjectStore>(
+	store: &S,
+	index: &Mutex<Index>,
+) -> Result<(Vec<ops::Range<u64>>, object_store::Result<()>)> {
 	let (dir, cursor) = {
 		let mut index = index.lock().unwrap();
 		let cursor = match std::mem::take(&mut index.skips_due) {
@@ -431,9 +511,16 @@ pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index
 		};
 		(index.skips_dir.clone(), cursor)
 	};
-	let metas: Vec<_> = match &cursor {
-		Some(cursor) => store.list_with_offset(Some(&dir), cursor).try_collect().await?,
-		None => store.list(Some(&dir)).try_collect().await?,
+	let listing = match &cursor {
+		Some(cursor) => store.list_with_offset(Some(&dir), cursor),
+		None => store.list(Some(&dir)),
+	};
+	let metas: Vec<_> = match listing.try_collect().await {
+		Ok(metas) => metas,
+		Err(err) => {
+			index.lock().unwrap().skips_due |= cursor.is_none();
+			return Ok((Vec::new(), Err(err)));
+		}
 	};
 	let mut records = Vec::with_capacity(metas.len());
 	for meta in metas {
@@ -466,15 +553,11 @@ pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index
 		if index.lock().unwrap().records.contains_key(&path) {
 			continue;
 		}
-		let record = match store.get(&path).await {
-			Ok(got) => SkipRecord::decode(got.bytes().await?)?,
-			Err(err) => {
-				if !missing(store.list(Some(&dir)), &path, None).await? {
-					return Err(err.into());
-				}
-				// Retention deleted it since it was listed.
-				continue;
-			}
+		let record = match get(store, &dir, &path).await {
+			Ok(Some(bytes)) => SkipRecord::decode(bytes)?,
+			// Retention deleted it since it was listed.
+			Ok(None) => continue,
+			Err(err) => return Ok((late, Err(err))),
 		};
 		let mut index = index.lock().unwrap();
 		for run in &record.skips {
@@ -487,87 +570,96 @@ pub(super) async fn refresh_skips<S: ObjectStore>(store: &S, index: &Mutex<Index
 			index.skips_cursor = Some(path);
 		}
 	}
-	Ok(late)
+	Ok((late, Ok(())))
 }
 
-/// Confirm that the object starting at `failed`, which a read failed on, is gone, and if so drop
-/// it and every other object the store pruned, by a listing of the whole directory. Returns
-/// whether it is gone; true without listing when another read dropped it already.
+/// Confirm which of the objects starting at `failed`, which reads failed on, are gone, and drop
+/// them and, if any is, every other object the store pruned, by a listing of the whole directory.
+/// Lists nothing when other reads dropped them all already.
 ///
 /// A store scoped to a prefix may refuse a read of a missing key rather than report it missing,
 /// and any read may fail for a while, so the failure itself proves nothing. Only a listing from
-/// the indexed object before it that ends without its key drops it; one that finds it stops
-/// there, keeping it for the next read without listing the whole track. A listing of the key
-/// itself would not do: some stores list under a prefix as a directory, finding nothing. So a
+/// the indexed object before the oldest that ends without a key drops it; one that finds them all
+/// stops there, keeping them for the next read without listing the whole track. A listing of the
+/// key itself would not do: some stores list under a prefix as a directory, finding nothing. So a
 /// key the store lists but fails to serve, as a listing lagging its deletes would, fails each
 /// read until the listing catches up.
 ///
-/// Retention prunes the oldest objects first, so the failed one is usually the oldest indexed,
-/// whose confirming listing covers the whole directory and reconciles it too.
-pub(super) async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, failed: Start) -> Result<bool> {
-	let (dir, offset, path, origin, through) = {
+/// Retention prunes the oldest objects first, so the oldest failed one is usually the oldest
+/// indexed, whose confirming listing covers the whole directory and reconciles it too.
+async fn pruned<S: ObjectStore>(store: &S, index: &Mutex<Index>, failed: &BTreeSet<Start>) -> Result<()> {
+	let (dir, offset, starts, origin, through) = {
 		let index = index.lock().unwrap();
-		let Some(stored) = index.objects.get(&failed) else {
-			return Ok(true);
+		let starts: BTreeMap<Path, Start> = failed
+			.iter()
+			.filter_map(|start| Some((index.objects.get(start)?.path.clone(), *start)))
+			.collect();
+		let Some(oldest) = starts.values().min() else {
+			return Ok(());
 		};
-		let offset = match index.objects.range(..failed).next_back() {
+		let offset = match index.objects.range(..oldest).next_back() {
 			Some((_, before)) => before.path.clone(),
 			None => index.origin.clone(),
 		};
-		(
-			index.dir.clone(),
-			offset,
-			stored.path.clone(),
-			index.origin.clone(),
-			index.known,
-		)
+		(index.dir.clone(), offset, starts, index.origin.clone(), index.known)
 	};
-	// Object stores promise no listing order, so only the listing's end shows it gone.
+	// Object stores promise no listing order, so only the listing's end shows one gone.
 	let listing = store.list_with_offset(Some(&dir), &offset);
 	let mut metas = Vec::new();
-	if !missing(listing, &path, (offset == origin).then_some(&mut metas)).await? {
-		return Ok(false);
+	let mut pending = starts.keys().cloned().collect();
+	missing(listing, &mut pending, (offset == origin).then_some(&mut metas)).await?;
+	if pending.is_empty() {
+		return Ok(());
 	}
 
 	let (listed, through) = match offset == origin {
-		true => (Ok(parse(&dir, metas)?.0), through),
+		true => (parse(&dir, metas)?.0, through),
 		false => {
 			let through = {
 				let mut index = index.lock().unwrap();
-				if !index.remove(failed) {
-					return Ok(true);
+				for path in &pending {
+					index.remove(starts[path]);
 				}
 				index.known
 			};
-			(
-				list(store, &dir, &origin, false).await.map(|listed| listed.objects),
-				through,
-			)
+			match list(store, &dir, &origin, false).await? {
+				Ok(listed) => (listed.objects, through),
+				// They are gone either way; the next read that finds another gone lists again.
+				Err(err) => {
+					tracing::warn!(%dir, %err, "archived track is unavailable to list");
+					return Ok(());
+				}
+			}
 		}
 	};
-	let mut index = index.lock().unwrap();
-	match listed {
-		Ok(objects) => index.reconcile(through, &objects),
-		// It is gone either way; the next read that finds another gone lists again.
-		Err(err) => tracing::warn!(%dir, %err, "archived track is unavailable to list"),
-	}
-	Ok(true)
+	index.lock().unwrap().reconcile(through, &listed);
+	Ok(())
 }
 
 /// List a track's directory after `cursor`, refusing anything the layout does not name, and
 /// read its `end` when `end` is set. `.info` sorts before every object key and `end` sorts after,
 /// so listing after `.info` lists everything else. Object stores promise no listing order, so it
 /// is sorted here.
-pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, end: bool) -> Result<Listed> {
-	let metas: Vec<_> = store.list_with_offset(Some(dir), cursor).try_collect().await?;
+pub(super) async fn list<S: ObjectStore>(store: &S, dir: &Path, cursor: &Path, end: bool) -> Outcome<Listed> {
+	let metas: Vec<_> = match store.list_with_offset(Some(dir), cursor).try_collect().await {
+		Ok(metas) => metas,
+		Err(err) => return Ok(Err(err)),
+	};
 	let (objects, end_path) = parse(dir, metas)?;
-	let mut listed = Listed { objects, end: None };
+	let mut listed = Listed {
+		objects,
+		..Default::default()
+	};
 	if let Some(path) = super::replay_end(end, end_path) {
 		// The producer writes every clean `end` before the broadcast's `.end`, so a track without
 		// one stopped without finishing.
-		listed.end = Some(End::decode(&store.get(&path).await?.bytes().await?)?);
+		let read = async { store.get(&path).await?.bytes().await };
+		listed.end = match read.await {
+			Ok(bytes) => Some(End::decode(&bytes)?),
+			Err(err) => return Ok(Err(err)),
+		};
 	}
-	Ok(listed)
+	Ok(Ok(listed))
 }
 
 /// Sort a listing of a track's directory into its objects, oldest first, and its `end` key,
@@ -607,23 +699,19 @@ fn parse(dir: &Path, metas: Vec<ObjectMeta>) -> Result<(Vec<Listing>, Option<Pat
 
 /// A track's `.info`, or `None` when it expired, as under a store lifecycle rule. `expired` says
 /// an earlier call confirmed that already, so a failed GET alone keeps it so.
-///
-/// A store scoped to a prefix may refuse a GET of a missing key rather than report it missing,
-/// so only a listing of the directory that ends without `.info` confirms it gone, as in
-/// [`pruned`]; one that holds it lets the GET's error stand.
-pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path, expired: bool) -> Result<Option<Info>> {
+pub(super) async fn info<S: ObjectStore>(store: &S, dir: &Path, expired: bool) -> Outcome<Option<Info>> {
 	let path = crate::path::push(dir, layout::TRACK_INFO)?;
-	let got = match store.get(&path).await {
-		Ok(got) => got,
-		Err(_) if expired => return Ok(None),
-		Err(err) => {
-			if !missing(store.list(Some(dir)), &path, None).await? {
-				return Err(err.into());
-			}
-			return Ok(None);
-		}
+	let got = match expired {
+		true => match store.get(&path).await {
+			Ok(got) => got.bytes().await.map(Some),
+			Err(_) => Ok(None),
+		},
+		false => get(store, dir, &path).await,
 	};
-	Ok(Some(Info::decode(&got.bytes().await?)?))
+	Ok(match got {
+		Ok(bytes) => Ok(bytes.map(|bytes| Info::decode(&bytes)).transpose()?),
+		Err(err) => Err(err),
+	})
 }
 
 #[cfg(test)]

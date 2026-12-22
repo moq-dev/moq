@@ -32,6 +32,11 @@
 //! live by default. A host that knows the writer has stopped can set [`Config::finished`] when
 //! opening or call [`Finisher::finish`] while serving. Both leave the store untouched.
 //!
+//! Reads of stored objects share one budget: a fixed number run at once, however many readers ask
+//! or how often, and everyone after the same object waits for one GET. The live feed's reads never
+//! wait behind the readers' fills. A refresh the store fails to list for is tried again a
+//! [`Config::refresh`] later, while the replay goes on serving what it knows.
+//!
 //! A track directory whose `.info` is gone expired, as under a store lifecycle rule that expires
 //! every object by its own age, and is skipped while every other track is served. Each refresh
 //! checks a skipped track again, serving it once its `.info` is back.
@@ -49,6 +54,7 @@
 //! ```
 
 mod index;
+mod loader;
 mod track;
 
 #[cfg(test)]
@@ -56,19 +62,19 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use moq_net::broadcast;
-use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::ObjectStore;
 
-use crate::layout::{self, End, Object};
+use crate::layout::{self, End};
 use crate::{Error, Result, Store};
-use index::{Index, Start};
+use index::Index;
+use loader::{Line, Loader};
 
 /// How a [`Consumer`] follows and caches its archive.
 #[derive(Clone, Debug)]
@@ -79,7 +85,8 @@ pub struct Config {
 	/// How often a growing archive is listed for new objects and tracks while something reads it.
 	/// An unread archive is not listed.
 	pub refresh: Duration,
-	/// The most object bytes kept in memory, so neighbouring groups come from one GET.
+	/// The most bytes of stored objects kept in memory, so neighbouring groups come from one GET. An
+	/// object of up to this size is kept. The reads in flight are not counted.
 	pub cache: u64,
 	/// Limit reads from this consumer to objects whose store last-modified time is less
 	/// than this age behind the kio wall clock. Rewriting an object restarts its window.
@@ -128,7 +135,7 @@ impl Config {
 
 /// Serves one archived broadcast until the broadcast closes.
 pub struct Consumer<S> {
-	shared: Arc<Shared<S>>,
+	loader: Arc<Loader<S>>,
 	broadcast: broadcast::Producer,
 	/// Says when the broadcast closed. With no handler, a name the archive does not hold is
 	/// not found.
@@ -158,22 +165,20 @@ impl Finisher {
 	}
 }
 
-struct Shared<S> {
-	retention: Option<Duration>,
-	store: Store<S>,
-	cache: quick_cache::sync::Cache<Path, Arc<Object>, Weight>,
-}
-
 struct Track {
-	index: Arc<Mutex<Index>>,
+	index: Arc<index::Shared>,
 	live: track::Live,
 	dynamic: moq_net::track::Requests,
 }
 
 /// Where a serving [`Consumer`]'s listing of its archive stands.
 enum Listing {
-	/// Due a refresh interval after the last, to run if the archive is read by then.
-	Scheduled(Pin<Box<kio::clock::Sleep>>),
+	/// Due a refresh interval after the last, to run if the archive is read by then. A finish runs
+	/// it early, unless it is a `retry` of one the store failed.
+	Scheduled {
+		at: Pin<Box<kio::clock::Sleep>>,
+		retry: bool,
+	},
 	/// Went a refresh interval unread, so the next reader starts one at once.
 	Paused,
 	/// Always run to completion, since it advances index cursors before its result feeds the tracks.
@@ -186,7 +191,7 @@ enum Listing {
 #[derive(Default)]
 struct Refreshed {
 	/// Tracks new since the last refresh, with their index.
-	added: Vec<(String, moq_net::track::Info, Arc<Mutex<Index>>)>,
+	added: Vec<(String, moq_net::track::Info, Arc<index::Shared>)>,
 	/// Each track's new objects, fed live from the sequence given.
 	pushes: Vec<(String, Vec<track::Update>, u64)>,
 	/// Each track's keys answered as not found that skip-only records listed since cover.
@@ -195,12 +200,16 @@ struct Refreshed {
 	ends: Option<Vec<(String, Option<End>)>>,
 	/// Every listed track still skipped for its missing `.info`.
 	expired: HashSet<String>,
+	/// The served tracks a store failure left unlisted, whose feeds stay where they are.
+	unlisted: HashSet<String>,
+	/// The last store failure, which leaves the rest of the listing for the next refresh.
+	failed: Option<Error>,
 }
 
 /// A track as a refresh starts: where its listing resumes and where its feed stands.
 struct Snapshot {
 	name: String,
-	index: Arc<Mutex<Index>>,
+	index: Arc<index::Shared>,
 	/// Whether the feed takes every new object, rather than only the newest stored group.
 	started: bool,
 	/// The newest group fed before the feed paused, which it never goes back below.
@@ -214,18 +223,9 @@ impl<S: ObjectStore> Consumer<S> {
 	/// Fails with [`Error::NotFound`] when the prefix holds no track with its `.info`, and with
 	/// [`Error::Path`] when it holds a key the layout does not name.
 	pub async fn open(store: Store<S>, broadcast: broadcast::Producer, config: Config) -> Result<Self> {
-		let shared = Arc::new(Shared {
-			retention: config.retention,
-			store,
-			cache: quick_cache::sync::Cache::with_weighter(
-				// Estimated item count; the byte capacity below is the real bound.
-				1024,
-				config.cache,
-				Weight,
-			),
-		});
+		let loader = Arc::new(Loader::new(store, config.cache, config.retention));
 		let mut consumer = Self {
-			shared,
+			loader,
 			closed: broadcast.consume(),
 			broadcast,
 			refresh: config.refresh,
@@ -235,9 +235,13 @@ impl<S: ObjectStore> Consumer<S> {
 			listed: kio::clock::now(),
 			ended: false,
 		};
-		let refreshed = refresh(consumer.shared.clone(), Vec::new(), HashSet::new(), config.finished).await?;
+		let mut refreshed = refresh(consumer.loader.clone(), Vec::new(), HashSet::new(), config.finished).await?;
+		// No earlier listing stands in for the first.
+		if let Some(err) = refreshed.failed.take() {
+			return Err(err);
+		}
 		if refreshed.added.is_empty() {
-			return Err(Error::NotFound(consumer.shared.store.prefix().to_string()));
+			return Err(Error::NotFound(consumer.loader.store.prefix().to_string()));
 		}
 		consumer.apply(refreshed)?;
 		Ok(consumer)
@@ -252,7 +256,8 @@ impl<S: ObjectStore> Consumer<S> {
 
 	/// Serve the archive until the broadcast closes, following it while it grows.
 	///
-	/// Fails when the store does, or when it holds a key or object the layout does not name. The
+	/// Fails when the store holds a key or object the layout does not name, or fails to serve the
+	/// live feed an object it lists. A failed listing is tried again at the next refresh. The
 	/// broadcast then closes before every track still live drops, so their readers end with
 	/// [`moq_net::StreamError::Unroutable`] and look for another route. Dropping the consumer instead
 	/// drops them with the broadcast left open.
@@ -266,14 +271,14 @@ impl<S: ObjectStore> Consumer<S> {
 
 	async fn serve(&mut self) -> Result<()> {
 		let mut fills = kio::Tasks::new();
-		let mut listing = self.schedule();
+		let mut listing = self.schedule(false);
 		let mut demand = self.broadcast.demand();
 		let mut wanted = false;
 
 		enum Event {
 			List { finished: bool },
 			Pause,
-			Refreshed(Result<Refreshed>),
+			Refreshed(Box<Result<Refreshed>>),
 			Closed,
 		}
 
@@ -285,7 +290,7 @@ impl<S: ObjectStore> Consumer<S> {
 				for track in self.tracks.values() {
 					while let Poll::Ready(Ok(Some(fill))) = track.dynamic.poll_requested_fill(waiter) {
 						let serve = track::serve(
-							self.shared.clone(),
+							self.loader.clone(),
 							track.index.clone(),
 							track.live.reach(),
 							track.dynamic.clone(),
@@ -297,17 +302,25 @@ impl<S: ObjectStore> Consumer<S> {
 				let _ = fills.poll(waiter);
 				let due = match &mut listing {
 					Listing::Running(refresh) => match waiter.poll_future(refresh.as_mut()) {
-						Poll::Ready(refreshed) => return Poll::Ready(Event::Refreshed(refreshed)),
+						Poll::Ready(refreshed) => return Poll::Ready(Event::Refreshed(Box::new(refreshed))),
 						Poll::Pending => None,
 					},
 					Listing::Ended => None,
-					Listing::Scheduled(_) | Listing::Paused if self.finish.poll_closed(waiter).is_ready() => {
+					Listing::Scheduled { retry: false, .. } | Listing::Paused
+						if self.finish.poll_closed(waiter).is_ready() =>
+					{
 						Some(Event::List { finished: true })
 					}
-					Listing::Scheduled(at) => waiter.poll_future(at.as_mut()).is_ready().then_some(match wanted {
-						true => Event::List { finished: false },
-						false => Event::Pause,
-					}),
+					Listing::Scheduled { at, .. } => match waiter.poll_future(at.as_mut()) {
+						Poll::Ready(()) => {
+							let finished = self.finish.is_closed();
+							Some(match wanted || finished {
+								true => Event::List { finished },
+								false => Event::Pause,
+							})
+						}
+						Poll::Pending => None,
+					},
 					Listing::Paused => wanted.then_some(Event::List { finished: false }),
 				};
 				if let Some(event) = due {
@@ -319,19 +332,24 @@ impl<S: ObjectStore> Consumer<S> {
 
 			match event {
 				Event::List { finished } => {
-					let (shared, expired) = (self.shared.clone(), self.expired.clone());
-					listing = Listing::Running(refresh(shared, self.snapshots(), expired, finished).boxed());
+					let (loader, expired) = (self.loader.clone(), self.expired.clone());
+					listing = Listing::Running(refresh(loader, self.snapshots(), expired, finished).boxed());
 				}
 				// Nobody reads, so nobody loses the live copies let go of.
 				Event::Pause => {
 					listing = Listing::Paused;
 					for track in self.tracks.values_mut() {
-						track.live.pause(self.shared.retention.is_some());
+						track.live.pause(self.loader.retention.is_some());
 					}
 				}
 				Event::Refreshed(refreshed) => {
-					self.apply(refreshed?)?;
-					listing = self.schedule();
+					let refreshed = (*refreshed)?;
+					if let Some(err) = &refreshed.failed {
+						tracing::warn!(prefix = %self.loader.store.prefix(), %err, "archive is unavailable to list, trying again");
+					}
+					let retry = refreshed.failed.is_some();
+					self.apply(refreshed)?;
+					listing = self.schedule(retry);
 				}
 				Event::Closed => return Ok(()),
 			}
@@ -339,12 +357,13 @@ impl<S: ObjectStore> Consumer<S> {
 	}
 
 	/// The next listing, a refresh interval after the last.
-	fn schedule(&self) -> Listing {
+	fn schedule(&self, retry: bool) -> Listing {
 		match self.ended {
 			true => Listing::Ended,
-			false => Listing::Scheduled(Box::pin(kio::clock::sleep_until(
-				self.listed.saturating_add(self.refresh),
-			))),
+			false => Listing::Scheduled {
+				at: Box::pin(kio::clock::sleep_until(self.listed.saturating_add(self.refresh))),
+				retry,
+			},
 		}
 	}
 
@@ -385,8 +404,10 @@ impl<S: ObjectStore> Consumer<S> {
 			}
 		}
 		// The listing is in, so a feed it found nothing for stands where it paused.
-		for track in self.tracks.values_mut() {
-			track.live.resume();
+		for (name, track) in &mut self.tracks {
+			if !refreshed.unlisted.contains(name) {
+				track.live.resume();
+			}
 		}
 		// A skip supersedes the drop that answered the key before its record was listed, so every
 		// later read agrees with a consumer opened after.
@@ -418,17 +439,27 @@ pub(crate) fn replay_end<T>(sealed: bool, marker: Option<T>) -> Option<T> {
 
 /// List the prefix for added tracks and `.end`, then each track after its newest key, and GET
 /// what each track's live feed takes next. `expired` names the tracks already confirmed to have
-/// lost their `.info`.
+/// lost their `.info`. A store failure while listing leaves what it kept from being read for the
+/// next refresh, and so the end too.
 async fn refresh<S: ObjectStore>(
-	shared: Arc<Shared<S>>,
+	loader: Arc<Loader<S>>,
 	mut tracks: Vec<Snapshot>,
 	expired: HashSet<String>,
 	mut ended: bool,
 ) -> Result<Refreshed> {
-	let store = &shared.store;
+	let store = &loader.store;
 	let prefix = store.prefix();
 	let scope = (!prefix.as_ref().is_empty()).then_some(prefix);
-	let listed = store.inner().list_with_delimiter(scope).await?;
+	let mut refreshed = Refreshed::default();
+	let listed = match store.inner().list_with_delimiter(scope).await {
+		Ok(listed) => listed,
+		Err(err) => {
+			refreshed.expired = expired;
+			refreshed.unlisted = tracks.into_iter().map(|track| track.name).collect();
+			refreshed.failed = Some(err.into());
+			return Ok(refreshed);
+		}
+	};
 
 	for object in &listed.objects {
 		match object.location.filename() {
@@ -439,7 +470,6 @@ async fn refresh<S: ObjectStore>(
 
 	// Only a v3 writer stores skip-only records, so an archive without any lists none.
 	let mut skips = false;
-	let mut refreshed = Refreshed::default();
 	for dir in listed.common_prefixes {
 		let segment = dir.filename().ok_or_else(|| Error::Path(dir.to_string()))?;
 		if segment == layout::SKIPS_DIR {
@@ -450,15 +480,22 @@ async fn refresh<S: ObjectStore>(
 		if tracks.iter().any(|track| track.name == name) {
 			continue;
 		}
-		let Some(stored) = index::info(store.inner(), &dir, expired.contains(&name)).await? else {
-			refreshed.expired.insert(name);
-			continue;
+		let stored = match index::info(store.inner(), &dir, expired.contains(&name)).await? {
+			Ok(Some(stored)) => stored,
+			Ok(None) => {
+				refreshed.expired.insert(name);
+				continue;
+			}
+			Err(err) => {
+				refreshed.failed = Some(err.into());
+				continue;
+			}
 		};
 		let info = track::info(&stored)?;
 		let skips_dir = layout::track_skips_dir(prefix, &name)?;
 		let mut index = Index::new(dir, skips_dir, &stored)?;
-		index.retention = shared.retention;
-		let index = Arc::new(Mutex::new(index));
+		index.retention = loader.retention;
+		let index = Arc::new(index::Shared::new(index));
 		refreshed.added.push((name.clone(), info, index.clone()));
 		tracks.push(Snapshot {
 			name,
@@ -471,16 +508,30 @@ async fn refresh<S: ObjectStore>(
 	let mut ends = Vec::new();
 	'tracks: for track in tracks {
 		let timed = track.index.lock().unwrap().timed();
-		let listed = index::refresh(store.inner(), &track.index, ended).await?;
+		let listed = match index::refresh(store.inner(), &track.index, ended).await? {
+			Ok(listed) => listed,
+			Err(err) => {
+				refreshed.unlisted.insert(track.name);
+				refreshed.failed = Some(err.into());
+				continue;
+			}
+		};
 		// On opening, preserve fallback candidates until the newest GET succeeds.
 		if track.started {
-			shared.expire(&mut track.index.lock().unwrap());
+			loader.expire(&mut track.index.lock().unwrap());
 		}
 		// Listed after the objects, so a skip recorded before them is known when they are fed.
 		if skips {
-			let late = index::refresh_skips(store.inner(), &track.index).await?;
+			let (late, read) = index::refresh_skips(store.inner(), &track.index).await?;
 			if !late.is_empty() {
 				refreshed.late.push((track.name.clone(), late));
+			}
+			// Without them the feed would report a recorded skip as lost, so its objects wait too.
+			if let Err(err) = read {
+				track.index.lock().unwrap().rewind(listed);
+				refreshed.unlisted.insert(track.name);
+				refreshed.failed = Some(err.into());
+				continue;
 			}
 		}
 		if ended {
@@ -505,7 +556,7 @@ async fn refresh<S: ObjectStore>(
 					let Some((start, path)) = candidate else {
 						continue 'tracks;
 					};
-					let Some(newest) = object(&shared, &track.index, &path, start, timed).await? else {
+					let Some(newest) = loader.object(&track.index, &path, start, timed, Line::Live).await? else {
 						candidate = track.index.lock().unwrap().at(start);
 						continue;
 					};
@@ -522,7 +573,7 @@ async fn refresh<S: ObjectStore>(
 		for (start, path) in objects {
 			let loaded = match &newest {
 				Some((key, object)) if *key == start => Some(object.clone()),
-				_ => object(&shared, &track.index, &path, start, timed).await?,
+				_ => loader.object(&track.index, &path, start, timed, Line::Live).await?,
 			};
 			match loaded {
 				Some(object) => fetched.push(track::Update::Media(object)),
@@ -534,78 +585,11 @@ async fn refresh<S: ObjectStore>(
 			refreshed.pushes.push((track.name, fetched, from));
 		}
 	}
-	refreshed.ends = ended.then_some(ends);
+	refreshed.ends = (ended && refreshed.failed.is_none()).then_some(ends);
 	Ok(refreshed)
-}
-
-impl<S> Shared<S> {
-	fn expire(&self, index: &mut Index) {
-		index.expire(|path| {
-			self.cache.remove(path);
-		});
-	}
-}
-
-/// The object at `path`, from the cache or one GET, checked against the key it is listed under.
-/// Only a confirming listing turns an unavailable object into a retention gap.
-async fn object<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
-	path: &Path,
-	start: Start,
-	timed: bool,
-) -> Result<Option<Arc<Object>>> {
-	if shared.retention.is_some() && !index.lock().unwrap().contains(start) {
-		return Ok(None);
-	}
-	let result = shared
-		.cache
-		.get_or_insert_async(path, async {
-			let bytes = shared.store.inner().get(path).await?.bytes().await?;
-			let object = Object::decode(bytes, timed)?;
-			let found = object.start()?;
-			if (found.group, found.frame) != start {
-				return Err(Error::Path(path.to_string()));
-			}
-			Ok(Arc::new(object))
-		})
-		.await;
-	// A fill can wait for storage across the cutoff, or race another fill's pruning.
-	if shared.retention.is_some() && result.is_ok() {
-		let mut index = index.lock().unwrap();
-		shared.expire(&mut index);
-		if !index.contains(start) {
-			shared.cache.remove(path);
-			return Ok(None);
-		}
-	}
-	match result {
-		Ok(object) => Ok(Some(object)),
-		Err(err) => match index::pruned(shared.store.inner(), index, start).await {
-			Ok(true) => Ok(None),
-			Ok(false) => {
-				tracing::warn!(%path, %err, "archived object is unavailable");
-				Err(err)
-			}
-			Err(list) => {
-				tracing::warn!(%path, %err, %list, "archived object is unavailable to read or list");
-				Err(err)
-			}
-		},
-	}
 }
 
 /// Adapt a boxed future into a [`kio::Tasks`] task.
 fn task(mut future: BoxFuture<'static, ()>) -> impl FnMut(&kio::Waiter) -> Poll<()> + Send {
 	move |waiter| waiter.poll_future(future.as_mut())
-}
-
-/// Weighs a cached object by its payload bytes plus a small per-frame overhead.
-#[derive(Clone)]
-struct Weight;
-
-impl quick_cache::Weighter<Path, Arc<Object>> for Weight {
-	fn weight(&self, _path: &Path, object: &Arc<Object>) -> u64 {
-		object.weight()
-	}
 }

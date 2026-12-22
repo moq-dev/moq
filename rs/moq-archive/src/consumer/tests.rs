@@ -10,8 +10,10 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::Info;
-use crate::layout::{At, Entry, Frame, SkipRecord};
+use crate::layout::{At, Entry, Frame, Object, SkipRecord};
 use crate::mock::{Mock, Op};
+
+mod loader;
 
 const REFRESH: Duration = Duration::from_secs(1);
 
@@ -918,10 +920,10 @@ async fn a_gapped_continuation_drops_the_open_group() {
 	);
 }
 
-/// A store failure ends the replay, closes the broadcast, then drops every served track, the
+/// A key the layout does not name ends the replay, closes the broadcast, then drops every served track, the
 /// open newest group included: a reader looks for another route.
 #[tokio::test(start_paused = true)]
-async fn a_store_failure_drops_the_served_tracks() {
+async fn an_unrecognized_key_drops_the_served_tracks() {
 	let archive = Archive::new();
 	archive.track("video", 0, true).await;
 	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
@@ -931,7 +933,7 @@ async fn a_store_failure_drops_the_served_tracks() {
 	let mut group = reader.next_group().await.unwrap().unwrap();
 	assert!(group.read_frame().await.unwrap().is_some());
 
-	archive.store.inner().fail_lists();
+	archive.raw("video/unknown", b"").await;
 	assert!(run.await.unwrap().is_err());
 	let err = group.read_frame().await.unwrap_err();
 	assert!(
@@ -1636,7 +1638,7 @@ async fn open(
 	store: &Store<Mock>,
 	broadcast: &broadcast::Producer,
 	config: Config,
-) -> (HashMap<String, Arc<Mutex<Index>>>, JoinHandle<Result<()>>) {
+) -> (HashMap<String, Arc<index::Shared>>, JoinHandle<Result<()>>) {
 	let consumer = Consumer::open(store.clone(), broadcast.clone(), config.with_refresh(REFRESH))
 		.await
 		.unwrap();
@@ -1832,6 +1834,7 @@ async fn a_reader_follows_a_real_dvr_through_its_rotations() {
 
 		let listed = index::list(store.inner(), &dir, &dir.clone().join(layout::TRACK_INFO), false)
 			.await
+			.unwrap()
 			.unwrap();
 		retained.push(listed.objects.len());
 		// Relisting halves the index back to what the store held at that listing, so the bound
@@ -2461,7 +2464,7 @@ async fn retention_racing_refresh_keeps_following() {
 		archive.object_v3("t", groups(&[1]), vec![]).await;
 		let gate = archive.store.inner().stall_gets("rec/t/");
 		let mut pending = Box::pin(refresh(
-			consumer.shared.clone(),
+			consumer.loader.clone(),
 			consumer.snapshots(),
 			HashSet::new(),
 			false,
@@ -2473,7 +2476,7 @@ async fn retention_racing_refresh_keeps_following() {
 		archive.object_v3("t", groups(&[2]), vec![]).await;
 		archive.end("t", End::Finish(At { group: 3, frame: 0 })).await;
 		archive.complete().await;
-		let next = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+		let next = refresh(consumer.loader.clone(), consumer.snapshots(), HashSet::new(), false)
 			.await
 			.unwrap();
 		consumer.apply(next).unwrap();
@@ -2496,8 +2499,8 @@ async fn stale_deletes_fail_until_confirmation_catches_up() {
 		}
 		let dir = archive.dir("t");
 		let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
-		let index = Mutex::new(Index::new(dir.clone(), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
-		index::refresh(mock, &index, false).await.unwrap();
+		let index = index::Shared::new(Index::new(dir.clone(), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+		index::refresh(mock, &index, false).await.unwrap().unwrap();
 		mock.snapshot().await;
 		archive.prune("t", 0).await;
 		mock.delete(&crate::path::push(&dir, layout::TRACK_INFO).unwrap())
@@ -2513,14 +2516,14 @@ async fn stale_deletes_fail_until_confirmation_catches_up() {
 				.common_prefixes
 				.contains(&dir)
 		);
-		assert!(index::info(mock, &dir, false).await.is_err());
-		assert!(index::refresh_skips(mock, &index).await.is_err());
-		assert!(!index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert!(index::info(mock, &dir, false).await.unwrap().is_err());
+		assert!(index::refresh_skips(mock, &index).await.unwrap().1.is_err());
+		assert!(!index.pruned(mock, (0, 0)).await.unwrap());
 		assert_eq!(index.lock().unwrap().len(), 1);
 		mock.catch_up();
-		assert!(index::info(mock, &dir, false).await.unwrap().is_none());
-		assert!(index::refresh_skips(mock, &index).await.unwrap().is_empty());
-		assert!(index::pruned(mock, &index, (0, 0)).await.unwrap());
+		assert!(index::info(mock, &dir, false).await.unwrap().unwrap().is_none());
+		assert!(index::refresh_skips(mock, &index).await.unwrap().0.is_empty());
+		assert!(index.pruned(mock, (0, 0)).await.unwrap());
 		assert_eq!(index.lock().unwrap().len(), 0);
 		mock.take();
 		mock.fail_delimiter();
@@ -2544,17 +2547,17 @@ async fn cancelled_relist_still_expires_skip_records() {
 	archive.skip_record("t", 0, std::iter::once(1..2).collect()).await;
 	let mock = archive.store.inner();
 	let skips = layout::track_skips_dir(archive.store.prefix(), "t").unwrap();
-	let index = Mutex::new(Index::new(archive.dir("t"), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
-	index::refresh(mock, &index, false).await.unwrap();
-	index::refresh_skips(mock, &index).await.unwrap();
+	let index = index::Shared::new(Index::new(archive.dir("t"), skips.clone(), &Info::new(0, None).unwrap()).unwrap());
+	index::refresh(mock, &index, false).await.unwrap().unwrap();
+	index::refresh_skips(mock, &index).await.unwrap().1.unwrap();
 	archive.prune("t", 2).await;
 	mock.delete(&crate::path::push(&skips, &layout::skip_name(0).unwrap()).unwrap())
 		.await
 		.unwrap();
 	mock.stall_offset(crate::path::push(&archive.dir("t"), layout::TRACK_INFO).unwrap());
-	assert!(index::pruned(mock, &index, (2, 0)).now_or_never().is_none());
+	assert!(index.pruned(mock, (2, 0)).now_or_never().is_none());
 	assert_eq!(index.lock().unwrap().len(), 1);
-	index::refresh_skips(mock, &index).await.unwrap();
+	index::refresh_skips(mock, &index).await.unwrap().1.unwrap();
 	assert!(index.lock().unwrap().skips.is_empty());
 }
 
@@ -2604,7 +2607,7 @@ async fn losing_a_continuation_aborts_only_that_group() {
 		let key = layout::Start { group: 0, frame: 1 }.name().unwrap();
 		let gate = archive.store.inner().stall_gets(&key);
 		let mut pending = Box::pin(refresh(
-			consumer.shared.clone(),
+			consumer.loader.clone(),
 			consumer.snapshots(),
 			HashSet::new(),
 			false,
@@ -2643,12 +2646,12 @@ async fn a_fill_can_confirm_a_missing_continuation_before_the_live_cursor() {
 	archive.object("t", 1, vec![frames(false, 1, 1..2)]).await;
 	archive.prune("t", 0).await;
 	// A fill's reconciliation sees the new continuation without advancing the feed.
-	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
+	assert!(index.pruned(archive.store.inner(), (0, 0)).await.unwrap());
 	let path = index.lock().unwrap().newest().unwrap().1;
 	archive.store.inner().delete(&path).await.unwrap();
-	assert!(index::pruned(archive.store.inner(), index, (1, 1)).await.unwrap());
+	assert!(index.pruned(archive.store.inner(), (1, 1)).await.unwrap());
 	archive.complete().await;
-	let last = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+	let last = refresh(consumer.loader.clone(), consumer.snapshots(), HashSet::new(), false)
 		.await
 		.unwrap();
 	consumer.apply(last).unwrap();
@@ -2821,7 +2824,7 @@ async fn rolling_retention_uses_a_recorders_refreshed_timestamp() {
 	archive.object("t", 0, groups(&[0])).await;
 	archive.object("t", 0, groups(&[1])).await;
 	archive.complete().await;
-	let update = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), true)
+	let update = refresh(consumer.loader.clone(), consumer.snapshots(), HashSet::new(), true)
 		.await
 		.unwrap();
 	consumer.apply(update).unwrap();
@@ -2895,8 +2898,8 @@ async fn rolling_retention_replays_continuations_already_indexed_by_a_fill() {
 	}
 	archive.prune("t", 0).await;
 	let index = &consumer.tracks["t"].index;
-	assert!(index::pruned(archive.store.inner(), index, (0, 0)).await.unwrap());
-	let update = refresh(consumer.shared.clone(), consumer.snapshots(), HashSet::new(), false)
+	assert!(index.pruned(archive.store.inner(), (0, 0)).await.unwrap());
+	let update = refresh(consumer.loader.clone(), consumer.snapshots(), HashSet::new(), false)
 		.await
 		.unwrap();
 	consumer.apply(update).unwrap();

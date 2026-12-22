@@ -1,7 +1,7 @@
 //! One served track: its live feed of what the archive gains, and fills of what it holds.
 
 use std::ops;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::Poll;
 
 use futures::future::{self, Either};
@@ -9,8 +9,8 @@ use moq_net::track::{FillGroups, Position};
 use moq_net::{Timescale, Timestamp, group, track};
 use object_store::ObjectStore;
 
-use super::Shared;
-use super::index::{Index, Start};
+use super::index::{self, Index, Start};
+use super::loader::{Line, Loader};
 use crate::layout::{At, End, Entry, Frame, Object, SkipSet};
 use crate::{Error, Info, Result};
 
@@ -534,23 +534,32 @@ impl Fill {
 /// A reader takes growing groups from the live feed, with stored frames to catch up if it
 /// needs frames the feed shed.
 pub(super) async fn serve<S: ObjectStore>(
-	shared: Arc<Shared<S>>,
-	index: Arc<Mutex<Index>>,
+	loader: Arc<Loader<S>>,
+	index: Arc<index::Shared>,
 	reach: kio::Consumer<Reach>,
 	requests: track::Requests,
 	groups: FillGroups,
 ) {
 	let mut fill = Fill { groups, requests };
 	while let Some(sequence) = fill.groups.wanted_changed().await {
-		shared.expire(&mut index.lock().unwrap());
+		loader.expire(&mut index.lock().unwrap());
 		let fill = &fill;
 		if sequence == fill.start().group && fill.is_time_start() {
-			look_up(&shared, &index, &reach, fill, sequence).await;
+			look_up(&loader, &index, &reach, fill, sequence).await;
 			continue;
 		}
-		if !serve_group(&shared, &index, &reach, fill, sequence, sequence).await {
+		if !serve_group(&loader, &index, &reach, fill, sequence, sequence).await {
 			fill.drop_groups(sequence..sequence + 1);
 		}
+	}
+}
+
+/// What `read` returns, or `None` once every reader narrowed past group `key`, which stops it: the
+/// fill moves on to the groups it still owes.
+async fn while_wanted<T>(fill: &Fill, key: u64, read: impl Future<Output = T>) -> Option<T> {
+	match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(read)).await {
+		Either::Left(_) => None,
+		Either::Right((read, _)) => Some(read),
 	}
 }
 
@@ -560,8 +569,8 @@ pub(super) async fn serve<S: ObjectStore>(
 /// archive holds none from the fill's floor through it, and refused, failing the reader until
 /// its ranges change, when the store fails or the group found can't be served.
 async fn look_up<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	reach: &kio::Consumer<Reach>,
 	fill: &Fill,
 	pts: u64,
@@ -571,15 +580,17 @@ async fn look_up<S: ObjectStore>(
 			true => Poll::Pending,
 			false => Poll::Ready(()),
 		});
-		match future::select(std::pin::pin!(fill.unwanted(pts)), std::pin::pin!(listed)).await {
-			Either::Right((Ok(()), _)) => {}
-			Either::Left(_) | Either::Right((Err(_), _)) => return,
-		}
+		let Some(Ok(())) = while_wanted(fill, pts, listed).await else {
+			return;
+		};
 	}
 	loop {
-		match search(shared, index, pts).await {
+		let Some(search) = while_wanted(fill, pts, search(loader, index, pts)).await else {
+			return;
+		};
+		match search {
 			Search::Found(sequence) if sequence >= fill.floor() => {
-				serve_group(shared, index, reach, fill, pts, sequence).await;
+				serve_group(loader, index, reach, fill, pts, sequence).await;
 				break;
 			}
 			// Nothing fed yet, as on a track asked before its first object: that object may hold
@@ -589,10 +600,9 @@ async fn look_up<S: ObjectStore>(
 					Reach::Waiting => Poll::Pending,
 					_ => Poll::Ready(()),
 				});
-				match future::select(std::pin::pin!(fill.unwanted(pts)), std::pin::pin!(fed)).await {
-					Either::Right((Ok(()), _)) => {}
-					Either::Left(_) | Either::Right((Err(_), _)) => return,
-				}
+				let Some(Ok(())) = while_wanted(fill, pts, fed).await else {
+					return;
+				};
 			}
 			// The cache holds a newer group at or before it than the archive does.
 			Search::Found(_) | Search::None => {
@@ -626,7 +636,7 @@ enum Search {
 }
 
 /// Search the index for the group containing `pts`; see [`look_up`].
-async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u64) -> Search {
+async fn search<S: ObjectStore>(loader: &Arc<Loader<S>>, index: &Arc<index::Shared>, pts: u64) -> Search {
 	let (around, timed) = {
 		let index = index.lock().unwrap();
 		(index.around(pts), index.timed())
@@ -634,7 +644,7 @@ async fn search<S: ObjectStore>(shared: &Shared<S>, index: &Mutex<Index>, pts: u
 	// Newest first, skipping a group whose head was pruned, which can't be served from its first
 	// frame.
 	for (start, path) in around {
-		let object = match load(shared, index, start, &path, timed).await {
+		let object = match load(loader, index, start, &path, timed, Line::Back).await {
 			Ok(object) => object,
 			Err(Read::Missing) => return Search::Pruned,
 			Err(Read::Failed) => return Search::Failed,
@@ -663,13 +673,14 @@ enum Read {
 /// Read an indexed object, reconciling the listing when a failed read finds that retention
 /// deleted it.
 async fn load<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	start: Start,
 	path: &object_store::path::Path,
 	timed: bool,
+	line: Line,
 ) -> std::result::Result<Arc<Object>, Read> {
-	match super::object(shared, index, path, start, timed).await {
+	match loader.object(index, path, start, timed, line).await {
 		Ok(Some(object)) => Ok(object),
 		Ok(None) => Err(Read::Missing),
 		Err(_) => Err(Read::Failed),
@@ -682,8 +693,8 @@ async fn load<S: ObjectStore>(
 ///
 /// Returns false when the archive has passed the group and has nothing to serve.
 async fn serve_group<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	reach: &kio::Consumer<Reach>,
 	fill: &Fill,
 	key: u64,
@@ -704,9 +715,9 @@ async fn serve_group<S: ObjectStore>(
 			)
 		};
 		if let Some(progress) = progress {
-			return serve_open(shared, index, &progress, fill, key, sequence, frame).await;
+			return serve_open(loader, index, &progress, fill, key, sequence, frame).await;
 		}
-		if !unlisted && serve_stored(shared, index, fill, key, sequence, settled, ended).await {
+		if !unlisted && serve_stored(loader, index, fill, key, sequence, settled, ended).await {
 			return true;
 		}
 		if settled {
@@ -716,37 +727,36 @@ async fn serve_group<S: ObjectStore>(
 			let available = state.settled(sequence) || state.supplying(sequence, frame).is_some();
 			available.then_some(()).map_or(Poll::Pending, Poll::Ready)
 		});
-		match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(waiting)).await {
-			Either::Right((Ok(()), _)) => {}
-			Either::Left(_) | Either::Right((Err(_), _)) => return true,
-		}
+		let Some(Ok(())) = while_wanted(fill, key, waiting).await else {
+			return true;
+		};
 	}
 }
 
 /// Fill an open copy from storage until its readers leave for the live copy or it ends.
 async fn serve_open<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	progress: &kio::Consumer<Progress>,
 	fill: &Fill,
 	key: u64,
 	sequence: u64,
 	frame: u64,
 ) -> bool {
-	let first = read_chunk(shared, index, sequence, frame);
-	let mut frames = match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(first)).await {
-		Either::Left(_) => return true,
-		Either::Right((Ok(frames), _)) => frames,
-		Either::Right((Err(Read::Missing), _)) => {
+	let first = read_chunk(loader, index, sequence, frame);
+	let mut chunk = match while_wanted(fill, key, first).await {
+		None => return true,
+		Some(Ok(chunk)) => chunk,
+		Some(Err(Read::Missing)) => {
 			fill.drop_groups(key..key + 1);
 			return true;
 		}
-		Either::Right((Err(Read::Failed), _)) => {
+		Some(Err(Read::Failed)) => {
 			fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
 			return true;
 		}
 	};
-	let Some(first) = frames.next() else {
+	let Some(first) = chunk.next() else {
 		fill.drop_groups(key..key + 1);
 		return true;
 	};
@@ -766,7 +776,7 @@ async fn serve_open<S: ObjectStore>(
 		fill.unwanted(key).await;
 		while let Ok(true) = demand.wanted_changed().await {}
 	};
-	let replay = replay_open(shared, index, progress, &mut producer, frames);
+	let replay = replay_open(loader, index, progress, &mut producer, Some(chunk));
 	let result = match future::select(std::pin::pin!(unwanted), std::pin::pin!(replay)).await {
 		Either::Left(_) => None,
 		Either::Right((result, _)) => Some(result),
@@ -784,23 +794,47 @@ async fn serve_open<S: ObjectStore>(
 	true
 }
 
+/// The least a reader takes before an object let go of while waiting for it is read again.
+const REREAD: u64 = 1024 * 1024;
+
+/// Write an open group's frames from `chunk` on as its readers take them, and return its end once
+/// it closes. However many readers are slow, only a fixed number keep the object they wait to write.
 async fn replay_open<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	progress: &kio::Consumer<Progress>,
 	producer: &mut group::Producer,
-	mut frames: std::vec::IntoIter<Frame>,
+	mut chunk: Option<Chunk>,
 ) -> Result<Option<u64>> {
 	let sequence = producer.start;
 	loop {
-		for frame in frames {
-			let frame = media(producer, frame)?;
-			let info = moq_net::frame::Info {
-				size: frame.payload.len() as u64,
-				timestamp: frame.timestamp,
+		if let Some(mut read) = chunk.take() {
+			let full = loop {
+				let Some(frame) = read.peek() else {
+					break None;
+				};
+				let info = moq_net::frame::Info {
+					size: frame.payload.len() as u64,
+					timestamp: timestamp(frame.timestamp, producer.timescale(), sequence)?,
+				};
+				if producer.poll_ready(&kio::Waiter::noop(), &info).is_pending() {
+					break Some(info);
+				}
+				let frame = read.next().expect("peeked");
+				producer.write_frame(media(producer, frame)?)?;
 			};
-			producer.ready(&info).await;
-			producer.write_frame(frame)?;
+			if let Some(mut info) = full {
+				if let Some(_hold) = loader.hold() {
+					producer.ready(&info).await;
+					chunk = Some(read);
+					continue;
+				}
+				// Wait for room for several small frames, since going on costs another GET once the
+				// cache lets go of the object too.
+				info.size = info.size.max(read.remaining().min(REREAD));
+				drop(read);
+				producer.ready(&info).await;
+			}
 		}
 		let next = producer.frame_count() as u64;
 		let state = progress
@@ -815,44 +849,79 @@ async fn replay_open<S: ObjectStore>(
 		{
 			return Ok(end);
 		}
-		frames = read_chunk(shared, index, sequence, next)
+		let read = read_chunk(loader, index, sequence, next)
 			.await
 			.map_err(|read| match read {
 				Read::Missing => moq_net::Error::from(moq_net::StreamError::NotFound),
 				Read::Failed => moq_net::Error::from(moq_net::StreamError::Internal),
 			})?;
-		if frames.len() == 0 {
+		if read.peek().is_none() {
 			return Err(moq_net::Error::from(moq_net::StreamError::NotFound).into());
 		}
+		chunk = Some(read);
 	}
 }
 
-/// Read a single object's remaining frames, so a slow rider holds at most one object ahead.
+/// The frames one object holds of a group, from the next one to write.
+struct Chunk {
+	object: Arc<Object>,
+	entry: usize,
+	next: usize,
+}
+
+impl Chunk {
+	fn rest(&self) -> &[Frame] {
+		self.object.entries[self.entry]
+			.frames
+			.get(self.next..)
+			.unwrap_or_default()
+	}
+
+	fn peek(&self) -> Option<&Frame> {
+		self.rest().first()
+	}
+
+	fn remaining(&self) -> u64 {
+		self.rest().iter().map(|frame| frame.payload.len() as u64).sum()
+	}
+}
+
+impl Iterator for Chunk {
+	type Item = Frame;
+
+	fn next(&mut self) -> Option<Frame> {
+		let frame = self.peek().cloned()?;
+		self.next += 1;
+		Some(frame)
+	}
+}
+
+/// Read the object holding the group's frame `frame`, from there on, so a slow rider holds at most
+/// one object ahead.
 async fn read_chunk<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	sequence: u64,
 	frame: u64,
-) -> std::result::Result<std::vec::IntoIter<Frame>, Read> {
+) -> std::result::Result<Chunk, Read> {
 	let (holding, timed) = {
 		let index = index.lock().unwrap();
 		(index.at((sequence, frame)), index.timed())
 	};
 	let (start, path) = holding.ok_or(Read::Missing)?;
-	let object = load(shared, index, start, &path, timed).await?;
-	let (entry_index, entry) = object
+	let object = load(loader, index, start, &path, timed, Line::Back).await?;
+	let entry = object
 		.entries
 		.iter()
-		.enumerate()
-		.find(|(_, entry)| entry.sequence == sequence)
+		.position(|entry| entry.sequence == sequence)
 		.ok_or(Read::Missing)?;
-	let start = if entry_index == 0 { object.frame_start } else { 0 };
-	let skip = frame
+	let start = if entry == 0 { object.frame_start } else { 0 };
+	let next = frame
 		.checked_sub(start)
 		.and_then(|skip| usize::try_from(skip).ok())
+		.filter(|next| *next <= object.entries[entry].frames.len())
 		.ok_or(Read::Missing)?;
-	let frames = entry.frames.get(skip..).ok_or(Read::Missing)?;
-	Ok(Vec::from(frames).into_iter())
+	Ok(Chunk { object, entry, next })
 }
 
 fn media(producer: &group::Producer, frame: Frame) -> Result<moq_net::frame::Frame> {
@@ -863,8 +932,8 @@ fn media(producer: &group::Producer, frame: Frame) -> Result<moq_net::frame::Fra
 /// Returns false when no complete stored run can be served from this snapshot. Past the newest
 /// stored group of a track that `ended`, the keys read as the hole up to its end.
 async fn serve_stored<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	fill: &Fill,
 	key: u64,
 	sequence: u64,
@@ -872,31 +941,42 @@ async fn serve_stored<S: ObjectStore>(
 	ended: bool,
 ) -> bool {
 	let frame = fill.frame_start(sequence);
-	let (holding, after, timed, timescale) = {
-		let index = index.lock().unwrap();
-		// A timed group is read from its first object even for a tail: one whose stored
-		// timestamps decrease anywhere is refused, which only the whole stored prefix shows.
-		// An untimed one's frames all share its key, so a tail needs only what holds it.
-		let timed = index.timed();
-		let (holding, after) = index.holding(sequence, if timed { 0 } else { frame });
-		if holding.iter().any(|(start, _)| index.torn(*start) == Some(sequence)) {
-			drop(index);
-			fill.drop_groups(sequence..sequence + 1);
+	// Held through every object of a group split across several, which nothing may keep while it
+	// waits in line for the next.
+	let mut turn = None;
+	let (holding, after, timed, timescale) = loop {
+		let snapshot = {
+			let index = index.lock().unwrap();
+			// A timed group is read from its first object even for a tail: one whose stored
+			// timestamps decrease anywhere is refused, which only the whole stored prefix shows.
+			// An untimed one's frames all share its key, so a tail needs only what holds it.
+			let timed = index.timed();
+			let (holding, after) = index.holding(sequence, if timed { 0 } else { frame });
+			if holding.iter().any(|(start, _)| index.torn(*start) == Some(sequence)) {
+				drop(index);
+				fill.drop_groups(sequence..sequence + 1);
+				return true;
+			}
+			(holding, after, timed, index.timescale)
+		};
+		if snapshot.0.len() < 2 || turn.is_some() {
+			break snapshot;
+		}
+		// Retention may prune while it waits, so look again after.
+		turn = while_wanted(fill, key, loader.turn()).await;
+		if turn.is_none() {
 			return true;
 		}
-		(holding, after, timed, index.timescale)
 	};
+	let line = if turn.is_some() { Line::Held } else { Line::Back };
 	// Past every group the index holds, which the recording may yet reach.
 	let ahead = after.is_none();
 
 	let mut objects = Vec::with_capacity(holding.len());
 	for (start, path) in &holding {
-		let load = load(shared, index, *start, path, timed);
-		let unwanted = std::pin::pin!(fill.unwanted(key));
-		let loaded = match future::select(unwanted, std::pin::pin!(load)).await {
-			// Every reader narrowed past it: the fill moves on to the groups it still owes.
-			Either::Left(_) => return true,
-			Either::Right((loaded, _)) => loaded,
+		let load = load(loader, index, *start, path, timed, line);
+		let Some(loaded) = while_wanted(fill, key, load).await else {
+			return true;
 		};
 		match loaded {
 			Ok(object) => objects.push(object),
@@ -921,19 +1001,25 @@ async fn serve_stored<S: ObjectStore>(
 			return false;
 		};
 		// Older than the oldest stored object: pruned, or never stored.
-		hole_below(shared, index, fill, key, 0, None, after).await;
+		hole_below(loader, index, fill, key, 0, true, after).await;
 		return true;
 	};
 	let Some(position) = first.entries.iter().position(|entry| entry.sequence >= sequence) else {
 		// A gap after the object's last entry.
 		let last = first.entries.last().map_or(0, |entry| entry.sequence + 1);
+		let recorded = first.skips.is_some();
 		match (holding.get(1), after) {
 			// The objects after it continue the group, whose head is gone, and bound the gap.
 			(Some((continued, _)), _) => {
 				fill.drop_groups(sequence..sequence + 1);
-				hole_below(shared, index, fill, key, last, Some(first), *continued).await;
+				let after = *continued;
+				drop((objects, turn));
+				hole_below(loader, index, fill, key, last, recorded, after).await;
 			}
-			(None, Some(after)) => hole_below(shared, index, fill, key, last, Some(first), after).await,
+			(None, Some(after)) => {
+				drop(objects);
+				hole_below(loader, index, fill, key, last, recorded, after).await;
+			}
 			// The tail, which the newest object alone bounds, as the live feed's end answers it.
 			(None, None) if ended => {
 				let hole = Hole::new(last..sequence + 1, Some(first), None, &mut index.lock().unwrap());
@@ -960,7 +1046,7 @@ async fn serve_stored<S: ObjectStore>(
 		return true;
 	}
 	// Earlier objects can age out while the last continuation is being read.
-	let deadline = if shared.retention.is_some() {
+	let deadline = if loader.retention.is_some() {
 		let index = index.lock().unwrap();
 		let deadline = index.deadline(sequence);
 		if holding.iter().any(|(start, _)| !index.contains(*start))
@@ -1077,19 +1163,20 @@ async fn serve_stored<S: ObjectStore>(
 	true
 }
 
-/// Answer the hole from `from` up to the object starting at `after`, above `lower`, which holds
-/// the group just below it, or refuse `key` for now when the store fails.
+/// Answer the hole from `from` up to the object starting at `after`, or refuse `key` for now when
+/// the store fails. `recorded` is false when a version 2 object holds the group just below it; a
+/// version 3 one there records only skips below its own last group, so it says nothing more.
 async fn hole_below<S: ObjectStore>(
-	shared: &Shared<S>,
-	index: &Mutex<Index>,
+	loader: &Arc<Loader<S>>,
+	index: &Arc<index::Shared>,
 	fill: &Fill,
 	key: u64,
 	from: u64,
-	lower: Option<&Object>,
+	recorded: bool,
 	after: Start,
 ) {
 	// A version 2 object below reads the hole as not found, whatever bounds it above.
-	if lower.is_some_and(|lower| lower.skips.is_none()) {
+	if !recorded {
 		return fill.drop_groups(from..after.0);
 	}
 	let (path, timed) = {
@@ -1099,14 +1186,13 @@ async fn hole_below<S: ObjectStore>(
 	};
 	let upper = match path {
 		Some(path) => {
-			let load = load(shared, index, after, &path, timed);
-			match future::select(std::pin::pin!(fill.unwanted(key)), std::pin::pin!(load)).await {
-				// Every reader narrowed past it.
-				Either::Left(_) => return,
-				Either::Right((Ok(object), _)) => Some(object),
+			let load = load(loader, index, after, &path, timed, Line::Back);
+			match while_wanted(fill, key, load).await {
+				None => return,
+				Some(Ok(object)) => Some(object),
 				// Pruned since it was listed, so nothing bounds the hole from above.
-				Either::Right((Err(Read::Missing), _)) => None,
-				Either::Right((Err(Read::Failed), _)) => {
+				Some(Err(Read::Missing)) => None,
+				Some(Err(Read::Failed)) => {
 					fill.refuse_groups(key..key + 1, moq_net::StreamError::Internal.into());
 					return;
 				}
@@ -1117,7 +1203,7 @@ async fn hole_below<S: ObjectStore>(
 	let Some(upper) = upper else {
 		return fill.drop_groups(from..after.0);
 	};
-	let hole = Hole::new(from..after.0, lower, Some(&upper), &mut index.lock().unwrap());
+	let hole = Hole::new(from..after.0, None, Some(&upper), &mut index.lock().unwrap());
 	fill.hole(hole);
 }
 
@@ -1199,15 +1285,9 @@ mod tests {
 		let mut group = track
 			.append_group(moq_net::frame::Frame::new(Timestamp::unscaled(0), "frame"))
 			.unwrap();
-		let shared = Shared {
-			retention: None,
-			store: crate::Store::new(Mock::memory(), "rec"),
-			cache: quick_cache::sync::Cache::with_weighter(1, 0, super::super::Weight),
-		};
-		let index = Mutex::new(index());
-		let end = replay_open(&shared, &index, &progress, &mut group, Vec::new().into_iter())
-			.await
-			.unwrap();
+		let loader = Arc::new(Loader::new(crate::Store::new(Mock::memory(), "rec"), 0, None));
+		let index = Arc::new(index::Shared::new(index()));
+		let end = replay_open(&loader, &index, &progress, &mut group, None).await.unwrap();
 		assert_eq!(end, None);
 		finish(group, end).unwrap();
 	}

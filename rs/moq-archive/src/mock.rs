@@ -42,6 +42,13 @@ struct State {
 	/// Streaming listings end with an error after every entry.
 	fail_lists: bool,
 	fail_delimiter: bool,
+	/// The next listing of each prefix fails, delimited ones included.
+	fail_next: Vec<String>,
+	/// Streaming listings wait for a permit before their first entry.
+	stall_lists: Option<Arc<tokio::sync::Semaphore>>,
+	/// GETs running now, and the most at once.
+	reading: usize,
+	peak: usize,
 	snapshot: Option<Arc<InMemory>>,
 	lose_reply: Option<String>,
 	stall_offset: Option<Path>,
@@ -170,6 +177,31 @@ impl Mock {
 		self
 	}
 
+	/// Hold every streaming listing until the returned semaphore gets a permit.
+	pub fn stall_lists(&self) -> Arc<tokio::sync::Semaphore> {
+		let gate = Arc::new(tokio::sync::Semaphore::new(0));
+		self.state().stall_lists = Some(gate.clone());
+		gate
+	}
+
+	/// Fail the next listing of exactly `prefix`, once.
+	pub fn fail_next_list(&self, prefix: &str) {
+		self.state().fail_next.push(prefix.into());
+	}
+
+	fn take_failure(&self, prefix: Option<&Path>) -> bool {
+		let prefix = prefix.map(Path::as_ref).unwrap_or_default();
+		let mut state = self.state();
+		let found = state.fail_next.iter().position(|failing| failing == prefix);
+		found.map(|index| state.fail_next.remove(index)).is_some()
+	}
+
+	/// How many GETs run now, and the most that ever did at once.
+	pub fn reading(&self) -> (usize, usize) {
+		let state = self.state();
+		(state.reading, state.peak)
+	}
+
 	pub fn unordered(&self) -> &Self {
 		self.state().unordered = true;
 		self
@@ -257,6 +289,9 @@ impl Mock {
 			prefix: prefix.map(ToString::to_string).unwrap_or_default(),
 			offset: offset.map(ToString::to_string),
 		});
+		if self.take_failure(prefix) {
+			return futures::stream::once(async { Err(unsupported("list")) }).boxed();
+		}
 		let store = self.listing_store();
 		let listed = match offset {
 			Some(offset) => store.list_with_offset(prefix, offset),
@@ -291,12 +326,40 @@ impl Mock {
 			.boxed(),
 			false => listed,
 		};
+		let listed = match state.stall_lists.clone() {
+			Some(gate) => futures::stream::once(async move {
+				gate.acquire().await.expect("stall gate closed").forget();
+				listed
+			})
+			.flatten()
+			.boxed(),
+			None => listed,
+		};
 		match state.fail_lists {
 			true => listed
 				.chain(futures::stream::once(async { Err(unsupported("list")) }))
 				.boxed(),
 			false => listed,
 		}
+	}
+}
+
+/// Counts a GET until it ends or is dropped.
+struct Reading(Mock);
+
+impl Reading {
+	fn new(mock: Mock) -> Self {
+		let mut state = mock.state();
+		state.reading += 1;
+		state.peak = state.peak.max(state.reading);
+		drop(state);
+		Self(mock)
+	}
+}
+
+impl Drop for Reading {
+	fn drop(&mut self) {
+		self.0.state().reading -= 1;
 	}
 }
 
@@ -358,6 +421,7 @@ impl ObjectStore for Mock {
 
 	async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
 		self.log(Op::Get(location.to_string()));
+		let _reading = Reading::new(self.clone());
 		let stall = self
 			.state()
 			.stall_gets
@@ -414,7 +478,7 @@ impl ObjectStore for Mock {
 
 	async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
 		self.log(Op::Delimiter(prefix.map(ToString::to_string).unwrap_or_default()));
-		if self.state().fail_delimiter {
+		if self.take_failure(prefix) || self.state().fail_delimiter {
 			return Err(unsupported("list_with_delimiter"));
 		}
 		self.listing_store().list_with_delimiter(prefix).await
