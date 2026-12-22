@@ -289,12 +289,14 @@ fn ranges_cover_only_their_groups() {
 			Some(Resolved {
 				start: 2,
 				end: Some(4),
-				floored: true
+				floored: true,
+				reach: None,
 			}),
 			Some(Resolved {
 				start: 7,
 				end: None,
-				floored: true
+				floored: true,
+				reach: None,
 			}),
 		]
 	);
@@ -318,7 +320,8 @@ fn time_anchors_name_groups_by_their_starts() {
 		vec![Some(Resolved {
 			start: 33,
 			end: Some(71),
-			floored: true
+			floored: true,
+			reach: None,
 		})]
 	);
 
@@ -377,7 +380,8 @@ fn a_live_join_starts_where_the_holdings_place_it() {
 		[Some(Resolved {
 			start: 33,
 			end: None,
-			floored: true
+			floored: true,
+			reach: None,
 		})]
 	);
 	keys.join = Some(Join::Group(66));
@@ -686,6 +690,7 @@ fn a_time_start_waits_for_a_group() {
 				start: 9,
 				end: Some(10),
 				floored: true,
+				reach: None,
 			})
 		]
 	);
@@ -698,7 +703,8 @@ fn a_time_start_waits_for_a_group() {
 		Some(Resolved {
 			start: 0,
 			end: None,
-			floored: false
+			floored: false,
+			reach: Some(2500),
 		}),
 		"3000 starts past it"
 	);
@@ -709,7 +715,8 @@ fn a_time_start_waits_for_a_group() {
 		Some(Resolved {
 			start: 2000,
 			end: None,
-			floored: true
+			floored: true,
+			reach: None,
 		})
 	);
 	assert!(window.is_settled());
@@ -724,7 +731,8 @@ fn a_time_start_waits_for_a_group() {
 		Some(Resolved {
 			start: 0,
 			end: None,
-			floored: false
+			floored: false,
+			reach: Some(2500),
 		})
 	);
 }
@@ -800,7 +808,8 @@ fn a_time_start_the_groups_cant_place_is_looked_up() {
 		[Some(Resolved {
 			start: 8000,
 			end: None,
-			floored: true
+			floored: true,
+			reach: None,
 		})]
 	);
 	assert!(window.is_settled());
@@ -818,7 +827,8 @@ fn a_time_start_the_groups_cant_place_is_looked_up() {
 		[Some(Resolved {
 			start: 500,
 			end: None,
-			floored: true
+			floored: true,
+			reach: None,
 		})]
 	);
 	assert!(window.contains(4000) && !window.missable(0).any(|run| *run.start() < 500));
@@ -847,7 +857,8 @@ fn a_dropped_lookup_starts_below_its_floor() {
 			[Some(Resolved {
 				start: 4000,
 				end: None,
-				floored: true
+				floored: true,
+				reach: None,
 			})]
 		);
 	}
@@ -919,7 +930,8 @@ fn an_unanswered_lookup_settles_with_its_time_end() {
 		[Some(Resolved {
 			start: 0,
 			end: Some(3001),
-			floored: false
+			floored: false,
+			reach: Some(500),
 		})]
 	);
 }
@@ -936,12 +948,14 @@ fn a_time_start_is_not_looked_up_without_a_history() {
 			Some(Resolved {
 				start: 4000,
 				end: None,
-				floored: true
+				floored: true,
+				reach: None,
 			}),
 			Some(Resolved {
 				start: 0,
 				end: None,
-				floored: false
+				floored: false,
+				reach: Some(500),
 			}),
 		]
 	);
@@ -978,7 +992,8 @@ fn a_time_start_before_any_group_looks_up_while_it_waits() {
 			[Some(Resolved {
 				start: 400,
 				end: None,
-				floored: true
+				floored: true,
+				reach: None,
 			})],
 			"abandoned: {abandoned}"
 		);

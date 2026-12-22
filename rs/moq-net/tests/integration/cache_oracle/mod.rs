@@ -121,6 +121,7 @@ fn a_fixed_bug_stays_fixed() {
 		"gap_closed_by_feed",
 		"history_below_cache_floor",
 		"join_on_ended_empty_copy",
+		"join_reach_across_front",
 		"landed_ahead_of_answer",
 		"lapsed_copy_served",
 		"learned_end_below_groups",

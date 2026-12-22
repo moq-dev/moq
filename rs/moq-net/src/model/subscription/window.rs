@@ -22,6 +22,8 @@ pub(crate) struct Resolved {
 	/// Whether the start names a group, rather than reaching back to the oldest one (a
 	/// time start older than every group held, or no start reaching back).
 	pub floored: bool,
+	/// The time a start that names no group reached back to, below which it asks for nothing.
+	pub reach: Option<u64>,
 }
 
 /// The groups a publisher accounted for, which [`Window::covered_by`] checks against: a
@@ -1166,6 +1168,7 @@ impl Window {
 				start,
 				end: Some(start),
 				floored: true,
+				reach: None,
 			});
 		}
 		let span = self
@@ -1176,6 +1179,7 @@ impl Window {
 			start: span.start,
 			end: span.end,
 			floored: span.floored,
+			reach: span.anchor.filter(|_| !span.floored),
 		})
 	}
 
