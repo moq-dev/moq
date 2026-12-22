@@ -130,6 +130,11 @@ gst-formula *args:
 nightly group:
     sh/gh/nightly.sh {{ quote(group) }}
 
+# Post a CI job's status, tests, and benchmarks to Kixel Quest.
+[positional-arguments]
+ci-post *args:
+    sh/gh/ci-post.sh "$@"
+
 # Convert, validate, and stage nightly benchmark history.
 [positional-arguments]
 benchmark-report *args:

@@ -111,6 +111,10 @@ retries = 0
 # Repeat each failure at the end of the run, so it isn't buried in the log.
 failure-output = "immediate-final"
 
+# Every run overwrites it; sh/rs/nextest.sh keeps each run's copy under NEXTEST_REPORTS.
+[profile.ci.junit]
+path = "junit.xml"
+
 # `just rs miri` interprets every instruction, orders of magnitude slower than
 # native, so a test that takes a second here takes minutes there. The cap still
 # turns a lost wakeup into a TIMEOUT; keep a test under it by shrinking its
