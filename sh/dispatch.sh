@@ -327,8 +327,8 @@ module text ''
 # workspace crate's license file (any case) may add a text of its own.
 module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|about\.toml|sh/notices\.sh|LICENSE-APACHE)$|^rs/.*/([Ll][Ii][Cc][Ee][Nn][CcSs][Ee]|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]|[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt]|[Nn][Oo][Tt][Ii][Cc][Ee]|[Pp][Aa][Tt][Ee][Nn][Tt][Ss])[^/]*$' \
     tools='cargo cargo-about'
-# deny.toml alone can only move its bans, which `rs lint` runs on every Rust
-# diff, so it runs those rather than the Rust build.
+# deny.toml alone can only move its bans and licenses, which `rs lint` checks on
+# every Rust diff, so it checks those rather than running the Rust build.
 module deny '^deny\.toml$' \
     tools='cargo cargo-deny'
 # No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.

@@ -255,10 +255,12 @@ android *args:
 android-test *args:
     sh/rs/android-test.sh "$@"
 
-# Check deny.toml's bans, such as one rind per binary, which only a fat-LTO release link
-# would otherwise catch. `lint` runs it; advisories change without a diff, so they stay in `audit`.
+# `lint` runs this. The bans include one rind per binary, which only a fat-LTO release link
+# would otherwise catch. Advisories change without a diff, so they stay in `audit`.
+
+# Check deny.toml's bans and licenses, for workspace and third-party crates.
 bans:
-    cargo deny --locked --log-level error check bans
+    cargo deny --locked --log-level error check bans licenses
 
 # Audit dependencies against deny.toml. Nightly: advisories land without a diff.
 audit:
