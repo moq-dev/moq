@@ -1697,8 +1697,8 @@ pub(crate) fn to_msf<E: CatalogExt>(catalog: &Catalog<E>, base: &moq_net::Path) 
 
 /// Convert the base media sections of a hang catalog into MSF tracks.
 ///
-/// MSF names a track by its absolute namespace and wire name. Refuse references that current
-/// or older readers would mistake for the catalog broadcast, including shorter suffixes.
+/// MSF names a track by its absolute namespace and wire name. Refuse a reference whose
+/// namespace readers would mistake for the catalog broadcast.
 /// A later rendition with the same identity replaces the earlier one.
 fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) -> moq_msf::Catalog<E> {
 	let mut tracks = Vec::new();
@@ -1713,11 +1713,8 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 				};
 				if target == *base {
 					None
-				} else if super::msf::names_catalog(&target, base)
-					// Older readers also treat shorter suffixes as self. Remove once moq-mux and @moq/watch ship.
-					|| super::msf::names_catalog(base, &target)
-				{
-					tracing::error!(rendition = id, %rel, %base, "some MSF readers would take this namespace as the catalog's own");
+				} else if super::msf::names_catalog(&target, base) {
+					tracing::error!(rendition = id, %rel, %base, "MSF readers would take this namespace as the catalog's own");
 					return None;
 				} else {
 					Some(target.to_string())
@@ -2111,7 +2108,7 @@ mod test {
 	}
 
 	#[test]
-	fn msf_omits_self_namespace_and_refuses_ambiguous_references() {
+	fn msf_names_a_parent_omits_self_and_refuses_longer_suffixes() {
 		let base = moq_net::Path::from_static("composition/composition");
 		let mut catalog = hang::Catalog::<()>::default();
 		for (id, reference) in [
@@ -2124,10 +2121,22 @@ mod test {
 			config.broadcast = Some(moq_net::path::Relative::new(reference).unwrap());
 			catalog.video.renditions.insert(id.into(), config);
 		}
-		let msf = to_msf_media::<()>(&catalog, &base);
-		assert_eq!(msf.tracks.len(), 1);
-		assert_eq!(msf.tracks[0].name, "self");
-		assert_eq!(msf.tracks[0].namespace, None);
+		let wire = to_msf_media::<()>(&catalog, &base).to_json().unwrap();
+		// `@moq/watch` reads the same fixture.
+		let fixture = include_str!("../../fixtures/msf-parent.json");
+		assert_eq!(
+			serde_json::from_str::<serde_json::Value>(&wire).unwrap(),
+			serde_json::from_str::<serde_json::Value>(fixture).unwrap()
+		);
+
+		let msf = moq_msf::Catalog::<()>::from_str(&wire).unwrap();
+		let restored = crate::catalog::msf::from_msf(&msf, &base).unwrap().video.renditions;
+		assert_eq!(restored.len(), 2);
+		assert_eq!(restored["self"].broadcast, None);
+		assert_eq!(
+			base.try_resolve(restored["parent"].broadcast.as_ref().unwrap()),
+			Some(moq_net::Path::from_static("composition"))
+		);
 	}
 
 	/// MSF names a track by namespace and name, but a reader keys renditions by name alone, so

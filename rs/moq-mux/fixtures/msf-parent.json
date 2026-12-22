@@ -1,0 +1,28 @@
+{
+	"version": "draft-01",
+	"tracks": [
+		{
+			"name": "parent",
+			"namespace": "composition",
+			"packaging": "loc",
+			"isLive": true,
+			"role": "video",
+			"codec": "vp8",
+			"renderGroup": 1,
+			"altGroup": 1,
+			"maxGrpSapStartingType": 1,
+			"maxObjSapStartingType": 1
+		},
+		{
+			"name": "self",
+			"packaging": "loc",
+			"isLive": true,
+			"role": "video",
+			"codec": "vp8",
+			"renderGroup": 1,
+			"altGroup": 1,
+			"maxGrpSapStartingType": 1,
+			"maxObjSapStartingType": 1
+		}
+	]
+}
