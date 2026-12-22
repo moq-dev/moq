@@ -22544,6 +22544,73 @@ fn a_range_added_behind_a_caught_up_relay_read_hands_out_what_arrives_later() {
 	assert_eq!(drain_groups(&mut subscriber), [3]);
 }
 
+/// A range added behind a reader caught up at the live edge is told of a group there the
+/// publisher's own max age already gave up, as a fresh reader of that range is.
+#[test]
+fn a_range_added_behind_a_caught_up_read_is_told_of_an_expired_group() {
+	let producer = track_producer_aged(Duration::ZERO);
+	write_group(&producer, 10_000);
+	let mut subscriber = producer.subscribe(Subscription::default().with_ranges([Range::from(Start::LATEST)]));
+	let waiter = kio::Waiter::noop();
+	assert!(subscriber.poll_drop(&waiter).is_pending());
+	assert_eq!(drain_groups(&mut subscriber), [10_000]);
+	elapse(&producer, Duration::from_secs(2));
+	write_group(&producer, 5_000);
+	assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
+	assert!(subscriber.poll_drop(&waiter).is_pending());
+	elapse(&producer, Duration::from_secs(2));
+	subscriber
+		.edit(Edit {
+			placed: Default::default(),
+			retire: Vec::new(),
+			add: vec![(1, Range::groups(0..=5_000))],
+		})
+		.unwrap();
+	let mut fresh = producer.subscribe(Subscription::default().with_ranges([Range::groups(0..=5_000)]));
+	assert!(fresh.poll_drop(&waiter).is_pending());
+	let drops = |reader: &mut Subscriber| {
+		assert_eq!(drain_groups(reader), Vec::<u64>::new());
+		let mut drops = Vec::new();
+		while let Poll::Ready(drop) = reader.poll_drop(&waiter) {
+			drops.push(drop);
+		}
+		drops
+	};
+	let told = drops(&mut subscriber);
+	assert!(matches!(told[..], [(ops::Range { start: 5_000, end: 5_001 }, _)]), "{told:?}");
+	assert_eq!(told, drops(&mut fresh));
+}
+
+/// A range added behind a reader caught up at the live edge is told of a group there its
+/// publisher aborted before the range asked, whatever arrived after it.
+#[test]
+fn a_range_added_behind_a_caught_up_read_is_told_of_an_aborted_group() {
+	for later in [18, 45] {
+		let producer = track_producer("test", Info::default().with_max_age(None));
+		let open = framed(&producer, 0, 1);
+		framed(&producer, 18, 1).finish().unwrap();
+		let mut subscriber = producer.subscribe(live_join());
+		let waiter = kio::Waiter::noop();
+		assert_eq!(drain_groups(&mut subscriber), [18]);
+		assert!(subscriber.poll_drop(&waiter).is_pending());
+		open.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
+		if later != 18 {
+			framed(&producer, later, 1).finish().unwrap();
+			assert_eq!(drain_groups(&mut subscriber), [later]);
+			while subscriber.poll_drop(&waiter).is_ready() {}
+		}
+		subscriber
+			.edit(Edit {
+				placed: Default::default(),
+				retire: Vec::new(),
+				add: vec![(1, Range::groups(0..=0))],
+			})
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
+		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((0..1, Hole::Drop)), "{later}");
+	}
+}
+
 /// A time range added behind a reader caught up at the live edge hands out the group its
 /// lookup finds, though the reader's budget folded that gap before any range held it: the
 /// window moves when the answer lands, not when the ranges change.

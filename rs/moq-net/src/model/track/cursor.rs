@@ -1195,6 +1195,10 @@ impl DropScan {
 				_ => None,
 			};
 			self.scanned = Some(scan);
+			// Whatever the window still holds none of goes back below.
+			for (run, hole) in std::mem::take(&mut record.unasked) {
+				DropCursor::give_up(record, run, hole);
+			}
 			self.missable = window.missable_groups().cloned();
 			self.groups = window.groups().cloned();
 			match grown {
@@ -1265,6 +1269,13 @@ impl DropScan {
 				Hole::Skip => window.clip(from..end),
 				_ => window.clip_missable(from..end),
 			};
+			// The track keeps its own runs for the scan a moved window makes.
+			let unasked = from..clipped.as_ref().map_or(end, |clipped| clipped.start);
+			if !pending.received && pending.hole != Hole::Skip && !unasked.is_empty() {
+				for untold in record.untold(unasked).iter() {
+					record.unasked.insert(untold.clone(), pending.hole.clone());
+				}
+			}
 			let Some(clipped) = clipped else {
 				continue;
 			};
@@ -1465,6 +1476,7 @@ impl Cursor {
 			&& self.filter.lookups.is_empty()
 			&& self.filter.refused.is_none()
 			&& self.record.pending.is_empty()
+			&& self.record.unasked.is_empty()
 			&& self.drops.as_ref().is_some_and(|drops| drops.cursor.is_none())
 		{
 			let from = self.next_key.max(self.floor());
@@ -1509,6 +1521,11 @@ impl Cursor {
 		// again.
 		if (self.filter.revision, self.fill_view()) != walks {
 			idle::Idle::reopen(&mut self.idle);
+		}
+		// What a wider budget offers again is no verdict to report to the range that widened it.
+		if !self.record.unasked.is_empty() {
+			let drift = self.drift(&self.state.read(), &self.servable, self.filter.window.budget());
+			self.reoffer(&drift.budget);
 		}
 		// A cap at or below the floor leaves nothing to report, not a reversed span.
 		let floor = self.floor();
@@ -2413,6 +2430,7 @@ impl Cursor {
 			misses.reopen(span.clone());
 		}
 		self.record.written_off.remove(span.clone());
+		self.record.unasked.remove(span.clone());
 		if self.drops.is_some() {
 			let old: Vec<_> = self
 				.record

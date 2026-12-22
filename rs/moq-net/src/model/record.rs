@@ -36,6 +36,9 @@ pub(crate) struct Record {
 	/// Keys given up and not reported yet, with why: stale skips, cuts, and upstream skips
 	/// and drops.
 	pub(super) pending: RangeMap<u64, Pending>,
+	/// Keys this reader gave up while none of its ranges could miss them, with why. A range
+	/// reaching them later is owed the verdict, as they are never offered again.
+	pub(super) unasked: RangeMap<u64, Hole>,
 	/// Every key already reported, with how.
 	pub(super) reported: RangeMap<u64, Report>,
 	/// Everything below was settled for good and folded away, under pool pressure or past
@@ -353,6 +356,7 @@ impl Record {
 			+ self.skipped.runs()
 			+ self.written_off.len()
 			+ self.pending.len()
+			+ self.unasked.len()
 			+ self.reported.len()) as u64
 	}
 
@@ -724,6 +728,7 @@ impl Record {
 		self.skipped.forget(0..floor);
 		self.written_off.remove(0..floor);
 		self.pending.remove(0..floor);
+		self.unasked.remove(0..floor);
 		self.reported.remove(0..floor);
 	}
 
@@ -732,6 +737,7 @@ impl Record {
 		self.delivered.insert_run(stretch.clone());
 		self.skipped.forget(stretch.clone());
 		self.written_off.remove(stretch.clone());
+		self.unasked.remove(stretch.clone());
 		self.reported.insert(stretch, Report::Final);
 	}
 
@@ -928,6 +934,10 @@ impl Record {
 				.overlapping(&(from..u64::MAX))
 				.next()
 				.map(|(run, _)| run.start.max(from)),
+			self.unasked
+				.overlapping(&(from..u64::MAX))
+				.next()
+				.map(|(run, _)| run.start.max(from)),
 			self.delivered.next_unjudged(from).map(|run| run.start),
 			beside.next_open(from),
 		]
@@ -944,6 +954,7 @@ impl Record {
 			self.skipped.run_end(key),
 			self.written_off.get(&key).map(|run| run.end),
 			self.pending.get_key_value(&key).map(|(run, _)| run.end),
+			self.unasked.get_key_value(&key).map(|(run, _)| run.end),
 			self.delivered
 				.next_unjudged(key)
 				.filter(|run| run.start == key)
