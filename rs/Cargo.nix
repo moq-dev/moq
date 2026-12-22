@@ -20960,6 +20960,12 @@ rec {
             packageId = "pem";
           }
           {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
             name = "rcgen";
             packageId = "rcgen";
             usesDefaultFeatures = false;

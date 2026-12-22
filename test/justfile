@@ -401,6 +401,10 @@ route-bench:
 route-race:
     bash ../sh/local.sh bash route-race.sh
 
+# Run fault schedules against a simulated cluster from a fresh replayable seed.
+fault-schedules:
+    bash ../sh/local.sh bash fault-schedules.sh
+
 # The TypeScript qmux peer as client and server against the in-tree Rust qmux
 # interop examples, per draft. The manifest path names the in-tree crate, which
 # shares its package name with the 0.6 release its tests interoperate with.

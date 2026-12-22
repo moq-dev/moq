@@ -4698,6 +4698,7 @@ dependencies = [
  "moq-uring",
  "pem",
  "prometheus-client",
+ "proptest",
  "qmux 0.8.3",
  "rand 0.10.5",
  "rcgen",
