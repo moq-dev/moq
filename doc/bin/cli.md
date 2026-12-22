@@ -60,10 +60,10 @@ broadcast. A `?jwt=` in the URL still works, and is how a token reaches a
 relay that predates `--connect-token`. A process can
 instead host sessions with `--listen`, or both at once, admitting clients the
 way the relay does (see [Authentication](/bin/relay/auth)). A listening publisher's
-encoders each follow the most congested session reading their track, as a
+video encoders each follow the most congested session reading their track, as a
 `--connect` publisher's follow its uplink, so they back off for it and recover once
 it clears or leaves. A slow viewer playing only the audio doesn't lower the video
-others watch. Listening imports and
+others watch. Audio keeps its configured bitrate. Listening imports and
 exports share the relay's shutdown behavior: SIGINT or SIGTERM sends accepted
 sessions a reconnect-to-me GOAWAY and waits up to `--drain-timeout` (default
 `10s`), exiting once they have all left. Sessions still open when the window
