@@ -75,17 +75,16 @@ fn stepping(mux: &mut Mux) -> Vec<u8> {
 /// once a first run of them has given every buffer its size.
 fn allocated(entries: usize) -> Vec<(&'static str, usize)> {
 	let mut out = Vec::new();
-	let readers: [(_, _, fn(&mut Mux) -> Vec<u8>); 3] = [
-		("import", None, repeats),
-		("selected", Some(1), repeats),
-		("lookahead", None, stepping),
-	];
-	for (name, program, data) in readers {
+	for (name, program, steps) in [
+		("import", None, false),
+		("selected", Some(1), false),
+		("lookahead", None, true),
+	] {
 		let mut mux = opening(entries);
 		let (mut import, _catalog) = import(program);
 		import.decode_at(&mux.out, None).unwrap();
 		import.decode_at(&repeats(&mut mux), None).unwrap();
-		let data = data(&mut mux);
+		let data = if steps { stepping(&mut mux) } else { repeats(&mut mux) };
 		let (_, usage) = measure(|| import.decode_at(&data, None).unwrap());
 		out.push((name, usage.allocated));
 	}

@@ -1193,7 +1193,7 @@ mod tests {
 	async fn a_wrap_merges_at_the_cost_of_what_arrived() {
 		let merge = |last: u8| {
 			let (mut capture, _) = capture();
-			let mut input = Input::new(&mut capture);
+			let input = Input::new(&mut capture);
 			// The first four bytes are the EIT's scope.
 			let section =
 				|number, fill| -> Bytes { psi::section(0x50, 1, 0, number, last, &[0, 0, 0, 0, fill]).into() };
