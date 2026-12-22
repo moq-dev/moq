@@ -37,7 +37,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- ci: seven scheduled `Video quality` runs on `main` since [moq-dev/moq#10782](https://github.com/moq-dev/moq/pull/10782) merged (2026-12-07). Check with `gh run list --workflow weekly.yml --branch main --event schedule --limit 10` and include retained pre-split runs from `nightly.yml`. Verify seven runs include `Video quality` and its `video-quality-run` artifact.
+- ci: seven scheduled `Video quality` runs on `main` since [moq-dev/moq#10782](https://github.com/moq-dev/moq/pull/10782) merged (2026-12-07). Check with `gh run list --branch main --event schedule --limit 100` for `nightly.yml`'s runs titled `Nightly (weekly)` and the retired `weekly.yml`'s, and include retained pre-split runs from `nightly.yml`. Verify seven runs include `Video quality` and its `video-quality-run` artifact.
 
 ## Related
 

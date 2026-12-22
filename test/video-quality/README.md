@@ -10,7 +10,7 @@ encoder's quality or a new pop at a keyframe then fails the weekly run.
 just test video-quality                                     # every clip, encoder and transcode rows
 just test video-quality --list                              # what it would run
 just test video-quality --clips screen,zoom --kinds encode  # a narrower run
-just test video-quality --enforce --host ubuntu-24.04-arm   # fail on that host's budgets, as Weekly does
+just test video-quality --enforce --host ubuntu-24.04-arm   # fail on that host's budgets, as Nightly does weekly
 HARNESS_KEEP=1 just test video-quality                      # keep the per-frame reports and plots
 ```
 
@@ -136,7 +136,7 @@ file records where each host's numbers came from.
 
 ## Weekly
 
-The `Video quality` job in `.github/workflows/suite-weekly.yml` runs every row on
+The `Video quality` job in `.github/workflows/suite-bench.yml` runs every row on
 `ubuntu-24.04-arm` under `--enforce`. On `main` it runs in the `corpus`
 Environment, which admits only `main`, first reads `probe.txt` from the private
 bucket, and includes the private clips; a dispatch on another branch gets no

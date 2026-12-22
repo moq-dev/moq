@@ -19,7 +19,7 @@ This suite installs the published moq packages and checks that they exchange med
 
 Hang media, Cloudflare, and moxygen each have their own lane.
 
-CI runs the matrix nightly, on pushes to `main` that touch `test/smoke/`, and on dispatch: [`.github/workflows/smoke.yml`](../../.github/workflows/smoke.yml).
+Nightly runs the lanes `main` can break when it changes them and every lane weekly, [Release smoke](../../.github/workflows/release-smoke.yml) runs the published lanes after each publish, and pushes to `main` that touch `test/smoke/` run all of [`smoke.yml`](../../.github/workflows/smoke.yml), as a dispatch does.
 
 ## Clients
 

@@ -837,7 +837,7 @@ def root(site):
 <ul>"""
         + "".join(reports)
         + """</ul>
-<p><a href="https://github.com/moq-dev/moq/actions/workflows/weekly.yml">Weekly runs</a></p>
+<p><a href="https://github.com/moq-dev/moq/actions/workflows/nightly.yml">Nightly runs</a></p>
 </html>
 """
     )

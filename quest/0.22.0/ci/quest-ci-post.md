@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every moq job that uploads a `kixel-metrics*` artifact (`suite-weekly.yml` via `weekly.yml`, `instructions.yml`, and moq's own `.github/workflows/platform.yml`) also posts its status, JUnit results, and benchmark points to the self-hosted visibility server with `quest ci post`, which replaces the legacy Kixel Quest Worker. The artifact uploads, except the [batch count](/quest/0.22.0/landing-counts/batch-count.md) report, go once the Worker retires.
+Every moq job that uploads a `kixel-metrics*` artifact (`suite-bench.yml` and `instructions.yml`, which `nightly.yml` calls, and moq's own `.github/workflows/platform.yml`) also posts its status, JUnit results, and benchmark points to the self-hosted visibility server with `quest ci post`, which replaces the legacy Kixel Quest Worker. The artifact uploads, except the [batch count](/quest/0.22.0/landing-counts/batch-count.md) report, go once the Worker retires.
 
 ## Plan
 

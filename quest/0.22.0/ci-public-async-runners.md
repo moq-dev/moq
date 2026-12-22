@@ -6,7 +6,7 @@ Move `moq`'s trusted async x86_64 Linux CI jobs (`nightly`'s six x86_64 reusable
 
 ## Plan
 
-Decided 2026-12-12 (maintainer, [kixel-ai/dotfiles#993](https://github.com/kixel-ai/dotfiles/pull/993)): ✅ move trusted async x86_64 Linux CI jobs onto `azure-ci`'s low-priority `public-async` slots; keep releases, publishing, measurement jobs, and ARM/macOS/Windows legs on hosted runners; keep GitHub `schedule:` triggers while leaving batching to `kixel-ai/quest`'s `nightly-batch`.
+Decided 2026-12-12 (maintainer, [kixel-ai/dotfiles#993](https://github.com/kixel-ai/dotfiles/pull/993)): ✅ move trusted async x86_64 Linux CI jobs onto `azure-ci`'s low-priority `public-async` slots; keep releases, publishing, measurement jobs, and ARM/macOS/Windows legs on hosted runners; keep GitHub `schedule:` triggers while leaving batching to [Nightly's batch step](https://github.com/moq-dev/moq/pull/12852).
 
 Implementation:
 1. **Allowlist the reusable workflows upstream first:** GitHub runner-group workflow restrictions match the workflow file that defines each job (`job_workflow_ref`, as `public.moq-dev` already does by allowlisting `queue-build.yml` rather than `queue.yml`). Before switching `nightly`'s six reusable workflows (`ietf-conformance.yml`, `quic-interop.yml`, `runner-vm.yml`, `android.yml`, `c.yml`, `cpp.yml`), add those six main-pinned paths to `kixel-ai/dotfiles`'s `nixos/modules/ci-public-workflows.nix` and update the live `public-async` runner group's `selected_workflows` (and remove `instructions.yml` from that list).
@@ -38,4 +38,3 @@ Implementation:
 ## Related
 
 - [20-minute release checks](/quest/0.22.0/ci/release-checks-fast.md) - signal-only nightly batching (#10164)
-- [6-hour signal-only batches](/quest/0.22.0/ci/nightly-batch.md) - cadence and batching for scheduled workflows

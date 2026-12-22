@@ -14,7 +14,7 @@ Implementation guidance:
 
 - **APK reuse:** download the shared `arm64-v8a` app and `androidTest` APK artifact built once per nightly run (matching [firebase-test-lab.md](/quest/0.22.x/android-device-tests/firebase-test-lab.md)) so BrowserStack runs the identical artifacts without duplicating Rust or Gradle builds, while keeping its credentials and pass/fail status independent of Test Lab.
 - **REST runner script:** add a small runner script (e.g., `sh/gh/browserstack-android.py` with unit tests registered in `quest.toml`) that uploads both APKs (`/app-automate/espresso/v2/app` and `/app-automate/espresso/v2/test-suite`), starts a build (`/app-automate/espresso/v2/build`) against the checked-in list of confirmed non-Test-Lab physical devices, polls until completion, downloads session logs and JUnit XML on failure, and exits non-zero if any device fails.
-- **Auth & workflow:** read `BROWSERSTACK_USERNAME` and `BROWSERSTACK_ACCESS_KEY` from a `main`-only GitHub Environment (mirrored in Bitwarden via `bws`, never exposed to PRs or forks). Wire the job as a reusable workflow called from `.github/workflows/nightly-signal.yml` and cover it in `alert.yml` + `just gh check`.
+- **Auth & workflow:** read `BROWSERSTACK_USERNAME` and `BROWSERSTACK_ACCESS_KEY` from a `main`-only GitHub Environment (mirrored in Bitwarden via `bws`, never exposed to PRs or forks). Wire the job as a reusable workflow called from `.github/workflows/nightly.yml` and declare it in `.github/suites.toml` (`just gh check` holds them together).
 - **Verification:** run `workflow_dispatch` on `main` against the live BrowserStack device list and confirm both a green pass and loud failure reporting with captured logs.
 
 Public API: none. Wire: none.
@@ -28,4 +28,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Firebase Test Lab nightly runs](/quest/0.22.x/android-device-tests/firebase-test-lab.md) - primary cloud farm whose live catalog establishes which OEM/SoC gaps BrowserStack fills and shares the nightly APK artifact
-- [Nightly batches scoped to what changed](/quest/0.22.0/ci/nightly-batch.md) - reunifies signal-only suites and scopes inputs

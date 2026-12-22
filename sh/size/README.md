@@ -11,8 +11,8 @@ date and commit. Download those runs' `nightly-size-history` artifacts for
 `sizes.json` and JS metafiles before rebuilding: the release sizes are actual
 uploaded archives, and a local build on another platform is not a replacement.
 
-Shipping sizes skips runs with failed release producers. It reads the triggering
-Nightly run, so the sizes are the shipping artifacts for every
+Nightly's `sizes` suite needs the release dry runs that build them, so a failed
+one skips it. It reads its own run, so the sizes are the shipping artifacts for every
 release target, Linux `x86_64` and `aarch64` included, without rebuilding them. Any
 retained run works locally too. Each release job's `Build` step durations are
 recorded and summarized but never compared, since hosted build time is noisy.
@@ -58,7 +58,7 @@ gh api --paginate 'repos/{owner}/{repo}/actions/artifacts?name=nightly-size-hist
     --jq '.artifacts[].id' | xargs -I{} gh api -X DELETE 'repos/{owner}/{repo}/actions/artifacts/{}'
 ```
 
-A regression fails Shipping sizes and reaches the alert workflow. The job
+A regression fails Shipping sizes and opens the suite's incident. The job
 summary carries the byte counts, build times and FFI crate attribution, the
 latter from the symbol-preserving `profiling` profile. The latest available byte counts each week
 also join the [benchmark table](https://git.moq.dev/bench/), whose history

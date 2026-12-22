@@ -11,7 +11,7 @@ Non-goals: pure-TS wire/PSI/SI/PES/step/schedule fuzzing inside `kodecs-mpegts` 
 Amended 2026-12-07 (maintainer, `/quest-plan` on `kodecs-mpegts`): ✅ migrated pure-TS parser/scheduler fuzzing to [moq-dev/kodecs#220](https://github.com/moq-dev/kodecs/issues/220), keeping `moq-mux`'s `Catalog<ts::Ext>`, `Passthrough`, `Programs`, `Republish`, `Export`, and `Release` MoQ-surface fuzzing here.
 
 Today `fuzz::ts` (`rs/moq-mux/src/fuzz.rs`) runs with `Catalog<()>` (`supports_mpegts = false`), leaving the MoQ `ts::Ext` catalog, `passthrough.rs`, `programs.rs`, `republish.rs`, `export.rs`, and `release.rs` adapter paths unfuzzed.
-moq-srt's `srt` target (`rs/moq-srt/src/fuzz.rs`) reaches `Passthrough`, `Republish`, and `Programs` through its publisher, asserting only that a broadcast is announced after its catalog and moq-mux's heap bound: this quest adds the `ts::Ext`, packet, and export invariants. The fuzz matrix lives in `.github/workflows/suite-weekly.yml`.
+moq-srt's `srt` target (`rs/moq-srt/src/fuzz.rs`) reaches `Passthrough`, `Republish`, and `Programs` through its publisher, asserting only that a broadcast is announced after its catalog and moq-mux's heap bound: this quest adds the `ts::Ext`, packet, and export invariants. The fuzz matrix lives in `.github/workflows/suite-fuzz.yml`.
 
 Implementation guidance:
 - Upgrade `fuzz::ts` to use `Catalog<ts::Ext>` (or add `ts_ext`, `ts_passthrough`, `ts_programs`, and `ts_export` targets in `fuzz/fuzz_targets/moq-mux/` and `fuzz/Cargo.toml`).

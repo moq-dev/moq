@@ -231,7 +231,7 @@ merge to `main` that changes their inputs, for x86 Linux, ARM Linux, and ARM mac
 build closure from `nix develop --profile`, uploading only missing paths, plus
 `moq-libav`, its wasm build, and its downloaded sources, which `bun install`
 builds outside the dev shell. Both Linux runners also publish the pinned
-`.#swole` benchmark runner for Instructions and Weekly.
+`.#swole` benchmark runner for Instructions and the weekly benchmarks.
 
 On every push to `main`, `cache.yml` publishes `moq-relay`, `moq`, `moq-boy`
 and `moq-shaper` on x86_64 and aarch64 Linux. Each runner finishes its active

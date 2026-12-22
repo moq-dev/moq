@@ -193,7 +193,7 @@ decoder asks, not the target), so it adds no upstream subscription demand and st
 the target.
 Groups drain concurrently, so an earlier stalled group cannot hide a later arrival. Capture
 errors void the row. Capture adds local decoding and recording work; it is off by default and
-on in Weekly so a run preserves the inputs for diagnosis. It also records native main-thread
+on in the weekly job so a run preserves the inputs for diagnosis. It also records native main-thread
 long tasks in `<tag>.longtasks.json`, on the same viewer clock. `--trace` implies capture and adds a
 Chromium GC timeline in `<tag>.trace.json` and sampled CPU profile in `<tag>.profile.json`.
 Tracing can perturb playback; compare it with a separate

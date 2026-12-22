@@ -55,7 +55,7 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- moq-dev/moq: seven scheduled runs on `main` with the `A/V under bufferbloat` step of the `Audio quality` job, each keeping its `audio-quality-run` artifact (check `gh run list --workflow weekly.yml --branch main --event schedule` and count retained pre-split runs from `nightly.yml` too). Leave out runs from between [#12313](https://github.com/moq-dev/moq/pull/12313) and the fix for [#12820](https://github.com/moq-dev/moq/issues/12820): they report `0` switches and no downgrade or upgrade time.
+- moq-dev/moq: seven scheduled runs on `main` with the `A/V under bufferbloat` step of the `Audio quality` job, each keeping its `audio-quality-run` artifact (check `gh run list --branch main --event schedule --limit 100` for `nightly.yml`'s runs titled `Nightly (weekly)` and the retired `weekly.yml`'s, and count retained pre-split runs from `nightly.yml` too). Leave out runs from between [#12313](https://github.com/moq-dev/moq/pull/12313) and the fix for [#12820](https://github.com/moq-dev/moq/issues/12820): they report `0` switches and no downgrade or upgrade time.
 
 ## Related
 
