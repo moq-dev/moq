@@ -15596,6 +15596,12 @@ rec {
             packageId = "klaw";
           }
           {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
+          }
+          {
             name = "serde_json";
             packageId = "serde_json";
           }
