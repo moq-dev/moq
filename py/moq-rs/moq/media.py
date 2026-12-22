@@ -63,6 +63,13 @@ class Timebase:
     def __init__(self, broadcast: BroadcastProducer) -> None:
         self._inner = MoqMediaTimebase(broadcast._inner)
 
+    def close(self) -> None:
+        """Release the timebase now; existing imports keep their offset.
+
+        A later import naming it raises ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
+
 
 @dataclass(frozen=True)
 class ContainerInit:
@@ -262,6 +269,13 @@ class TrackProducer:
         """Finish publishing and flush a clean end to subscribers."""
         self._inner.finish()
 
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        Later calls raise ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
+
 
 class ContainerProducer:
     """Publish a container, which demuxes and publishes its own tracks.
@@ -329,6 +343,13 @@ class TrackStreamProducer:
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers."""
         self._inner.finish()
+
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        Later calls raise ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
 
 
 def _rendition(id: str, rendition: Video | Audio) -> MoqRendition:

@@ -477,6 +477,14 @@ impl MoqAudioEncoder {
 			packets: audio_packets(finish.into_packets()),
 		})
 	}
+
+	/// Release the codec, dropping any packet not yet received, as dropping the handle does but
+	/// without waiting for a garbage collector. A call in flight finishes first. Later calls fail
+	/// with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		let encoder = self.inner.lock().unwrap().take();
+		drop(encoder);
+	}
 }
 
 impl From<moq_audio::Frame> for MoqAudioFrame {
@@ -552,6 +560,13 @@ impl MoqAudioProducer {
 	/// A watch-only handle to whether this audio track has subscribers.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		Ok(MoqTrackDemand::new(self.track_demand()?))
+	}
+
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. A write in flight finishes first. Later calls fail with `Closed`;
+	/// closing again is a no-op.
+	pub fn close(&self) {
+		crate::producer::Child::close(self);
 	}
 
 	/// Re-anchor the timeline to the next frame's timestamp.
@@ -1128,6 +1143,17 @@ mod tests {
 			bitrate: None,
 			frame_duration,
 		}
+	}
+
+	#[tokio::test]
+	async fn a_closed_encoder_refuses_calls() {
+		let encoder = MoqAudioEncoder::open(opus_output(None)).await.unwrap();
+		encoder.close();
+		encoder.close();
+		assert!(encoder.inner.lock().unwrap().is_none(), "the codec outlived the close");
+		assert!(matches!(encoder.encode(vec![0.0; 1920]).await, Err(MoqError::Closed)));
+		assert!(matches!(encoder.receive(), Err(MoqError::Closed)));
+		assert!(matches!(encoder.finish(Vec::new()).await, Err(MoqError::Closed)));
 	}
 
 	#[tokio::test]
