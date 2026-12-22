@@ -652,7 +652,8 @@ impl Session {
 		self.work.poll_idle_changed(waiter, idle)
 	}
 
-	/// Whether the peer was heard lately, or `None` on a transport that can't probe it, such as
+	/// Whether the peer still hears us and is heard, as far as the transport can tell, or
+	/// `None` on a transport that can't probe it, such as
 	/// browser WebTransport or qmux draft-00; see [`Liveness`].
 	pub fn liveness(&self) -> Option<Liveness> {
 		self.liveness.as_ref().map(|liveness| *liveness.read())

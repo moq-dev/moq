@@ -334,7 +334,7 @@ impl Running {
 		if subscriber.draining.going_away.poll(waiter).is_ready() {
 			self.routed.goaway();
 		}
-		// A stale peer's routes rank as draining until it is heard again, without the
+		// A stale peer's routes rank as draining until it is live again, without the
 		// GOAWAY's lasting word to the mesh.
 		while let Poll::Ready(stale) = subscriber.draining.poll_stale(waiter, self.stale) {
 			self.stale = stale;

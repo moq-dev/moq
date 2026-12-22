@@ -756,10 +756,10 @@ impl RouteInfo {
 
 	/// Whether the route ranks below every other available one, whatever its priority or
 	/// cost, yet above one held unavailable, and still serves when nothing else does: the
-	/// session it arrived on is going away (the peer sent a GOAWAY), or went unheard for twice
-	/// its PING interval (its transport reports it stale), or a lite-07 path to its origin
+	/// session it arrived on is going away (the peer sent a GOAWAY), or its transport
+	/// reports the peer stale, or a lite-07 path to its origin
 	/// crosses such a session.
-	/// A stale session's routes stop draining once it is heard again.
+	/// A stale session's routes stop draining once the peer is live again.
 	///
 	/// A ranking state, never a saturated metric: a relay advertises a draining route at its
 	/// real cost, and only lite-07 carries the flag on the wire.

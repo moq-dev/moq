@@ -4865,8 +4865,8 @@ impl Announced {
 		}
 	}
 
-	/// Rank every attached route last (the peer sent a GOAWAY or is stale), or not (it was
-	/// heard again).
+	/// Rank every attached route last (the peer sent a GOAWAY or is stale), or not (it is
+	/// live again).
 	fn drain(&mut self, draining: bool) {
 		self.draining = draining;
 		for held in self.routes.values_mut() {
