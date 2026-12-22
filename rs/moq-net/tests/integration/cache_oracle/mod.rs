@@ -130,6 +130,8 @@ fn a_fixed_bug_stays_fixed() {
 		"time_in_retracted_group",
 		"told_drop_widened",
 		"unplaced_time_feeds_from_itself",
+		"withheld_join",
+		"withheld_join_largest",
 		"written_off_group_evicted",
 	];
 	for (name, case) in cases {
