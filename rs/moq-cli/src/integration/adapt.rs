@@ -268,7 +268,7 @@ impl Viewer {
 /// When each frame of a track arrived and its size, unsubscribing on drop.
 struct Frames {
 	seen: std::sync::Arc<std::sync::Mutex<Vec<(Instant, usize)>>>,
-	_reading: tokio_util::task::AbortOnDropHandle<()>,
+	_reading: tokio::task::JoinSet<()>,
 }
 
 impl Frames {
@@ -277,7 +277,8 @@ impl Frames {
 	fn read(mut track: moq_net::track::Subscriber) -> Self {
 		let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
 		let frames = seen.clone();
-		let reading = tokio::spawn(async move {
+		let mut reading = tokio::task::JoinSet::new();
+		reading.spawn(async move {
 			let mut groups = tokio::task::JoinSet::new();
 			while let Some(mut group) = track.recv_group().await.expect("a group") {
 				let frames = frames.clone();
@@ -293,7 +294,7 @@ impl Frames {
 		});
 		Self {
 			seen,
-			_reading: tokio_util::task::AbortOnDropHandle::new(reading),
+			_reading: reading,
 		}
 	}
 

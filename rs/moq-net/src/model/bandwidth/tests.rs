@@ -1312,6 +1312,7 @@ fn a_connection_joining_twice_counts_once() {
 	let other = Connection::new(3_000_000);
 	let allocator = Allocator::lowest([connection.allocator.clone(), set.allocator()]);
 	let (_broadcast, producer) = track(VIDEO);
+	let _sub = watched_by(&producer, connection.audience);
 	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
 
 	let members = [
@@ -1321,11 +1322,11 @@ fn a_connection_joining_twice_counts_once() {
 			other.allocator.clone(),
 			connection.allocator.clone(),
 		])),
-		set.add(nested.allocator()),
-		nested.add(connection.allocator.clone()),
 	];
+	let _nested = set.add(nested.allocator());
+	let deepest = nested.add(connection.allocator.clone());
 	let fixed = allocator.reserve(&producer.demand(), bps(4_000_000));
-	for member in members {
+	for member in members.into_iter().chain([deepest]) {
 		assert_eq!(registered(&connection.allocator), 2, "one per reservation");
 		assert_eq!(reservation.rate(), Some(bps(1_000_000)));
 		drop(member);
@@ -1497,7 +1498,7 @@ mod oracle {
 
 	pub(super) type Follows = Vec<(Node, bool)>;
 
-	#[derive(Clone, Default)]
+	#[derive(Clone, Debug, Default)]
 	pub(super) struct Connection {
 		pub(super) estimate: Option<u64>,
 		pub(super) gone: bool,
@@ -1505,7 +1506,7 @@ mod oracle {
 		pub(super) target: Option<u64>,
 	}
 
-	#[derive(Clone, Default)]
+	#[derive(Clone, Debug, Default)]
 	pub(super) struct Set {
 		pub(super) closed: bool,
 		pub(super) target: Option<u64>,
@@ -1513,7 +1514,7 @@ mod oracle {
 		pub(super) members: Vec<(usize, Follows)>,
 	}
 
-	#[derive(Clone)]
+	#[derive(Clone, Debug)]
 	pub(super) struct Reservation {
 		pub(super) follows: Follows,
 		pub(super) priority: i8,
@@ -1524,7 +1525,7 @@ mod oracle {
 		pub(super) closed: bool,
 	}
 
-	#[derive(Clone, Default)]
+	#[derive(Clone, Debug, Default)]
 	pub(super) struct Model {
 		pub(super) connections: Vec<Connection>,
 		pub(super) sets: Vec<Set>,
@@ -1650,9 +1651,9 @@ fn a_set_matches_the_stateless_oracle() {
 		_broadcast: broadcast::Producer,
 		track: track::Producer,
 		readers: Vec<Vec<track::Subscriber>>,
-		/// What `grant` last reported.
-		seen: (Option<Rate>, bool),
-		parked: (std::sync::Arc<Woken>, kio::Waiter),
+		/// What `grant` last reported, or `None` once it ended.
+		seen: Option<(Option<Rate>, bool)>,
+		parked: Option<(std::sync::Arc<Woken>, kio::Waiter)>,
 	}
 
 	struct Live {
@@ -1744,15 +1745,16 @@ fn a_set_matches_the_stateless_oracle() {
 					let (broadcast, track) = track(priority);
 					// Distinct ceilings, so the slices never turn on the order claims were made in.
 					let max = (next(2_000) * 1_000 + held.len() + 1) as u64;
-					let reservation = allocator.reserve(&track.demand(), bps(max));
+					// One connection's own allocator keeps its last estimate once that is gone.
+					let reservation = Allocator::lowest([allocator]).reserve(&track.demand(), bps(max));
 					held.push(Some(Held {
 						grant: reservation.consume(),
 						reservation,
 						_broadcast: broadcast,
 						track,
 						readers: (0..CONNECTIONS).map(|_| Vec::new()).collect(),
-						seen: (None, false),
-						parked: Woken::new(),
+						seen: Some((None, false)),
+						parked: None,
 					}));
 					model.reservations.push(Some(oracle::Reservation {
 						follows,
@@ -1866,34 +1868,32 @@ fn a_set_matches_the_stateless_oracle() {
 					continue;
 				}
 				let expected = model.expected(index);
-				let context = || format!("{} reservation {index}: {expected:?}", context());
+				let context = || format!("{} reservation {index}: {expected:?} of {model:#?}", context());
 				assert_eq!(held.reservation.rate(), expected.rate, "{}", context());
 				assert_eq!(held.grant.peek(), expected.rate, "{}", context());
 				assert_eq!(held.grant.probed(), expected.probed, "{}", context());
 
-				let now = (expected.rate, expected.probed);
-				if expected.gone || now != held.seen {
-					assert!(
-						step == 0 || op == 8 || op == 9 || op == 10 || held.parked.0.woken(),
-						"never woken: {}",
-						context()
-					);
+				// A new reservation has parked on nothing yet.
+				let now = (!expected.gone).then_some((expected.rate, expected.probed));
+				let parked = std::mem::replace(&mut held.parked, Some(Woken::new()));
+				if let Some((woken, _)) = parked {
+					assert!(now == held.seen || woken.woken(), "never woken: {}", context());
 				}
-				held.parked = Woken::new();
-				let polled = held.grant.poll_changed(&held.parked.1);
-				if expected.gone {
-					assert!(matches!(polled, Poll::Ready(Err(_))), "{}", context());
-				} else if now == held.seen {
-					assert!(polled.is_pending(), "{polled:?} {}", context());
-				} else {
-					assert!(
-						matches!(polled, Poll::Ready(Ok(rate)) if rate == expected.rate),
-						"{polled:?} {}",
-						context()
-					);
-					held.seen = now;
-					assert!(held.grant.poll_changed(&held.parked.1).is_pending(), "{}", context());
+				let (_, waiter) = held.parked.as_ref().unwrap();
+				let polled = held.grant.poll_changed(waiter);
+				match now {
+					None => assert!(matches!(polled, Poll::Ready(Err(_))), "{polled:?} {}", context()),
+					_ if now == held.seen => assert!(polled.is_pending(), "{polled:?} {}", context()),
+					Some((rate, _)) => {
+						assert!(
+							matches!(polled, Poll::Ready(Ok(polled)) if polled == rate),
+							"{polled:?} {}",
+							context()
+						);
+						assert!(held.grant.poll_changed(waiter).is_pending(), "{}", context());
+					}
 				}
+				held.seen = now;
 			}
 		}
 	}
