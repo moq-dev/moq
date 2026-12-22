@@ -38,11 +38,15 @@ impl<'a> Said<'a> {
 }
 
 /// The relays change nothing: cold or warm, each answers as the publisher does.
-pub fn same(report: &Report) {
+pub fn same(case: &Case, report: &Report) {
 	for (index, read) in report.reads.iter().enumerate() {
 		// Left while it still waited, on where a time falls say, a read was owed no more: the
 		// groups in range either way may have gone out or not.
 		if read.cancelled.is_some() && read.answers.iter().any(|answer| answer.end.is_none()) {
+			continue;
+		}
+		// Whichever hop knew what the read asked for before its lookup failed answers from that.
+		if report.lost(case, read) {
 			continue;
 		}
 		let [mut direct, mut cold, mut warm] = Said::all(report, read);
@@ -71,6 +75,19 @@ pub fn same(report: &Report) {
 					Some(said) => warm.groups.insert(start, *said),
 					None => warm.groups.remove(&start),
 				};
+			}
+			// One the reader's narrowest max age cut short here is over, though a wider one since
+			// may still take it whole from a hop that had not sent it.
+			let narrowest = read.narrowest().unwrap_or(Duration::MAX);
+			let cut: Vec<u64> = (warm.groups.iter())
+				.filter(|(start, said)| matches!(said.2, Some(Closed::Failed(_))) && cold.groups.get(start) != Some(said))
+				.filter(|(start, _)| report.outlived(**start, report.ended, narrowest))
+				.map(|(start, _)| *start)
+				.collect();
+			for start in cut {
+				for said in [&mut direct, &mut cold, &mut warm] {
+					said.groups.remove(&start);
+				}
 			}
 			if let Some(max_age) = max_age {
 				let warm = &warm.groups;
@@ -115,7 +132,11 @@ pub fn fresh(case: &Case, report: &Report) {
 			let expired = failed(said) && got.is_some_and(|got| failed(got) && (got.0, got.1) == (said.0, said.1));
 			// The reader's own live join gives up a group too, by when it reached each hop.
 			let budget = read.widest().flatten().map_or(max_age, |own| own.min(max_age));
-			let outlived = got.is_none() && report.outlived(*start, read.at, budget);
+			let until = read.cancelled.unwrap_or(report.ended);
+			let outlived = match got {
+				None => report.outlived(*start, read.at, budget),
+				Some(got) => failed(got) && said.1.starts_with(got.1) && report.outlived(*start, until, budget),
+			};
 			differs |= outlived;
 			assert!(
 				expired || got == Some(said) || outlived,
@@ -153,6 +174,13 @@ impl Asked {
 		let ages: Vec<_> = std::iter::once(self.live()?).chain(tuned).collect();
 		let bounded = ages.iter().any(Option::is_some);
 		bounded.then(|| ages.into_iter().collect::<Option<Vec<_>>>().and_then(|ages| ages.into_iter().max()))
+	}
+
+	/// The narrowest max age its live join ever had, if any bounded it.
+	fn narrowest(&self) -> Option<Duration> {
+		let live = self.live()?;
+		let tuned = self.tunes.iter().map(|(_, tune, _)| tune.max_age);
+		std::iter::once(live).chain(tuned).flatten().min()
 	}
 
 	/// Whether it follows the live edge at `at`.
@@ -487,8 +515,13 @@ impl Report {
 		max_age: Duration,
 	) -> impl Iterator<Item = Duration> + '_ {
 		let arrivals = move || self.arrivals[hops - 1].iter().filter(move |(arrived, _)| *arrived <= at);
+		// One still open when the hop let its feed go is reset there, and arrives anew after.
+		let reset = move |arrived: Duration, start: u64| {
+			let open = self.truth.groups[&start].end.as_ref().is_none_or(|end| end.at > arrived);
+			open && arrivals().any(|(again, key)| *key == start && *again > arrived)
+		};
 		let above = arrivals()
-			.filter(move |(_, key)| *key > start && self.stands(*key, at, max_age))
+			.filter(move |(arrived, key)| *key > start && self.stands(*key, at, max_age) && !reset(*arrived, *key))
 			.map(|(above, _)| *above)
 			.min();
 		let unspent = move |arrived: Duration| at < arrived + max_age + SETTLE;

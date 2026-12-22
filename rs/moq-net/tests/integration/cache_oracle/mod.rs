@@ -63,7 +63,7 @@ fn a_cache_changes_no_answer() {
 	let replay = Replay::new(|case: Case| async move {
 		let report = world::run(case.clone()).await;
 		check::lawful(&case, &report);
-		check::same(&report);
+		check::same(&case, &report);
 	});
 	sweep(&replay, script::quiet(proptest::strategy::Just(None)));
 }
