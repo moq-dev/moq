@@ -153,6 +153,8 @@ pub(super) struct Misses {
 	/// newest group: awaited from the feed rather than missed (see
 	/// [`TrackState::bounded_misses`]).
 	awaited: RangeSet<u64>,
+	/// Whether every range of the window judged last ends.
+	ends: bool,
 	/// Whether the reader is a fetch, as of the last probe: only a fetch asks for the groups no
 	/// subscription feeds, since a subscriber's own ranges feed it once the upstream catches up.
 	fetch: bool,
@@ -1200,18 +1202,26 @@ impl Misses {
 		// up to its bound, since nothing will produce a group to judge them below; those a
 		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
+		let ends = bound.is_some();
 		let (bound, awaited) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
-		// take nothing from a cache that does not reflect the feed. A fetch still judges the
-		// groups no subscription feeds, which no start the feed resolves to delivers, so an
-		// upstream range waiting past the live edge holds back none of them. A group the
-		// subscription already dropped can also be filled.
+		// take nothing from a cache that does not reflect the feed. A group the subscription
+		// already dropped is still filled, since no start the feed resolves to delivers it: a
+		// live join waiting on an empty track would otherwise hold back a bounded range beside
+		// it for good. Nor does it deliver again a group it accounted for, evicted since, which a
+		// range that ends asks for just the same. A fetch also judges the groups no subscription feeds.
+		let lost = &state.data.eviction.lost;
+		let mut any = RangeSet::new();
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
-			(super::FeedStart::Pending(_), _) => return asks,
+			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !ends => return asks,
+			(super::FeedStart::Pending(_), _) => {
+				any.insert(0..u64::MAX);
+				Some(&any)
+			}
 			_ => None,
 		};
-		if !state.readable() && bound.is_none() {
+		if !state.readable() && bound.is_none() && unresolved.is_none() {
 			return asks;
 		}
 		// A received stale run this reader cannot trust is still asked for, though nothing above
@@ -1245,7 +1255,9 @@ impl Misses {
 		// forces the next probe to judge whole.
 		let refed = self.fetch && self.fed_revision != state.data.upstream.fed_revision;
 		self.fed_revision = state.data.upstream.fed_revision;
-		let reawait = refed || self.awaited != awaited;
+		// Under an unresolved start, what is judged also rests on whether the window ends.
+		let reawait = refed || self.awaited != awaited || (unresolved.is_some() && self.ends != ends);
+		self.ends = ends;
 		if reawait {
 			self.awaited = awaited.clone();
 		}
@@ -1262,8 +1274,14 @@ impl Misses {
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
-				for covered in state.data.eviction.lost.not_dropped(&run) {
-					set.remove(covered.start..=covered.end - 1);
+				let mut waits: RangeSet<u64> = lost.not_dropped(&run).collect();
+				if ends {
+					for accounted in state.data.production.arrivals.accounted(run) {
+						waits.remove(accounted);
+					}
+				}
+				for run in waits.iter() {
+					set.remove(run.start..=run.end - 1);
 				}
 			}
 			set
@@ -1550,10 +1568,19 @@ impl Misses {
 			if run.is_empty() {
 				continue;
 			}
-			for part in target(run.start..=run.end - 1).iter() {
+			let targeted = target(run.start..=run.end - 1);
+			// One left out for now, as while the feed's start is unknown, is judged once it is not.
+			for kept in targeted.gaps(&(run.start..=run.end - 1)) {
+				self.judged.remove(*kept.start()..*kept.end() + 1);
+			}
+			for part in targeted.iter() {
 				for gap in taken.gaps(*part.start()..*part.end() + 1) {
 					for judged in self.judged.overlapping(&gap) {
 						refills.insert(judged.start.max(gap.start)..judged.end.min(gap.end));
+					}
+					// Left out while cached, for the feed's start to settle, and owed to no feed now.
+					if has_unresolved {
+						candidates.extend(self.judged.gaps(&gap));
 					}
 				}
 			}
