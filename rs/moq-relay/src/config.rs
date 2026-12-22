@@ -23,25 +23,8 @@ use crate::{auth, cache, cluster, internal, stats, web};
 #[non_exhaustive]
 #[derive(Default)]
 pub struct Config {
-	/// Request and transport limits grouped by client and cluster-peer role.
-	#[usage(flatten)]
-	pub limits: crate::limits::Config,
-
-	/// The QUIC/TLS configuration for the server.
-	///
-	/// With `tls.any_client_cert`, use embedded admissions and authorize only
-	/// the fingerprint. Client names and issuers are untrusted.
-	#[usage(flatten)]
-	#[serde(default)]
-	pub listen: moq_tokio::listen::Config,
-
-	/// The released `[server]` table, kept so [`Config::resolve`] can name `[listen]`.
-	#[serde(default, skip_serializing)]
-	#[usage(skip)]
-	pub(crate) server: Option<moq_tokio::listen::Config>,
-
 	/// The QUIC/TLS configuration for the client. (clustering only)
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Connect")]
 	#[serde(default)]
 	pub connect: moq_tokio::connect::Config,
 
@@ -56,59 +39,76 @@ pub struct Config {
 	#[serde(skip)]
 	pub(crate) target: Target,
 
+	/// The QUIC/TLS configuration for the server.
+	///
+	/// With `tls.any_client_cert`, use embedded admissions and authorize only
+	/// the fingerprint. Client names and issuers are untrusted.
+	#[usage(flatten, help_heading = "Listen")]
+	#[serde(default)]
+	pub listen: moq_tokio::listen::Config,
+
+	/// The released `[server]` table, kept so [`Config::resolve`] can name `[listen]`.
+	#[serde(default, skip_serializing)]
+	#[usage(skip)]
+	pub(crate) server: Option<moq_tokio::listen::Config>,
+
+	/// Authentication configuration.
+	#[usage(flatten, help_heading = "Auth")]
+	#[serde(default)]
+	pub auth: auth::Config,
+
+	/// Cluster configuration.
+	#[usage(flatten, help_heading = "Cluster")]
+	#[serde(default)]
+	pub cluster: cluster::Config,
+
+	/// Request and transport limits grouped by client and cluster-peer role.
+	#[usage(flatten, help_heading = "Tuning")]
+	pub limits: crate::limits::Config,
+
 	/// QUIC transport tuning (`--quic-*`), shared by the dial and accept sides:
 	/// these knobs mean the same thing whichever way the connection was opened.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub quic: moq_tokio::quic::Config,
 
 	/// Log configuration.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub log: moq_tokio::Log,
 
 	/// How QUIC work is laid out over threads: one worker per core on Linux, one receive
 	/// thread and a shared pool elsewhere.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub runtime: crate::runtime::Config,
 
-	/// Cluster configuration.
-	#[usage(flatten)]
-	#[serde(default)]
-	pub cluster: cluster::Config,
-
-	/// Authentication configuration.
-	#[usage(flatten)]
-	#[serde(default)]
-	pub auth: auth::Config,
-
 	/// Optionally run a TCP HTTP/WebSocket server.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub web: web::Config,
 
 	/// Stats collection and publishing. Off by default, or aggregate totals for
 	/// `/metrics` when `internal.listen` is set; see `stats.mode`.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub stats: stats::Config,
 
 	/// Group cache sizing. Targets 10% of memory free unless `cache.capacity` or
 	/// `cache.headroom` says otherwise; `cache.headroom = "none"` removes that bound.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub cache: cache::Config,
 
 	/// Internal (ops) listener for `/metrics`, `/health`, `/ready`, and `/nodes`. Disabled unless
 	/// `internal.listen` is set.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub internal: internal::Config,
 
 	/// Handing this relay's sockets to the relay that replaces it, so an upgrade
 	/// serves the new process beside the old one. Disabled unless `handoff.socket` is set.
-	#[usage(flatten)]
+	#[usage(flatten, help_heading = "Tuning")]
 	#[serde(default)]
 	pub handoff: crate::handoff::Config,
 
@@ -122,6 +122,8 @@ pub struct Config {
 	/// time to act on; a reconnect closes its session at once with `GoawayTimeout`,
 	/// likely before its GOAWAY is written. Defaults to 10 seconds.
 	#[usage(
+		help_heading = "Tuning",
+		hide_short_help,
 		name = "drain-timeout",
 		long = "drain-timeout",
 		env = "MOQ_DRAIN_TIMEOUT",
@@ -321,7 +323,35 @@ impl Config {
 			.collect::<Vec<_>>();
 		let (cli, cli_layer) = match Cli::parse_from_with_settings(&argv) {
 			Ok(parsed) => parsed,
-			Err(err) => return Ok(Err(moq_tokio::cli::answer(spec(), Cli::command(), &argv, err))),
+			Err(err) => {
+				// Flattened groups have no hide_short_help attribute. Keep the full grammar for parsing.
+				let mut spec = *spec();
+				let mut page = *spec.root;
+				let mut flags = page.flags.to_vec();
+				for flag in &mut flags {
+					let name = flag.flag.longs.first().copied().unwrap_or_default();
+					if matches!(
+						&err,
+						usage_rs::Error::Help { long: false, .. } | usage_rs::Error::MissingArgsHelp { .. }
+					) {
+						flag.hide_env = true;
+						flag.help = match name {
+							"cluster-connect" => Some("Connect to these peer URLs."),
+							"listen" | "listen-tls-cert" | "listen-tls-key" => flag.help,
+							"listen-tls-generate" => Some("Generate a self-signed certificate for these hosts."),
+							"auth-url" => Some("Ask this server to authorize sessions."),
+							"auth-public" => Some("Allow anonymous access under this prefix."),
+							_ => {
+								flag.hide_short_help |= !flag.builtin;
+								flag.help
+							}
+						};
+					}
+				}
+				page.flags = &flags;
+				spec.root = &page;
+				return Ok(Err(moq_tokio::cli::answer(&spec, Cli::command(), &argv, err)));
+			}
 		};
 		let mut config = cli.config;
 		config.merge(&cli_layer)?;
@@ -350,11 +380,17 @@ impl Config {
 		let file_path = self.file.clone();
 		let file_body = file_path
 			.as_ref()
-			.map(|path| std::fs::read_to_string(path).map(|source| (path.clone(), source)))
+			.map(|path| {
+				std::fs::read_to_string(path)
+					.with_context(|| format!("failed to read {path}"))
+					.map(|source| (path.clone(), source))
+			})
 			.transpose()?;
 		let file_value = file_body
 			.as_ref()
-			.map(|(_, source)| toml::from_str::<toml::Value>(source))
+			.map(|(path, source)| {
+				toml::from_str::<toml::Value>(source).with_context(|| format!("failed to parse {path}"))
+			})
 			.transpose()?;
 		let file = file_body
 			.as_ref()
@@ -588,7 +624,23 @@ impl Config {
 		self.stats.default_mode(self.internal.listen.is_some());
 		self.stats.check(&self.cluster)?;
 		self.cluster.check_dials()?;
-		self.cluster.listen.check()?;
+		// Only file pairs are shared. Each listener owns its client trust policy.
+		let tls = &self.listen.tls;
+		let https = &mut self.web.https;
+		if https.listen.is_some() && https.resolver.is_none() && https.cert.is_empty() && https.key.is_empty() {
+			anyhow::ensure!(
+				!tls.cert.is_empty() && tls.cert.len() == tls.key.len(),
+				"web.https needs --web-https-cert and --web-https-key or a complete listen.tls pair (--listen-tls-cert and --listen-tls-key)"
+			);
+			https.cert.clone_from(&tls.cert);
+			https.key.clone_from(&tls.key);
+		}
+		let peers = &mut self.cluster.listen;
+		if peers.bind.is_some() && peers.cert.is_empty() && peers.key.is_empty() {
+			peers.cert.clone_from(&tls.cert);
+			peers.key.clone_from(&tls.key);
+		}
+		peers.check()?;
 		self.check_lan()?;
 		// External auth treats a presented certificate as CA-verified. Only the
 		// embedder knows to authorize these clients by fingerprint alone.

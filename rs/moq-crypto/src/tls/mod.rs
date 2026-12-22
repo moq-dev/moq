@@ -133,12 +133,12 @@ pub enum Error {
 	IncompleteClientAuth,
 
 	/// The server was given a different number of certificates than keys. They pair by index.
-	#[error("must provide both cert and key")]
+	#[error("certificate and key counts differ")]
 	CertKeyCountMismatch,
 
 	/// The server has no certificate to serve: no cert/key pair, no hostnames to
 	/// generate one for, no in-memory identity, and no resolver.
-	#[error("must provide at least one cert/key pair or generate entry")]
+	#[error("must provide at least one certificate/key pair or generate entry")]
 	NoCertSource,
 
 	/// [`Serve::resolver`] was given a policy with another certificate source.

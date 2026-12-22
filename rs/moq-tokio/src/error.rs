@@ -1,5 +1,22 @@
 use std::sync::Arc;
 
+/// Keep the I/O kind and OS error, identifying the socket that actually failed to bind.
+pub(crate) fn bind(addr: impl std::fmt::Display, source: std::io::Error) -> std::io::Error {
+	#[derive(Debug, thiserror::Error)]
+	#[error("at {addr}")]
+	struct Bind {
+		addr: String,
+		source: std::io::Error,
+	}
+	std::io::Error::new(
+		source.kind(),
+		Bind {
+			addr: addr.to_string(),
+			source,
+		},
+	)
+}
+
 /// Renders an error and its `source()` chain into a single message.
 ///
 /// Dependency errors are stored as messages so their crates stay out of this crate's public

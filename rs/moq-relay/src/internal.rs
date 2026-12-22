@@ -183,7 +183,8 @@ impl Internal {
 		if let Some(listen) = self.config.listen
 			&& self.listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind internal listener")?;
+			let listener = moq_tokio::bind::tcp(listen)
+				.with_context(|| format!("failed to bind internal listener at {listen}"))?;
 			self.listening(listener)?;
 		}
 		Ok(self)

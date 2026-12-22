@@ -60,9 +60,9 @@ pub async fn serve(
 pub async fn run_web(bind: moq_tokio::listen::Bind, certificates: moq_tokio::tls::Certificates) -> anyhow::Result<()> {
 	let listen = tokio::net::lookup_host(bind.to_string())
 		.await
-		.context("invalid listen address")?
+		.with_context(|| format!("invalid listen address {bind}"))?
 		.next()
-		.context("invalid listen address")?;
+		.with_context(|| format!("invalid listen address {bind}"))?;
 
 	async fn handle_404() -> impl IntoResponse {
 		(StatusCode::NOT_FOUND, "Not found")
@@ -84,7 +84,7 @@ pub async fn run_web(bind: moq_tokio::listen::Bind, certificates: moq_tokio::tls
 
 	// Dual-stack so the cert endpoint answers over IPv4 too, even on Windows
 	// where `[::]` is IPv6-only by default.
-	let listener = moq_tokio::bind::tcp(listen).context("failed to bind web listener")?;
+	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind web listener at {listen}"))?;
 	let server = axum_server::from_tcp(listener)?;
 	server.serve(app.into_make_service()).await?;
 
