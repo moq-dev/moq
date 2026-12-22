@@ -6019,6 +6019,13 @@ impl TrackRun {
 					}
 				}
 				Recv::Finished => {
+					// A verdict the read reached on its way to the end, such as a skip a copy it let
+					// go of declared, goes out first: it is already answered, so neither a group in
+					// flight nor an upstream wait holds it back, and the drops below name not found
+					// only what is left.
+					if self.poll_forward_drop(false, writer, waiter)? {
+						return Poll::Ready(Ok(ControlFlow::Continue(())));
+					}
 					let reranked = self.cursor.take_rerank();
 					// A group waiting for credit is still in flight too. One whose open this pass
 					// skipped to re-rank it gets that open now, since nothing is left to outrank it.
@@ -6028,12 +6035,6 @@ impl TrackRun {
 						}
 						self.waited_on_children = !self.children.is_empty();
 						return Poll::Pending;
-					}
-					// A verdict the read reached on its way to the end, such as a skip a copy it let
-					// go of declared, goes out first: it is already answered, so no upstream wait
-					// holds it back, and the drops below name not found only what is left.
-					if self.poll_forward_drop(false, writer, waiter)? {
-						return Poll::Ready(Ok(ControlFlow::Continue(())));
 					}
 					// An empty track's SUBSCRIBE_END at 0 answers every range on its own.
 					// A relay waiting for an upstream START here would never see one.
