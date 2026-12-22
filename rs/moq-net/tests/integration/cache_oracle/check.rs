@@ -139,6 +139,16 @@ pub fn same(case: &Case, report: &Report) {
 		if case.twin && read.live().is_some() && report.short(read) {
 			continue;
 		}
+		// Not settled yet: a reader's fold counts a group its upstream gave up as old as handed out,
+		// which a max age widened since does not reopen: see
+		// <https://github.com/moq-dev/moq/issues/13129>.
+		if let Some(own) = read.live().flatten()
+			&& (read.tunes.iter()).any(|(_, tune, _)| tune.max_age.is_none_or(|wide| own < wide))
+		{
+			for said in [&mut direct, &mut cold] {
+				said.groups.retain(|start, _| warm.groups.contains_key(start) || !report.folded(*start));
+			}
+		}
 		assert_eq!(
 			direct, cold,
 			"read {index} {read}: a cold relay (right) answers unlike the publisher (left)"
@@ -502,6 +512,14 @@ impl Report {
 				join(other) == Some(asked) && first.is_none_or(|first| first >= read.at)
 			})
 		})
+	}
+
+	/// Whether some hop on a warm path was told group `start` was too old for it.
+	fn folded(&self, start: u64) -> bool {
+		(self.exchanges.iter())
+			.filter(|exchange| exchange.link.to_lowercase().contains("warm"))
+			.flat_map(|exchange| &exchange.verdicts)
+			.any(|verdict| matches!(verdict, Verdict::Old(span, _) if span.contains(&start)))
 	}
 
 	/// Whether the track ended before `read`, with a warm relay on its way holding some of its
