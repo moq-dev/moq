@@ -3857,9 +3857,10 @@ impl TrackState {
 		// whole, the ones being read and then the live edge, so neither grows without bound.
 		// A reflyable copy sheds what every reader took (Tier 3), then what its fastest took
 		// (Tier 2), never what that reader has yet to take (Tier 0), keeping its warm head. Any
-		// other sheds its front, except a finished live edge, which is pinned: it no longer
-		// grows, and a new reader starts from it. A consumer's pin keeps a growing one whole
-		// too, as it keeps any group.
+		// other sheds its front, except the live edge: one a paced writer grows for a reader sheds
+		// only what its fastest took too, since no flight brings the rest back, and a finished one
+		// is pinned: it no longer grows, and a new reader starts from it. A consumer's pin keeps a
+		// growing one whole too, as it keeps any group.
 		let latest = self.sheddable_edge();
 		fresh.extend(latest);
 		let c = &mut self.data;

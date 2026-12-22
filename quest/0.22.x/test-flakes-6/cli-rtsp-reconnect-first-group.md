@@ -28,7 +28,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#12767](https://github.com/moq-dev/moq/issues/12767)
-
-## Related
-
-- [moq-cli: ts_passthrough_crosses_a_relay_through_a_flagged_jump flakes on first group](/quest/0.22.x/test-flakes-6/cli-ts-passthrough-first-group.md) - separate MPEG-TS first-group flake (#10788) seen in the same run; do not assume a shared cause without trace proof

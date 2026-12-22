@@ -28548,6 +28548,46 @@ fn unread_window_follows_the_fastest_reader() {
 	assert_eq!(pool.pinned(), fixed);
 }
 
+/// A copy no flight refills keeps what its fastest reader has yet to take once its writer
+/// paces, so those bytes count as pinned, a reader from before that included. Finishing pins
+/// the whole copy instead, never both.
+#[test]
+#[cfg(feature = "async")]
+fn a_paced_edge_pins_its_unread_window() {
+	let noop = kio::Waiter::noop();
+	let (pool, producer) = pooled(4 * 1024 * 1024);
+	let mut live = producer.append_next().unwrap();
+	let mut reader = live.consume();
+	let fixed = pool.pinned();
+	write_numbered(&mut live, 0..4, None);
+	assert_eq!(pool.pinned(), fixed, "an unpaced writer's copy sheds anything");
+
+	assert!(live.poll_paced(&noop, 0, crate::model::pace::AHEAD).is_ready());
+	let payload = numbered(0).len() as u64;
+	assert!(pool.pinned() >= fixed + 4 * payload, "the reader joined before pacing");
+	pool.resize(0);
+	assert_eq!(live.handle().shed_growing(u64::MAX, u64::MAX), 0, "nothing was taken");
+	assert_eq!(read_numbered(&mut reader), Some(0));
+	assert!(
+		live.handle().shed_growing(u64::MAX, u64::MAX) >= payload,
+		"one was taken"
+	);
+	for index in 1..4 {
+		assert_eq!(read_numbered(&mut reader), Some(index));
+	}
+	assert_eq!(pool.pinned(), fixed, "all of it was taken");
+
+	write_numbered(&mut live, 4..6, None);
+	assert!(pool.pinned() >= fixed + 2 * payload);
+	let handle = live.handle();
+	live.finish().unwrap();
+	assert_eq!(pool.pinned(), handle.cache_size(), "a finished edge counts once");
+	drop(reader);
+	assert_eq!(pool.pinned(), handle.cache_size());
+	drop((handle, producer));
+	assert_eq!((pool.pinned(), pool.used()), (0, 0));
+}
+
 /// Only the last delivery to shed a canonical frame frees its payload.
 #[test]
 #[cfg(feature = "async")]
