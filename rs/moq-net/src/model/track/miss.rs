@@ -2539,11 +2539,14 @@ impl Misses {
 	fn settle(&mut self, state: &TrackState, groups: ops::Range<u64>, given_up: &mut GivenUp) -> RangeSet<u64> {
 		let now = state.cache.pool().now_wall();
 		let mut lost = RangeSet::new();
+		// A lite-07 publisher that refused a group no live range covers has no feed left to
+		// bring it, whatever ranges this reader asks.
+		let fetch = self.fetch || state.data.upstream.anchors == super::Anchors::Wire;
 		// What arrived meanwhile is the feed's to serve.
 		for hole in holes(state, groups) {
 			let mut left = RangeSet::new();
 			left.insert(hole.clone());
-			let unfed = state.unfed(hole, now, self.fetch);
+			let unfed = state.unfed(hole, now, fetch);
 			for run in unfed.never.iter() {
 				left.remove(run.clone());
 				self.settle_refusal(state, run.clone(), given_up);

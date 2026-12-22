@@ -166,6 +166,7 @@ fn a_fixed_bug_stays_fixed() {
 		"raised_start_past_end",
 		"reached_group_evicted",
 		"recovery_behind_its_reader",
+		"refused_below_the_feed",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
 		"start_before_every_group",
