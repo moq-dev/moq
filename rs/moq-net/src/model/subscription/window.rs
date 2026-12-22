@@ -1320,12 +1320,6 @@ impl Window {
 		&self.groups
 	}
 
-	/// The groups the ranges placed so far may miss, even while an anchor still waits: the part of
-	/// [`Self::held`] whose verdicts they are owed.
-	pub fn owed(&self) -> &Cover {
-		&self.missable
-	}
-
 	/// The groups in range, `None` while a live join waits on a first group and every group is.
 	pub fn groups(&self) -> Option<&Cover> {
 		(!self.is_pending()).then_some(&self.groups)

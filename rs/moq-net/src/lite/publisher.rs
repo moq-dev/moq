@@ -6174,26 +6174,23 @@ impl TrackRun {
 		if ranges.waiting.is_empty() || self.track.poll_start(waiter).is_ready() {
 			return false;
 		}
-		// Once delivery started, only those already placed wait on the edge or the feed.
-		let parked: Vec<u64> = if ranges.delivery.from().is_some() {
-			// Register before checking: the read may have placed another range since report_started.
+		// Register before checking: the read may have placed another range since report_started.
+		if ranges.delivery.from().is_some() {
 			ranges.refresh(&mut self.track);
 			if !ranges.due.is_empty() {
 				waiter.waker().wake_by_ref();
 				return true;
 			}
-			if ranges.waiting.len() > ranges.edge.len() + ranges.feed.len() {
-				return true;
-			}
-			ranges.edge.iter().chain(&ranges.feed).copied().collect()
-		} else {
-			ranges.waiting.keys().copied().collect()
-		};
+			return ranges.waiting.len() > ranges.edge.len() + ranges.feed.len();
+		}
 		// One from the oldest group resolves here at once, but only the upstream knows which
 		// group that is.
-		self.track.resolved_keys(parked).iter().any(|resolved| {
-			resolved.is_none_or(|range| !range.floored && range.end.is_none_or(|end| range.start < end))
-		})
+		self.track
+			.resolved_keys(ranges.waiting.keys().copied())
+			.iter()
+			.any(|resolved| {
+				resolved.is_none_or(|range| !range.floored && range.end.is_none_or(|end| range.start < end))
+			})
 	}
 
 	/// Lite-07, on a track that ended before its first group: its SUBSCRIBE_END at group 0

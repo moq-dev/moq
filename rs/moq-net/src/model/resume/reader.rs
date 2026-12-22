@@ -1397,7 +1397,7 @@ impl Reader {
 			};
 			let terms = track::FoldTerms {
 				budget,
-				ranges: window.missable_groups(),
+				ranges: window.groups(),
 			};
 			let (mut group, folded) = sub.take_with_logical(candidate.reserved, logical_delivered, terms)?;
 			sub.settle_if_dropping(group.start);
@@ -2606,7 +2606,7 @@ impl Reader {
 	/// range held it, which the ranges placed so far now owe, even while another still waits on
 	/// its anchor.
 	pub(super) fn reopen_folded(&mut self, delivered: &mut Delivered) {
-		delivered.reopen(self.window().owed());
+		delivered.reopen(self.window().held());
 	}
 
 	/// Ask the serving route for the groups below its copy's resume point that the reader

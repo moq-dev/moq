@@ -379,7 +379,7 @@ impl Subscriber {
 		}
 		let terms = track::FoldTerms {
 			budget,
-			ranges: reader.window.missable_groups(),
+			ranges: reader.window.groups(),
 		};
 		if let Sub::Ready(newest) = &reader.copies[newest].sub {
 			newest.forget_past_budget(delivered, terms, kept);
