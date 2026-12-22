@@ -1476,7 +1476,6 @@ fn a_dropped_reservation_is_forgotten_by_its_sets() {
 /// Members joining and leaving while reservations come and go on other threads settle on
 /// exactly the claims that remain.
 #[test]
-#[cfg_attr(miri, ignore = "too slow")]
 fn concurrent_membership_settles() {
 	let outer = Lowest::new();
 	let inner = Lowest::new();
@@ -1673,6 +1672,8 @@ fn a_set_matches_the_stateless_oracle() {
 
 	const CONNECTIONS: usize = 4;
 	const SETS: usize = 3;
+	const SEEDS: u64 = 300;
+	const STEPS: usize = 120;
 
 	struct Held {
 		reservation: Reservation,
@@ -1692,11 +1693,7 @@ fn a_set_matches_the_stateless_oracle() {
 		probing: Option<Target>,
 	}
 
-	let (seeds, steps) = match cfg!(miri) {
-		true => (2, 40),
-		false => (300, 120),
-	};
-	for seed in 0..seeds {
+	for seed in 0..SEEDS {
 		let mut state = seed + 1;
 		let mut next = |bound: usize| {
 			state = u64::wrapping_mul(state, 6364136223846793005).wrapping_add(1442695040888963407);
@@ -1723,7 +1720,7 @@ fn a_set_matches_the_stateless_oracle() {
 		let mut members: Vec<(usize, Option<Member>)> = Vec::new();
 		let mut held: Vec<Option<Held>> = Vec::new();
 
-		for step in 0..steps {
+		for step in 0..STEPS {
 			// One allocator, or two combined or one capping the other.
 			let mut follow = |live: &[Live]| -> (Allocator, Follows) {
 				let mut one = || match next(2) {
@@ -1904,7 +1901,7 @@ fn a_set_matches_the_stateless_oracle() {
 
 				// A new reservation has parked on nothing yet.
 				let now = (!expected.gone).then_some((expected.rate, expected.probed));
-				let parked = std::mem::replace(&mut held.parked, Some(Woken::new()));
+				let parked = held.parked.replace(Woken::new());
 				if let Some((woken, _)) = parked {
 					assert!(now == held.seen || woken.woken(), "never woken: {}", context());
 				}
