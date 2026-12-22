@@ -18,6 +18,15 @@ Add regressions for final open-cluster flush when media ends while text stays
 live and for a timestamp gap greater than 32,767 ms. Add the Matroska `Cut`
 boundary regression required by the core cue contract.
 
+Hold pending cues in the core's ordered, byte-bounded map rather than a scanned
+list (ANT-2026-NB97ML28).
+
+Include in the commit message and the PR description:
+
+```
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-NB97ML28.
+```
+
 ## Required
 
 - [Restore shared text export core](/quest/0.23/text-export/core.md)

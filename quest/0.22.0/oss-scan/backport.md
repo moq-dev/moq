@@ -1,0 +1,35 @@
+# [M] Port the scan's urgent fixes onto release
+
+## Goal
+
+The next `release` patch carries every fix from `/quest/0/oss-scan/`, plus the small fixes below.
+
+## Plan
+
+Skip whatever an on-demand [cut](/quest/0.22.0/release/cut.md) from `main` has already carried. If a cut carries all of it, close this quest with the evidence.
+
+- Everything under Required.
+- [#12830](https://github.com/moq-dev/moq/pull/12830) (bounded handshakes with Retry), which is only on `main` (ANT-2026-73SRRU8C).
+- The equality check in `Routed::reconcile` from [#12410](https://github.com/moq-dev/moq/pull/12410) (ANT-2026-O5RUA5DU).
+- The lock order in `Demand::drop` from [#12733](https://github.com/moq-dev/moq/pull/12733), without the rest of that PR (ANT-2026-N6WFDVH9).
+
+Keep the published API (`just api-diff` with `--deny`), and say nothing in the PR about what a peer could do.
+
+Include in the commit message and the PR description, with the same lines from every fix ported:
+
+```
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-73SRRU8C.
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-O5RUA5DU.
+Discovered by Anthropic's OSS Scanner, as vulnerability ANT-2026-N6WFDVH9.
+```
+
+## Required
+
+- [kuic bounds](/quest/0/oss-scan/kuic-bounds.md)
+- [kuic terminal states](/quest/0/oss-scan/kuic-terminal-state.md)
+- [WebTransport accept](/quest/0/oss-scan/webtransport-accept.md)
+- [Capsule bump](/quest/0/oss-scan/capsule-bump.md)
+- [mTLS lineage](/quest/0/oss-scan/mtls-lineage.md)
+- [Namespace waiter](/quest/0/oss-scan/namespace-waiter.md)
+- [GSO latch](/quest/0.22.0/oss-scan/gso-latch.md)
+- [Mux idle timer](/quest/0.22.0/oss-scan/mux-idle-timer.md)
