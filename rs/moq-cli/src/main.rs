@@ -1641,9 +1641,7 @@ mod tests {
 	/// what a stage reads.
 	#[test]
 	fn directions_accept_solicited_feedback() {
-		let viewers: moq_net::Prefixes = ["viewers".parse::<moq_net::Prefix>().unwrap()]
-			.into_iter()
-			.collect();
+		let viewers: moq_net::Prefixes = ["viewers".parse::<moq_net::Prefix>().unwrap()].into_iter().collect();
 		let none = moq_net::Prefixes::default;
 		for (stage, consume, feedback) in [
 			(["import", "ts"].as_slice(), none(), none()),
