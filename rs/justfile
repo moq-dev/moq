@@ -262,9 +262,11 @@ android-test *args:
 bans:
     cargo deny --locked --log-level error check bans licenses
 
-# Audit dependencies against deny.toml. Nightly: advisories land without a diff.
+# Weekly, since advisories land without a diff.
+
+# Audit dependencies against deny.toml, plus every standalone Cargo.lock's advisories.
 audit:
-    bash sh/local.sh cargo deny check --show-stats
+    bash sh/local.sh bash sh/rs/audit.sh
 
 # Outside nextest because the staticlib link alone outlasts its hang budget.
 

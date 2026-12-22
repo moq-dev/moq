@@ -51,6 +51,7 @@ python3 sh/rs/sort.test.py
 sh/rs/tsan.test.sh
 python3 sh/rs/lock-seeds.test.py
 python3 sh/rs/standalone-locks.test.py
+python3 sh/rs/audit.test.py
 python3 sh/flake-inputs.test.py
 python3 sh/rs/config.test.py
 python3 sh/rs/hakari.test.py
