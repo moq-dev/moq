@@ -274,19 +274,20 @@ impl Wakes {
 
 	/// A servable group landed at `key`, so it succeeds every read from `below`, the
 	/// nearest servable group beneath it, up, and continues a held group of its own
-	/// key. Reads below `oldest`, the first group still cached, can no longer expire
-	/// and are forgotten; held groups are not.
+	/// key. Reads below both `below` and `oldest`, the first group still cached, already had
+	/// a successor land and are forgotten; held groups are not. With no `below`, this is the
+	/// first successor of a read whose own group the cache let go of too.
 	pub(super) fn landed(&self, below: Option<u64>, key: u64, oldest: u64) {
 		let mut woken = Vec::new();
 		{
 			let mut parked = self.parked.lock();
 			let parked = &mut *parked;
+			let from = below.unwrap_or(0);
 			while let Some(entry) = parked.landings.first_entry()
-				&& *entry.key() < oldest
+				&& *entry.key() < oldest.min(from)
 			{
 				entry.remove();
 			}
-			let from = below.unwrap_or(0);
 			while let Some(at) = parked.landings.range(from..key).next().map(|(at, _)| *at) {
 				woken.extend(parked.landings.remove(&at));
 			}

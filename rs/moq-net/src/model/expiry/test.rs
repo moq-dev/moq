@@ -29,6 +29,24 @@ fn landing_hint_keeps_both_indices_armed() {
 	assert!(!wakes.landing_waiters.load(Ordering::Relaxed));
 }
 
+/// A read outlives its group's eviction, so the first group to land above it, now the oldest
+/// cached, is the successor that expires it.
+#[test]
+fn landing_wakes_a_read_of_an_evicted_group() {
+	struct Woken(std::sync::atomic::AtomicBool);
+	impl std::task::Wake for Woken {
+		fn wake(self: std::sync::Arc<Self>) {
+			self.0.store(true, Ordering::Relaxed);
+		}
+	}
+	let wakes = Wakes::default();
+	let woken = std::sync::Arc::new(Woken(Default::default()));
+	let waiter = kio::Waiter::new(woken.clone().into());
+	wakes.watch_landing(5, &waiter);
+	wakes.landed(None, 8, 8);
+	assert!(woken.0.load(Ordering::Relaxed));
+}
+
 /// Each route switch parks the groups then in flight; once their readers drop, the
 /// next switch's park must not find them still indexed.
 #[test]
