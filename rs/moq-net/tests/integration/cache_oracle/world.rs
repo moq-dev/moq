@@ -420,8 +420,8 @@ impl World {
 		let start = hole.start + (hole.end - hole.start) / 2;
 		// A group whose declared end took the hole in leaves no room there.
 		let below = self.truth.groups.range(..start).next_back();
-		let reach = below.and_then(|(_, group)| group.end.as_ref()?.reach);
-		if reach.is_some_and(|reach| reach > start) {
+		let reach = below.map_or(0, |(_, group)| group.reach());
+		if reach > start {
 			return;
 		}
 		let requests = track.requests();

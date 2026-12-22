@@ -113,7 +113,9 @@ pub fn fresh(case: &Case, report: &Report) {
 			// How far it got as its publisher expired it, whichever route said so and how.
 			let failed = |(_, _, end): &(u64, &[Sample], &Option<Closed>)| matches!(end, Some(Closed::Failed(_)));
 			let expired = failed(said) && got.is_some_and(|got| failed(got) && (got.0, got.1) == (said.0, said.1));
-			let outlived = got.is_none() && report.outlived(*start, read.at, max_age);
+			// The reader's own live join gives up a group too, by when it reached each hop.
+			let budget = read.widest().flatten().map_or(max_age, |own| own.min(max_age));
+			let outlived = got.is_none() && report.outlived(*start, read.at, budget);
 			differs |= outlived;
 			assert!(
 				expired || got == Some(said) || outlived,
@@ -263,6 +265,16 @@ fn complete(case: &Case, report: &Report, name: &str, read: &Asked, topology: To
 		true => None,
 		false => subscription.ranges[0].end,
 	};
+	// The group a history lookup placed its time in was lost before saying where it ended, so where
+	// the read starts is unknown.
+	if let Start::Time(time) = subscription.ranges[0].start
+		&& case.history
+		&& matches!(answer.end, Some(Err(_)))
+		&& let Some((_, group)) = report.truth.groups.range(..=time).next_back()
+		&& (group.end.as_ref()).is_some_and(|end| end.at >= read.at && matches!(end.end, End::Aborted | End::Skipped))
+	{
+		return;
+	}
 	for (&start, group) in report.truth.groups.range(floor..) {
 		if ceiling.is_some_and(|end| start > end) {
 			break;
