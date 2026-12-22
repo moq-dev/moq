@@ -19,7 +19,7 @@ export type Input = {
 	/**
 	 * The terms of the max delay the decoder subscribes with, which the observer matches, codec warmup
 	 * included, or it would drop exactly the late frames the estimator measures
-	 * (doc/concept/audio-jitter.md).
+	 * (doc/concept/audio-jitter/SPEC.md).
 	 */
 	delay: Getter<Duration>;
 	maxDelay: Getter<Duration>;

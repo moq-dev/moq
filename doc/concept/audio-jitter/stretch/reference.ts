@@ -1,5 +1,5 @@
 // A reference implementation of the received-audio time stretch described in
-// /concept/audio-jitter, used only to generate the conformance corpus beside it.
+// doc/concept/audio-jitter/SPEC.md, used only to generate the conformance corpus beside it.
 //
 // It is not normative and is not shipped in any package. The document is normative:
 // when the two disagree the document wins, this file is corrected, and the corpus is

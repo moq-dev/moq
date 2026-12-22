@@ -91,7 +91,7 @@ This README's own work, once the children land:
   deleted).
 - Docs: probing is automatic and changes what a user would do (opt out,
   override a target), so describe it where bandwidth adaptation is already
-  covered, editing the PROBE paragraph in `doc/concept/standard.md` and the
+  covered, editing the PROBE paragraph in `rs/moq-net/INTEROP.md` and the
   `doc/lib` pages rather than adding a page, unless the material outgrows
   them. Children keep their own API docs and drafts current inline.
 

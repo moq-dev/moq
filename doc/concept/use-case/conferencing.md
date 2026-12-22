@@ -24,3 +24,9 @@ features first.
 WebRTC clients still fit. The [WebRTC gateway](/bin/webrtc) accepts WHIP
 publishers and serves WHEP players, bridging them into the same broadcasts the
 MoQ clients use.
+
+## How to build it
+
+- **Browser room**: use [`@moq/room`](/lib/js/room) for participant discovery, local camera/mic/screen publishing, remote players, and chat (working example: [`demo/web/src/meet.ts`](https://github.com/moq-dev/moq/blob/main/demo/web/src/meet.ts)).
+- **Access control**: mint per-room JWTs with `claims(room, identity)` so each participant publishes only under their own prefix and subscribes to the room ([Authentication](/guide/auth)).
+- **Codecs & ABR**: see [Media & latency](/guide/media) for simulcast and browser codec defaults.

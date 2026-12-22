@@ -297,7 +297,7 @@ export class Decoder {
 
 		this.source = props.source;
 		this.sync = props.sync;
-		// The "auto" playout target this track needs, per doc/concept/audio-jitter.md.
+		// The "auto" playout target this track needs, per doc/concept/audio-jitter/SPEC.md.
 		const playout = this.#signals.computed((effect) => {
 			const measured = effect.get(this.#out.jitter);
 			if (measured === undefined) return undefined;
@@ -442,7 +442,7 @@ export class Decoder {
 	// The ordered reader delivering the audio decides each hole, giving up on a missing group once the
 	// ring could no longer play it: past what the ring holds of the delay and the stretch bound it still
 	// plays late audio within, which follow the delay, the stretch, and the output latency. Each join adds
-	// its own warmup. See doc/concept/audio-jitter.md.
+	// its own warmup. See doc/concept/audio-jitter/SPEC.md.
 	#runSubscribeMaxDelay(effect: Effect): void {
 		const budget = this.#budget(effect);
 		const delay = budget.delay;

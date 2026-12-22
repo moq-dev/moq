@@ -11,14 +11,6 @@ origin: moq_net::origin::Producer
 use moq_net::origin::RouteOptions;
 @@ doc/lib/rs/kio.md#1
 // items
-@@ doc/lib/rs/kio.md#2
-// items
-type Fault = u32;
-async fn run_case(_: Vec<Fault>) {}
-fn faults_for(_: u64) -> Vec<Fault> { todo!() }
-@@ doc/lib/rs/kio.md#3
-replay: kio::clock::sim::Replay<Vec<u32>, ()>
-fn faults_for(_: u64) -> Vec<u32> { todo!() }
 @@ rs/moq-archive/README.md#1
 broadcast: moq_net::broadcast::Consumer, served: moq_net::broadcast::Producer
 @@ rs/moq-e2ee/README.md#1

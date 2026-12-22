@@ -1,6 +1,6 @@
 ---
 title: "@moq/signals"
-description: The reactive primitives under every @moq package
+description: Reactive signals with explicit tracking and automatic cleanup
 ---
 
 # @moq/signals
@@ -8,17 +8,15 @@ description: The reactive primitives under every @moq package
 [![npm](https://img.shields.io/npm/v/@moq/signals)](https://www.npmjs.com/package/@moq/signals)
 [![API](https://img.shields.io/badge/API-reference-blue)](/lib/js/api/signals)
 
-Reactive signals with explicit tracking and automatic cleanup. Every `@moq`
-package exposes its state through these, so this is how you drive and observe
-the rest.
+Reactive state primitives used across every `@moq/*` package.
 
-| Class | What it is |
+| Class | Role |
 | --- | --- |
-| `Signal<T>` | A mutable observable value: `peek()`, `set()`, `update()`, `subscribe()`, `changed()`. |
-| `Computed<T>` | A read-only value derived from other signals. |
-| `Effect` | A scope that reruns when a signal it read changes, and tears down what it set up. |
-| `Once<T>` | Terminal state that settles once, observable and awaitable. Used for `closed`. |
-| `Derived` | A cheap mapped view with no lifecycle. |
+| `Signal<T>` | Mutable observable (`peek()`, `set()`, `update()`, `subscribe()`). |
+| `Computed<T>` | Read-only derived signal. |
+| `Effect` | Reactive scope that reruns on tracked changes and cleans up resources automatically. |
+| `Once<T>` | Single-settlement terminal signal (used for `closed`). |
+| `Derived` | Lightweight mapped view with no lifecycle. |
 
 ```ts
 import { Duration } from "@moq/clock";
@@ -36,18 +34,8 @@ volume.set(0.5);   // reruns
 effect.close();    // permanent
 ```
 
-The rules that differ from other signal libraries:
+Key rules:
 
-- **Nothing is tracked implicitly.** `effect.get(signal)` subscribes; `signal.peek()` doesn't.
-- **Writes coalesce per microtask** and only notify on a real change (deep for plain objects, identity for class instances except clock values, which compare by value), whether by `set` or `update`. `mutate` changes a value in place and always notifies; `set(value, true)` notifies for an equal value.
-- **Effects own their resources.** `effect.timer`, `interval`, `animate`, `event`, `spawn`, and `run` (a nested effect) all clean up on rerun or close, so never call `setTimeout` or `addEventListener` inside one directly. Timers take a `Duration` and run on the [`@moq/clock`](./clock) clock, so a `Manual` clock drives them in tests.
-- **Teardown runs last-in, first-out**, like `DisposableStack`.
-- **Race with `race`, not `Promise.race`.** `Promise.race` leaves a listener on every loser, so racing a long-lived promise once per frame grows the heap. `race([...])` and `effect.race([...])` drop their listeners when they settle.
-- **Misuse warns in every build**, with the effect's creation stack: effects that tracked nothing, or were garbage-collected without `close()`.
-
-Components follow one shape: `in` (wired inputs), `out` (read-only derived
-state), and public writable knobs. An input accepts a raw value, a signal, or
-another component's output interchangeably.
-
-There are no framework adapters. Bridge a signal to your framework with `subscribe` and `peek`,
-closing the subscription when the component unmounts.
+- **Explicit tracking**: `effect.get(sig)` subscribes; `sig.peek()` does not.
+- **Scoped cleanup**: use `effect.timer`, `interval`, `event`, `spawn`, and `effect.race` instead of raw `setTimeout`/`addEventListener`/`Promise.race` so resources tear down cleanly on rerun or `close()`.
+- **Framework integration**: subscribe with `signal.subscribe(...)` + `signal.peek()` and dispose on unmount; see [Framework Integration](/lib/js/frameworks).

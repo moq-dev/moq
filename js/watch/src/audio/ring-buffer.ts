@@ -9,7 +9,7 @@ const QUANTUM = 128;
  * The worklet's PCM ring. Latencies are in milliseconds and timestamps in microseconds, as the port
  * carries them.
  *
- * Playback follows the rule in doc/concept/audio-jitter.md: received PCM plays faster or slower onto
+ * Playback follows the rule in doc/concept/audio-jitter/SPEC.md: received PCM plays faster or slower onto
  * the shared clock at a rate proportional to the playhead's lag behind it, and slower while the audio
  * received ahead of the playhead is about to run out. Audio trailing the clock past the bound skips
  * onto it, and a playhead ahead of it past the bound pads silence until the clock reaches it. A zero

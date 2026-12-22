@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Entry, History, Jitter } from "./jitter";
 
-// The conformance corpus beside doc/concept/audio-jitter.md, read directly so this is graded
+// The conformance corpus beside doc/concept/audio-jitter/SPEC.md, read directly so this is graded
 // against the document rather than against another implementation.
 const CORPUS = join(dirname(fileURLToPath(import.meta.url)), "../../../../doc/concept/audio-jitter");
 const ESTIMATOR_CORPUS = join(CORPUS, "estimator/switch-during-join.json");

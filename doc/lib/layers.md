@@ -1,38 +1,27 @@
 ---
 title: Layers
-description: Where each layer the bindings wrap lives in every language
+description: How MoQ's Rust layers map to Python, Go, Kotlin, Swift, C++, and C bindings
 ---
 
 # Layers
 
-The bindings keep Rust's layers. moq-net sits at the root of each package, and
-each layer above it has its own namespace: `media`, `json`, `audio`, and
-`video`. Rust's other crates, such as moq-auth, have no
-binding. A type keeps its short name in every language, so Python's
-`moq.json.SnapshotProducer` is `Json.SnapshotProducer` in Swift. Find the layer
-below, then look up its methods in that language's API reference.
+All native bindings mirror Rust's layered architecture. `moq-net` sits at the package root, and each higher layer lives in its own module (`media`, `json`, `audio`, `video`). Type names stay consistent across languages (e.g., Python `moq.json.SnapshotProducer`, Swift `Json.SnapshotProducer`).
 
-A layer's type is built from the handle it wraps, never reached through the
-broadcast: a JSON producer takes the broadcast and its track, and a codec
-producer takes a `media.CatalogProducer`. A layer may reuse a net noun, and the
-namespace tells them apart: `media.TrackConsumer` reads what
-`media.TrackProducer` writes, a level above the raw `TrackConsumer`.
+Higher layers wrap lower handles rather than adding methods onto broadcasts: pass a broadcast/track into a `media` or `json` producer, and pass a `media.CatalogProducer` into a `video` or `audio` codec producer.
 
 Exceptions:
 
-- **C++** is one flat `moq::` namespace with the layer folded into the name (`moq::MediaTrackProducer`, `moq::JsonSnapshotProducer`).
-- **C** is the hand-written libmoq ABI, grouped by direction (`moq_publish_*`, `moq_consume_*`) rather than by layer, so its rows name function prefixes. Its `moq_publish_video` and `moq_consume_video` move encoded frames (media); the codecs are `moq_encode_*` and `moq_decode_*`, which publish to or subscribe from a broadcast, and the codec-only `moq_audio_encoder_*` and `moq_video_encoder_*`.
-- **TypeScript** is a separate implementation with its own [packages](/lib/js/), so it is not mapped here.
+- **C++** uses a single `moq::` namespace with layer prefixes (`moq::MediaTrackProducer`, `moq::JsonSnapshotProducer`).
+- **C (`libmoq`)** groups functions by direction (`moq_publish_*`, `moq_consume_*`, `moq_encode_*`, `moq_decode_*`).
+- **TypeScript** is an independent implementation with its own [packages](/lib/js/).
 
 ## net
 
-Sessions, origins, broadcasts, tracks, and groups: `Client`, `Server`,
-`Session`, `OriginProducer`, `BroadcastProducer`, `TrackProducer`,
-`GroupProducer`, and their consumers.
+Sessions, origins, routes, claims, broadcasts, tracks, groups, and datagrams (`Client`, `Server`, `Session`, `OriginProducer`, `BroadcastProducer`, `TrackProducer`, `GroupProducer`, and consumers).
 
 | Language | Module | Example |
 | --- | --- | --- |
-| Rust | [`moq_net`](/lib/rs/moq-net), with `moq_tokio` to connect and listen | `moq_net::broadcast::Producer` |
+| Rust | [`moq_net`](/lib/rs/moq-net) + `moq_tokio` | `moq_net::broadcast::Producer` |
 | Python | `moq` | `moq.BroadcastProducer` |
 | Go | `moq.dev/moq` | `moq.BroadcastProducer` |
 | Kotlin | `dev.moq` | `dev.moq.BroadcastProducer` |
@@ -40,35 +29,23 @@ Sessions, origins, broadcasts, tracks, and groups: `Client`, `Server`,
 | C++ | `moq::` | `moq::BroadcastProducer` |
 | C | `moq_session_*`, `moq_origin_*`, `moq_publish_track_*`, `moq_consume_track_*` | `moq_publish_track` |
 
-On-demand broadcast requests in every binding can answer with held content
-without announcing an exact route. The answer continues the claim's
-group starts at that path. Use a fresh publication for a job
-that may restart independently; see [work on demand](/concept/identity#work-on-demand)
-and the [Go](/lib/go/) and [C](/lib/c/) binding references.
-
 ## media
 
-The catalog, encoded-media imports, and container-decoded reads, merging
-Rust's hang and moq-mux: `CatalogProducer`, `CatalogConsumer`, `Timebase`,
-`TrackProducer`, `TrackStreamProducer`, `ContainerProducer`, `TrackConsumer`,
-and `GroupConsumer`.
+Catalogs, encoded media tracks, and container import/export (wrapping Rust's `hang` + `moq-mux`): `CatalogProducer`, `CatalogConsumer`, `Timebase`, `TrackProducer`, `ContainerProducer`, `TrackConsumer`, `GroupConsumer`.
 
 | Language | Module | Example |
 | --- | --- | --- |
-| Rust | [`hang`](/lib/rs/hang) and [`moq_mux`](/lib/rs/moq-mux) | `moq_mux::catalog::Producer` |
+| Rust | [`hang`](/lib/rs/hang) + [`moq_mux`](/lib/rs/moq-mux) | `moq_mux::catalog::Producer` |
 | Python | `moq.media` | `moq.media.CatalogProducer` |
 | Go | `moq.dev/moq/media` | `media.CatalogProducer` |
 | Kotlin | `dev.moq.media` | `dev.moq.media.CatalogProducer` |
 | Swift | `Media` | `Media.CatalogProducer` |
-| C++ | `moq::Media*`, plus catalog records such as `moq::Catalog` and `moq::AudioInit` | `moq::MediaCatalogProducer` |
-| C | `moq_publish_audio`, `moq_publish_video`, `moq_publish_media_*`, `moq_publish_container_*`, `moq_publish_catalog_*`, `moq_consume_audio`, `moq_consume_video`, `moq_consume_catalog_*` | `moq_publish_catalog_section` |
+| C++ | `moq::Media*` | `moq::MediaCatalogProducer` |
+| C | `moq_publish_{audio,video,media,container,catalog}_*`, `moq_consume_*` | `moq_publish_catalog_section` |
 
 ## json
 
-JSON tracks as a latest value with merge-patch deltas, an append log, or a
-sliding window of records: `SnapshotProducer`, `SnapshotConsumer`,
-`StreamProducer`, `StreamConsumer`, `WindowProducer`, and `WindowConsumer`.
-The catalog has no window mode, so a window track is not advertised there.
+JSON tracks as snapshots (with merge-patch deltas), lossless streams, or sliding windows (`SnapshotProducer`, `StreamProducer`, `WindowProducer`, and consumers). Enable `compression` on the underlying track info to compress JSON with DEFLATE.
 
 | Language | Module | Example |
 | --- | --- | --- |
@@ -80,18 +57,9 @@ The catalog has no window mode, so a window track is not advertised there.
 | C++ | `moq::Json*` | `moq::JsonSnapshotProducer` |
 | C | `moq_publish_json_*`, `moq_consume_json_*` | `moq_publish_json_snapshot` |
 
-Go code usually imports it under an alias, next to `encoding/json`.
-
-Compression is the track's, not this layer's: publish a JSON track with
-`compression` set on its track info, and a consumer reads it like any other.
-Opaque bytes go on a raw net track.
-
 ## audio
 
-Use `Producer` to publish PCM, `Consumer` to decode it, or `Encoder` for encoding alone.
-For playback, read the sample rate and channel count from the consumer. These
-values are not exposed in libmoq's track metadata.
-When you leave the rate or channel count unset, the decoder's native value can differ from the catalog.
+Raw PCM encoding (`Producer`, `Encoder`) and decoding (`Consumer`).
 
 | Language | Module | Example |
 | --- | --- | --- |
@@ -105,8 +73,7 @@ When you leave the rate or channel count unset, the decoder's native value can d
 
 ## video
 
-Raw pixels encoded and decoded inside the binding: `Producer` for a published
-track, `Consumer` for a decoded one, and the codec-only `Encoder`.
+Raw pixel encoding (`Producer`, `Encoder`) and decoding (`Consumer`).
 
 | Language | Module | Example |
 | --- | --- | --- |
