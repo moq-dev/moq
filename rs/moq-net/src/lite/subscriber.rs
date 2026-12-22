@@ -4220,15 +4220,20 @@ impl SubStream {
 	/// The groups the demand's ranges feed the copy, each from where it delivers, or from the
 	/// oldest while nothing says yet, so a read of history waits for the feed rather than ask
 	/// a fill for a group it may still deliver. An absolute floor feeds from itself: a group
-	/// created below the first served one still arrives.
+	/// created below the first served one still arrives. So does a time not placed yet: its
+	/// publisher may answer only once a later group lands, which a read below it can't wait for.
 	fn fed(&self) -> track::Fed {
 		let mut groups = rangemap::RangeSet::new();
 		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
 			let start = match range.start {
 				Some(lite::Anchor::Absolute(start)) => start.group,
-				_ => match self.range_start(id, range).unwrap_or(Some(0)) {
-					Some(start) => start,
-					None => continue,
+				_ => match self.range_start(id, range) {
+					Some(Some(start)) => start,
+					Some(None) => continue,
+					None => match range.start {
+						Some(lite::Anchor::Time(time)) => time,
+						_ => 0,
+					},
 				},
 			};
 			let end = match range.end {

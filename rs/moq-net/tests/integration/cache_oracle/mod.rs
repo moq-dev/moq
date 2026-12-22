@@ -122,6 +122,7 @@ fn a_fixed_bug_stays_fixed() {
 		"supersession_across_refetch",
 		"time_answered_by_nothing",
 		"told_drop_widened",
+		"unplaced_time_feeds_from_itself",
 	];
 	for (name, case) in cases {
 		let case = serde_json::from_str(case).unwrap_or_else(|err| panic!("{name}: {err}"));
