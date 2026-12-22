@@ -118,6 +118,8 @@ pub enum Request {
 
 /// Everything a case left to judge.
 pub struct Report {
+	/// The track's max age.
+	pub max_age: Option<Duration>,
 	pub truth: Truth,
 	pub reads: Vec<Asked>,
 	/// The groups that reached each warm relay, nearest the publisher first.
@@ -664,6 +666,7 @@ impl World {
 			answers: std::array::from_fn(|at| read.views[at].answer.lock().unwrap().clone()),
 		});
 		Report {
+			max_age: self.case.max_age,
 			reads: reads.collect(),
 			truth: std::mem::take(&mut self.truth),
 			arrivals: std::mem::take(&mut self.arrivals),

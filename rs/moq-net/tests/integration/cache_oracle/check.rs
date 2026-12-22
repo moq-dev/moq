@@ -576,7 +576,7 @@ impl Report {
 		};
 		if let Some(time) = time
 			&& case.history
-			&& let Some((_, group)) = self.truth.groups.range(..=time).next_back()
+			&& let Some((_, group)) = (self.truth.groups.range(..=time)).rfind(|(_, group)| group.live(read.at))
 		{
 			let end = group.end.as_ref();
 			return end.is_some_and(|end| end.at >= read.at && matches!(end.end, End::Aborted | End::Skipped));
@@ -660,15 +660,15 @@ impl Report {
 		let superseded = above.map_or_else(|| self.fed(hops, at), unspent);
 		arrivals()
 			.filter(move |(arrived, key)| *key == start && (superseded || unspent(*arrived)))
-			.filter(move |(arrived, _)| !self.lapsed(hops, start, *arrived, at, max_age))
+			.filter(move |(arrived, _)| !self.lapsed(hops, start, *arrived, at))
 			.map(|(arrived, _)| *arrived)
 	}
 
 	/// Whether the copy of group `start` that `arrived` at the relay `hops` past the publisher sat
-	/// there whole for a `max_age` before `at` with nothing to judge it by, neither a live feed nor
-	/// a later group: neither brings it back since.
-	fn lapsed(&self, hops: usize, start: u64, arrived: Duration, at: Duration, max_age: Duration) -> bool {
-		let Some(ended) = &self.truth.groups[&start].end else {
+	/// there whole for the track's max age before `at` with nothing to judge it by, neither a live
+	/// feed nor a later group: neither brings it back since.
+	fn lapsed(&self, hops: usize, start: u64, arrived: Duration, at: Duration) -> bool {
+		let (Some(ended), Some(max_age)) = (&self.truth.groups[&start].end, self.max_age) else {
 			return false;
 		};
 		let from = ended.at.max(arrived + max_age) + SETTLE;
