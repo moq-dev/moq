@@ -824,6 +824,17 @@ impl Fed {
 		}
 	}
 
+	/// Whether a subscription feeds the copy any group `window` reads.
+	fn feeds_any(&self, window: &Window) -> bool {
+		match self {
+			Self::All => true,
+			Self::Groups(groups) => (groups.iter()).any(|run| {
+				let mut read = window.runs(run.start);
+				read.next().is_some_and(|read| *read.start() < run.end)
+			}),
+		}
+	}
+
 	/// Whether a subscription feeds every group from `key` on, so the successor of a group
 	/// held there reaches the copy: not a bounded read that stops past it.
 	fn feeds_from(&self, key: u64) -> bool {
