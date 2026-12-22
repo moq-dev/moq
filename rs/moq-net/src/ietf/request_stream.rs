@@ -163,7 +163,10 @@ impl Messages {
 	) -> Poll<Result<Framed, Error>> {
 		match ready!(self.poll_next(reader, waiter))? {
 			Some(framed) => Poll::Ready(Ok(framed)),
-			None => Poll::Ready(Err(self.failed(Error::ProtocolViolation))),
+			None => {
+				tracing::debug!("request stream ended before its next message");
+				Poll::Ready(Err(self.failed(Error::ProtocolViolation)))
+			}
 		}
 	}
 

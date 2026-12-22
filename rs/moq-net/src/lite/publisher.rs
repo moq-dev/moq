@@ -3,9 +3,11 @@ use crate::path::Rejoin as _;
 use crate::transport::open::{Admit, Cursor};
 use crate::transport::poll::Session as _;
 
+#[cfg(test)]
+use crate::SessionError;
 use crate::model::record::Report;
 use crate::model::track::{Hole, SourceStart};
-use crate::{SessionError, datagram, frame, group, origin, track};
+use crate::{datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
@@ -63,8 +65,8 @@ pub(super) struct PublisherConfig {
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
 	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
-	/// Whether we dialed: only then, from a `Link::Local` handle, does a publication
-	/// outside our grant abort.
+	/// Whether we dialed: only then, from a `Link::Local` handle, do we report a
+	/// publication outside our grant.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,
@@ -78,7 +80,8 @@ struct Shared {
 	client: bool,
 	withdrawal: crate::session::Withdrawal,
 	session: Transport,
-	origin: origin::Consumer,
+	// Shared with the route layer: the handle is large, and a session holds it in several places.
+	origin: Arc<origin::Consumer>,
 	self_origin: Hop,
 	// The peer's SETUP, read for the origin id it declared. Used to serve the
 	// peer from a source whose chain excludes them, keeping the data plane on
@@ -90,8 +93,9 @@ struct Shared {
 	// origin, so a peer that names itself nowhere on the wire is still split-horizoned.
 	peer_node: crate::NodeId,
 	// The excluded origin handle, resolved once: the peer sends exactly one
-	// SETUP, so its declared id never changes for the session.
-	serving: std::sync::OnceLock<origin::Consumer>,
+	// SETUP, so its declared id never changes for the session. Boxed, so a session
+	// that was asked for nothing keeps no room for it.
+	serving: std::sync::OnceLock<Box<origin::Consumer>>,
 	priority: PriorityQueue,
 	version: Version,
 	goaway: crate::goaway::Protocol,
@@ -249,21 +253,19 @@ impl Shared {
 	/// sends exactly one SETUP per session.
 	fn poll_serving_origin(&self, waiter: &kio::Waiter) -> Poll<origin::Consumer> {
 		if let Some(origin) = self.serving.get() {
-			return Poll::Ready(origin.clone());
+			return Poll::Ready(origin::Consumer::clone(origin));
 		}
 		// Pre-SETUP versions never declare an id, so only the assigned one applies.
 		let declared = match self.version.has_setup_stream() {
 			true => ready!(self.peer_setup.poll_hop(waiter)),
 			false => None,
 		};
-		let origin = self
-			.origin
-			.clone()
+		let origin = origin::Consumer::clone(&self.origin)
 			.ingress(self.peer_node)
 			.excluding(declared.unwrap_or(self.peer_node.into()));
 		// A concurrent first resolution may have won the race; either value is
 		// identical, so keep whichever landed.
-		Poll::Ready(self.serving.get_or_init(|| origin).clone())
+		Poll::Ready(origin::Consumer::clone(self.serving.get_or_init(|| Box::new(origin))))
 	}
 }
 
@@ -273,14 +275,11 @@ pub(super) struct Publisher {
 	shared: Arc<Shared>,
 	// Cloned into each control-stream child that arms timers (PROBE, announce linger).
 	runtime: crate::clock::Deadlines,
-	// A dedicated accept handle: the poll interface takes `&mut self`, and the
-	// shared context stays behind the Arc for the per-stream children.
-	accept: Transport,
 	// Each control child reaches the whole track model: the cell proves `Send + Sync` once
 	// here, so the session driver's proof stays within the default recursion limit.
 	children: SendCell<kio::Tasks<Control>>,
-	/// Aborts the session on a publication outside our grant (dialing side only, and not on
-	/// a cluster link), boxed because a server holds none and its state is most of this
+	/// Reports a publication outside our grant (dialing side only, and not on a cluster
+	/// link), boxed because a server holds none and its state is most of this
 	/// struct.
 	enforce: Option<Box<Enforce>>,
 }
@@ -291,7 +290,6 @@ impl Publisher {
 		// origin we're consuming so it matches the local relay identity
 		// across every session, required for cross-session loop detection.
 		let self_origin = crate::Hop::from(config.origin.node());
-		let accept = config.session.clone();
 		// A cluster link serves every broadcast its origin holds, so a grant narrower than
 		// that only bounds what crosses: the answer leaves the rest out.
 		let enforce = (config.client && config.version.has_auth() && config.origin.link() == origin::Link::Local)
@@ -305,7 +303,7 @@ impl Publisher {
 				withdrawal: Default::default(),
 				session: config.session,
 				// Serving the peer is not a local reader asking to discover anything.
-				origin: config.origin.serving(),
+				origin: Arc::new(config.origin.serving()),
 				self_origin,
 				peer_setup: config.peer_setup,
 				peer_node: config.peer_node,
@@ -325,7 +323,6 @@ impl Publisher {
 				held_datagrams: Default::default(),
 			}),
 			runtime: config.runtime,
-			accept,
 			children: SendCell::default(),
 		}
 	}
@@ -344,6 +341,11 @@ impl Publisher {
 			withdrawal: self.shared.withdrawal.clone(),
 			start,
 		}
+	}
+
+	/// The session's transport.
+	pub fn session(&self) -> &Transport {
+		&self.shared.session
 	}
 
 	/// The peer's latest PROBE target, or zero while it asks for none.
@@ -366,10 +368,10 @@ impl Publisher {
 		// the task, and this always ends Pending, so the children below still run.
 		let mut budget = kio::coop::Budget::new(32);
 		while budget.poll_yield(waiter).is_ready() {
-			match Stream::poll_accept(&self.accept, self.shared.version, waiter) {
+			match Stream::poll_accept(&self.shared.session, self.shared.version, waiter) {
 				Poll::Ready(Ok(stream)) => {
 					let stream = stream
-						.with_log(self.accept.control_log())
+						.with_log(self.shared.session.control_log())
 						.with_stats(self.shared.origin.stats());
 					self.children.push(Control {
 						shared: self.shared.clone(),
@@ -424,21 +426,21 @@ struct Control {
 	state: ControlState,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
+/// The peer's AUTH stream lives as long as the session, in a slot as large as the largest
+/// state. So the requests, each larger, are boxed, and an idle session keeps no room for one.
 enum ControlState {
 	/// Reading the stream's type.
 	Start {
 		stream: Stream<Transport, Version>,
 	},
-	Announce(AnnounceServe),
-	Subscribe(RequestServe<SubscribeServe>),
-	Fetch(RequestServe<FetchServe>),
-	TrackInfo(RequestServe<TrackInfoServe>),
-	Tracks(RequestServe<TracksServe>),
-	Datagrams(RequestServe<DatagramServe>),
+	Announce(Box<AnnounceServe>),
+	/// The deepest request: the cell proves `Send + Sync` here, so the proof of the tasks
+	/// holding it stays within the default recursion limit.
+	Subscribe(Box<SendCell<RequestServe<SubscribeServe>>>),
+	Fetch(Box<RequestServe<FetchServe>>),
+	TrackInfo(Box<RequestServe<TrackInfoServe>>),
+	Tracks(Box<RequestServe<TracksServe>>),
+	Datagrams(Box<RequestServe<DatagramServe>>),
 	Probe(ProbeServe),
 	Auth(AuthServe),
 	/// Decoding the peer's GOAWAY, surfaced through [`crate::Session::draining`].
@@ -504,20 +506,22 @@ impl Control {
 					};
 					self.state = match kind {
 						lite::ControlType::Announce => {
-							ControlState::Announce(AnnounceServe::new(self.shared.clone(), stream))
+							ControlState::Announce(Box::new(AnnounceServe::new(self.shared.clone(), stream)))
 						}
-						lite::ControlType::Subscribe => {
-							ControlState::Subscribe(RequestServe::new(self.shared.clone(), stream))
+						lite::ControlType::Subscribe => ControlState::Subscribe(Box::new(SendCell::new(
+							RequestServe::new(self.shared.clone(), stream),
+						))),
+						lite::ControlType::Fetch => {
+							ControlState::Fetch(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
-						lite::ControlType::Fetch => ControlState::Fetch(RequestServe::new(self.shared.clone(), stream)),
 						lite::ControlType::Track => {
-							ControlState::TrackInfo(RequestServe::new(self.shared.clone(), stream))
+							ControlState::TrackInfo(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
 						lite::ControlType::Tracks => {
-							ControlState::Tracks(RequestServe::new(self.shared.clone(), stream))
+							ControlState::Tracks(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
 						lite::ControlType::Datagrams => {
-							ControlState::Datagrams(RequestServe::new(self.shared.clone(), stream))
+							ControlState::Datagrams(Box::new(RequestServe::new(self.shared.clone(), stream)))
 						}
 						lite::ControlType::Probe => {
 							ControlState::Probe(ProbeServe::new(self.shared.clone(), self.runtime.clone(), stream))
@@ -762,9 +766,8 @@ impl AuthServe {
 	}
 }
 
-/// Aborts the session when our origin announces a broadcast our grant does not
-/// cover, instead of leaving it to wait for a subscription that never comes. See
-/// [`crate::auth::Enforce`].
+/// Logs each broadcast our grant does not cover. The announce paths withhold it until a
+/// later grant covers it. See [`crate::auth::Enforce`].
 #[derive(Default)]
 struct Enforce {
 	check: crate::auth::Enforce,
@@ -777,22 +780,14 @@ impl Enforce {
 			Some(announced) => announced,
 			None => {
 				let origin = ready!(shared.poll_serving_origin(waiter));
-				self.announced.insert(origin.routes())
+				// Untagged: checking an announcement must not count it as egress.
+				self.announced.insert(origin.untagged().routes())
 			}
 		};
-		let Some(path) = ready!(self.check.poll(&shared.auth, announced, waiter)) else {
-			return Poll::Ready(Ok(()));
-		};
-		tracing::error!(
-			broadcast = %crate::path::Rooted(shared.origin.root(), &path),
-			"publishing outside our grant; closing the session"
-		);
-		let err = Error::Stream(StreamError::Unauthorized);
-		shared.session.clone().close(
-			crate::lite::error::to_session_code(&SessionError::from(&err)),
-			&crate::auth::unauthorized_reason(&path),
-		);
-		Poll::Ready(Err(err))
+		while let Some(path) = ready!(self.check.poll(&shared.auth, announced, waiter)) {
+			tracing::error!(broadcast = %crate::path::Rooted(shared.origin.root(), &path), "publishing outside our grant");
+		}
+		Poll::Ready(Ok(()))
 	}
 }
 
@@ -2226,7 +2221,7 @@ impl Request for TrackInfoServe {
 		broadcast: crate::broadcast::Consumer,
 	) -> Result<Self, Error> {
 		let legacy = Legacy::new(shared.version, &broadcast, track);
-		match broadcast.lookup(track, false) {
+		match broadcast.lookup(track, None) {
 			Ok(track) => Ok(Self::Track(track.info().into_inner(), legacy, None)),
 			Err(unserved) => Ok(Self::Datagrams(Legacy::datagrams(legacy, unserved.into())?)),
 		}
@@ -2419,7 +2414,7 @@ enum SubscribeServe {
 	},
 	/// The track finished: draining the in-flight group streams before the FIN.
 	Drain {
-		children: SendCell<kio::Tasks<GroupServe>>,
+		children: SendCell<kio::Tasks<Box<GroupServe>>>,
 		/// The subscription's demand lasts until its groups drain. A relay cancels its
 		/// upstream subscription once nobody subscribes, and the publisher then resets
 		/// every group still on the wire. `None` only in passing between states.
@@ -2471,7 +2466,7 @@ impl Request for SubscribeServe {
 			Legacy::new(shared.version, &broadcast, track).map(|legacy| legacy.adopting(&shared.held_datagrams));
 		// A metadata subscription reads the copy apart for it where the broadcast keeps one,
 		// so payload crosses no hop for it.
-		let track = match broadcast.lookup(track, msg.meta) {
+		let track = match broadcast.lookup(track, shared.version.meta_format().filter(|_| msg.meta)) {
 			Ok(track) => track,
 			Err(unserved) => return Ok(Self::datagrams(Legacy::datagrams(legacy, unserved.into())?, &msg, None)),
 		};
@@ -3243,9 +3238,12 @@ impl SubscribeServe {
 
 /// Answers a lite-05/06 FETCH stream: one group, or a slice of its frames, streamed in
 /// order and closed with a bare FIN.
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk; an allow, since the size gap varies by target"
+#[cfg_attr(
+	not(all(target_pointer_width = "32", feature = "unsafe")),
+	expect(
+		clippy::large_enum_variant,
+		reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
+	)
 )]
 enum FetchServe {
 	/// Waiting for the fetched group, from the cache or upstream.
@@ -3536,7 +3534,10 @@ fn buffer_frame_info<W: crate::transport::poll::SendStream>(
 	};
 	// Lite-07 leads with the size plus one, leaving 0 for GROUP_END.
 	let length_first = version.has_length_first();
-	if length_first {
+	if !payload && version.meta_format() == Some(crate::meta::Format::Times) {
+		// FRAME, distinct from GROUP_END even on untimed tracks and frame zero.
+		writer.buffer_varint(1)?;
+	} else if length_first {
 		let length = size
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
@@ -4473,7 +4474,7 @@ enum Answer {
 
 /// A lite-05/06 subscription's one SUBSCRIBE_START.
 #[cfg_attr(
-	not(target_arch = "wasm32"),
+	not(any(target_arch = "wasm32", feature = "unsafe")),
 	expect(
 		clippy::large_enum_variant,
 		reason = "one per subscription, held in its run loop, so boxing would only add an allocation"
@@ -4736,13 +4737,13 @@ struct TrackRun {
 	/// meanwhile: a machine per parked group would hold state for as long as the peer
 	/// withholds credit. One that cannot make room gives way to a group that outranks it
 	/// (see [`Self::stuck`]).
-	opening: Option<GroupServe>,
+	opening: Option<Box<GroupServe>>,
 	/// Admission and re-ranking for the one place, independent of its stream and cache.
 	cursor: Cursor,
 	/// Refill by rank until the cache drains after a group gives way.
 	gave_way: bool,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
-	children: SendCell<kio::Tasks<GroupServe>>,
+	children: SendCell<kio::Tasks<Box<GroupServe>>>,
 	/// Drop the writers first so their final ACK polls precede the viewer's closing lag sample.
 	track: track::Subscriber,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
@@ -7013,9 +7014,9 @@ impl TrackRun {
 			.children
 			.iter()
 			.filter(|serve| serve.serving())
-			.map(GroupServe::rank);
+			.map(|serve| serve.rank());
 		self.cursor.admit(
-			self.opening.as_ref().map(GroupServe::rank),
+			self.opening.as_ref().map(|serve| serve.rank()),
 			held,
 			self.gave_way || self.ctx.steer_seen.mixed,
 		)
@@ -7090,7 +7091,8 @@ impl TrackRun {
 		debug_assert!(self.opening.is_none(), "one group waits for stream credit at a time");
 		// Held out of the record's fold, so giving way can take back its served mark.
 		self.track.hold(Some(key));
-		self.opening = Some(GroupServe::new(ctx, key, frame_start, end, rank, group).covered_by(covers));
+		let serve = Box::new(GroupServe::new(ctx, key, frame_start, end, rank, group));
+		self.opening = Some(serve.covered_by(covers));
 	}
 }
 
@@ -7565,6 +7567,7 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	writer: &mut Writer<W, Version>,
 	version: Version,
 	records: bool,
+	meta: bool,
 	group: &group::Consumer,
 	clock: &lite::Clock,
 ) -> Result<Option<u64>, Error> {
@@ -7574,8 +7577,8 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 	let Some(end) = group.end().filter(|_| group.index() >= group.frame_count() as u64) else {
 		return Ok(None);
 	};
-	// A stream from frame 0 ends after one frame at least: a group starts at its first frame.
-	if group.index() == 0 {
+	// Only lite-08 metadata may omit the entire frame prefix.
+	if group.index() == 0 && !(meta && version.meta_format() == Some(crate::meta::Format::Times)) {
 		return Ok(None);
 	}
 	// A group never ends below a frame of its own (see `group::Producer::finish_at`).
@@ -7589,6 +7592,9 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 
 /// Serves one group on its own unidirectional stream: the header, then every
 /// frame, applying queue and SUBSCRIBE_UPDATE priority changes as they land.
+///
+/// Boxed once it is built, holding its frame batch in the same allocation: it moves from
+/// waiting for credit to serving, and into and out of its task slot, for every group.
 struct GroupServe {
 	ctx: GroupContext,
 	rank: Rank,
@@ -7614,16 +7620,17 @@ struct GroupServe {
 	/// The priority and order the stream is ranked at; see [`Steer::serving`].
 	policy: lite::Policy,
 	state: GroupState,
+	/// The frame streamed chunk by chunk, before the next batch.
+	frame: Option<frame::Consumer>,
+	/// The frames read at once, written from `batch_pos` on.
+	batch: Objects,
+	batch_pos: usize,
 	// A long cached group drains a slice per poll, so its siblings still run.
 	budget: kio::coop::Budget,
 	/// Bills the group's payload as each stream delivers it.
 	meter: crate::stats::Meter,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum GroupState {
 	/// Waiting for stream credit on the subscription's session handle.
 	Open,
@@ -7631,10 +7638,7 @@ enum GroupState {
 	/// then the pending frame, then the next frame.
 	Serve {
 		writer: Writer<crate::transport::boxed::SendStream, Version>,
-		frame: Option<frame::Consumer>,
 		chunk: Option<crate::frame::Payload>,
-		batch: Box<Objects>,
-		batch_pos: usize,
 		/// The `ietf` extension's object records, when negotiated and the track carries them.
 		records: Option<lite::ietf::Records>,
 		ending: Ending,
@@ -7700,6 +7704,9 @@ impl GroupServe {
 			end,
 			stops,
 			state: GroupState::Open,
+			frame: None,
+			batch: Objects::new(),
+			batch_pos: 0,
 			budget: kio::coop::Budget::new(32),
 			meter,
 		}
@@ -7734,7 +7741,7 @@ impl GroupServe {
 	}
 
 	/// This, ranked by the policies of `covers`, the live ranges covering its group.
-	fn covered_by(mut self, members: Membership) -> Self {
+	fn covered_by(mut self: Box<Self>, members: Membership) -> Box<Self> {
 		self.policy = self.ctx.steer_seen.serving(&members.frontier, None).0;
 		self.covers = members.frontier.clone();
 		*self.members.lock() = members;
@@ -7743,7 +7750,7 @@ impl GroupServe {
 
 	/// Give up its place in line for stream credit, never having opened a stream, so its group
 	/// goes back to the cache.
-	fn give_way(self) {
+	fn give_way(self: Box<Self>) {
 		debug_assert!(
 			matches!(self.state, GroupState::Open),
 			"only a group waiting for credit gives way"
@@ -7853,10 +7860,7 @@ impl GroupServe {
 		};
 		self.state = GroupState::Serve {
 			writer,
-			frame: None,
 			chunk: None,
-			batch: Box::default(),
-			batch_pos: 0,
 			records,
 			ending: Ending::Group,
 		};
@@ -7928,13 +7932,11 @@ impl GroupServe {
 				GroupState::Open => unreachable!("the subscription opens a group before scheduling it"),
 				GroupState::Serve {
 					writer,
-					frame,
 					chunk,
-					batch,
-					batch_pos,
 					records,
 					ending,
 				} => {
+					let (frame, batch, batch_pos) = (&mut self.frame, &mut self.batch, &mut self.batch_pos);
 					let outcome = 'serve: {
 						// The stream closing first cancels the group, or fails it with the reason
 						// it was reset for.
@@ -8074,6 +8076,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {
@@ -8146,6 +8149,7 @@ impl GroupServe {
 												writer,
 												self.ctx.version,
 												self.ctx.object_records,
+												self.ctx.meta,
 												&self.group,
 												&self.clock,
 											) {
@@ -8166,6 +8170,9 @@ impl GroupServe {
 						}
 					};
 
+					// Let go of what it read but never wrote, while the stream may live on.
+					*frame = None;
+					batch.clear();
 					let GroupState::Serve { mut writer, ending, .. } =
 						std::mem::replace(&mut self.state, GroupState::Done)
 					else {
@@ -8252,7 +8259,7 @@ impl GroupServe {
 	}
 }
 
-impl kio::Task for GroupServe {
+impl kio::Task for Box<GroupServe> {
 	type Output = ();
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {

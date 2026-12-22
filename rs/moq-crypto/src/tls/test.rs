@@ -1803,3 +1803,114 @@ fn released_listen_spellings_are_reported_not_applied() {
 		assert!(reported.contains(line), "missing {line:?} from {reported}");
 	}
 }
+
+/// Write a certificate for `key` that expires at `not_after`.
+fn write_cert(path: &Path, key: &rind_rcgen::KeyPair, not_after: i64) {
+	let mut params = rcgen::CertificateParams::new(vec!["expiry.invalid".to_string()]).unwrap();
+	params.serial_number = Some(1u64.into());
+	params.not_after = ::time::OffsetDateTime::from_unix_timestamp(not_after).unwrap();
+	std::fs::write(path, params.self_signed(key).unwrap().pem()).unwrap();
+}
+
+/// A manually reloaded listener whose one certificate expires at `not_after`, and its key.
+fn expiring(dir: &Path, not_after: i64) -> (Listen, rind_rcgen::KeyPair) {
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+	let listen = Listen {
+		cert: vec![dir.join("cert.pem")],
+		key: vec![dir.join("key.pem")],
+		reload: Some(ReloadTrigger::default()),
+		..Default::default()
+	};
+	write_cert(&listen.cert[0], &key, not_after);
+	std::fs::write(
+		&listen.key[0],
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+	)
+	.unwrap();
+	(listen, key)
+}
+
+/// The one served certificate's expiry in Unix seconds.
+fn served_expiry(certificates: &Certificates) -> u64 {
+	let [cert] = &certificates.served()[..] else {
+		panic!("expected one certificate")
+	};
+	assert_eq!(cert.name.as_deref(), Some("expiry.invalid"));
+	assert_eq!(cert.fingerprint, certificates.fingerprints().pop());
+	let expiry = cert.expiry.unwrap();
+	expiry.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_secs()
+}
+
+/// How many expiry warnings were logged, each naming the certificate and when it expired.
+fn expiry_warnings(lines: &[&str], expected: usize) -> std::result::Result<(), String> {
+	let warnings: Vec<_> = lines
+		.iter()
+		.filter(|line| line.contains("serving an expired TLS certificate"))
+		.collect();
+	let detailed = warnings
+		.iter()
+		.all(|line| line.contains("WARN") && line.contains("expiry.invalid") && line.contains("not_after=1000000000"));
+	if warnings.len() == expected && detailed {
+		Ok(())
+	} else {
+		Err(format!("expected {expected} expiry warnings: {warnings:?}"))
+	}
+}
+
+/// An expired certificate still loads and serves, with one warning per load.
+#[tracing_test::traced_test]
+#[test]
+fn an_expired_certificate_warns_and_serves() {
+	let dir = tempfile::tempdir().unwrap();
+	let (mut listen, key) = expiring(dir.path(), 1_000_000_000);
+	let trigger = listen.reload.clone().unwrap();
+	let serve = listen.load().unwrap();
+	assert_eq!(served_expiry(&serve.certificates()), 1_000_000_000);
+	assert!(serve.0.certs.select(None).is_some());
+	logs_assert(|lines| expiry_warnings(lines, 1));
+
+	trigger.reload();
+	logs_assert(|lines| expiry_warnings(lines, 2));
+
+	// The default source reads the files again once its watch is up, and still warns once.
+	listen.reload = None;
+	let _watched = listen.load().unwrap();
+	logs_assert(|lines| expiry_warnings(lines, 3));
+
+	write_cert(&listen.cert[0], &key, 3_200_000_000);
+	trigger.reload();
+	assert_eq!(served_expiry(&serve.certificates()), 3_200_000_000);
+	assert_eq!(serve.certificates().reload_failures(), 0);
+}
+
+/// A bad rotation is counted and keeps the previous certificate, and a good one replaces it.
+#[test]
+fn a_failed_reload_is_counted_and_keeps_the_certificate() {
+	let dir = tempfile::tempdir().unwrap();
+	let (listen, key) = expiring(dir.path(), 2_000_000_000);
+	let trigger = listen.reload.clone().unwrap();
+	let serve = listen.load().unwrap();
+	let certificates = serve.certificates();
+	assert_eq!(certificates.reload_failures(), 0);
+
+	std::fs::write(&listen.cert[0], "broken").unwrap();
+	trigger.reload();
+	trigger.reload();
+	assert_eq!(certificates.reload_failures(), 2);
+	assert_eq!(served_expiry(&certificates), 2_000_000_000);
+
+	write_cert(&listen.cert[0], &key, 2_100_000_000);
+	trigger.reload();
+	assert_eq!(certificates.reload_failures(), 2);
+	assert_eq!(served_expiry(&certificates), 2_100_000_000);
+}
+
+#[test]
+fn a_fixed_handle_reports_each_certificate() {
+	let dir = tempfile::tempdir().unwrap();
+	let (listen, _) = expiring(dir.path(), 2_000_000_000);
+	let certificates = Certificates::from_pem(&std::fs::read(&listen.cert[0]).unwrap()).unwrap();
+	assert_eq!(served_expiry(&certificates), 2_000_000_000);
+	assert_eq!(certificates.reload_failures(), 0);
+	assert!(Certificates::default().served().is_empty());
+}

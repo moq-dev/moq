@@ -123,7 +123,10 @@ impl Frames {
 			Picture::First { .. } | Picture::Poster(_) => now,
 			Picture::Next { .. } => now.saturating_add(VIDEO_EARLY_TOLERANCE),
 		};
-		let frame = if let Some(index) = self.presentation.present(video.iter().map(Picture::timestamp), cutoff) {
+		let frame = if let Some(index) = self
+			.presentation
+			.present_video(video.iter().map(Picture::timestamp), cutoff)
+		{
 			if let Some(screen) = &self.report
 				&& index > 0
 			{
@@ -144,7 +147,9 @@ impl Frames {
 		} else {
 			None
 		};
-		self.next = video.front().and_then(|frame| self.presentation.due(frame.timestamp()));
+		self.next = video
+			.front()
+			.and_then(|frame| self.presentation.video().due(frame.timestamp()));
 		frame
 	}
 

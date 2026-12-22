@@ -9,7 +9,7 @@ import { CAP } from "./audio/stretch.ts";
  * How far playback trails the live edge.
  *
  * `"auto"` (the default) holds the largest playout target the registered decoders measure from how
- * late their frames arrive (see doc/concept/audio-jitter.md), at most 10 s. A `Duration` fixes the
+ * late their frames arrive (see doc/concept/audio-jitter/SPEC.md), at most 10 s. A `Duration` fixes the
  * delay at exactly that value and disables adaptation.
  *
  * `"instant"` drops the buffer and the pacing together: nothing is held, and the wait before
@@ -112,7 +112,7 @@ export type SyncOutput = {
 	 * The earliest time we've received a frame, relative to its timestamp: arrival minus timestamp
 	 * in milliseconds, an offset that is negative when the timestamps run ahead of the local clock.
 	 * This will keep being updated as we catch up to the live playhead then will be relatively static,
-	 * moving later only after a lasting step in path delay (see doc/concept/audio-jitter.md).
+	 * moving later only after a lasting step in path delay (see doc/concept/audio-jitter/SPEC.md).
 	 * Each track holds its own part of it; see `Track.reset()`.
 	 *
 	 * @internal Read by the audio buffer.
@@ -772,7 +772,7 @@ export class Sync {
 	}
 
 	// A fixed delay is taken literally and "auto" holds the deepest track's target, so every track
-	// plays from one clock. See doc/concept/audio-jitter.md for how a target is measured.
+	// plays from one clock. See doc/concept/audio-jitter/SPEC.md for how a target is measured.
 	#runDelay(effect: Effect): void {
 		const mode = effect.get(this.in.delay);
 		const dvr = effect.get(this.mode) === "dvr";

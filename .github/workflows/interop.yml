@@ -137,6 +137,15 @@ jobs:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
           HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
 
+      - name: Broadcast transcode
+        id: transcode
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: nix develop --command just test transcode
+        shell: bash -leo pipefail {0}
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+          HARNESS_RESULTS: ${{ runner.temp }}/moq-test-runs/results.jsonl
+
       - name: CEA-608 captions
         id: cc608
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -218,6 +227,7 @@ jobs:
             "Interop (moq-transport)": "${{ steps.interop-ietf.outcome }}",
             "Released wire compatibility": "${{ steps.wire-compat.outcome }}",
             "Portrait transcode": "${{ steps.portrait.outcome }}",
+            "Broadcast transcode": "${{ steps.transcode.outcome }}",
             "CEA-608 captions": "${{ steps.cc608.outcome }}",
             "Interop negative control": "${{ steps.negative.outcome }}",
             "Media output and lifecycle": "${{ steps.media.outcome }}",

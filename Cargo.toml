@@ -125,7 +125,7 @@ kodecs-h265 = "0.4.0"
 # the driver at runtime. Compiles on any platform but only used by moq-video on Linux.
 kodecs-nvenc = "0.5.0"
 # Opus, published from moq-dev/kodecs.
-kodecs-opus = "0.2.0"
+kodecs-opus = "0.2.1"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
 kodecs-rtmp = "0.4.0"
 # Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.

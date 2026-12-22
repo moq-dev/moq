@@ -1,6 +1,6 @@
 //! Playout delay targets for audio and video tracks.
 //!
-//! Implements the algorithm in `doc/concept/audio-jitter.md`, which is normative:
+//! Implements the algorithm in `doc/concept/audio-jitter/SPEC.md`, which is normative:
 //! the browser's `@moq/hang` implements the same page, and the conformance corpus
 //! beside it grades both. The design is WebRTC NetEq's underrun estimator
 //! (`underrun_optimizer`, `histogram`, and `packet_arrival_history`), implemented

@@ -4,7 +4,7 @@
 
 `moq-net`'s logical track resume reader (`rs/moq-net/src/model/resume.rs`, `rs/moq-net/src/model/resume/{reader,copy,subscriber}.rs`, `rs/moq-net/src/model/skips.rs`, and `rs/moq-net/src/model/track/`) runs directly as a pure `klaw` check in `cargo nextest` covering every case and invariant of `ResumeReader.tla` plus persistent ordered reader delivery and `TrackState::let_go` cache release, every unverified implicit invariant on this path is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/resume/` plus its Weekly/Nightly `resume` TLA+ matrix leg are deleted only once the `klaw` replacement passes.
 
-Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rust2-wasm](/quest/0.23/rust2-wasm/README.md)); no new TLA+ models; leave `StaleRecover.tla`, `FailoverChain.tla`, and `.claude/skills/verify-failover/` untouched (delete `.claude/skills/verify-resume/SKILL.md` only if `StaleRecover.tla` is already gone, else trim only the `ResumeReader` rows).
+Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rust2-wasm](/quest/0.23/rust2-wasm/README.md)); no new TLA+ models; leave `FailoverChain.tla` and `.claude/skills/verify-failover/` untouched.
 
 ## Plan
 
@@ -28,7 +28,7 @@ Reusable commits from closed [moq-dev/moq#12660](https://github.com/moq-dev/moq/
 Retirement checklist (only after the `klaw` check and its mutants/witnesses pass):
 - Delete `rs/moq-net/verify/resume/{ResumeReader.tla,ResumeReader.cfg,ThreeRoutes.cfg,Evict.cfg,Skip.cfg,SkipThree.cfg}`.
 - Remove the `resume` leg and the `:!rs/moq-net/verify/resume` exclusion from `rest` (if `rest` still exists) in `.github/workflows/suite-tla.yml`, keeping `sh/gh/nightly.test.py`'s `test_every_tla_leg_path_exists` passing.
-- Remove `ResumeReader` entries from `.claude/skills/verify-resume/SKILL.md` (delete `.claude/skills/verify-resume/SKILL.md` if `rs/moq-net/verify/recover/` is already gone).
+- Delete `.claude/skills/verify-resume/SKILL.md`, which covers only `ResumeReader`.
 - Update `rs/moq-net/verify/README.md` and `rs/moq-net/src/model/resume/test.rs` references from `ResumeReader.tla` to the new Rust `klaw` check.
 
 Public API: none. Wire: none.
@@ -43,5 +43,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove moq-net stale-copy recovery and provenance with klaw and retire StaleRecover.tla](/quest/0.22.0/formal-invariants/moq-net-stale-recover.md) - sibling quest retiring `StaleRecover.tla` and the rest of `verify-resume`
 - [Prove moq-net multi-hop failover and source-closure ordering with klaw and retire FailoverChain.tla](/quest/0.22.0/formal-invariants/moq-net-failover-chain.md) - sibling quest retiring `FailoverChain.tla`

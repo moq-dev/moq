@@ -4,7 +4,7 @@
 //! keeps its peak allocation for as long as it lives.
 
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{HashMap, HashSet, VecDeque},
 	hash::{BuildHasher, Hash},
 };
 
@@ -59,6 +59,16 @@ impl<T> Shrink for Vec<T> {
 
 	fn shrink_to(&mut self, min: usize) {
 		Vec::shrink_to(self, min);
+	}
+}
+
+impl<T> Shrink for VecDeque<T> {
+	fn sizes(&self) -> (usize, usize) {
+		(self.len(), self.capacity())
+	}
+
+	fn shrink_to(&mut self, min: usize) {
+		VecDeque::shrink_to(self, min);
 	}
 }
 

@@ -1408,6 +1408,7 @@ pub(crate) mod fuzz;
 mod tests {
 	mod bitrate;
 	mod languages;
+	mod segments;
 	use super::fuzz::fmp4_parts;
 	use super::*;
 	use moq_mux::catalog::Stream as _;

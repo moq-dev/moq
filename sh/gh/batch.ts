@@ -124,6 +124,8 @@ export function readRecords(jobs: { name: string }[]): Verdict[] {
 	});
 }
 
+/** Nightly runs once a day, so any seven runs in a row hold a weekly one. */
+const WEEK = 7;
 type Run = { id: number; run_attempt: number; head_sha: string };
 type RunJob = { name: string; conclusion: string | null };
 
@@ -132,22 +134,22 @@ export const jobsPerPage = (attempt: number) => (attempt > 1 ? 30 : 100);
 
 /**
  * Each suite's range up to `head`, from its newest record in a scheduled run before `run`.
- * Runs are read 20 at a time until every suite has one, and only the newest 100, about
- * three weeks: a suite last tested before that counts as untested.
+ * Runs are read a week at a time until every suite has one, and only the newest four weeks:
+ * a suite last tested before that counts as untested.
  */
 export async function history(
 	get: (path: string) => Promise<unknown>,
 	suites: string[],
 	{ run, head }: { run: number; head: string },
 ): Promise<Tested[]> {
-	const listing = "actions/workflows/nightly.yml/runs?event=schedule&branch=main&per_page=100";
+	const listing = `actions/workflows/nightly.yml/runs?event=schedule&branch=main&per_page=${4 * WEEK}`;
 	const { workflow_runs } = (await get(listing)) as { workflow_runs: Run[] };
 	// Runs wait for each other, so an older one has finished. A rerun ignores the newer ones.
 	const runs = workflow_runs.filter(({ id }) => id < run).sort((a, b) => b.id - a.id);
 	const newest = new Map<string, Verdict>();
 	while (runs.length && suites.some((suite) => !newest.has(suite))) {
 		const pages = await Promise.all(
-			runs.splice(0, 20).map(async ({ id, run_attempt, head_sha }) => {
+			runs.splice(0, WEEK).map(async ({ id, run_attempt, head_sha }) => {
 				const found: RunJob[] = [];
 				const size = jobsPerPage(run_attempt);
 				for (let page = 1; ; page++) {

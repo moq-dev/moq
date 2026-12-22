@@ -296,12 +296,14 @@ impl RelayHost {
 
 	/// Kill the relay: drop the runtime, taking every task and socket with it.
 	///
-	/// The shutdown blocks, so it runs on a blocking thread rather than in the
-	/// test's own runtime. The timeout only bounds how long a stuck worker
-	/// delays the test; the tasks are already gone when it expires.
+	/// Only a relay on [`Workers::Shared`](moq_relay::runtime::Workers::Shared) dies
+	/// without a close, as in a crash: per-core workers each send theirs first.
+	///
+	/// The drop blocks, so it runs on a blocking thread rather than in the
+	/// test's own runtime, which keeps the clients and shapers going meanwhile.
 	async fn kill(&mut self) {
 		let runtime = self.runtime.take().expect("relay already killed");
-		tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(1)))
+		tokio::task::spawn_blocking(move || drop(runtime))
 			.await
 			.expect("relay shutdown panicked");
 	}
@@ -329,11 +331,20 @@ fn relay_config() -> Config {
 }
 
 impl Drop for RelayHost {
+	/// Wait for a relay still up when a drill ends (or panics), so it cannot
+	/// outlive the drill.
+	///
+	/// The relay joins its QUIC workers as its runtime drops it. Shutting the
+	/// runtime down in the background instead lets the test process exit during
+	/// those joins. Each worker first sends its closes, which needs nothing from
+	/// the caller and ends within the QUIC closing period.
 	fn drop(&mut self) {
-		// A drill that ends (or panics) with the relay still up must not leave
-		// its threads and socket behind for the next one to trip over.
 		if let Some(runtime) = self.runtime.take() {
-			runtime.shutdown_background();
+			// Tokio refuses to drop a runtime on a thread that is running another.
+			let dropped = std::thread::spawn(move || drop(runtime)).join();
+			if dropped.is_err() && !std::thread::panicking() {
+				panic!("relay shutdown panicked");
+			}
 		}
 	}
 }
@@ -626,7 +637,10 @@ lanes!(cancel_under_backpressure_releases_the_reader);
 /// dead relay's port is free for any process's ephemeral bind to take, so a
 /// restart that needed it back would fail whenever one did.
 async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
-	let mut relay = RelayHost::start(relay_config()).await;
+	// Per-core workers close their connections as they stop, which a crash does not.
+	let mut config = relay_config();
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
+	let mut relay = RelayHost::start(config).await;
 	let profile = match lane {
 		Lane::Loopback => Default::default(),
 		Lane::Impaired => impairment(),
@@ -1819,7 +1833,7 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	let version: moq_net::Version = version.parse().unwrap();
 	let mut config = relay_config();
 	config.listen.version = vec![version];
-	let relay = RelayHost::start(config).await;
+	let mut relay = RelayHost::start(config).await;
 	let path = Path::through(
 		&relay,
 		moq_shaper::Profile {
@@ -1968,6 +1982,9 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	drop(groups);
 	drop(subscribe_session);
 	drop(publish_session);
+	// Dropped, the relay would stall the shaper its closes cross and wait out a
+	// closing period the queue inflated.
+	relay.kill().await;
 	path.verify();
 }
 

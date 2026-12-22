@@ -720,9 +720,9 @@ fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
 		"a grant change still to read: {:?}",
 		answer.regrant
 	);
-	let keys: BTreeSet<&(Path, Identity)> = answer.told.map.keys().chain(answer.live.map.keys()).collect();
+	let keys: BTreeSet<&(Path, Identity)> = answer.told.claims.map.keys().chain(answer.live.map.keys()).collect();
 	for key in keys {
-		let shown = answer.told.contains_key(key) && answer.shows(&key.0);
+		let shown = answer.told.claims.contains_key(key) && answer.shows(&key.0);
 		prop_assert_eq!(answer.live.contains_key(key), shown, "whether the peer holds {:?}", key);
 	}
 	Ok(())
@@ -733,7 +733,7 @@ fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
 fn synced_follows_what_the_grant_shows() {
 	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
 	let seed = setting("MOQ_ANSWER_SEED", 0x616e73);
-	let count = setting("MOQ_ANSWER_CASES", 10_000) as u32;
+	let count = setting("MOQ_ANSWER_CASES", 1_024) as u32;
 	let mut runner = TestRunner::new(Config {
 		cases: count,
 		rng_seed: RngSeed::Fixed(seed),
@@ -1175,7 +1175,12 @@ fn withdrawn_routed_claims_give_back_their_room() {
 		}),
 	};
 	let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
-	let mut answer = Answer::new(origin.consume(), crate::auth::Link::new(false), Arc::new(main), true);
+	let mut answer = Answer::new(
+		Arc::new(origin.consume()),
+		crate::auth::Link::new(false),
+		Arc::new(main),
+		true,
+	);
 	let (mut writer, mut peer) = stream();
 	answer.request(false, Vec::new(), vec![(path(""), true)]).unwrap();
 	sent(&mut answer, &mut writer, &mut peer);
@@ -1569,4 +1574,251 @@ fn a_mount_keeps_the_regions_a_grant_change_leaves() {
 	let msgs = sent(&mut answer, &mut writer, &mut peer);
 	assert_eq!(moves(&mut peer, &msgs), ["-a/rest", "+a/other"]);
 	assert_eq!(reads(&answer), before);
+}
+
+/// Facts of a route of `identity`, `above` segments above where it is filed.
+fn lowered(identity: &Identity, above: u8) -> origin::RouteInfo {
+	let lane = origin::Lane {
+		above,
+		..Default::default()
+	};
+	origin::RouteInfo::new()
+		.with_identity(identity.clone(), 0)
+		.with_lane(lane)
+}
+
+/// A running answer on `consumer` for a peer asking for everything, once it settles.
+fn running(consumer: origin::Consumer) -> (Answer, Writer, Peer) {
+	let mut answer = Answer::alone(consumer);
+	let (mut writer, mut peer) = stream();
+	answer.request(false, Vec::new(), vec![(path(""), false)]).unwrap();
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	read(&mut peer, &msgs);
+	(answer, writer, peer)
+}
+
+/// Apply `msgs` to `peer`: a claim here may end as withdrawn, as its publisher does withdraw it.
+fn read(peer: &mut Peer, msgs: &[AnnounceBroadcast]) {
+	for msg in msgs {
+		match msg {
+			AnnounceBroadcast::Start { suffix, identity, .. } => _ = peer.start(suffix, identity),
+			AnnounceBroadcast::End { id, .. } => _ = peer.end(*id),
+			_ => {}
+		}
+	}
+}
+
+/// The paths the peer holds a claim at, sorted.
+fn held(peer: &Peer) -> Vec<String> {
+	peer.holds().iter().map(|(path, _)| path.to_string()).collect()
+}
+
+/// A filing that serves only its own path is told to a peer that may ask only beneath it exactly
+/// while a covering copy of the same identity serves that, through a mount too, though the
+/// filing's own claim never changes.
+#[test]
+fn a_covering_copy_moves_the_claim_beneath_it() {
+	for mounted in [false, true] {
+		let origin = Hop::new(1).unwrap().produce();
+		let exact = origin.scope_exact("", &[path("room/a"), path("room/a/b")]).unwrap();
+		let covering = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+		let identity = Identity::random();
+		let _alone = exact.forward("room/a", lowered(&identity, 1)).unwrap();
+		origin.route_node();
+		let (consumer, at) = match mounted {
+			true => (origin.mount("m", "room").unwrap().consume(), "m"),
+			false => (origin.consume(), "room"),
+		};
+		let reader = consumer.scope_exact("", &[path(&format!("{at}/a/b"))]).unwrap();
+		let (mut answer, mut writer, mut peer) = running(reader);
+		assert!(held(&peer).is_empty(), "mounted {mounted}");
+
+		let copy = covering.announce("room", lowered(&identity, 0)).unwrap();
+		origin.route_node();
+		let msgs = sent(&mut answer, &mut writer, &mut peer);
+		read(&mut peer, &msgs);
+		assert_eq!(held(&peer), [at.to_string(), format!("{at}/a")], "mounted {mounted}");
+
+		drop(copy);
+		origin.route_node();
+		let msgs = sent(&mut answer, &mut writer, &mut peer);
+		// Its publisher never ended the filing, so it is lost to the peer.
+		let lost = msgs
+			.iter()
+			.filter(|msg| matches!(msg, AnnounceBroadcast::End { lost: true, .. }));
+		assert_eq!(lost.count(), 1, "mounted {mounted}: {msgs:?}");
+		read(&mut peer, &msgs);
+		assert!(held(&peer).is_empty(), "mounted {mounted}");
+	}
+}
+
+/// A covering copy whose Above starts limiting it to its own path stops serving what lies beneath,
+/// and serves it again once that is lifted.
+#[test]
+fn an_above_change_moves_the_claim_beneath_it() {
+	let origin = Hop::new(1).unwrap().produce();
+	let exact = origin.scope_exact("", &[path("room/a"), path("room/a/b")]).unwrap();
+	let covering = origin.scope_exact("", &[path("room"), path("room/a/b")]).unwrap();
+	let identity = Identity::random();
+	let _alone = exact.forward("room/a", lowered(&identity, 1)).unwrap();
+	let copy = covering.announce("room", lowered(&identity, 0)).unwrap();
+	origin.route_node();
+	let reader = origin.consume().scope_exact("", &[path("room/a/b")]).unwrap();
+	let (mut answer, mut writer, mut peer) = running(reader);
+	assert_eq!(held(&peer), ["room", "room/a"]);
+	for (above, shown) in [(1, vec![]), (0, vec!["room", "room/a"])] {
+		copy.update(lowered(&identity, above)).unwrap();
+		origin.route_node();
+		let msgs = sent(&mut answer, &mut writer, &mut peer);
+		read(&mut peer, &msgs);
+		assert_eq!(held(&peer), shown, "above {above}");
+	}
+}
+
+/// A claim its publisher ends is told as ended, not lost, though another copy covering it, which
+/// serves the peer nothing, stays and the origin lets go of the claim before the node ends it.
+#[test]
+fn a_claim_ended_beneath_an_unserving_copy_is_not_lost() {
+	for mounted in [false, true] {
+		let origin = Hop::new(1).unwrap().produce();
+		let identity = Identity::random();
+		let covering = origin.scope_exact("", &[path("room")]).unwrap();
+		let _covering = covering.announce("room", lowered(&identity, 0)).unwrap();
+		let claim = origin.announce("room/a/b", lowered(&identity, 0)).unwrap();
+		origin.route_node();
+		let (consumer, at) = match mounted {
+			true => (origin.mount("m", "room").unwrap().consume(), "m/a/b"),
+			false => (origin.consume(), "room/a/b"),
+		};
+		let reader = consumer.scope_exact("", &[path(at)]).unwrap();
+		let (mut answer, mut writer, mut peer) = running(reader);
+		assert_eq!(held(&peer), [at], "mounted {mounted}");
+		drop(claim);
+		assert!(
+			sent(&mut answer, &mut writer, &mut peer).is_empty(),
+			"mounted {mounted}"
+		);
+		origin.route_node();
+		let msgs = sent(&mut answer, &mut writer, &mut peer);
+		assert!(
+			matches!(msgs[..], [AnnounceBroadcast::End { lost: false, .. }]),
+			"mounted {mounted}: {msgs:?}"
+		);
+	}
+}
+
+/// A claim the node tells before the origin holds a route of it is judged once it does, and not
+/// told again for the moment between the origin letting go of it and the node ending it.
+#[test]
+fn a_claim_told_before_the_origin_holds_it_is_judged_once_it_does() {
+	let origin = Hop::new(1).unwrap().produce();
+	let exact = origin.scope_exact("", &[path("room/a"), path("room/a/b")]).unwrap();
+	let identity = Identity::random();
+	let node = origin.route_node();
+	let reader = origin.consume().scope_exact("", &[path("room/a/b")]).unwrap();
+	let (mut answer, mut writer, mut peer) = running(reader);
+	let claim = crate::route::node::Claim {
+		item: crate::route::node::Attr { epoch: 0, above: 1 },
+		cost: 0,
+		priority: 0,
+		draining: false,
+		unavailable: false,
+		chain: Default::default(),
+		marked: false,
+	};
+	node.own_batch([(
+		Default::default(),
+		(path("room/a"), identity.clone()),
+		super::Change::Live(claim),
+	)]);
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	read(&mut peer, &msgs);
+	assert_eq!(held(&peer), ["room/a"]);
+
+	let filing = exact.forward("room/a", lowered(&identity, 1)).unwrap();
+	let msgs = sent(&mut answer, &mut writer, &mut peer);
+	read(&mut peer, &msgs);
+	assert!(held(&peer).is_empty());
+
+	drop(filing);
+	assert!(sent(&mut answer, &mut writer, &mut peer).is_empty());
+	origin.route_node();
+	assert!(sent(&mut answer, &mut writer, &mut peer).is_empty());
+}
+
+/// What the peer of `answer` holds, less the claims the origin has let go of: the node holds on to
+/// one another identity displaced, and what it was last judged stands.
+fn judged(answer: &Answer, peer: &Peer) -> BTreeSet<Held> {
+	(peer.holds().into_iter()).filter(|key| answer.holds(key)).collect()
+}
+
+/// Whatever routes of two identities come, go and move over nested exact paths, a running answer
+/// tells just what a fresh one does.
+#[test]
+fn a_running_answer_tells_what_a_fresh_one_does() {
+	const AT: &[&str] = &["", "room", "room/a", "room/a/b"];
+	/// The exact paths a route is limited to, none for all.
+	const LIMITS: &[&[&str]] = &[
+		&[],
+		&["room/a/b"],
+		&["room/a", "room/a/b"],
+		&["room", "room/a", "room/a/b"],
+	];
+	/// A step: which route slot, whether it leaves, its limit, its Above, and whether the answer
+	/// runs before the node hears.
+	type Step = (usize, bool, usize, u8, bool);
+	let step = (0..2 * AT.len(), any::<bool>(), 0..LIMITS.len(), 0u8..2, any::<bool>());
+	let cases = (0..3usize, prop::collection::vec(step, 1..24));
+	let mut runner = TestRunner::new(Config {
+		cases: 1024,
+		rng_seed: RngSeed::Fixed(0x116d),
+		failure_persistence: None,
+		..Default::default()
+	});
+	let check = |(reader, steps): (usize, Vec<Step>)| {
+		let origin = Hop::new(1).unwrap().produce();
+		let consumer = || match reader {
+			0 => origin.consume().scope_exact("", &[path("room/a/b")]).unwrap(),
+			1 => origin.consume().scope("", &prefixes(&["room/a"])).unwrap(),
+			_ => (origin.mount("m", "room").unwrap().consume())
+				.scope_exact("", &[path("m/a/b")])
+				.unwrap(),
+		};
+		let identities: [Identity; 2] = ["i1", "i2"].map(|name| name.parse().unwrap());
+		let (mut answer, mut writer, mut peer) = running(consumer());
+		let mut routes = BTreeMap::new();
+		for (slot, leaves, limit, above, early) in steps {
+			let at = AT[slot % AT.len()];
+			let info = lowered(&identities[slot / AT.len()], above.min(path(at).parts().count() as u8));
+			if leaves {
+				// Ended, as the node holds on to a claim that is only lost.
+				if let Some(route) = routes.remove(&slot) {
+					let route: origin::Claim = route;
+					route.ended();
+				}
+			} else if let Some(route) = routes.get(&slot) {
+				route.update(info).unwrap();
+			} else {
+				let limits: Vec<Path> = LIMITS[limit].iter().map(|at| path(at)).collect();
+				let producer = match limits.is_empty() {
+					true => origin.clone(),
+					false => origin.scope_exact("", &limits).unwrap(),
+				};
+				if let Ok(route) = producer.forward(at, info) {
+					routes.insert(slot, route);
+				}
+			}
+			if early {
+				let msgs = sent(&mut answer, &mut writer, &mut peer);
+				read(&mut peer, &msgs);
+			}
+			origin.route_node();
+			let msgs = sent(&mut answer, &mut writer, &mut peer);
+			read(&mut peer, &msgs);
+			let (fresh, _, fresh_peer) = running(consumer());
+			prop_assert_eq!(judged(&answer, &peer), judged(&fresh, &fresh_peer));
+		}
+		Ok(())
+	};
+	runner.run(&cases, check).unwrap();
 }

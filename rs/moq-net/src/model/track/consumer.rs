@@ -11,7 +11,7 @@ use super::*;
 pub struct Consumer {
 	pub(super) name: Arc<str>,
 	// Whether a broadcast lookup resolves the metadata copy rather than the payload one.
-	pub(super) meta: bool,
+	pub(super) meta: Option<crate::meta::Format>,
 	// The broadcast this track belongs to, so a catalog track can name the path its
 	// relative references resolve against. Rebound by `broadcast::Consumer::track` to
 	// that handle's view, which may name the broadcast differently than its producer did.
@@ -95,6 +95,22 @@ impl SkipLookup for kio::Consumer<TrackState> {
 	}
 }
 
+/// What a copy owes of a run of one group's frames; see [`Consumer::debts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct Debt {
+	/// The first frame at or past the run's start the copy lacks and still waits for, or `None`
+	/// once it owes nothing of the group from there: it gave the group up (skipped, dropped,
+	/// superseded, or cut), holds it whole, started past it or is fed no subscription covering
+	/// it with no fetch waiting on it, or let go of it after it arrived. A copy whose track
+	/// ended still owes the rest of a group it holds part of, or fetches.
+	pub lacking: Option<u64>,
+	/// Whether the copy committed a frame of the run, rather than giving it all up.
+	pub delivered: bool,
+}
+
+/// Looks up the [`Debt`] of a run of a group's frames, by the group's key.
+pub(in super::super) type DebtOf<'a> = &'a dyn Fn(u64, ops::RangeInclusive<u64>) -> Debt;
+
 impl Consumer {
 	/// Look up declared skips on this track (or its serving route) under a single read lock.
 	pub(in super::super) fn with_skips(&self, f: &mut dyn FnMut(SkipEnd<'_>)) {
@@ -154,20 +170,28 @@ impl Consumer {
 		self.with_backend(|state| dispatch!(state?, |channel| channel.read().declared()))
 	}
 
-	/// The first frame at or past `from` of group `key` this copy lacks and still waits for, or
-	/// `None` once it owes nothing of the group from there: it gave the group up (skipped,
-	/// dropped, superseded, or cut), holds it whole, started past it or is fed no subscription
-	/// covering it with no fetch waiting on it, or let go of it after it arrived. A copy whose
-	/// track ended still owes the rest of a group it holds part of, or fetches. A front's
-	/// logical track answers for its serving copy. What a standby compares another route's
-	/// reports with.
-	pub(in super::super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+	/// Look up what this copy owes of the frames another route reported, each group's by its
+	/// [`Debt`], under a single read lock, registering `waiter` for whatever may deliver or give
+	/// up a frame it looked up. A front's logical track answers for its serving copy.
+	pub(in super::super) fn debts(&self, waiter: &kio::Waiter, f: &mut dyn FnMut(DebtOf<'_>)) {
 		if let Some(serving) = self.serving() {
-			return serving.owed_from(key, from);
+			return serving.debts(waiter, f);
 		}
-		self.with_backend(|state| match state? {
-			Backend::Cached(copy) => copy.read().owed_from(key, from),
-			Backend::Routed(_) => Some(from),
+		self.with_backend(|state| match state {
+			Some(Backend::Cached(copy)) => {
+				let _ = copy.poll(waiter, |state| {
+					f(&|key, frames| state.debt(key, frames, waiter));
+					Poll::<()>::Pending
+				});
+			}
+			Some(Backend::Routed(_)) => f(&|_, frames| Debt {
+				lacking: Some(*frames.start()),
+				delivered: false,
+			}),
+			None => f(&|_, _| Debt {
+				lacking: None,
+				delivered: false,
+			}),
 		})
 	}
 
@@ -302,7 +326,8 @@ impl Consumer {
 		&self.broadcast
 	}
 
-	/// Open a live subscription.
+	/// Open a live subscription, to a whole [`Subscription`], one [`Range`] or [`Start`], or
+	/// `None` for the default.
 	///
 	/// Registers the subscription on the track and returns a [`kio::Pending`] that resolves to the
 	/// [`Subscriber`] once the track info is available, or the track's abort error (or
@@ -354,15 +379,6 @@ impl Consumer {
 	/// [`Producer::judge_under`]), `None` while none asked one.
 	pub(crate) fn judged_under(&self) -> Option<Duration> {
 		self.with_state(|state| state?.read().data.upstream.judging)
-	}
-
-	/// Whether the cached group was delivered by a fill request rather than the live feed.
-	pub(crate) fn filled(&self, key: u64) -> bool {
-		if let Some(serving) = self.serving() {
-			return serving.filled(key);
-		}
-		self.with_state(|state| state.map(|state| state.read().data.lookup.get(&key).is_some_and(|slot| slot.filled)))
-			.unwrap_or(false)
 	}
 
 	/// The max age carried by the copy's OLD drop for `key`, if it has one.
@@ -572,6 +588,12 @@ impl Consumer {
 		for group in copies {
 			group.adopt_head(head);
 		}
+	}
+
+	/// How many frames of group `key` wait here for a copy that starts past its first to take.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn lent_frames(&self, key: u64) -> Option<u64> {
+		self.with_state(|state| state?.read().peek_lent(key)?.frames_from_first())
 	}
 
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,

@@ -69,7 +69,7 @@ use kodecs_v4l::sys::{
 use moq_net::Timestamp;
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::{Backend, Encoded, keyframe_unit};
 use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, Size};
 
@@ -442,7 +442,7 @@ impl V4l2 {
 				// work came out on, so this is the picture that was encoded rather than
 				// whatever went in last, and the timestamp is that frame's own.
 				// Read from the bitstream: drivers set `V4L2_BUF_FLAG_KEYFRAME` unevenly.
-				let keyframe = keyframe_annexb(Codec::H264, &payload);
+				let keyframe = keyframe_unit(Codec::H264, &payload);
 				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 

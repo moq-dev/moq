@@ -464,7 +464,8 @@ impl Entry {
 		}
 		self.expiry.insert((expires, id, Slot::Active));
 		let changed = match self.active.get_mut(&id) {
-			// Merged in place, so a straggler costs its own bytes rather than the generation's.
+			// Merged in place, so a straggler copies and compares only its own bytes. The walks
+			// over the sections held read their numbers and lengths.
 			Some(current) if matches!(complete, Complete::Wrapped) && current.version == Some(version) => {
 				let held = current.sections.len();
 				current.sections.retain(|number, _| *number <= last);

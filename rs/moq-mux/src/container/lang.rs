@@ -1,5 +1,6 @@
-//! ISO 639-2 language codes, as fMP4 `mdhd` and the TS `ISO_639_language_descriptor` carry them,
-//! published as the BCP-47 tags `navigator.languages` matches.
+//! ISO 639-2 language codes, as fMP4 `mdhd`, Matroska `Language`, and the TS
+//! `ISO_639_language_descriptor` carry them, against the catalog's BCP-47 tags, which
+//! `navigator.languages` matches.
 
 /// The ISO 639-2/B codes whose /T form differs. ISO 639-3, all `isolang` knows, uses the /T form.
 const BIBLIOGRAPHIC: [(&str, &str); 20] = [
@@ -44,47 +45,37 @@ pub(crate) fn iso639(code: &[u8]) -> Option<String> {
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
+/// The ISO 639-2 code that names no language.
+pub(crate) const UNDETERMINED: &str = "und";
 
-	#[test]
-	fn maps_to_bcp47() {
-		for (code, tag) in [
-			(&b"eng"[..], Some("en")),
-			(b"ENG", Some("en")),
-			(b"fra", Some("fr")),
-			(b"fre", Some("fr")),
-			(b"ger", Some("de")),
-			(b"chi", Some("zh")),
-			(b"tib", Some("bo")),
-			// No ISO 639-1 code: the three letters stand, in /T form.
-			(b"yue", Some("yue")),
-			(b"haw", Some("haw")),
-			(b"zxx", Some("zxx")),
-			(b"und", None),
-			(b"UND", None),
-			// mdhd's packed zero, and other non-codes.
-			(b"```", None),
-			(b"en", None),
-			(b"engl", None),
-			(b"e\0g", None),
-		] {
-			assert_eq!(iso639(code).as_deref(), tag, "{}", String::from_utf8_lossy(code));
-		}
+/// The ISO 639-2/T code, as `mdhd` states it, for the primary language of a BCP-47 `tag`: the
+/// inverse of [`iso639`]. [`UNDETERMINED`] when there is no tag or its language has no such code.
+pub(crate) fn terminology(tag: Option<&str>) -> String {
+	let primary = tag.and_then(|tag| tag.split('-').next()).unwrap_or_default();
+	// `iso639` settles case, the /B forms, and three-letter codes that have an ISO 639-1 one.
+	let short = iso639(primary.as_bytes()).unwrap_or_else(|| primary.to_ascii_lowercase());
+	match short.len() {
+		2 => isolang::Language::from_639_1(&short).map_or(UNDETERMINED, |lang| lang.to_639_3()),
+		3 if short.bytes().all(|c| c.is_ascii_lowercase()) => &short,
+		_ => UNDETERMINED,
 	}
+	.to_owned()
+}
 
-	/// Every alias names a /T code that `isolang` knows, so none publishes untranslated, and no
-	/// /B code survives as a tag.
-	#[test]
-	fn bibliographic_aliases_resolve() {
-		for (b, t) in BIBLIOGRAPHIC {
-			assert!(
-				isolang::Language::from_639_3(b).is_none(),
-				"{b} is not an ISO 639-3 code"
-			);
-			let lang = isolang::Language::from_639_3(t).expect(t);
-			assert_eq!(iso639(b.as_bytes()), lang.to_639_1().map(str::to_owned), "{b}");
-		}
+/// [`terminology`] in the ISO 639-2/B form Matroska's `Language` takes (RFC 9559 section 12).
+pub(crate) fn bibliographic(tag: Option<&str>) -> String {
+	let code = terminology(tag);
+	match BIBLIOGRAPHIC.iter().find(|(_, t)| *t == code) {
+		Some((b, _)) => (*b).to_owned(),
+		None => code,
 	}
 }
+
+/// Whether `tag` splits into subtags of the length and alphabet BCP-47 allows.
+pub(crate) fn well_formed(tag: &str) -> bool {
+	tag.split('-')
+		.all(|subtag| (1..=8).contains(&subtag.len()) && subtag.bytes().all(|c| c.is_ascii_alphanumeric()))
+}
+
+#[cfg(test)]
+mod test;

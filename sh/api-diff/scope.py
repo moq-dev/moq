@@ -2,7 +2,7 @@
 
 Usage: python3 sh/api-diff/scope.py BASE
 
-Prints `rust <crate>`, `js <package>`, and `ffi` lines, or nothing when the diff
+Prints `rust <crate>`, `js <package>`, `ffi`, and `floors` lines, or nothing when the diff
 reaches no published surface:
 
 - Rust: each published library crate owning a changed file, plus every published
@@ -18,6 +18,8 @@ reaches no published surface:
   dependency bump reaching either. moq.h comes from libmoq's own source (cbindgen
   with `with_src`), and only moq-ffi exports UniFFI items, so a change elsewhere
   cannot move either header; scope.test.py holds both facts.
+- Floors: a change to any manifest that can declare a published package's minimum
+  runtime (sh/api-diff/floors.py), which is cheap enough to check whole.
 
 The tool itself, the toolchain, Cargo's config, and a flake.lock move of an input
 that supplies tools select every surface.
@@ -29,6 +31,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+import floors
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -55,7 +59,7 @@ JS_SURFACE = re.compile(r"^js/([^/]+)/(api/.*\.api\.md|package\.json)$")
 
 
 def select(paths, crates, edges, js_packages, lock_seeds, flake_moved):
-    """The surfaces `paths` reach, as `{"rust": set, "js": set, "ffi": bool}`.
+    """The surfaces `paths` reach, as `{"rust": set, "js": set, "ffi": bool, "floors": bool}`.
 
     `crates` lists each workspace crate as `{name, dir, published, lib}` with `dir`
     ending in `/`; `edges` holds `(crate, dependency, kind)` triples; `js_packages`
@@ -66,7 +70,7 @@ def select(paths, crates, edges, js_packages, lock_seeds, flake_moved):
     """
     published = {c["name"] for c in crates if c["published"] and c["lib"]}
     js_published = {name for names in js_packages.values() for name, live in names.items() if live}
-    everything = {"rust": published, "js": js_published, "ffi": True}
+    everything = {"rust": published, "js": js_published, "ffi": True, "floors": True}
 
     seeds, locked, js, ffi = set(), set(), set(), False
     by_depth = sorted(crates, key=lambda c: -len(c["dir"]))
@@ -109,7 +113,7 @@ def select(paths, crates, edges, js_packages, lock_seeds, flake_moved):
         if grown == reached:
             break
         reached = grown
-    return {"rust": reached & published, "js": js, "ffi": ffi}
+    return {"rust": reached & published, "js": js, "ffi": ffi, "floors": any(map(floors.MANIFEST.match, paths))}
 
 
 def run(*args):
@@ -173,6 +177,8 @@ def main():
         print(f"js {name}")
     if picked["ffi"]:
         print("ffi")
+    if picked["floors"]:
+        print("floors")
 
 
 if __name__ == "__main__":

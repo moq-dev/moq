@@ -26,7 +26,7 @@ Rebuild and land this quest through the held PR
 [moq-dev/moq#12550](https://github.com/moq-dev/moq/pull/12550), deleting this
 quest file (`/quest/0.23/standby-duration.md`) in that PR:
 
-- **Rebase/rebuild on `standby-deadline.md`:** [standby-deadline](/quest/0.22.0/standby-deadline.md)
+- **Rebase/rebuild on `standby-deadline.md`:** standby-deadline
   lands first in `0.22`, and the held branch (`t3/9fd19958`) is rebuilt on top of
   it. Once the standby timeout is constant for the life of the origin, remove the
   dynamic budget-change handling (`DEFAULT_BUDGET`, `budget()`, `Feed::update()`,
@@ -57,10 +57,6 @@ Public API: breaking change to `moq_net::origin::Config::standby`,
 `moq_relay::cluster::Config::standby` (`--cluster-standby`, `MOQ_CLUSTER_STANDBY`,
 `cluster.standby`), and `@moq/net` `Origin.ProducerOptions.standby` (from boolean
 to optional duration, unset = off, zero rejected). Wire: none.
-
-## Required
-
-- [standby-deadline](/quest/0.22.0/standby-deadline.md) - lands first in `0.22`, and the held branch is rebuilt on top of it
 
 ## Related
 

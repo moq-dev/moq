@@ -4,6 +4,7 @@ use std::task::Poll;
 
 use crate::Error;
 use crate::clock::{Deadlines, Instant};
+use crate::util::Idle;
 
 /// Drives a session with caller-supplied time.
 ///
@@ -79,6 +80,9 @@ pub(crate) struct State {
 	// would leave waiters parked on a machine nobody polls again. `None` once
 	// finished, since a completed machine must not be polled again.
 	pub(crate) supervisor: Option<crate::session::Supervisor>,
+	/// Skips the supervisor while nothing it waits on changed: most polls only move the
+	/// protocol's streams.
+	pub(crate) supervising: Option<Box<Idle>>,
 	// Cached so a poll after completion doesn't re-poll a finished protocol.
 	pub(crate) result: Option<Result<(), Error>>,
 }
@@ -91,6 +95,15 @@ impl Driver {
 			clock,
 			pool,
 		}
+	}
+
+	/// The state behind the driver, for a model of its gates.
+	#[cfg(test)]
+	pub(crate) fn state(&mut self) -> &mut State {
+		let state = self.state.get_mut().as_mut();
+		#[cfg(not(feature = "unsafe"))]
+		let state = state.borrow_mut();
+		state
 	}
 
 	/// Process ready work at `now`, registering for external activity.
@@ -147,12 +160,22 @@ impl Protocol {
 }
 
 impl State {
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		if let Some(supervisor) = &mut self.supervisor
-			&& supervisor.poll(waiter).is_ready()
-		{
-			self.supervisor = None;
+	/// Run the supervisor if anything gave it work, dropping it once it finishes.
+	fn poll_supervisor(&mut self, waiter: &kio::Waiter) {
+		let Some(supervisor) = &mut self.supervisor else {
+			return;
+		};
+		if supervisor.due() {
+			Idle::disarm(&mut self.supervising);
 		}
+		if Idle::poll(&mut self.supervising, waiter, |parked| supervisor.poll(waiter, parked)).is_ready() {
+			self.supervisor = None;
+			self.supervising = None;
+		}
+	}
+
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		self.poll_supervisor(waiter);
 
 		if self.supervisor.as_ref().is_some_and(|supervisor| supervisor.draining()) {
 			self.protocol.close();
@@ -172,11 +195,8 @@ impl State {
 					.as_mut()
 					.is_some_and(|supervisor| supervisor.poll_drain(self.protocol.drained(), waiter)),
 			};
-			if closed
-				&& let Some(supervisor) = &mut self.supervisor
-				&& supervisor.poll(waiter).is_ready()
-			{
-				self.supervisor = None;
+			if closed {
+				self.poll_supervisor(waiter);
 			}
 		}
 

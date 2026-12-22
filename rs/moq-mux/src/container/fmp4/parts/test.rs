@@ -260,19 +260,18 @@ fn audio_parts_are_independent() {
 	assert!(parts.iter().all(|part| part.independent));
 }
 
-/// Short audio groups (such as 100 ms groups alongside a 2 s video GOP) cut one LL-HLS part per
-/// group even when the segment's part step is longer, while longer groups still cut at `step`.
+/// Short audio groups (such as 100 ms groups alongside a 2 s video GOP) merge up to the part step.
 #[test]
-fn short_audio_groups_cut_one_part_per_group() {
+fn short_audio_groups_merge_to_the_part_step() {
 	let opus = Muxer::audio(&AudioConfig::new(AudioCodec::Opus, 48_000, 2)).unwrap();
 	// Twenty 100 ms audio groups (five 20 ms Opus packets each) inside a 2 s segment with a 500 ms step.
 	let packets: Vec<Frame> = (0..100)
 		.map(|i| Frame::new(at(i * 20_000), Bytes::from_static(&[0x78, 0x00, 0x00, 0x00])).with_keyframe(i % 5 == 0))
 		.collect();
 	let parts = cut(&opus, &packets, Some(at(2_000_000)));
-	assert_eq!(parts.len(), 20);
+	assert_eq!(parts.len(), 4);
 	assert!(parts.iter().all(|part| part.independent));
-	assert!(parts.iter().all(|part| part.duration == Duration::from_millis(100)));
+	assert!(parts.iter().all(|part| part.duration == Duration::from_millis(500)));
 	let whole = opus.fragment(7, &packets, Some(at(2_000_000))).unwrap();
 	assert_eq!(samples(&joined(&parts)), samples(&whole));
 }

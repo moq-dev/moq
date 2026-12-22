@@ -3,6 +3,11 @@
 	position: relative;
 }
 
+/* Restore the browser default the rule above overrides. "until-found" hides without `display`. */
+:host([hidden]:not([hidden="until-found" i])) {
+	display: none;
+}
+
 .player {
 	position: relative;
 	width: 100%;

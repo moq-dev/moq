@@ -8,6 +8,8 @@ use std::time::Duration;
 pub(super) struct Buffer {
 	pub frames: VecDeque<Frame>,
 	pub bytes: usize,
+	/// How many of `frames` are keyframes.
+	keyframes: usize,
 	edge: Option<moq_net::Timestamp>,
 	retention: Duration,
 	// Monotone minimum: PTS can reorder behind the front of decode order.
@@ -25,6 +27,7 @@ impl Default for Buffer {
 		Self {
 			frames: VecDeque::new(),
 			bytes: 0,
+			keyframes: 0,
 			edge: None,
 			retention: Duration::ZERO,
 			oldest: VecDeque::new(),
@@ -44,16 +47,31 @@ impl Buffer {
 		self.oldest.front().copied()
 	}
 
+	/// How much media is buffered, from the earliest picture to the newest one ever pushed.
+	pub fn span(&self) -> Duration {
+		let micros = |at: Option<moq_net::Timestamp>| at.and_then(|at| at.as_micros().ok());
+		match (micros(self.edge), micros(self.oldest())) {
+			(Some(edge), Some(oldest)) => {
+				Duration::from_micros(edge.saturating_sub(oldest).try_into().unwrap_or(u64::MAX))
+			}
+			_ => Duration::ZERO,
+		}
+	}
+
 	pub fn pop(&mut self) -> Option<Frame> {
 		let frame = self.frames.pop_front()?;
 		self.bytes -= frame.payload.len();
+		self.keyframes -= usize::from(frame.keyframe);
 		if self.oldest.front() == Some(&frame.timestamp) {
 			self.oldest.pop_front();
 		}
 		Some(frame)
 	}
 
-	/// Return the number of frames evicted when media exceeds the playout budget.
+	/// Return the number of frames evicted when media exceeds the playout budget, which skips to a
+	/// later keyframe. With none buffered the group stays: the decoder catches up sooner than the
+	/// next keyframe arrives, and the last group has none coming. The caller bounds how long that
+	/// grows by its [`span`](Self::span).
 	pub fn push(&mut self, frame: Frame, max_delay: Duration) -> usize {
 		let edge = *self.edge.get_or_insert(frame.timestamp);
 		// Timestamp has no `Ord`; one that doesn't compare keeps the edge.
@@ -82,19 +100,26 @@ impl Buffer {
 			if before > 1 && !expired(oldest, self.retention) {
 				return 0;
 			}
-			// Dropping a reference picture invalidates the rest of its GOP. Resume
-			// only at a retained keyframe, never feed a broken chain to the codec.
-			self.pop();
-			while self.frames.front().is_some_and(|frame| !frame.keyframe) || self.oldest.front().is_some_and(stale) {
-				self.pop();
+			self.retention = max_delay;
+			// The front frame is not a place to skip to.
+			if self.keyframes == usize::from(self.frames.front().is_some_and(|frame| frame.keyframe)) {
+				return 0;
 			}
+			// Dropping a reference picture invalidates the rest of its GOP. Resume only at a
+			// keyframe, the first inside the budget or else the newest, never feed a broken
+			// chain to the codec.
+			let later = || (1..before).filter(|index| self.frames[*index].keyframe);
+			let resume = later()
+				.find(|index| !stale(&self.frames[*index].timestamp))
+				.or_else(|| later().next_back());
+			self.frames.drain(..resume.expect("counted above"));
 			self.generation += 1;
-			self.waiting_keyframe = self.frames.is_empty();
 			self.floor = self.frames.front().map(|frame| frame.timestamp);
 			// The retained keyframe's leading pictures referenced what was just dropped.
 			let mut frames = std::mem::take(&mut self.frames);
 			frames.retain(|frame| !self.below_floor(frame));
 			self.bytes = 0;
+			self.keyframes = 0;
 			self.oldest.clear();
 			for frame in frames {
 				self.index(frame);
@@ -111,6 +136,7 @@ impl Buffer {
 		}
 		self.oldest.push_back(frame.timestamp);
 		self.bytes += frame.payload.len();
+		self.keyframes += usize::from(frame.keyframe);
 		self.frames.push_back(frame);
 	}
 

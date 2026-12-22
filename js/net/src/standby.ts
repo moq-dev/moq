@@ -6,7 +6,8 @@
  * alternate route of its identity (see `resume.ts`). Every frame that subscription reports and the
  * copy the track reads lacks is owed from the moment it was reported; while the track has no copy
  * to compare, every reported frame is. A stall lasts from the first missing
- * report across stale group replacements, even if the next report arrives just after the drop.
+ * report across stale group replacements, even if the next report arrives just after the drop, until
+ * the copy delivers a frame or owes nothing for a full budget.
  * Only a currently owed frame can trigger a move, so silence alone never proves lag.
  *
  * When neither the standby nor the copy shows progress for its patience, or the standby's feed
@@ -16,7 +17,7 @@
  * @module
  */
 import { Duration, type Instant, now, sleepUntil } from "@moq/clock";
-import { race } from "@moq/signals";
+import { type Dispose, race } from "@moq/signals";
 import { hooks, NO_MAX_DELAY } from "./internal.ts";
 import type * as Meta from "./meta.ts";
 import type * as track from "./track.ts";
@@ -80,6 +81,8 @@ class Evidence {
 	budget: Duration;
 	/** How many frames the standby reported. */
 	reports = 0;
+	/** Whether the copy delivered a reported frame since the verdict was last judged. */
+	delivered = false;
 
 	constructor(budget: Duration) {
 		this.budget = budget;
@@ -94,7 +97,8 @@ class Evidence {
 	report(copy: track.Producer | undefined, group: bigint, frame: number, at: Instant): void {
 		this.reports++;
 		if (copy) {
-			const lacking = hooks.cachedOwed(copy, group, frame);
+			const { lacking, delivered } = hooks.cachedDebt(copy, group, frame, frame);
+			this.delivered ||= delivered;
 			if (lacking === undefined || lacking > frame) return;
 		}
 		const window = this.budget.div(GRANULARITY);
@@ -109,22 +113,26 @@ class Evidence {
 	}
 
 	/**
-	 * Drop what `copy` no longer owes from the oldest entries. An entry it holds the start of keeps
-	 * the rest as if all reported at its latest report, so a lag is never judged early.
+	 * Drop what `copy` no longer owes, noting whether it delivered any of it rather than gave it up.
+	 * An entry it holds the start of keeps the rest as if all reported at its latest report, so a lag
+	 * is never judged early.
 	 */
 	settle(copy: track.Producer): void {
-		for (;;) {
-			const owed = this.owed[0];
-			if (!owed) return;
-			const lacking = hooks.cachedOwed(copy, owed.group, owed.first);
-			if (lacking !== undefined && lacking <= owed.first) return;
-			if (lacking !== undefined && lacking <= owed.last) {
+		if (this.owed.length === 0) return;
+		// Frames land in order, so a group lacking one entry's lacks every later entry's.
+		let lacks: bigint | undefined;
+		this.owed = this.owed.filter((owed) => {
+			if (lacks === owed.group) return true;
+			const { lacking, delivered } = hooks.cachedDebt(copy, owed.group, owed.first, owed.last);
+			this.delivered ||= delivered;
+			if (lacking === undefined || lacking > owed.last) return false;
+			if (lacking > owed.first) {
 				owed.first = lacking;
 				owed.at = owed.latest;
-				return;
 			}
-			this.owed.shift();
-		}
+			lacks = owed.group;
+			return true;
+		});
 	}
 }
 
@@ -176,8 +184,13 @@ export class Feed {
 		const drain = async (group: Meta.Group) => {
 			try {
 				for (;;) {
-					const header = await group.nextHeader();
-					if (!header || this.#closed) return;
+					const header = await group.nextFrame();
+					if (this.#closed) return;
+					if (!header) {
+						// A timing publisher may list no frames, but every finished group has a first.
+						if (group.index === 0) report(group.start, 0);
+						return;
+					}
 					report(group.start, group.index - 1);
 				}
 			} catch {
@@ -230,7 +243,7 @@ export class Standby {
 	#doublings: number;
 	/** When either route last showed progress, the copy's progress then, and the reports seen. */
 	#progress: { at: Instant; copy?: string; reports: number };
-	/** Wakes the judge on a report, a budget change, or the close. */
+	/** Wakes the judge on a report, a change to the copy, a budget change, or the close. */
 	#wake?: () => void;
 	#closed = false;
 	/** Resolves once its feed's subscription is accepted; never for one with no feed. */
@@ -279,6 +292,7 @@ export class Standby {
 	): Promise<Verdict | undefined> {
 		const reading = this.#read(copy);
 		let stall: { since: Instant; cleared?: Instant } | undefined;
+		let watched: { copy: track.Producer; dispose: Dispose } | undefined;
 		try {
 			for (;;) {
 				if (this.#closed) return undefined;
@@ -290,10 +304,26 @@ export class Standby {
 				const at = now();
 				const floor = settle();
 				const held = copy();
+				if (held !== watched?.copy) {
+					watched?.dispose();
+					watched = held && {
+						copy: held,
+						// Settled as it happens: by the time the judge runs, the group may be gone.
+						dispose: hooks.watchDebt(held, () => {
+							const current = copy();
+							if (current) this.#evidence.settle(current);
+							this.#wake?.();
+						}),
+					};
+				}
 				if (held) this.#evidence.settle(held);
 				const seen = { copy: held && hooks.cachedProgress(held), reports: this.#evidence.reports };
-				// Payload progress or a full budget without debt ends the carried stall.
+				// A delivery, of a reported frame or in the newest group, or a full budget without debt
+				// ends the carried stall.
+				const delivered = this.#evidence.delivered;
+				this.#evidence.delivered = false;
 				if (
+					delivered ||
 					(seen.copy !== undefined && seen.copy !== this.#progress.copy) ||
 					(stall?.cleared && this.#evidence.due(stall.cleared).le(at))
 				) {
@@ -335,6 +365,7 @@ export class Standby {
 				this.#wake = undefined;
 			}
 		} finally {
+			watched?.dispose();
 			this.close();
 			void reading;
 		}

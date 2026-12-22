@@ -1,4 +1,6 @@
+use super::consumer::Debt;
 use super::*;
+use crate::util::WindowSet;
 
 /// How a new group enters the track's cache.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,22 +27,48 @@ impl TrackState {
 		self.data.lookup.get(&key).map(|slot| slot.serving().clone())
 	}
 
-	/// See [`Consumer::owed_from`].
-	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+	/// What this copy owes of `frames` of group `key`, registering `waiter` for the group's next
+	/// commit; see [`Consumer::debts`].
+	pub(super) fn debt(&self, key: u64, frames: ops::RangeInclusive<u64>, waiter: &kio::Waiter) -> Debt {
+		let (from, last) = frames.into_inner();
+		// Whether the group ended is read before its frames, so a commit racing this is never
+		// taken for a group given up without it.
+		let group = self.cached_handle(key).map(|group| {
+			let over = group.is_aborted() || group.is_finished();
+			(over, group.watch_held(waiter))
+		});
+		// Judged before the drops: a group given up after it delivered still delivered.
+		let delivered = group.as_ref().is_some_and(|(_, held)| {
+			let first = held.start.max(from);
+			first <= last && held.end > first
+		});
+		Debt {
+			lacking: self.lacking(key, from, group.map(|(over, held)| (!over).then_some(held.end)), waiter),
+			delivered,
+		}
+	}
+
+	/// The first frame at or past `from` of group `key` still owed, with how far the cached
+	/// `group` got while it is still arriving, registering `waiter` for a fetch that owes it.
+	fn lacking(&self, key: u64, from: u64, group: Option<Option<u64>>, waiter: &kio::Waiter) -> Option<u64> {
 		let c = &self.data;
 		if c.drops.map.contains_key(&key) {
 			return None;
 		}
-		match self.cached_handle(key) {
-			Some(group) if group.is_aborted() || group.is_finished() => None,
+		match group {
 			// Still arriving, even below the start: an older subscription's group a reader drains.
-			Some(group) => Some(from.max(u64::try_from(group.committed()).unwrap_or(u64::MAX))),
+			Some(arriving) => arriving.map(|committed| from.max(committed)),
 			// Below the start, or past what its subscription feeds, only a fetch still waiting
 			// on it is owed.
 			None if self.data.upstream.start.key().is_some_and(|start| key < start)
 				|| !self.data.upstream.fed.covers(key) =>
 			{
-				self.data.fills.read().awaits(key).then_some(from)
+				let mut awaited = false;
+				let _ = self.data.fills.poll(waiter, |fills| {
+					awaited = fills.awaits(key);
+					Poll::Pending
+				});
+				awaited.then_some(from)
 			}
 			// Arrived and since let go, or a gap the live feed gave up on.
 			None if self.data.production.arrivals.covers(key..key.saturating_add(1)) => None,
@@ -117,14 +145,11 @@ impl TrackState {
 		end: Option<u64>,
 		budget: Duration,
 		since: u64,
-	) -> Option<&JoinAnswer> {
-		let answers = self.data.upstream.join_answers.get(&(min, end))?;
+	) -> Option<JoinAnswer> {
 		// Judged as asked: the copy asks a join capped by its cache ceiling, so a reader wanting
 		// more is still placed by an answer to that cap. Nothing wider is ever asked.
 		let budget = clamp_max_delay(budget, self.demand_bound());
-		(answers.values())
-			.filter(|answer| answer.tick > since && budget <= answer.budget)
-			.max_by_key(|answer| answer.tick)
+		(self.data.upstream.join_answers.lock()).newest(min, end, budget, since)
 	}
 
 	/// Whether only its upstream's answer places a reader's live join here: a lite-07 copy
@@ -921,6 +946,7 @@ impl TrackState {
 		let appended = key + 1;
 		let production = &mut self.data.production;
 		production.appended = Some(appended);
+		production.fill_drops.remove(0..appended);
 		if !production.produced.is_empty() {
 			production.produced.remove(0..appended);
 		}
@@ -1003,6 +1029,7 @@ impl TrackState {
 			return;
 		};
 		if from >= end {
+			self.data.production.fill_drops.remove(0..end);
 			return;
 		}
 		let cache = &self.data;
@@ -1023,36 +1050,33 @@ impl TrackState {
 			self.data.production.produced.remove(0..end);
 		}
 		self.data.production.appended = Some(end);
-		if let Some(span) = &mut self.data.production.dropped_span {
-			span.start = span.start.max(end);
-			if span.is_empty() {
-				self.data.production.dropped_span = None;
-			}
-		}
+		self.data.production.fill_drops.remove(0..end);
 	}
 
 	/// Skip `run`, which this track's own publisher never produced, skipped, or dropped,
-	/// except inside `dropped_span`, where only a retained skip proves the key never existed.
+	/// except inside exact fill-drop records, where only a retained skip proves the key never existed.
 	pub(super) fn settle_run(&mut self, run: ops::Range<u64>) {
-		let lost = match &self.data.production.dropped_span {
-			Some(span) => span.start.max(run.start)..span.end.min(run.end),
-			None => run.end..run.end,
-		};
-		if lost.is_empty() {
-			self.give_up_run(run, &Hole::Skip);
-			return;
+		let lost: Vec<_> = self
+			.data
+			.production
+			.fill_drops
+			.overlapping(&run)
+			.map(|drop| drop.start.max(run.start)..drop.end.min(run.end))
+			.collect();
+		let mut from = run.start;
+		for drop in lost {
+			self.give_up_run(from..drop.start, &Hole::Skip);
+			let gaps: Vec<_> = self.data.production.retired_skips.gaps(&drop).collect();
+			let mut inside = drop.start;
+			for gap in gaps {
+				self.give_up_run(inside..gap.start, &Hole::Skip);
+				inside = gap.end;
+				self.give_up_run(gap, &Hole::Drop);
+			}
+			self.give_up_run(inside..drop.end, &Hole::Skip);
+			from = drop.end;
 		}
-		self.give_up_run(run.start..lost.start, &Hole::Skip);
-		// A fill's coarse lost span cannot override a known skip.
-		let gaps: Vec<_> = self.data.production.retired_skips.gaps(&lost).collect();
-		let mut from = lost.start;
-		for gap in gaps {
-			self.give_up_run(from..gap.start, &Hole::Skip);
-			from = gap.end;
-			self.give_up_run(gap, &Hole::Drop);
-		}
-		self.give_up_run(from..lost.end, &Hole::Skip);
-		self.give_up_run(lost.end..run.end, &Hole::Skip);
+		self.give_up_run(from..run.end, &Hole::Skip);
 	}
 
 	pub(super) fn give_up_run(&mut self, run: ops::Range<u64>, hole: &Hole) {
@@ -1069,8 +1093,7 @@ impl TrackState {
 		}
 	}
 
-	/// Record that this track's own publisher dropped `groups` through a fill, widening
-	/// `dropped_span` over them.
+	/// Record that this track's own publisher dropped `groups` through a fill.
 	pub(super) fn record_lost(&mut self, groups: ops::Range<u64>) {
 		if self.data.upstream.anchors.received() {
 			return;
@@ -1083,10 +1106,14 @@ impl TrackState {
 		if start >= groups.end {
 			return;
 		}
-		self.data.production.dropped_span = Some(match self.data.production.dropped_span.take() {
-			Some(span) => span.start.min(start)..span.end.max(groups.end),
-			None => start..groups.end,
-		});
+		let fill_drops = &mut self.data.production.fill_drops;
+		fill_drops.insert(start..groups.end);
+		if fill_drops.len() > production::MAX_FILL_DROPS {
+			let start = fill_drops.iter().next().expect("nonempty").start;
+			let end = fill_drops.iter().next_back().expect("nonempty").end;
+			fill_drops.clear();
+			fill_drops.insert(start..end);
+		}
 	}
 
 	/// Forget every run held as stale, and every run the replaced subscription dropped for
@@ -1208,7 +1235,10 @@ impl TrackState {
 				// Only an explicit history answer gets priority over the next victim.
 				let kept = self.kept_drops();
 				let drops = &mut self.data.drops;
-				let runs = drops.map.overlapping(drops.fresh.scan_from..kept).map(|(run, _)| run);
+				let runs = drops
+					.map
+					.overlapping(&(drops.fresh.scan_from..kept))
+					.map(|(run, _)| run);
 				drops.fresh.victim(runs, kept, answer)
 			};
 			let Some(mut run) = victim else {
@@ -1323,7 +1353,7 @@ impl TrackState {
 
 	/// The lowest verdict in `index` below the edge. Adjacent verdicts can
 	/// share an index entry, so reclaim just the first run of the map.
-	fn reclaimable_drop(&self, index: &RangeSet<u64>, from: u64) -> Option<ops::Range<u64>> {
+	fn reclaimable_drop(&self, index: &WindowSet, from: u64) -> Option<ops::Range<u64>> {
 		let kept = self.kept_drops();
 		if from >= kept {
 			return None;
@@ -1856,9 +1886,19 @@ impl TrackState {
 		}
 	}
 
-	/// The newest started live group's writes are the track's edge signal. A newer group
+	/// Wake `waiter` on what may place a live join besides a change to the track.
+	///
+	/// On a copy whose upstream answers joins, that is the next answer, which wakes nobody else.
+	/// It may land between the reader judging the answers and registering here, so the reader
+	/// syncs its window again before parking.
+	///
+	/// Otherwise the newest started live group's writes are the track's edge signal. A newer group
 	/// arriving or starting switches the watch, without any forwarding work on frame writes.
 	pub(super) fn watch_join(&self, waiter: &kio::Waiter) {
+		// Still watched once the end is declared: an answer places a join even then.
+		if self.data.upstream.answers_joins {
+			self.data.upstream.join_answers.lock().watch(waiter);
+		}
 		let mut measuring = !self.joins_answered() && self.timescale().is_some();
 		for (_, slot) in self.walked(..).rev() {
 			if slot.group.poll_started(waiter).is_ready() && measuring && slot.group.latest().is_some() {
@@ -3283,7 +3323,7 @@ impl TrackState {
 	/// The account holds a [`kio::Weak`] back to this state: a group must be able to
 	/// settle the track's eviction debt as it writes, but the track owns its cached
 	/// groups, so anything stronger would make the pair immortal.
-	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: bool) -> kio::Producer<Self> {
+	pub(super) fn spawn(broadcast: Arc<broadcast::Info>, meta: Option<crate::meta::Format>) -> kio::Producer<Self> {
 		let cache = cache::Track::unregistered(
 			broadcast.pool.clone(),
 			broadcast.frames.clone(),
@@ -3324,8 +3364,8 @@ impl TrackState {
 			check.group(info.start);
 		}
 		let group = match self.meta {
-			true => group::Producer::new_meta(info, track, self.cache.clone()),
-			false => group::Producer::new(info, track, self.cache.clone()),
+			Some(format) => group::Producer::new_meta(info, track, self.cache.clone(), format),
+			None => group::Producer::new(info, track, self.cache.clone()),
 		};
 		let mut group = group.with_meter(self.data.ingress.meter());
 		if live {
@@ -3381,7 +3421,7 @@ impl TrackState {
 	/// eviction. Published groups reach arrival-order subscribers. A fetched backfill
 	/// is served by key only. A group counts as content only once [`Self::reveal`]
 	/// reports its first frame or finish.
-	fn insert_group(&mut self, group: &group::Handle, placement: Placement, filled: bool) {
+	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
 		let visible = placement != Placement::Backfill;
 		self.latch_settled();
 		let key = group.start;
@@ -3463,7 +3503,6 @@ impl TrackState {
 				stamp,
 				cached,
 				visible,
-				filled,
 				arrived: now,
 				#[cfg(feature = "_archive")]
 				expires: None,
@@ -3593,7 +3632,7 @@ impl TrackState {
 	/// expire idle groups.
 	pub(super) fn commit_group(&mut self, group: &group::Handle, placement: Placement) {
 		self.charge_debt();
-		self.insert_group(group, placement, false);
+		self.insert_group(group, placement);
 		self.evict_expired();
 	}
 
@@ -3830,9 +3869,10 @@ impl TrackState {
 		// whole, the ones being read and then the live edge, so neither grows without bound.
 		// A reflyable copy sheds what every reader took (Tier 3), then what its fastest took
 		// (Tier 2), never what that reader has yet to take (Tier 0), keeping its warm head. Any
-		// other sheds its front, except a finished live edge, which is pinned: it no longer
-		// grows, and a new reader starts from it. A consumer's pin keeps a growing one whole
-		// too, as it keeps any group.
+		// other sheds its front, except the live edge: one a paced writer grows for a reader sheds
+		// only what its fastest took too, since no flight brings the rest back, and a finished one
+		// is pinned: it no longer grows, and a new reader starts from it. A consumer's pin keeps a
+		// growing one whole too, as it keeps any group.
 		let latest = self.sheddable_edge();
 		fresh.extend(latest);
 		let c = &mut self.data;
@@ -4295,7 +4335,7 @@ impl TrackState {
 			holes.remove(run.clone());
 		}
 		// Skipped outright, not through `settle_run`: a local track keeps every drop at or above
-		// its edge (see `kept_drops`), so `dropped_span`'s guard against forgotten fill drops says
+		// its edge (see `kept_drops`), so fill-drop records' guard against forgotten drops says
 		// nothing here, and widening it over these keys would report them lost.
 		for run in holes.iter().cloned().collect::<Vec<_>>() {
 			self.skip_groups(run);
@@ -5263,6 +5303,7 @@ impl TrackState {
 		}
 
 		let mut group = self.new_group(group::Info { start: key }, info, false);
+		group.mark_filled(Duration::MAX);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -5292,7 +5333,6 @@ impl TrackState {
 		match self.data.lookup.get_mut(&key).filter(|slot| slot.is_live()) {
 			_ if kept => self.detach(&group.handle()),
 			Some(slot) => {
-				slot.filled = true;
 				// Joins the slot's standing: demoted already unless it is the live edge.
 				match protected {
 					true => group.handle().cache_promote(),
@@ -5340,7 +5380,7 @@ impl TrackState {
 				} else {
 					Placement::Backfill
 				};
-				self.insert_group(&group.handle(), placement, true)
+				self.insert_group(&group.handle(), placement)
 			}
 		}
 		self.evict_expired();
@@ -5365,6 +5405,7 @@ impl TrackState {
 		}
 		let info = self.info.clone().unwrap();
 		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
+		group.mark_filled(Duration::MAX);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {

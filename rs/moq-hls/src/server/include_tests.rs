@@ -620,6 +620,13 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	assert!(!include.audio.demand().wanted());
 	assert!(include.catalog.demand().wanted());
 
+	let root_media = format!("/room/live/@{root_url}/video/same/media.m3u8?jwt=viewer&_HLS_skip=YES");
+	let (status, root_playlist) = request(&server, &root_media).await;
+	assert_eq!(status, StatusCode::OK, "{root_playlist}");
+	assert!(!root_playlist.contains("RENDITION-REPORT"));
+	assert!(!include.video.demand().wanted());
+	assert!(!include.audio.demand().wanted());
+
 	let uri = format!("/room/live/{prefix}/video/same/@{child_url}/media.m3u8");
 	let mut pending = Box::pin(request(&server, &uri));
 	assert!(futures::poll!(pending.as_mut()).is_pending());
@@ -631,12 +638,30 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	tokio::time::advance(Duration::from_secs(21)).await;
 	assert!(futures::poll!(pending.as_mut()).is_pending());
 	assert!(include.video.demand().wanted());
+	// Renew the root after its index went idle. Reports may read an existing
+	// index, but must never start the other included track.
+	assert_eq!(request(&server, &root_media).await.0, StatusCode::OK);
 	frames(&include.video, 0);
 	let (status, playlist) = pending.await;
 	assert_eq!(status, StatusCode::OK, "{playlist}");
 	assert!(playlist.contains("#EXT-X-MEDIA-SEQUENCE:0"));
 	assert!(playlist.contains("#EXT-X-TARGETDURATION:4"));
 	assert!(!playlist.contains("#EXT-X-ENDLIST"));
+	assert!(
+		playlist.contains(&format!(
+			"#EXT-X-RENDITION-REPORT:URI=\"../../../../../../@{root_url}/video/same/media.m3u8\",LAST-MSN="
+		)),
+		"{playlist}"
+	);
+	let (_, root_playlist) = request(&server, &root_media).await;
+	assert!(
+		root_playlist.contains(&format!(
+			"#EXT-X-RENDITION-REPORT:URI=\"../../../{prefix}/video/same/@{child_url}/media.m3u8?jwt=viewer\",LAST-MSN="
+		)),
+		"{root_playlist}"
+	);
+	assert!(!root_playlist.contains("_HLS_"));
+	assert!(!include.audio.demand().wanted());
 	let held = server
 		.router()
 		.oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
@@ -1121,4 +1146,57 @@ async fn a_pending_include_leaves_the_fallback_unpinned() {
 		panic!("the include lists its rendition");
 	};
 	assert_eq!(included.target_duration(), 4, "2s segments");
+}
+
+// An included rendition that goes idle releases its predecessors too, outside its own claim:
+// closing theirs under it nests two locks of one class, which `KIO_LOCK_ORDER=1` refuses.
+// Resized twice, since the first identity's claim is another class.
+#[tokio::test(start_paused = true)]
+async fn an_idle_include_releases_a_replaced_replacement() {
+	let origin = moq_tokio::origin::spawn();
+	let root = Identity::random();
+	let child = Identity::random();
+	let parent = publish(&origin, "room/live", &root, &parent_catalog());
+	frames(&parent.video, 0);
+	let mut value = catalog();
+	let mut include = publish(&origin, "room/ladder", &child, &value);
+	let server = Server::new(origin.consume(), Default::default());
+	let uri = format!(
+		"/room/live/@{}/include/rung%2Fa/video/same/@{}/media.m3u8",
+		crate::export::token(&root),
+		crate::export::token(&child)
+	);
+	master(&server, "include/", true).await;
+	let mut demand = include.video.demand();
+	let mut pending = Box::pin(request(&server, &uri));
+	assert!(futures::poll!(pending.as_mut()).is_pending());
+	while !demand.wanted_changed().await.unwrap() {}
+	frames(&include.video, 0);
+	assert_eq!(pending.await.0, StatusCode::OK);
+	for (width, first, last) in [(640, 3, 4), (1280, 6, 7)] {
+		value.video.renditions.get_mut("same").unwrap().coded_width = Some(width);
+		include
+			.catalog
+			.update(&value, Timestamp::from_secs(first * 2).unwrap())
+			.unwrap();
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		frames(&include.video, first);
+		let listed = format!(".{last}.m4s");
+		let deadline = kio::clock::now().saturating_add(Duration::from_secs(5));
+		loop {
+			let (status, playlist) = request(&server, &uri).await;
+			if status == StatusCode::OK && playlist.contains(&listed) {
+				assert!(playlist.contains(".0.m4s"), "the predecessors stay listed: {playlist}");
+				break;
+			}
+			assert!(
+				kio::clock::now() < deadline,
+				"never listed {listed}: {status} {playlist}"
+			);
+			kio::clock::sleep(Duration::from_millis(10)).await;
+		}
+	}
+	// No request for longer than the idle window.
+	kio::clock::sleep(Duration::from_secs(30)).await;
+	while demand.wanted_changed().await.unwrap() {}
 }

@@ -626,6 +626,29 @@ async fn counted_namespaces_catch_up() {
 	}
 }
 
+/// A NAMESPACE no broadcast may be named by costs the peer that namespace, not the stream
+/// or the namespaces around it.
+#[kio::test]
+async fn an_unpublishable_namespace_is_ignored_alone() {
+	const VERSION: Version = Version::Draft18;
+	let entries = ["a", "x\ny", "-x\ny", "*", "b"];
+	let session = crate::lite::test_transport::ScriptedSession::new(counted_response(VERSION, None, &entries).await);
+	let (mut subscriber, consumer, snapshot) = counted_subscriber(VERSION, false, session.clone());
+	let mut cursor = consumer.routes();
+	let (_live, live) = live();
+	let stream = Stream::open(&crate::driver::Transport::new(session.clone()), VERSION)
+		.await
+		.unwrap();
+	let mut run =
+		std::pin::pin!(subscriber.run_subscribe_namespace(stream, crate::Path::from_static(""), snapshot, live));
+	for _ in 0..10 {
+		assert!(futures::poll!(run.as_mut()).is_pending(), "the stream ended");
+		settle().await;
+	}
+	cursor.assert_next_active("a");
+	cursor.assert_next_active("b");
+}
+
 /// Without MoQ Active Count, REQUEST_OK is the best boundary there is.
 #[kio::test]
 async fn an_uncounted_answer_catches_up_on_the_ok() {

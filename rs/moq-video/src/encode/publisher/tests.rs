@@ -308,3 +308,51 @@ async fn h265_roundtrip_publishes_hev1() {
 	assert_eq!(config.coded_width, Some(320));
 	assert_eq!(config.coded_height, Some(240));
 }
+
+/// AV1 access units publish as an av01 track: each keyframe's sequence header stays in band and
+/// opens a group, and the first confirms the advertised rendition rather than replacing it.
+#[tokio::test(start_paused = true)]
+async fn av1_units_publish_av01_groups() {
+	// libaom at 320x240, each frame OBU cut short: a temporal delimiter, a sequence header and a
+	// key frame, then a delimiter and an inter frame.
+	const KEY: &[u8] = &[
+		0x12, 0x00, 0x0a, 0x20, 0x24, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x29, 0x78, 0x00, 0x00, 0x00, 0x0a,
+		0x53, 0x00, 0x00, 0x03, 0x5f, 0x91, 0x5f, 0x90, 0xbc, 0x3c, 0xff, 0xbc, 0xda, 0xf9, 0x20, 0x21, 0xa0, 0x04,
+		0x32, 0x10, 0x10, 0x01, 0x00, 0x40, 0x01, 0x18, 0x41, 0x83, 0x8e, 0x39, 0x82, 0x4b, 0x82, 0x80, 0xb4, 0x5c,
+	];
+	const DELTA: &[u8] = &[0x12, 0x00, 0x32, 0x02, 0x30, 0x00];
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let name = format!("video{}", super::super::producer::suffix(Codec::Av1));
+	let track = broadcast
+		.create_track(name.as_str(), catalog.track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let rendition = moq_mux::codec::av1::config(KEY).unwrap();
+	let mut producer = Publisher::new(track, catalog.reserve(), rendition).unwrap();
+	let mut subscriber = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
+
+	for group in 0..2 {
+		for (index, unit) in [KEY, DELTA].into_iter().enumerate() {
+			let timestamp = Timestamp::from_micros((group * 2 + index as u64) * 33_333).unwrap();
+			let encoded = Encoded::new(timestamp, bytes::Bytes::from_static(unit), unit == KEY);
+			producer.publish(&encoded).unwrap();
+		}
+		let mut group = subscriber.recv_group().await.unwrap().expect("a group per keyframe");
+		let first = group.read_frame().await.unwrap().expect("the keyframe");
+		let first = hang::container::Frame::decode(first.payload).unwrap();
+		assert_eq!(first.payload, KEY, "the sequence header stays in band");
+	}
+	let _finished = producer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	assert_eq!(snapshot.video.renditions.keys().collect::<Vec<_>>(), ["video.av01"]);
+	let config = &snapshot.video.renditions["video.av01"];
+	assert!(
+		matches!(config.codec, hang::catalog::VideoCodec::AV1(_)),
+		"{}",
+		config.codec
+	);
+	assert_eq!((config.coded_width, config.coded_height), (Some(320), Some(240)));
+}

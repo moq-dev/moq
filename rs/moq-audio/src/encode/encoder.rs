@@ -35,8 +35,8 @@ pub enum Codec {
 	Opus,
 	/// Uncompressed interleaved little-endian IEEE-754 binary32 PCM.
 	Pcm,
-	/// AAC-LC (`mp4a.40.2`), through the platform's encoder. A host without one
-	/// refuses it at construction.
+	/// AAC-LC (`mp4a.40.2`), through the platform's encoder, or in software on a host
+	/// without one.
 	Aac,
 }
 
@@ -305,7 +305,7 @@ pub(super) fn aac_config(config: &Config) -> Result<moq_mux::codec::aac::Config,
 /// pipelines returns it from a later call, so the `n`th packet always starts
 /// `n` frames into the stream. AAC's stream starts with the encoder's priming,
 /// which the AudioSpecificConfig cannot declare: 2112 frames on AudioToolbox
-/// (macOS and iOS) and none on Media Foundation (Windows). A
+/// (macOS and iOS), none on Media Foundation (Windows), and 1024 in software. A
 /// [`Producer`](super::Producer) stamps each packet that much earlier, and a
 /// caller publishing packets itself does the same, or the audio decodes late.
 /// The producer starts its timeline at least the priming past zero and past the
@@ -503,8 +503,8 @@ impl Encoder {
 	/// the codec still holds. Frames encoded afterwards start new input.
 	///
 	/// Pads nothing, so the input the codec's lookahead still holds never comes
-	/// out: AAC on AudioToolbox drops the last 2112 frames (44 ms at 48 kHz) and
-	/// primes again from the next frame, while Media Foundation's AAC, libopus,
+	/// out: AAC drops its priming's worth, the last 2112 frames on AudioToolbox (44 ms
+	/// at 48 kHz) or 1024 in software, and primes again from the next frame, while Media Foundation's AAC, libopus,
 	/// and PCM drop nothing. Reach for this at a boundary the packets have to
 	/// respect, and for [`finish`](Self::finish) at the end of the stream.
 	pub fn flush(&mut self) -> Result<(), Error> {
@@ -1095,15 +1095,12 @@ mod tests {
 		Encoder::new(config)
 	}
 
-	/// Without the stub, the public constructor sees the real tiers and refuses
-	/// where no platform encoder is compiled in.
+	/// Without the stub, a host with no platform encoder opens AAC in software.
 	#[test]
 	#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
-	fn aac_is_refused_without_an_encoder() {
-		let err = Encoder::new(&aac(Layout::Stereo))
-			.err()
-			.expect("no AAC encoder on this host");
-		assert!(matches!(err, Error::Unsupported(_)), "{err}");
+	fn aac_opens_without_a_platform_encoder() {
+		let encoder = Encoder::new(&aac(Layout::Stereo)).expect("pure-Rust AAC encoder");
+		assert_eq!(encoder.name(), "oxideav-aac");
 	}
 
 	/// The ASC is synthesized from the config, so it exists before any packet.

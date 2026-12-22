@@ -3990,12 +3990,50 @@ test("published names refuse navigation segments", () => {
 			expect(() => origin.route(path, { hidden: true }).broadcast).toThrow();
 			expect(() => origin.claim(path)).toThrow();
 			expect(() => wireOf(origin).receive(path, WireRoute.default)).toThrow();
+			expect(wireOf(origin).accepts(path)).toBe(false);
 		}
 		const scoped = origin.scope(Path.from("room/.."), Path.Prefixes.all());
 		expect(() => scoped.route(Path.from("cam"), { hidden: true }).broadcast).toThrow();
 		for (const path of ["room/.pro/cam", "room/a..b", "room/cam"]) {
 			origin.route(Path.from(path), { hidden: true }).broadcast.close();
 		}
+	} finally {
+		origin.close();
+	}
+});
+
+test("published names refuse control characters", () => {
+	const origin = new Producer();
+	try {
+		for (const char of ["\0", "\n", "\u001f", "\u007f", "\u0080", "\u009f"]) {
+			const path = Path.from(`room/a${char}b`);
+			expect(() => origin.route(path, { hidden: true })).toThrow("control character");
+			expect(() => origin.claim(path)).toThrow("control character");
+			expect(() => wireOf(origin).receive(path, WireRoute.default)).toThrow("control character");
+			expect(wireOf(origin).accepts(path)).toBe(false);
+		}
+		// The characters on either side of each control range, and a format character.
+		for (const char of [" ", "~", "\u00a0", "\u200b"]) {
+			const path = Path.from(`room/a${char}b`);
+			expect(wireOf(origin).accepts(path)).toBe(true);
+			origin.route(path, { hidden: true }).broadcast.close();
+		}
+	} finally {
+		origin.close();
+	}
+});
+
+// A handler answers a request by publishing at its path, which would throw for these.
+test("a peer's request for an unpublishable path never reaches a claim", async () => {
+	const origin = new Producer();
+	try {
+		const claim = origin.claim(Path.from("pool"));
+		const requested = claim.requested().next();
+		for (const path of ["pool/a\nb", "pool/../b", "pool/*"]) {
+			expect(await wireOf(origin.consume()).demand(Path.from(path))).toBeUndefined();
+		}
+		claim.close();
+		expect((await requested).done).toBe(true);
 	} finally {
 		origin.close();
 	}

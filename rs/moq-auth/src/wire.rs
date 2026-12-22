@@ -326,6 +326,10 @@ pub(crate) struct Grant {
 	publish: alias::Publish,
 	#[serde(skip_serializing_if = "alias::Role::is_unset")]
 	subscribe: alias::Role,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	dial: Prefixes,
+	#[serde(skip_serializing_if = "Prefixes::is_empty")]
+	accept: Prefixes,
 	#[serde(deserialize_with = "present")]
 	root: Option<String>,
 	#[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -351,6 +355,8 @@ impl From<crate::Grant> for Grant {
 		Self {
 			publish: alias::Publish(grant.publish),
 			subscribe: alias::Role(grant.subscribe),
+			dial: grant.dial,
+			accept: grant.accept,
 			root: grant.root,
 			mounts: grant.mounts,
 			expires: grant.expires,
@@ -378,6 +384,8 @@ impl TryFrom<Grant> for crate::Grant {
 		Ok(Self {
 			publish: wire.publish.0,
 			subscribe: wire.subscribe.0,
+			dial: wire.dial,
+			accept: wire.accept,
 			root: wire.root,
 			mounts: wire.mounts,
 			expires: wire.expires,

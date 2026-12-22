@@ -306,6 +306,7 @@ fn span(id: u64, remote: Option<std::net::SocketAddr>) -> tracing::Span {
 		"conn",
 		id,
 		remote = remote.map(tracing::field::display),
+		path = tracing::field::Empty,
 		session = tracing::field::Empty,
 		implementation = tracing::field::Empty
 	)
@@ -443,8 +444,10 @@ impl Lifecycle {
 		request: &moq_auth::Request,
 		pacer: Option<auth::Pacer>,
 	) -> Result<(cluster::Scoped, Option<crate::session::Registration>), Rejection> {
+		// Peer-controlled fields are recorded escaped rather than displayed raw.
+		self.span
+			.record("path", tracing::field::debug(crate::refusals::dialed(request)));
 		self.span.record("session", &request.id);
-		// Peer-controlled, so recorded escaped rather than displayed raw.
 		if let Some(implementation) = &request.implementation {
 			self.span
 				.record("implementation", tracing::field::debug(implementation));
@@ -562,15 +565,17 @@ pub fn supervise(
 	// The drains are boxed: they run once, at the session's end, and inline they would size
 	// every session's future for them.
 	async move {
-		let reported = lease.reported();
-		let result = loop {
+		// Each arm takes `reported` just before it ends the lease, which consumes it: held from the
+		// start, its wait would size this future for the session's whole life.
+		let (result, reported) = loop {
 			tokio::select! {
 				// A close withdraws every in-band credential in the same step, so the lease
 				// can end with it; the close is the cause, not a revocation.
 				biased;
 				err = session.closed() => {
+					let reported = lease.reported();
 					lease.close_session(&err, session_bytes(&session));
-					break Err(err.into());
+					break (Err(err.into()), reported);
 				}
 				ended = lease.outcome() => {
 					let why = match ended {
@@ -588,8 +593,9 @@ pub fn supervise(
 							why
 						}
 					};
+					let reported = lease.reported();
 					lease.conclude(why, session_bytes(&session));
-					break Ok(());
+					break (Ok(()), reported);
 				}
 				_ = shutdown.started() => {
 					tracing::info!("relay shutting down; draining session");
@@ -598,8 +604,9 @@ pub fn supervise(
 					// we wait here, and the drain deadline closes it if the peer stays.
 					let drain = serving.drain(&session);
 					let why = Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown)).await;
+					let reported = lease.reported();
 					lease.conclude(why, session_bytes(&session));
-					break Ok(());
+					break (Ok(()), reported);
 				}
 				() = nudged(&registration) => lease.revalidate(),
 			}

@@ -5,7 +5,7 @@ import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./
 import * as cache from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
 import { defined } from "./defined.test-util.ts";
-import { Dropped, NotFound, StreamCode, StreamError } from "./error.ts";
+import { Dropped, NotFound, StreamCode, StreamError, TimestampMismatch } from "./error.ts";
 import { hooks } from "./internal.ts";
 import { frameText, textFrame } from "./mock.ts";
 import { everyRange, withMax } from "./subscription.test-util.ts";
@@ -1211,6 +1211,29 @@ test("abandoned requests leave the queue without consuming a pull", async () => 
 	broadcast.close();
 });
 
+test("timestamp metadata groups open in any order, each at its first frame", async () => {
+	const broadcast = new BroadcastProducer();
+	broadcast.serveTimestamps();
+	using handler = broadcast.requests();
+	const reader = broadcast.consume().timestamps("video").subscribe();
+	const request = defined(await handler.requestedTrack());
+	const history = request.requests();
+	const track = request.accept({ timescale: Timescale.MILLI });
+	const at = (ms: number) => Timestamp.fromMillis(ms);
+	history.createMetadata(at(20)).finishAt(30n);
+	history.createMetadata(at(10)).finishAt(20n);
+	const group = defined(await reader.recvGroup());
+	expect([group.start, group.end]).toEqual([20n, 30n]);
+	// An append never goes back.
+	expect(() => track.appendMetadata(at(0))).toThrow(TimestampMismatch);
+	// A group starts at its first frame, checked here rather than on the wire.
+	expect(() => history.createMetadata(at(0)).writeTimestamp(at(1))).toThrow(TimestampMismatch);
+	expect(() => track.appendMetadata(at(40)).writeTimestamp(at(41))).toThrow(TimestampMismatch);
+	// Each kind of metadata track refuses the other's groups.
+	expect(() => history.createHeader({ timestamp: at(5), size: 3 })).toThrow();
+	broadcast.close();
+});
+
 test("a returning reader renews its metadata writer once, keeping completed groups and info", async () => {
 	const broadcast = new BroadcastProducer();
 	broadcast.serveMeta();
@@ -1283,4 +1306,99 @@ test("a wire failure reaches accepted and staged readers with its original cause
 		expect(await reader.closed).toBe(cause);
 		consumer.close();
 	}
+});
+
+const visible = (name: string) => !name.startsWith(".");
+
+test("broadcast demand follows every track, and filtered demand only those it counts", async () => {
+	const producer = new BroadcastProducer();
+	const status = defined(producer.createTrack(".status"));
+	const all = producer.demand();
+	const filtered = producer.demandWhere(visible);
+	const video = defined(producer.createTrack("video"));
+	const heard: [string, boolean][] = [];
+	all.wanted.subscribe((wanted) => heard.push(["all", wanted]));
+	filtered.wanted.subscribe((wanted) => heard.push(["filtered", wanted]));
+	const edge = filtered.wanted.changed();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([false, false]);
+
+	const readingStatus = status.subscribe();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	await yieldNow();
+	expect(heard.splice(0)).toEqual([["all", true]]);
+
+	const readingVideo = producer.consume().track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+	expect(await edge).toBe(true);
+	await yieldNow();
+	expect(heard.splice(0)).toEqual([["filtered", true]]);
+
+	readingVideo.close();
+	await yieldNow();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	expect(heard.splice(0)).toEqual([["filtered", false]]);
+
+	readingStatus.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(false);
+	expect(heard.splice(0)).toEqual([["all", false]]);
+
+	video.close();
+	status.close();
+	producer.close();
+});
+
+test("a pending request is broadcast demand its filter judges, until its reader leaves", async () => {
+	const producer = new BroadcastProducer();
+	producer.serveMeta();
+	using requests = producer.requests();
+	const all = producer.demand();
+	const filtered = producer.demandWhere(visible);
+	const consumer = producer.consume();
+
+	// Withdrawn before any handler took it.
+	const early = consumer.track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+	early.close();
+	await yieldNow();
+	expect(filtered.wanted.peek()).toBe(false);
+
+	const status = consumer.track(".status").subscribe();
+	const headers = consumer.meta(".status").subscribe();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	const video = consumer.track("video").subscribe();
+	expect(filtered.wanted.peek()).toBe(true);
+
+	for (let i = 0; i < 3; i++) {
+		defined(await requests.requestedTrack()).accept();
+		expect(filtered.wanted.peek()).toBe(true);
+	}
+	video.close();
+	await yieldNow();
+	expect([all.wanted.peek(), filtered.wanted.peek()]).toEqual([true, false]);
+	status.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(true);
+	headers.close();
+	await yieldNow();
+	expect(all.wanted.peek()).toBe(false);
+	producer.close();
+});
+
+test("a closed track or broadcast is not demand", async () => {
+	const producer = new BroadcastProducer();
+	const demand = producer.demand();
+	const audio = defined(producer.createTrack("audio"));
+	audio.subscribe();
+	expect(demand.wanted.peek()).toBe(true);
+	audio.close();
+	expect(demand.wanted.peek()).toBe(false);
+
+	defined(producer.createTrack("video")).subscribe();
+	expect(demand.wanted.peek()).toBe(true);
+	const edge = demand.wanted.changed();
+	producer.close();
+	expect(demand.wanted.peek()).toBe(false);
+	expect(await edge).toBe(false);
+	expect(await demand.closed).toBe(null);
 });

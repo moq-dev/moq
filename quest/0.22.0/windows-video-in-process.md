@@ -70,8 +70,8 @@ changes timing. As an administrator, `gflags /p /enable <test.exe name> /full`
 turns on full page heap (`/disable` afterwards).
 
 Compare any stack with [#12868](https://github.com/moq-dev/moq/issues/12868): the
-encoder releases its asynchronous MFT without shutting it down. That breaks the
-documented contract, but nothing links it to this crash yet.
+encoder used to release its asynchronous MFT without shutting it down. A stack
+from a build before that fix may show it; nothing links it to this crash yet.
 
 ## Waiting
 

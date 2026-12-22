@@ -2,6 +2,13 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22.7 -> 0.22.8
+
+### Default builds fall back to software H.264 ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
+A default build on a host without a hardware codec now transcodes H.264 through the pure-Rust `kodecs-h264`, instead of failing.
+Its software encoder can run slower than real time at higher resolutions: add `features = ["openh264"]` to keep the previous software-encode speed.
+
 ## 0.1 -> 0.22
 
 ### `Config` nests codec settings by role ([#8305](https://github.com/moq-dev/moq/pull/8305), [#8940](https://github.com/moq-dev/moq/pull/8940), [#9923](https://github.com/moq-dev/moq/pull/9923), [#10687](https://github.com/moq-dev/moq/pull/10687))

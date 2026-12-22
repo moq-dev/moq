@@ -375,15 +375,29 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 	let mut config = relay_config();
 	config.drain_timeout = Some((Duration::from_secs(600)).into());
 	config.internal.listen = Some("127.0.0.1:0".parse().expect("parse addr"));
+	config.web.http.listen = Some("127.0.0.1:0".parse().expect("parse addr"));
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
 	let internal = relay.internal().addr().expect("internal listener bound").port();
+	let web = relay.web_addrs().http.expect("web listener bound").port();
 	let trigger = relay.shutdown_trigger().clone();
 	let run = tokio::spawn(relay.run());
 
 	let left = connect(&client(Vec::new()), port).await;
 	let straggler = straggler(port).await;
+	let mut probes = Vec::new();
+	for port in [web, internal] {
+		let mut probe = Probe::connect(port).await;
+		assert_eq!(probe.get("/ready").await, (200, "ok\n".into()));
+		assert_eq!(probe.get("/health").await, (200, "ok\n".into()));
+		probes.push(probe);
+	}
 	trigger.start();
+	for probe in &mut probes {
+		assert_eq!(probe.get("/health").await, (200, "ok\n".into()));
+		assert_eq!(probe.get("/ready").await, (503, "draining\n".into()));
+		probe.closed().await;
+	}
 
 	// The one-shot client leaves on its GOAWAY; the straggler is still draining.
 	kio::clock::timeout(Duration::from_secs(5), left.closed())
@@ -391,6 +405,11 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 		.expect("the one-shot client did not leave on the GOAWAY")
 		.expect("the one-shot client failed");
 	wait_metric(internal, "moq_relay_draining_sessions 1").await;
+	// A new probe, as a load balancer opens after the last one was closed on it.
+	for port in [web, internal] {
+		assert_eq!(Probe::connect(port).await.get("/ready").await.0, 503);
+		assert_eq!(Probe::connect(port).await.get("/health").await.0, 200);
+	}
 	assert!(!run.is_finished(), "the relay exited with a session still draining");
 
 	drop(straggler);
@@ -597,5 +616,50 @@ async fn wait_metric(port: u16, line: &str) {
 		}
 		assert!(kio::clock::now() < deadline, "never saw {line} in:\n{metrics}");
 		kio::clock::sleep(Duration::from_millis(25)).await;
+	}
+}
+
+/// A health checker reusing one HTTP/1.1 connection, as load balancers may.
+struct Probe(tokio::io::BufReader<tokio::net::TcpStream>);
+
+impl Probe {
+	async fn connect(port: u16) -> Self {
+		let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+			.await
+			.expect("connect probe");
+		Self(tokio::io::BufReader::new(stream))
+	}
+
+	/// The status and body at `path`.
+	async fn get(&mut self, path: &str) -> (u16, String) {
+		use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+		let host = self.0.get_ref().peer_addr().expect("peer addr");
+		self.0
+			.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+			.await
+			.expect("send probe");
+		let mut head = String::new();
+		while !head.ends_with("\r\n\r\n") {
+			assert_ne!(self.0.read_line(&mut head).await.expect("read head"), 0, "{head}");
+		}
+		let status = head.split(' ').nth(1).expect("status").parse().expect("parse status");
+		let length = head
+			.lines()
+			.find_map(|line| line.strip_prefix("content-length: "))
+			.expect("content length");
+		let mut body = vec![0; length.parse().expect("parse length")];
+		self.0.read_exact(&mut body).await.expect("read body");
+		(status, String::from_utf8(body).expect("UTF-8 body"))
+	}
+
+	/// Wait for the relay to close the connection.
+	async fn closed(&mut self) {
+		use tokio::io::AsyncReadExt;
+
+		let read = kio::clock::timeout(Duration::from_secs(5), self.0.read_u8())
+			.await
+			.expect("the relay kept the probe's connection open");
+		assert!(read.is_err(), "unexpected bytes after the response");
 	}
 }

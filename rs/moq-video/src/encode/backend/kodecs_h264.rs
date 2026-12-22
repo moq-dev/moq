@@ -2,8 +2,10 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use bytes::Bytes;
+use kio::clock::Instant;
 use kodecs_h264::{Encoder, PlaneRef, encode::Rate};
 
 use super::super::encoder::{Applied, Config, FrameDrops, Preset};
@@ -16,6 +18,10 @@ pub(crate) struct KodecsH264 {
 	encoder: Encoder,
 	ready: VecDeque<Encoded>,
 	applied: Applied,
+	/// How long each frame may take before the encoder falls behind real time.
+	frame_interval: Duration,
+	/// The slow-encode warning has fired; it does so once per encoder.
+	warned_slow: bool,
 }
 
 #[cfg(test)]
@@ -23,6 +29,10 @@ mod test;
 
 impl KodecsH264 {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
+		Ok(Box::new(Self::new(config)?))
+	}
+
+	fn new(config: &Config) -> Result<Self, Error> {
 		if config.codec != super::super::encoder::Codec::H264 {
 			return Err(Error::UnsupportedCodec("kodecs-h264 only supports H.264".into()));
 		}
@@ -39,7 +49,7 @@ impl KodecsH264 {
 		codec.rate = Rate::Variable { bitrate: rate };
 		let encoder = Encoder::new(codec).map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 init: {e}")))?;
 		let requested = config.preset;
-		Ok(Box::new(Self {
+		Ok(Self {
 			encoder,
 			ready: VecDeque::new(),
 			// kodecs-h264 is synchronous, IP-only, and emits one access unit per
@@ -50,12 +60,13 @@ impl KodecsH264 {
 				format!("Constrained Baseline, variable bitrate, {requested:?} requested"),
 			)
 			.with_frame_drops(FrameDrops::Never),
-		}))
+			frame_interval: config.framerate.interval(),
+			warned_slow: false,
+		})
 	}
-}
 
-impl Backend for KodecsH264 {
-	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+	/// Encode `frame`, timing the codec on `now`.
+	fn encode_timed(&mut self, frame: &Frame, cut: bool, now: impl Fn() -> Instant) -> Result<(), Error> {
 		let i420 = frame.surface.to_i420()?;
 		let planes = [
 			PlaneRef {
@@ -78,15 +89,33 @@ impl Backend for KodecsH264 {
 			},
 		];
 		let mut output = Vec::new();
+		let started = now();
 		self.encoder
 			.encode(planes, cut, &mut output)
 			.map_err(|e| Error::codec(anyhow::anyhow!("kodecs-h264 encode: {e}")))?;
-		let keyframe = super::keyframe_annexb(super::super::encoder::Codec::H264, &output);
+		let elapsed = now().saturating_duration_since(started);
+		if elapsed > self.frame_interval && !self.warned_slow {
+			self.warned_slow = true;
+			tracing::warn!(
+				?elapsed,
+				frame_interval = ?self.frame_interval,
+				width = i420.width(),
+				height = i420.height(),
+				"kodecs-h264 software encoding is slower than real time; use a smaller size, a hardware encoder, or a build with the `openh264` feature"
+			);
+		}
+		let keyframe = super::keyframe_unit(super::super::encoder::Codec::H264, &output);
 		if !output.is_empty() {
 			self.ready
 				.push_back(Encoded::new(frame.timestamp, Bytes::from(output), keyframe));
 		}
 		Ok(())
+	}
+}
+
+impl Backend for KodecsH264 {
+	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
+		self.encode_timed(frame, cut, Instant::now)
 	}
 
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {

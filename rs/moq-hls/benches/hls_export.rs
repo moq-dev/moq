@@ -101,7 +101,7 @@ struct Fixture {
 	_catalog: moq_json::snapshot::Producer<Catalog>,
 	_broadcast: moq_net::broadcast::Producer,
 	_driver: moq_hls::export::Driver,
-	_runtime: tokio::runtime::Runtime,
+	runtime: tokio::runtime::Runtime,
 }
 
 // VP8 at 30 fps, or 20 ms Opus packets grouped in ones or fives.
@@ -212,20 +212,31 @@ fn build(case: Case, live: bool) -> Fixture {
 		}
 		assert!(driver.poll(&waiter).is_pending());
 	}
-	let reference = renditions[0]
-		.segments()
-		.next()
-		.now_or_never()
-		.unwrap()
+	let mut cursor = renditions[0].segments();
+	let reference = runtime
+		.block_on(kio::wait(|waiter| {
+			assert!(driver.poll(waiter).is_pending());
+			cursor.poll_next(waiter)
+		}))
 		.unwrap()
 		.unwrap()
 		.media
 		.unwrap();
-	assert_eq!(&reference[4..8], b"moof");
-	let moof = u32::from_be_bytes(reference[..4].try_into().unwrap()) as usize;
-	assert_eq!(&reference[moof + 4..moof + 8], b"mdat");
-	let payload = if case.groups == 1 { 10 + 59 * 3 } else { 100 * 3 };
-	assert_eq!(reference.len(), moof + 8 + payload);
+	// Each part is a moof/mdat pair. Check the payload across the entire segment.
+	let mut remaining = &reference[..];
+	let mut payload = 0;
+	while !remaining.is_empty() {
+		for kind in [b"moof", b"mdat"] {
+			assert_eq!(&remaining[4..8], kind);
+			let size = u32::from_be_bytes(remaining[..4].try_into().unwrap()) as usize;
+			assert!(size >= 8);
+			if kind == b"mdat" {
+				payload += size - 8;
+			}
+			remaining = &remaining[size..];
+		}
+	}
+	assert_eq!(payload, if case.groups == 1 { 10 + 59 * 3 } else { 100 * 3 });
 	let master = export.master_playlist(None);
 	assert_eq!(
 		m3u8_rs::parse_master_playlist_res(master.as_bytes())
@@ -269,7 +280,7 @@ fn build(case: Case, live: bool) -> Fixture {
 		_tracks: tracks,
 		_catalog: publisher,
 		_broadcast: broadcast,
-		_runtime: runtime,
+		runtime,
 	}
 }
 
@@ -282,7 +293,7 @@ fn segment_coalesce(f: &Fixture) {
 	let mut requests = join_all((0..f.case.waiters).map(|_| f.renditions[0].segment(&f.ids[0])));
 	assert!((&mut requests).now_or_never().is_none());
 	HOLD.with(|hold| *hold.lock() = false);
-	for result in requests.now_or_never().unwrap() {
+	for result in f.runtime.block_on(requests) {
 		assert_eq!(result.unwrap().unwrap(), f.reference);
 	}
 	assert_eq!(RANGES.get(), (1, f.case.groups as usize));
@@ -294,7 +305,7 @@ fn segment_transmux(f: &Fixture) {
 	RANGES.set((0, 0));
 	FRAGMENTS.set(0);
 	for id in &f.ids {
-		let bytes = f.renditions[0].segment(id).now_or_never().unwrap().unwrap().unwrap();
+		let bytes = f.runtime.block_on(f.renditions[0].segment(id)).unwrap().unwrap();
 		assert!(!bytes.is_empty());
 	}
 	assert_eq!(
@@ -317,14 +328,18 @@ fn vod_segments(f: &Fixture) {
 	for rendition in &f.renditions {
 		let mut cursor = rendition.segments();
 		for i in 0..f.case.segments {
-			let segment = cursor.next().now_or_never().unwrap().unwrap().unwrap();
+			let segment = f.runtime.block_on(cursor.next()).unwrap().unwrap();
 			assert_eq!(segment.segment, i as u64);
 			assert!(!segment.media.unwrap().is_empty());
 		}
-		assert!(cursor.next().now_or_never().unwrap().unwrap().is_none());
+		assert!(f.runtime.block_on(cursor.next()).unwrap().is_none());
 	}
 }
 
 fn main() {
 	swole::main();
 }
+
+#[cfg(feature = "server")]
+#[path = "hls_export/reload.rs"]
+mod reload;

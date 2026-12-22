@@ -15,7 +15,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Twenty-eight rows at a minute each and four A/V rows at 85 s, plus the relay, CLI, and
+    # Twenty-eight rows at a minute each and twelve A/V rows at 85 s, plus the relay, CLI, and
     # shaper built from source.
     timeout-minutes: 90
     steps:

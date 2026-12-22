@@ -103,6 +103,7 @@ fn default_min_qp(codec: Codec) -> u8 {
 	match codec {
 		Codec::H264 => 25,
 		Codec::H265 => 23,
+		Codec::Av1 => unreachable!("refused at open"),
 	}
 }
 
@@ -214,6 +215,7 @@ impl VideoToolbox {
 		let codec_type = match config.codec {
 			Codec::H264 => kCMVideoCodecType_H264,
 			Codec::H265 => kCMVideoCodecType_HEVC,
+			Codec::Av1 => return Err(super::refuse_codec(NAME, config.codec)),
 		};
 
 		let mut preset = config.preset;
@@ -1055,6 +1057,7 @@ mod tests {
 						let codec_type = match codec {
 							Codec::H264 => kCMVideoCodecType_H264,
 							Codec::H265 => kCMVideoCodecType_HEVC,
+							Codec::Av1 => unreachable!("not in this test's codecs"),
 						};
 						let mut session_ptr = ptr::null_mut();
 						let status = unsafe {

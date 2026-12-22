@@ -3,6 +3,8 @@
 //! `bbb.ts` is `fmp4/test_data/bbb.mp4` remuxed to MPEG-TS with `ffmpeg -c copy`
 //! (H.264 + AAC), so it exercises the real demux -> codec path.
 
+use std::time::Duration;
+
 use bytes::BytesMut;
 
 use super::import::pcr;
@@ -1073,4 +1075,40 @@ async fn partial_finish_drops_cut_unbounded_video_pes() {
 		full[partial.len()],
 		"the flushed trailing frame was cut mid-PES"
 	);
+}
+
+/// The Kyrion capture's first catalog declares the two reordered 29.97 fps frames its SPS allows. Its
+/// MP2 comes one frame per PES, so it declares no burst.
+#[test]
+fn kyrion_declares_its_reorder() {
+	let _clock = crate::clock::mock();
+	let catalog = import_ts(include_bytes!("test_data/scte35/kyrion_dirtystart.ts"));
+	let video = catalog.video.renditions.values().next().unwrap();
+	assert_eq!(video.jitter, Some(Duration::from_nanos(66_733_334)));
+	assert_eq!(catalog.audio.renditions.len(), 2);
+	assert!(catalog.audio.renditions.values().all(|audio| audio.jitter.is_none()));
+}
+
+/// Its muxer stamps decode times earlier than its SPS needs, which only a measurement sees.
+#[test]
+fn kyrion_measures_its_reorder_when_waited_for() {
+	let _clock = crate::clock::mock();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let config = crate::catalog::Config::default().with_estimate_wait(Duration::from_secs(5));
+	let catalog = crate::catalog::Producer::new(&mut broadcast, config).unwrap();
+	let mut import = crate::container::ts::Import::new(broadcast, catalog.reserve());
+	import
+		.decode_at(&include_bytes!("test_data/scte35/kyrion_dirtystart.ts")[..], None)
+		.unwrap();
+	let _finished = import.finish().unwrap();
+
+	let catalog = catalog.snapshot();
+	let video = catalog.video.renditions.values().next().unwrap();
+	let jitter = video.jitter.unwrap();
+	assert!(
+		(Duration::from_millis(150)..=Duration::from_millis(200)).contains(&jitter),
+		"{jitter:?}"
+	);
+	assert!(video.bitrate.is_some());
+	assert!(catalog.audio.renditions.values().all(|audio| audio.bitrate.is_some()));
 }

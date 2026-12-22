@@ -76,7 +76,12 @@ for (const engine of (process.env.PRIMING_ENGINES ?? defaults).split(",")) {
 			const url = server.resolvedUrls?.local[0];
 			if (!url) throw new Error("Missing priming page URL");
 			const { results, errors } =
-				engine === "safari" ? await safari(url, measure, CASES) : await play(engine, url, CASES);
+				engine === "safari"
+					? await safari(async (page) => {
+							await page.goto(url);
+							return page.evaluate(measure, CASES);
+						})
+					: await play(engine, url, CASES);
 			expect(errors).toEqual([]);
 			for (const [i, [codec, rate, channels, gap, bitrate]] of CASES.entries()) {
 				const result = results[i];

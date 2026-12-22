@@ -30,7 +30,8 @@ const FRAMERATE_TOLERANCE: f64 = 0.0005;
 /// The per-track catalog fields that describe its timing and rate: what a config declares, or what
 /// a producer measured from the frames written to it.
 ///
-/// The catalog publishes only what the config declares; a measurement never republishes it.
+/// The catalog publishes what the config declares. A measurement never republishes it, and reaches
+/// the initial one only when that [waits for it](super::Config::with_estimate_wait).
 #[derive(Clone, Default, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Estimate {
@@ -131,6 +132,7 @@ impl Estimator {
 	/// Observe a frame of `bytes` encoded bytes at presentation time `timestamp`, as written by
 	/// [`container::Producer::write`](crate::container::Producer::write). An
 	/// [unscaled](Timestamp::unscaled) timestamp has no time, so it measures nothing.
+	#[cfg(test)]
 	pub fn write(&mut self, timestamp: Timestamp, bytes: usize) {
 		self.rate(timestamp, bytes);
 		self.order(timestamp);
@@ -141,6 +143,16 @@ impl Estimator {
 		let Some(timestamp) = nanos(timestamp) else { return };
 		self.bitrate.write(timestamp, bytes);
 		self.window.write(timestamp);
+	}
+
+	/// Observe one write of `bytes` at `timestamp` holding the frames presenting at `frames`.
+	pub(crate) fn batch(&mut self, timestamp: Timestamp, bytes: usize, frames: impl IntoIterator<Item = Timestamp>) {
+		self.order(timestamp);
+		let Some(timestamp) = nanos(timestamp) else { return };
+		self.bitrate.write(timestamp, bytes);
+		for frame in frames.into_iter().filter_map(nanos) {
+			self.window.write(frame);
+		}
 	}
 
 	/// Place a frame stamped `timestamp` in the write order. It trails by how far the highest
@@ -230,8 +242,19 @@ impl Estimator {
 		self.window.interval
 	}
 
+	/// Everything measured so far, for a rendition's [`measure`](super::Rendition::measure). It is
+	/// settled once both windows closed, or the track `ended`.
+	pub(crate) fn measurement(&self, ended: bool) -> super::tracks::Measurement {
+		let window = &self.window;
+		let media = window.start.zip(window.high);
+		super::tracks::Measurement {
+			estimate: self.estimate(),
+			settled: ended || (self.bitrate.current().is_some() && window.interval.is_some()),
+			media: media.and_then(|(start, high)| elapsed(start, high)).unwrap_or_default(),
+		}
+	}
+
 	/// Everything measured so far.
-	///
 	pub fn estimate(&self) -> Estimate {
 		Estimate {
 			jitter: self.jitter.current(),

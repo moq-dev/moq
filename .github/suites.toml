@@ -1,15 +1,15 @@
 # The suites nightly.yml runs, one table per suite job, read by sh/gh/batch.ts.
 #
 # tier: when a suite is due.
-#   batch   when `main` changed one of its inputs since its newest tested run
-#   weekly  once a week, whether or not `main` moved
+#   batch   daily, when `main` changed one of its inputs since its newest tested run
+#   weekly  on Sundays, whether or not `main` moved
 # release: whether a release runs it on its own candidate too. A red release suite
 #   belongs in the questline's `0`; the rest are signal only.
 # Inputs are the `groups` and `paths` it reads, less `exclude`, as repository path
 # patterns (`*` within a segment, `**` across them, and a directory covers what is
 # under it). None means every path. nightly.yml, the workflows a suite calls and the
-# actions they use always count, as do the inputs of the suites it needs. An input left out hides a break until the next one,
-# so err broad.
+# actions they use always count, as do the inputs of the suites it needs. An input left
+# out hides a break until the next one, so err broad.
 
 [groups]
 # The dev shell and the recipes every command runs through.

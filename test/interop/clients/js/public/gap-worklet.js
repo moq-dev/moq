@@ -2,6 +2,8 @@
 class Gap extends AudioWorkletProcessor {
 	quiet = 0;
 	longest = 0;
+	// Where the longest silence started, in frames since the first quantum.
+	start = 0;
 	rendered = 0;
 	done = false;
 
@@ -10,7 +12,11 @@ class Gap extends AudioWorkletProcessor {
 		this.floor = options.processorOptions.floor;
 		this.port.onmessage = () => {
 			this.done = true;
-			this.port.postMessage({ rendered: this.rendered, millis: (1000 * this.longest) / sampleRate });
+			this.port.postMessage({
+				rendered: this.rendered,
+				millis: (1000 * this.longest) / sampleRate,
+				at: (1000 * this.start) / sampleRate,
+			});
 		};
 	}
 
@@ -23,8 +29,11 @@ class Gap extends AudioWorkletProcessor {
 			for (const value of channel) power += value * value;
 		}
 		this.quiet = power > frames * input.length * this.floor ** 2 ? 0 : this.quiet + frames;
-		this.longest = Math.max(this.longest, this.quiet);
 		this.rendered += frames;
+		if (this.quiet > this.longest) {
+			this.longest = this.quiet;
+			this.start = this.rendered - this.quiet;
+		}
 		return true;
 	}
 }

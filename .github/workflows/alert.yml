@@ -21,6 +21,7 @@ on:
       - Cache warm
       - Docker
       - GStreamer CI image
+      - kuic landing count
       - libmoq
       - moq-cli
       - moq-gst
@@ -112,7 +113,7 @@ jobs:
       # Runs even when Discord rejects the post, so a dead webhook can't also
       # drop the issue.
       - name: File an issue
-        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' && github.event.workflow_run.name != 'NVIDIA' }}
+        if: ${{ !cancelled() && github.event.workflow_run.name != 'Action smoke' && github.event.workflow_run.name != 'NVIDIA' && github.event.workflow_run.name != 'kuic landing count' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NAME: ${{ github.event.workflow_run.name }}

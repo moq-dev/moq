@@ -1,5 +1,5 @@
 name: Nightly
-run-name: Nightly${{ github.event.schedule == '17 10 * * 0' && ' (weekly)' || '' }}
+run-name: Nightly${{ github.event.schedule == '17 7 * * 0' && ' (weekly)' || '' }}
 
 # Every scheduled suite, each on what landed since it last ran. `batch` picks them
 # from .github/suites.toml, which holds each suite's tier and inputs, and cancels
@@ -20,9 +20,11 @@ on:
         type: string
         default: ""
   schedule:
-    - cron: "17 1,7,13,19 * * *"
-    # The weekly tier. `run-name` and `WEEKLY` below name it too.
-    - cron: "17 10 * * 0"
+    # One run a day. Sunday's is the weekly one, which tests what landed too: GitHub
+    # starts a schedule hours late, so a second run that day would retest the first's suites.
+    - cron: "17 7 * * 1-6"
+    # `run-name` and `WEEKLY` below name it too.
+    - cron: "17 7 * * 0"
 
 concurrency:
   group: nightly-${{ github.ref }}
@@ -55,7 +57,7 @@ jobs:
         run: just gh batch select
         env:
           GH_TOKEN: ${{ github.token }}
-          WEEKLY: ${{ github.event.schedule == '17 10 * * 0' }}
+          WEEKLY: ${{ github.event.schedule == '17 7 * * 0' }}
           ONLY_SUITES: ${{ inputs.suites }}
 
   # Release checks: what a release runs on its own candidate too.

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { Detector } from "./clicks.ts";
 import { band, detect, dropout, faded, noise, RATE, tone } from "./signal.test-util.ts";
 
@@ -96,7 +97,7 @@ test.each(["speech", "music"])("the %s clip has no click or buzz", (clip) => {
 		"-v",
 		"error",
 		"-i",
-		new URL(`../../../clips/${clip}.opus`, import.meta.url).pathname,
+		fileURLToPath(new URL(`../../../clips/${clip}.opus`, import.meta.url)),
 		"-ar",
 		String(RATE),
 		"-f",

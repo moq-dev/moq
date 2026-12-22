@@ -80,6 +80,9 @@ Scope:
     observe issued CIDs without duplicating shard encoding.
   - Document the trait change in `rs/kuic/README.md` per `CONTRIBUTING.md`'s
     fork policy.
+  - Fold in the additive handoff setter from
+    [reset-token-owner](/quest/0.22.x/oss-scan/reset-token-owner.md), so
+    `validate` accepts only IDs this endpoint owns now.
 - **Re-exports and wiring**:
   - Re-export `CidGenerator`, `ConnectionId`, and `RandomConnectionIdGenerator`
     in `moq-tokio`, `moq-uring`, and `moq-relay`, and re-export

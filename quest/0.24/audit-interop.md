@@ -88,7 +88,7 @@ classifies every red cell of the 2026-12-21 runner nightly and the
 - Unattributed: `moq-rs-draft-18` WebTransport `js-web -> js-bun` timed out
   once and passed 21 retries.
 - Unsupported or down, not worth rechecking unless something changes:
-  anything past the frozen moq-transport scope `doc/concept/standard.md`
+  anything past the frozen moq-transport scope `rs/moq-net/INTEROP.md`
   states, including PUBLISH and SUBSCRIBE_TRACKS cases, descending FETCH
   ranges, fills counting groups back, several publishers on one path, and a
   SUBSCRIBE that asks us to wait for a publisher; `fetch-error-recovery`, which

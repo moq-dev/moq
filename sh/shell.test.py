@@ -35,7 +35,7 @@ class ShellTests(unittest.TestCase):
     def test_batches(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            env = self.setup_repo(repo, "3.14.1")
+            env = self.setup_repo(repo, "3.15.0")
 
             def run(action):
                 subprocess.run(["bash", SHELL, action], cwd=repo, env=env, check=True)

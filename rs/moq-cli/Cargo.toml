@@ -48,8 +48,8 @@ azure = ["object_store/azure-base", "object_store/reqwest", "dep:rind-object-sto
 # it pulls in moq-video + moq-audio capture: on Linux the microphone needs
 # ALSA/libasound at build time through cpal (the camera needs nothing, kodecs-v4l
 # checks its bindings in), plus binary size. macOS/Windows use OS frameworks, no
-# extra install. Encoding prefers the hardware codecs; add `openh264` for the
-# vendored software fallback (no system ffmpeg/libav either way). Enable with
+# extra install. Encoding prefers the hardware codecs; add `openh264` for a
+# faster software fallback than kodecs-h264 (no system ffmpeg/libav either way). Enable with
 # `cargo build -p moq-cli --features capture,openh264`, adding `pipewire` for
 # display, system audio and application audio capture on Linux.
 capture = ["moq-video/capture", "moq-audio/capture"]
@@ -165,6 +165,8 @@ test-env = { path = "../test-env" }
 # `test-util` enables `tokio::time::pause` so the TS round-trip test simulates the
 # exporter drain timeouts instantly instead of waiting on the wall clock.
 tokio = { workspace = true, features = ["test-util"] }
+# Prints the relay and client logs of a failed `integration::identities` test.
+tracing-subscriber = { workspace = true }
 # Plays the `announced` view's frames on a virtual terminal, scrolling included.
 vt100 = "0.18.1"
 workspace-hack = { path = "../workspace-hack" }

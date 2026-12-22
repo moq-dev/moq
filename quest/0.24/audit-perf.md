@@ -53,7 +53,7 @@ Pair it with the last cut, keeping the evidence outside the checkout, and
 record `/proc/loadavg` around each run:
 
 ```bash
-sh/rs/instructions.sh compare origin/release   # x86_64; Valgrind
+sh/rs/instructions.sh compare origin/release   # x86_64; SwoleSim
 BENCH_ARTIFACTS=<scratch> just bench-relay origin/release "quic ws"
 bun bench/browser/micro.ts --bench frames --out <scratch>/frames.json base=<release> current=. aa=.
 nix develop --command just bench-kuic compare --hardware --base origin/release  # on the quiet measurement host when the diff falls within rs/kuic/AGENTS.md's measurement scope

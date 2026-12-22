@@ -261,6 +261,44 @@ fn nv12_len(height: u32, pitch: u32) -> Result<usize, Error> {
 		})
 }
 
+/// Caller-owned device memory that [`Frame::copy_to_device`] writes NV12 into:
+/// the frame's height in luma rows, then half as many interleaved-UV rows, all
+/// `pitch` bytes apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Destination {
+	/// The first luma byte, as a `CUdeviceptr`.
+	pub ptr: u64,
+	/// Writable bytes from `ptr`: at least `pitch * height * 3 / 2`, counting the
+	/// last row's padding.
+	pub len: usize,
+	/// Bytes between the starts of adjacent rows: at least the frame's width.
+	pub pitch: u32,
+}
+
+impl Destination {
+	/// Refuse memory that a frame of `size` would overrun.
+	fn check(&self, size: Size) -> Result<(), Error> {
+		if self.ptr == 0 {
+			return Err(Error::codec(anyhow::anyhow!("CUDA copy destination is null")));
+		}
+		if self.pitch < size.width {
+			return Err(Error::codec(anyhow::anyhow!(
+				"CUDA copy destination pitch {} is less than the {size} frame's width",
+				self.pitch
+			)));
+		}
+		let needed = nv12_len(size.height, self.pitch)?;
+		if self.len < needed {
+			return Err(Error::codec(anyhow::anyhow!(
+				"CUDA copy destination holds {} bytes, but a {size} frame at pitch {} needs {needed}",
+				self.len,
+				self.pitch
+			)));
+		}
+		Ok(())
+	}
+}
+
 /// The row pitch for frames this module allocates: 256-byte aligned for
 /// comfortable coalescing, and a multiple of 4 as NVENC registration requires.
 /// A width whose pitch does not fit `u32` is refused rather than wrapped into
@@ -371,8 +409,46 @@ impl Frame {
 	/// Copy into `dst`, the same size, on `stream` and wait for it. The copy
 	/// engine needs no PTX, unlike [`scale_into`](Self::scale_into).
 	fn copy_into(&self, dst: &Self, stream: &Arc<CudaStream>) -> Result<(), Error> {
-		stream
-			.context()
+		let dst = Destination {
+			ptr: dst.buf.ptr,
+			len: dst.buf.len,
+			pitch: dst.pitch,
+		};
+		// SAFETY: `dst` is a live pool allocation on this frame's device that no
+		// one else uses yet, and `stream` is borrowed for the whole call.
+		unsafe { self.copy_to_device(dst, stream.cu_stream().cast()) }
+	}
+
+	/// The CUDA ordinal, in this process, of the device holding the frame.
+	pub fn device_ordinal(&self) -> usize {
+		self.buf.ctx.ordinal()
+	}
+
+	/// Copy the picture into `dst` on the GPU, and wait for it.
+	///
+	/// The copy queues on `stream`, a `CUstream` (null is CUDA's default stream),
+	/// behind the work already there, and this blocks until the stream is idle.
+	/// `Ok` means the copy has completed. It leaves the device's primary context
+	/// current on the calling thread.
+	///
+	/// Fails before copying when `dst` is null, its pitch is less than the frame's
+	/// width, or its length is too short for the frame. A stream can change
+	/// resolution, so a reused buffer that fit the last frame may not fit this one.
+	///
+	/// # Safety
+	///
+	/// - `dst.ptr` must point to `dst.len` writable bytes of device memory, allocated in
+	///   the primary context of device [`device_ordinal`](Self::device_ordinal).
+	/// - Nothing else may read or write those bytes during the call, except work
+	///   already queued on `stream`.
+	/// - `stream` must be null or a live stream of that same context, and stay
+	///   live until this returns.
+	/// - After an `Err`, the copy may still be running: keep the memory allocated
+	///   and unused until `stream` is idle.
+	pub unsafe fn copy_to_device(&self, dst: Destination, stream: *mut std::ffi::c_void) -> Result<(), Error> {
+		dst.check(self.size())?;
+		self.buf
+			.ctx
 			.bind_to_thread()
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA bind: {e:?}")))?;
 		// NV12 keeps its chroma rows right after the luma rows at the same pitch,
@@ -389,20 +465,22 @@ impl Frame {
 			dstY: 0,
 			dstMemoryType: cudarc::driver::sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
 			dstHost: std::ptr::null_mut(),
-			dstDevice: dst.buf.ptr,
+			dstDevice: dst.ptr,
 			dstArray: std::ptr::null_mut(),
 			dstPitch: dst.pitch as usize,
 			WidthInBytes: self.width as usize,
 			Height: self.height as usize * 3 / 2,
 		};
-		// SAFETY: both buffers are live NV12 allocations of `width` x `height` at
-		// their own pitch, which is at least `width`, so every row stays inside.
-		unsafe { cudarc::driver::sys::cuMemcpy2DAsync_v2(&copy, stream.cu_stream()) }
+		// SAFETY: this frame is a live NV12 allocation of `width` x `height` at its
+		// pitch. The caller vouches for `dst.len` bytes at `dst.ptr`, which `check`
+		// found to hold as many rows at a pitch of at least `width`.
+		unsafe { cudarc::driver::sys::cuMemcpy2DAsync_v2(&copy, stream.cast()) }
 			.result()
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA copy: {e:?}")))?;
-		// As for `scale_into`: NVENC orders only against the default stream.
-		stream
-			.synchronize()
+		// Wait even for an internal copy: NVENC orders only against the default stream.
+		//
+		// SAFETY: the caller keeps the stream alive until this returns.
+		unsafe { result::stream::synchronize(stream.cast()) }
 			.map_err(|e| Error::codec(anyhow::anyhow!("CUDA copy sync: {e:?}")))
 	}
 

@@ -12,7 +12,7 @@ async fn a_request_waits_for_an_unanswered_token() {
 		gate.poll_ready(&waiter).is_pending(),
 		"request refused before token answered"
 	);
-	handle.grant(token.presented.id, Grant::all());
+	handle.grant(token.presented.id, Grant::moq());
 	assert!(gate.poll_ready(&waiter).is_ready());
 	assert!(gate.poll_denied(&waiter).is_pending());
 }
@@ -35,7 +35,7 @@ fn a_retrying_token_holds_a_publication() {
 		"judged before the retry answered"
 	);
 	handle.reopen(id).unwrap();
-	handle.grant(id, Grant::all());
+	handle.grant(id, Grant::moq());
 	assert!(gate.poll_ready(&waiter).is_ready());
 	assert!(handle.within_grant(Direction::Publish, "room"));
 }
@@ -74,7 +74,7 @@ fn an_empty_token_never_holds_a_request() {
 fn a_covered_request_never_waits_for_an_unanswered_token() {
 	let handle = Link::new(true);
 	let first = handle.present(Bytes::from_static(b"first"), false).unwrap();
-	handle.grant(first.presented.id, Grant::all());
+	handle.grant(first.presented.id, Grant::moq());
 	let _unanswered = handle.present(Bytes::from_static(b"renewal"), false).unwrap();
 	let mut gate = Gate::new(handle, crate::Path::from_static("room"), Direction::Subscribe);
 	assert!(gate.poll_ready(&kio::Waiter::noop()).is_ready());
@@ -425,7 +425,7 @@ fn a_withdrawn_token_takes_no_grant() {
 	let id = opened(&handle);
 	drop(auth);
 	assert!(handle.poll_withdrawn(id, &kio::Waiter::noop()).is_ready());
-	handle.granted(id, Grant::all());
+	handle.granted(id, Grant::moq());
 	assert!(!handle.within_grant(Direction::Publish, "room"));
 }
 
@@ -467,12 +467,12 @@ fn only_a_verdict_ends_a_shared_token() {
 	assert!(matches!(Link::attach(&handle, true, false), Err(Error::Duplicate)));
 	let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
 	let id = opened(&first);
-	first.grant(id, Grant::all());
+	first.grant(id, Grant::moq());
 	assert!(matches!(
 		auth.poll_answer(&kio::Waiter::noop()),
 		Poll::Ready(Ok(Answer::Granted))
 	));
-	assert_eq!(auth.grant().peek(), Some(Grant::all()));
+	assert_eq!(auth.grant().peek(), Some(Grant::moq()));
 
 	first.close(Error::Stream(crate::StreamError::Cancel));
 	assert_eq!(auth.grant().peek(), None, "no session is live");
@@ -504,7 +504,7 @@ fn the_answer_outlives_its_session() {
 	let handle = Handle::new();
 	let session = Link::attach(&handle, true, false).unwrap();
 	let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
-	session.grant(opened(&session), Grant::all());
+	session.grant(opened(&session), Grant::moq());
 	session.close(Error::Stream(crate::StreamError::Cancel));
 	assert_eq!(auth.grant().peek(), None);
 	assert!(matches!(
@@ -559,7 +559,7 @@ fn a_draining_session_takes_no_new_token() {
 	let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
 	assert!(Selector::Token(auth.id()).ended(&handle.state.read()).is_none());
 	let id = opened(&successor);
-	successor.grant(id, Grant::all());
+	successor.grant(id, Grant::moq());
 	assert!(matches!(
 		auth.poll_answer(&kio::Waiter::noop()),
 		Poll::Ready(Ok(Answer::Granted))
@@ -580,11 +580,11 @@ fn a_draining_refusal_leaves_the_successors_grant() {
 
 	let successor = Link::attach(&handle, true, false).unwrap();
 	assert_eq!(opened(&successor), id);
-	successor.grant(id, Grant::all());
+	successor.grant(id, Grant::moq());
 	draining.refused(id, false);
 	draining.ended(id, Error::Session(SessionError::Unauthorized));
 	assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
-	assert_eq!(auth.grant().peek(), Some(Grant::all()));
+	assert_eq!(auth.grant().peek(), Some(Grant::moq()));
 }
 
 /// A draining session's late refusal leaves a token its successor is still deciding,
@@ -601,7 +601,7 @@ fn a_draining_refusal_defers_to_the_successors_retry() {
 
 	let successor = Link::attach(&handle, true, false).unwrap();
 	assert_eq!(opened(&successor), id);
-	successor.grant(id, Grant::all());
+	successor.grant(id, Grant::moq());
 	successor.refused(id, true);
 	let busy = Error::Session(SessionError::TooManyRequests);
 	assert_eq!(successor.retry(id, &busy), Some(RETRY_INITIAL));
@@ -611,8 +611,8 @@ fn a_draining_refusal_defers_to_the_successors_retry() {
 	assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
 
 	assert_eq!(successor.reopen(id).unwrap().as_ref(), b"jwt");
-	successor.grant(id, Grant::all());
-	assert_eq!(auth.grant().peek(), Some(Grant::all()));
+	successor.grant(id, Grant::moq());
+	assert_eq!(auth.grant().peek(), Some(Grant::moq()));
 }
 
 /// A retry that wakes after this side sent a GOAWAY opens nothing: a successor presents
@@ -651,7 +651,7 @@ fn a_lost_stream_is_presented_again() {
 	let id = opened(&link);
 	let lost = Error::Stream(crate::StreamError::Internal);
 
-	link.grant(id, Grant::all());
+	link.grant(id, Grant::moq());
 	assert_eq!(link.retry(id, &lost), Some(RETRY_INITIAL));
 	assert_eq!(auth.grant().peek(), None, "the lost stream's grant is gone");
 	assert_eq!(link.token(&auth).as_deref(), Some(&b"jwt"[..]));
@@ -661,7 +661,7 @@ fn a_lost_stream_is_presented_again() {
 	assert_eq!(link.reopen(id).unwrap().as_ref(), b"jwt");
 	assert_eq!(link.retry(id, &lost), Some(RETRY_INITIAL * 2));
 	link.reopen(id).unwrap();
-	link.grant(id, Grant::all());
+	link.grant(id, Grant::moq());
 	assert!(gate.poll_ready(&kio::Waiter::noop()).is_ready());
 	assert_eq!(link.retry(id, &lost), Some(RETRY_INITIAL), "a grant resets the backoff");
 	assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
@@ -669,12 +669,12 @@ fn a_lost_stream_is_presented_again() {
 	// The peer resetting the stream with CANCELLED after a grant is a lost stream too.
 	let cancelled = Error::Stream(crate::StreamError::Cancel);
 	link.reopen(id).unwrap();
-	link.grant(id, Grant::all());
+	link.grant(id, Grant::moq());
 	assert_eq!(link.retry(id, &cancelled), Some(RETRY_INITIAL));
 
 	// A clean close after a grant is the peer's verdict, not a lost stream.
 	link.reopen(id).unwrap();
-	link.grant(id, Grant::all());
+	link.grant(id, Grant::moq());
 	link.finished(id);
 	assert_eq!(link.retry(id, &cancelled), None);
 	link.ended(id, Error::Stream(crate::StreamError::Cancel));
@@ -723,7 +723,7 @@ fn a_transient_refusal_backs_off() {
 	assert_eq!(link.retry(id, &busy), None, "only a refusal retries");
 
 	link.reopen(id).unwrap();
-	link.grant(id, Grant::all());
+	link.grant(id, Grant::moq());
 	assert!(matches!(
 		auth.poll_answer(&kio::Waiter::noop()),
 		Poll::Ready(Ok(Answer::Granted))

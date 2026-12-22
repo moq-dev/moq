@@ -1,0 +1,41 @@
+# The auth server moq-relay asks about each session, at the [auth] url in its
+# default relay.toml. Ships disabled: `systemctl enable --now moq-auth`.
+[Unit]
+Description=Media over QUIC auth server
+Documentation=https://doc.moq.dev/bin/relay/auth
+Before=moq-relay.service
+
+[Service]
+Type=exec
+# Mint the signing key on the first start, as the user that reads it.
+ExecStartPre=/bin/sh -c 'test -e "$STATE_DIRECTORY/root.jwk" || exec /usr/bin/moq auth generate --out "$STATE_DIRECTORY/root.jwk"'
+# Admits only a token signed by the key. To add flags such as --public-subscribe,
+# override ExecStart with `systemctl edit moq-auth`.
+ExecStart=/usr/bin/moq auth serve --listen 127.0.0.1:4440 --key ${STATE_DIRECTORY}/root.jwk
+Restart=on-failure
+RestartSec=5s
+
+# DynamicUser allocates a transient UID, and StateDirectory creates
+# /var/lib/moq-auth owned by it. Not moq-relay's directory: each unit has its own
+# user, and neither can read the other's.
+DynamicUser=yes
+StateDirectory=moq-auth
+StateDirectoryMode=0750
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

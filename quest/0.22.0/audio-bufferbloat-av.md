@@ -30,7 +30,7 @@ the report-only weekly step exist. What remains:
   `"auto"` delay the shared target is the deepest track's, so late video
   raises audio latency too, which is expected, not a failure. Since
   2026-11-13 audio trails the clock by at most its 200 ms `stretch`
-  threshold and snaps onto it past that (`doc/concept/audio-jitter.md`), so
+  threshold and snaps onto it past that (`doc/concept/audio-jitter/SPEC.md`), so
   these rows budget the audio it skips rather than forbid it.
 - A ceiling that only a player or relay fix would make useful (the downgrade
   and upgrade times [moq-dev/moq#11008](https://github.com/moq-dev/moq/pull/11008)
@@ -59,5 +59,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Drop Chrome's relay bandwidth estimate promptly under congestion](/quest/0.22.0/chrome-slow-quality-drop.md) - lowers the measured downgrade time in its own PR; these budgets don't wait for it
 - [Probe up to a target bitrate](/quest/parked/probe/README.md) - lets an app-limited estimate rise, which the top-rung upgrade time measures

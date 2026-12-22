@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPENDENCIES = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
@@ -74,8 +74,10 @@ def inputs(root, directory):
         for file in files:
             if not file.endswith(SOURCES):
                 continue
-            for literal in RELATIVE.findall((Path(folder) / file).read_text(errors="replace")):
+            for literal in RELATIVE.findall((Path(folder) / file).read_text(encoding="utf-8", errors="replace")):
                 path = os.path.relpath(os.path.normpath(os.path.join(folder, literal)), root)
+                # Git, the comparisons below and the dispatcher's patterns all use `/`, on Windows too.
+                path = PureWindowsPath(path).as_posix()
                 # Skip paths in this workspace or its ancestors, outside the repository, and
                 # installed packages (the lockfile covers them).
                 if (
@@ -102,14 +104,14 @@ def selection(root, paths, units=None):
     UNITS names the packages to run outright, as `quest test` passes the ones its
     cache missed after selecting dependents itself (quest.toml).
     """
-    manifest = json.loads((root / "package.json").read_text())
+    manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
     packages = {}
     for directory in manifest["workspaces"]:
         # This workspace uses literal directories, like common/deps.ts. Refuse a
         # new manifest shape rather than silently checking an incomplete graph.
         if re.search(r"[*?\[\]{}!]", directory):
             raise ValueError(f"unsupported workspace pattern: {directory}")
-        package = json.loads((root / directory / "package.json").read_text())
+        package = json.loads((root / directory / "package.json").read_text(encoding="utf-8"))
         name = package["name"]
         if name in packages:
             raise ValueError(f"duplicate workspace name: {name}")
@@ -186,7 +188,9 @@ def closure(manifests, names, fields=("dependencies", "peerDependencies")):
 
 def unmapped(root, paths):
     """Existing inputs the dispatcher's static JS impact map misses, so changing one would skip its readers."""
-    impact = re.compile(re.search(r"^module js '([^']*)'", (root / "sh/dispatch.sh").read_text(), re.M).group(1))
+    impact = re.compile(
+        re.search(r"^module js '([^']*)'", (root / "sh/dispatch.sh").read_text(encoding="utf-8"), re.M).group(1)
+    )
     # A directory input matches through the files under it, and an import through its file.
     return [
         path
@@ -239,7 +243,7 @@ def site_key(root, plan, built):
         if (dist / "package.json").is_file():
             published.append(str(dist))
         else:
-            files |= {str(path.relative_to(root)) for path in dist.rglob("*.d.ts")}
+            files |= {path.relative_to(root).as_posix() for path in dist.rglob("*.d.ts")}
     if published:
         digest.update(
             subprocess.run(
@@ -348,12 +352,12 @@ def run(action, plan):
         with dist_lock():
             # Include unselected dependencies here, but keep them out of the site cache key.
             record = dispatch.with_name("moq-js-success") if dispatch else None
-            finished = set(record.read_text().splitlines()) if record and record.is_file() else set()
+            finished = set(record.read_text(encoding="utf-8").splitlines()) if record and record.is_file() else set()
 
             def success(name):
                 finished.add(name)
                 if record:
-                    with record.open("a") as output:
+                    with record.open("a", encoding="utf-8") as output:
                         print(name, file=output)
 
             remaining = [name for name in [*names, *extra] if name not in finished]
@@ -462,10 +466,10 @@ def run(action, plan):
                 for directory in plan["workspaces"]
                 if directory.startswith("test/") and directory not in selected_dirs
             ]
-            harness = json.loads((ROOT / "test/tsconfig.json").read_text())
+            harness = json.loads((ROOT / "test/tsconfig.json").read_text(encoding="utf-8"))
             descriptor, name = tempfile.mkstemp(suffix=".local.json", dir=ROOT / "test")
             try:
-                with os.fdopen(descriptor, "w") as config:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as config:
                     json.dump({"extends": "./tsconfig.json", "exclude": harness.get("exclude", []) + excluded}, config)
                 command("bun", "check", "--no-script", "-p", name)
             finally:
@@ -480,9 +484,9 @@ def run(action, plan):
     def site():
         if dispatch:
             if SITE in packages:
-                built.extend(dispatch.read_text().splitlines())
+                built.extend(dispatch.read_text(encoding="utf-8").splitlines())
             else:
-                with dispatch.open("a") as output:
+                with dispatch.open("a", encoding="utf-8") as output:
                     output.writelines(f"{name}\n" for name in built)
         if SITE not in packages or "build" not in packages[SITE]["manifest"].get("scripts", {}):
             return
@@ -493,7 +497,7 @@ def run(action, plan):
         # gate always builds it.
         key = site_key(ROOT, plan, built)
         stamp = ROOT / "node_modules/.cache/moq-doc-site"
-        if stamp.exists() and stamp.read_text() == key:
+        if stamp.exists() and stamp.read_text(encoding="utf-8") == key:
             print(f"js: {SITE} build inputs unchanged since its last local build; skipping it", flush=True)
             return
         stamp.unlink(missing_ok=True)
@@ -504,7 +508,7 @@ def run(action, plan):
         if not script("build", SITE, local_site(ROOT)):
             raise RuntimeError(f"js: build failed in {SITE}")
         stamp.parent.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(key)
+        stamp.write_text(key, encoding="utf-8")
 
     # Node rejects an extensionless relative import that Bun and bundlers accept, and plain `tsc`
     # rewrites only those ending in `.ts`, so check_dist loads every published `tsc` build under Node.
@@ -535,8 +539,19 @@ def run(action, plan):
     )
 
 
+def launch(command):
+    """Hand this process over to COMMAND."""
+    if os.name == "nt":
+        # exec there starts a new process and exits 0 at once, hiding a failure. Resolve the program on
+        # PATH, since Windows otherwise tries its own directories first, which hold WSL's bash.
+        sys.exit(subprocess.run([shutil.which(command[0]) or command[0], *command[1:]]).returncode)
+    os.execvp(command[0], command)
+
+
 def main():
     """usage: workspace.py check|test|build|plan CHANGED|--all|--units NAME..."""
+    # Package scripts print Unicode, which a Windows pipe's locale encoding refuses.
+    sys.stdout.reconfigure(encoding="utf-8")
     action, source, *names = sys.argv[1:]
     if action not in ("check", "test", "build", "plan"):
         raise ValueError(f"unsupported action: {action}")
@@ -545,7 +560,7 @@ def main():
     if source == "--units":
         plan = selection(ROOT, None, units=names)
     else:
-        plan = selection(ROOT, None if source == "--all" else Path(source).read_text().splitlines())
+        plan = selection(ROOT, None if source == "--all" else Path(source).read_text(encoding="utf-8").splitlines())
     if action == "plan":
         print(json.dumps(plan, default=sorted))
     else:
@@ -554,9 +569,14 @@ def main():
             and os.environ.get("GITHUB_ACTIONS") != "true"
             and os.environ.get("LOCAL_SUPERVISED") != "1"
         ):
-            os.execvp(
-                "bash",
-                ["bash", str(ROOT / "sh/local.sh"), sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]],
+            launch(
+                [
+                    "bash",
+                    (ROOT / "sh/local.sh").as_posix(),
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    *sys.argv[1:],
+                ]
             )
         started = time.monotonic()
         run(action, plan)

@@ -4,7 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { Origin, Path } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Player } from "../player.ts";
-import { observeIndicators } from "./indicators.ts";
+import { indicators, observeIndicators } from "./indicators.ts";
 
 function connection(error?: Error) {
 	return {
@@ -13,6 +13,34 @@ function connection(error?: Error) {
 		error: new Signal<Error | undefined>(error),
 	};
 }
+
+test("a video failure replaces the spinner and live badge with a notice", () => {
+	const input = {
+		url: new URL("https://relay.test/"),
+		connection: "connected",
+		broadcast: "live",
+		paused: false,
+		videoStalled: true,
+		audioStalled: false,
+	} as const;
+	expect(indicators(input)).toMatchObject({ badge: { variant: "live" }, buffering: true, failed: undefined });
+
+	const videoError = new DOMException("invalid encoded video", "EncodingError");
+	const failed = "Could not play this video";
+	for (const broadcast of ["live", "loading"] as const) {
+		const shown = indicators({ ...input, broadcast, videoError });
+		expect(shown).toMatchObject({ badge: undefined, buffering: false, failed });
+	}
+	// Audio still buffering behind the notice doesn't stack a spinner on it.
+	expect(indicators({ ...input, videoError, audioStalled: true }).buffering).toBe(false);
+	// Only one notice holds the center, and losing the broadcast says more.
+	expect(indicators({ ...input, videoError, broadcast: "offline" })).toMatchObject({
+		failed: undefined,
+		offline: true,
+	});
+	expect(indicators({ ...input, videoError, connectionError: new Error("gone") }).failed).toBeUndefined();
+	expect(indicators({ ...input, videoError, connection: "disconnected" }).badge?.text).toBe("Disconnected");
+});
 
 // A lent connection swapped in while the broadcast stays put must still move the notices.
 test("indicators follow a swapped connection while the broadcast is unchanged", async () => {
@@ -36,7 +64,7 @@ test("indicators follow a swapped connection while the broadcast is unchanged", 
 	try {
 		const indicators = observeIndicators(effect, viewer);
 		await yieldNow();
-		expect(indicators.peek()?.refused).toBe("Could not connect: unauthorized");
+		expect(indicators.peek()?.refused).toBe("Could not connect");
 		active.set(healthy);
 		await yieldNow();
 		expect(indicators.peek()?.refused).toBeUndefined();

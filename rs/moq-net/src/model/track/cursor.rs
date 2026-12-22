@@ -701,6 +701,8 @@ pub(super) struct Cursor {
 	/// The group read that last parked, answered again without the walk until something
 	/// it parked on fires, once it first parks.
 	pub(super) idle: Option<Box<idle::Idle<idle::Walk>>>,
+	/// The box the next group found goes in, empty since the last was taken; see [`Reservation`].
+	pub(super) spare: Option<Box<Option<Peeked>>>,
 	/// Cache count when the ordered scan began, for an outer front's backfill check.
 	pub(super) ordered_seen: Option<u64>,
 	/// [`Self::state`] for [`Self::poll_finished`], which a publisher re-polls on every
@@ -914,6 +916,19 @@ pub(in super::super) struct Peeked {
 	pub(super) owed: Vec<(ops::Range<u64>, Duration)>,
 }
 
+/// A [`Peeked`] in the box its cursor lends: a read passes it up through every layer, so it
+/// moves as a pointer, and [`Cursor::take`] keeps the box for the next read, so reading a group
+/// allocates none.
+pub(in super::super) struct Reservation(Box<Option<Peeked>>);
+
+impl ops::Deref for Reservation {
+	type Target = Peeked;
+
+	fn deref(&self) -> &Peeked {
+		self.0.as_ref().as_ref().expect("filled until taken")
+	}
+}
+
 /// Where a group ranks among its subscription's: the priority of the policy it goes out at,
 /// then its place in that policy's order ([`crate::priority::in_group`]), greater first.
 pub(crate) type Rank = (i8, i64);
@@ -957,15 +972,8 @@ impl Scan {
 }
 
 /// What one walk of a cursor's read came to.
-#[cfg_attr(
-	not(target_arch = "wasm32"),
-	expect(
-		clippy::large_enum_variant,
-		reason = "returned once per walk and taken apart at once, so boxing would only allocate"
-	)
-)]
 pub(super) enum Walked {
-	Found(Peeked),
+	Found(Reservation),
 	/// The feed ended with nothing left to hand out.
 	Ended,
 	/// The feed ended as the window moved, which may reach what the walk passed or ask a lookup
@@ -975,7 +983,7 @@ pub(super) enum Walked {
 
 impl Walked {
 	/// What the read returns, or `None` to start it over.
-	pub(super) fn settled(self) -> Option<Option<Peeked>> {
+	pub(super) fn settled(self) -> Option<Option<Reservation>> {
 		match self {
 			Self::Found(peeked) => Some(Some(peeked)),
 			Self::Ended => Some(None),
@@ -1427,6 +1435,7 @@ impl Cursor {
 			fresh_order: false,
 			heads: None,
 			idle: None,
+			spare: None,
 			ordered_seen: None,
 			finished: None,
 			asked: Asked::default(),
@@ -1440,6 +1449,12 @@ impl Cursor {
 		// What the group read walks, which this poll may move outside that read.
 		let walks = (self.filter.revision, self.fill_view());
 		self.sync();
+		// The drop scan below parks on the track alone, which a join's answer leaves unwritten.
+		// Registered before syncing again, so an answer landing meanwhile is not missed.
+		if self.filter.window.is_reaching() {
+			self.state.read().watch_join(waiter);
+			self.sync();
+		}
 		if self.drops.is_none() {
 			self.drops = Some(Forwarding::default());
 			if let Some(misses) = &self.misses {
@@ -3129,7 +3144,7 @@ impl Cursor {
 								return Poll::Pending;
 							};
 							let start = slot.reached(key, time);
-							if !slot.filled && self.filter.window.found_live(time, start, &**state) {
+							if !slot.group.is_filled() && self.filter.window.found_live(time, start, &**state) {
 								Poll::Ready(())
 							} else {
 								Poll::Pending
@@ -3217,16 +3232,17 @@ impl Cursor {
 			&& self.misses.as_ref().is_none_or(|misses| misses.lowest().is_none());
 		// Building a layered budget can sort the subscriber's ranges.
 		let budget = self.filter.window.budget();
-		let (drift, state) = if shared {
-			let state = self.state.read();
-			(self.drift(&state, &self.servable, budget), Some(state))
+		let state = self.state.read();
+		let drift = self.drift(&state, &self.servable, budget);
+		let state = if shared {
+			Some(state)
 		} else {
-			let drift = self.drift(&self.state.read(), &self.servable, budget);
+			drop(state);
 			if reoffer {
 				self.reoffer(&drift.budget);
 			}
 			self.look_up(waiter);
-			(drift, None)
+			None
 		};
 		if let Some(drops) = &mut self.drops {
 			drops.drift = Some((drift.budget.clone(), drift.coverage.clone()));
@@ -3392,12 +3408,20 @@ impl Cursor {
 			|| self.heads.as_ref().is_some_and(|heads| !heads.fetching.is_empty())
 	}
 
+	/// Box what a read found, in the box the last [`Self::take`] gave back.
+	fn reserve(&mut self, peeked: Peeked) -> Reservation {
+		let mut spare = self.spare.take().unwrap_or_default();
+		*spare = Some(peeked);
+		Reservation(spare)
+	}
+
 	/// Move past the group `peeked` found and hand it out: the exact group, even if its
 	/// producer evicted it since, so eviction cannot advance the reader past a gap.
-	pub(super) fn take(&mut self, peeked: Peeked) -> group::Consumer {
+	pub(super) fn take(&mut self, mut peeked: Reservation) -> group::Consumer {
 		let Peeked {
 			group, arrival, owed, ..
-		} = peeked;
+		} = peeked.0.take().expect("filled until taken");
+		self.spare = Some(peeked.0);
 		let Some(taken) = arrival else {
 			return self.advance_key(group, owed);
 		};
@@ -3408,7 +3432,7 @@ impl Cursor {
 		self.deliver(group)
 	}
 
-	pub(super) fn poll_peek_recv(&mut self, pick: Pick, waiter: &kio::Waiter) -> Poll<Result<Option<Peeked>>> {
+	pub(super) fn poll_peek_recv(&mut self, pick: Pick, waiter: &kio::Waiter) -> Poll<Result<Option<Reservation>>> {
 		loop {
 			self.sync();
 			if let Some(err) = &self.filter.refused {
@@ -3437,7 +3461,7 @@ impl Cursor {
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();
 			}
-			if let Some(peeked) = ready!(self.poll_recv_with(drift, pick, waiter))?.settled() {
+			if let Some(peeked) = ready!(self.poll_recv_with(&mut drift, pick, waiter))?.settled() {
 				return Poll::Ready(Ok(peeked));
 			}
 		}
@@ -3446,12 +3470,12 @@ impl Cursor {
 	/// [`Self::poll_peek_recv`] once synced, judging against `drift`.
 	pub(super) fn poll_recv_with(
 		&mut self,
-		mut drift: Drift,
+		drift: &mut Drift,
 		pick: Pick,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Walked>> {
 		self.poll_heads(waiter);
-		self.expire_heads(&drift, waiter);
+		self.expire_heads(drift, waiter);
 		// When nothing is waiting, the empty pick drains and parks in one poll.
 		// A backlog needs every arrival before picking, including after skipping a key.
 		let mut drain = true;
@@ -3460,23 +3484,23 @@ impl Cursor {
 				|| self.misses.as_ref().is_some_and(|misses| misses.has_filled())
 				|| self.heads.as_ref().is_some_and(|heads| !heads.filled.is_empty());
 			if held && drain && self.take_arrivals() {
-				drift = ready!(self.poll_drift(&self.servable, waiter))?;
+				*drift = ready!(self.poll_drift(&self.servable, waiter))?;
 			}
 			drain = true;
 			// Read once, so an update landing mid-pick applies to the next pick whole.
 			let order = self.subscription.read().policy().order;
 			// A newest-first read settles stale gaps before handing out anything newer.
 			if held && order == Order::Descending {
-				while let Some((group, taken, Some(stale))) = self.pick_arrival(Order::Ascending, &drift, true) {
+				while let Some((group, taken, Some(stale))) = self.pick_arrival(Order::Ascending, drift, true) {
 					self.advance_arrival(&group, taken);
-					self.write_off_stale(group.start, group.content(), &drift, stale);
+					self.write_off_stale(group.start, group.content(), drift, stale);
 				}
 			}
 			// A ranked read falls back to the subscription's order only for what no range ranks,
 			// which the drift budget gives up below.
 			let ranked = match pick {
 				#[cfg(feature = "async")]
-				Pick::Ranked if held => self.best_unread(&drift),
+				Pick::Ranked if held => self.best_unread(drift),
 				_ => None,
 			};
 			if let Some((consumer, taken, rank)) = ranked {
@@ -3485,14 +3509,14 @@ impl Cursor {
 					self.ask_head(consumer.start, waiter);
 					continue;
 				}
-				return Poll::Ready(Ok(Walked::Found(Peeked {
+				return Poll::Ready(Ok(Walked::Found(self.reserve(Peeked {
 					group: consumer,
 					arrival: Some(taken),
 					rank: Some(rank),
 					owed: Vec::new(),
-				})));
+				}))));
 			}
-			let (consumer, taken, stale) = match self.pick_arrival(order, &drift, false) {
+			let (consumer, taken, stale) = match self.pick_arrival(order, drift, false) {
 				Some(first) => first,
 				None => {
 					let index = Cell::new(self.index);
@@ -3530,8 +3554,8 @@ impl Cursor {
 							return Poll::Ready(Ok(Walked::Again));
 						}
 						self.admit();
-						drift = ready!(self.poll_drift(&self.servable, waiter))?;
-						self.expire_heads(&drift, waiter);
+						*drift = ready!(self.poll_drift(&self.servable, waiter))?;
+						self.expire_heads(drift, waiter);
 						continue;
 					}
 					if !ready!(polled)? {
@@ -3544,7 +3568,7 @@ impl Cursor {
 						return Poll::Ready(self.end_read());
 					}
 					if self.owe_arrivals() {
-						drift = ready!(self.poll_drift(&self.servable, waiter))?;
+						*drift = ready!(self.poll_drift(&self.servable, waiter))?;
 					}
 					drain = false;
 					continue;
@@ -3552,7 +3576,7 @@ impl Cursor {
 			};
 
 			// An unanswered fill or a stalled header cannot outlive the wall budget.
-			let stale = if stale.is_none() && self.recovery_unaccounted(consumer.start, &drift, waiter) {
+			let stale = if stale.is_none() && self.recovery_unaccounted(consumer.start, drift, waiter) {
 				let state = self.state.read();
 				let budget = drift.budget.at(consumer.start);
 				let Some(reason) = state.poll_stale(consumer.start, &drift.edge.servable, budget, None, waiter) else {
@@ -3566,7 +3590,7 @@ impl Cursor {
 			// poll walks a whole backlog off rather than handing it out group by group.
 			if let Some(stale) = stale {
 				self.advance_arrival(&consumer, taken);
-				self.write_off_stale(consumer.start, consumer.content(), &drift, stale);
+				self.write_off_stale(consumer.start, consumer.content(), drift, stale);
 				continue;
 			}
 			if self.lacks_head(&consumer) {
@@ -3574,12 +3598,12 @@ impl Cursor {
 				self.ask_head(consumer.start, waiter);
 				continue;
 			}
-			return Poll::Ready(Ok(Walked::Found(Peeked {
+			return Poll::Ready(Ok(Walked::Found(self.reserve(Peeked {
 				group: consumer,
 				arrival: Some(taken),
 				rank: None,
 				owed: Vec::new(),
-			})));
+			}))));
 		}
 	}
 
@@ -3955,7 +3979,11 @@ impl Cursor {
 
 	/// The lowest servable group past the last one returned, walking off everything the
 	/// drift budget has convicted on the way.
-	pub(super) fn poll_peek_next(&mut self, scan: &mut Scan, waiter: &kio::Waiter) -> Poll<Result<Option<Peeked>>> {
+	pub(super) fn poll_peek_next(
+		&mut self,
+		scan: &mut Scan,
+		waiter: &kio::Waiter,
+	) -> Poll<Result<Option<Reservation>>> {
 		loop {
 			let next = self.next_key;
 			self.sync();
@@ -3981,7 +4009,7 @@ impl Cursor {
 			if let Some(misses) = &mut self.misses {
 				misses.pick_up();
 			}
-			if let Some(peeked) = ready!(self.poll_next_with(floor, drift, scan, waiter))?.settled() {
+			if let Some(peeked) = ready!(self.poll_next_with(floor, &mut drift, scan, waiter))?.settled() {
 				return Poll::Ready(Ok(peeked));
 			}
 		}
@@ -3991,7 +4019,7 @@ impl Cursor {
 	pub(super) fn poll_next_with(
 		&mut self,
 		mut floor: u64,
-		mut drift: Drift,
+		drift: &mut Drift,
 		scan: &mut Scan,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Walked>> {
@@ -4056,13 +4084,13 @@ impl Cursor {
 				if ended {
 					return Poll::Ready(Ok(Walked::Again));
 				}
-				drift = ready!(self.poll_drift(&self.servable, waiter))?;
+				*drift = ready!(self.poll_drift(&self.servable, waiter))?;
 				continue;
 			}
 			// A head the walk passed as stale is owed no more, so its fill holds nothing: with no
 			// later group to hand out, open feed or ended, it would hold a bounded read's end.
 			if !matches!(polled, Poll::Ready(Ok((Some(_), _)))) {
-				self.expire_heads(&drift, waiter);
+				self.expire_heads(drift, waiter);
 			}
 			let (producer, cached) = ready!(polled)?;
 			let (began, newest, fetched, live_floor) = *seen.get_or_insert(cached);
@@ -4098,7 +4126,7 @@ impl Cursor {
 				self.sync();
 				// The snapshot saw the pending window, which serves everything.
 				if !self.filter.window.is_pending() {
-					drift = ready!(self.poll_drift(&self.servable, waiter))?;
+					*drift = ready!(self.poll_drift(&self.servable, waiter))?;
 				}
 				from = from.max(self.floor());
 				if group.start < self.floor() || !self.filter.window.contains(group.start) {
@@ -4109,7 +4137,7 @@ impl Cursor {
 
 			// Skip stale groups in batches. Only handing out a group or passing the end
 			// commits the skip, so the gap still starts at `from` after a yield.
-			if let Some(stale) = ready!(self.poll_stale(group.start, &drift, waiter))? {
+			if let Some(stale) = ready!(self.poll_stale(group.start, drift, waiter))? {
 				// Not counted yet: a conviction is not permanent (the budget can widen,
 				// the edge can be evicted), so the group may still be delivered.
 				// Re-snapshot on every re-examination so the eventual count reflects the
@@ -4155,7 +4183,7 @@ impl Cursor {
 
 			// In order means the group a waiting time start resolves to comes first, until the
 			// budget gives up on it.
-			if ready!(self.poll_time_start(from..group.start, &drift, waiter)) {
+			if ready!(self.poll_time_start(from..group.start, drift, waiter)) {
 				continue;
 			}
 
@@ -4163,7 +4191,7 @@ impl Cursor {
 			// until the budget gives up on it. Its landing, its drop, or that verdict wakes us.
 			// One that landed since the walk passed its key goes first: walk again from the
 			// gap's start, since it may sit below a group stepped over as stale.
-			if ready!(self.poll_owed(from..group.start, began, &drift, waiter, &mut owed))? {
+			if ready!(self.poll_owed(from..group.start, began, drift, waiter, &mut owed))? {
 				floor = from;
 				self.filter.seek = None;
 				seen = None;
@@ -4193,7 +4221,7 @@ impl Cursor {
 						}
 						None => {
 							// The budget gives it up while the fill is out, as [`Self::poll_stale`] would.
-							let Some(stale) = self.poll_head_stale(key, &drift, waiter) else {
+							let Some(stale) = self.poll_head_stale(key, drift, waiter) else {
 								return Poll::Pending;
 							};
 							self.seek_pending
@@ -4211,12 +4239,12 @@ impl Cursor {
 			break group;
 		};
 
-		Poll::Ready(Ok(Walked::Found(Peeked {
+		Poll::Ready(Ok(Walked::Found(self.reserve(Peeked {
 			group,
 			arrival: None,
 			rank: None,
 			owed,
-		})))
+		}))))
 	}
 
 	pub(super) fn advance_key(

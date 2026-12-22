@@ -53,10 +53,11 @@ describe("nightly.yml and suites.toml", () => {
 		}
 	});
 
-	test("each cron is the six-hour batch or the weekly tier", () => {
+	test("one run a day, and Sunday's is the weekly tier", () => {
 		const [batch, weekly, ...rest] = nightly.on.schedule.map(({ cron }: { cron: string }) => cron);
 		expect(rest).toEqual([]);
-		expect(batch).toBe("17 1,7,13,19 * * *");
+		expect(batch).toBe("17 7 * * 1-6");
+		expect(weekly).toBe("17 7 * * 0");
 		const step = nightly.jobs.batch.steps.find(({ id }: { id?: string }) => id === "select");
 		expect(step.env.WEEKLY).toBe(`\${{ github.event.schedule == '${weekly}' }}`);
 		expect(nightly["run-name"]).toBe(`Nightly\${{ github.event.schedule == '${weekly}' && ' (weekly)' || '' }}`);
@@ -218,6 +219,14 @@ describe("selection", () => {
 		expect(await main.run()).toMatchObject({ suites: ["runner-vm"], ranges: { "runner-vm": { base } } });
 	});
 
+	test("the weekly run also tests what landed, so that day needs no other", async () => {
+		const main = started();
+		await main.run();
+		main.land("nix/runner/image.nix");
+		expect((await main.run({}, true)).suites.sort()).toEqual([...weekly, "gate", "runner-vm"].sort());
+		expect((await main.run()).suites).toEqual([]);
+	});
+
 	test("the weekly tier runs whether or not main moved, twice at one commit too", async () => {
 		const main = started();
 		await main.run();
@@ -321,12 +330,27 @@ describe("history", () => {
 		expect(paths).toHaveLength(1);
 	});
 
-	test("reading stops once every suite has a record", async () => {
-		const runs = Array.from({ length: 100 }, (_, index) => ({
-			id: 100 - index,
-			jobs: index === 12 ? [mark("gate")] : [],
+	test("reading stops once every suite has a record, a week of runs at a time", async () => {
+		const runs = Array.from({ length: 28 }, (_, index) => ({
+			id: 28 - index,
+			jobs: index === 6 ? [mark("gate"), mark("tla")] : index === 7 ? [mark("c")] : [],
 		}));
-		expect((await read(runs)).paths).toHaveLength(20);
-		expect((await read(runs, ["c"])).paths).toHaveLength(100);
+		// The last weekly run is the seventh back, so the first read reaches it.
+		expect((await read(runs, ["gate", "tla"])).paths).toHaveLength(7);
+		expect((await read(runs, ["c"])).paths).toHaveLength(14);
+		expect((await read(runs, ["mesh"])).paths).toHaveLength(28);
+	});
+
+	test("only the newest four weeks of runs are listed", async () => {
+		const listed: string[] = [];
+		await history(
+			async (path) => {
+				listed.push(path);
+				return { workflow_runs: [] };
+			},
+			["gate"],
+			{ run: 1, head },
+		);
+		expect(listed).toEqual(["actions/workflows/nightly.yml/runs?event=schedule&branch=main&per_page=28"]);
 	});
 });

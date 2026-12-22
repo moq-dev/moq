@@ -43,10 +43,10 @@ pub enum Backend {
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 and libvpx, when their features are enabled).
+	/// Software only (kodecs-h264, plus OpenH264 and libvpx when their features are enabled).
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
-	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, or `"vpx"`.
+	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, `"openh264"`, `"kodecs-h264"`, or `"vpx"`.
 	Named(String),
 }
 
@@ -99,6 +99,10 @@ pub struct Config {
 	/// which a driver whose format enumeration is wrong can defeat. Name the
 	/// encoder's device so a frame passes to it without a copy.
 	pub device: crate::Device,
+	/// Idle hardware decoders to reuse instead of creating one, and to keep this decoder
+	/// for once it closes. `None` (the default) creates and destroys a decoder per stream.
+	/// Only NVDEC pools; other backends ignore it.
+	pub pool: Option<super::Pool>,
 }
 
 impl Config {
@@ -279,7 +283,7 @@ impl Decoder {
 			output: config.output,
 			got_keyframe: false,
 			sequence: Sequence {
-				color: declared(catalog),
+				color: Color::from_catalog(catalog),
 				interlaced: false,
 			},
 			deinterlace: config.deinterlace.for_stream(stream.interlaced),
@@ -458,51 +462,6 @@ impl Decoder {
 		}
 		Ok(frames)
 	}
-}
-
-/// The space the catalog declares for the stream, until a keyframe says.
-///
-/// H.264 and H.265 signal theirs in every keyframe, so this only lasts for
-/// AV1 and VP9 on a backend that reports none. Their codec strings default an
-/// omitted colour to BT.709 limited, so that pairing says nothing and the
-/// coded size's guess stands in; any other was written on purpose.
-fn declared(catalog: &VideoConfig) -> Option<Color> {
-	use crate::color::{CodePoints, Range};
-
-	let coded = catalog
-		.coded_width
-		.zip(catalog.coded_height)
-		.map(|(width, height)| Size::new(width, height));
-	let (primaries, transfer, matrix, full_range) = match &catalog.codec {
-		VideoCodec::VP9(vp9) => (
-			vp9.color_primaries,
-			vp9.transfer_characteristics,
-			vp9.matrix_coefficients,
-			vp9.full_range,
-		),
-		VideoCodec::AV1(av1) => (
-			av1.color_primaries,
-			av1.transfer_characteristics,
-			av1.matrix_coefficients,
-			av1.full_range,
-		),
-		_ => return coded.map(Color::infer),
-	};
-	if (primaries, transfer, matrix, full_range) == (1, 1, 1, false) {
-		return coded.map(Color::infer);
-	}
-	let codes = CodePoints {
-		primaries,
-		transfer,
-		matrix,
-	};
-	let range = match full_range {
-		true => Range::Full,
-		false => Range::Limited,
-	};
-	// An unspecified field among declared ones takes the guess for the coded
-	// size, or for SD when the catalog has none.
-	Color::from_code_points(Some(codes), range, coded.unwrap_or_default())
 }
 
 /// The conversion for an H.264 / H.265 track with no configuration record:

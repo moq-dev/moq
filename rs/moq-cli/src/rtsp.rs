@@ -87,8 +87,10 @@ impl std::fmt::Display for Failure {
 /// `published` then.
 async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut bool) -> Result<moq_rtsp::End, Failure> {
 	// Each run is a new route under a fresh identity, so a redial replaces the last run.
-	let route = target
-		.origin
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (target.ingest.live_edges).map(|limit| target.origin.clone().with_live_edges(Some(limit)));
+	let origin = limited.as_ref().unwrap_or(&target.origin);
+	let route = origin
 		.route(&target.name, moq_net::origin::RouteOptions::hidden())
 		.context("failed to create broadcast")
 		.map_err(Failure::Local)?;
@@ -129,3 +131,6 @@ async fn run(target: &ImportTarget, client: &moq_rtsp::Client, published: &mut b
 	finished.map_err(|err| Failure::Local(err.into()))?;
 	end
 }
+
+#[cfg(test)]
+mod test;

@@ -1,5 +1,10 @@
+#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
+#[path = "origin/limited.rs"]
+mod limited;
 #[path = "origin/resolver.rs"]
 mod resolver;
+#[cfg(feature = "async")]
+pub(crate) use limited::{Affected, Hold, Limited};
 use resolver::{Answer, Fallback};
 pub use resolver::{Missing, Resolver};
 
@@ -751,10 +756,10 @@ impl RouteInfo {
 
 	/// Whether the route ranks below every other available one, whatever its priority or
 	/// cost, yet above one held unavailable, and still serves when nothing else does: the
-	/// session it arrived on is going away (the peer sent a GOAWAY), or went unheard for twice
-	/// its PING interval (its transport reports it stale), or a lite-07 path to its origin
+	/// session it arrived on is going away (the peer sent a GOAWAY), or its transport
+	/// reports the peer stale, or a lite-07 path to its origin
 	/// crosses such a session.
-	/// A stale session's routes stop draining once it is heard again.
+	/// A stale session's routes stop draining once the peer is live again.
 	///
 	/// A ranking state, never a saturated metric: a relay advertises a draining route at its
 	/// real cost, and only lite-07 carries the flag on the wire.
@@ -2038,9 +2043,14 @@ impl RouteEntry {
 }
 
 // Published names are literal coordinates. Navigation belongs to Relative,
-// resolved before publication, so a name remains stable when carried by a URL.
+// resolved before publication, so a name remains stable when carried by a URL. A control
+// character would let a name forge lines in logs and listings. Decoding still accepts both,
+// so a peer sending one loses that broadcast and not its session.
 fn publish_path(path: &Path) -> Result<(), Error> {
 	nameable(path)?;
+	if path.as_str().chars().any(char::is_control) {
+		return Err(Error::Path(path::Error::ControlChar));
+	}
 	if path.parts().any(|segment| matches!(segment, "." | "..")) {
 		return Err(Error::Path(path::Error::Navigation));
 	}
@@ -3282,11 +3292,20 @@ impl Producer {
 		(producer, driver)
 	}
 
-	/// Give this handle budgets of its own, so what one session allocates up front never
-	/// crowds out another's, and its tracks' live edges and floors hold at most `live_edges`
-	/// bytes.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn with_own_budgets(mut self, live_edges: Option<u64>) -> Self {
+	/// Bound what the newest groups of every track published through this handle, and any handle
+	/// derived from it, hold in all, as `session::Limits::live_edges` bounds a session's. `None`
+	/// leaves them unbounded.
+	///
+	/// The cache never evicts a live track's newest group, so give each untrusted in-process
+	/// publisher (such as a gateway's client) a handle of its own from this. Past the limit the
+	/// publisher sheds its own cached frames in the order a session does, keeping the frame being
+	/// written and never touching another handle's; it can keep publishing. A frame still
+	/// streaming in when its group is shed loses that group, whose writer then fails.
+	///
+	/// Each call starts a fresh budget, replacing any this handle had, and also gives the handle
+	/// its own allowance for allocating frames in flight up front. A broadcast keeps the budget of
+	/// the handle its route was opened on. A session sets its own budget on the handle it is given.
+	pub fn with_live_edges(mut self, live_edges: Option<u64>) -> Self {
 		self.frames = Default::default();
 		self.edges = super::cache::Edges::new(live_edges);
 		self
@@ -3473,19 +3492,19 @@ impl Producer {
 	/// (after [`scope_exact`](Self::scope_exact)), or beneath a [`mount`](Self::mount),
 	/// [`Error::BoundsExceeded`] if the full rooted path exceeds
 	/// [`Path::MAX_PARTS`] or [`Path::MAX_BYTES`], [`path::Error::Wildcard`] if it holds a `*`,
-	/// [`path::Error::Navigation`] for a literal `.` or `..`, or [`Error::Closed`] once the origin's
-	/// [`Driver`] has been dropped.
+	/// [`path::Error::Navigation`] for a literal `.` or `..`, [`path::Error::ControlChar`] for a
+	/// control character, or [`Error::Closed`] once the origin's [`Driver`] has been dropped.
 	pub fn route(&self, path: impl TryInto<Path, Error: Into<Error>>, options: RouteOptions) -> Result<Route, Error> {
 		let full = self.root.join(&path::convert(path)?)?;
 		self.exact(full, options, None)
 	}
 
-	/// Whether this handle could publish a route at the absolute `full` prefix: its
-	/// scope overlaps the subtree (as a forwarded claim is admitted, a covering prefix
+	/// Whether this handle could publish a route at the absolute `full` prefix: the name
+	/// is one a broadcast may have, its scope overlaps the subtree (as a forwarded claim is admitted, a covering prefix
 	/// serving the permitted descendants), and no mount or excluded subtree covers it.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn publishable(&self, full: &Path) -> bool {
-		self.scope.allowed.overlaps(full.as_str()) && self.scope.publishes(full)
+		publish_path(full).is_ok() && self.scope.allowed.overlaps(full.as_str()) && self.scope.publishes(full)
 	}
 
 	/// An exact route at the absolute `full` path, answering `request` on its first
@@ -5716,7 +5735,7 @@ impl Watching {
 	) -> super::standby::Standby {
 		let meta = track::Key {
 			name: name.name.clone(),
-			meta: true,
+			meta: Some(crate::meta::Format::Times),
 		};
 		// No source yet: the standby reports only quiet, once its patience runs out with the
 		// route still unanswered.
@@ -6192,7 +6211,7 @@ impl Judge<'_> {
 					let watch = rival.watches.entry(probe.id).or_insert_with(|| {
 						let meta = track::Key {
 							name: Arc::clone(name),
-							meta: true,
+							meta: Some(crate::meta::Format::Times),
 						};
 						super::rival::Watch::new(
 							source_track(source, &meta).map_err(broadcast::Unserved::error),
@@ -7032,7 +7051,7 @@ impl FrontServe {
 	/// track is never a probe, and its payload track stays one.
 	fn retire_probe(&self, name: &track::Key) {
 		if let Some(judging) = &self.judging
-			&& !name.meta
+			&& name.meta.is_none()
 		{
 			judging.remove(&name.name);
 		}
@@ -7305,7 +7324,7 @@ impl FrontServe {
 				// and a metadata track never has a standby.
 				let widest = match (&io.watch, &self.judging) {
 					(None, None) => None,
-					(None, Some(_)) if name.meta => None,
+					(None, Some(_)) if name.meta.is_some() => None,
 					_ => io.weak.poll_budget(waiter),
 				};
 				let copy = io.copy.as_ref().map(|(_, copy, _)| copy);
@@ -7337,7 +7356,7 @@ impl FrontServe {
 				// its own patience moves it on: the sweep the judge asked of it.
 				if io.sweep.sync()
 					&& let Some(widest) = widest
-					&& !name.meta
+					&& name.meta.is_none()
 				{
 					let owes = standby.as_ref().is_some_and(|(_, standby)| standby.owes());
 					let watching = standby.as_ref().map(|(watched, _)| *watched);
@@ -7364,7 +7383,7 @@ impl FrontServe {
 				}
 				// After the standby, as it stands once it read its reports.
 				if let Some(judging) = &self.judging
-					&& !name.meta
+					&& name.meta.is_none()
 				{
 					let probe = widest.map(|_| {
 						let owes = (io.watch.as_ref())
@@ -8182,6 +8201,11 @@ struct RouteTable {
 	/// back past a live identity a cursor cannot see to one it can, so every cursor beneath
 	/// ranks again, even one that cannot see the route that changed.
 	reconciled: bool,
+	/// How many routes it holds.
+	len: usize,
+	/// What changed among the routes of identities limited to exact paths, for the sessions
+	/// judging their claims ([`Consumer::serves`]).
+	limited: limited::Changes,
 }
 
 /// An identity proven silent at a path while another, proven live there, advanced; see
@@ -9791,6 +9815,13 @@ impl RouteTable {
 				entry.specificity(),
 			)
 		});
+		self.len += 1;
+		if !entry.exact.is_whole() {
+			self.limited.add(&entry.identity);
+		}
+		if entry.live() {
+			self.limited.record(&entry.identity, &entry.prefix, self.len);
+		}
 		let mut roots = Vec::new();
 		let entries = (self.root.reach(entry.prefix.parts(), Below::NONE)).collect_roots(&mut roots);
 		if !roots.is_empty() {
@@ -9855,7 +9886,40 @@ impl RouteTable {
 		Some(result)
 	}
 
+	/// [`Self::edit_ranked`], recording what moves what an identity limited to exact paths serves:
+	/// the route going live or not, taking another identity, or an Above that starts or stops
+	/// limiting it to its own path.
 	fn edit_entry<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
+		if self.limited.is_empty() {
+			return self.edit_ranked(prefix, id, f);
+		}
+		let judged = |table: &Self| {
+			let entry = table.entry(prefix, id)?;
+			let limited = !entry.exact.is_whole();
+			Some((
+				entry.identity.clone(),
+				limited,
+				entry.live().then(|| entry.serves_only_its_prefix()),
+			))
+		};
+		let before = judged(self)?;
+		let result = self.edit_ranked(prefix, id, f)?;
+		let after = judged(self)?;
+		if before != after {
+			// Recorded while still counted, so the identity's last limited route is too.
+			self.limited.record(&before.0, prefix, self.len);
+			if before.1 && before.0 != after.0 {
+				self.limited.remove(&before.0);
+				self.limited.add(&after.0);
+			}
+			if before.0 != after.0 {
+				self.limited.record(&after.0, prefix, self.len);
+			}
+		}
+		Some(result)
+	}
+
+	fn edit_ranked<R>(&mut self, prefix: &Path, id: u64, f: impl FnOnce(&mut RouteEntry) -> R) -> Option<R> {
 		let mut roots = Vec::new();
 		let entries = self.node_mut(prefix)?.collect_roots(&mut roots);
 		if roots.is_empty() {
@@ -9901,6 +9965,13 @@ impl RouteTable {
 			self.refill(drained);
 		}
 		if let Some(entry) = &entry {
+			self.len -= 1;
+			if entry.live() {
+				self.limited.record(&entry.identity, &entry.prefix, self.len);
+			}
+			if !entry.exact.is_whole() {
+				self.limited.remove(&entry.identity);
+			}
 			self.undemote(&entry.prefix, &entry.identity);
 		}
 		entry
@@ -11930,18 +12001,19 @@ impl Consumer {
 	/// shows: only one through a handle limited to exact paths
 	/// ([`Producer::scope_exact`]) may serve none, such as a filing that serves only its own path,
 	/// shown beneath it. Read `through` a mount, `path` is where the origin holds it, judged as the
-	/// listing through that mount judges it. A claim the origin no longer holds there is not
-	/// judged here.
+	/// listing through that mount judges it. `None` when the origin holds no route of it there, as
+	/// before a claim told reaches the origin or once it left. [`Self::limited`] tells when the
+	/// answer may change.
 	///
 	/// Reads only that identity's routes at each node covering `path`, however many others share
 	/// them.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
-	pub(crate) fn serves(&self, path: &Path, identity: &Identity, through: Option<&Mounted>) -> bool {
+	pub(crate) fn serves(&self, path: &Path, identity: &Identity, through: Option<&Mounted>) -> Option<bool> {
 		let mounted;
 		let (allowed, exact, holes) = match through {
 			Some(mount) => {
 				let Some(Through { allowed, holes, exact }) = self.scope.through(&mount.mount) else {
-					return false;
+					return Some(false);
 				};
 				mounted = (allowed, exact);
 				(&mounted.0, &mounted.1, holes)
@@ -11960,11 +12032,29 @@ impl Consumer {
 				continue;
 			}
 			if serves_from(entry, path, allowed, exact, &holes) {
-				return true;
+				return Some(true);
 			}
 			held = true;
 		}
-		!held
+		held.then_some(false)
+	}
+
+	/// Whether the origin still holds the claim of `identity` made `above` segments above `path`,
+	/// where the origin holds it, wherever it is filed: not once its publisher ended it, which the
+	/// route node tells only later.
+	#[cfg(feature = "async")]
+	pub(crate) fn holds(&self, path: &Path, identity: &Identity, above: u64) -> bool {
+		let depth = path.parts().count() as u64;
+		let state = self.shared.lock();
+		(state.routes.nodes(path).flat_map(|entries| entries.of(identity)))
+			.any(|entry| entry.live() && entry.specificity() as u64 + above == depth)
+	}
+
+	/// The changes from here on to what [`Self::serves`] answers: each moves only claims of its
+	/// identity at or beneath its prefix.
+	#[cfg(feature = "async")]
+	pub(crate) fn limited(&self) -> Limited {
+		self.shared.lock().routes.limited.subscribe()
 	}
 
 	/// Where `path`, relative to this handle's root, lies on the origin: past its mount,
@@ -12081,7 +12171,7 @@ impl Consumer {
 	/// A clone of this consumer with its stats context cleared, so an internal
 	/// lookup stream (e.g. [`Self::routes`]) doesn't drive the egress
 	/// announce guards; the caller re-attributes the result itself.
-	fn untagged(&self) -> Self {
+	pub(crate) fn untagged(&self) -> Self {
 		Self {
 			stats: stats::Session::default(),
 			..self.clone()
@@ -12515,6 +12605,11 @@ impl Consumer {
 			Ok(named) => named,
 			Err(err) => return kio::Pending::new(Lookup::failed(err.into())),
 		};
+		// Nothing can be published under such a name, so a request for one never reaches a claim,
+		// whose handler could only fail to answer it.
+		if publish_path(&named).is_err() {
+			return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable)));
+		}
 		let scope = self.stats.egress(&named);
 		// The resolved handle is named by what *this* cursor asked for, not by the absolute
 		// path: a rooted cursor cannot name anything above its own root, so that is what a

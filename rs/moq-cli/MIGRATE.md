@@ -2,6 +2,13 @@
 
 How to update your invocation and config for each breaking change, newest first.
 
+## 0.22.7 -> 0.22.8
+
+### Default builds fall back to software H.264 ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
+`capture`, `transcode`, and `play` now fall back to the pure-Rust `kodecs-h264` when no hardware codec opens, instead of failing.
+Its software encoder can run slower than real time at higher resolutions: add the `openh264` feature, such as `cargo install moq-cli --features transcode,openh264`, to keep the previous software-encode speed.
+
 ## 0.14 -> 0.22
 
 ### Renamed subcommands ([#9129](https://github.com/moq-dev/moq/pull/9129), [#8122](https://github.com/moq-dev/moq/pull/8122), [#8949](https://github.com/moq-dev/moq/pull/8949))

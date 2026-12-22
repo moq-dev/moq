@@ -149,11 +149,11 @@ RUST_TEST_GROUPS = ("rust-test", "rust-test-apps")
 
 
 class NightlyTest(unittest.TestCase):
-    def run_group(self, group, fail="", cwd=ROOT, **environment):
+    def run_group(self, group, fail="", cwd=ROOT, real_cargo=False, **environment):
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             calls = scratch / "calls"
-            for command in ("just", "cargo", "nix"):
+            for command in ("just", "nix") if real_cargo else ("just", "cargo", "nix"):
                 stub = scratch / command
                 stub.write_text(
                     "#!/usr/bin/env bash\n"
@@ -393,7 +393,7 @@ class NightlyTest(unittest.TestCase):
                     NIGHTLY_FAIL_LIKE=f"* bench {parent} *udp_uring",
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual((Path(results) / "unpaired").read_text(), f"{parent} uring-udp_uring\n")
+                self.assertEqual((Path(results) / "unpaired").read_text(), f"{parent} uring-udp_uring failed\n")
             udp = [(base, path) for base, path in self.swole if path.endswith("/uring-udp_uring.json")]
             self.assertEqual([base for base, _ in udp], [parent, ""])
             self.assertEqual(udp[0][1], udp[1][1])
@@ -409,8 +409,107 @@ class NightlyTest(unittest.TestCase):
         # The flake's runner drives the benchmarks the Cargo-locked harness builds.
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         library = {package["source"].rsplit("#", 1)[1] for package in lock["package"] if package["name"] == "swole"}
-        runner = json.loads((ROOT / "flake.lock").read_text())["nodes"]["swole"]["locked"]["rev"]
+        nodes = json.loads((ROOT / "flake.lock").read_text())["nodes"]
+        runner = nodes[nodes["root"]["inputs"]["swole"]]["locked"]["rev"]
         self.assertEqual(library, {runner})
+
+    def pair_across_bump(
+        self, new_harness, base_bench="swole::run()", head_bench="swole::run()", fails=False, table=False
+    ):
+        """Pair a base with a head whose swole moved from a `run` harness to `new_harness`, with real Cargo.
+
+        With `table`, both pin swole as a table, which the base's can't be replaced in.
+        Returns the base, the commit swole was given, and what nightly.sh recorded for the report.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+
+            def git(repo, *args):
+                identity = ["-c", "user.name=n", "-c", "user.email=n@example.com", "-c", "commit.gpgsign=false"]
+                return subprocess.run(
+                    ["git", "-C", repo, *identity, *args], capture_output=True, text=True, check=True
+                ).stdout.strip()
+
+            def commit(repo, files):
+                for path, text in files.items():
+                    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / path).write_text(text)
+                git(repo, "add", "-A")
+                git(repo, "commit", "-q", "-m", "commit")
+                return git(repo, "rev-parse", "HEAD")
+
+            harness, repo, results = (Path(directory, name) for name in ("swole", "repo", "results"))
+            revisions = []
+            for path in (harness, repo):
+                path.mkdir()
+                git(path, "init", "-q")
+            manifest = '[package]\nname = "swole"\nversion = "0.1.0"\nedition = "2021"\n'
+            for source in ("pub fn run() {}\n", new_harness):
+                revisions.append(commit(harness, {"Cargo.toml": manifest, "src/lib.rs": source}))
+            commits = []
+            for revision, bench in zip(revisions, (base_bench, head_bench)):
+                pin = f'git = "file://{harness}"{{}}rev = "{revision}"'
+                if table:
+                    dependency = f"[workspace.dependencies.swole]\n{pin.format(chr(10))}\n"
+                else:
+                    dependency = f"[workspace.dependencies]\nswole = {{ {pin.format(', ')} }}\n"
+                files = {
+                    "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["rs/*"]\n\n' + dependency,
+                    "rs/moq-net/Cargo.toml": '[package]\nname = "moq-net"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                    "[features]\n_fuzz = []\n\n[dev-dependencies]\nswole.workspace = true\n\n"
+                    '[[bench]]\nname = "session"\nharness = false\n',
+                    "rs/moq-net/src/lib.rs": "",
+                    "rs/moq-net/benches/session.rs": f"fn main() {{ {bench} }}\n",
+                }
+                for path, text in files.items():
+                    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / path).write_text(text)
+                subprocess.run(["cargo", "generate-lockfile"], cwd=repo, capture_output=True, check=True)
+                commits.append(commit(repo, {}))
+            base, _ = commits
+            result, _ = self.run_group(
+                "rust-session",
+                cwd=repo,
+                real_cargo=True,
+                BENCH_BASE=base,
+                BENCH_RESULTS=str(results),
+                # The pair names its commit first; the head alone starts with `--report`.
+                NIGHTLY_FAIL_LIKE="* bench [0-9a-f]*" if fails else "",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+            pair = self.swole[0][0]
+            if not table:
+                self.assertEqual(git(repo, "rev-parse", f"{pair}^"), base)
+                self.assertEqual(git(repo, "diff", "--name-only", base, pair).split(), ["Cargo.lock", "Cargo.toml"])
+                for path in ("Cargo.lock", "Cargo.toml"):
+                    self.assertEqual(git(repo, "show", f"{pair}:{path}"), git(repo, "show", f"HEAD:{path}"))
+            recorded = {
+                name: (results / name).read_text() for name in ("rebuilt", "unpaired") if (results / name).exists()
+            }
+            return base, pair, recorded
+
+    def test_a_base_with_another_swole_pairs_with_the_heads(self):
+        base, pair, recorded = self.pair_across_bump("pub fn run() {}\npub fn more() {}\n")
+        self.assertNotEqual(pair, base)
+        self.assertEqual([side for side, _ in self.swole], [pair])
+        self.assertEqual(recorded, {"rebuilt": f"{pair} {base}\n"})
+
+    def test_only_a_base_the_bump_breaks_is_a_swole_mismatch(self):
+        moved = "pub fn go() {}\n"
+        base, pair, recorded = self.pair_across_bump(moved, head_bench="swole::go()", fails=True)
+        self.assertEqual([side for side, _ in self.swole], [pair, ""])
+        self.assertEqual(recorded["unpaired"], f"{base} net-session swole\n")
+        # So is one that can't take the head's swole at all, which pairs with its own.
+        base, pair, recorded = self.pair_across_bump(moved, head_bench="swole::go()", fails=True, table=True)
+        self.assertEqual((pair, recorded), (base, {"unpaired": f"{base} net-session swole\n"}))
+        # A base that compiles with the head's swole failed for another reason, as a panic.
+        base, _, recorded = self.pair_across_bump("pub fn run() {}\npub fn more() {}\n", fails=True)
+        self.assertEqual(recorded["unpaired"], f"{base} net-session failed\n")
+        # So did one that never compiled, with its own swole either.
+        base, _, recorded = self.pair_across_bump(
+            moved, base_bench="swole::run(); gone()", head_bench="swole::go()", fails=True
+        )
+        self.assertEqual(recorded["unpaired"], f"{base} net-session failed\n")
 
     def test_only_a_pre_rename_base_takes_the_legacy_fuzz_feature(self):
         # Cargo rejects a feature its package lacks, and swole one neither side declares.
@@ -506,6 +605,8 @@ class NightlyTest(unittest.TestCase):
         for argument in ("http_idle", "worker_turns", "containers", "wire"):
             self.assertIn(argument, shared)
         self.assertIn("moq-stats/bench,kuic/_fuzz", shared)
+        _, calls = self.run_group("rust-extra")
+        self.assertIn("media_paths", self.swole_cargo(calls)[0])
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
         _, calls = self.run_group("rust-standalone")
         manifests = [
