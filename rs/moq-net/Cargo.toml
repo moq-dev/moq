@@ -210,6 +210,12 @@ name = "priority"
 harness = false
 required-features = ["async"]
 
+# Drives a session's line for stream credit through the `fuzz` module.
+[[bench]]
+name = "opens"
+harness = false
+required-features = ["_fuzz"]
+
 # Compiles kuic's send scheduler from source to compare it with the priority queue.
 [[bench]]
 name = "schedule"

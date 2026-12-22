@@ -91,11 +91,13 @@ mod corpus;
 pub use corpus::record;
 mod ingest;
 mod mesh;
+mod opens;
 mod request;
 mod session;
 
 pub use ingest::ingest;
 pub use mesh::{RouteMesh, RouteShape, RouteTally};
+pub use opens::OpenBench;
 pub use request::request;
 pub use session::{session_ietf, session_lite, session_lite_advancing, session_then_idle};
 
