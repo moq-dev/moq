@@ -5660,6 +5660,7 @@ impl TrackRun {
 				None if finished => None,
 				None => continue,
 			};
+			eprintln!("DBG {:?} run{} answer {id} {start:?} from {from}", kio::clock::now(), self.ctx.id);
 			answers.push(lite::SubscribeStart { id, start, largest });
 		}
 		let reported = !answers.is_empty();
@@ -6260,6 +6261,7 @@ impl TrackRun {
 		if probe && self.name_track_start(writer)? {
 			return Ok(true);
 		}
+		eprintln!("DBG {:?} run{} probe {probe} told2000 {} folded {} miss {:?}", kio::clock::now(), self.ctx.id, self.track.record().told(2000), self.track.record().folded(2000), self.track.dbg());
 		let mut taken = false;
 		for _ in 0..QUIET_RUNS {
 			// The live edge is judged once a step; the rest are what that judgement gave up.
@@ -6271,6 +6273,7 @@ impl TrackRun {
 				return Ok(false);
 			};
 			taken = true;
+			eprintln!("DBG {:?} run{} drop {range:?} {hole:?} floor {:?}", kio::clock::now(), self.ctx.id, self.drop_floor());
 			// Below where delivery starts, only a final run reaching up to it is named, as
 			// [`Self::name_skipped`] names it at the join: one learned after the start resolved
 			// still tells the subscriber the start's group has nothing before it. The rest stays

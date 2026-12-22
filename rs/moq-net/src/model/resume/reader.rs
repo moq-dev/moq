@@ -1906,6 +1906,9 @@ impl Reader {
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		self.collect_drops(key_order, probe, waiter);
+		// Collecting may have placed the range a run falls in: what a fold counted as handed out
+		// before any range held it is owed its verdict now.
+		self.reopen_folded(&mut record.delivered);
 		self.next_drop(record, key_order, waiter)
 	}
 
