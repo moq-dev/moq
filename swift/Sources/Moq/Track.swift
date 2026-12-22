@@ -273,6 +273,7 @@ public final class TrackProducer: Sendable {
 
     /// Write a single-frame group with a presentation timestamp. A scale-less track has no time,
     /// so there the timestamp is `Timestamp.unscaled(key)`, naming the new group's key.
+    @available(*, deprecated, message: "Use appendGroup and GroupProducer.finish(at:) instead")
     public func writeFrame(_ payload: Data, timestamp: Timestamp) throws {
         try ffi.writeFrame(frame: Frame(payload: payload, timestamp: timestamp))
     }
@@ -340,6 +341,7 @@ public final class GroupProducer: Sendable {
     }
 
     /// Mark the group complete. No more frames can be written.
+    @available(*, deprecated, message: "Use finish(at:) to declare the group's exclusive end")
     public func finish() throws {
         try ffi.finish()
     }

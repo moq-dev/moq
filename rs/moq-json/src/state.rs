@@ -153,9 +153,8 @@ impl Released {
 pub(crate) struct Rolling {
 	track: moq_net::track::Producer,
 
-	/// The group a non-keyframe frame (op or delta) would be appended to, open only while
-	/// `keep_open` is true and a keyframe has opened one. Whatever clears it resets the encoder
-	/// too, or the encoder's next non-keyframe frame would have no group to land in.
+	/// The group a non-keyframe frame (op or delta) would be appended to. Whatever clears it resets
+	/// the encoder too, or the encoder's next non-keyframe frame would have no group to land in.
 	pub(crate) group: Option<moq_net::group::Producer>,
 
 	/// The start of the newest group written, which a refresh has to pass.
@@ -168,14 +167,10 @@ pub(crate) struct Rolling {
 	/// decrease, so a later write may not go below it, nor a new group start before it.
 	/// `None` before the first write.
 	at: Option<moq_net::Timestamp>,
-
-	/// Whether a keyframe leaves its group open for subsequent non-keyframe frames. With this off
-	/// every frame is a standalone group, closed the moment it is written.
-	keep_open: bool,
 }
 
 impl Rolling {
-	pub(crate) fn new(track: moq_net::track::Producer, keep_open: bool) -> Self {
+	pub(crate) fn new(track: moq_net::track::Producer) -> Self {
 		let refresh = Refresh::new(&track);
 		Self {
 			track,
@@ -183,7 +178,6 @@ impl Rolling {
 			largest: None,
 			refresh,
 			at: None,
-			keep_open,
 		}
 	}
 
@@ -241,7 +235,6 @@ impl Rolling {
 	/// previous group closes, leaving no group behind.
 	pub(crate) fn write_keyframe(&mut self, timestamp: moq_net::Timestamp, payload: bytes::Bytes) -> Result<()> {
 		let group = self.track.append_group(Frame::new(timestamp, payload))?;
-		let start = group.start;
 		self.largest = Some(group.start);
 
 		// The previous group is complete; no more frames will be appended to it. One that can't
@@ -250,26 +243,17 @@ impl Rolling {
 		if let Some(previous) = self.group.take()
 			&& let Err(err) = match timestamp.scale() {
 				Some(_) => previous.finish_at(group.start),
-				None => {
+				None =>
+				{
 					#[expect(deprecated, reason = "untimed groups have no declared presentation end in 0.22.x")]
 					previous.finish()
-				},
+				}
 			} {
 			group.abort();
 			return Err(err.into());
 		}
 
-		match self.keep_open {
-			true => self.group = Some(group),
-			false => match timestamp.scale() {
-				Some(_) => drop(group.finish_at(start)?),
-				None =>
-				{
-					#[expect(deprecated, reason = "untimed groups have no declared presentation end in 0.22.x")]
-					drop(group.finish()?)
-				}
-			},
-		}
+		self.group = Some(group);
 
 		Ok(())
 	}
@@ -326,7 +310,17 @@ impl Rolling {
 	/// Finish any open group and the underlying track.
 	fn finish_inner(&mut self) -> Result<()> {
 		if let Some(group) = self.group.take() {
-			group.finish()?;
+			if let Some(at) = self.at {
+				if at.scale().is_some() {
+					group.finish_at(at.value())?;
+				} else {
+					#[expect(deprecated, reason = "untimed groups have no declared presentation end in 0.22.x")]
+					group.finish()?;
+				}
+			} else {
+				#[expect(deprecated, reason = "empty groups have no declared presentation end in 0.22.x")]
+				group.finish()?;
+			}
 		}
 		// Another handle may have declared the end already, which stands. This shared state
 		// keeps its own clone, whose appends the end refuses.

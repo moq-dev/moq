@@ -276,8 +276,6 @@ struct Entry {
 	/// Created with the first snapshot that carries anything, so a table filtered
 	/// to nothing never gets a track.
 	track: Option<moq_net::track::Producer>,
-	/// The newest snapshot stays open until the next snapshot supplies its end.
-	group: Option<moq_net::group::Producer>,
 	interval: Option<Duration>,
 	/// The selected service an SDT actual snapshot is reduced to.
 	service: Option<u16>,
@@ -309,7 +307,6 @@ impl Entry {
 	fn new(interval: Option<Duration>, service: Option<u16>) -> Self {
 		Self {
 			track: None,
-			group: None,
 			interval,
 			service,
 			active: BTreeMap::new(),
@@ -562,16 +559,17 @@ impl Entry {
 		// A cut can land on the same millisecond as the last one (a retraction cuts at once, and SI
 		// without media PTS cuts at zero), so it is stamped a unit later instead of refused.
 		let (_, pts) = crate::start::next(track, pts)?;
-		if let Some(previous) = self.group.take() {
-			previous.finish_at(pts.value())?;
-		}
 		// A snapshot with nothing left is one zero-byte frame, which holds no sections.
 		let mut frames = frames.into_iter();
 		let mut group = track.append_group(Frame::new(pts, frames.next().unwrap_or_default()))?;
 		for payload in frames {
 			group.write_frame(Frame::new(pts, payload))?;
 		}
-		self.group = Some(group);
+		#[expect(
+			deprecated,
+			reason = "SI snapshots are complete when cut and the export reader requires a closed group"
+		)]
+		group.finish()?;
 		self.last_cut = Some(now);
 		Ok(())
 	}
@@ -887,11 +885,6 @@ impl<E: crate::catalog::hang::CatalogExt> Capture<E> {
 	/// Flush everything and finish every track.
 	pub fn finish(&mut self, pts: Timestamp) -> Result<()> {
 		self.flush(pts, true)?;
-		for entry in self.entries.values_mut() {
-			if let Some(group) = entry.group.take() {
-				group.finish_at(pts.value())?;
-			}
-		}
 		// Each entry keeps its own clone, whose appends the end refuses.
 		for track in self.entries.values().filter_map(|entry| entry.track.as_ref()) {
 			drop(track.clone().finish()?);

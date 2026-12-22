@@ -154,14 +154,9 @@ export class Producer<T> {
 			else this.#group?.finishAt(group.start);
 			this.#group = undefined;
 
-			if (this.#deltas) {
-				// Keep the group open so future deltas can be appended.
-				this.#group = group;
-			} else {
-				// Deltas disabled: one frame per group, identical to a plain JSON track.
-				group.finishAt(group.start);
-				this.#group = undefined;
-			}
+			// Keep the group open until its successor supplies the exclusive end. This also
+			// covers the interval between snapshots when deltas are disabled.
+			this.#group = group;
 			return;
 		}
 
@@ -235,7 +230,10 @@ export class Producer<T> {
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
 		if (finish) {
-			this.#group?.finish();
+			if (this.#group) {
+				if (this.#at?.scale === undefined) this.#group.finish();
+				else this.#group.finishAt(BigInt(this.#at.value));
+			}
 			this.#track.finish();
 		}
 		this.#track.close();

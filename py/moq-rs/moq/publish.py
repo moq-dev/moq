@@ -75,6 +75,9 @@ class GroupProducer:
         """Close this group cleanly, marking it complete for subscribers.
 
         The handle remains so :meth:`abort` can still run.
+
+        .. deprecated:: 0.22
+           Use :meth:`finish_at` to declare the group's exclusive end.
         """
         self._inner.finish()
 
@@ -184,6 +187,9 @@ class TrackProducer:
 
         The group starts at the frame's time; on a scale-less track the timestamp is
         :meth:`Timestamp.unscaled` at the new group's key instead.
+
+        .. deprecated:: 0.22
+           Use :meth:`append_group` and :meth:`GroupProducer.finish_at`.
         """
         self._inner.write_frame(Frame(payload, timestamp)._ffi())
 
