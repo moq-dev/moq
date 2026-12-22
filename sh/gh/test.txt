@@ -1,4 +1,5 @@
 python3 sh/version.test.py
+python3 sh/release-audit.test.py
 python3 sh/local.test.py
 python3 test/smoke/runner.test.py
 python3 sh/coverage.test.py
@@ -47,6 +48,7 @@ python3 sh/kt/gradle.test.py
 python3 infra/maven/upload.test.py
 python3 sh/rs/select.test.py
 python3 sh/rs/sort.test.py
+sh/rs/tsan.test.sh
 python3 sh/rs/lock-seeds.test.py
 python3 sh/rs/standalone-locks.test.py
 python3 sh/flake-inputs.test.py

@@ -258,6 +258,12 @@ tags = ["tooling"]
 paths = ["sh/version.test.py", "sh/version.py", ".release-plz.toml"]
 run = "python3 sh/version.test.py"
 
+[tests.tooling-release-audit]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/release-audit.test.py", "sh/release-audit.py", ".release-plz.toml"]
+run = "python3 sh/release-audit.test.py"
+
 [tests.tooling-local]
 tier = "pr"
 tags = ["tooling"]
@@ -648,6 +654,12 @@ tier = "pr"
 tags = ["tooling"]
 paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh", "sh/jq.sh"]
 run = "python3 sh/rs/sort.test.py"
+
+[tests.tooling-tsan]
+tier = "pr"
+tags = ["tooling"]
+paths = ["sh/rs/tsan.test.sh", "sh/rs/tsan.sh", "sh/rs/nightly.sh", "sh/rs/nextest.sh", "sh/local.sh", "flake.nix"]
+run = "sh/rs/tsan.test.sh"
 
 [tests.tooling-standalone-locks]
 tier = "pr"

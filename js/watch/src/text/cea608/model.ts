@@ -6,6 +6,22 @@
 /** A CEA-608 caption service: CC1 and CC2 ride in field 1, CC3 and CC4 in field 2. */
 export type Channel = "CC1" | "CC2" | "CC3" | "CC4";
 
+// Every channel, in order.
+const CHANNELS: readonly Channel[] = ["CC1", "CC2", "CC3", "CC4"];
+
+/** The {@link Channel} named exactly `value`, or undefined for any other string. */
+export function channel(value: string): Channel | undefined {
+	return CHANNELS.find((channel) => channel === value);
+}
+
+/**
+ * The channel a `cea608` rendition carries: its `channel`, else undefined, for a track (such as one
+ * converted from MSF) whose bytes are decoded unfiltered. `label` is only a display name.
+ */
+export function rendition(config: { channel?: string }): Channel | undefined {
+	return channel(config.channel ?? "");
+}
+
 /** A CEA-608 foreground color. */
 export type Color = "white" | "green" | "blue" | "cyan" | "red" | "yellow" | "magenta";
 

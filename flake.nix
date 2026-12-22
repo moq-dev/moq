@@ -557,6 +557,7 @@
                 }
                 // pkgs.lib.optionalAttrs (rust && pkgs.stdenv.hostPlatform.isLinux) {
                   ALSA_PLUGIN_DIR = "${alsaPlugins}/lib/alsa-lib";
+                  LLVM_SYMBOLIZER_PATH = pkgs.lib.getExe' pkgs.llvmPackages.llvm "llvm-symbolizer";
                 }
                 // pkgs.lib.optionalAttrs browser {
                   PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
