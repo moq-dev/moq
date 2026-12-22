@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use moq_net::track::Start;
 
-use super::script::{Case, End};
+use super::script::{Case, End, Tune};
 use super::wire::Verdict;
-use super::world::{Answer, Asked, Closed, Delivered, Published, Report, Request, Sample, TOPOLOGIES};
+use super::world::{Answer, Asked, Closed, Delivered, Published, Report, Request, Sample, TOPOLOGIES, Topology};
 
 /// The most a quiet step's exchanges take, well under the second that parts one from a deadline.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -139,7 +139,7 @@ impl Asked {
 
 	/// The widest max age its live join ever had, if any bounded it: `None` within once one didn't.
 	fn widest(&self) -> Option<Option<Duration>> {
-		let tuned = self.tunes.iter().map(|(_, tune)| tune.max_age);
+		let tuned = self.tunes.iter().map(|(_, tune, _)| tune.max_age);
 		let ages: Vec<_> = std::iter::once(self.live()?).chain(tuned).collect();
 		let bounded = ages.iter().any(Option::is_some);
 		bounded.then(|| ages.into_iter().collect::<Option<Vec<_>>>().and_then(|ages| ages.into_iter().max()))
@@ -150,7 +150,7 @@ impl Asked {
 		let Request::Subscribe(subscription) = &self.read else {
 			return false;
 		};
-		let widened = self.tunes.iter().any(|(tuned, tune)| tune.widen && *tuned <= at);
+		let widened = self.tunes.iter().any(|(tuned, tune, _)| tune.widen && *tuned <= at);
 		let open = widened || subscription.ranges.iter().any(|range| range.end.is_none());
 		open && self.at <= at && self.cancelled.is_none_or(|cancelled| cancelled > at)
 	}
@@ -167,7 +167,7 @@ pub fn lawful(case: &Case, report: &Report) {
 				content(report, &name, group);
 			}
 			ending(report, &name, answer);
-			complete(case, report, &name, read, answer);
+			complete(case, report, &name, read, topology);
 		}
 	}
 	verdicts(report);
@@ -218,7 +218,10 @@ fn ending(report: &Report, name: &str, answer: &Answer) {
 }
 
 /// A read gets every group it asked for that nothing gave up.
-fn complete(case: &Case, report: &Report, name: &str, read: &Asked, answer: &Answer) {
+fn complete(case: &Case, report: &Report, name: &str, read: &Asked, topology: Topology) {
+	let answer = &read.answers[topology as usize];
+	let tunes = read.tunes.iter().filter(|(_, _, by)| by.contains(&topology));
+	let tunes: Vec<&Tune> = tunes.map(|(_, tune, _)| tune).collect();
 	if read.cancelled.is_some() || report.truth.vanished.is_some() {
 		return;
 	}
@@ -227,11 +230,7 @@ fn complete(case: &Case, report: &Report, name: &str, read: &Asked, answer: &Ans
 	};
 	// Its narrowest budget over its life, as any of them may have given a group up.
 	let live = read.live();
-	let tuned = read
-		.tunes
-		.iter()
-		.filter(|_| live.is_some())
-		.map(|(_, tune)| tune.max_age);
+	let tuned = tunes.iter().filter(|_| live.is_some()).map(|tune| tune.max_age);
 	let budget = tuned.chain(live).flatten().chain(case.max_age).min();
 	let floor = match live {
 		// From where it resolved to.
@@ -253,7 +252,7 @@ fn complete(case: &Case, report: &Report, name: &str, read: &Asked, answer: &Ans
 			_ => 0,
 		},
 	};
-	let ceiling = match read.tunes.iter().any(|(_, tune)| tune.widen) {
+	let ceiling = match tunes.iter().any(|tune| tune.widen) {
 		true => None,
 		false => subscription.ranges[0].end,
 	};

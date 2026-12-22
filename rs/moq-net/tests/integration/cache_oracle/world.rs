@@ -103,7 +103,8 @@ pub struct Asked {
 	pub at: Duration,
 	pub hops: usize,
 	pub read: Request,
-	pub tunes: Vec<(Duration, Tune)>,
+	/// Each update, and the topologies whose read was still going to take it.
+	pub tunes: Vec<(Duration, Tune, Vec<Topology>)>,
 	pub cancelled: Option<Duration>,
 	pub answers: [Answer; 3],
 }
@@ -133,7 +134,7 @@ struct Pending {
 	at: Duration,
 	hops: usize,
 	read: Request,
-	tunes: Vec<(Duration, Tune)>,
+	tunes: Vec<(Duration, Tune, Vec<Topology>)>,
 	cancelled: Option<Duration>,
 	views: Vec<View>,
 }
@@ -157,6 +158,8 @@ struct Relay {
 struct World {
 	case: Case,
 	epoch: kio::clock::Instant,
+	/// The newest group's start, for [`lookup`].
+	newest: Arc<Mutex<Option<u64>>>,
 	publisher: origin::Producer,
 	track: Option<track::Producer>,
 	finished: Option<track::Finished>,
@@ -173,6 +176,19 @@ struct World {
 
 /// How long a publisher takes to look for an old group.
 const LOOKUP: Duration = Duration::from_millis(20);
+
+/// Answer a fill as a publisher that keeps nothing its cache lets go of, but may yet produce what
+/// is past its newest group.
+async fn lookup(mut fill: track::FillGroups, newest: Arc<Mutex<Option<u64>>>) {
+	kio::clock::sleep(LOOKUP).await;
+	if let Some(newest) = *newest.lock().unwrap() {
+		fill.drop_groups(fill.start().group..newest + 1);
+	}
+	let mut wanted = fill.wanted();
+	while wanted.is_some() {
+		wanted = kio::wait(|waiter| fill.poll_wanted_changed(waiter)).await;
+	}
+}
 
 /// Hands every origin its own node id.
 #[derive(Clone, Default)]
@@ -237,13 +253,12 @@ pub async fn run(case: Case) -> Report {
 		.with_max_age(case.max_age);
 	let track = route.broadcast().create_track("video", info).unwrap();
 	route.announce().unwrap();
+	let newest = Arc::new(Mutex::new(None));
 	if case.history {
-		let requests = track.requests();
+		let (requests, newest) = (track.requests(), newest.clone());
 		drop(kio::clock::sim::spawn(async move {
-			// It keeps nothing its cache lets go of, which dropping the fill says.
 			while let Ok(Some(fill)) = kio::wait(|waiter| requests.poll_requested_fill(waiter)).await {
-				kio::clock::sleep(LOOKUP).await;
-				drop(fill);
+				drop(kio::clock::sim::spawn(lookup(fill, newest.clone())));
 			}
 		}));
 	}
@@ -252,6 +267,7 @@ pub async fn run(case: Case) -> Report {
 
 	let mut world = World {
 		epoch: kio::clock::now(),
+		newest,
 		publisher,
 		track: Some(track),
 		finished: None,
@@ -403,6 +419,9 @@ impl World {
 	/// Record a group just created and give it the rest of its frames.
 	fn fill(&mut self, group: group::Producer, frames: usize, size: usize, end: End) {
 		let start = group.start;
+		let mut newest = self.newest.lock().unwrap();
+		*newest = (*newest).max(Some(start));
+		drop(newest);
 		self.truth.groups.insert(
 			start,
 			Published {
@@ -429,7 +448,7 @@ impl World {
 		let above = self.above(start);
 		let published = self.truth.groups.get_mut(&start).unwrap();
 		let index = published.frames.len();
-		let time = (published.frames.last().unwrap().0 + 1).min(above);
+		let time = (published.frames.last().unwrap().0 + 1).min(above - 1);
 		let payload = payload(start, index, size);
 		published.frames.push((time, describe(&payload)));
 		let group = self.open.get_mut(&start).unwrap();
@@ -560,11 +579,8 @@ impl World {
 		if read.cancelled.is_some() {
 			return;
 		}
-		let mut applied = false;
-		for view in &read.views {
-			if view.answer.lock().unwrap().end.is_some() {
-				continue;
-			}
+		let mut applied = Vec::new();
+		for (view, topology) in read.views.iter().zip(TOPOLOGIES) {
 			let control = view.control.lock().unwrap();
 			let Some(control) = &*control else { continue };
 			let mut subscription = control.subscription();
@@ -583,10 +599,12 @@ impl World {
 				);
 			}
 			// Refused only once the read ended.
-			applied |= control.update(subscription).is_ok();
+			if control.update(subscription).is_ok() {
+				applied.push(topology);
+			}
 		}
-		if applied {
-			read.tunes.push((now, tune));
+		if !applied.is_empty() {
+			read.tunes.push((now, tune, applied));
 		}
 	}
 
@@ -711,6 +729,8 @@ async fn observe(
 			Err(err) => break Err(err),
 		}
 	};
+	// Nobody takes what an update would add now.
+	*control.lock().unwrap() = None;
 	while reading.next().await.is_some() {}
 	end
 }
