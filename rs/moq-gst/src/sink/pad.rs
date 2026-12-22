@@ -939,6 +939,10 @@ impl Pad {
 								gst::warning!(CAT, "dropping frame: timestamp out of range");
 								return Ok(PushOutcome::Dropped);
 							};
+							#[expect(
+								deprecated,
+								reason = "opaque GStreamer pads retain single-frame group semantics until the 0.23 producer migration"
+							)]
 							producer.write_frame(Frame::new(ts, &data)).map_err(Into::into)
 						}
 					},

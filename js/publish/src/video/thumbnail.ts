@@ -31,9 +31,7 @@ export function thumbnail(
 		refresh: { interval: Duration.secs(5) },
 	});
 	if (!track) throw new Error("thumbnail track already exists");
-	const open: { group?: ReturnType<typeof track.appendGroup>; timestamp?: Time.Timestamp } = {};
 	effect.cleanup(() => {
-		if (open.group && open.timestamp) open.group.finishAt(BigInt(open.timestamp.value));
 		track.finish();
 		track.close();
 	});
@@ -79,13 +77,12 @@ export function thumbnail(
 					if (blob.type !== "image/jpeg") throw new Error("JPEG encoding unavailable");
 					const payload = new Uint8Array(await blob.arrayBuffer());
 					if (request.abort.aborted || !demand.wanted.peek()) return;
-					if (open.group && open.timestamp) open.group.finishAt(BigInt(timestamp.value));
-					open.timestamp = timestamp;
-					open.group = track
+					track
 						.appendGroup({
 							payload,
 							timestamp,
-						});
+						})
+						.finish();
 				} catch (error) {
 					if (!request.abort.aborted) {
 						unlist();

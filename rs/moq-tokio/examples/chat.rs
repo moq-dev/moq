@@ -75,8 +75,8 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	// There's also a helper method to create a group with a single frame.
 	let next = now()?;
 	let next_group = track.append_group(Frame::new(next, bytes::Bytes::from_static(b"foobarbaz")))?;
-	group.finish_at(next.value())?;
-	next_group.finish_at(next.value())?;
+	group.finish_at(next_group.start)?;
+	next_group.finish_at(next_group.start)?;
 	tracing::info!("wrote foobarbaz");
 
 	// No more messages: finish the track so readers see its end rather than an abort.

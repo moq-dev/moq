@@ -41,6 +41,7 @@ pub struct Producer<T> {
 
 impl<T> Clone for Producer<T> {
 	fn clone(&self) -> Self {
+		let keep_open = config.deltas;
 		Self {
 			inner: self.inner.clone(),
 			_marker: PhantomData,
@@ -68,7 +69,7 @@ impl<T: Serialize> Producer<T> {
 	pub fn new(track: moq_net::track::Producer, config: Config) -> Self {
 		Self {
 			inner: Arc::new(Mutex::new(Inner {
-				state: Lifecycle::open(Rolling::new(track)),
+				state: Lifecycle::open(Rolling::new(track, keep_open)),
 				encoder: Encoder::new(config),
 			})),
 			_marker: PhantomData,

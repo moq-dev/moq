@@ -167,10 +167,12 @@ pub(crate) struct Rolling {
 	/// decrease, so a later write may not go below it, nor a new group start before it.
 	/// `None` before the first write.
 	at: Option<moq_net::Timestamp>,
+	/// Whether a keyframe stays open for subsequent deltas.
+	keep_open: bool,
 }
 
 impl Rolling {
-	pub(crate) fn new(track: moq_net::track::Producer) -> Self {
+	pub(crate) fn new(track: moq_net::track::Producer, keep_open: bool) -> Self {
 		let refresh = Refresh::new(&track);
 		Self {
 			track,
@@ -178,6 +180,7 @@ impl Rolling {
 			largest: None,
 			refresh,
 			at: None,
+			keep_open,
 		}
 	}
 
@@ -253,7 +256,15 @@ impl Rolling {
 			return Err(err.into());
 		}
 
-		self.group = Some(group);
+		if self.keep_open {
+			self.group = Some(group);
+		} else {
+			#[expect(
+				deprecated,
+				reason = "a deltas-off snapshot is complete when written and whole-group readers wait for its end"
+			)]
+			group.finish()?;
+		}
 
 		Ok(())
 	}
@@ -310,15 +321,10 @@ impl Rolling {
 	/// Finish any open group and the underlying track.
 	fn finish_inner(&mut self) -> Result<()> {
 		if let Some(group) = self.group.take() {
-			if let Some(at) = self.at {
-				if at.scale().is_some() {
-					group.finish_at(at.value())?;
-				} else {
-					#[expect(deprecated, reason = "untimed groups have no declared presentation end in 0.22.x")]
-					group.finish()?;
-				}
+			if let Some(latest) = group.latest() {
+				group.finish_at(latest.value())?;
 			} else {
-				#[expect(deprecated, reason = "empty groups have no declared presentation end in 0.22.x")]
+				#[expect(deprecated, reason = "untimed groups have no declared presentation end in 0.22.x")]
 				group.finish()?;
 			}
 		}

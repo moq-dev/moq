@@ -51,7 +51,7 @@ impl<T> Producer<T> {
 	pub fn new(track: moq_net::track::Producer, config: Config) -> Self {
 		Self {
 			inner: Arc::new(Mutex::new(Inner {
-				state: Lifecycle::open(Rolling::new(track)),
+				state: Lifecycle::open(Rolling::new(track, true)),
 				encoder: Encoder::new(config),
 			})),
 			_marker: PhantomData,

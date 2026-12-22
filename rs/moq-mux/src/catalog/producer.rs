@@ -433,6 +433,10 @@ impl<E: CatalogExt> Tracks<E> {
 		let group = self.msf_track.append_group(Frame::new(at, rendered.json.clone()))?;
 		#[cfg(test)]
 		self.published[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		#[expect(
+			deprecated,
+			reason = "MSF catalog snapshots are complete when written and whole-group readers wait for their end"
+		)]
 		group.finish()?;
 		msf.commit(rendered);
 
