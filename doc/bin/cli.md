@@ -89,6 +89,8 @@ moq ... play --output-video out.y4m --output-audio out.wav --metrics play.ndjson
 
 Files are written at playout pace. A medium without a file is not played, and a Y4M file holds one size, so pick one rendition with `--video-name`. `--metrics` logs each picture's presentation time plus a final manifest of the codecs, decoders, and transport used, enough to measure glass-to-glass latency and lip sync.
 
+Playback ends once the broadcast's media ends. If a track is cut short, the files keep what was decoded and `moq play` exits with an error. A publisher that drops without finishing may come back, so `moq play` keeps waiting for it.
+
 ## Capture
 
 Capturing devices requires the `capture` Cargo feature (plus `pipewire` on Linux for portal screen/window and per-app audio capture). Uses hardware encoders automatically, encoding Opus audio on demand by default and video continuously (`--video demand` encodes video only while watched):
