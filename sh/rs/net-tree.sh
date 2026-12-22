@@ -2,8 +2,7 @@
 set -euo pipefail
 
 # Check each root alone so a sibling cannot supply a missing feature edge.
-# The benchmark and pool probes use crossbeam-epoch as a dev-dependency.
-# Check its absence on normal edges and feature leakage on test edges too.
+# Check crossbeam-epoch on normal edges and feature leakage on test edges too.
 crates=(kio kixel-net moq-net)
 for crate in "${crates[@]}"; do
     tree=(cargo tree --locked -p "$crate" --prefix none --format '{p} [{f}]')

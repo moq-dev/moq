@@ -2486,7 +2486,7 @@ impl EdgesBench {
 		// What an edge of one frame bills, measured on a session that never sheds.
 		let probe = Self::session(Some(u64::MAX));
 		let (_edge, edge) = (Self::quiet(&probe, "probe", &frame), probe.edges.used());
-		let slots = 2 * kio::log::Writer::<group::Entry>::SEGMENT_HEAP as u64;
+		let slots = 2 * group::SEGMENT_HEAP;
 		let room = edge + 2 * frame.len() as u64 + slots;
 		let broadcast = Self::session(Some(edge * quiet as u64 + room));
 		let quiet = (0..quiet)

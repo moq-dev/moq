@@ -445,7 +445,7 @@ fn assert_on_time(sounded: Duration, due: Duration) {
 /// `min` as the jitter target within a `max` budget, plus a catalog and a video delay.
 async fn first_sound(min: Duration, max: Duration, catalog: Option<Duration>, video: Option<Duration>) -> Duration {
 	tokio::time::pause();
-	let (mut producer, consumer, _broadcast) = live_pcm(min, max).await;
+	let (mut producer, consumer, _broadcast) = live_pcm(min, max, false).await;
 	let presentation = sync::Producer::new(min);
 	// Held for the whole test: a dropped track stops asking for its delay.
 	let _video = video.map(|video| {
@@ -1120,6 +1120,7 @@ async fn a_hole_past_the_pcm_budget_keeps_the_sink() {
 async fn live_pcm(
 	min: Duration,
 	max: Duration,
+	estimate: bool,
 ) -> (
 	moq_mux::container::Producer<Wire>,
 	decode::Consumer,
@@ -1135,7 +1136,7 @@ async fn live_pcm(
 		min: Some(min),
 		max: Some(max),
 	};
-	options.estimate = false;
+	options.estimate = estimate;
 	options.output.format = crate::Format::F32;
 	let consumer = crate::decode::Consumer::new(
 		&broadcast.consume(),
@@ -1151,7 +1152,7 @@ async fn live_pcm(
 #[tokio::test(start_paused = true)]
 async fn lookahead_plays_every_packet_at_media_pace() {
 	let latency = Duration::from_millis(200);
-	let (mut producer, consumer, _broadcast) = live_pcm(latency, latency).await;
+	let (mut producer, consumer, _broadcast) = live_pcm(latency, latency, false).await;
 	let recorder = Recorder::default();
 	let config = Config {
 		latency,
@@ -1181,10 +1182,129 @@ async fn lookahead_plays_every_packet_at_media_pace() {
 	assert!(packets.next().is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_draining_bluetooth_tail_keeps_its_delay_until_the_replacement_takes_over() {
+	let delay = Duration::from_millis(100);
+	let output = Duration::from_millis(250);
+	let clock = sync::Producer::new(delay);
+	let video = clock.track(moq_mux::container::Kind::Video);
+	video.received(moq_net::Timestamp::ZERO, Instant::now());
+	let reader = clock.consume();
+	let (mut producer, consumer, _broadcast) = live_pcm(delay, REACH, true).await;
+	let mut recorder = Recorder::default();
+	recorder.output = Some(output);
+	let playback = Playout::new(consumer, clock.clone(), recorder, Config::default()).unwrap();
+	let task = tokio::spawn(playback.run());
+	for i in 0..20 {
+		producer.write(packet(i, 0.25)).unwrap();
+		kio::clock::sleep(PACKET_DURATION).await;
+	}
+	let held = reader.delay();
+	assert!(held >= output);
+	let _finished = producer.finish().unwrap();
+	let (next, seen) = {
+		let tail = task.await.unwrap().unwrap();
+		assert!(!tail.sink.buffered().is_zero());
+		assert_eq!(reader.delay(), held);
+		let next = clock.track(moq_mux::container::Kind::Audio);
+		let seen = reader.video();
+		next.set_estimated_delay(
+			sync::Delay {
+				network: held - output,
+				extra: output,
+			},
+			output,
+			Instant::now(),
+		);
+		tail.sink.finish().await;
+		(next, seen)
+	};
+	assert_eq!(reader.video(), seen);
+	drop(next);
+	assert_eq!(reader.delay(), delay);
+}
+
+/// Whether video eases onto a delay past the stretch bound, `stalled` after audio's last packet.
+async fn eases_after<O>(output: O, mut bus: Option<crate::bus::Driver>, stalled: Duration) -> bool
+where
+	O: Output<Sink: Send> + Send + 'static,
+{
+	let delay = Duration::from_millis(100);
+	let clock = sync::Producer::new(delay);
+	let reader = clock.consume();
+	let (mut producer, consumer, _broadcast) = live_pcm(delay, delay, true).await;
+	let config = Config {
+		latency: delay,
+		..Default::default()
+	};
+	let playback = Playout::new(consumer, clock.clone(), output, config).unwrap();
+	let task = tokio::spawn(async move { playback.run().await.map(|_| ()) });
+	let video = clock.track(moq_mux::container::Kind::Video);
+	video.received(moq_net::Timestamp::ZERO, Instant::now());
+
+	let steps = 100 + stalled.as_millis() as u64 / 10;
+	for step in 0..steps {
+		if step % 2 == 0 && step < 100 {
+			producer.write(packet(step / 2, 0.25)).unwrap();
+		}
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		if let Some(bus) = &mut bus {
+			bus.advance(480);
+		}
+	}
+	let network = reader.delay() + DEFAULT_STRETCH + Duration::from_millis(100);
+	let extra = Duration::ZERO;
+	video.set_estimated_delay(sync::Delay { network, extra }, extra, Instant::now());
+	assert!(!task.is_finished());
+	task.abort();
+	let next = moq_net::Timestamp::from_millis(steps * 10).unwrap();
+	reader.video().due(next) < reader.due(next)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_speaker_or_mix_lets_the_picture_ease() {
+	let (sounding, dry) = (Duration::ZERO, Duration::from_millis(400));
+	assert!(!eases_after(Recorder::default(), None, sounding).await);
+	assert!(eases_after(Recorder::default(), None, dry).await);
+	for (stalled, eases) in [(sounding, false), (dry, true)] {
+		let (bus, driver) = crate::bus::Bus::new(crate::bus::Config::default()).unwrap();
+		let mix = Mix::new(bus, crate::bus::Strip::default(), Instant::now());
+		assert_eq!(eases_after(mix, Some(driver), stalled).await, eases);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_draining_tail_releases_the_old_broadcast_timeline() {
+	let clock = sync::Producer::new(MIN_LATENCY);
+	let (mut producer, consumer, _broadcast) = live_pcm(MIN_LATENCY, REACH, true).await;
+	let mut recorder = Recorder::default();
+	recorder.output = Some(Duration::from_millis(250));
+	let playback = Playout::new(consumer, clock.clone(), recorder, Config::default()).unwrap();
+	let task = tokio::spawn(playback.run());
+	for i in 500..510 {
+		producer.write(packet(i, 0.25)).unwrap();
+		kio::clock::sleep(PACKET_DURATION).await;
+	}
+	let reader = clock.consume();
+	let queued = moq_net::Timestamp::from_millis(10_200).unwrap();
+	let due = (reader.due(queued), reader.video().due(queued));
+	assert!(due.1.expect("audio anchored") < due.0.expect("audio anchored"));
+	let _finished = producer.finish().unwrap();
+	let tail = task.await.unwrap().unwrap();
+	assert!(!tail.sink.buffered().is_zero());
+	assert_eq!((reader.due(queued), reader.video().due(queued)), due);
+	assert!(reader.delay() >= Duration::from_millis(250));
+	let next = clock.track(moq_mux::container::Kind::Audio);
+	let now = Instant::now();
+	next.received(moq_net::Timestamp::ZERO, now);
+	assert_eq!(reader.due(moq_net::Timestamp::ZERO), now.checked_add(reader.delay()));
+	tail.sink.finish().await;
+}
+
 /// What one broadcast's audio and video did on a device whose latency changed under them.
 struct Lipsync {
-	/// How far the media sounding trails the clock video presents on, in ms, by when it sounded
-	/// after the start.
+	/// How far the media sounding trails the clock's target, which video eases onto, in ms, by
+	/// when it sounded after the start.
 	skew: Vec<(Duration, i64)>,
 	/// How long after the start each new picture went up.
 	pictures: Vec<Duration>,
@@ -1210,6 +1330,8 @@ impl Lipsync {
 const LIPSYNC_SECS: u64 = 16;
 const PICTURE_DURATION: Duration = Duration::from_millis(40);
 const SPEAKER: Duration = Duration::from_millis(10);
+/// The longest a picture stands at the 90% speed that absorbs a rise, seen once per device period.
+const EASED: Duration = Duration::from_micros(40_000 * 10 / 9 + 10_000);
 
 /// Play a live broadcast's audio, joined at `join`, beside its video. The device's latency moves
 /// as `delays` says, and each packet arrives as late as `late` says.
@@ -1271,7 +1393,7 @@ async fn lipsync(join: Duration, delays: &[(Duration, Duration)], late: impl Fn(
 		device.read();
 		clocked.push(presentation.position(Instant::now()));
 		rise = rise.max(presentation.delay().saturating_sub(MIN_LATENCY));
-		if let Some(index) = presentation.present(pictures.iter().copied(), Instant::now()) {
+		if let Some(index) = presentation.present_video(pictures.iter().copied(), Instant::now()) {
 			pictures.drain(..=index);
 			shown.push(now);
 		}
@@ -1305,8 +1427,8 @@ const END: Duration = Duration::from_secs(LIPSYNC_SECS);
 /// When the change under test happens, once playback has settled.
 const CHANGE: Duration = Duration::from_secs(4);
 
-/// Audio joining live video on a headset, as unmuting does, sounds in sync from its first packet.
-/// The picture holds once, for no longer than the clock's delay grew by.
+/// Audio joining live video on a headset, as unmuting does, sounds on the clock from its first
+/// packet. The picture never holds: it slows to 90% speed until it has absorbed the rise.
 #[tokio::test(start_paused = true)]
 async fn a_cold_join_on_a_bluetooth_output_sounds_in_sync() {
 	for latency in BLUETOOTH {
@@ -1318,9 +1440,9 @@ async fn a_cold_join_on_a_bluetooth_output_sounds_in_sync() {
 			"{latency:?}: {:?}",
 			row.worst(CHANGE..END)
 		);
-		let (held, hold) = (row.longest(CHANGE..END), row.rise + PICTURE_DURATION + PERIOD);
-		assert!(held <= hold, "{latency:?}: held {held:?}");
-		assert!(row.longest(CHANGE + hold + PICTURE_DURATION..END) <= PICTURE_DURATION + PERIOD);
+		let held = row.longest(CHANGE..END);
+		assert!(held <= EASED, "{latency:?}: held {held:?}");
+		assert_eq!(row.longest(CHANGE + row.rise * 10..END), PICTURE_DURATION);
 	}
 }
 
@@ -1369,8 +1491,8 @@ async fn audio_moved_off_a_bluetooth_output_returns_to_sync() {
 	}
 }
 
-/// A path that starts delivering in bursts raises the target under a headset, and the speaker and
-/// the picture move back together: nothing about the device changed.
+/// A path that starts delivering in bursts raises the target under a headset. Nothing about the
+/// device changed, so the speaker stretches onto it and the picture eases.
 #[tokio::test(start_paused = true)]
 async fn a_network_rise_under_bluetooth_keeps_the_picture_with_the_speaker() {
 	const BURST: u64 = 120;
@@ -1385,9 +1507,6 @@ async fn a_network_rise_under_bluetooth_keeps_the_picture_with_the_speaker() {
 		row.worst(Duration::from_secs(1)..END)
 	);
 	let held = row.longest(CHANGE..END);
-	assert!(held > PICTURE_DURATION + PERIOD, "the bursts never raised the target");
-	assert!(
-		held <= Duration::from_millis(BURST) + PICTURE_DURATION + PERIOD,
-		"held {held:?}"
-	);
+	assert!(held > PICTURE_DURATION, "the bursts never raised the target");
+	assert!(held <= EASED, "held {held:?}");
 }

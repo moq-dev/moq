@@ -597,6 +597,36 @@ from other host work.
 
 ### kuic
 
+[kuic landing count](/.github/workflows/kuic-landing.yml) runs after each
+affected squash lands on `main`. It compares the landing with its first parent,
+posts increases and moved controls on the PR, and includes SwoleSim's function
+deltas for control misses. A maintainer with push access can accept an increase
+in a PR comment or review with a line like
+`kuic-accept: sent_packets.rs::typical_connection +42`. Copy the exact row
+from the report. The largest such allowance covers that row alone, in absolute
+instructions. A decrease on an untouched control still fails.
+
+For the push head, `quest land` reads `result.json` from the hosted reporter's
+`kuic-landing` artifact. It files a release blocker in `quest/0/` for an
+unaccepted control movement or a failed measurement. Earlier affected commits
+in a multi-commit push get PR reports but need manual filing.
+
+The policy is one exact instruction-count rule for every kuic change. PRs count
+against their merge-base with `main`, and the landing workflow counts each
+affected squash against its first parent. Batch counts skip landings already
+judged by that workflow. Hardware counters, timing, code size, and relay rounds
+are separate comparison work for the nightly series, pre-release audits, or an
+on-demand investigation, rather than a per-PR gate.
+
+Batch counts use the landing PR's moq-bot comment
+`<!-- kuic-landing SHA RESULT -->` with the full squash SHA. Skip `passed`
+and `accepted`. Skip `regression` only once the linked run ID appears in the
+landing filer's `quest/0/` history on main, even if the quest was later deleted.
+A missing result or `failed` count still needs measuring. For local inspection,
+add `--landing-report /tmp/kuic.json` to the count command and run
+`python3 bench/kuic_landing.py report --dry-run /tmp/kuic.json` at the same commit.
+The dry run ignores GitHub allowances.
+
 `rs/kuic/AGENTS.md` asks every PR changing code kuic can run per packet to
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,
@@ -625,8 +655,9 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    explain (`rs/kuic/AGENTS.md`), and fails none of them. A row of a bench that runs no connection code
    (`schedule/*`, `sent_packets/*`) may not move at all unless the change
    touched the sources it measures or what builds every bench (`Cargo.lock`,
-   the root or kuic's `Cargo.toml`, the toolchain, `flake.lock`, or
-   `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
+   the root or kuic's `Cargo.toml`, the toolchain, `.cargo/config.toml`,
+   `flake.lock`, `flake.nix`, `rs/kio/`, `rs/kongest/`, `rs/moq-crypto/`,
+   `rs/workspace-hack/`, or `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
    first applied to the base, so rows they add count on both sides; when they
    do not apply or do not build there, those rows show as head only and
    nothing judges them. A `*_negotiated` row counts a connection that
@@ -691,8 +722,8 @@ the NMI watchdog holds one). It also refuses when repetitions of one binary
 spread more than 3% (0.6% on a quiet host), or copies of one side more than 15%
 (placement alone moved them up to 9% in cycles and 12% in refills). Those mean
 the host was not quiet, and it names how busy the pinned CPU's SMT sibling was.
-The hardware pass needs the quiet measurement host (`quest/0.22.0/kuic-perf/README.md`)
-and takes about 15 minutes, plus the relay rounds.
+The hardware pass needs a quiet measurement host and takes about 15 minutes,
+plus the relay rounds.
 
 ### Fan-out
 

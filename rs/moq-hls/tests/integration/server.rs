@@ -464,3 +464,48 @@ async fn a_fallback_grid_outlives_a_later_declared_interval() {
 		"the rendition was rebuilt on another grid"
 	);
 }
+
+/// 2 s GOPs on a millisecond track key their groups 0, 2000, 4000, and moq-lite-05 and 06 name the
+/// keys between as they would a lost group. An export lists every whole segment all the same,
+/// whether its cursor opens before the media or after it.
+#[tokio::test(start_paused = true)]
+async fn sparse_group_keys_list_every_segment() {
+	for (version, late, first) in [
+		("moq-lite-05", false, 0),
+		("moq-lite-06", false, 0),
+		("moq-lite-07", false, 0),
+		// A moq-lite-05 join starts at the live edge, the group at 12 s.
+		("moq-lite-05", true, 3),
+		("moq-lite-06", true, 0),
+		("moq-lite-07", true, 0),
+	] {
+		let context = format!("{version}, late {late}");
+		let pair = Pair::new(version.parse().unwrap(), Default::default()).await;
+		let mut publisher = Publisher::new(&pair.publisher, "live", Default::default());
+		let written = if late { 13 } else { 0 };
+		publisher.write(0, written, 1);
+		let server = pair.server();
+		let mut cursor = rendition(&server, "live").await.segments();
+		let mut demand = publisher.media.as_ref().expect("open").demand();
+		let publish = async {
+			while !demand.wanted_changed().await.expect("track open") {}
+			// Segments are cut on a 4 s grid, so the frame at 24 s completes segment 5.
+			for second in written..25 {
+				publisher.write(second, second + 1, 1);
+				kio::clock::sleep(Duration::from_secs(1)).await;
+			}
+		};
+		let read = async {
+			for number in first..6 {
+				let segment = kio::clock::timeout(2 * TIMEOUT, cursor.next())
+					.await
+					.unwrap_or_else(|_| panic!("{context}: segment {number} was never listed"))
+					.unwrap_or_else(|err| panic!("{context}: segment {number}: {err}"))
+					.expect("a segment");
+				assert_eq!(segment.segment, number, "{context}");
+				assert!(segment.media.is_some(), "{context}: segment {number} is a gap");
+			}
+		};
+		tokio::join!(publish, read);
+	}
+}

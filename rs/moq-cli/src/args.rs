@@ -945,6 +945,15 @@ pub enum ImportSource {
 }
 
 impl ImportSource {
+	/// Whether this source expands one configured broadcast into numbered program broadcasts.
+	pub(crate) fn is_program_all(&self) -> bool {
+		match self {
+			Self::Ts(args) => args.program == Some(TsProgram::All),
+			Self::Srt(args) => args.program == Some(TsProgram::All),
+			_ => false,
+		}
+	}
+
 	/// The stdin container format, when this source is one of the container formats.
 	pub fn stdin_format(&self) -> Option<PublishFormat> {
 		Some(match self {

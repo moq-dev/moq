@@ -287,13 +287,17 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		.context("`transcode` requires a relay: pass --connect <url>")?;
 	let publish = moq_tokio::origin::spawn();
 	let remote = moq_tokio::origin::spawn();
-	let session = net
+	let dialing = net
 		.client(&moq)?
 		.with_publisher(&publish)
 		.with_subscriber(remote.clone())
-		.connect(url)
-		.await
-		.context("failed to connect")?;
+		.connect(url);
+	let check = crate::enforce_publish_grant(
+		dialing.clone(),
+		moq.target.tokens.clone(),
+		vec![crate::ExplicitPublish::Broadcast(output_path.clone())],
+	);
+	let session = dialing.await.context("failed to connect")?;
 
 	// Point the derivative catalog at the source renditions so players fetch them from the
 	// source directly. An empty reference would name the derivative broadcast itself, which
@@ -311,11 +315,12 @@ pub async fn run(moq: MoqSide, args: Args, net: Net) -> anyhow::Result<()> {
 		config,
 	};
 	// The follower stops once the session closes, whose error is the verdict.
-	following
-		.run(async {
+	tokio::select! {
+		result = following.run(async {
 			let _ = session.closed().await;
-		})
-		.await?;
+		}) => result?,
+		result = check => result?,
+	}
 	Ok(session.closed().await?)
 }
 

@@ -4169,6 +4169,9 @@ impl WatchMedia {
 					}
 					let groups = self.groups.as_mut().expect("subscribed above");
 					follow.try_prove_pending(&self.rendition, groups, waiter);
+					// Before moq-lite-07, a drop names skipped keys and lost groups alike, so on the
+					// untimed copy it leaves, a hole that can't be recovered is no evidence of loss.
+					let timed = self.source.as_ref().is_none_or(|source| source.timed);
 					let note_unproven =
 						|follow: &mut Follow, span: &Span, groups: &index::Reader, hole: std::ops::Range<u64>| {
 							let rem = follow.clip_group_end(hole);
@@ -4177,7 +4180,7 @@ impl WatchMedia {
 							}
 							if span.is_skipped(rem.clone()) {
 								follow.record_recovered_skip(&self.rendition, groups, rem);
-							} else if !groups.is_skipped(rem.clone()) {
+							} else if timed && !groups.is_skipped(rem.clone()) {
 								follow.record_unproven(&self.rendition, rem);
 							}
 						};
@@ -4300,7 +4303,12 @@ impl WatchMedia {
 							if skipped {
 								continue;
 							}
-							let rem = follow.clip_group_end(range);
+							let mut rem = follow.clip_group_end(range);
+							// A group that lands below the last one read, such as a join's backlog,
+							// is reported once it is too late to place.
+							if let Some(last) = follow.last_group {
+								rem.start = rem.start.max(last.saturating_add(1));
+							}
 							if rem.is_empty() || groups.is_skipped(rem.clone()) {
 								continue;
 							}

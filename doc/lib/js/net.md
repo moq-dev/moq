@@ -48,6 +48,7 @@ route.announce();
 - **Subscriptions & `maxAge`**: `track.subscribe()` defaults to live edge only (`max: 0`). Authored tracks default to `maxAge: 0`; set a larger duration (or `null` for unlimited) if late joiners or fetches need history. Pass `{ ranges: [...] }` for time seeks, history, or live joins.
 - **Group errors are gaps**: an error from a group's `readFrame()` ends only that group; continue reading the next group. Never match on error codes.
 - **In-band auth (`moq-lite-07`)**: `connection.auth` is a signal holding the auth handle, `undefined` while disabled. Inspect `connection.auth.peek()?.grant`, and call `connection.auth.peek()?.add(token)` or update the `tokens` signal to renew credentials without reconnecting, and track status via `connection.watch(token)` / `connection.answered()`.
+- **Publish grants**: an uncovered local broadcast is withheld and logged until a grant covers it. The connection stays up, requests for it are refused, and pending token answers settle before the check.
 - **Bandwidth & multi-CDN**: use `connection.allocator` to share uplink estimates across publishers, `connection.viewers` to share downlink estimates across players, and `origin.withPriority(rank)` + `{ cost }` to rank multiple relay/CDN connections ([Multiple CDNs](/concept/moq-lite#multiple-cdns)).
 - **Streaming large frames**: write and read arbitrarily large frames incrementally without buffering the whole frame in memory:
 

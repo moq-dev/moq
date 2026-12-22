@@ -27,10 +27,6 @@ What to prototype and measure:
 
 Public API: none (spike). Wire: none.
 
-## Required
-
-- [Idle session polls](/quest/0.22.x/idle-session-polls.md) - removes a cost the spike's baseline would otherwise include
-
 ## Related
 
 - [Track lock passes](/quest/0.22.x/relay-track-lock.md) - lock work on the pull path; a win here narrows it to bounded reads

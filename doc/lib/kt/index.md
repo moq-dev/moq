@@ -32,7 +32,7 @@ import dev.moq.*
 import dev.moq.media.*
 
 // Subscribe. The Flow is live, so run it in its own coroutine.
-Moq.connect("https://relay.example.com", ClientConfig(tls = ClientTls(roots = listOf("ca.pem")))).use { moq ->
+Moq.connect("https://relay.example.com", ClientConfig(tls = ClientTls(roots = listOf("ca.pem")))) { moq ->
     moq.announced(AnnounceConfig(prefix = "live")).updates().collect { event ->
         // A path stays present across publisher restarts: hold moq.follow(path) to be handed
         // each new run, or null once it goes offline.
@@ -53,7 +53,7 @@ Moq.connect("https://relay.example.com", ClientConfig(tls = ClientTls(roots = li
 ```kotlin
 // Publish encoded frames, or raw pixels with the codec inside the binding.
 // opusInit, packets, pts, and rgba come from your encoder or capture source.
-Moq.connect("https://relay.example.com").use { moq ->
+Moq.connect("https://relay.example.com") { moq ->
     // Hidden until the catalog is filled; hold the route while it should stay announced.
     val route = moq.route("my-stream.hang", RouteOptions(hidden = true))
     val broadcast = route.broadcast()
@@ -80,8 +80,6 @@ Moq.connect("https://relay.example.com").use { moq ->
     video.finish()
     viewerDone.await()  // Your app signals when the viewer finishes reading.
     broadcast.end()
-    moq.shutdown()
-    moq.session.closed()
 }
 ```
 
@@ -89,7 +87,7 @@ Moq.connect("https://relay.example.com").use { moq ->
 
 See [What every binding can do](/lib/#what-every-binding-can-do) and [Layers](/lib/layers) for the shared API (`dev.moq`, `dev.moq.media`, `dev.moq.json`, `dev.moq.audio`, `dev.moq.video`).
 
-- **Lifecycle**: call `broadcast.end()` to terminate a broadcast immediately (`close()` only drops one handle). Call `moq.shutdown()` + `moq.session.closed()` for a graceful drain (`use { }` / `Moq.close()` cancels immediately without blocking the UI thread). Call `close()` (or `use { }`) on decoded video frames promptly.
+- **Lifecycle**: call `broadcast.end()` to terminate a broadcast immediately (`close()` only drops one handle). `Moq.connect(url) { moq -> ... }` drains finished tracks before returning, unless the block throws or is cancelled. `Moq.connect(url).use { }` / `Moq.close()` cancels immediately without blocking the UI thread; to drain one, call `moq.shutdown()` + `moq.session.closed()` first. Call `close()` (or `use { }`) on decoded video frames promptly.
 - **Concurrency**: make one suspending video encoder call at a time per object (`MoqException.Busy` on overlap). Dispatch UI updates to `Dispatchers.Main`.
 - **Timestamps**: exact `Timestamp(value, scale)` records (or `Timestamp.unscaled(key)` on untimed tracks); use `CatalogProducer.now()` for the broadcast clock.
 - **Stats**: `session.stats()` reports `version`, `rtt`, `estimatedSendRateBps`, `bytesSent`, `bytesReceived`, `bytesLost`, `packetsSent`, `packetsReceived`, `packetsLost`, and `datagramsUnrouted` (`null` when unavailable). Use `session.recvBandwidth()` or `moq.viewers()` for receive-rate estimates.

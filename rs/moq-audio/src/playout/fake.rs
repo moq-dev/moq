@@ -34,6 +34,7 @@ pub(super) struct Played {
 /// The window and speaker in one, recording instead of presenting.
 #[derive(Clone, Default)]
 pub(super) struct Recorder {
+	pub output: Option<Duration>,
 	state: Arc<Mutex<State>>,
 }
 
@@ -66,6 +67,7 @@ impl Output for Recorder {
 			state.sinks - 1
 		};
 		Ok(FakeSink {
+			output: self.output,
 			state: self.state.clone(),
 			id,
 			stride: input.layout.channels() as usize * size_of::<f32>(),
@@ -99,6 +101,7 @@ const CUSHION: Duration = Duration::from_millis(40);
 
 /// A speaker draining in real time from the moment the sink opens.
 pub(super) struct FakeSink {
+	output: Option<Duration>,
 	state: Arc<Mutex<State>>,
 	id: usize,
 	stride: usize,
@@ -210,9 +213,8 @@ impl Sink for FakeSink {
 		self.resuming = true;
 	}
 
-	/// A device that has not reported its latency, as before its first callback.
 	fn output_latency(&self) -> Option<Duration> {
-		None
+		self.output
 	}
 
 	fn room(&self) -> Duration {

@@ -58,6 +58,7 @@ async fn viewer(url: url::Url, name: &str) -> (Player, moq_tokio::Connection) {
 		origin: feedback,
 		name: name.parse().unwrap(),
 		connection: Some(connection.monitor()),
+		grant: None,
 		recv_bandwidth: Some(connection.recv_bandwidth_weak()),
 	};
 	let mut format = moq_watch::audio::Format::default();

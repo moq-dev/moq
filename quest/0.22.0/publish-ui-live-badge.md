@@ -29,9 +29,8 @@ or failing to encode.
   (`js/publish/src/element.ts:74,107-111`; do not add `"never"`). While not
   announced (for example while `announce="source"` waits for encoders to
   settle), show a non-live status naming the reason rather than `LIVE`.
-- **Grant**: after
-  [Withhold broadcasts outside the session publish grant](/quest/0.22.0/grant-withholding.md),
-  an ungranted broadcast name no longer closes the connection. Compare
+- **Grant**: an ungranted broadcast name is withheld without closing the
+  connection. Compare
   `publish.broadcast.in.name` against `connection.auth` -> `auth.grant`
   (`grant.publish.matches(name)` when a grant is present; leave protocols or
   states with `grant === undefined` unaffected until a grant arrives). When
@@ -65,10 +64,6 @@ or failing to encode.
 
 Public API: none (UI behavior fix; no new public signal on `MoqPublish`). Wire:
 none.
-
-## Required
-
-- [Withhold broadcasts outside the session publish grant](/quest/0.22.0/grant-withholding.md) - ungranted publishes keep the session open, so the badge must check the session grant directly
 
 ## Closes
 

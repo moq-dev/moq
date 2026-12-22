@@ -251,8 +251,8 @@ Each endpoint SHOULD open an empty-token Auth Stream at session start to learn t
 
 - Acceptor replies with `AUTH_OK` (replacing any prior grant on that stream; scope widens *before* sending `AUTH_OK`) or `AUTH_ERROR` followed by FIN (refusing or revoking the grant). Unsupported in-band auth or unrepresentable grants send `AUTH_ERROR(NOT_SUPPORTED)` + FIN (a pre-reply reset is also treated as unsupported).
 - Opener withdraws a token by closing/resetting its side.
-- Active scope is the union of all open Auth Stream grants; shrinking scope SHOULD withdraw uncovered announcements and reset uncovered subscriptions with `UNAUTHORIZED`.
-- Presenters MUST NOT send requests outside their known union while any non-empty token is unanswered (empty tokens do not block), and wait likewise before closing with `UNAUTHORIZED` over an uncovered announcement. Renewals wait for the new token's `AUTH_OK` before closing the old stream.
+- Active scope is the union of all open Auth Stream grants; shrinking scope SHOULD withdraw uncovered announcements and reset uncovered subscriptions with `UNAUTHORIZED`. A publisher MUST withhold a broadcast its grant does not cover, SHOULD log an error naming it, and MUST NOT close the session over it. It announces the broadcast once a later grant covers it.
+- Presenters MUST NOT send requests outside their known union while any non-empty token is unanswered (empty tokens do not block), and wait likewise before reporting an uncovered broadcast. Renewals wait for the new token's `AUTH_OK` before closing the old stream.
 
 ### Goaway {#goaway}
 Either endpoint opens stream `0x5` and sends one `GOAWAY` (optional `New Session URI` from servers only) to initiate graceful shutdown, then FINs when ready to close.
@@ -1128,6 +1128,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added the Auth Stream (`0x7`) with `AUTH`, `AUTH_OK` (prefix grants with `Expires <= 2^53-1`, no `*` wildcards), and `AUTH_ERROR` (transient retry codes vs terminal decisions).
+- A broadcast outside the publish grant is withheld and logged instead of closing the session.
 
 ### Paths and Routing {#changelog-07-routing}
 {:numbered="false"}

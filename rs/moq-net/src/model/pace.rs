@@ -27,9 +27,10 @@ use std::sync::{
 use std::task::Waker;
 
 use super::cache;
-use super::group::MAX_CACHE_BYTES;
+use super::group::{ENTRY_HEAP, Entry, Log, MAX_CACHE_BYTES};
 #[cfg(any(test, feature = "async"))]
 use crate::transport::ReceiveWindow;
+use crate::util::SendCell;
 
 /// The furthest a paced writer runs ahead of its group's fastest reader: half the live
 /// tail, so the other half stays behind the fastest reader for slower ones.
@@ -56,6 +57,10 @@ pub(crate) fn window(receive: Option<ReceiveWindow>) -> u64 {
 
 /// One group copy's reader progress, shared by its writer and every cursor.
 pub(super) struct Pace {
+	// The copy's committed frames, here so every cursor reads them without the group's lock
+	// and a one-frame group allocates no storage of its own. The cell proves an entry `Send + Sync`
+	// once here, so the session driver's proof stays within the default recursion limit.
+	pub(super) log: SendCell<Log<Entry>>,
 	// Where the last frame the fastest reader took ends.
 	read: AtomicU64,
 	// Where the last committed frame ends.
@@ -87,6 +92,7 @@ pub(super) struct Pace {
 impl Default for Pace {
 	fn default() -> Self {
 		Self {
+			log: SendCell::default(),
 			read: AtomicU64::default(),
 			written: AtomicU64::default(),
 			front: AtomicU64::default(),
@@ -311,11 +317,8 @@ impl Pace {
 	fn snapshot(&self, window: &mut cache::Window) {
 		window.readers = self.joined.load(Ordering::Relaxed);
 		window.written = self.written();
-		// The log's first slot is already pinned in the entry overhead.
-		window.front = self
-			.read()
-			.max(self.front.load(Ordering::Acquire))
-			.max(kio::log::Writer::<super::group::Entry>::ENTRY_HEAP as u64);
+		// The log's inline slot is already pinned in the entry overhead.
+		window.front = self.read().max(self.front.load(Ordering::Acquire)).max(ENTRY_HEAP);
 	}
 
 	/// Flush any partial batch at the end of a copy.

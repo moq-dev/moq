@@ -48,6 +48,7 @@ moq --connect https://relay.example.com/rooms/1 --connect-token "$TOKEN" --broad
 
 - **Stdin formats (`ts`, `fmp4`, `mp4`, `flv`, `h264`)**: preserve source timestamps and publish as fast as stdin delivers (use `ffmpeg -re` for real-time file playback). Raw `h264` carries no timestamps, so its frames are stamped as they arrive. Use `import fmp4 --cmaf` to preserve CMAF fragments verbatim. For regular MP4 files with `moov` at the end (>64 MiB), move `moov` first with `ffmpeg -i in.mp4 -c copy -movflags +faststart out.mp4`. See [MPEG-TS](/bin/ts) for TS specifics.
 - **RTSP (`import rtsp`)**: pulls H.264/H.265 + AAC from IP cameras over outbound RTSP without re-encoding and reconnects automatically on drops. See [IP camera dashboards](/concept/use-case/cameras).
+- **Gateway memory**: each publisher a gateway takes (RTMP, SRT, RTSP, WebRTC, or HLS) holds at most 256 MiB, plus the frame being written, across the newest groups of its tracks. Past that it loses its own cached frames, never another publisher's, and keeps publishing.
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast camera.hang \
@@ -188,7 +189,7 @@ moq --cluster-lan --cluster-lan-secret /etc/moq/cluster.key import capture
 
 ```bash
 moq auth generate --algorithm ES384 --out private.jwk --public public.jwk
-moq auth sign --key private.jwk --root rooms/123 --publish alice --subscribe '' > alice.jwt
+moq auth sign --key private.jwk --root rooms/123 --publish alice.hang --subscribe '' > alice.jwt
 moq auth verify --key public.jwk --in alice.jwt
 moq auth serve --listen 127.0.0.1:4440 --key-dir keys/ --public-subscribe anon
 moq auth sessions --internal-url http://127.0.0.1:9101
@@ -196,6 +197,8 @@ moq auth revalidate --internal-url http://127.0.0.1:9101 --prefix demo
 ```
 
 See [Authentication](/bin/relay/auth).
+
+On `moq-lite-07` (the default), an explicit `import` or `transcode` publish outside the session grant exits non-zero and names the broadcast. Optional viewer feedback from `play --echo` or `export --echo` logs a warning and keeps the operation running when its feedback publish is uncovered.
 
 ## Retention and latency
 

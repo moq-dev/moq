@@ -860,7 +860,10 @@ pub(crate) async fn serve_publish(mut socket: Connection, import: Import<'_>) ->
 async fn ingest(socket: &mut Connection, import: Import<'_>) -> Result<crate::ts::Publisher> {
 	let selection = import.selection()?;
 	let path = import.broadcast.as_str();
-	let mut publisher = crate::ts::Publisher::new(import.publisher, path, import.ingest.catalog(), selection)?;
+	// A budget of its own, so this publisher's newest groups never crowd out another's.
+	let limited = (import.ingest.live_edges).map(|limit| import.publisher.clone().with_live_edges(Some(limit)));
+	let origin = limited.as_ref().unwrap_or(import.publisher);
+	let mut publisher = crate::ts::Publisher::new(origin, path, import.ingest.catalog(), selection)?;
 	let mut limit = import.rate;
 	let mut meter = Meter::new(limit.as_mut().and_then(|limit| limit.get()), Instant::now());
 	loop {

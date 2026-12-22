@@ -187,6 +187,11 @@ impl Prefetch {
 	) -> Result<Option<Inflate>> {
 		let sized = state.sized();
 		self.reset(sized && (raw || state.meta));
+		// A reader parking at the edge finds nothing: locking the log to see that would hold up
+		// every other one waiting on the group's guard.
+		if index >= state.committed() {
+			return Ok(None);
+		}
 		let end = index.saturating_add(budget.min(Self::CAP));
 		// Below the stored slices, a plain read takes the inflated copy's frames as they are.
 		if index < state.held()
@@ -200,8 +205,9 @@ impl Prefetch {
 		// A plain read of a compressed group takes at most one tail's worth of inflated
 		// bytes, which the inflated copy holds until the batch takes them out.
 		let mut inflated = 0u64;
-		let count = state
-			.entries(index, end)
+		let entries = state.frames();
+		let count = entries
+			.range(index, end)
 			.enumerate()
 			.take_while(|(at, entry)| {
 				inflated = inflated.saturating_add(entry.inflated);
@@ -214,37 +220,34 @@ impl Prefetch {
 			_ => None,
 		};
 		let mut end = 0;
-		for entry in state.entries(index, index + count) {
+		for entry in entries.range(index, index + count) {
 			end = self.push(entry, sized && (raw || state.meta));
 		}
+		drop(entries);
 		// The batch is the reader's whatever the group sheds, so it counts as taken.
 		state.pace.took(end);
 		Ok(job)
 	}
 
-	/// Refill with up to `budget` of the completed frames from `index` on, reading the
+	/// Refill with up to `budget` of the completed frames from `index` on, reading `pace`'s
 	/// log without the group's guard, and return how many. A plain read of a `compressed`
 	/// group inflates under the guard instead, through [`Self::fill`].
 	///
-	/// The batch is the reader's whatever the group sheds, so it reports it taken to `pace`.
-	pub(super) fn fill_log(
-		&mut self,
-		log: &mut kio::log::Reader<Entry>,
-		pace: &Pace,
-		index: usize,
-		budget: usize,
-		compressed: bool,
-	) -> usize {
+	/// The batch is the reader's whatever the group sheds, so it reports it taken.
+	pub(super) fn fill_log(&mut self, pace: &Pace, index: usize, budget: usize, compressed: bool) -> usize {
 		self.reset(compressed);
-		let mut read = log.read();
+		let Some(log) = pace.log.read_from(index) else {
+			return 0;
+		};
 		let mut end = 0;
-		for index in (index as u64..=u64::MAX).take(budget.min(Self::CAP)) {
+		for index in (index..=usize::MAX).take(budget.min(Self::CAP)) {
 			// Evicted or not yet committed: the guard resolves which.
-			let Ok(Some(entry)) = read.get(index) else {
+			let Some(entry) = log.get(index) else {
 				break;
 			};
 			end = self.push(entry, compressed);
 		}
+		drop(log);
 		pace.took(end);
 		self.len()
 	}

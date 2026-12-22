@@ -25,6 +25,11 @@ task_cache = "public"
 paths = ["rs/Cargo.nix"]
 command = ["nix", "run", ".#cargo-nix-land"]
 
+[land.landing_checks.kuic]
+workflow = "kuic-landing.yml"
+artifact = "kuic-landing"
+file = "result.json"
+
 # The JS packages' type checks, builds, API reports, and dist checks, cached per package. A change
 # reaches the packages whose files it touches and their dependents, as sh/js/workspace.py selects
 # them; `inputs` holds the rest of the dispatcher's js scope, which no package owns, so a change
@@ -360,7 +365,14 @@ run = "python3 bench/targets.test.py"
 [tests.tooling-kuic]
 tier = "pr"
 tags = ["tooling"]
-paths = ["bench/kuic.test.py", "bench/kuic.py", "bench/legacy_fuzz.py", "rs/kuic/Cargo.toml"]
+paths = [
+    "bench/kuic.test.py",
+    "bench/kuic.py",
+    "bench/kuic_landing.py",
+    ".github/workflows/kuic-landing.yml",
+    "bench/legacy_fuzz.py",
+    "rs/kuic/Cargo.toml",
+]
 run = "python3 bench/kuic.test.py"
 
 [tests.tooling-legacy-fuzz]

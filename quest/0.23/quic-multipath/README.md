@@ -183,7 +183,7 @@ What that means for a deployment:
 
 Every child of this epic that changes kuic follows the Performance rule in
 `rs/kuic/AGENTS.md`, with the procedure in
-[the kuic-perf epic](/quest/0.22.0/kuic-perf/README.md). A connection that
+the [kuic performance procedure](/bench/README.md#kuic). A connection that
 negotiated multipath is counted against the merge-base like every other
 row. In addition:
 
