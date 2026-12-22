@@ -1993,13 +1993,7 @@ impl Misses {
 		self.expiry = Some(expiry);
 	}
 
-	fn settle_expired(
-		&mut self,
-		drift: &Drift,
-		given_up: &mut GivenUp,
-		stale: RangeSet<u64>,
-		arrived: RangeSet<u64>,
-	) {
+	fn settle_expired(&mut self, drift: &Drift, given_up: &mut GivenUp, stale: RangeSet<u64>, arrived: RangeSet<u64>) {
 		if stale.is_empty() && arrived.is_empty() {
 			return;
 		}

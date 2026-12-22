@@ -22735,7 +22735,19 @@ fn a_range_added_behind_a_caught_up_read_is_told_of_an_expired_group() {
 		drops
 	};
 	let told = drops(&mut subscriber);
-	assert!(matches!(told[..], [(ops::Range { start: 5_000, end: 5_001 }, _)]), "{told:?}");
+	assert!(
+		matches!(
+			told[..],
+			[(
+				ops::Range {
+					start: 5_000,
+					end: 5_001
+				},
+				_
+			)]
+		),
+		"{told:?}"
+	);
 	assert_eq!(told, drops(&mut fresh));
 }
 
@@ -22765,7 +22777,11 @@ fn a_range_added_behind_a_caught_up_read_is_told_of_an_aborted_group() {
 			})
 			.unwrap();
 		assert_eq!(drain_groups(&mut subscriber), Vec::<u64>::new());
-		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((0..1, Hole::Drop)), "{later}");
+		assert_eq!(
+			subscriber.poll_drop(&waiter),
+			Poll::Ready((0..1, Hole::Drop)),
+			"{later}"
+		);
 	}
 }
 

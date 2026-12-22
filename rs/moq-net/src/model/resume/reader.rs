@@ -2392,7 +2392,10 @@ impl Reader {
 	fn folded(record: &Record, run: &std::ops::Range<u64>) -> std::ops::Range<u64> {
 		let folded = record.delivered.unreported();
 		let (start, end) = (run.start.max(folded.start), run.end.min(folded.end));
-		(start < end).then(|| record.first_untold(start..end)).flatten().unwrap_or_default()
+		(start < end)
+			.then(|| record.first_untold(start..end))
+			.flatten()
+			.unwrap_or_default()
 	}
 
 	/// Drop `run`, which `record` already handed out or passed, unreported. A key-order
@@ -2502,6 +2505,7 @@ impl Reader {
 		// Resolved as the reader first had them: the newest copy's resolution starts at its
 		// resume point, and a bounded copy's own ends at its earlier cap.
 		let resolved = self.window().resolved_by_key();
+		kio::sim_sometimes!("a backfill asks a new route for what lies under its resume point");
 		// A later resume point widens the route's backfill rather than asking again, so flaps
 		// over a gap keep one per route, reading again one that ran out. Waited for as long as a
 		// new one would be.
@@ -2631,7 +2635,8 @@ impl Reader {
 			let through = (self.mirrored.ranges()[key].end).map_or(u64::MAX, |end| end.saturating_add(1));
 			let groups = time..resumed?.min(through).max(time);
 			let mut missing = (delivered.gaps(groups.clone())).chain(delivered.unjudged(&groups));
-			missing.any(|gap| gap.start == time || self.skipped_in(gap.clone(), waiter).gaps(&gap).next().is_some())
+			missing
+				.any(|gap| gap.start == time || self.skipped_in(gap.clone(), waiter).gaps(&gap).next().is_some())
 				.then_some(time)
 		};
 		let owed: BTreeMap<u64, u64> = (raised.iter())

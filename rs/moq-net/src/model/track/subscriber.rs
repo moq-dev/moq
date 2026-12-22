@@ -1032,10 +1032,7 @@ impl Subscriber {
 		let state = cursor.state.read();
 		// A finite budget skips the cache below its floor at once, so it is not unread.
 		let asked = cursor.filter.window.budget();
-		let floor = cursor
-			.floor()
-			.max(state.cache_floor(asked.widest()))
-			.max(unread.start);
+		let floor = cursor.floor().max(state.cache_floor(asked.widest())).max(unread.start);
 		let budget = asked.clamped(state.max_age_bound());
 		let local = unread
 			.after_expiry

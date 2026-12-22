@@ -458,6 +458,7 @@ impl TrackState {
 	/// one a fill holds for its reader, is lost to the cache, so a reader yet to take it asks
 	/// again while a fill could hold it.
 	pub(super) fn evict_for_debt(&mut self, key: u64) {
+		kio::sim_sometimes!("a group is evicted under pressure");
 		let slot = self.data.lookup.get(&key).expect("a cached group");
 		let (size, fed) = (slot.cache_size(), slot.visible);
 		if fed {
@@ -571,6 +572,7 @@ impl TrackState {
 		if !self.archive_expired(key) && !self.unfed_expired(key, opened) {
 			return false;
 		}
+		kio::sim_sometimes!("a group outlives its max age with no feed");
 		let slot = self.data.lookup.get(&key).expect("a cached group");
 		if slot.visible {
 			self.lose(key, slot.cache_size());
@@ -661,10 +663,12 @@ impl TrackState {
 			self.trim_stamps(key);
 		}
 		if self.data.eviction.departed.range(below..key).next().is_none() {
-			self.data
-				.eviction
-				.departed
-				.insert(key, Departed { arrived: slot.succeeded });
+			self.data.eviction.departed.insert(
+				key,
+				Departed {
+					arrived: slot.succeeded,
+				},
+			);
 			self.forget_departed_above(key);
 		}
 	}

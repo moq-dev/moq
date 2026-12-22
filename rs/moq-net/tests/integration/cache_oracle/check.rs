@@ -90,7 +90,8 @@ pub fn same(case: &Case, report: &Report) {
 					continue;
 				}
 				assert!(
-					max_age.is_none_or(|max_age| (report.unspent(read.hops, start, group.at, max_age)).next().is_some()),
+					max_age
+						.is_none_or(|max_age| (report.unspent(read.hops, start, group.at, max_age)).next().is_some()),
 					"read {index} {read}: a warm relay served group {start} past the reader's max age"
 				);
 				match cold.groups.get(&start) {
@@ -102,7 +103,9 @@ pub fn same(case: &Case, report: &Report) {
 			// may still take it whole from a hop that had not sent it.
 			let narrowest = read.narrowest().unwrap_or(Duration::MAX);
 			let cut: Vec<u64> = (warm.groups.iter())
-				.filter(|(start, said)| matches!(said.2, Some(Closed::Failed(_))) && cold.groups.get(start) != Some(said))
+				.filter(|(start, said)| {
+					matches!(said.2, Some(Closed::Failed(_))) && cold.groups.get(start) != Some(said)
+				})
 				.filter(|(start, _)| report.outlived(**start, report.ended, narrowest))
 				.map(|(start, _)| *start)
 				// Or one whose end, by saying how short it was, made it that old already.
@@ -116,7 +119,8 @@ pub fn same(case: &Case, report: &Report) {
 			if let Some(max_age) = max_age {
 				let warm = &warm.groups;
 				(cold.groups).retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
-				(direct.groups).retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
+				(direct.groups)
+					.retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
 			}
 		}
 		// A join its first route went away before placing is placed anew by the next, whose
@@ -146,7 +150,8 @@ pub fn same(case: &Case, report: &Report) {
 			&& (read.tunes.iter()).any(|(_, tune, _)| tune.max_age.is_none_or(|wide| own < wide))
 		{
 			for said in [&mut direct, &mut cold] {
-				said.groups.retain(|start, _| warm.groups.contains_key(start) || !report.folded(*start));
+				said.groups
+					.retain(|start, _| warm.groups.contains_key(start) || !report.folded(*start));
 			}
 		}
 		assert_eq!(
@@ -230,7 +235,11 @@ impl Asked {
 		let tuned = self.tunes.iter().map(|(_, tune, _)| tune.max_age);
 		let ages: Vec<_> = std::iter::once(self.live()?).chain(tuned).collect();
 		let bounded = ages.iter().any(Option::is_some);
-		bounded.then(|| ages.into_iter().collect::<Option<Vec<_>>>().and_then(|ages| ages.into_iter().max()))
+		bounded.then(|| {
+			ages.into_iter()
+				.collect::<Option<Vec<_>>>()
+				.and_then(|ages| ages.into_iter().max())
+		})
 	}
 
 	/// The narrowest max age its live join ever had, if any bounded it.
@@ -627,24 +636,29 @@ impl Report {
 		let group = &self.truth.groups[&start];
 		let until = group.end.as_ref().map_or(at, |end| end.at.min(at));
 		let fed = self.reads.iter().filter(|read| read.at <= until);
-		let narrowest = fed.filter_map(Asked::narrowest).chain([max_age]).min().unwrap_or(max_age);
+		let narrowest = fed
+			.filter_map(Asked::narrowest)
+			.chain([max_age])
+			.min()
+			.unwrap_or(max_age);
 		group.live(at) && !self.outlived(start, until, narrowest)
 	}
 
 	/// When each copy of group `start` the relay `hops` past the publisher may serve at `at` under
 	/// `max_age` arrived there: it has neither sat a whole max age nor been superseded for one, or
 	/// a live feed says nothing came after it.
-	fn unspent(
-		&self,
-		hops: usize,
-		start: u64,
-		at: Duration,
-		max_age: Duration,
-	) -> impl Iterator<Item = Duration> + '_ {
-		let arrivals = move || self.arrivals[hops - 1].iter().filter(move |(arrived, _)| *arrived <= at);
+	fn unspent(&self, hops: usize, start: u64, at: Duration, max_age: Duration) -> impl Iterator<Item = Duration> + '_ {
+		let arrivals = move || {
+			self.arrivals[hops - 1]
+				.iter()
+				.filter(move |(arrived, _)| *arrived <= at)
+		};
 		// One still open when the hop let its feed go is reset there, and arrives anew after.
 		let reset = move |arrived: Duration, start: u64| {
-			let open = self.truth.groups[&start].end.as_ref().is_none_or(|end| end.at > arrived);
+			let open = self.truth.groups[&start]
+				.end
+				.as_ref()
+				.is_none_or(|end| end.at > arrived);
 			open && arrivals().any(|(again, key)| *key == start && *again > arrived)
 		};
 		// One that came less than a max age ago is not cut short here yet, whatever it was above.
@@ -673,7 +687,11 @@ impl Report {
 		};
 		let from = ended.at.max(arrived + max_age) + SETTLE;
 		// Nothing but a reader leaving lets a feed go.
-		let left = self.reads.iter().filter_map(|read| read.cancelled).map(|left| left + SETTLE);
+		let left = self
+			.reads
+			.iter()
+			.filter_map(|read| read.cancelled)
+			.map(|left| left + SETTLE);
 		(left.filter(|left| *left > from).chain([from])).any(|looked| {
 			let later = |(came, key): &(Duration, u64)| *key > start && *came <= looked;
 			looked < at && !self.fed(hops, looked) && !self.arrivals[hops - 1].iter().any(later)

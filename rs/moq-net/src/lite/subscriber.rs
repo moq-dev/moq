@@ -4419,8 +4419,7 @@ impl SubStream {
 		let (edit, added) = self.live.edit_keyed(&keyed, |id| (kind_of(id), stale.contains(&id)))?;
 		let live = &self.live;
 		let last = self.starts.last_key_value().map(|(&id, _)| id);
-		self.starts
-			.retain(|id, _| Some(*id) == last || live.get(*id).is_some());
+		self.starts.retain(|id, _| Some(*id) == last || live.get(*id).is_some());
 		self.join_ticks.retain(|id, _| live.get(*id).is_some());
 		self.join_budgets.retain(|id, _| live.get(*id).is_some());
 		if self.started.is_some() {
@@ -7480,6 +7479,7 @@ impl ServeLoop {
 				if groups.is_empty() {
 					return Ok(());
 				}
+				kio::sim_sometimes!("a subscription is told SUBSCRIBE_DROP");
 				let now = serve.subscriber.runtime.now();
 				let version = serve.subscriber.version;
 				if !version.has_track_stream() {
@@ -7521,6 +7521,7 @@ impl ServeLoop {
 				if groups.is_empty() {
 					return Ok(());
 				}
+				kio::sim_sometimes!("a subscription is told SUBSCRIBE_SKIP");
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
@@ -7548,6 +7549,7 @@ impl ServeLoop {
 				if groups.is_empty() {
 					return Ok(());
 				}
+				kio::sim_sometimes!("a subscription is told SUBSCRIBE_OLD");
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}

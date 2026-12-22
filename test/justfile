@@ -394,6 +394,10 @@ route-bench:
 route-race:
     bash ../sh/local.sh bash route-race.sh
 
+# Compare what relays that cached answer against ones that did not, over random scripts from a fresh replayable seed.
+cache-oracle:
+    bash ../sh/local.sh bash cache-oracle.sh
+
 # The TypeScript qmux peer as client and server against the in-tree Rust qmux
 # interop examples, per draft. The manifest path names the in-tree crate, which
 # shares its package name with the 0.6 release its tests interoperate with.

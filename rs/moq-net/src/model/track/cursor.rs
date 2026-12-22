@@ -3920,7 +3920,13 @@ impl Cursor {
 	pub(super) fn poll_head_stale(&self, key: u64, drift: &Drift, waiter: &kio::Waiter) -> Option<Stale> {
 		let budget = drift.budget.at(key);
 		let polled = self.poll(waiter, |state| {
-			Poll::Ready(Ok(state.poll_head_stale(key, &self.servable, budget, drift.floor(), waiter)))
+			Poll::Ready(Ok(state.poll_head_stale(
+				key,
+				&self.servable,
+				budget,
+				drift.floor(),
+				waiter,
+			)))
 		});
 		match polled {
 			Poll::Ready(Ok(stale)) => stale,

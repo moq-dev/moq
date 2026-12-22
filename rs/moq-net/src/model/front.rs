@@ -714,6 +714,7 @@ impl Front {
 
 	fn attach(&mut self, source: u64, candidate: Candidate, actions: &mut Vec<Action>) {
 		if let Some((old, _)) = self.serving.take() {
+			kio::sim_sometimes!("a route is replaced while it serves");
 			actions.push(Action::Detach {
 				source: old,
 				drain: false,

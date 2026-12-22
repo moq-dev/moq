@@ -1662,6 +1662,8 @@ impl Fetching {
 			let state = state.read();
 			(state.data.fills.clone(), state.poll_fetch_cached(key, frames))
 		};
+		kio::sim_sometimes!(cached.is_ready(), "a fetch is answered from the cache");
+		kio::sim_sometimes!(cached.is_pending(), "a fetch asks upstream");
 		let result = match cached.is_pending() {
 			true => queue(&fills, key, &request),
 			false => None,
