@@ -307,9 +307,10 @@ pub(crate) fn serve<M: Media>(
 				name: rung.source,
 				scale: Some(rung.scale),
 				same: false,
+				retire: rung.retire,
 				ending: rung.ending,
 			};
-			timing.serve(producer, dynamic, rung.retire).await;
+			timing.serve(producer, dynamic).await;
 			return Ok(());
 		}
 

@@ -46,10 +46,11 @@ impl Rig {
 			name: NAME.into(),
 			scale: Some(moq_net::Timescale::MILLI),
 			same: false,
+			retire: retired,
 			ending,
 		};
 		let handler = request.requests();
-		let serving = tokio::spawn(timing.serve(request.accept(info()), handler, retired));
+		let serving = tokio::spawn(timing.serve(request.accept(info()), handler));
 		let reader = pending.await.unwrap().ordered();
 		let rig = Self {
 			track,
@@ -179,9 +180,45 @@ async fn it_ends_as_its_rung_does() {
 	assert_eq!(boundary(&mut reader).await, None);
 	rig.serving.await.unwrap();
 
+	// The open group still lands, and nothing after it.
 	let (rig, mut reader) = Rig::new(Range::from(Start::LATEST)).await;
-	write(&rig.track, 0, 10);
-	assert_eq!(boundary(&mut reader).await, Some((0, Some(10))));
+	let open = open(&rig.track, 0);
+	let mut group = reader.next_group().await.unwrap().unwrap();
 	rig.retire.send_replace(true);
+	tokio::task::yield_now().await;
+	write_after(&rig.track, open, 10);
+	assert!(group.next_frame().await.unwrap().is_none());
+	assert_eq!(group.end(), Some(10));
 	rig.serving.await.unwrap();
+}
+
+/// Finish `open` at `end` and write the group after it.
+fn write_after(track: &track::Producer, open: group::Producer, end: u64) {
+	open.finish_at(end).unwrap();
+	write(track, end, end + 10);
+}
+
+/// An open group nobody reads any more is given up, and the source with it. One still read is
+/// kept however long it stays open.
+#[tokio::test(start_paused = true)]
+async fn an_unread_open_group_lets_go_of_the_source() {
+	let clock = kio::clock::Manual::new().install(&tokio::runtime::Handle::current());
+	let (rig, mut reader) = Rig::new(Range::from(Start::LATEST)).await;
+	let demand = rig.track.demand();
+	let _open = open(&rig.track, 0);
+	let group = reader.next_group().await.unwrap().unwrap();
+	drop(reader);
+	let settle = || async {
+		for _ in 0..16 {
+			tokio::task::yield_now().await;
+		}
+	};
+	settle().await;
+	clock.advance(4 * GROUP_STALL).unwrap();
+	settle().await;
+	assert!(demand.wanted(), "a group still read was given up");
+	drop(group);
+	settle().await;
+	clock.advance(GROUP_STALL).unwrap();
+	until_wanted(&demand, false).await.unwrap();
 }

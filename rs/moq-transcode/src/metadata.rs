@@ -15,7 +15,7 @@ use moq_net::track::{Order, Range, Start, Subscription};
 use moq_net::{broadcast, group, meta, track};
 
 use crate::feed::SUPERSEDED;
-use crate::rung::{Ended, Retire, until_live, until_wanted};
+use crate::rung::{Ended, GROUP_STALL, Retire, until_live, until_wanted};
 
 /// The track a metadata track takes its timing from.
 #[derive(Clone)]
@@ -27,6 +27,8 @@ pub(crate) struct Timing {
 	pub scale: Option<moq_net::Timescale>,
 	/// Whether the output's payload is this very track, so its frame timestamps hold too.
 	pub same: bool,
+	/// Fires as the rung retires: nothing new is followed, and what is open still lands.
+	pub retire: Retire,
 	/// Fires once the source catalog has finished.
 	pub ending: Retire,
 }
@@ -61,7 +63,7 @@ async fn finish(jobs: &mut kio::Tasks<Job>) {
 impl Timing {
 	/// Serve the accepted metadata track `producer`, live edge and history, until it closes,
 	/// its rung retires, or the source ends.
-	pub(crate) async fn serve(self, producer: track::Producer, requests: track::Requests, mut retire: Retire) {
+	pub(crate) async fn serve(self, producer: track::Producer, requests: track::Requests) {
 		let (drainer, draining) = Retire::channel();
 		let mut fills = kio::Tasks::new();
 		let ended = {
@@ -70,7 +72,6 @@ impl Timing {
 			loop {
 				tokio::select! {
 					biased;
-					() = retire.fired() => return,
 					ended = &mut live => break ended,
 					() = finish(&mut fills), if !fills.is_empty() => {}
 					fill = requests.requested_fill() => match fill {
@@ -80,10 +81,10 @@ impl Timing {
 				}
 			}
 		};
-		// As for payload, history asked for before the end still lands. The end is only known
-		// once no fill can add a group.
+		// As for payload, history asked for before the end or the retirement still lands. The
+		// end is only known once no fill can add a group.
 		let finished = matches!(ended, Ended::Finished);
-		if !finished && (self.same || !self.ending.is_fired()) {
+		if matches!(ended, Ended::Unfinished) && (self.same || !self.ending.is_fired()) {
 			return;
 		}
 		drainer.send_replace(true);
@@ -91,10 +92,7 @@ impl Timing {
 			fills.push(job(self.clone().fill(fill, draining.clone())));
 		}
 		drop(requests);
-		tokio::select! {
-			() = retire.fired() => return,
-			() = finish(&mut fills) => {}
-		}
+		finish(&mut fills).await;
 		if finished {
 			let _ = producer.finish();
 		}
@@ -109,20 +107,36 @@ impl Timing {
 		track.subscribe(Subscription::default().with_ranges([range])).await
 	}
 
+	/// [`Self::follow`] the live edge until it ends or the rung retires, and let the groups it
+	/// opened land.
+	async fn live(&self, producer: &track::Producer, claims: track::Requests) -> Ended {
+		// A group ends beside the next one opening, or never, so none waits for another.
+		let mut copies = kio::Tasks::new();
+		let mut retire = self.retire.clone();
+		let ended = tokio::select! {
+			biased;
+			() = retire.fired() => Ended::Retired,
+			ended = self.follow(producer, claims, &mut copies) => ended,
+		};
+		// Someone else's open track must not hold up the shutdown.
+		if !(self.same && matches!(ended, Ended::Unfinished)) {
+			finish(&mut copies).await;
+		}
+		ended
+	}
+
 	/// Follow the live edge while a subscription reaches it, opening each output group as its
 	/// source group opens.
 	///
 	/// Groups go through `claims`, which skips nothing below them: an earlier group stays owed
 	/// to whoever asks for it, for [`Self::fill`] to serve.
-	async fn live(&self, producer: &track::Producer, claims: track::Requests) -> Ended {
+	async fn follow(&self, producer: &track::Producer, claims: track::Requests, copies: &mut kio::Tasks<Job>) -> Ended {
 		let mut ending = self.ending.clone();
 		let mut edge = None;
-		// A group ends beside the next one opening, or never, so none waits for another.
-		let mut copies = kio::Tasks::new();
 		loop {
 			tokio::select! {
 				biased;
-				() = finish(&mut copies), if !copies.is_empty() => continue,
+				() = finish(copies), if !copies.is_empty() => continue,
 				wanted = until_live(producer, true, edge) => if wanted.is_err() {
 					return Ended::Unfinished;
 				},
@@ -134,7 +148,7 @@ impl Timing {
 				max: Some(SUPERSEDED),
 			});
 			let mut source = tokio::select! {
-				source = beside(&mut copies, self.subscribe(join.with_order(Order::Ascending))) => match source {
+				source = beside(copies, self.subscribe(join.with_order(Order::Ascending))) => match source {
 					Ok(source) => source.ordered(),
 					Err(err) => return self.lost(err),
 				},
@@ -173,10 +187,9 @@ impl Timing {
 							}
 						}
 						Step::Group(Ok(None)) => {
-							if let Err(err) = beside(&mut copies, source.finished()).await {
+							if let Err(err) = beside(copies, source.finished()).await {
 								return self.lost(err);
 							}
-							finish(&mut copies).await;
 							return Ended::Finished;
 						}
 						Step::Group(Err(err)) => return self.lost(err),
@@ -212,6 +225,7 @@ impl Timing {
 	/// Serve one fill from the source's own history, in one read rather than a group at a time:
 	/// the groups cost next to nothing to hold. Returns once its readers took or left it.
 	async fn fill(self, fill: track::FillGroups, mut draining: Retire) {
+		let mut retire = self.retire.clone();
 		let mut watch = fill.clone();
 		let taken = async move { while watch.wanted_changed().await.is_some() {} };
 		tokio::pin!(taken);
@@ -221,6 +235,10 @@ impl Timing {
 			tokio::select! {
 				result = serve => Some(result),
 				() = &mut taken => None,
+				// The source may not produce the rest in the time a retired rung has left.
+				() = async { retire.fired().await; kio::clock::sleep(GROUP_STALL).await } => {
+					Some(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound)))
+				}
 			}
 		};
 		if let Some(Err(err)) = &served {
@@ -325,10 +343,24 @@ impl Timing {
 	}
 }
 
+/// Resolves once a group has had no reader for [`GROUP_STALL`].
+async fn unread(mut demand: group::Demand) {
+	loop {
+		while demand.wanted_changed().await.unwrap_or(false) {}
+		tokio::select! {
+			biased;
+			changed = demand.wanted_changed() => if changed.is_err() { return },
+			() = kio::clock::sleep(GROUP_STALL) => return,
+		}
+	}
+}
+
 /// Copy a source group's end, and its frames' timestamps where they are the output's too. A
-/// group the source loses is dropped unfinished, and costs no other.
+/// group the source loses, or nobody reads, is dropped unfinished and costs no other: a later
+/// reader asks for it again.
 async fn copy(mut source: meta::Group, mut target: group::Producer, frames: bool) {
 	let start = source.start;
+	let unread = unread(target.demand());
 	let result = async {
 		while let Some(frame) = source.next_frame().await? {
 			if frames {
@@ -341,8 +373,12 @@ async fn copy(mut source: meta::Group, mut target: group::Producer, frames: bool
 		}
 		.map(drop)
 	};
-	if let Err(err) = result.await {
-		tracing::debug!(%err, group = start, "lost a source group's timing");
+	tokio::select! {
+		biased;
+		result = result => if let Err(err) = result {
+			tracing::debug!(%err, group = start, "lost a source group's timing");
+		},
+		() = unread => tracing::debug!(group = start, "left a group's timing nobody reads"),
 	}
 }
 
@@ -359,16 +395,17 @@ pub(crate) async fn mirror(output: broadcast::Consumer, request: track::Request,
 		},
 		_ = until_wanted(&demand, false) => return,
 	};
+	// Only a rung retires.
+	let (_serving, retire) = Retire::channel();
 	let timing = Timing {
 		broadcast: output,
 		name,
 		scale: info.timescale,
 		same: true,
+		retire,
 		ending,
 	};
 	let requests = request.requests();
 	let producer = request.accept(info);
-	// Only a rung retires.
-	let (_serving, retire) = Retire::channel();
-	timing.serve(producer, requests, retire).await;
+	timing.serve(producer, requests).await;
 }

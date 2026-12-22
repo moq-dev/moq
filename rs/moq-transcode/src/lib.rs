@@ -9,7 +9,8 @@
 //! - A reader of a rung's [timestamps](moq_net::broadcast::Consumer::timestamps) gets
 //!   its source groups' boundaries and no frame entries, since neither encoder keeps the
 //!   source's frames one for one. It opens no decoder or encoder and does not extend
-//!   [`Config::linger`]. A hop that needs exact frame sizes takes the payload instead.
+//!   [`Config::linger`]. An audio rung's payload skips a group too short to release a
+//!   packet, so its timing may name a group whose fetch is a skip. A hop that needs exact frame sizes takes the payload instead.
 //! - A payload subscription reaching the live edge attaches the rung to a shared decode
 //!   (one subscription and one decoder per source, no matter how many rungs
 //!   are active); each rung resizes and encodes its own copy, group for group,
