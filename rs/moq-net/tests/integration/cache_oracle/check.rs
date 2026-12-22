@@ -93,6 +93,8 @@ pub fn same(case: &Case, report: &Report) {
 				.filter(|(start, said)| matches!(said.2, Some(Closed::Failed(_))) && cold.groups.get(start) != Some(said))
 				.filter(|(start, _)| report.outlived(**start, report.ended, narrowest))
 				.map(|(start, _)| *start)
+				// Or one whose end, by saying how short it was, made it that old already.
+				.chain(report.ended_old(read.at, narrowest))
 				.collect();
 			for start in cut {
 				for said in [&mut direct, &mut cold, &mut warm] {
@@ -494,6 +496,17 @@ impl Report {
 		(self.truth.groups.range(start + 1..)).any(|(_, group)| group.at + max_age <= at)
 	}
 
+	/// The groups that ended after `at` a whole `max_age` behind the newest frame.
+	fn ended_old(&self, at: Duration, max_age: Duration) -> impl Iterator<Item = u64> + '_ {
+		(self.truth.groups.iter()).filter_map(move |(&start, group)| {
+			let ended = group.end.as_ref().filter(|end| end.at >= at)?;
+			let made = self.truth.groups.values().filter(|other| other.at <= ended.at);
+			let newest = made.filter_map(|other| Some(other.frames.last()?.0)).max()?;
+			let behind = Duration::from_millis(newest.saturating_sub(group.reach()));
+			(behind + SETTLE >= max_age).then_some(start)
+		})
+	}
+
 	/// Whether the relay `hops` past the publisher may still serve group `start` at `at`: it came
 	/// from a hop that could, and is within `max_age` here.
 	fn fresh(&self, hops: usize, start: u64, at: Duration, max_age: Duration) -> bool {
@@ -532,10 +545,14 @@ impl Report {
 			let open = self.truth.groups[&start].end.as_ref().is_none_or(|end| end.at > arrived);
 			open && arrivals().any(|(again, key)| *key == start && *again > arrived)
 		};
+		// One that came less than a max age ago is not cut short here yet, whatever it was above.
+		let stands = move |arrived: Duration, key: u64| {
+			self.stands(key, at, max_age) || (at < arrived + max_age && self.truth.groups[&key].live(at))
+		};
 		let above = arrivals()
-			.filter(move |(arrived, key)| *key > start && self.stands(*key, at, max_age) && !reset(*arrived, *key))
-			.map(|(above, _)| *above)
-			.min();
+			.filter(move |(arrived, key)| *key > start && stands(*arrived, *key) && !reset(*arrived, *key))
+			.min_by_key(|(above, key)| (*key, *above))
+			.map(|(above, _)| *above);
 		let unspent = move |arrived: Duration| at < arrived + max_age + SETTLE;
 		// A successor starts the clock over, as this hop now knows when it came.
 		let superseded = above.map_or_else(|| self.fed(hops, at), unspent);
