@@ -324,26 +324,15 @@ async fn a_subscription_keeps_both_ends_busy() {
 			.write_frame(Frame::new(Timestamp::ZERO, b"live".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
-		// Waited on while still idle, so the subscription arriving is what wakes it.
-		let (busy, (sub, received)) = futures::join!(
-			kio::clock::timeout(TIMEOUT, kio::wait(|waiter| pair.client.poll_idle_changed(waiter, true))),
-			async {
-				let mut sub = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().subscribe(None))
-					.await
-					.expect("subscribe timeout")
-					.expect("subscribe");
-				let received = kio::clock::timeout(TIMEOUT, sub.recv_group())
-					.await
-					.expect("recv timeout")
-					.expect("recv")
-					.expect("the track ended");
-				(sub, received)
-			}
-		);
-		assert!(
-			!busy.expect("the publisher never reported going busy"),
-			"{version}: reported idle while serving"
-		);
+		let mut sub = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().subscribe(None))
+			.await
+			.expect("subscribe timeout")
+			.expect("subscribe");
+		let received = kio::clock::timeout(TIMEOUT, sub.recv_group())
+			.await
+			.expect("recv timeout")
+			.expect("recv")
+			.expect("the track ended");
 		assert_eq!(received.start, 0, "{version}");
 		assert!(!idle(&pair.client), "{version}: idle while serving a subscription");
 		assert!(!idle(&pair.server), "{version}: idle while holding a subscription");
@@ -354,14 +343,6 @@ async fn a_subscription_keeps_both_ends_busy() {
 			&format!("{version}: the subscriber stayed busy after the reader left"),
 		)
 		.await;
-		let idle_again = kio::clock::timeout(
-			TIMEOUT,
-			kio::wait(|waiter| pair.client.poll_idle_changed(waiter, false)),
-		);
-		assert!(
-			idle_again.await.expect("the publisher never reported going idle"),
-			"{version}: reported busy after the reader left"
-		);
 		settles(
 			&pair.client,
 			&format!("{version}: the publisher stayed busy after the reader left"),

@@ -14,6 +14,9 @@
 //!   track's reader on one connection leaves or returns, then every sender drains its parked
 //!   [`Consumer`]; or every sender reads its slice once. Swept over connections and tracks,
 //!   every track read on every connection, so a cost per connection or per track shows as a slope.
+//! - dynamic/estimate, dynamic/audience, dynamic/peek: the same over a [`bandwidth::Lowest`]'s
+//!   members, to compare against the fixed combination.
+//! - dynamic/churn: one connection joins or leaves the set, then every sender drains.
 //!
 //! Each shape is connections x reservations, priority tiers, idle reservations and
 //! observers per reservation. Every grant, read and polled, is checked against a
@@ -30,7 +33,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use moq_net::bandwidth::{Allocator, Consumer, Producer, Rate, Reservation, Viewers};
+use moq_net::bandwidth::{self, Allocator, Consumer, Member, Producer, Rate, Reservation, Viewers};
 use moq_net::{broadcast, fuzz, track};
 use swole::bench;
 
@@ -596,11 +599,15 @@ struct Link {
 	kbps: u64,
 	allocator: Allocator,
 	readers: Vec<Option<track::Subscriber>>,
+	/// Its place in [`Lowest::set`], while it has one.
+	member: Option<Member>,
 }
 
 /// Tracks published over several connections, each sender following the lowest of them.
 struct Lowest {
 	links: Vec<Link>,
+	/// What the connections join, or `None` for a fixed combination.
+	set: Option<bandwidth::Lowest>,
 	_broadcast: broadcast::Producer,
 	tracks: Vec<track::Producer>,
 	reservations: Vec<Reservation>,
@@ -609,7 +616,12 @@ struct Lowest {
 }
 
 impl Lowest {
-	fn new(connections: usize, tracks: usize) -> Self {
+	fn new(spread: Spread) -> Self {
+		let Spread {
+			connections,
+			tracks,
+			dynamic,
+		} = spread;
 		let mut links: Vec<Link> = (0..connections)
 			.map(|connection| {
 				let estimate = Producer::new();
@@ -622,10 +634,20 @@ impl Lowest {
 					kbps,
 					allocator,
 					readers: Vec::with_capacity(tracks),
+					member: None,
 				}
 			})
 			.collect();
-		let lowest = Allocator::lowest(links.iter().map(|link| link.allocator.clone()));
+		let set = dynamic.then(bandwidth::Lowest::new);
+		let lowest = match &set {
+			Some(set) => {
+				for link in &mut links {
+					link.member = Some(set.add(link.allocator.clone()));
+				}
+				set.allocator()
+			}
+			None => Allocator::lowest(links.iter().map(|link| link.allocator.clone())),
+		};
 		let broadcast = broadcast::Info::new().produce();
 		let mut producers = Vec::with_capacity(tracks);
 		let mut reservations = Vec::with_capacity(tracks);
@@ -647,6 +669,7 @@ impl Lowest {
 		}
 		let mut fixture = Self {
 			links,
+			set,
 			_broadcast: broadcast,
 			tracks: producers,
 			reservations,
@@ -659,9 +682,10 @@ impl Lowest {
 
 	/// What `index` should read: the lowest slice among the connections reading it, or among
 	/// every connection while none does.
-	fn expected(&self, index: usize) -> Rate {
+	fn expected(&self, index: usize) -> Option<Rate> {
 		let own = (track::Info::default().priority, ceiling(index));
 		let slices: Vec<(bool, u64)> = (self.links.iter())
+			.filter(|link| self.set.is_none() || link.member.is_some())
 			.map(|link| {
 				let claims: Vec<_> = (link.readers.iter().enumerate())
 					.filter(|(_, reader)| reader.is_some())
@@ -677,12 +701,12 @@ impl Lowest {
 			.filter(|(reads, _)| *reads || !read)
 			.map(|(_, slice)| *slice)
 			.min();
-		Rate::from_bps(lowest.expect("at least one connection"))
+		lowest.map(Rate::from_bps)
 	}
 
 	fn check(&self) {
 		for (index, reservation) in self.reservations.iter().enumerate() {
-			let expected = Some(self.expected(index));
+			let expected = self.expected(index);
 			assert_eq!(reservation.rate(), expected, "track {index} rate");
 			assert_eq!(self.observers[index].last, Some(expected), "track {index} observed");
 		}
@@ -723,6 +747,15 @@ impl Lowest {
 					None => Some(fuzz::watch(&self.tracks[index], &link.allocator)),
 				};
 			}
+			// The lowest connection leaves or joins again.
+			LowestOp::Churn => {
+				let link = &mut self.links[0];
+				let set = self.set.as_ref().expect("only a set's members churn");
+				link.member = match link.member.take() {
+					Some(_) => None,
+					None => Some(set.add(link.allocator.clone())),
+				};
+			}
 		}
 		self.drain();
 	}
@@ -733,6 +766,7 @@ enum LowestOp {
 	Estimate,
 	Audience,
 	Peek,
+	Churn,
 }
 
 const LOWEST_OPS: [(LowestOp, &str); 3] = [
@@ -740,12 +774,20 @@ const LOWEST_OPS: [(LowestOp, &str); 3] = [
 	(LowestOp::Audience, "audience"),
 	(LowestOp::Peek, "peek"),
 ];
+const DYNAMIC_OPS: [(LowestOp, &str); 4] = [
+	(LowestOp::Estimate, "estimate"),
+	(LowestOp::Audience, "audience"),
+	(LowestOp::Peek, "peek"),
+	(LowestOp::Churn, "churn"),
+];
 
 /// Connections and tracks of one [`Lowest`] fixture, named `<connections>c_<tracks>t`.
 #[derive(Clone, Copy)]
 struct Spread {
 	connections: usize,
 	tracks: usize,
+	/// Whether the connections are a [`bandwidth::Lowest`]'s members.
+	dynamic: bool,
 }
 
 impl fmt::Display for Spread {
@@ -754,17 +796,23 @@ impl fmt::Display for Spread {
 	}
 }
 
-fn spreads() -> Vec<Spread> {
+fn spreads(dynamic: bool) -> Vec<Spread> {
 	LOWEST_CONNECTIONS
 		.into_iter()
-		.flat_map(|connections| LOWEST_TRACKS.map(|tracks| Spread { connections, tracks }))
+		.flat_map(|connections| {
+			LOWEST_TRACKS.map(|tracks| Spread {
+				connections,
+				tracks,
+				dynamic,
+			})
+		})
 		.collect()
 }
 
 /// A checked fixture for `op`: every grant matches the reference before and after both
 /// directions of its toggle, so either one doing less work shows here.
 fn lowest_checked(spread: Spread, op: LowestOp) -> Lowest {
-	let mut fixture = Lowest::new(spread.connections, spread.tracks);
+	let mut fixture = Lowest::new(spread);
 	fixture.check();
 	for _ in 0..2 {
 		fixture.run(op);
@@ -786,7 +834,7 @@ mod lowest {
 				lowest_checked(spread, $op)
 			}
 
-			#[bench(args = spreads(), setup = $setup)]
+			#[bench(args = spreads(false), setup = $setup)]
 			fn $name(fixture: &mut Lowest) {
 				fixture.run($op);
 			}
@@ -798,36 +846,64 @@ mod lowest {
 	lowest!(peek, peek_fixture, LowestOp::Peek);
 }
 
-/// Deterministic counts per [`Allocator::lowest`] operation, checking every grant after each.
-fn lowest_counts(iterations: usize) {
-	for (op, name) in LOWEST_OPS {
-		for connections in LOWEST_CONNECTIONS {
-			for tracks in LOWEST_TRACKS {
-				let mut fixture = Lowest::new(connections, tracks);
-				fixture.check();
-				let (mut allocations, mut bytes, mut wakes, mut waiters) = (0, 0, 0, 0);
-				for _ in 0..iterations {
-					for counter in [&ALLOCATIONS, &ALLOCATED, &WAKES, &WAITERS] {
-						counter.store(0, Ordering::Relaxed);
-					}
-					COUNTING.store(true, Ordering::Relaxed);
-					fixture.run(op);
-					COUNTING.store(false, Ordering::Relaxed);
-					allocations += ALLOCATIONS.load(Ordering::Relaxed);
-					bytes += ALLOCATED.load(Ordering::Relaxed);
-					wakes += WAKES.load(Ordering::Relaxed);
-					waiters += WAITERS.load(Ordering::Relaxed);
-					fixture.check();
-				}
-				let per = |total: usize| total as f64 / iterations as f64;
-				println!(
-					"lowest/{name},{connections}c_{tracks}t,{:.1},{:.0},{:.1},{:.1}",
-					per(allocations),
-					per(bytes),
-					per(wakes),
-					per(waiters)
-				);
+/// The same over a [`bandwidth::Lowest`], whose lowest connection may also leave or join.
+mod dynamic {
+	use swole::bench;
+
+	use super::{Lowest, LowestOp, Spread, lowest_checked, spreads};
+
+	macro_rules! dynamic {
+		($name:ident, $setup:ident, $op:expr) => {
+			fn $setup(spread: Spread) -> Lowest {
+				lowest_checked(spread, $op)
 			}
+
+			#[bench(args = spreads(true), setup = $setup)]
+			fn $name(fixture: &mut Lowest) {
+				fixture.run($op);
+			}
+		};
+	}
+
+	dynamic!(estimate, estimate_fixture, LowestOp::Estimate);
+	dynamic!(audience, audience_fixture, LowestOp::Audience);
+	dynamic!(peek, peek_fixture, LowestOp::Peek);
+	dynamic!(churn, churn_fixture, LowestOp::Churn);
+}
+
+/// Deterministic counts per operation on connections fixed or `dynamic`, checking every
+/// grant after each.
+fn lowest_counts(iterations: usize, dynamic: bool) {
+	let (kind, ops) = match dynamic {
+		true => ("dynamic", DYNAMIC_OPS.as_slice()),
+		false => ("lowest", LOWEST_OPS.as_slice()),
+	};
+	for (op, name) in ops {
+		for spread in spreads(dynamic) {
+			let mut fixture = Lowest::new(spread);
+			fixture.check();
+			let (mut allocations, mut bytes, mut wakes, mut waiters) = (0, 0, 0, 0);
+			for _ in 0..iterations {
+				for counter in [&ALLOCATIONS, &ALLOCATED, &WAKES, &WAITERS] {
+					counter.store(0, Ordering::Relaxed);
+				}
+				COUNTING.store(true, Ordering::Relaxed);
+				fixture.run(*op);
+				COUNTING.store(false, Ordering::Relaxed);
+				allocations += ALLOCATIONS.load(Ordering::Relaxed);
+				bytes += ALLOCATED.load(Ordering::Relaxed);
+				wakes += WAKES.load(Ordering::Relaxed);
+				waiters += WAITERS.load(Ordering::Relaxed);
+				fixture.check();
+			}
+			let per = |total: usize| total as f64 / iterations as f64;
+			println!(
+				"{kind}/{name},{spread},{:.1},{:.0},{:.1},{:.1}",
+				per(allocations),
+				per(bytes),
+				per(wakes),
+				per(waiters)
+			);
 		}
 	}
 }
@@ -836,7 +912,8 @@ fn main() {
 	if let Ok(iterations) = std::env::var("BANDWIDTH_COUNTS") {
 		let iterations = iterations.parse().expect("BANDWIDTH_COUNTS is an iteration count");
 		counts(iterations);
-		lowest_counts(iterations);
+		lowest_counts(iterations, false);
+		lowest_counts(iterations, true);
 		return;
 	}
 	swole::main();

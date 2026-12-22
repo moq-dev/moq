@@ -1102,3 +1102,799 @@ fn lowest_flattens() {
 	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
 	assert_eq!(Allocator::lowest([]).reserve(&producer.demand(), bps(1)).rate(), None);
 }
+
+/// Every bit per second [`Allocator::set_target`] or the reservations ask `connection` to probe for.
+fn probe_target(connection: &Connection) -> Rate {
+	match connection.allocator.target().poll_changed(&kio::Waiter::noop()) {
+		Poll::Ready(target) => target,
+		Poll::Pending => unreachable!("the first poll reports the target"),
+	}
+}
+
+/// A reservation made before anything joined claims on each member as it joins, reads the
+/// lowest, and holds its rate again once they have all left.
+#[test]
+fn a_set_follows_its_members_as_they_come_and_go() {
+	let set = Lowest::new();
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+	let mut grant = reservation.consume();
+	let waiter = kio::Waiter::noop();
+	assert_eq!(reservation.rate(), None);
+	assert!(!grant.probed());
+	assert!(grant.poll_changed(&waiter).is_pending());
+
+	let fast = Connection::new(3_000_000);
+	assert!(!fast.estimate.demand().wanted());
+	let fast_member = set.add(fast.allocator.clone());
+	assert_eq!(registered(&fast.allocator), 1);
+	assert!(fast.estimate.demand().wanted(), "joining requests the estimate");
+	assert_eq!(probe_target(&fast), bps(4_000_000));
+	assert_eq!(reservation.rate(), Some(bps(3_000_000)));
+	assert_eq!(grant.peek(), Some(bps(3_000_000)));
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(3_000_000)));
+
+	let slow = Connection::new(1_000_000);
+	let slow_member = set.add(slow.allocator.clone());
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(1_000_000)));
+
+	drop(slow_member);
+	assert_eq!(registered(&slow.allocator), 0);
+	assert_eq!(probe_target(&slow), Rate::ZERO);
+	assert_eq!(reservation.rate(), Some(bps(3_000_000)));
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(3_000_000)));
+	assert!(
+		!slow.estimate.demand().wanted(),
+		"leaving stops requesting the estimate"
+	);
+
+	drop(fast_member);
+	assert_eq!(reservation.rate(), None);
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(None))));
+	assert!(
+		grant.poll_changed(&waiter).is_pending(),
+		"the set can still take members"
+	);
+}
+
+/// The headline case: a congested viewer reading only the audio, or nothing, never caps the
+/// video another viewer reads, though it does cap the track they share.
+#[test]
+fn a_slow_viewer_caps_only_what_it_reads() {
+	let set = Lowest::new();
+	let fast = Connection::new(8_000_000);
+	let slow = Connection::new(100_000);
+	let idle = Connection::new(10_000);
+	let _members = [&fast, &slow, &idle].map(|viewer| set.add(viewer.allocator.clone()));
+
+	let (_audio_broadcast, audio) = track(AUDIO);
+	let (_video_broadcast, video) = track(VIDEO);
+	let allocator = set.allocator();
+	let audio_share = allocator.reserve(&audio.demand(), bps(128_000));
+	let video_share = allocator.reserve(&video.demand(), bps(4_000_000));
+
+	let _fast_audio = watched_by(&audio, fast.audience);
+	let _fast_video = watched_by(&video, fast.audience);
+	assert_eq!(audio_share.rate(), Some(bps(128_000)));
+	assert_eq!(video_share.rate(), Some(bps(4_000_000)), "nobody else reads it");
+
+	let _slow_audio = watched_by(&audio, slow.audience);
+	assert_eq!(audio_share.rate(), Some(bps(100_000)), "the shared track adapts");
+	assert_eq!(
+		video_share.rate(),
+		Some(bps(4_000_000)),
+		"the slow viewer reads no video"
+	);
+
+	let slow_video = watched_by(&video, slow.audience);
+	assert_eq!(
+		video_share.rate(),
+		Some(Rate::ZERO),
+		"audio takes all the slow viewer has"
+	);
+	drop(slow_video);
+	assert_eq!(video_share.rate(), Some(bps(4_000_000)));
+}
+
+/// A sender parked while nothing had joined is woken by the first member, by a member
+/// leaving, and by the set closing.
+#[kio::test]
+#[cfg(feature = "async")]
+async fn membership_wakes_a_parked_reader() {
+	let set = Lowest::new();
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+	let mut grant = reservation.consume();
+	let slow = Connection::new(1_000_000);
+	let fast = Connection::new(2_000_000);
+
+	let (woken, waiter) = Woken::new();
+	assert!(grant.poll_changed(&waiter).is_pending());
+	let slow_member = set.add(slow.allocator.clone());
+	assert!(woken.woken(), "a member joining must wake the reader");
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(1_000_000)));
+	let fast_member = set.add(fast.allocator.clone());
+
+	let (woken, waiter) = Woken::new();
+	assert!(grant.poll_changed(&waiter).is_pending());
+	drop(slow_member);
+	assert!(woken.woken(), "a member leaving must wake the reader");
+	assert_eq!(grant.changed().await.unwrap(), Some(bps(2_000_000)));
+
+	drop(fast_member);
+	assert_eq!(grant.changed().await.unwrap(), None);
+	let (woken, waiter) = Woken::new();
+	assert!(grant.poll_changed(&waiter).is_pending());
+	drop(set);
+	assert!(woken.woken(), "the set closing must wake the reader");
+	assert!(grant.changed().await.is_err());
+}
+
+/// Dropping the last handle leaves the members there counting until they go, and only then
+/// reports the estimate gone.
+#[test]
+fn a_closed_set_drains_its_members() {
+	let set = Lowest::new();
+	let allocator = set.clone().allocator();
+	let first = Connection::new(1_000_000);
+	let second = Connection::new(2_000_000);
+	let first_member = set.add(first.allocator.clone());
+	let _second_member = set.add(second.allocator.clone());
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
+	let mut grant = reservation.consume();
+	let waiter = kio::Waiter::noop();
+
+	drop(set);
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(1_000_000)));
+	drop(first_member);
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(rate))) if rate == bps(2_000_000)));
+	// A member still held whose estimate is gone for good is no longer live.
+	drop(second.estimate);
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Err(_))));
+
+	let late = allocator.reserve(&producer.demand(), bps(4_000_000));
+	assert_eq!(late.rate(), None);
+	assert!(matches!(late.consume().poll_changed(&waiter), Poll::Ready(Err(_))));
+}
+
+/// While a set can still take members, every estimate being gone is "hold your rate".
+#[test]
+fn an_open_set_outlives_every_estimate() {
+	let set = Lowest::new();
+	let connection = Connection::new(1_000_000);
+	let _member = set.add(connection.allocator.clone());
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+	let mut grant = reservation.consume();
+	let waiter = kio::Waiter::noop();
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(Some(_)))));
+	drop(connection.estimate);
+	assert!(matches!(grant.poll_changed(&waiter), Poll::Ready(Ok(None))));
+	assert!(grant.poll_changed(&waiter).is_pending());
+}
+
+/// A new ceiling reaches the members there and the ones that join later, and dropping the
+/// reservation releases its claim on every one.
+#[test]
+fn updating_a_set_reservation_reaches_later_members() {
+	let set = Lowest::new();
+	let early = Connection::new(8_000_000);
+	let late = Connection::new(8_000_000);
+	let _early = set.add(early.allocator.clone());
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+	reservation.update(bps(1_000_000));
+	assert_eq!(probe_target(&early), bps(1_000_000));
+	let _late = set.add(late.allocator.clone());
+	assert_eq!(probe_target(&late), bps(1_000_000));
+	reservation.update(bps(2_000_000));
+	assert_eq!([&early, &late].map(probe_target), [bps(2_000_000); 2]);
+	assert_eq!(reservation.rate(), Some(bps(2_000_000)));
+
+	let grant = reservation.consume();
+	drop(reservation);
+	assert_eq!([&early, &late].map(probe_target), [Rate::ZERO; 2]);
+	assert_eq!(grant.peek(), None);
+	// A consumer outliving it doesn't have a later member claimed on.
+	let after = Connection::new(1_000_000);
+	let _after = set.add(after.allocator.clone());
+	assert_eq!(registered(&after.allocator), 0);
+	assert_eq!(grant.peek(), None);
+}
+
+/// A connection reached several ways is claimed once, until the last way is gone.
+#[test]
+fn a_connection_joining_twice_counts_once() {
+	let set = Lowest::new();
+	let nested = Lowest::new();
+	let connection = Connection::new(2_000_000);
+	let other = Connection::new(3_000_000);
+	let allocator = Allocator::lowest([connection.allocator.clone(), set.allocator()]);
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+
+	let members = [
+		set.add(connection.allocator.clone()),
+		set.add(connection.allocator.clone()),
+		set.add(Allocator::lowest([
+			other.allocator.clone(),
+			connection.allocator.clone(),
+		])),
+		set.add(nested.allocator()),
+		nested.add(connection.allocator.clone()),
+	];
+	let fixed = allocator.reserve(&producer.demand(), bps(4_000_000));
+	for member in members {
+		assert_eq!(registered(&connection.allocator), 2, "one per reservation");
+		assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+		drop(member);
+	}
+	assert_eq!(registered(&connection.allocator), 1);
+	assert_eq!(reservation.rate(), None);
+	assert_eq!(fixed.rate(), Some(bps(2_000_000)), "the fixed connection stays");
+}
+
+/// Handles to one registry may divide different estimates, as a reconnecting connection's and
+/// its session's do: the claim follows one that is still a member.
+#[test]
+fn a_claim_moves_to_the_estimate_that_remains() {
+	let set = Lowest::new();
+	let connection = Connection::new(1_000_000);
+	let persistent = Producer::new();
+	persistent.set(Some(bps(2_000_000))).unwrap();
+	let Kind::One(divider) = &connection.allocator.0 else {
+		unreachable!("one connection's allocator")
+	};
+	let reconnecting = Allocator(Kind::One(Divider {
+		estimate: persistent.consume().into(),
+		estimate_id: next_id(),
+		..divider.clone()
+	}));
+	let session = set.add(connection.allocator.clone());
+	let _reconnecting = set.add(reconnecting);
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+	assert_eq!(reservation.rate(), Some(bps(1_000_000)));
+	drop(session);
+	assert_eq!(reservation.rate(), Some(bps(2_000_000)));
+	assert_eq!(registered(&connection.allocator), 1);
+}
+
+/// Adding a set to itself, through another set, or through a slice of its own does nothing.
+#[test]
+fn a_set_never_joins_itself() {
+	let (outer, inner) = (Lowest::new(), Lowest::new());
+	let connection = Connection::new(2_000_000);
+	let _connection = inner.add(connection.allocator.clone());
+	let _inner = outer.add(inner.allocator());
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = outer.allocator().reserve(&producer.demand(), bps(4_000_000));
+
+	let slice = Allocator::new(reservation.consume());
+	let inert = [
+		outer.add(outer.allocator()),
+		inner.add(outer.allocator()),
+		inner.add(Allocator::lowest([connection.allocator.clone(), outer.allocator()])),
+		inner.add(slice.clone()),
+		inner.add(Allocator::new(slice.reserve(&producer.demand(), bps(1)).consume())),
+	];
+	assert_eq!(reservation.rate(), Some(bps(2_000_000)));
+	outer.set_target(Some(bps(7)));
+	assert_eq!(probe_target(&connection), bps(7));
+	drop(inert);
+	assert_eq!(reservation.rate(), Some(bps(2_000_000)));
+}
+
+/// An override reaches every member, there or later, through nested sets, and never touches a
+/// member's own while the set has none.
+#[test]
+fn a_set_target_covers_later_members() {
+	let set = Lowest::new();
+	let nested = Lowest::new();
+	let own = Connection::new(1_000_000);
+	own.allocator.set_target(Some(bps(5)));
+	let _own = set.add(own.allocator.clone());
+	let _nested = set.add(nested.allocator());
+	assert_eq!(probe_target(&own), bps(5), "joining leaves its own override");
+
+	set.allocator().set_target(Some(bps(7)));
+	assert_eq!(probe_target(&own), bps(7));
+	let late = Connection::new(1_000_000);
+	let _late = set.add(late.allocator.clone());
+	let deep = Connection::new(1_000_000);
+	let _deep = nested.add(deep.allocator.clone());
+	assert_eq!([&late, &deep].map(probe_target), [bps(7); 2]);
+
+	set.set_target(None);
+	assert_eq!([&own, &late, &deep].map(probe_target), [Rate::ZERO; 3]);
+	let after = Connection::new(1_000_000);
+	after.allocator.set_target(Some(bps(3)));
+	let _after = set.add(after.allocator.clone());
+	assert_eq!(probe_target(&after), bps(3));
+}
+
+/// A member joining claims nothing for a track that closed.
+#[test]
+fn a_closed_track_is_not_claimed_on_a_new_member() {
+	let set = Lowest::new();
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = set.allocator().reserve(&producer.demand(), bps(4_000_000));
+	producer.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
+	let connection = Connection::new(1_000_000);
+	let _member = set.add(connection.allocator.clone());
+	assert_eq!(registered(&connection.allocator), 0);
+	assert_eq!(reservation.rate(), None);
+}
+
+/// A set keeps nothing of a reservation that is gone.
+#[test]
+fn a_dropped_reservation_is_forgotten_by_its_sets() {
+	let set = Lowest::new();
+	let connection = Connection::new(1_000_000);
+	let _member = set.add(connection.allocator.clone());
+	let (_broadcast, producer) = track(VIDEO);
+	let allocator = set.allocator();
+	for _ in 0..3 {
+		let reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
+		assert_eq!(set.followers(), 1);
+		drop(reservation);
+		assert_eq!(set.followers(), 0);
+	}
+}
+
+/// Members joining and leaving while reservations come and go on other threads settle on
+/// exactly the claims that remain.
+#[test]
+#[cfg_attr(miri, ignore = "too slow")]
+fn concurrent_membership_settles() {
+	let outer = Lowest::new();
+	let inner = Lowest::new();
+	let _inner = outer.add(inner.allocator());
+	let kept = Connection::new(5_000_000);
+	let connections: Vec<_> = (1..=4).map(|mbps| Connection::new(mbps * 1_000_000)).collect();
+	let (_broadcast, producer) = track(VIDEO);
+	let reservation = outer.allocator().reserve(&producer.demand(), bps(9_000_000));
+	let mut members = Vec::new();
+	std::thread::scope(|scope| {
+		let churning: Vec<_> = (connections.iter().enumerate())
+			.map(|(index, connection)| {
+				let set = if index % 2 == 0 { &outer } else { &inner };
+				let demand = producer.demand();
+				let kept = &kept;
+				scope.spawn(move || {
+					for _ in 0..200 {
+						let member = set.add(connection.allocator.clone());
+						let reservation = set.allocator().reserve(&demand, bps(1_000));
+						assert_eq!(reservation.rate(), Some(bps(1_000)), "its own member counts");
+						set.set_target(Some(bps(1)));
+						drop(member);
+					}
+					set.add(kept.allocator.clone())
+				})
+			})
+			.collect();
+		members.extend(churning.into_iter().map(|thread| thread.join().unwrap()));
+	});
+	for connection in &connections {
+		assert_eq!(registered(&connection.allocator), 0);
+	}
+	assert_eq!(registered(&kept.allocator), 1);
+	assert_eq!(reservation.rate(), Some(bps(5_000_000)));
+}
+
+/// The contract of [`Lowest`], [`Allocator::lowest`] and [`Allocator::capped`] restated over
+/// plain lists and worked out from scratch on every read, to check the real ones against.
+mod oracle {
+	use super::*;
+
+	/// What an allocator follows: connections and sets by index, each possibly only a cap.
+	#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+	pub(super) enum Node {
+		Connection(usize),
+		Set(usize),
+	}
+
+	pub(super) type Follows = Vec<(Node, bool)>;
+
+	#[derive(Clone, Default)]
+	pub(super) struct Connection {
+		pub(super) estimate: Option<u64>,
+		pub(super) gone: bool,
+		pub(super) probing: bool,
+		pub(super) target: Option<u64>,
+	}
+
+	#[derive(Clone, Default)]
+	pub(super) struct Set {
+		pub(super) closed: bool,
+		pub(super) target: Option<u64>,
+		/// By slot; an inert member is never listed.
+		pub(super) members: Vec<(usize, Follows)>,
+	}
+
+	#[derive(Clone)]
+	pub(super) struct Reservation {
+		pub(super) follows: Follows,
+		pub(super) priority: i8,
+		pub(super) max: u64,
+		/// How many subscriptions each connection holds.
+		pub(super) readers: Vec<usize>,
+		/// Whether the track closed.
+		pub(super) closed: bool,
+	}
+
+	#[derive(Clone, Default)]
+	pub(super) struct Model {
+		pub(super) connections: Vec<Connection>,
+		pub(super) sets: Vec<Set>,
+		/// `None` once dropped.
+		pub(super) reservations: Vec<Option<Reservation>>,
+	}
+
+	#[derive(Debug, PartialEq, Eq)]
+	pub(super) struct Expected {
+		pub(super) rate: Option<Rate>,
+		pub(super) probed: bool,
+		/// Whether nothing it follows can ever report again.
+		pub(super) gone: bool,
+	}
+
+	impl Model {
+		/// Each connection `follows` leads to, with whether it only caps, and every set.
+		fn reach(&self, follows: &Follows) -> (BTreeMap<usize, bool>, Vec<usize>) {
+			let mut connections = BTreeMap::new();
+			let mut sets = Vec::new();
+			let mut stack = follows.clone();
+			while let Some((node, cap)) = stack.pop() {
+				match node {
+					Node::Connection(index) => *connections.entry(index).or_insert(true) &= cap,
+					Node::Set(index) => {
+						sets.push(index);
+						for (_, member) in &self.sets[index].members {
+							stack.extend(member.iter().map(|(node, inner)| (*node, cap || *inner)));
+						}
+					}
+				}
+			}
+			(connections, sets)
+		}
+
+		/// Whether `follows` leads to `set`, so adding it there would loop.
+		pub(super) fn loops(&self, set: usize, follows: &Follows) -> bool {
+			self.reach(follows).1.contains(&set)
+		}
+
+		pub(super) fn retarget(&mut self, follows: &Follows, target: Option<u64>) {
+			for (node, cap) in follows {
+				match node {
+					_ if *cap => {}
+					Node::Connection(index) => self.connections[*index].target = target,
+					Node::Set(index) => {
+						self.sets[*index].target = target;
+						for (_, member) in self.sets[*index].members.clone() {
+							self.retarget(&member, target);
+						}
+					}
+				}
+			}
+		}
+
+		/// `reservation`'s slice of `connection`, counting itself whether or not it is read there.
+		fn slice(&self, connection: usize, reservation: usize) -> Option<u64> {
+			let estimate = self.connections[connection].estimate?;
+			let wants: Vec<Want> = (self.reservations.iter().enumerate())
+				.filter_map(|(id, other)| Some((id, other.as_ref()?)))
+				.filter(|(id, other)| {
+					let reads = other.readers[connection] > 0 || *id == reservation;
+					reads && !other.closed && self.reach(&other.follows).0.contains_key(&connection)
+				})
+				.map(|(id, other)| want(id as u64, other.priority, other.max))
+				.collect();
+			sequential(bps(estimate), &wants, reservation as u64).map(|rate| rate.as_bps())
+		}
+
+		/// How many live reservations claim on `connection`.
+		pub(super) fn claims(&self, connection: usize) -> usize {
+			(self.reservations.iter().flatten())
+				.filter(|reservation| !reservation.closed)
+				.filter(|reservation| self.reach(&reservation.follows).0.contains_key(&connection))
+				.count()
+		}
+
+		pub(super) fn expected(&self, index: usize) -> Expected {
+			let reservation = self.reservations[index].as_ref().expect("a live reservation");
+			let (connections, sets) = self.reach(&reservation.follows);
+			let live: Vec<_> = (connections.into_iter())
+				.filter(|(connection, _)| !self.connections[*connection].gone)
+				.collect();
+			let gone = live.is_empty() && sets.iter().all(|set| self.sets[*set].closed);
+			let (caps, networks): (Vec<_>, Vec<_>) = live.into_iter().partition(|(_, cap)| *cap);
+			let reads = |connection: usize| reservation.readers[connection] > 0;
+			let anyone = networks.iter().any(|(connection, _)| reads(*connection));
+			// Every one reading it, or every one at all while none does, that has an estimate.
+			let followed: Vec<(u64, bool)> = (networks.iter())
+				.filter(|(connection, _)| reads(*connection) || !anyone)
+				.filter_map(|(connection, _)| {
+					let state = &self.connections[*connection];
+					let probed = state.probing && state.target != Some(0);
+					Some((self.slice(*connection, index)?, probed))
+				})
+				.collect();
+			let capped = caps
+				.iter()
+				.map(|(connection, _)| self.slice(*connection, index).unwrap_or(reservation.max));
+			Expected {
+				rate: followed.iter().map(|(rate, _)| *rate).chain(capped).min().map(bps),
+				probed: !followed.is_empty() && followed.iter().all(|(_, probed)| *probed),
+				gone,
+			}
+		}
+	}
+}
+
+/// Any sequence of members, reservations, readers, estimates and targets changing leaves every
+/// reservation reading what [`oracle`] works out from scratch, wakes whoever is parked on one
+/// that moved, and claims once per connection.
+#[test]
+#[cfg(feature = "async")]
+fn a_set_matches_the_stateless_oracle() {
+	use oracle::{Follows, Model, Node};
+
+	const CONNECTIONS: usize = 4;
+	const SETS: usize = 3;
+
+	struct Held {
+		reservation: Reservation,
+		grant: Consumer,
+		_broadcast: broadcast::Producer,
+		track: track::Producer,
+		readers: Vec<Vec<track::Subscriber>>,
+		/// What `grant` last reported.
+		seen: (Option<Rate>, bool),
+		parked: (std::sync::Arc<Woken>, kio::Waiter),
+	}
+
+	struct Live {
+		allocator: Allocator,
+		audience: track::Audience,
+		estimate: Option<Producer>,
+		probing: Option<Target>,
+	}
+
+	let (seeds, steps) = match cfg!(miri) {
+		true => (2, 40),
+		false => (300, 120),
+	};
+	for seed in 0..seeds {
+		let mut state = seed + 1;
+		let mut next = |bound: usize| {
+			state = u64::wrapping_mul(state, 6364136223846793005).wrapping_add(1442695040888963407);
+			((state >> 33) % bound as u64) as usize
+		};
+		let mut model = Model::default();
+		let mut live: Vec<Live> = (0..CONNECTIONS)
+			.map(|_| {
+				let estimate = Producer::new();
+				let allocator = Allocator::new(estimate.consume());
+				Live {
+					audience: allocator.audience().unwrap(),
+					allocator,
+					estimate: Some(estimate),
+					probing: None,
+				}
+			})
+			.collect();
+		model.connections.resize_with(CONNECTIONS, Default::default);
+		// The allocators outlive the handles, as an encoder's does the listener's.
+		let mut sets: Vec<Option<Lowest>> = (0..SETS).map(|_| Some(Lowest::new())).collect();
+		let minted: Vec<Allocator> = sets.iter().flatten().map(Lowest::allocator).collect();
+		model.sets.resize_with(SETS, Default::default);
+		let mut members: Vec<(usize, Option<Member>)> = Vec::new();
+		let mut held: Vec<Option<Held>> = Vec::new();
+
+		for step in 0..steps {
+			// One allocator, or two combined or one capping the other.
+			let mut follow = |live: &[Live]| -> (Allocator, Follows) {
+				let mut one = || match next(2) {
+					0 => {
+						let index = next(CONNECTIONS);
+						(live[index].allocator.clone(), Node::Connection(index))
+					}
+					_ => {
+						let index = next(SETS);
+						(minted[index].clone(), Node::Set(index))
+					}
+				};
+				let ((first, a), (second, b)) = (one(), one());
+				match next(6) {
+					0 => (Allocator::lowest([first, second]), vec![(a, false), (b, false)]),
+					1 => (first.capped(&second), vec![(a, false), (b, true)]),
+					_ => (first, vec![(a, false)]),
+				}
+			};
+			let (allocator, follows) = follow(&live);
+			let connection = next(CONNECTIONS);
+			let set = next(SETS);
+			let slot = (!held.is_empty()).then(|| next(held.len()));
+			let op = next(24);
+			match op {
+				0..=4 => {
+					if let Some(handle) = &sets[set] {
+						let member = handle.add(allocator);
+						if !model.loops(set, &follows) {
+							if let Some(target) = model.sets[set].target {
+								model.retarget(&follows, Some(target));
+							}
+							model.sets[set].members.push((members.len(), follows));
+						}
+						members.push((set, Some(member)));
+					}
+				}
+				5..=7 => {
+					if !members.is_empty() {
+						let index = next(members.len());
+						let (set, member) = &mut members[index];
+						drop(member.take());
+						model.sets[*set].members.retain(|(slot, _)| *slot != index);
+					}
+				}
+				8..=10 if held.iter().flatten().count() < 6 => {
+					let priority = next(3) as i8;
+					let (broadcast, track) = track(priority);
+					// Distinct ceilings, so the slices never turn on the order claims were made in.
+					let max = (next(2_000) * 1_000 + held.len() + 1) as u64;
+					let reservation = allocator.reserve(&track.demand(), bps(max));
+					held.push(Some(Held {
+						grant: reservation.consume(),
+						reservation,
+						_broadcast: broadcast,
+						track,
+						readers: (0..CONNECTIONS).map(|_| Vec::new()).collect(),
+						seen: (None, false),
+						parked: Woken::new(),
+					}));
+					model.reservations.push(Some(oracle::Reservation {
+						follows,
+						priority,
+						max,
+						readers: vec![0; CONNECTIONS],
+						closed: false,
+					}));
+				}
+				11 => {
+					if let Some(slot) = slot {
+						drop(held[slot].take());
+						model.reservations[slot] = None;
+					}
+				}
+				12..=16 => {
+					if let Some(slot) = slot
+						&& let (Some(held), Some(model)) = (&mut held[slot], &mut model.reservations[slot])
+						&& !model.closed
+					{
+						match next(2) {
+							0 => drop(held.readers[connection].pop()),
+							_ => held.readers[connection].push(watched_by(&held.track, live[connection].audience)),
+						}
+						model.readers[connection] = held.readers[connection].len();
+					}
+				}
+				17 => {
+					if let Some(slot) = slot
+						&& let (Some(held), Some(model)) = (&held[slot], &mut model.reservations[slot])
+					{
+						let max = (next(2_000) * 1_000 + slot + 1) as u64;
+						held.reservation.update(bps(max));
+						model.max = max;
+					}
+				}
+				18..=20 => {
+					if let Some(estimate) = &live[connection].estimate {
+						let rate = (next(5) > 0).then(|| next(4_000_000) as u64);
+						estimate.set(rate.map(bps)).unwrap();
+						model.connections[connection].estimate = rate;
+					}
+				}
+				21 => {
+					let live = &mut live[connection];
+					live.probing = match live.probing.take() {
+						Some(_) => None,
+						None => Some(live.allocator.target()),
+					};
+					model.connections[connection].probing = live.probing.is_some();
+				}
+				22 => {
+					let target = [None, Some(0), Some(1 + next(1_000_000) as u64)][next(3)];
+					allocator.set_target(target.map(bps));
+					model.retarget(&follows, target);
+				}
+				// Rarely, something ends for good.
+				_ => match next(6) {
+					0 => {
+						live[connection].estimate = None;
+						model.connections[connection].estimate = None;
+						model.connections[connection].gone = true;
+					}
+					1 => {
+						sets[set] = None;
+						model.sets[set].closed = true;
+					}
+					2 => {
+						if let Some(slot) = slot
+							&& let (Some(held), Some(model)) = (&held[slot], &mut model.reservations[slot])
+							&& !model.closed
+						{
+							held.track
+								.clone()
+								.abort(Error::Stream(crate::StreamError::Cancel))
+								.unwrap();
+							model.closed = true;
+						}
+					}
+					_ => {}
+				},
+			}
+
+			let context = || format!("seed {seed} step {step} op {op}");
+			for (connection, live) in live.iter().enumerate() {
+				let expected = &model.connections[connection].target;
+				if let (Some(expected), Some(_)) = (expected, &live.probing) {
+					let mut target = live.allocator.target();
+					assert_eq!(
+						target.poll_changed(&kio::Waiter::noop()),
+						Poll::Ready(bps(*expected)),
+						"{}",
+						context()
+					);
+				}
+				if model
+					.reservations
+					.iter()
+					.flatten()
+					.all(|reservation| !reservation.closed)
+				{
+					assert_eq!(registered(&live.allocator), model.claims(connection), "{}", context());
+				}
+			}
+			for (index, held) in held.iter_mut().enumerate() {
+				let Some(held) = held else { continue };
+				if model.reservations[index].as_ref().unwrap().closed {
+					// Nothing reads a closed track, and which connections it had claimed on
+					// before closing decides when its reader ends.
+					assert_eq!(held.reservation.rate(), None, "{}", context());
+					continue;
+				}
+				let expected = model.expected(index);
+				let context = || format!("{} reservation {index}: {expected:?}", context());
+				assert_eq!(held.reservation.rate(), expected.rate, "{}", context());
+				assert_eq!(held.grant.peek(), expected.rate, "{}", context());
+				assert_eq!(held.grant.probed(), expected.probed, "{}", context());
+
+				let now = (expected.rate, expected.probed);
+				if expected.gone || now != held.seen {
+					assert!(
+						step == 0 || op == 8 || op == 9 || op == 10 || held.parked.0.woken(),
+						"never woken: {}",
+						context()
+					);
+				}
+				held.parked = Woken::new();
+				let polled = held.grant.poll_changed(&held.parked.1);
+				if expected.gone {
+					assert!(matches!(polled, Poll::Ready(Err(_))), "{}", context());
+				} else if now == held.seen {
+					assert!(polled.is_pending(), "{polled:?} {}", context());
+				} else {
+					assert!(
+						matches!(polled, Poll::Ready(Ok(rate)) if rate == expected.rate),
+						"{polled:?} {}",
+						context()
+					);
+					held.seen = now;
+					assert!(held.grant.poll_changed(&held.parked.1).is_pending(), "{}", context());
+				}
+			}
+		}
+	}
+}

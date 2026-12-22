@@ -1,6 +1,7 @@
-//! A `--listen` publisher encodes for the session it publishes to: behind a downlink that
+//! A `--listen` publisher encodes for the sessions reading from it: behind a downlink that
 //! narrows to a bufferbloated bottleneck and then widens again, its encoder lowers its bitrate
-//! and recovers, rather than encoding at one fixed rate into the queue.
+//! and recovers, rather than encoding at one fixed rate into the queue. A viewer behind such a
+//! bottleneck slows only the tracks it reads.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -27,6 +28,8 @@ const ENDS: Duration = Duration::from_secs(22);
 /// How long after each change the encoder has to settle before it is measured: the send
 /// estimate takes about 5s to find the bottleneck, and the grant about as long to ramp back.
 const SETTLE: Duration = Duration::from_secs(6);
+/// The most a change may take to show: [`SETTLE`], and as long again on a busy host.
+const ADAPTS: Duration = Duration::from_secs(12);
 
 /// Two seconds of a scrolling gradient under grain: detailed enough that the encoder spends
 /// whatever it is given, yet compressible enough that a lower rate shrinks every picture.
@@ -71,6 +74,248 @@ fn mean(frames: &[(Instant, usize)], start: Instant, from: Duration, to: Duratio
 	window.iter().sum::<usize>() / window.len()
 }
 
+/// Two seconds of noise, so the audio encoder spends its whole bitrate.
+fn noise(path: &std::path::Path) {
+	let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+	let mut writer = crate::wav::Writer::new(file, 1).unwrap();
+	let mut state: u32 = 0x9E37_79B9;
+	let samples: Vec<f32> = (0..2 * crate::wav::SAMPLE_RATE)
+		.map(|_| {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			state as f32 / u32::MAX as f32 - 0.5
+		})
+		.collect();
+	writer.write(&samples).unwrap();
+	writer.finish().unwrap();
+}
+
+/// A `--listen` publisher looping [`grain`].
+struct Publisher {
+	child: tokio::process::Child,
+	addr: std::net::SocketAddr,
+	/// Everything it logs, once it is killed.
+	log: tokio::task::JoinHandle<String>,
+	_directory: tempfile::TempDir,
+}
+
+impl Publisher {
+	/// Publish [`noise`] beside the video when `audio`, and to the relay at `connect` (its URL
+	/// and certificate fingerprint) too.
+	async fn spawn(audio: bool, connect: Option<(&url::Url, &str)>) -> Self {
+		let directory = tempfile::tempdir().unwrap();
+		let video = directory.path().join("grain.y4m");
+		grain(&video);
+
+		let mut command = super::moq();
+		command.env_remove("KIO_DENY_HOST_TIMERS");
+		command.env_remove("KIO_DENY_HOST_WALL");
+		for (name, _) in std::env::vars_os() {
+			if name.to_string_lossy().starts_with("MOQ_") {
+				command.env_remove(name);
+			}
+		}
+		command.args([
+			"--listen",
+			"127.0.0.1:0",
+			"--listen-tls-generate",
+			"localhost",
+			"--auth-public",
+			"",
+			"--broadcast",
+			"demo",
+		]);
+		if let Some((url, fingerprint)) = connect {
+			command.args(["--connect", url.as_str(), "--connect-tls-fingerprint", fingerprint]);
+		}
+		command.args(["import", "capture", "--software", "--bitrate", &BITRATE.to_string()]);
+		if audio {
+			let path = directory.path().join("noise.wav");
+			noise(&path);
+			command.args(["--audio-bitrate", "64000", "--audio-file"]).arg(path);
+		} else {
+			command.args(["--audio", "off"]);
+		}
+		let mut child = command
+			.args(["--loop", "--video-file"])
+			.arg(&video)
+			.env("RUST_LOG", "info,moq_video::encode::producer=debug")
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::piped())
+			.kill_on_drop(true)
+			.spawn()
+			.unwrap();
+		let mut lines = BufReader::new(child.stderr.take().unwrap());
+		let mut log = String::new();
+		let addr = kio::clock::timeout(TIMEOUT, async {
+			loop {
+				let mut line = String::new();
+				assert_ne!(
+					lines.read_line(&mut line).await.unwrap(),
+					0,
+					"moq stopped before listening: {log}"
+				);
+				log.push_str(&line);
+				// The log may be colored, so read the address by its host rather than its field name.
+				if line.contains(" listening")
+					&& let Some((_, port)) = line.split_once("127.0.0.1:")
+				{
+					let port: String = port.chars().take_while(char::is_ascii_digit).collect();
+					break std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().unwrap()));
+				}
+			}
+		})
+		.await
+		.expect("listener never bound");
+		let log = tokio::spawn(async move {
+			lines.read_to_string(&mut log).await.unwrap();
+			log
+		});
+		Self {
+			child,
+			addr,
+			log,
+			_directory: directory,
+		}
+	}
+
+	/// Stop it, returning the lines of its log about what it estimated and encoded at.
+	async fn stop(mut self) -> String {
+		self.child.kill().await.unwrap();
+		let log = self.log.await.unwrap();
+		log.lines()
+			.filter(|line| line.contains("estimate") || line.contains("grant"))
+			.flat_map(|line| [line, "\n"])
+			.collect()
+	}
+}
+
+/// A downlink from `target` starting at `bits_per_second`, with a deep queue: the bottleneck
+/// delays before it drops.
+async fn downlink(
+	target: std::net::SocketAddr,
+	bits_per_second: u64,
+	steps: Vec<moq_shaper::Step>,
+) -> moq_shaper::Shaper {
+	moq_shaper::Shaper::bind(moq_shaper::Setup {
+		config: moq_shaper::Config {
+			bind: "127.0.0.1:0".parse().unwrap(),
+			target,
+			seed: 1,
+			up: moq_shaper::Profile::default(),
+			down: moq_shaper::Profile {
+				rate: Some(moq_shaper::Rate {
+					bits_per_second,
+					burst: 16 * 1024,
+					queue: Duration::from_millis(200),
+				}),
+				..Default::default()
+			},
+		},
+		shared: false,
+		up: Default::default(),
+		down: moq_shaper::Options {
+			steps,
+			..Default::default()
+		},
+	})
+	.await
+	.unwrap()
+}
+
+/// One subscriber's session.
+struct Viewer {
+	broadcast: moq_net::broadcast::Consumer,
+	catalog: hang::catalog::Catalog<()>,
+	_connection: moq_tokio::Connection,
+}
+
+impl Viewer {
+	async fn connect(addr: std::net::SocketAddr) -> Self {
+		let origin = moq_tokio::origin::spawn();
+		let consumer = origin.consume();
+		let connecting = async {
+			let connection = connect(addr, origin).await.expect("subscriber connects");
+			let broadcast = (consumer.follow("demo", None).unwrap().available().await)
+				.expect("the broadcast resolves")
+				.expect("the origin stays open");
+			let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
+			let catalog = catalogs.next().await.unwrap().unwrap().value;
+			Self {
+				broadcast,
+				catalog,
+				_connection: connection,
+			}
+		};
+		kio::clock::timeout(TIMEOUT, connecting)
+			.await
+			.expect("the broadcast never resolved")
+	}
+
+	async fn video(&self) -> Frames {
+		let name = self.catalog.video.renditions.keys().next().unwrap();
+		Frames::read(self.broadcast.track(name).unwrap().subscribe(None).await.unwrap())
+	}
+
+	async fn audio(&self) -> Frames {
+		let name = self.catalog.audio.renditions.keys().next().unwrap();
+		Frames::read(self.broadcast.track(name).unwrap().subscribe(None).await.unwrap())
+	}
+}
+
+/// When each frame of a track arrived and its size, unsubscribing on drop.
+struct Frames {
+	seen: std::sync::Arc<std::sync::Mutex<Vec<(Instant, usize)>>>,
+	_reading: tokio_util::task::AbortOnDropHandle<()>,
+}
+
+impl Frames {
+	/// Every group is read at once, so a stale group queued behind a bottleneck never holds up
+	/// the newer ones the publisher sends first.
+	fn read(mut track: moq_net::track::Subscriber) -> Self {
+		let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let frames = seen.clone();
+		let reading = tokio::spawn(async move {
+			let mut groups = tokio::task::JoinSet::new();
+			while let Some(mut group) = track.recv_group().await.expect("a group") {
+				let frames = frames.clone();
+				groups.spawn(async move {
+					// A newer group supersedes one stalled behind the bottleneck, ending its read early.
+					while let Ok(Some(frame)) = group.read_frame().await {
+						frames.lock().unwrap().push((Instant::now(), frame.payload.len()));
+					}
+				});
+				while groups.try_join_next().is_some() {}
+			}
+			panic!("the looping media ended");
+		});
+		Self {
+			seen,
+			_reading: tokio_util::task::AbortOnDropHandle::new(reading),
+		}
+	}
+
+	fn seen(&self) -> Vec<(Instant, usize)> {
+		self.seen.lock().unwrap().clone()
+	}
+
+	/// The mean frame size over a second, once `settled` accepts one, or the last once [`ADAPTS`] passes.
+	async fn settle(&self, settled: impl Fn(usize) -> bool) -> usize {
+		let window = Duration::from_secs(1);
+		let start = Instant::now();
+		loop {
+			kio::clock::sleep(window).await;
+			let elapsed = start.elapsed();
+			let mean = mean(&self.seen(), start, elapsed.saturating_sub(window), elapsed);
+			if settled(mean) || elapsed > ADAPTS {
+				return mean;
+			}
+		}
+	}
+}
+
 /// Dial the listener through `addr` as a subscriber into `origin`.
 async fn connect(
 	addr: std::net::SocketAddr,
@@ -93,147 +338,20 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	// Real processes and sockets, so the clock is the host's.
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
-	let directory = tempfile::tempdir().unwrap();
-	let video = directory.path().join("grain.y4m");
-	grain(&video);
-
-	let mut command = super::moq();
-	command.env_remove("KIO_DENY_HOST_TIMERS");
-	command.env_remove("KIO_DENY_HOST_WALL");
-	for (name, _) in std::env::vars_os() {
-		if name.to_string_lossy().starts_with("MOQ_") {
-			command.env_remove(name);
-		}
-	}
-	let mut publisher = command
-		.args([
-			"--listen",
-			"127.0.0.1:0",
-			"--listen-tls-generate",
-			"localhost",
-			"--auth-public",
-			"",
-			"--broadcast",
-			"demo",
-			"import",
-			"capture",
-			"--software",
-			"--bitrate",
-			&BITRATE.to_string(),
-			"--audio",
-			"off",
-			"--loop",
-			"--video-file",
-		])
-		.arg(&video)
-		.env("RUST_LOG", "info,moq::inbound=trace,moq_video::encode::producer=debug")
-		.stdin(Stdio::null())
-		.stdout(Stdio::null())
-		.stderr(Stdio::piped())
-		.kill_on_drop(true)
-		.spawn()
-		.unwrap();
-	let mut lines = BufReader::new(publisher.stderr.take().unwrap());
-	let mut log = String::new();
-	let addr: std::net::SocketAddr = kio::clock::timeout(TIMEOUT, async {
-		loop {
-			let mut line = String::new();
-			assert_ne!(
-				lines.read_line(&mut line).await.unwrap(),
-				0,
-				"moq stopped before listening: {log}"
-			);
-			log.push_str(&line);
-			// The log may be colored, so read the address by its host rather than its field name.
-			if line.contains(" listening")
-				&& let Some((_, port)) = line.split_once("127.0.0.1:")
-			{
-				let port: String = port.chars().take_while(char::is_ascii_digit).collect();
-				break std::net::SocketAddr::from(([127, 0, 0, 1], port.parse().unwrap()));
-			}
-		}
-	})
-	.await
-	.expect("listener never bound");
-	let published = tokio::spawn(async move {
-		lines.read_to_string(&mut log).await.unwrap();
-		log
-	});
-
-	let rate = |bits_per_second| moq_shaper::Rate {
-		bits_per_second,
-		burst: 16 * 1024,
-		// A deep queue: the bottleneck delays before it drops.
-		queue: Duration::from_millis(200),
-	};
+	let publisher = Publisher::spawn(false, None).await;
 	let step = |at, bits_per_second| moq_shaper::Step {
 		at,
 		bits_per_second: Some(bits_per_second),
 		..Default::default()
 	};
-	let shaper = moq_shaper::Shaper::bind(moq_shaper::Setup {
-		config: moq_shaper::Config {
-			bind: "127.0.0.1:0".parse().unwrap(),
-			target: addr,
-			seed: 1,
-			up: moq_shaper::Profile::default(),
-			down: moq_shaper::Profile {
-				rate: Some(rate(OPEN)),
-				..Default::default()
-			},
-		},
-		shared: false,
-		up: Default::default(),
-		down: moq_shaper::Options {
-			steps: vec![step(NARROWS, NARROW), step(WIDENS, OPEN)],
-			..Default::default()
-		},
-	})
-	.await
-	.unwrap();
+	let shaper = downlink(publisher.addr, OPEN, vec![step(NARROWS, NARROW), step(WIDENS, OPEN)]).await;
 	let start = Instant::now();
 
-	let origin = moq_tokio::origin::spawn();
-	let consumer = origin.consume();
-	let _connection = kio::clock::timeout(TIMEOUT, connect(shaper.addr(), origin))
-		.await
-		.expect("connecting timed out")
-		.expect("subscriber connects");
-	let broadcast = kio::clock::timeout(TIMEOUT, consumer.request("demo", None))
-		.await
-		.expect("the broadcast never resolved")
-		.expect("the broadcast resolves");
-	let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).await.unwrap();
-	let catalog = kio::clock::timeout(TIMEOUT, catalogs.next())
-		.await
-		.expect("no catalog")
-		.unwrap()
-		.unwrap()
-		.value;
-	let name = catalog.video.renditions.keys().next().unwrap().clone();
-	let mut track = broadcast.track(&name).unwrap().subscribe(None).await.unwrap();
-
-	// Every group read at once, so a stale group queued behind the bottleneck never holds up
-	// the newer ones the publisher sends first.
-	let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-	let reading = async {
-		let mut groups = tokio::task::JoinSet::new();
-		while let Some(mut group) = track.recv_group().await.expect("video group") {
-			let frames = frames.clone();
-			groups.spawn(async move {
-				// A newer group supersedes one stalled behind the bottleneck, ending its read early.
-				while let Ok(Some(frame)) = group.read_frame().await {
-					frames.lock().unwrap().push((Instant::now(), frame.payload.len()));
-				}
-			});
-			while groups.try_join_next().is_some() {}
-		}
-		panic!("the looping video ended");
-	};
-	let _ = kio::clock::timeout(ENDS, reading).await;
-	let frames = std::mem::take(&mut *frames.lock().unwrap());
-	publisher.kill().await.unwrap();
-	let published = published.await.unwrap();
+	let viewer = Viewer::connect(shaper.addr()).await;
+	let video = viewer.video().await;
+	kio::clock::sleep(ENDS.saturating_sub(start.elapsed())).await;
+	let frames = video.seen();
+	let published = publisher.stop().await;
 
 	let open = mean(&frames, start, NARROWS - Duration::from_secs(2), NARROWS);
 	let narrow = mean(&frames, start, NARROWS + SETTLE, WIDENS);
@@ -250,16 +368,71 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		let bytes = window.iter().sum::<usize>();
 		timeline.push_str(&format!("{second}s: {} frames, {bytes} bytes\n", window.len()));
 	}
-	for line in published
-		.lines()
-		.filter(|line| line.contains("estimate") || line.contains("grant"))
-	{
-		timeline.push_str(line);
-		timeline.push('\n');
-	}
+	timeline.push_str(&published);
 	// A fixed-rate encoder keeps one frame size throughout; an adapting one spends what fits.
 	assert!(narrow * 2 < open, "the encoder never lowered: {timeline}");
 	assert!(widened > narrow * 2, "the encoder never recovered: {timeline}");
+}
+
+#[tokio::test]
+async fn a_slow_audio_viewer_leaves_the_video_alone() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let publisher = Publisher::spawn(true, None).await;
+	let fast = Viewer::connect(publisher.addr).await;
+	a_slow_viewer_slows_only_what_it_reads(publisher, fast).await;
+}
+
+/// Publishing both ways, the listener's viewers never slow what only the uplink reads.
+#[tokio::test]
+async fn a_slow_audio_viewer_leaves_the_uplink_alone() {
+	kio::clock::host_time();
+	moq_tokio::crypto::install_default();
+	let fixture = moq_relay::test_relay().await.unwrap();
+	let ready = fixture.relay.ready();
+	let shutdown = fixture.relay.shutdown_trigger().clone();
+	let relay = tokio::spawn(Box::pin(fixture.relay.run()));
+	ready.wait().await.unwrap();
+	let publisher = Publisher::spawn(true, Some((&fixture.url, &fixture.fingerprint))).await;
+	let fast = Viewer::connect(fixture.quic).await;
+	a_slow_viewer_slows_only_what_it_reads(publisher, fast).await;
+	shutdown.start();
+	relay.await.unwrap().unwrap();
+}
+
+/// `fast` watches everything while a viewer behind a bottleneck reads the audio, then the video
+/// too, then leaves.
+async fn a_slow_viewer_slows_only_what_it_reads(publisher: Publisher, fast: Viewer) {
+	let video = fast.video().await;
+	let _audio = fast.audio().await;
+	let bottleneck = downlink(publisher.addr, NARROW, Vec::new()).await;
+	let slow = Viewer::connect(bottleneck.addr()).await;
+	let slow_audio = slow.audio().await;
+
+	// Long enough for the slow session's estimate to find the bottleneck.
+	kio::clock::sleep(SETTLE).await;
+	let alone = video.settle(|_| true).await;
+	assert!(!slow_audio.seen().is_empty(), "the slow viewer heard nothing");
+
+	let slow_video = slow.video().await;
+	let shared = video.settle(|size| size * 2 < alone).await;
+	drop((slow_audio, slow_video, slow));
+	let left = video.settle(|size| size > shared * 2).await;
+
+	let published = publisher.stop().await;
+	let report = format!("mean frame bytes: alone {alone}, shared {shared}, left {left}\n{published}");
+	println!("{report}");
+	// The encoder's whole bitrate, far above the bottleneck, though not always met exactly.
+	let full = (BITRATE / 8 / u64::from(FPS)) as usize;
+	assert!(
+		alone > full / 2,
+		"a viewer of the audio alone slowed the video: {report}"
+	);
+	assert!(
+		shared * 2 < alone,
+		"the encoder never lowered for both viewers: {report}"
+	);
+	assert!(left > shared * 2, "the encoder never recovered: {report}");
 }
 
 #[test]
