@@ -567,7 +567,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}
 			}
 			let Some(packet) = demux.next() else { break };
-			self.packet(&packet)?;
+			let pat = packet.pat.is_some();
+			if let Err(err) = self.packet(&packet) {
+				if pat {
+					demux.refuse_pat();
+				}
+				return Err(err);
+			}
 		}
 		// Every packet this chunk completed is read: grade the input through its arrival.
 		self.health.flush();
@@ -3096,6 +3102,11 @@ impl PatReader {
 			good
 		});
 		self.table.push(sections.iter().map(Vec::as_slice))
+	}
+
+	/// Forget the table collected, so it reads as a change once every section comes round again.
+	pub(super) fn forget(&mut self) {
+		self.table = psi::PatAssembler::default();
 	}
 }
 

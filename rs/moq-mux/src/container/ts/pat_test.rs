@@ -120,3 +120,61 @@ fn allocated(entries: usize) -> Vec<(&'static str, usize)> {
 async fn a_repeated_section_costs_the_same_whatever_the_table_holds() {
 	assert_eq!(allocated(253), allocated(1));
 }
+
+/// A refused table is refused again whenever it comes round whole, so a caller that reads on past
+/// an error keeps hearing of it, and one that may be followed is.
+#[tokio::test(start_paused = true)]
+async fn a_refused_table_is_refused_at_every_repetition() {
+	for last in 0..=1u8 {
+		// A table listing each program and its PMT PID in its first section, and nothing in any other.
+		let table = |mux: &mut Mux, stream, version, programs: &[(u8, u16)]| {
+			for number in 0..=last {
+				let listed = if number == 0 { programs } else { &[] };
+				let body: Vec<u8> = listed
+					.iter()
+					.flat_map(|&(n, pid)| [0, n, 0xe0 | (pid >> 8) as u8, pid as u8])
+					.collect();
+				mux.section(
+					0,
+					&psi::section(psi::PAT_TABLE_ID, stream, version, number, last, &body),
+				);
+			}
+			std::mem::take(&mut mux.out)
+		};
+		let mut mux = Mux::default();
+		let mut opening = table(&mut mux, 1, 0, &[(1, PMT)]);
+		mux.pmt(PMT, 1, CLOCK, &[(0x02, VIDEO)], 0);
+		mux.packet(CLOCK, Flags::pcr(27_000_000));
+		opening.append(&mut mux.out);
+
+		let (mut import, _catalog) = import(None);
+		import.decode_at(&opening, None).unwrap();
+		for _ in 0..3 {
+			let err = import
+				.decode_at(&table(&mut mux, 1, 1, &[(1, PMT), (2, PMT)]), None)
+				.unwrap_err();
+			assert!(matches!(err, super::Error::MultiplePrograms { .. }), "{err}");
+		}
+		import.decode_at(&table(&mut mux, 1, 2, &[(1, PMT)]), None).unwrap();
+
+		let origin = crate::source::produce_origin();
+		let mut programs = Programs::new(
+			origin,
+			moq_net::Path::from_static("multiplex"),
+			crate::catalog::Config::default(),
+		);
+		programs.decode_at(&opening, None).unwrap();
+		for _ in 0..3 {
+			let err = programs
+				.decode_at(&table(&mut mux, 2, 0, &[(1, PMT)]), None)
+				.unwrap_err();
+			assert!(err.to_string().contains("transport_stream_id"), "{err}");
+		}
+		// The program refuses this one itself, as no PMT travels on the PAT's PID.
+		for _ in 0..3 {
+			let err = programs.decode_at(&table(&mut mux, 1, 1, &[(1, 0)]), None).unwrap_err();
+			assert!(err.to_string().contains("invalid PMT PID"), "{err}");
+		}
+		programs.decode_at(&table(&mut mux, 1, 2, &[(1, PMT)]), None).unwrap();
+	}
+}

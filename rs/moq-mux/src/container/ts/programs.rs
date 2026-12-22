@@ -402,8 +402,11 @@ impl Programs {
 			}
 			if let Some(update) = &packet.pat {
 				// A PAT repeats several times a second, mostly unchanged.
-				if let psi::PatUpdate::Changed(pat) = update {
-					self.follow(pat)?;
+				if let psi::PatUpdate::Changed(pat) = update
+					&& let Err(err) = self.follow(pat)
+				{
+					demux.refuse_pat();
+					return Err(err);
 				}
 			} else if self.pmt_pids[usize::from(packet.pid)] {
 				self.describe(&packet)?;
@@ -427,7 +430,12 @@ impl Programs {
 				// PMT stops timing carries on.
 				let before = (self.pmt_pids[usize::from(packet.pid)] && import.pmt_pid() == Some(packet.pid))
 					.then(|| Before::of(import));
-				import.packet(&packet)?;
+				if let Err(err) = import.packet(&packet) {
+					if packet.pat.is_some() {
+						demux.refuse_pat();
+					}
+					return Err(err);
+				}
 				self.due = self.due.min(import.timing().due());
 				self.clock.offer(index, import);
 				if import.claims_changed() {

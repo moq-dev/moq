@@ -183,6 +183,12 @@ impl Demux {
 		self.pat.clone()
 	}
 
+	/// The PAT last returned was refused, so nothing follows it: return it as a change, to be
+	/// refused again, when it next comes round whole.
+	pub fn refuse_pat(&mut self) {
+		self.pat.forget();
+	}
+
 	/// The input pushed but not yet framed, what [`next`](Self::next) would read on, split where
 	/// the chunks it was pushed in meet, each with when it was sent.
 	pub fn remainder(&self) -> Vec<(Bytes, Option<kio::clock::Wall>)> {
