@@ -163,6 +163,13 @@ function parseBoolean(value: string | null, defaultValue: boolean): boolean {
 	return normalized !== "false" && normalized !== "0";
 }
 
+// Rules on the shadow host lose to any page CSS, layered or not, unlike an inline style. They also beat
+// the browser's own `[hidden]`, so restore it; "until-found" hides without `display`.
+const STYLES = `
+:host { display: block; position: relative; }
+:host([hidden]:not([hidden="until-found" i])) { display: none; }
+`;
+
 /** The `<moq-watch>` element: plays a broadcast into a nested <canvas>. */
 export default class MoqWatch extends HTMLElement {
 	/** The attributes the browser reports changes to. */
@@ -170,6 +177,8 @@ export default class MoqWatch extends HTMLElement {
 
 	// The element's own connection, shared with every other element on the page pointing at the same URL.
 	readonly #internal: Moq.Connection;
+	// Holds only the default styles; the canvas and captions stay in the page's tree, slotted through.
+	readonly #root: ShadowRoot;
 	// A page-owned connection lent via `connection`, which suspends the internal one.
 	readonly #borrowed = new Signal<Moq.Connection | undefined>(undefined);
 	/** Read-only signals from the element. */
@@ -290,6 +299,9 @@ export default class MoqWatch extends HTMLElement {
 
 	constructor() {
 		super();
+
+		this.#root = this.attachShadow({ mode: "open" });
+		this.#root.appendChild(document.createElement("slot"));
 
 		this.#internal = new Moq.Connection({
 			enabled: this.#gate,
@@ -444,8 +456,11 @@ export default class MoqWatch extends HTMLElement {
 		this.#unmount = this.signals.run((scope) => this.#mount(scope));
 		this.#connected = true;
 		this.#update();
-		this.style.display = "block";
-		this.style.position = "relative";
+		// Constructed, since a strict CSP refuses a <style>. Per mount, since a sheet serves one document.
+		const view = this.ownerDocument.defaultView as Window & typeof globalThis;
+		const sheet = new view.CSSStyleSheet();
+		sheet.replaceSync(STYLES);
+		this.#root.adoptedStyleSheets = [sheet];
 
 		// Create the caption overlay once, on first connect (the constructor may not add children).
 		if (!this.#captionsOverlayEl) {

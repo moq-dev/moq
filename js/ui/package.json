@@ -13,12 +13,14 @@
 	"sideEffects": false,
 	"scripts": {
 		"check": "bun check --no-script",
-		"test": "bun test --pass-with-no-tests"
+		"test": "bun test --only-failures"
 	},
 	"dependencies": {
 		"@moq/signals": "workspace:^"
 	},
 	"devDependencies": {
+		"@moq/clock": "workspace:^",
+		"@moq/common": "workspace:*",
 		"@types/bun": "^1.5.0",
 		"typescript": "7.1.2",
 		"vite": "^8.4.4"

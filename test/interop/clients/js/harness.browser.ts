@@ -324,3 +324,113 @@ test("watch volume controls retain the level through mute and keep zero independ
 		await server.close();
 	}
 }, 30_000);
+
+test("page CSS and the hidden attribute win over the watch elements' own display", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/watch-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		await page.waitForFunction(() => !!customElements.get("moq-watch-ui"));
+		const styles = await page.evaluate(async () => {
+			// Layered, as Tailwind's utilities are: the weakest author rule a page can write.
+			const sheet = document.createElement("style");
+			sheet.textContent = "@layer page { .page { display: flex; position: absolute; } }";
+			document.head.append(sheet);
+			const canvas = '<canvas width="64" height="36"></canvas>';
+			const markup = {
+				plain: `<moq-watch>${canvas}</moq-watch>`,
+				hidden: `<moq-watch hidden>${canvas}</moq-watch>`,
+				found: `<moq-watch hidden="until-found">${canvas}</moq-watch>`,
+				page: `<moq-watch class="page">${canvas}</moq-watch>`,
+				inline: `<moq-watch style="display: flex">${canvas}</moq-watch>`,
+				slotted: `<moq-watch-ui><moq-watch>${canvas}</moq-watch></moq-watch-ui>`,
+				slottedHidden: `<moq-watch-ui><moq-watch hidden>${canvas}</moq-watch></moq-watch-ui>`,
+				ui: `<moq-watch-ui><moq-watch>${canvas}</moq-watch></moq-watch-ui>`,
+				uiHidden: `<moq-watch-ui hidden><moq-watch>${canvas}</moq-watch></moq-watch-ui>`,
+			};
+			const entries = await Promise.all(
+				Object.entries(markup).map(async ([name, html]) => {
+					const holder = document.createElement("div");
+					holder.innerHTML = html;
+					document.body.append(holder);
+					// The overlay renders its slot in an effect.
+					await new Promise(requestAnimationFrame);
+					const el = holder.querySelector(name.startsWith("ui") ? "moq-watch-ui" : "moq-watch");
+					if (!el) throw new Error(`missing ${name}`);
+					const { display, position } = getComputedStyle(el);
+					const painted = !!holder.querySelector("canvas")?.checkVisibility();
+					const watch = holder.querySelector<MoqWatch>("moq-watch");
+					holder.remove();
+					watch?.close();
+					return [name, `${display} ${position} ${painted ? "shown" : "hidden"}`] as const;
+				}),
+			);
+			return Object.fromEntries(entries);
+		});
+		expect(styles).toEqual({
+			plain: "block relative shown",
+			hidden: "none relative hidden",
+			found: "block relative hidden",
+			page: "flex absolute shown",
+			inline: "flex relative shown",
+			slotted: "block relative shown",
+			slottedHidden: "none relative hidden",
+			ui: "block relative shown",
+			uiHidden: "none relative hidden",
+		});
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
+
+test("only the fullscreen player offers to exit fullscreen", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/watch-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const [page, errors] = await open(browser, server.resolvedUrls?.local[0] ?? "", "fullscreen");
+		await page.waitForFunction(() => !!customElements.get("moq-watch-ui"));
+		await page.evaluate(() => {
+			const player =
+				'<moq-watch-ui><moq-watch><canvas width="320" height="180"></canvas></moq-watch></moq-watch-ui>';
+			document.body.insertAdjacentHTML("beforeend", `<main style="width: 640px">${player}${player}</main>`);
+		});
+		// Matches either label, so it keeps naming the same button as the label flips.
+		const buttons = page.getByRole("button", { name: /^(Exit fullscreen|Fullscreen)$/ });
+		const labels = () => buttons.evaluateAll((all) => all.map((button) => button.getAttribute("aria-label")));
+		const settled = (first: string, second: string) =>
+			waitFor(page, errors, async () => (await labels()).join(), {
+				deadline: Date.now() + 10_000,
+				description: `buttons to read ${first}, ${second}`,
+				predicate: (read) => read === `${first},${second}`,
+			});
+		await settled("Fullscreen", "Fullscreen");
+		await buttons.nth(1).click();
+		await settled("Fullscreen", "Exit fullscreen");
+		await buttons.nth(1).click();
+		await settled("Fullscreen", "Fullscreen");
+
+		// The page's own fullscreen belongs to neither player, and a player can still take over from it.
+		await page.evaluate(() => document.querySelector("main")?.requestFullscreen());
+		await page.waitForFunction(() => document.fullscreenElement?.localName === "main");
+		await settled("Fullscreen", "Fullscreen");
+		await buttons.nth(0).click();
+		await settled("Exit fullscreen", "Fullscreen");
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
