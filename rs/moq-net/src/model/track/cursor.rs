@@ -2613,7 +2613,7 @@ impl Cursor {
 				return Poll::Ready(Ok(true));
 			}
 			// An unjudgeable old gap cannot stand in for a fresh gap above the floor.
-			let floor = groups.start.max(drift.budget.floor(state.data.upstream.live_floor));
+			let floor = groups.start.max(state.cache_floor(drift.budget.widest()));
 			if floor >= groups.end {
 				return Poll::Ready(Ok(false));
 			}
@@ -2686,7 +2686,7 @@ impl Cursor {
 			.poll(waiter, |state| {
 				waited.borrow_mut().clear();
 				// An unjudgeable old gap cannot hold a finite read, as for an owed group.
-				let floor = times.start.max(drift.budget.floor(state.data.upstream.live_floor));
+				let floor = times.start.max(state.cache_floor(drift.budget.widest()));
 				let grace = state.arrival_grace();
 				for time in window.unresolved_in(floor..times.end) {
 					if state.answered_empty(time) {

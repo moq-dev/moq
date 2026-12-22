@@ -6117,17 +6117,19 @@ impl TrackRun {
 			}) => !skipped.is_empty(),
 			_ => false,
 		};
-		if held
-			&& let Poll::Ready(source) = self.track.poll_start(waiter)
-			&& self.largest(waiter) != lite::Edge::Unknown
-		{
-			// A copy placing each range upstream can vouch for history below its feed.
-			let floor = if self.per_range(waiter) {
-				self.floor
-			} else {
-				source.unwrap_or(self.floor)
+		if held {
+			let floor = match self.track.poll_start(waiter) {
+				// A copy placing each range upstream can vouch for history below its feed.
+				Poll::Ready(source) if self.largest(waiter) != lite::Edge::Unknown => match self.per_range(waiter) {
+					true => Some(self.floor),
+					false => Some(source.unwrap_or(self.floor)),
+				},
+				// A range upstream placed waits on no live join it has yet to place, as above.
+				_ => self.places_any(waiter).then_some(self.floor),
 			};
-			if self.resolve_held(floor, None, writer)? {
+			if let Some(floor) = floor
+				&& self.resolve_held(floor, None, writer)?
+			{
 				return Poll::Ready(Ok(ControlFlow::Continue(())));
 			}
 		}
@@ -6402,7 +6404,8 @@ impl TrackRun {
 
 	/// Forward a verdict the cursor reached on `range`, which its record already took in, so
 	/// nothing went out over it. A drop takes in the rest of a whole group's span it reaches
-	/// into. Returns whether any was buffered.
+	/// into, apart from what the record already holds, such as a gap held as a run of its own.
+	/// Returns whether any was buffered.
 	fn forward_range(
 		&mut self,
 		range: Range<u64>,
@@ -6412,12 +6415,15 @@ impl TrackRun {
 		if !self.answer.emits_range() || range.is_empty() {
 			return Ok(false);
 		}
-		let range = match hole == Hole::Skip {
-			true => range,
-			false => range.start..self.track.span_end(range.end),
+		let span = match hole == Hole::Skip {
+			true => range.end,
+			false => self.track.span_end(range.end),
 		};
-		self.track.record_mut().tell(range.clone(), Report::Final);
-		self.buffer_hole(range, hole, writer)?;
+		let rest = self.track.record().untold(range.end..span);
+		let end = rest.get(&range.end).map_or(range.end, |rest| rest.end);
+		self.track.record_mut().tell(range.start..end, Report::Final);
+		self.buffer_hole(range.start..end, hole.clone(), writer)?;
+		self.drop_range(end..span, &hole, writer)?;
 		Ok(true)
 	}
 

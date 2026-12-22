@@ -3809,9 +3809,9 @@ fn an_unjudgeable_gap_does_not_hide_a_fresh_ordered_gap() {
 fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
 	let budget = Duration::from_millis(400);
 	for cached in [false, true] {
-		// A max age as long as the budget: the default zero one refuses the history as old,
-		// as a fetch of it does, once the live group past the reader's cap arrived.
-		let mut producer = track_producer("test", Info::default().with_max_age(budget));
+		// A max age past the budget: the default zero one refuses the history as old, as a
+		// fetch of it does, once the live group past the reader's cap arrived.
+		let mut producer = track_producer("test", Info::default().with_max_age(budget * 2));
 		let requests = producer.requests();
 		producer.received();
 		for key in 0..3 {

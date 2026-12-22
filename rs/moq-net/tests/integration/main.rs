@@ -13,6 +13,8 @@ mod answer_behind_cache;
 mod auth;
 mod bridged_rank;
 mod broadcast_close;
+#[cfg(all(feature = "async", target_os = "linux", target_env = "gnu"))]
+mod cache_oracle;
 mod catalog_acquisition;
 mod catalog_churn;
 mod catalog_handover;
@@ -132,6 +134,9 @@ mod warm_backfill;
 mod wide_key;
 mod widened_max_age;
 mod zero_copy;
+
+// `cache_oracle` replays each case in fresh processes.
+kio::clock::sim::replayable!();
 
 /// A subscription under one staleness budget, as a subscription-wide max age once applied.
 #[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]

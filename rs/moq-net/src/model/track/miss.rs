@@ -1681,7 +1681,7 @@ impl Misses {
 
 		// An old cache's floor is a boundary inside a missing run, not a drift verdict
 		// for that whole run. Discard only its prefix before asking for the fresh suffix.
-		let floor = drift.budget.floor(state.data.upstream.live_floor);
+		let floor = state.cache_floor(drift.budget.widest());
 		let old: Vec<_> = asks
 			.overlapping(&(0..floor))
 			.map(|run| run.start..run.end.min(floor))
@@ -1978,7 +1978,7 @@ impl Misses {
 		self.release(&released);
 		// Below an old cache's floor is a boundary, not a drift verdict; above it, a stretch
 		// went stale under this reader's budget.
-		let floor = drift.budget.floor(state.data.upstream.live_floor);
+		let floor = state.cache_floor(drift.budget.widest());
 		for run in stale.iter() {
 			self.give_up(run.start..run.end.min(floor), given_up);
 			for (run, budget) in drift.budget.runs(run.start.max(floor)..run.end) {
@@ -1997,7 +1997,7 @@ impl Misses {
 		waiter: &kio::Waiter,
 		fresh: &mut Fresh,
 	) -> (RangeSet<u64>, RangeSet<u64>) {
-		let floor = drift.budget.floor(state.data.upstream.live_floor);
+		let floor = state.cache_floor(drift.budget.widest());
 		// A floor raised after this fill was asked can cut through its wanted run.
 		let mut stale: RangeSet<u64> = self
 			.wanted

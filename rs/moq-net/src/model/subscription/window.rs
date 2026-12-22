@@ -402,16 +402,6 @@ impl Budget {
 			}
 		}
 	}
-
-	/// The lowest key a cache whose drift reaches back only to `live_floor` judges: every key
-	/// below it with a finite budget is past judging.
-	pub fn floor(&self, live_floor: Option<u64>) -> u64 {
-		// An unlimited budget anywhere also reaches a group none covers, which may be any.
-		match live_floor {
-			Some(floor) if self.widest() != Duration::MAX => floor,
-			_ => 0,
-		}
-	}
 }
 
 impl VariedBudget {
@@ -723,23 +713,7 @@ impl Window {
 		}
 		for &(key, range) in added {
 			if retuned.contains(&key) {
-				let old = self.ranges[&key];
-				self.uncount_budget(&old);
-				self.count_budget(&range);
-				// Its groups take the new budget where it stands.
-				let span = self.unplace(key);
-				self.ranges.insert(key, range);
-				if let Some(span) = span {
-					self.count(
-						key,
-						Span {
-							budget: range.budget(),
-							..span
-						},
-					);
-				} else if self.pending.contains(&key) || self.reaching.contains(&key) {
-					self.provisional(key, 1);
-				}
+				self.retune(key, range);
 				continue;
 			}
 			self.retire(key);
@@ -759,6 +733,28 @@ impl Window {
 			}
 		}
 		self.covered = None;
+	}
+
+	/// Give the range keyed `key` the policy and budget of `range`, leaving it where it
+	/// resolved, or waiting on what it does.
+	pub fn retune(&mut self, key: u64, range: Range) {
+		let old = self.ranges[&key];
+		self.uncount_budget(&old);
+		self.count_budget(&range);
+		// Its groups take the new budget where it stands.
+		let span = self.unplace(key);
+		self.ranges.insert(key, range);
+		if let Some(span) = span {
+			self.count(
+				key,
+				Span {
+					budget: range.budget(),
+					..span
+				},
+			);
+		} else if self.pending.contains(&key) || self.reaching.contains(&key) {
+			self.provisional(key, 1);
+		}
 	}
 
 	/// Count a live join's budget among [`Self::budgets`], or a history range among

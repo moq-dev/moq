@@ -1,0 +1,423 @@
+//! The obligations each answer is held to.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use moq_net::track::Start;
+
+use super::script::{Case, End};
+use super::wire::Verdict;
+use super::world::{Answer, Asked, Closed, Delivered, Published, Report, Request, Sample, TOPOLOGIES};
+
+/// The most a quiet step's exchanges take, well under the second that parts one from a deadline.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// What an answer says, apart from when and in what order its groups came.
+#[derive(Debug, PartialEq, Eq)]
+struct Said<'a> {
+	groups: BTreeMap<u64, (u64, &'a [Sample], &'a Option<Closed>)>,
+	end: &'a Option<Result<(), String>>,
+}
+
+impl<'a> Said<'a> {
+	fn new(answer: &'a Answer) -> Self {
+		let groups = answer.groups.iter();
+		Self {
+			groups: groups
+				.map(|group| (group.start, (group.from, group.frames.as_slice(), &group.end)))
+				.collect(),
+			end: &answer.end,
+		}
+	}
+}
+
+/// The relays change nothing: cold or warm, each answers as the publisher does.
+pub fn same(report: &Report) {
+	for (index, read) in report.reads.iter().enumerate() {
+		// Left while it still waited, on where a time falls say, a read was owed no more: the
+		// groups in range either way may have gone out or not.
+		if read.cancelled.is_some() && read.answers.iter().any(|answer| answer.end.is_none()) {
+			continue;
+		}
+		let [direct, cold, mut warm] = read.answers.each_ref().map(Said::new);
+		// A live join's own max age judges a group yet to say where it ends by the one after it,
+		// which a relay holding the group learns of only once its upstream answers.
+		if read.live().flatten().is_some() {
+			for group in &read.answers[2].groups {
+				let ended = report.truth.groups[&group.start].end.as_ref();
+				let reaches = ended.is_some_and(|ended| ended.reach.is_some() && ended.at <= group.at);
+				if !reaches && !cold.groups.contains_key(&group.start) {
+					warm.groups.remove(&group.start);
+				}
+			}
+		}
+		assert_eq!(
+			direct, cold,
+			"read {index} {read}: a cold relay (right) answers unlike the publisher (left)"
+		);
+		assert_eq!(
+			cold,
+			warm,
+			"read {index} {read}: a warm relay (right) answers unlike a cold one (left); it was told {:#?}",
+			report.told(&format!("read {index}"))
+		);
+	}
+}
+
+/// A warm relay answers as a cold one does, but for the groups the max age still lets it serve.
+pub fn fresh(case: &Case, report: &Report) {
+	let max_age = case.max_age.expect("a finite max age");
+	for (index, read) in report.reads.iter().enumerate() {
+		let [_, cold, warm] = read.answers.each_ref().map(Said::new);
+		let mut extra = false;
+		for group in &read.answers[2].groups {
+			if cold.groups.contains_key(&group.start) {
+				continue;
+			}
+			extra = true;
+			assert!(
+				report.fresh(read.hops, group.start, group.at, max_age),
+				"read {index} {read}: a warm relay served group {} past its max age, which a cold one refuses",
+				group.start
+			);
+		}
+		for (start, said) in &cold.groups {
+			let got = warm.groups.get(start);
+			// How far it got as its publisher expired it, whichever route said so and how.
+			let failed = |(_, _, end): &(u64, &[Sample], &Option<Closed>)| matches!(end, Some(Closed::Failed(_)));
+			let expired = failed(said) && got.is_some_and(|got| failed(got) && (got.0, got.1) == (said.0, said.1));
+			assert!(
+				expired || got == Some(said),
+				"read {index} {read}: a warm relay lost group {start} a cold one serves: {got:?} for {said:?}"
+			);
+		}
+		// A read served from cache ends as the publisher would have ended it back then.
+		if !extra {
+			assert_eq!(
+				cold.end,
+				warm.end,
+				"read {index} {read}: a warm relay (right) ends unlike a cold one (left); it was told {:#?}",
+				report.told(&format!("read {index}"))
+			);
+		}
+	}
+}
+
+impl Asked {
+	/// The max age of its live join, if it has one: `None` within for no bound.
+	fn live(&self) -> Option<Option<Duration>> {
+		let Request::Subscribe(subscription) = &self.read else {
+			return None;
+		};
+		subscription.ranges.iter().find_map(|range| match range.start {
+			Start::Live { max, .. } => Some(max),
+			_ => None,
+		})
+	}
+}
+
+/// Every answer obeys the publisher and the read, whatever the network and the caches did.
+pub fn lawful(case: &Case, report: &Report) {
+	for (index, read) in report.reads.iter().enumerate() {
+		for (answer, topology) in read.answers.iter().zip(TOPOLOGIES) {
+			let name = format!("read {index} {read} {topology:?}");
+			for (at, group) in answer.groups.iter().enumerate() {
+				let twice = answer.groups[..at].iter().any(|other| other.start == group.start);
+				assert!(!twice, "{name}: group {} came twice", group.start);
+				content(report, &name, group);
+			}
+			ending(report, &name, answer);
+			complete(case, report, &name, read, answer);
+		}
+	}
+	verdicts(report);
+}
+
+/// A delivered group is what the publisher wrote: its frames in order, and only its own end.
+fn content(report: &Report, name: &str, group: &Delivered) {
+	let start = group.start;
+	let published = report.truth.groups.get(&start);
+	let published = published.unwrap_or_else(|| panic!("{name}: group {start} was never published"));
+	let wrote = published.frames.get(group.from as usize..).unwrap_or_default();
+	assert!(
+		wrote.starts_with(&group.frames),
+		"{name}: group {start} has frames {:?} from {}, but the publisher wrote {wrote:?}",
+		group.frames,
+		group.from
+	);
+	let Some(Closed::Clean(reach)) = group.end else { return };
+	let Some(ended) = &published.end else {
+		panic!("{name}: group {start} ended, but the publisher left it open")
+	};
+	match reach {
+		Some(reach) => {
+			assert_eq!(ended.reach, Some(reach), "{name}: group {start} reaches elsewhere");
+			assert_eq!(
+				wrote.len(),
+				group.frames.len(),
+				"{name}: group {start} is whole without all its frames"
+			);
+		}
+		// Ended without saying where: a relay ends a copy it could not complete this way too.
+		None => assert!(
+			matches!(ended.end, End::Closed) || wrote.len() > group.frames.len(),
+			"{name}: group {start} lost the end the publisher declared"
+		),
+	}
+}
+
+fn ending(report: &Report, name: &str, answer: &Answer) {
+	let truth = &report.truth;
+	if let Some(Ok(())) = answer.end {
+		let bounded = name.contains("Fetch") || name.contains("bounded");
+		assert!(
+			bounded || truth.finished.is_some(),
+			"{name}: the track ended before its publisher ended it"
+		);
+	}
+}
+
+/// A read gets every group it asked for that nothing gave up.
+fn complete(case: &Case, report: &Report, name: &str, read: &Asked, answer: &Answer) {
+	if read.cancelled.is_some() || report.truth.vanished.is_some() {
+		return;
+	}
+	let Request::Subscribe(subscription) = &read.read else {
+		return;
+	};
+	// Its narrowest budget over its life, as any of them may have given a group up.
+	let live = read.live();
+	let tuned = read
+		.tunes
+		.iter()
+		.filter(|_| live.is_some())
+		.map(|(_, tune)| tune.max_age);
+	let budget = tuned.chain(live).flatten().chain(case.max_age).min();
+	let floor = match live {
+		// From where it resolved to.
+		Some(_) => answer.groups.iter().map(|group| group.start).min().unwrap_or(u64::MAX),
+		None => match subscription.ranges[0].start {
+			// The group at that time, unless it is whole and over by then.
+			Start::Time(time) => match report.truth.groups.range(..=time).next_back() {
+				Some((&start, group))
+					if group
+						.end
+						.as_ref()
+						.and_then(|end| end.reach)
+						.is_none_or(|reach| reach > time) =>
+				{
+					start
+				}
+				_ => time,
+			},
+			_ => 0,
+		},
+	};
+	let ceiling = match read.tunes.iter().any(|(_, tune)| tune.widen) {
+		true => None,
+		false => subscription.ranges[0].end,
+	};
+	for (&start, group) in report.truth.groups.range(floor..) {
+		if ceiling.is_some_and(|end| start > end) {
+			break;
+		}
+		let Some(ended) = &group.end else { continue };
+		if matches!(ended.end, End::Aborted | End::Skipped) {
+			continue;
+		}
+		// A range may be over before a late group is made, and a hole's drop is final to its reader.
+		let late = live.is_none() || report.truth.holes.iter().any(|hole| hole.contains(&start));
+		if group.at >= read.at && late {
+			continue;
+		}
+		let next = report.truth.groups.range(start + 1..).next();
+		if next.is_some() && budget.is_some_and(|budget| report.superseded(start).is_some_and(|age| age >= budget)) {
+			continue;
+		}
+		// A relay may evict a group before it sends it, but has to say so.
+		if case.capacity.is_some() && report.gave_up(name, start) {
+			continue;
+		}
+		let got = answer.groups.iter().find(|got| got.start == start);
+		let whole = got.is_some_and(|got| {
+			matches!(got.end, Some(Closed::Clean(_))) && got.from as usize + got.frames.len() == group.frames.len()
+		});
+		assert!(
+			whole,
+			"{name}: owed group {start}, which nothing gave up, but got {answer:?} at {:?}; it was told {:#?}",
+			report.ended,
+			report.told(name),
+		);
+	}
+}
+
+/// What a relay was told, and what it told its readers.
+fn verdicts(report: &Report) {
+	let truth = &report.truth;
+	let widest = report
+		.exchanges
+		.iter()
+		.flat_map(|exchange| &exchange.live)
+		.flatten()
+		.max()
+		.copied();
+	for exchange in &report.exchanges {
+		let link = &exchange.link;
+		let mut named: Vec<std::ops::Range<u64>> = Vec::new();
+		let mut end = None;
+		for verdict in &exchange.verdicts {
+			match verdict {
+				// A new range may ask again for starts the publisher forgot giving up, once no range
+				// held them, and is answered afresh.
+				Verdict::Start(..) => named.clear(),
+				Verdict::End(at) => {
+					assert!(truth.finished.is_some(), "{link}: ended a track its publisher did not");
+					let last = truth.groups.last_key_value().map_or(0, |(&start, _)| start + 1);
+					assert!(
+						*at >= last,
+						"{link}: ended the track at {at}, below its last group {last}"
+					);
+					assert_eq!(*end.get_or_insert(*at), *at, "{link}: ended the track twice");
+				}
+				Verdict::Skip(span) => {
+					for (start, group) in truth.groups.range(span.clone()) {
+						let retracted = group.end.as_ref().is_some_and(|end| end.end == End::Skipped);
+						assert!(retracted, "{link}: skipped group {start}, which was published");
+					}
+					assert!(
+						skipped(report, span.clone()),
+						"{link}: skipped {span:?}, which no publisher did"
+					);
+				}
+				Verdict::Drop(span) => once(link, &mut named, span),
+				Verdict::Old(span, max_age) => {
+					once(link, &mut named, span);
+					assert!(
+						exchange.live.iter().any(|asked| asked.is_some()),
+						"{link}: gave up {span:?} as old to a reader with no max age"
+					);
+					// A relay forwards what its upstream judged for a wider reader, which holds
+					// for a narrower one, but no verdict is wider than every join there was.
+					assert!(
+						widest.is_some_and(|widest| *max_age <= widest),
+						"{link}: gave up {span:?} past {max_age:?}, but the widest join asked for {widest:?}"
+					);
+					if let Some((&start, _)) = truth.groups.last_key_value() {
+						let newest = span.contains(&start) && truth.groups[&start].end.is_some();
+						assert!(!newest, "{link}: gave up the newest group {start} as old");
+					}
+				}
+			}
+		}
+	}
+}
+
+/// The ranges of a subscription are told of each start once.
+fn once(link: &str, named: &mut Vec<std::ops::Range<u64>>, span: &std::ops::Range<u64>) {
+	let twice = named
+		.iter()
+		.find(|named| named.start < span.end && span.start < named.end);
+	assert!(twice.is_none(), "{link}: gave up {span:?} after {twice:?}");
+	named.push(span.clone());
+}
+
+/// Whether the publisher ruled out every start of `span`, by skipping it or by a group that
+/// covers it.
+fn skipped(report: &Report, span: std::ops::Range<u64>) -> bool {
+	let truth = &report.truth;
+	let groups = truth.groups.iter().map(|(&start, group)| match &group.end {
+		Some(end) if end.end == End::Skipped => start..start + 1,
+		_ => start..group.reach().max(start + 1),
+	});
+	let mut ruled: Vec<_> = truth.skipped.iter().cloned().chain(groups).collect();
+	ruled.sort_by_key(|span| span.start);
+	let mut at = span.start;
+	for ruled in ruled {
+		if ruled.start <= at {
+			at = at.max(ruled.end);
+		}
+	}
+	at >= span.end
+}
+
+impl Report {
+	/// Whether the last hop of the read `name` names was told it won't get group `start`.
+	fn gave_up(&self, name: &str, start: u64) -> bool {
+		self.told(name)
+			.iter()
+			.flat_map(|exchange| &exchange.verdicts)
+			.any(|verdict| match verdict {
+				Verdict::Drop(span) | Verdict::Old(span, _) => span.contains(&start),
+				_ => false,
+			})
+	}
+
+	/// What crossed the links of the read `name` names.
+	fn told(&self, name: &str) -> Vec<&super::wire::Exchange> {
+		let read: Vec<&str> = name.split(' ').take(2).collect();
+		let read = format!("{} ", read.join(" "));
+		let exchanges = self.exchanges.iter();
+		exchanges
+			.filter(|exchange| exchange.link.starts_with(&read) || exchange.link.starts_with("warm"))
+			.collect()
+	}
+
+	/// How old group `start` could be by the end: since the next one came, or behind the newest frame.
+	fn superseded(&self, start: u64) -> Option<Duration> {
+		let group = &self.truth.groups[&start];
+		let above = self.truth.groups.range(start + 1..);
+		let arrived = above.clone().map(|(_, group)| group.at).min()?;
+		let newest = self
+			.truth
+			.groups
+			.values()
+			.map(|group| group.frames.last().unwrap().0)
+			.max()?;
+		let media = Duration::from_millis(newest.saturating_sub(group.reach().min(newest)));
+		Some((self.ended.saturating_sub(arrived)).max(media))
+	}
+
+	/// Whether the relay `hops` past the publisher may still serve group `start` at `at`: it came
+	/// from a hop that could, and has neither sat here a whole max age nor been superseded for one.
+	fn fresh(&self, hops: usize, start: u64, at: Duration, max_age: Duration) -> bool {
+		let Some(relay) = hops.checked_sub(1) else {
+			// The publisher itself, which knows what supersedes it.
+			let above = self.truth.groups.range(start + 1..).filter(|(_, group)| group.live(at));
+			let arrived = above.map(|(_, group)| group.at).min();
+			return arrived.is_none_or(|arrived| at < arrived + max_age + SETTLE);
+		};
+		let arrivals = || self.arrivals[relay].iter().filter(|(arrived, _)| *arrived <= at);
+		let unspent = |arrived: Duration| at < arrived + max_age + SETTLE;
+		arrivals().filter(|(_, key)| *key == start).any(|&(arrived, _)| {
+			let above = arrivals()
+				.filter(|(_, key)| *key > start)
+				.map(|(above, _)| *above)
+				.min();
+			// A successor starts the clock over, as this hop now knows when it came.
+			(unspent(arrived) || above.is_some_and(unspent)) && self.fresh(relay, start, arrived, max_age)
+		})
+	}
+}
+
+impl Published {
+	/// Whether the group exists at `at` and is neither given up nor retracted.
+	fn live(&self, at: Duration) -> bool {
+		let given_up = |end: &super::world::Ended| end.at <= at && matches!(end.end, End::Aborted | End::Skipped);
+		self.at <= at && !self.end.as_ref().is_some_and(given_up)
+	}
+}
+
+impl std::fmt::Display for Asked {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "at {:?} through {} relays", self.at, self.hops)?;
+		match &self.read {
+			Request::Fetch(start, _) => write!(f, " (Fetch {start})"),
+			Request::Subscribe(subscription) => {
+				if subscription.ranges.iter().all(|range| range.end.is_some()) {
+					write!(f, " bounded")?;
+				}
+				write!(f, " ({:?})", subscription.ranges)
+			}
+		}
+	}
+}

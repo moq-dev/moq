@@ -117,6 +117,42 @@ pub(super) struct Reader {
 	pub(super) skips_queued: RangeSet<u64>,
 }
 
+/// A run a copy gave up, and whether the copy received it as its upstream's verdict rather than
+/// judging it.
+struct GivenUp {
+	run: std::ops::Range<u64>,
+	hole: track::Hole,
+	received: bool,
+}
+
+impl GivenUp {
+	/// `None` for a drop from a copy whose route failed, which is the route's, not the group's.
+	fn new(sub: &track::Subscriber, run: std::ops::Range<u64>, hole: track::Hole) -> Option<Self> {
+		if hole == track::Hole::Drop && sub.route_failed() {
+			return None;
+		}
+		// A stale run the copy holds came from its upstream, which a new upstream subscription
+		// may supersede.
+		let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
+		Some(Self { run, hole, received })
+	}
+
+	/// What `sub` queued since the last look, judging its live edge first only when `probe`.
+	fn poll(sub: &mut track::Subscriber, mut probe: bool, waiter: &kio::Waiter) -> Vec<Self> {
+		let mut given_up = Vec::new();
+		loop {
+			// The live edge is judged once; the rest are the runs that judgement gave up.
+			let polled = match std::mem::take(&mut probe) {
+				true => sub.poll_drop(waiter),
+				false => sub.poll_queued_drop(waiter),
+			};
+			let Poll::Ready((run, hole)) = polled else { break };
+			given_up.extend(Self::new(sub, run, hole));
+		}
+		given_up
+	}
+}
+
 impl Drop for Reader {
 	/// The skips its copies declared outlive the reader, as they do a copy it lets go of. The
 	/// copy the front still serves is left to the front, which keeps its skips as it lets go
@@ -389,6 +425,11 @@ impl Reader {
 							return true;
 						}
 						self.mirrored.retune(*key, *range);
+						// The window holds the range as it resolved. One still waiting must match the
+						// range a copy places later, which otherwise reads as retuned where it stands.
+						if let Some(held) = self.window.range(*key) {
+							self.window.retune(*key, held.with_policy(range.policy()));
+						}
 						retuned.insert(*key);
 						false
 					});
@@ -758,6 +799,7 @@ impl Reader {
 		};
 		let mut waits = false;
 		let mut gave_up = false;
+		let mut given_up = Vec::new();
 		// The serving copy, or one between routes with nothing replacing it yet, stays.
 		for (index, mut copy) in std::mem::take(&mut self.copies).into_iter().enumerate() {
 			let mut retains = copy.replaced.then(|| copy.retains(&reader));
@@ -775,8 +817,17 @@ impl Reader {
 					gave_up |= copy.drains.iter().any(|key| !delivered.contains(*key));
 					// Including what it learned since it was replaced, under its cap or not.
 					copy.keep_skips(&self.route.skips);
+					// A backfill runs out once its route gave up the rest, which only it was told.
+					if newest.as_ref().is_some_and(|serving| copy.backfills(serving))
+						&& let Sub::Ready(sub) = &mut copy.sub
+					{
+						given_up.extend(GivenUp::poll(sub, false, &kio::Waiter::noop()));
+					}
 				}
 			}
+		}
+		for given_up in given_up {
+			self.insert_drop(given_up);
 		}
 		// A copy let go with a group a walk left it to drain gave that group up by its own
 		// verdict: the serving route is asked for it after all, as when the copy's cache loses it.
@@ -1849,8 +1900,8 @@ impl Reader {
 		self.next_drop(record, key_order, waiter)
 	}
 
-	/// Queue what the serving copy gave up since the last look, judging its live edge first
-	/// only when `probe`, for a key-order reader when `key_order`.
+	/// Queue what the serving copy and its route's backfills gave up since the last look, judging
+	/// their live edge first only when `probe`, for a key-order reader when `key_order`.
 	pub(super) fn collect_drops(&mut self, key_order: bool, probe: bool, waiter: &kio::Waiter) {
 		let mut given_up = Vec::new();
 		let mut superseded = Vec::new();
@@ -1875,29 +1926,24 @@ impl Reader {
 				}
 				self.received_checked = Some(current);
 			}
-			// The live edge is judged once; the rest are the runs that judgement gave up.
-			let mut probe = probe;
-			loop {
-				let polled = match std::mem::take(&mut probe) {
-					true => sub.poll_drop(waiter),
-					false => sub.poll_queued_drop(waiter),
-				};
-				let Poll::Ready((run, hole)) = polled else { break };
-				// A drop from a copy whose route failed is the route's, not the group's.
-				if hole == track::Hole::Drop && sub.route_failed() {
-					continue;
+			given_up = GivenUp::poll(sub, probe, waiter);
+		}
+		// A backfill asks the serving route for what lies under that copy's resume point, so its
+		// verdicts are that route's too.
+		if ready && let Some((serving, copies)) = self.copies.split_last_mut() {
+			for copy in copies {
+				if copy.backfills(&serving.track)
+					&& let Sub::Ready(sub) = &mut copy.sub
+				{
+					given_up.extend(GivenUp::poll(sub, probe, waiter));
 				}
-				// A stale run the copy holds came from its upstream, which a new upstream
-				// subscription may supersede.
-				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-				given_up.push((run, hole, received));
 			}
 		}
 		for run in superseded {
 			self.remove_drop(run);
 		}
-		for (run, hole, received) in given_up {
-			self.insert_drop(run, hole, received);
+		for given_up in given_up {
+			self.insert_drop(given_up);
 		}
 	}
 
@@ -1937,19 +1983,12 @@ impl Reader {
 			&& let Sub::Ready(sub) = &mut copy.sub
 		{
 			bound = sub.max_age_bound();
-			let route_failed = sub.route_failed();
 			for (run, hole) in sub.take_queued_drops(below) {
-				// As in `collect_drops`.
-				if hole == track::Hole::Drop && route_failed {
-					continue;
-				}
-				// As in `collect_drops`: a stale run the copy holds may be superseded later.
-				let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
-				given_up.push((run, hole, received));
+				given_up.extend(GivenUp::new(sub, run, hole));
 			}
 		}
-		for (run, hole, received) in given_up {
-			self.insert_drop(run, hole, received);
+		for given_up in given_up {
+			self.insert_drop(given_up);
 		}
 		let feeding = self.feeding();
 		// As the serving copy judges it: the copy asks upstream no wider than its own bound.
@@ -2238,7 +2277,7 @@ impl Reader {
 
 	/// Record a queued copy drop, marking `stale_drops` and invalidating `rejudged` if a stale
 	/// drop enters narrower than the last rejudged budget.
-	fn insert_drop(&mut self, run: std::ops::Range<u64>, hole: track::Hole, received: bool) {
+	fn insert_drop(&mut self, GivenUp { run, hole, received }: GivenUp) {
 		match received {
 			true => self.received.insert(run.clone()),
 			false => self.received.remove(run.clone()),
