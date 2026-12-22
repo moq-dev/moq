@@ -103,7 +103,7 @@ async fn a_viewer_takes_the_encoder_being_opened_and_leaves_it() {
 	}
 	assert_eq!(rendition.applied(), None);
 	let sink = moq_video::encode::Sink::open(&config).await.unwrap();
-	assert!(slot.opened(sink, color).is_ok(), "the session opened another");
+	assert!(slot.opened(sink, color).is_none(), "the session opened another");
 	tokio::select! {
 		_ = &mut running => panic!("live path stopped"),
 		position = edge.largest() => assert_eq!(position.unwrap().group, 0),
