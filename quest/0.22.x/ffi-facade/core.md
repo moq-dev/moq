@@ -6,7 +6,7 @@
 
 ## Plan
 
-- Add the crate with `publish = false` and `[lib] name = "moq"`, since the library's name becomes every C name's prefix. The workspace lints and tests it like any other crate.
+- Add the crate with `publish = false` and `[lib] name = "moq"`, since the library's name becomes every C name's prefix. `rs/libmoq` has that library name too, so set `doc = false` as `rs/moq-cli` does (both would document into `target/doc/moq`), and build only an `rlib` (both would write `libmoq.a`). The workspace lints and tests it like any other crate.
 - Start from rust2's stand-in ([`common.rs.in`](https://github.com/kixel-ai/rust2/blob/main/xtask/src/moq/common.rs.in), [`tokio.rs.in`](https://github.com/kixel-ai/rust2/blob/main/xtask/src/moq/tokio.rs.in)), and replace its globs with named items. [Writing a facade](https://github.com/kixel-ai/rust2/blob/main/ffi/FACADE.md) describes the loop: run `rust2-ffi --census`, fix the most refused construct, repeat.
 - The facade owns the worker runtime, as `rs/moq-ffi/src/ffi.rs` does: started on first use, stopped once at process exit, and readable after a `fork` without starting it. Reuse that code rather than writing a second runtime.
 - Durations handed out saturate at `i64::MAX` nanoseconds, as `ffi::duration` does now.

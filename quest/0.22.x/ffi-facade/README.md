@@ -17,7 +17,7 @@ Decided 2026-12-22 (maintainer, `/quest-plan`):
 Rules for every child:
 
 - An item is in the facade only if a hand-written wrapper uses its counterpart or a binding user needs it. List items by name. A glob re-export is not allowed: a new `pub` item in a crate must not become binding API by itself.
-- A type is a re-export unless a settled rule needs a shape the crate's type lacks. Then the facade defines that type. Known cases are the [publishing handles that keep a broadcast live](/quest/0.23/ffi-route-ownership.md), the open sets in `rs/moq-ffi/AGENTS.md` that read an unknown value as `Unknown`, and the null `max_age` for no limit.
+- A type is a re-export unless a settled rule needs a shape the crate's type lacks. Then the facade defines that type. Known cases are the [publishing handles that keep a broadcast live](/quest/0.23/ffi-route-ownership.md), the open sets in `rs/moq-ffi/AGENTS.md` that read an unknown value as `Unknown`, the null `max_age` for no limit, and `MoqError`, whose [variants stay as they are](/quest/0.23/ffi-exporter.md), so every child maps its crates' errors into that one enum.
 - When a type won't export, wrap it here, or make an additive change to its crate. File an exporter gap on kixel-ai/rust2 and link it from the code.
 - Rust names stay as they are. The `Moq` prefix exists because UniFFI allows one namespace per crate, and the exporter doesn't need it.
 - Until the switch, a PR adding a binding feature to `rs/moq-ffi` adds it here too.
