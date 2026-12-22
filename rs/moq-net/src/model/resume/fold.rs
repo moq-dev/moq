@@ -257,6 +257,7 @@ pub(super) fn asked(
 		start: group,
 		end: None,
 		floored: true,
+		reach: None,
 	});
 	let (asked, keep) = range.asked(floor.max(Some(group)), end, Some(resolved));
 	let keep = keep.or_else(|| match asked.start {

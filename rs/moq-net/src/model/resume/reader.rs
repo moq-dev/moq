@@ -358,13 +358,19 @@ impl Reader {
 			};
 			// One that reached back to the oldest group still does, as on a plain reader. A time
 			// start keeps its time, which a replaced copy may still place: see [`Copy::retains`].
-			let start = match resolved.floored {
-				true => track::Start::Time(resolved.start),
-				false if range.time().is_some() => {
+			// A live join keeps the time it reached back to, below which it asks for nothing.
+			let start = match (resolved.floored, resolved.reach) {
+				(true, _) => track::Start::Time(resolved.start),
+				(false, _) if range.time().is_some() => {
 					reached.push((key, track::Range { end, ..range }));
 					continue;
 				}
-				false => track::Start::Oldest,
+				(false, Some(time)) => {
+					let start = track::Start::Time(time);
+					reached.push((key, track::Range { start, end, ..range }));
+					continue;
+				}
+				(false, None) => track::Start::Oldest,
 			};
 			placed.push((key, track::Range { start, end, ..range }));
 		}
@@ -2624,6 +2630,7 @@ impl Reader {
 					start: *start,
 					end,
 					floored: true,
+					reach: None,
 				};
 				placed.insert(*key, at);
 			}

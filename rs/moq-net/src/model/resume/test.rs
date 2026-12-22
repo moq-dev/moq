@@ -656,6 +656,7 @@ async fn a_routed_reader_places_a_range_past_one_still_waiting() {
 				start: 1000,
 				end: None,
 				floored: true,
+				reach: None,
 			})
 		]
 	);
@@ -763,6 +764,7 @@ fn a_front_reader_reports_its_ranges_as_a_plain_reader_does() {
 				start: 0,
 				end: Some(6),
 				floored: false,
+				reach: None,
 			}),
 			"routed={routed}"
 		);

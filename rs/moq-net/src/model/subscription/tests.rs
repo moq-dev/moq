@@ -194,6 +194,7 @@ fn a_resolved_live_join_is_asked_placed_with_its_max() {
 			start,
 			end,
 			floored: true,
+			reach: None,
 		})
 	};
 	// Placed at the floor it is raised to, still the join it was.

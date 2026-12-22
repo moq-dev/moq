@@ -27002,7 +27002,8 @@ fn a_time_end_needs_no_frame() {
 		vec![Some(Resolved {
 			start: 0,
 			end: Some(501),
-			floored: true
+			floored: true,
+			reach: None,
 		})]
 	);
 }
