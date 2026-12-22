@@ -40,7 +40,8 @@ Each run:
 
 Decided 2026-12-07 (maintainer,
 [moq-dev/moq#11073](https://github.com/moq-dev/moq/issues/11073)): ✅ run a
-`release-plz` dry run on the next additive cut first; if it proposes a minor
+`release-plz` dry run (`just release-audit <sha>`) on the next additive cut
+first; if it proposes a minor
 bump because of reverted `!` commits (`#10828`, `#10316`, `#10840`), keep
 those crates on patch versions and drop the reverted changelog entries in the
 cut PR, and document this step in `RELEASE.md` (rejected: changing

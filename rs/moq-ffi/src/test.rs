@@ -840,6 +840,54 @@ async fn audio_consumer_drops_a_packet_the_codec_rejects() {
 	broadcast.close().unwrap();
 }
 
+/// Swift polls these calls on a 512 KiB cooperative thread, so opening Opus beneath the
+/// driver's poll frames must fit there even unoptimized. An overflow aborts the process.
+#[test]
+fn opus_opens_on_a_foreign_thread() {
+	use crate::audio::*;
+	std::thread::Builder::new()
+		.name("foreign-audio".into())
+		.stack_size(512 * 1024)
+		.spawn(|| {
+			let broadcast = MoqBroadcastProducer::new().unwrap();
+			let consumer = broadcast.consume().unwrap();
+			let catalogs = pollster::block_on(MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)).unwrap();
+			let _audio = MoqAudioProducer::new(
+				&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
+				MoqAudioProducerOptions {
+					input: MoqAudioEncoderInput {
+						format: MoqAudioSampleFormat::f32(),
+						sample_rate: 48_000,
+						channels: 2,
+					},
+					output: MoqAudioEncoderOutput {
+						codec: MoqAudioCodec::opus(),
+						sample_rate: None,
+						channels: None,
+						bitrate: None,
+						frame_duration: None,
+					},
+					track: Some("tone".into()),
+					bandwidth: None,
+				},
+			)
+			.unwrap();
+			let snapshot = pollster::block_on(catalogs.next()).unwrap().unwrap();
+			pollster::block_on(MoqAudioConsumer::subscribe(
+				&consumer,
+				MoqAudioTrackConfig {
+					id: "tone".into(),
+					rendition: snapshot.audio["tone"].clone(),
+					output: audio_output(),
+				},
+			))
+			.unwrap();
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
 /// PCM written and finished from separate host threads survives the binding's locking and drain.
 #[tokio::test]
 async fn audio_raw_publish_from_many_threads() {
@@ -9813,6 +9861,26 @@ fn shutdown_child(test: &str) -> bool {
 		.expect("failed to spawn the child test process");
 	assert!(status.success(), "child test process failed: {status}");
 	false
+}
+
+/// The test host must drain the runtime even when the test never calls shutdown.
+#[cfg(unix)]
+#[test]
+fn test_exit_drains_the_runtime() {
+	if !shutdown_child("test_exit_drains_the_runtime") {
+		return;
+	}
+
+	static TASK: std::sync::OnceLock<tokio::task::JoinHandle<()>> = std::sync::OnceLock::new();
+	extern "C" fn check() {
+		assert!(TASK.get().unwrap().is_finished(), "runtime still alive at exit");
+	}
+
+	// Exit handlers run in reverse order, so register the check before starting the runtime.
+	// SAFETY: the callback and the task handle live for the rest of the process.
+	assert_eq!(unsafe { libc::atexit(check) }, 0);
+	crate::ffi::start_host_clock();
+	TASK.set(crate::ffi::runtime().spawn(std::future::pending())).unwrap();
 }
 
 #[tokio::test]

@@ -664,12 +664,12 @@ mod tests {
 	}
 
 	async fn tls_round_trip(listen: crate::listen::Config) {
-		// Real sockets: `localhost` resolves to both families, and where the unused one is slow
-		// to refuse (Windows retries a refused SYN), the race's stagger runs out on the host clock.
-		kio::clock::host_time();
+		kio::clock::host_time(); // real sockets
 		let mut server = listen.init(Default::default()).unwrap().listen().await.unwrap();
 		let port = server.tcp_local_addr().unwrap().port();
-		let url: Url = format!("tls://localhost:{port}/room?jwt=credential").parse().unwrap();
+		// Dial the listener's own address: `localhost` also tries `[::1]:port`, which another
+		// process may hold, and a refused dial waits for every address to fail.
+		let url: Url = format!("tls://127.0.0.1:{port}/room?jwt=credential").parse().unwrap();
 		let accept = tokio::spawn(crate::runtime::boxed(async move {
 			let request = server.accept().await.unwrap();
 			assert_eq!(request.transport(), crate::Transport::Tls);
@@ -683,17 +683,17 @@ mod tests {
 		let dial = |insecure: bool| {
 			let mut config = crate::connect::Config::default();
 			config.tls.insecure = Some(insecure);
+			config.tls.host_name = Some("localhost".into());
 			config
 				.init(Default::default())
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url.clone())
 		};
-		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false)).await;
-		assert!(
-			matches!(untrusted, Ok(Err(_))),
-			"an untrusted certificate must be refused"
-		);
+		let untrusted = kio::clock::timeout(Duration::from_secs(5), dial(false))
+			.await
+			.expect("untrusted dial timed out");
+		assert!(untrusted.is_err(), "an untrusted certificate must be refused");
 		let session = kio::clock::timeout(Duration::from_secs(5), dial(true))
 			.await
 			.expect("trusted dial timed out")

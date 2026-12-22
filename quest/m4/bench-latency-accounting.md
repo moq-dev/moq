@@ -19,7 +19,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Relay fast-path spike](/quest/m4/relay-fast-path/spike.md) - evaluates `video-heavy` delta-frame latency
+- [Relay fast-path spike](/quest/0.22.x/relay-fast-path-spike.md) - evaluates `video-heavy` delta-frame latency
 
 ## Closes
 

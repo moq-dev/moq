@@ -15777,9 +15777,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.6.0";
+        version = "0.6.1";
         edition = "2024";
-        sha256 = "0if9ajrkl1ij169zh1imgmp28y3xn0dcgc1q8n0ddjavk5cysr57";
+        sha256 = "1lq8111h3r4w2gm54spmvk87cnqkdx1m7fca8qqlb6xn9cdrb5jl";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"
@@ -22846,6 +22846,15 @@ rec {
           {
             name = "tracing-test";
             packageId = "tracing-test";
+          }
+          {
+            name = "windows";
+            packageId = "windows 0.62.2";
+            target = { target, features }: (target."windows" or false);
+            features = [
+              "Win32_UI_Accessibility"
+              "Win32_UI_Input_KeyboardAndMouse"
+            ];
           }
           {
             name = "workspace-hack";
@@ -51338,9 +51347,9 @@ rec {
       };
       "tokio" = rec {
         crateName = "tokio";
-        version = "1.54.2";
+        version = "1.55.0";
         edition = "2021";
-        sha256 = "04kksrh2zimyd0177vb379h8v26aqd35y5jiv62mvhl69qyjsw7p";
+        sha256 = "07mgw9ywb5z2gpp2gw969lka32j58cvp6jmws5yygnvvis2imcpc";
         authors = [
           "Tokio Contributors <team@tokio.rs>"
         ];
@@ -51388,11 +51397,6 @@ rec {
             ];
           }
           {
-            name = "parking_lot";
-            packageId = "parking_lot 0.12.5";
-            optional = true;
-          }
-          {
             name = "pin-project-lite";
             packageId = "pin-project-lite";
           }
@@ -51421,8 +51425,8 @@ rec {
             optional = true;
           }
           {
-            name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
+            name = "windows-link";
+            packageId = "windows-link 0.101.0";
             optional = true;
             target = { target, features }: (target."windows" or false);
           }
@@ -51438,15 +51442,6 @@ rec {
             packageId = "socket2 0.6.7";
             target = { target, features }: (!(builtins.elem "wasm" target."family"));
           }
-          {
-            name = "windows-sys";
-            packageId = "windows-sys 0.61.2";
-            target = { target, features }: (target."windows" or false);
-            features = [
-              "Win32_Foundation"
-              "Win32_Security_Authorization"
-            ];
-          }
         ];
         features = {
           "bytes" = [ "dep:bytes" ];
@@ -51456,7 +51451,6 @@ rec {
             "io-std"
             "macros"
             "net"
-            "parking_lot"
             "process"
             "rt"
             "rt-multi-thread"
@@ -51481,11 +51475,7 @@ rec {
             "mio/os-ext"
             "mio/net"
             "socket2"
-            "windows-sys/Win32_Foundation"
-            "windows-sys/Win32_Security"
-            "windows-sys/Win32_Storage_FileSystem"
-            "windows-sys/Win32_System_Pipes"
-            "windows-sys/Win32_System_SystemServices"
+            "dep:windows-link"
           ];
           "parking_lot" = [ "dep:parking_lot" ];
           "process" = [
@@ -51495,9 +51485,7 @@ rec {
             "mio/os-ext"
             "mio/net"
             "signal-hook-registry"
-            "windows-sys/Win32_Foundation"
-            "windows-sys/Win32_System_Threading"
-            "windows-sys/Win32_System_WindowsProgramming"
+            "dep:windows-link"
           ];
           "rt-multi-thread" = [ "rt" ];
           "signal" = [
@@ -51506,8 +51494,7 @@ rec {
             "mio/net"
             "mio/os-ext"
             "signal-hook-registry"
-            "windows-sys/Win32_Foundation"
-            "windows-sys/Win32_System_Console"
+            "dep:windows-link"
           ];
           "signal-hook-registry" = [ "dep:signal-hook-registry" ];
           "socket2" = [ "dep:socket2" ];
@@ -51519,7 +51506,6 @@ rec {
           ];
           "tokio-macros" = [ "dep:tokio-macros" ];
           "tracing" = [ "dep:tracing" ];
-          "windows-sys" = [ "dep:windows-sys" ];
         };
         resolvedDefaultFeatures = [
           "bytes"
@@ -51532,7 +51518,6 @@ rec {
           "macros"
           "mio"
           "net"
-          "parking_lot"
           "process"
           "rt"
           "rt-multi-thread"
@@ -51543,7 +51528,6 @@ rec {
           "test-util"
           "time"
           "tokio-macros"
-          "windows-sys"
         ];
       };
       "tokio-macros" = rec {
@@ -60017,7 +60001,10 @@ rec {
           "Win32_System_WinRT_Graphics"
           "Win32_System_WinRT_Graphics_Capture"
           "Win32_UI"
+          "Win32_UI_Accessibility"
           "Win32_UI_HiDpi"
+          "Win32_UI_Input"
+          "Win32_UI_Input_KeyboardAndMouse"
           "Win32_UI_Shell"
           "Win32_UI_Shell_PropertiesSystem"
           "Win32_UI_WindowsAndMessaging"
@@ -61380,7 +61367,6 @@ rec {
           "Win32_System_Memory"
           "Win32_System_Pipes"
           "Win32_System_SystemInformation"
-          "Win32_System_SystemServices"
           "Win32_System_Threading"
           "Win32_System_WindowsProgramming"
           "default"
@@ -63971,7 +63957,9 @@ rec {
               "Win32_System_Variant"
               "Win32_System_WinRT_Direct3D11"
               "Win32_System_WinRT_Graphics_Capture"
+              "Win32_UI_Accessibility"
               "Win32_UI_HiDpi"
+              "Win32_UI_Input_KeyboardAndMouse"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
             ];
@@ -64056,7 +64044,6 @@ rec {
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
-              "Win32_System_SystemServices"
               "Win32_System_Threading"
               "Win32_System_WindowsProgramming"
             ];
@@ -65528,7 +65515,9 @@ rec {
               "Win32_System_Variant"
               "Win32_System_WinRT_Direct3D11"
               "Win32_System_WinRT_Graphics_Capture"
+              "Win32_UI_Accessibility"
               "Win32_UI_HiDpi"
+              "Win32_UI_Input_KeyboardAndMouse"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
             ];
@@ -65613,7 +65602,6 @@ rec {
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
-              "Win32_System_SystemServices"
               "Win32_System_Threading"
               "Win32_System_WindowsProgramming"
             ];

@@ -38,6 +38,13 @@ pub(super) enum Reach {
 	Waiting,
 	Open(u64, kio::Consumer<Progress>),
 	Closed(u64),
+	/// Nobody read the archive for a while, so the copies of the groups `from` on, through
+	/// `last`, the newest fed, were let go of. They and everything past them wait for the next
+	/// listing, which may find newer.
+	Paused {
+		from: u64,
+		last: u64,
+	},
 	Ended,
 }
 
@@ -46,7 +53,7 @@ impl Reach {
 	fn next(&self) -> Option<u64> {
 		match *self {
 			Self::Open(sequence, _) | Self::Closed(sequence) => Some(sequence + 1),
-			Self::Waiting | Self::Ended => None,
+			Self::Waiting | Self::Paused { .. } | Self::Ended => None,
 		}
 	}
 
@@ -56,8 +63,14 @@ impl Reach {
 			Self::Waiting => false,
 			Self::Open(open, _) => sequence < open,
 			Self::Closed(last) => sequence <= last,
+			Self::Paused { from, .. } => sequence < from,
 			Self::Ended => true,
 		}
+	}
+
+	/// Whether what the archive holds from here on is unknown until the next listing.
+	fn unlisted(&self, sequence: u64) -> bool {
+		matches!(*self, Self::Paused { from, .. } if sequence >= from)
 	}
 
 	/// A live copy that already wrote the requested frame.
@@ -131,6 +144,50 @@ impl Live {
 		self.reach.read().next().is_some()
 	}
 
+	/// The newest group fed before it paused, while it is.
+	pub fn paused(&self) -> Option<u64> {
+		match *self.reach.read() {
+			Reach::Paused { last, .. } => Some(last),
+			_ => None,
+		}
+	}
+
+	/// Let go of the newest group, whose copy ages while the archive isn't listed, and start over
+	/// at the newest stored group on the next listing. Only while nobody reads the track.
+	///
+	/// `retention` keeps the newest object whatever its age, so with it every group that object
+	/// starts is let go of: only a listing tells whether it still is the newest.
+	pub fn pause(&mut self, retention: bool) {
+		let next = self.reach.read().next();
+		let (Some(next), Some(newest)) = (next, &self.newest) else {
+			return;
+		};
+		let last = next - 1;
+		let from = newest
+			.entries
+			.first()
+			.filter(|_| retention)
+			.map_or(last, |entry| entry.sequence);
+		for entry in newest.entries.iter().filter(|entry| entry.sequence >= from) {
+			self.requests.expire_at(entry.sequence, kio::clock::wall());
+		}
+		if let Some((group, _)) = self.open.take().and_then(|mut open| open.feed.take()) {
+			group.abort();
+		}
+		if let Ok(mut reach) = self.reach.write() {
+			*reach = Reach::Paused { from, last };
+		}
+	}
+
+	/// Settle a feed a listing found nothing to start over at where it paused.
+	pub fn resume(&mut self) {
+		if let Some(last) = self.paused()
+			&& let Ok(mut reach) = self.reach.write()
+		{
+			*reach = Reach::Closed(last);
+		}
+	}
+
 	/// Watch how far it gets.
 	pub fn reach(&self) -> kio::Consumer<Reach> {
 		self.reach.consume()
@@ -155,6 +212,7 @@ impl Live {
 			}
 		}
 		let mut next = self.reach.read().next();
+		let starting = next.is_none();
 		let mut last = None;
 		for update in objects {
 			let object = match update {
@@ -195,6 +253,14 @@ impl Live {
 					0 => object.frame_start,
 					_ => 0,
 				};
+				// Retention can prune a continuation no listing saw.
+				if starting
+					&& let Some(open) = &self.open
+					&& open.sequence == entry.sequence
+					&& open.next != first
+				{
+					self.lost(entry.sequence)?;
+				}
 				self.entry(entry, first)?;
 				if let Some(at) = deadline {
 					self.requests.expire_at(entry.sequence, at);
@@ -511,6 +577,16 @@ async fn look_up<S: ObjectStore>(
 	fill: &Fill,
 	pts: u64,
 ) {
+	if reach.read().unlisted(pts) {
+		let listed = reach.wait(|state| match state.unlisted(pts) {
+			true => Poll::Pending,
+			false => Poll::Ready(()),
+		});
+		match future::select(std::pin::pin!(fill.unwanted(pts)), std::pin::pin!(listed)).await {
+			Either::Right((Ok(()), _)) => {}
+			Either::Left(_) | Either::Right((Err(_), _)) => return,
+		}
+	}
 	loop {
 		match search(shared, index, pts).await {
 			Search::Found(sequence) if sequence >= fill.floor() => {
@@ -628,19 +704,20 @@ async fn serve_group<S: ObjectStore>(
 	loop {
 		// A refresh indexes objects before the live feed sees them. Let the live feed start
 		// the group before accepting an open copy, and take a fresh index after it settles.
-		let (settled, ended, progress) = {
+		let (settled, ended, unlisted, progress) = {
 			let state = reach.read();
 			let ended = matches!(*state, Reach::Ended);
 			(
 				state.settled(sequence),
 				ended,
+				state.unlisted(sequence),
 				state.supplying(sequence, frame).cloned(),
 			)
 		};
 		if let Some(progress) = progress {
 			return serve_open(shared, index, &progress, fill, key, sequence, frame).await;
 		}
-		if serve_stored(shared, index, fill, key, sequence, settled, ended).await {
+		if !unlisted && serve_stored(shared, index, fill, key, sequence, settled, ended).await {
 			return true;
 		}
 		if settled {

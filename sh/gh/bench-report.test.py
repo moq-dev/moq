@@ -614,56 +614,9 @@ class ReportTest(unittest.TestCase):
             report.store(stored, commit, f"2026-10-{day:02}T08:00:00Z", (START + day * DAY) * 1000, entries)
         report.save(path, stored)
 
-    def data_js(self, kind, runs):
-        """Store runs of (commit, day, {name: value}) the way github-action-benchmark did on gh-pages."""
-        unit = "MB/s" if kind == "rates" else "ns"
-        entries = [
-            {
-                "commit": {"id": commit, "timestamp": f"2026-10-{day:02}T08:00:00Z", "message": "unused"},
-                "date": (START + day * DAY) * 1000,
-                "tool": "unused",
-                "benches": [{"name": name, "unit": unit, "value": number} for name, number in values.items()],
-            }
-            for commit, day, values in runs
-        ]
-        path = self.root / "pages" / "bench" / kind / "data.js"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(report.DATA_PREFIX + json.dumps({"entries": {kind: entries}}, indent=2))
-        return path
-
     def rows(self, commit=None):
         page = report.regressions(self.root / "history.json", commit, now=START + 31 * DAY)
         return page, dict(re.findall(r'<tr><td>([^<]*)<td>[^<]*<td>[^<]*<td class="(\w*)">', page))
-
-    def test_migration_keeps_every_point_and_renames_moved_series(self):
-        costs = self.data_js(
-            "costs",
-            [
-                ("c1", 1, {"bench-rust-extra/rust/auth/verify": 100, "bench-rust-extra/rust/extra/x": 5}),
-                ("c2", 2, {"bench-rust-standalone/rust/auth/verify": 101, "bench-rust-extra/rust/extra/x": 6}),
-                # A re-run of c2 replaces the points it measured and keeps the rest.
-                ("c2", 3, {"bench-rust-extra/rust/extra/x": 7}),
-            ],
-        )
-        rates = self.data_js("rates", [("c2", 2, {"bench-a/rate": 50})])
-        path = self.root / "history.json"
-        report.migrate([costs, rates], path)
-        series = report.history(path)
-        self.assertEqual(
-            {
-                name: [(point["commit"], point["value"], point["unit"]) for point in points]
-                for name, points in series.items()
-            },
-            {
-                "bench-rust-standalone/rust/auth/verify": [("c1", 100, "ns"), ("c2", 101, "ns")],
-                "bench-rust-extra/rust/extra/x": [("c1", 5, "ns"), ("c2", 7, "ns")],
-                "bench-a/rate": [("c2", 50, "MB/s")],
-            },
-        )
-        # Names and commit IDs are stored once, each series spanning only its own commits.
-        stored = json.loads(path.read_text())
-        self.assertEqual([commit["id"] for commit in stored["commits"]], ["c1", "c2"])
-        self.assertEqual(stored["series"]["bench-a/rate"], {"unit": "MB/s", "first": 1, "values": [50]})
 
     def test_history_refuses_malformed_files_and_resets_a_changed_unit(self):
         path = self.root / "history.json"
@@ -785,7 +738,7 @@ class ReportTest(unittest.TestCase):
         self.assertIn('<a href="relays/">Relay smoke</a>', landing)
         self.assertTrue((site / ".nojekyll").exists())
 
-    def test_writers_share_the_bucket_after_seeding_it_from_gh_pages_once(self):
+    def test_writers_share_the_bucket(self):
         origin, checkout, bucket = self.root / "origin.git", self.root / "checkout", self.root / "bucket"
         bucket.mkdir()
 
@@ -798,37 +751,21 @@ class ReportTest(unittest.TestCase):
         git("config", "user.email", "test@example.com")
         # The publishers run from the checkout they publish, as CI's does.
         (checkout / "sh" / "gh").mkdir(parents=True)
-        for name in ("bench-report.py", "bench-publish.sh", "pages-publish.sh", "pages-migrate.sh", "pages-bucket.sh"):
+        for name in ("bench-report.py", "bench-publish.sh", "pages-publish.sh", "pages-bucket.sh"):
             (checkout / "sh" / "gh" / name).write_bytes((ROOT / "sh" / "gh" / name).read_bytes())
             (checkout / "sh" / "gh" / name).chmod(0o755)
         git("add", ".")
         git("commit", "-m", "Source")
         head = git("rev-parse", "HEAD").strip()
 
-        # gh-pages as the old writers left it.
-        pages = self.root / "pages"
-        self.data_js("costs", [("c1", 1, {"bench-a/x": 100})])
-        self.data_js("rates", [("c1", 1, {"bench-a/rate": 5})])
-        (pages / "bench" / "index.html").write_text("<title>MoQ benchmarks</title>old table")
-        (pages / "relays").mkdir()
-        (pages / "relays" / "index.html").write_text("<title>Relay smoke</title>")
-        (pages / "relays" / "history.json").write_text("[1]")
-        (pages / "index.html").write_text("old landing")
-        git("init", "-b", "gh-pages", cwd=pages)
-        git("add", ".", cwd=pages)
-        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "pages", cwd=pages)
-        git("push", str(origin), "gh-pages", cwd=pages)
-
-        # A failed marker listing stops the seed rather than reading as "not migrated".
-        broken = subprocess.run(
-            ["bash", "sh/gh/pages-migrate.sh"],
-            cwd=checkout,
-            env=dict(os.environ, PAGES_BUCKET=str(self.root / "missing")),
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(broken.returncode, 0)
-        self.assertNotIn("seeded", broken.stdout)
+        # The bucket as earlier nights left it.
+        self.history([("c1", 1, {"bench-a/x": 100})])
+        (bucket / "bench").mkdir()
+        (self.root / "history.json").rename(bucket / "bench" / "history.json")
+        for name, title in (("bench", "MoQ benchmarks"), ("relays", "Relay smoke")):
+            (bucket / "site" / name).mkdir(parents=True)
+            (bucket / "site" / name / "index.html").write_text(f"<title>{title}</title>old")
+        (bucket / "site" / "relays" / "history.json").write_text("[1]")
         env = dict(os.environ, PAGES_BUCKET=str(bucket))
 
         def run(*args):
@@ -841,20 +778,12 @@ class ReportTest(unittest.TestCase):
         (reports / "paired.json").write_text('{"sources": {}}')
         run("sh/gh/bench-publish.sh", str(reports), str(self.root / "site-1"))
         site = self.root / "site-1"
-        # Tonight's point joins the migrated one, and the site holds every directory.
+        # Tonight's point joins the stored one, and the site holds every directory.
         points = report.history(bucket / "bench" / "history.json")["bench-a/x"]
         self.assertEqual([(point["commit"], point["value"]) for point in points], [("c1", 100), (head, 120)])
         self.assertIn("bench-a/x", (site / "bench" / "index.html").read_text())
         self.assertEqual((site / "relays" / "history.json").read_text(), "[1]")
         self.assertIn('<a href="relays/">Relay smoke</a>', (site / "index.html").read_text())
-        self.assertFalse((site / "bench" / "costs" / "data.js").exists())
-        self.assertFalse((bucket / "site" / "bench" / "costs" / "data.js").exists())
-        self.assertEqual((bucket / "migrated").read_text().strip(), git("rev-parse", "gh-pages", cwd=pages).strip())
-
-        # gh-pages changes after the seed are never copied again.
-        (pages / "relays" / "history.json").write_text("[2]")
-        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-am", "late", cwd=pages)
-        git("push", str(origin), "gh-pages", cwd=pages)
         relays = self.root / "relay-report"
         relays.mkdir()
         (relays / "index.html").write_text("<title>Relay smoke</title>new")

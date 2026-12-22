@@ -44,8 +44,8 @@ Decisions (maintainer, 2026-10-13):
   checked in where wrangler allows; one-time commands where it does not.
   Superseded 2026-11-23: both move to Backblaze B2 for its startup credits.
   The Rust cache reads and writes B2 since
-  [moq-dev/moq#9624](https://github.com/moq-dev/moq/pull/9624), with
-  [R2's teardown](/quest/0.22.0/ci/mbx-b2.md) left. `nix.moq.dev` serves from B2
+  [moq-dev/moq#9624](https://github.com/moq-dev/moq/pull/9624), with its R2
+  bucket, API tokens, and secrets deleted 2026-12-21. `nix.moq.dev` serves from B2
   since [moq-dev/moq#9625](https://github.com/moq-dev/moq/pull/9625), with its R2 buckets deleted.
   Superseded 2026-12-15 (triage of [moq-dev/moq#12085](https://github.com/moq-dev/moq/issues/12085)):
   Backblaze B2 stays strictly for `moq.pro` storage; build caches (shared

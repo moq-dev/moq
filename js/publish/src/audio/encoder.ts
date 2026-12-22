@@ -221,6 +221,43 @@ type Pipeline = {
 	flush(): Promise<void> | undefined;
 	// Encoding stopped: end the open group where the submitted audio ends, keeping the timeline.
 	stop(): void;
+	// Keep encoding onto the current track past the config that built this, until the scope closes.
+	detach(): { scope: Effect; sink: Sink };
+};
+
+// A track being written. `start` is the open group's first timestamp, undefined until a frame opens
+// one, and `end` where the newest chunk written ends.
+type Live = {
+	track: Moq.Track.Producer;
+	producer: Container.Legacy.Producer;
+	start?: Duration;
+	end?: Duration;
+};
+
+// Where a pipeline's chunks go.
+type Sink = {
+	// The rendition's track and producer, kept across subscriber changes.
+	live: Signal<Live | undefined>;
+	// Where the next frame submitted to the AudioEncoder starts, i.e. the exclusive end of the
+	// newest one, where an epoch's discontinuity marker goes. Cleared once the marker is written.
+	next?: Duration;
+	// The newest epoch's marker. The AudioEncoder outlives a track gap too brief to skip a frame,
+	// so chunks it still held when the track went away surface after the resume; they sit below the
+	// marker and are dropped.
+	floor?: Duration;
+};
+
+// Feeds captured audio to a pipeline that may have been built for another format.
+type Bridge = (frame: AudioFrame, format: Format) => void;
+
+// The track a switch replaces, encoded until its subscribers move to the replacement.
+type Outgoing = {
+	push: Bridge;
+	// End it where its audio does.
+	end(): void;
+	// Stop encoding it without ending it, returning where its audio does, for a switch back while
+	// the catalog still lists it.
+	resume(): Duration | undefined;
 };
 
 /**
@@ -288,29 +325,20 @@ export class Encoder {
 		format: Format;
 		frames: Backlog;
 		preroll?: AudioFrame;
-		bridge?: (frame: AudioFrame) => void;
+		// Where the listed track's audio already ends, when a switch back continues it.
+		resume?: Duration;
+		bridge?: Bridge;
 	};
 	#pipeline: Pipeline | undefined;
+	#outgoing: Outgoing | undefined;
 	#encoding = false;
 	// How far back retained audio is replayed (see replayBudget): the live joins' reach, and for
 	// history the retention. Replayed groups land as fresh arrivals, so only this cut keeps a
 	// rejoining live viewer from receiving all the retained audio before the live edge.
 	#budget: Duration | undefined;
 
-	// The rendition's track and producer, kept across subscriber changes.
-	// `start` is the open group's first timestamp, undefined until a frame opens one.
-	#live = new Signal<
-		{ track: Moq.Track.Producer; producer: Container.Legacy.Producer; start?: Duration } | undefined
-	>(undefined);
-
-	// Where the next frame submitted to the AudioEncoder starts, i.e. the exclusive end of the
-	// newest one, where an epoch's discontinuity marker goes. Cleared once the marker is written.
-	#next: Duration | undefined;
-
-	// The newest epoch's marker. The AudioEncoder outlives a track gap too brief to skip a frame,
-	// so chunks it still held when the track went away surface after the resume; they sit below the
-	// marker and are dropped.
-	#floor: Duration | undefined;
+	// Where the running pipeline writes.
+	#sink: Sink = { live: new Signal<Live | undefined>(undefined) };
 
 	// The last valid join, which #runConfig validates.
 	#join = Container.JOIN;
@@ -430,14 +458,17 @@ export class Encoder {
 				const frame = gain.apply(next.value, format.sampleRate);
 
 				if (frame.channels.length !== format.channelCount || !frame.channels[0]?.length) continue;
+				const outgoing = this.#outgoing;
+				try {
+					outgoing?.push(frame, format);
+				} catch (error) {
+					console.warn("moq-publish: the outgoing audio track ended early", error);
+					outgoing?.end();
+				}
+
 				const pipeline = this.#pipeline;
 				try {
-					if (
-						pipeline &&
-						!pipeline.flushing &&
-						pipeline.format.sampleRate === format.sampleRate &&
-						pipeline.format.channelCount === format.channelCount
-					) {
+					if (pipeline && !pipeline.flushing && sameFormat(pipeline.format, format)) {
 						pipeline.push(frame);
 						continue;
 					}
@@ -451,30 +482,11 @@ export class Encoder {
 					// During the probe serve the new capture through the old codec too.
 					// Preserve the originals for the new one, including its first quantum.
 					if (!pending.bridge) {
-						pending.preroll = pipeline.preroll(format);
-						const convert =
-							format.sampleRate === pipeline.format.sampleRate
-								? undefined
-								: new Browser.Resampler({
-										from: format.sampleRate,
-										to: pipeline.format.sampleRate,
-										channels: format.channelCount,
-									});
-						pending.bridge = (frame) => {
-							const pcm = convert
-								? convert.push(frame)
-								: {
-										timestamp: frame.timestamp,
-										channels: frame.channels.map((plane) => plane.slice()),
-									};
-							if (pcm)
-								pipeline.push({
-									timestamp: pcm.timestamp,
-									channels: Browser.remix(pcm.channels, pipeline.format.channelCount),
-								});
-						};
+						// A switch already resolved took it, and this frame only beat the pipeline's teardown.
+						pending.preroll ??= pipeline.preroll(format);
+						pending.bridge = bridge(pipeline);
 					}
-					pending.bridge(frame);
+					pending.bridge(frame, format);
 				} catch (error) {
 					this.#abort(error);
 				}
@@ -532,7 +544,7 @@ export class Encoder {
 		const failure = (this.#slot.peek() ?? this.#local).error;
 		if (!failure.peek()) return;
 		failure.set(undefined);
-		this.#floor = undefined;
+		this.#sink.floor = undefined;
 	}
 
 	// Register the rendition on the broadcast, publish its config, and encode while it hands over a
@@ -556,6 +568,7 @@ export class Encoder {
 		// Rebuilt by {@link discard}, so nothing captured for the previous audience drains into the next.
 		effect.run((effect) => {
 			effect.get(this.#audience);
+			effect.cleanup(() => this.#outgoing?.end());
 
 			// A rename keeps the same raw input. Only losing the publication discards its backlog.
 			effect.run((effect) => {
@@ -579,6 +592,7 @@ export class Encoder {
 			effect.run((effect) => {
 				const resolved = effect.get(this.#config);
 				if (!resolved || effect.get(this.#out.error)) {
+					this.#outgoing?.end();
 					this.#slot.peek()?.discard();
 					return;
 				}
@@ -599,14 +613,14 @@ export class Encoder {
 			const track = effect.get(target);
 			if (!track) return;
 
-			const live = {
+			const live: Live = {
 				track,
 				producer: new Container.Legacy.Producer(track, new Container.Legacy.Format("audio")),
 			};
-			this.#live.set(live);
+			this.#sink.live.set(live);
 			effect.cleanup(() => {
 				this.#cut();
-				this.#live.set(undefined);
+				this.#sink.live.set(undefined);
 			});
 		});
 
@@ -710,15 +724,20 @@ export class Encoder {
 			// live join's warmup, including the partial frame the outgoing codec never saw.
 			const pending = this.#pending;
 			const slot = this.#slot.peek();
-			if (slot?.listed.peek() && previous && (slot.prepared.peek() || (this.#next && this.out.active.peek()))) {
-				slot.prepare?.(identity("audio", next.catalog));
-			}
+			const media = identity("audio", next.catalog);
+			const running = this.#sink.next && this.out.active.peek();
+			if (slot?.listed.peek() && previous && (slot.prepared.peek() || running)) slot.prepare?.(media);
+			const changed = !!previous && !Json.deepEqual(identity("audio", previous.catalog), media);
+			const feed = pending?.bridge;
 			if (pending && previous) {
-				const changed = !Json.deepEqual(identity("audio", previous.catalog), identity("audio", next.catalog));
 				if (!changed) pending.preroll = undefined;
-				else if (!pending.bridge) pending.preroll = this.#pipeline?.preroll(captured);
+				else if (!feed) pending.preroll = this.#pipeline?.preroll(captured);
 				pending.bridge = undefined;
+				if (changed && Json.deepEqual(slot?.listed.peek()?.identity, media))
+					pending.resume = this.#outgoing?.resume();
 			}
+			const outgoing = changed ? this.#replaceable() : undefined;
+			if (outgoing) this.#retire(outgoing, feed);
 			this.#config.set({
 				...next,
 				captured,
@@ -740,11 +759,13 @@ export class Encoder {
 				if (superseded.aborted) return;
 				const probed = await probe(effect, encoderConfig, resolved);
 				if (!probed) return;
-				// A live codec can still owe submitted chunks. Deliver them into the
-				// outgoing group before the rename. Capture queues behind this barrier.
+				// A live codec can still owe submitted chunks. Deliver them into the outgoing group
+				// before the rename, unless it outlives that, or was never listed and won't be.
+				// Capture queues behind this barrier.
 				const prior = this.#config.peek();
-				const next = withDescription(resolved, encoderConfig, probed.description);
-				if (prior && !Json.deepEqual(identity("audio", prior.catalog), identity("audio", next.catalog))) {
+				const media = identity("audio", withDescription(resolved, encoderConfig, probed.description).catalog);
+				const kept = [prior && identity("audio", prior.catalog), this.#slot.peek()?.listed.peek()?.identity];
+				if (prior && !this.#replaceable() && !kept.some((other) => Json.deepEqual(other, media))) {
 					const flush = this.#pipeline?.flush();
 					if (flush !== undefined) await effect.race([flush]);
 					if (superseded.aborted) return;
@@ -757,6 +778,75 @@ export class Encoder {
 				this.#fail(effect);
 				throw error;
 			}
+		});
+	}
+
+	// The running pipeline and its track, when a switch would leave subscribers listening to it.
+	#replaceable(): { pipeline: Pipeline; slot: Slot<Catalog.AudioConfig>; track: Moq.Track.Producer } | undefined {
+		const pipeline = this.#pipeline;
+		const slot = this.#slot.peek();
+		const track = this.#sink.live.peek()?.track;
+		if (!pipeline || !slot?.prepare || !track || !this.#sink.next || !this.out.active.peek()) return;
+		return track.name === slot.listed.peek()?.name ? { pipeline, slot, track } : undefined;
+	}
+
+	// Keep encoding the replaced track until its subscribers leave. They learn of the replacement from
+	// the catalog, subscribe, and prime a decoder, all while playing this track, so ending it at the
+	// switch would leave only what they had buffered to cover the round trips.
+	#retire(
+		{ pipeline, slot, track }: { pipeline: Pipeline; slot: Slot<Catalog.AudioConfig>; track: Moq.Track.Producer },
+		push: Bridge = bridge(pipeline),
+	): void {
+		// Only one track is ever outgoing: whoever still reads an older one is two switches behind.
+		this.#outgoing?.end();
+		const { scope, sink } = pipeline.detach();
+		slot.outgoing = track;
+		const stop = () => {
+			this.#outgoing = undefined;
+			slot.outgoing = undefined;
+			scope.close();
+		};
+		const outgoing: Outgoing = {
+			push: (frame, format) => {
+				if (!pipeline.flushing) push(frame, format);
+			},
+			end: () => {
+				if (this.#outgoing !== outgoing) return;
+				stop();
+				this.#cut(sink);
+				// The broadcast still serves a track its replacement never took over from.
+				if (slot.listed.peek()?.name === track.name) return;
+				track.finish();
+				track.close();
+			},
+			resume: () => {
+				if (slot.listed.peek()?.name !== track.name) return;
+				stop();
+				const live = sink.live.peek();
+				if (live?.start && live.end) this.#endGroup(live.end, sink);
+				return live?.end;
+			},
+		};
+		this.#outgoing = outgoing;
+		scope.run((effect) => {
+			// Replacing the broadcast closes the track, whose slot then never lists the replacement.
+			if (effect.get(track.closed) !== undefined) {
+				outgoing.end();
+				return;
+			}
+			// Nobody can move before the catalog lists the replacement.
+			if (effect.get(slot.listed)?.name === track.name) return;
+			if (!effect.get(track.demand().wanted)) {
+				outgoing.end();
+				return;
+			}
+			// No player buffers more than this, so a subscriber still here isn't following the catalog.
+			effect.timer(() => {
+				effect.spawn(async () => {
+					await pipeline.flush();
+					outgoing.end();
+				});
+			}, Container.DELAY_MAX);
 		});
 	}
 
@@ -817,14 +907,14 @@ export class Encoder {
 	// by default where the submitted media ends, so a subscriber that stays across the break, or joins
 	// during it, doesn't read the audio before it as live. A marker at or below the newest one is
 	// already covered by it.
-	#cut(end = this.#next): void {
+	#cut(sink = this.#sink, end = sink.next): void {
 		if (end === undefined) return;
-		if (this.#next?.le(end)) this.#next = undefined;
-		if (this.#floor !== undefined && end.le(this.#floor)) return;
+		if (sink.next?.le(end)) sink.next = undefined;
+		if (sink.floor !== undefined && end.le(sink.floor)) return;
 		// The epoch ends here even when no track is left to mark, so whatever the codec still owes for
 		// it stays off the next track.
-		this.#floor = end;
-		const live = this.#live.peek();
+		sink.floor = end;
+		const live = sink.live.peek();
 		if (!live || live.track.closed.peek() !== undefined) return;
 		live.producer.discontinuity(end);
 		live.start = undefined;
@@ -832,8 +922,8 @@ export class Encoder {
 
 	// End the open group at `end` without a marker (see Container.Legacy.Producer.cut): the epoch
 	// continues, so the audio that follows opens the next group as its continuation.
-	#endGroup(end: Duration): void {
-		const live = this.#live.peek();
+	#endGroup(end: Duration, sink: Sink): void {
+		const live = sink.live.peek();
 		if (!live || live.track.closed.peek() !== undefined) return;
 		live.producer.cut(end);
 		live.start = undefined;
@@ -858,15 +948,31 @@ export class Encoder {
 				if (!slot || !listed) break;
 				const prepared = slot.prepared.peek();
 				const name = prepared ? prepared.track.name : listed.name;
-				if (Json.deepEqual((prepared ?? listed).identity, media) && name === this.#live.peek()?.track.name)
+				if (Json.deepEqual((prepared ?? listed).identity, media) && name === this.#sink.live.peek()?.track.name)
 					break;
-				await effect.race([Signal.race(this.#slot, slot.listed, slot.prepared, this.#live)]);
+				await effect.race([Signal.race(this.#slot, slot.listed, slot.prepared, this.#sink.live)]);
 				if (effect.abort.aborted) return;
 			}
 
-			effect.run((effect: Effect) => {
+			// Its own scope, which a switch detaches to keep encoding the outgoing track.
+			const scope = new Effect();
+			let sink = this.#sink;
+			const attached = () => sink === this.#sink;
+			effect.cleanup(() => {
+				if (attached()) scope.close();
+			});
+			scope.run((effect: Effect) => {
 				const aborted = effect.abort;
 				const config = resolved.catalog;
+				// A failure of the outgoing codec ends its track alone.
+				const abort = (error: unknown) => {
+					if (attached()) {
+						this.#abort(error);
+						return;
+					}
+					console.warn("moq-publish: the outgoing audio track ended early", error);
+					this.#outgoing?.end();
+				};
 
 				const encoderConfig = resolved.encoder;
 
@@ -889,13 +995,16 @@ export class Encoder {
 					? new Gate({ sampleRate: config.sampleRate, frame: frameDuration(resolved) })
 					: undefined;
 
-				// What the codec still owes, in submission order: each input's timestamp, a break whose
+				// What the codec still owes, in submission order: each input's span, a break whose
 				// marker goes down once every chunk before it is out, or the end of the open group when
 				// encoding stopped. Chunks are stamped from here, never by the codec: Chrome and Firefox
 				// stamp input after a gap as if it were contiguous. Every browser emits one chunk per
 				// input in order, except for the padding an AAC flush can append.
-				const owed: ({ timestamp: Duration; history: boolean } | { cut: Duration } | { close: Duration })[] =
-					[];
+				const owed: (
+					| { timestamp: Duration; end: Duration; history: boolean }
+					| { cut: Duration }
+					| { close: Duration }
+				)[] = [];
 				// Allow a default group's worth of short packets and enough inputs for codec lookahead
 				// (AAC can prime over four packets) plus a burst of capture. Count from admission through
 				// output: encodeQueueSize misses both a pending AAC drain and callbacks waiting on the page.
@@ -910,15 +1019,15 @@ export class Encoder {
 				const settle = () => {
 					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
 						owed.shift();
-						if ("cut" in next) this.#cut(next.cut);
-						else this.#endGroup(next.close);
+						if ("cut" in next) this.#cut(sink, next.cut);
+						else this.#endGroup(next.close, sink);
 					}
 				};
 
 				let flushing = false;
 				// While AAC drains, keep later submissions out of the codec and its timestamp queue.
 				type Command =
-					| { data: AudioFrame; timestamp: Duration; history: boolean }
+					| { data: AudioFrame; timestamp: Duration; end: Duration; history: boolean }
 					| { cut: Duration }
 					| { close: Duration };
 				let pending: { queue: Command[]; done: Promise<void> } | undefined;
@@ -931,7 +1040,7 @@ export class Encoder {
 						if ((pending || flushing) && !owed.length) return;
 						const input = owed.shift();
 						if (!input || !("timestamp" in input)) {
-							this.#abort(new Error("the audio encoder emitted a chunk for no input"));
+							abort(new Error("the audio encoder emitted a chunk for no input"));
 							return;
 						}
 						const timestamp = input.timestamp;
@@ -946,8 +1055,8 @@ export class Encoder {
 							bytes: stats.bytes + frame.byteLength,
 						}));
 
-						const live = this.#live.peek();
-						if (live && (this.#floor === undefined || timestamp.ge(this.#floor))) {
+						const live = sink.live.peek();
+						if (live && (sink.floor === undefined || timestamp.ge(sink.floor))) {
 							// Every audio frame decodes on its own, so any of them can open a group: the
 							// first after a cut, or one a gap put past the join. The frame that brings the
 							// group to the join closes it, so the relay sees it finish without waiting for
@@ -961,6 +1070,8 @@ export class Encoder {
 							const prepared = this.#slot.peek()?.prepared.peek();
 							if (prepared?.track === live.track) prepared.ready.set(true);
 							const end = timestamp.add(duration);
+							// Where the next frame is stamped, which `end` can overshoot by a fraction.
+							live.end = input.end;
 							if (end.saturatingSub(start).ge(this.#join)) {
 								live.producer.cut(end);
 								live.start = undefined;
@@ -971,7 +1082,7 @@ export class Encoder {
 						settle();
 					},
 					error: (err) => {
-						if (!aborted.aborted) this.#abort(err);
+						if (!aborted.aborted) abort(err);
 					},
 				});
 				// A fatal error already closed the codec, and closing it twice throws.
@@ -983,7 +1094,7 @@ export class Encoder {
 				try {
 					encoder.configure(encoderConfig);
 				} catch (error) {
-					this.#abort(error);
+					abort(error);
 					return;
 				}
 
@@ -1024,7 +1135,7 @@ export class Encoder {
 				// Return true when the next command must wait for an AAC flush.
 				const process = (command: Command): boolean => {
 					if ("data" in command) {
-						encode(command.data, command.timestamp, command.history);
+						encode(command);
 						return false;
 					}
 					owed.push(command);
@@ -1064,7 +1175,7 @@ export class Encoder {
 								flush = process(next);
 							}
 						} catch (error) {
-							if (!aborted.aborted) this.#abort(error);
+							if (!aborted.aborted) abort(error);
 						} finally {
 							pending = undefined;
 							done.resolve();
@@ -1102,13 +1213,14 @@ export class Encoder {
 					}
 					if (contiguous !== undefined && !timestamp.eq(contiguous)) cut();
 
-					send({ data, timestamp, history });
+					const next = Duration.micros(stamp(end));
+					send({ data, timestamp, end: next, history });
 					recent.push(data, end, end);
-					contiguous = Duration.micros(stamp(end));
-					this.#next = contiguous;
+					contiguous = next;
+					sink.next = contiguous;
 				};
 
-				const encode = (data: AudioFrame, timestamp: Duration, history: boolean) => {
+				const encode = ({ data, timestamp, end, history }: Extract<Command, { data: AudioFrame }>) => {
 					const joinedLength = data.channels.reduce((total, channel) => total + channel.length, 0);
 					const joined = new Float32Array(joinedLength);
 
@@ -1127,7 +1239,7 @@ export class Encoder {
 						transfer: [joined.buffer],
 					});
 
-					owed.push({ timestamp, history });
+					owed.push({ timestamp, end, history });
 					try {
 						encoder.encode(frame);
 					} finally {
@@ -1139,10 +1251,10 @@ export class Encoder {
 				const take = (data: AudioFrame, end: Duration) => {
 					const pending = breakPending;
 					breakPending = false;
-					if (this.#encoding && backlog.empty) {
+					if ((this.#encoding || !attached()) && backlog.empty) {
 						if (pending) cut();
 						// Only startup replay pushes before the pipeline is published.
-						submit(data, end, this.#pipeline === undefined);
+						submit(data, end, attached() && this.#pipeline === undefined);
 						return;
 					}
 					// It waits for a subscriber. Started here rather than from the backlog, which may not
@@ -1155,7 +1267,7 @@ export class Encoder {
 				const publishSilence = () => {
 					if (!gate?.silent || owed.length || pending || !backlog.empty) return;
 					const prepared = this.#slot.peek()?.prepared.peek();
-					if (prepared && prepared.track === this.#live.peek()?.track) prepared.ready.set(true);
+					if (prepared && prepared.track === sink.live.peek()?.track) prepared.ready.set(true);
 				};
 
 				const pipeline: Pipeline = {
@@ -1216,13 +1328,19 @@ export class Encoder {
 						if (contiguous === undefined) return;
 						send({ close: contiguous });
 					},
+					detach: () => {
+						sink = { ...sink, live: new Signal(sink.live.peek()) };
+						this.#sink.next = undefined;
+						this.#pipeline = undefined;
+						return { scope, sink };
+					},
 					push: (captured: AudioFrame) => {
 						if (paused) return;
 						const input = resampler ? resampler.push(captured) : captured;
 						if (!input) return;
 						const frames = framer.push(input);
 						for (const [i, data] of frames.entries()) {
-							if (!this.#live.peek()) continue;
+							if (!sink.live.peek()) continue;
 							const end = frames[i + 1]?.timestamp ?? framer.next;
 							if (!gate) {
 								take(data, end);
@@ -1235,7 +1353,7 @@ export class Encoder {
 							// last frame sent, which may be this one.
 							if (open && !gate.open) pause();
 						}
-						if (this.#pipeline) publishSilence();
+						if (this.#pipeline && attached()) publishSilence();
 						deadline.set(backlog.deadline);
 					},
 				};
@@ -1243,23 +1361,21 @@ export class Encoder {
 				// Replay before the next read, even if capture has already ended. The normal push path
 				// still gates speech and retains codec-sized frames when there's no demand.
 				const retained = this.#pending;
-				if (
-					retained?.format.sampleRate === format.sampleRate &&
-					retained.format.channelCount === format.channelCount
-				) {
+				if (retained && sameFormat(retained.format, format)) {
 					retained.frames.expire(clock(), this.#budget);
 					try {
 						const preroll = retained.preroll;
 						retained.preroll = undefined;
-						if (preroll) {
-							this.#floor = preroll.timestamp;
-							pipeline.push(preroll);
-						}
+						// A track continued by a switch back takes only what it hasn't carried.
+						const floor = retained.resume ?? preroll?.timestamp;
+						retained.resume = undefined;
+						if (floor) sink.floor = floor;
+						if (preroll) pipeline.push(preroll);
 						for (let frame = retained.frames.shift(); frame; frame = retained.frames.shift())
 							pipeline.push(frame);
 						publishSilence();
 					} catch (error) {
-						this.#abort(error);
+						abort(error);
 						return;
 					}
 				}
@@ -1297,7 +1413,7 @@ export class Encoder {
 		if (failure.peek()) return;
 		const cause = error instanceof Error ? error : new Error(String(error));
 		failure.set(cause);
-		this.#live.peek()?.track.close();
+		this.#sink.live.peek()?.track.close();
 	}
 
 	/** Stop and release everything this holds. */
@@ -1589,6 +1705,38 @@ function withDescription(
 		...resolved,
 		catalog: { ...resolved.catalog, ...(description === undefined ? {} : { description }) },
 		encoder,
+	};
+}
+
+function sameFormat(a: Format, b: Format): boolean {
+	return a.sampleRate === b.sampleRate && a.channelCount === b.channelCount;
+}
+
+// Convert captured audio to the format `pipeline` was built for, whatever format it arrives in.
+function bridge(pipeline: Pipeline): Bridge {
+	let from: Format | undefined;
+	let convert: Browser.Resampler | undefined;
+	return (frame, format) => {
+		if (!from || !sameFormat(from, format)) {
+			from = format;
+			convert =
+				format.sampleRate === pipeline.format.sampleRate
+					? undefined
+					: new Browser.Resampler({
+							from: format.sampleRate,
+							to: pipeline.format.sampleRate,
+							channels: format.channelCount,
+						});
+		}
+		// Remixing works in place, and the replacement still needs the capture's own planes.
+		const pcm = convert
+			? convert.push(frame)
+			: { timestamp: frame.timestamp, channels: frame.channels.map((plane) => plane.slice()) };
+		if (!pcm) return;
+		pipeline.push({
+			timestamp: pcm.timestamp,
+			channels: Browser.remix(pcm.channels, pipeline.format.channelCount),
+		});
 	};
 }
 

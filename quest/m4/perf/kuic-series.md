@@ -88,8 +88,8 @@ What this quest adds:
    which bisects the night's range on this host, one step at a time, and
    reports the culprit PR. The series is signal, not a release check, so
    a red run files in m3 as a signal-only suite does
-   ([questline](/quest/README.md)), never in m0. It still uploads
-   `kixel-metrics` as evidence. A cycles change with no change in instructions or refills
+   ([questline](/quest/README.md)), never in m0. It still posts its
+   metrics (`just gh ci-post`) as evidence. A cycles change with no change in instructions or refills
    is checked against more copies of each binary before anything is
    tuned.
 

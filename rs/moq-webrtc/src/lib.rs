@@ -25,7 +25,9 @@
 //! (resolving the broadcast name from a verified token), skip the routers and
 //! call [`whip::accept`] (ingest) / [`whep::accept`] (egress) from your own
 //! handler. Return the [`Response::answer`] in your HTTP response, then run
-//! [`Response::run`] to drive the media session for its lifetime. The routers sit
+//! [`Response::run`] to drive the media session for its lifetime. To learn when the
+//! peer connects, such as to stop counting it as unconnected, take
+//! [`Response::connected`] before running it. The routers sit
 //! behind the default `server` feature, so such an embedder can drop them and axum
 //! with `default-features = false`.
 //!

@@ -133,19 +133,53 @@ pub fn round_trip_through_mediacodec() {
 	assert_eq!(decoded, 1, "a flushed decoder should take the next stream");
 }
 
-/// One frame into an encoder that just started, so it lands before the codec
-/// may have handed out an input buffer and must not be dropped for that. The
-/// keyframe carries its own parameter sets, which a joining decoder needs.
+/// One frame per group, each into an encoder that just started or was just
+/// flushed, so it lands before the codec may have handed out an input buffer
+/// and must not be dropped for that. Every group opens with a keyframe carrying
+/// its own parameter sets, which a joining decoder needs.
 pub fn keyframe_carries_parameter_sets() {
 	let size = Size::new(320, 240);
 	let mut encoder = Encoder::new(&encode_config(size, encode::Backend::Named(MEDIACODEC.into()))).unwrap();
-	encoder.cut().unwrap();
-	let mut encoded = encode(&mut encoder, &gray(0, size));
-	encoded.extend(flush(&mut encoder));
+	for index in 0..3 {
+		encoder.cut().unwrap();
+		let mut encoded = encode(&mut encoder, &gray(index, size));
+		encoded.extend(flush(&mut encoder));
 
-	let first = encoded.first().expect("the only frame was encoded");
-	assert!(first.keyframe);
-	moq_mux::codec::h264::config(&first.payload).expect("a keyframe carrying its own parameter sets");
+		let [unit] = encoded.as_slice() else {
+			panic!("group {index} encoded {} pictures from one frame", encoded.len());
+		};
+		assert_eq!(unit.timestamp, timestamp(index * 33_333));
+		assert!(unit.keyframe, "group {index} opens with a keyframe");
+		moq_mux::codec::h264::config(&unit.payload).expect("a keyframe carrying its own parameter sets");
+	}
+}
+
+/// A decoder flushed through end of stream decodes every picture of each group
+/// fed after it. OpenH264 encodes, so only MediaCodec's decoder is under test.
+pub fn decodes_again_after_a_flush() {
+	let size = Size::new(320, 240);
+	let mut encoder = Encoder::new(&encode_config(size, encode::Backend::Software)).unwrap();
+	let mut decoder = h264_decoder(decode::Backend::Named(MEDIACODEC.into()));
+
+	for group in [0..1, 1..6, 6..7, 7..37u64] {
+		encoder.cut().unwrap();
+		let mut encoded: Vec<Encoded> = group
+			.clone()
+			.flat_map(|index| encode(&mut encoder, &gray(index, size)))
+			.collect();
+		encoded.extend(flush(&mut encoder));
+
+		// Only the timestamps are kept: the decoder stalls once every picture in
+		// its queue is held.
+		let mut decoded = Vec::new();
+		for unit in &encoded {
+			decoded.extend(decode(&mut decoder, unit).iter().map(|frame| frame.timestamp));
+		}
+		decoded.extend(decode_flush(&mut decoder).iter().map(|frame| frame.timestamp));
+
+		let expected: Vec<_> = group.clone().map(|index| timestamp(index * 33_333)).collect();
+		assert_eq!(decoded, expected, "the pictures of group {group:?}");
+	}
 }
 
 /// Feed faster than the encoder drains. A large picture keeps input buffers

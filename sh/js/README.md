@@ -3,7 +3,7 @@
 In GitHub Actions, `just check` and `just ci` pass the dispatcher’s JS-impacting paths to
 `just js check-changed|test-changed`. In the dev shell they run `quest.toml`'s `js-check`,
 `js-test`, and `js-doc` tasks instead: `quest test` selects packages the same way, skips each
-one whose inputs match a pass recorded on this host, and hands the rest to
+one whose inputs match a recorded pass, and hands the rest to
 `workspace.py check|test --units NAME...`. The selector reads the root Bun workspace
 list and each package manifest, then selects changed packages and their
 transitive dependents across runtime, development, peer and optional dependencies.

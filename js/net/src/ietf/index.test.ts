@@ -16,7 +16,7 @@ test("the package entry loads the IETF session code on demand", async () => {
 		}
 	}
 
-	const eager = [...reached].map((file) => relative(src, file));
+	const eager = [...reached].map((file) => relative(src, file).replaceAll("\\", "/"));
 	expect(eager).toContain("ietf/setup.ts");
 	// SETUP shares no module with the message parameter or object codecs, which only a session uses.
 	for (const lazy of ["ietf/connection.ts", "ietf/request_stream.ts", "ietf/parameters.ts", "ietf/object.ts"]) {

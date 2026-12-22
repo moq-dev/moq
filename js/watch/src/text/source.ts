@@ -7,6 +7,11 @@ import type { Origin } from "../sync.ts";
 // are still listed in `available` for a picker, but selecting one warns and renders nothing.
 const RENDERABLE = new Set(["vtt", "utf8", "transcript", "cea608"]);
 
+/** Allow late recognition results before the publisher advertises a rendition delay.
+ * @internal
+ */
+export const DEFAULT_DELAY_MS = 3000;
+
 /** Whether the renderer can display a text rendition's cue format. */
 export function renderable(config: Catalog.TextConfig): boolean {
 	return RENDERABLE.has(config.format);

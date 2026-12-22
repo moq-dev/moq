@@ -4,7 +4,7 @@
 //! path on an origin across the publisher identities that serve it, reads each one's
 //! catalog, picks a video and an audio rendition (shaped like the viewport, within
 //! the connection's receive estimate, and as [`Config::select`] allows), and plays
-//! them on one shared clock (`moq_mux::sync`), as `doc/concept/audio-jitter.md`
+//! them on one shared clock (`moq_mux::sync`), as `doc/concept/audio-jitter/SPEC.md`
 //! describes. Video is retained encoded, GOP by GOP, decoded just ahead of when it
 //! is due, and handed out as [`moq_video::Frame`]s through [`video::Frames`]. Audio
 //! plays through [`moq_audio::playout`] into a speaker (with the `speaker` feature)

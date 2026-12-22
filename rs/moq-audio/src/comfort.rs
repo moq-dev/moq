@@ -1,5 +1,5 @@
 //! Comfort noise for a silence the publisher declared, by the rule in
-//! `doc/concept/audio-jitter.md`, which `@moq/watch` follows too.
+//! `doc/concept/audio-jitter/SPEC.md`, which `@moq/watch` follows too.
 
 /// The loudest comfort noise, in RMS: -60 dBFS. Audio that never falls quiet,
 /// such as music, would otherwise fill a pause with noise as loud as itself.

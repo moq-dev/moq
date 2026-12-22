@@ -2,15 +2,17 @@
 
 ## Goal
 
-Flip `moq-relay`'s unset `runtime.workers` default from `"shared"` to `"auto"` (one single-threaded QUIC worker per core on Linux, with `"shared"` kept as the explicit opt-out and off-Linux default), after confirming worker mode delivers cleanly with no unexplained skipped groups and preserves or beats the shared runtime's latency and CPU.
+Flip `moq-relay`'s unset `runtime.workers` default from `"shared"` to `"auto"` (one single-threaded QUIC worker per core on Linux, with `"shared"` kept as the explicit opt-out and off-Linux default), once the skipped groups seen in worker mode on 2026-10-22 are explained or fixed.
 
-Non-goals: enabling `runtime.pin` by default (stays opt-in off to avoid crowding co-located processes); enabling `runtime.io_uring` by default; changing public Rust library APIs or wire formats.
+Non-goals: enabling `runtime.pin` by default (stays opt-in, as every pinned process takes the same first cores); enabling `runtime.io_uring` by default; changing public Rust library APIs or wire formats.
 
 ## Plan
 
 Decided 2026-12-21 (maintainer, `/quest-plan` following [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202)):
 
 - ✅ Unpark from `quest/parked/` into `0.22.x`, drop the 1024-connection saturation gate, keep a clean verification/fix of the 2026-10-22 `tokio workers` skipped-groups note plus latency/CPU verification, and flip the Linux default `runtime.workers` from `"shared"` to `"auto"` (rejected: keeping the 1024-conn saturation gate; flipping without checking the skipped-groups caveat; also flipping `runtime.io_uring` on by default).
+
+Decided 2026-12-21 (maintainer, repository audit): ✅ make it the default like Go's scheduler, one worker per core and unpinned, without waiting on a CPU or latency win (rejected: flipping only if p99 improves; parking the quest; pinning by default). [Profiles](https://github.com/moq-dev/moq/issues/12928) put CPU even with shared at 8 and 16 workers, and 6 to 9% higher at 32 with overlapping `chat` ranges, so record CPU and latency in the PR but don't gate on them.
 
 Why flip now (superseding the earlier `#5688` saturation wait):
 
@@ -29,7 +31,7 @@ Steps:
    | 2 tokio workers | 1.249 | 171.8 | 18–32 | 12 / 48 / 0 |
    | 2 io_uring workers | 0.946 | 187.2 | 17–18 | 0 / 0 / 0 |
 
-   - Re-run the `tokio-shared` vs `tokio-workers` comparison cleanly with the load generator isolated from the relay (on a separate host or pinned to disjoint CPU sets via `taskset` / extending `just bench-runtime` to pin relay and load generator separately) on current `main`, confirming whether those skips were host contention or a real tokio-worker stall/imbalance. Fix any real worker-mode stall before flipping the default; the flip requires worker mode to skip no more groups than `"shared"` at the same load, and confirms the latency/CPU/`vol_cs` comparison against `"shared"`.
+   - Re-run the `tokio-shared` vs `tokio-workers` comparison cleanly with the load generator isolated from the relay (on a separate host or pinned to disjoint CPU sets via `taskset` / extending `just bench-runtime` to pin relay and load generator separately) on current `main`, confirming whether those skips were host contention or a real tokio-worker stall/imbalance. Fix any real worker-mode stall before flipping the default; the flip requires worker mode to skip no more groups than `"shared"` at the same load. Report the latency/CPU/`vol_cs` comparison against `"shared"`, including 32 workers.
 2. **Flip the Linux default in `rs/moq-relay/src/runtime.rs`**:
    - Default unset `runtime.workers` to `Workers::Auto` on Linux (staying `Workers::Shared` off Linux, or when a relay is stream-only or sets a QUIC-LB `lb_id` unless a count is set). Keep `Workers::Auto` sized from `available_parallelism`, capped at `kuic_sock::shard::MAX_SHARDS`, respecting cgroup quotas.
    - Keep `runtime.workers = "shared"` explicitly supported and `runtime.pin` off by default.

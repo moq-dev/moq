@@ -655,9 +655,12 @@ export class Broadcast {
 				if (entry.track && cause) entry.track.close();
 				if (entry.track && entry.track.name !== entry.name) {
 					// The catalog moved this rendition to a new name for new media. End the old track
-					// cleanly on its last identity, so its subscribers follow the catalog.
-					entry.track.finish();
-					entry.track.close();
+					// cleanly on its last identity, so its subscribers follow the catalog. A producer
+					// still encoding it for them ends it instead.
+					if (entry.track !== entry.slot.outgoing) {
+						entry.track.finish();
+						entry.track.close();
+					}
 					entry.track = undefined;
 				} else if (entry.track && entry.track.closed.peek() !== undefined) {
 					// A failure leaves this rendition down until it clears. It then recovers under a fresh
