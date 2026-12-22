@@ -1008,7 +1008,6 @@ impl Subscriber {
 		}
 	}
 
-	pub(crate) fn dbg(&self) -> String { match &self.inner { Inner::Plain(c) => { let st=c.state.read(); format!("drops {:?} pending {:?} missable {:?} slot {} given {:?}", st.data.drops.map.iter().collect::<Vec<_>>(), c.record.pending.iter().collect::<Vec<_>>(), c.filter.window.missable_groups(), st.data.lookup.contains_key(&2000), c.misses.as_ref().map(|m| m.given_up().clone())) } _ => "resume".into() } }
 	/// Rescan the track's recorded drops on the next drop poll, once delivery has widened below
 	/// where an earlier start held drops back.
 	pub(crate) fn rescan_drops(&mut self) {

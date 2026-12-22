@@ -325,7 +325,7 @@ fn verdicts(report: &Report) {
 				Verdict::Old(span, max_age) => {
 					once(link, &mut named, span);
 					assert!(
-						exchange.live.iter().any(|asked| asked.is_some()),
+						exchange.live.iter().flatten().next().is_some(),
 						"{link}: gave up {span:?} as old to a reader with no max age"
 					);
 					// A relay forwards what its upstream judged for a wider reader, but only of

@@ -159,7 +159,7 @@ struct World {
 	case: Case,
 	epoch: kio::clock::Instant,
 	/// The newest group's start, for [`lookup`].
-	newest: Arc<Mutex<Option<u64>>>,
+	newest: kio::Producer<Option<u64>>,
 	publisher: origin::Producer,
 	track: Option<track::Producer>,
 	finished: Option<track::Finished>,
@@ -178,15 +178,28 @@ struct World {
 const LOOKUP: Duration = Duration::from_millis(20);
 
 /// Answer a fill as a publisher that keeps nothing its cache lets go of, but may yet produce what
-/// is past its newest group.
-async fn lookup(mut fill: track::FillGroups, newest: Arc<Mutex<Option<u64>>>) {
+/// is past its newest group, which it answers once a newer group passes it.
+async fn lookup(mut fill: track::FillGroups, newest: kio::Consumer<Option<u64>>) {
 	kio::clock::sleep(LOOKUP).await;
-	if let Some(newest) = *newest.lock().unwrap() {
-		fill.drop_groups(fill.start().group..newest + 1);
-	}
+	let end = fill.end();
+	let mut next = fill.start().group;
 	let mut wanted = fill.wanted();
-	while wanted.is_some() {
-		wanted = kio::wait(|waiter| fill.poll_wanted_changed(waiter)).await;
+	while wanted.is_some() && next < end {
+		let passed = kio::wait(|waiter| {
+			let passed = newest.poll(waiter, |newest| match **newest {
+				Some(newest) if newest >= next => Poll::Ready(newest),
+				_ => Poll::Pending,
+			});
+			if let Poll::Ready(passed) = passed {
+				return Poll::Ready(passed.ok());
+			}
+			wanted = std::task::ready!(fill.poll_wanted_changed(waiter));
+			Poll::Ready(None)
+		});
+		if let Some(newest) = passed.await {
+			fill.drop_groups(next..end.min(newest + 1));
+			next = newest + 1;
+		}
 	}
 }
 
@@ -253,9 +266,9 @@ pub async fn run(case: Case) -> Report {
 		.with_max_age(case.max_age);
 	let track = route.broadcast().create_track("video", info).unwrap();
 	route.announce().unwrap();
-	let newest = Arc::new(Mutex::new(None));
+	let newest = kio::Producer::new(None);
 	if case.history {
-		let (requests, newest) = (track.requests(), newest.clone());
+		let (requests, newest) = (track.requests(), newest.consume());
 		drop(kio::clock::sim::spawn(async move {
 			while let Ok(Some(fill)) = kio::wait(|waiter| requests.poll_requested_fill(waiter)).await {
 				drop(kio::clock::sim::spawn(lookup(fill, newest.clone())));
@@ -419,7 +432,7 @@ impl World {
 	/// Record a group just created and give it the rest of its frames.
 	fn fill(&mut self, group: group::Producer, frames: usize, size: usize, end: End) {
 		let start = group.start;
-		let mut newest = self.newest.lock().unwrap();
+		let mut newest = self.newest.write().ok().expect("the publisher never closes it");
 		*newest = (*newest).max(Some(start));
 		drop(newest);
 		self.truth.groups.insert(

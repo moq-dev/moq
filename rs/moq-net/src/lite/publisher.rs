@@ -5660,7 +5660,6 @@ impl TrackRun {
 				None if finished => None,
 				None => continue,
 			};
-			eprintln!("DBG {:?} run{} answer {id} {start:?} from {from}", kio::clock::now(), self.ctx.id);
 			answers.push(lite::SubscribeStart { id, start, largest });
 		}
 		let reported = !answers.is_empty();
@@ -6261,7 +6260,6 @@ impl TrackRun {
 		if probe && self.name_track_start(writer)? {
 			return Ok(true);
 		}
-		eprintln!("DBG {:?} run{} probe {probe} told2000 {} folded {} miss {:?}", kio::clock::now(), self.ctx.id, self.track.record().told(2000), self.track.record().folded(2000), self.track.dbg());
 		let mut taken = false;
 		for _ in 0..QUIET_RUNS {
 			// The live edge is judged once a step; the rest are what that judgement gave up.
@@ -6273,7 +6271,6 @@ impl TrackRun {
 				return Ok(false);
 			};
 			taken = true;
-			eprintln!("DBG {:?} run{} drop {range:?} {hole:?} floor {:?}", kio::clock::now(), self.ctx.id, self.drop_floor());
 			// Below where delivery starts, only a final run reaching up to it is named, as
 			// [`Self::name_skipped`] names it at the join: one learned after the start resolved
 			// still tells the subscriber the start's group has nothing before it. The rest stays
@@ -6461,17 +6458,19 @@ impl TrackRun {
 	/// The message naming `groups` given up as `hole` (see [`lite::SubscribeResponse::given_up`]).
 	/// An `OLD` drop with no verdict of its own names the narrowest `Max Age` its live ranges
 	/// ask, and asked as each held drop was given up (see [`Ranges::held_narrowest`]), so only a reader no
-	/// wider settles on it. One that asked none has no staleness of its own, whatever a relay's
-	/// upstream judged for another reader, so there it is a plain drop.
+	/// wider settles on it. To one that asked none, a group past the publisher's own max age is a
+	/// plain drop, though a relay's upstream judged it stale for another reader; one a hop's
+	/// tighter ceiling expired stays stale under that.
 	fn hole(&self, groups: std::ops::Range<u64>, hole: &Hole) -> lite::SubscribeResponse {
 		let held = match &self.answer {
 			Answer::Ranges(ranges) => ranges.held_narrowest,
 			_ => Duration::MAX,
 		};
 		let asked = crate::track::max_of(self.track.subscription().narrowest().min(held));
-		let hole = match hole {
-			Hole::Old { .. } if self.ctx.version.has_skip() && asked.is_none() => &Hole::Drop,
-			hole => hole,
+		let retained = (self.track.info().max_age).zip(hole.stale_budget());
+		let hole = match retained {
+			Some((max_age, judged)) if asked.is_none() && judged >= max_age => &Hole::Drop,
+			_ => hole,
 		};
 		lite::SubscribeResponse::given_up(groups, hole, asked, self.ctx.version)
 	}
