@@ -1203,16 +1203,21 @@ impl Misses {
 		// up to its bound, since nothing will produce a group to judge them below; those a
 		// subscription still feeds are awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
+		let ends = bound.is_some();
 		let (bound, awaited) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed. A group the subscription
 		// already dropped is still filled, since no start the feed resolves to delivers it: a
 		// live join waiting on an empty track would otherwise hold back a bounded range beside
-		// it for good. A fetch also judges the groups no subscription feeds.
+		// it for good. Nor does it deliver again one the cache held and evicted, which a range
+		// that ends asks for just the same. A fetch also judges the groups no subscription feeds.
+		let lost = &state.data.eviction.lost;
 		let mut any = RangeSet::new();
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
-			(super::FeedStart::Pending(_), _) if state.data.eviction.lost.dropped.is_empty() => return asks,
+			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !(ends && !lost.keys.is_empty()) => {
+				return asks;
+			}
 			(super::FeedStart::Pending(_), _) => {
 				any.insert(0..u64::MAX);
 				Some(&any)
@@ -1275,8 +1280,16 @@ impl Misses {
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
-				for covered in state.data.eviction.lost.not_dropped(&run) {
+				for covered in lost.not_dropped(&run) {
+					let held: Vec<u64> = match ends {
+						true => lost.keys.range(covered.clone()).map(|(key, _)| *key).collect(),
+						false => Vec::new(),
+					};
+					let held = held.into_iter().filter(|key| set.contains(key)).collect::<Vec<_>>();
 					set.remove(covered.start..=covered.end - 1);
+					for key in held {
+						set.insert(key..=key);
+					}
 				}
 			}
 			set
