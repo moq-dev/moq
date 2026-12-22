@@ -389,6 +389,11 @@ impl Reader {
 							return true;
 						}
 						self.mirrored.retune(*key, *range);
+						// The window holds the range as it resolved. One still waiting must match the
+						// range a copy places later, which otherwise reads as retuned where it stands.
+						if let Some(held) = self.window.range(*key) {
+							self.window.retune(*key, held.with_policy(range.policy()));
+						}
 						retuned.insert(*key);
 						false
 					});

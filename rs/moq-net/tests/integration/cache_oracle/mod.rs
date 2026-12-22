@@ -103,7 +103,7 @@ macro_rules! cases {
 #[test]
 fn a_fixed_bug_stays_fixed() {
 	let replay = Replay::new(judge);
-	let cases: &[(&str, &str)] = &cases!["told_drop_widened",];
+	let cases: &[(&str, &str)] = &cases!["retune_waiting_range", "told_drop_widened",];
 	for (name, case) in cases {
 		let case = serde_json::from_str(case).unwrap_or_else(|err| panic!("{name}: {err}"));
 		let run = std::panic::AssertUnwindSafe(|| replay.run(SEED, &case));
