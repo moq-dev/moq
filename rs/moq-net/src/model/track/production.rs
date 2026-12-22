@@ -27,13 +27,15 @@ pub(super) struct Production {
 	/// skips, failing open outside the bounded window so old groups remain writable.
 	pub(super) retired_skips: WindowSet,
 	pub(super) retired_fresh: drops::Fresh,
-	/// The span of keys at or above `appended` this track's own publisher dropped through a fill,
-	/// kept as one span rather than per run, so readers asking disjoint keys cost no state. The
-	/// cache may forget those drops, so settling the head or a released handle reports what in
-	/// it nothing produced or gave up not found rather than skipped: whether it existed is not
-	/// known.
-	pub(super) dropped_span: Option<ops::Range<u64>>,
+	/// Exact runs at or above `appended` this track's own publisher dropped through fills. They are
+	/// bounded and collapse to one conservative span after the cap. The cache may forget those
+	/// drops, so settling the head or a released handle reports them not found rather than skipped.
+	pub(super) fill_drops: RangeSet<u64>,
 }
+
+/// Exact fill-drop records stay well below the final-drop cap because settling one can write two
+/// verdict runs per record.
+pub(super) const MAX_FILL_DROPS: usize = 64;
 
 impl Production {
 	pub(super) fn trim_retired(&mut self, now: crate::clock::Instant) {

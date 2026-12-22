@@ -39,6 +39,12 @@ impl Range {
 			(false, true) => Span::From { start: number(start)? },
 			(false, false) => {
 				let (start, end) = (number(start)?, number(end)?);
+				// RFC 8216bis §4.4.5.3 recommends this last-byte-pos when a
+				// preload hint has no BYTERANGE-LENGTH. It means the range is
+				// open-ended, so normalize it to the same typed span as `bytes=start-`.
+				if start <= end && end == (1_u64 << 53) - 1 {
+					return Some(Self(Span::From { start }));
+				}
 				(start <= end).then_some(Span::Closed { start, end })?
 			}
 			(true, true) => return None,
@@ -92,6 +98,10 @@ mod tests {
 		assert_eq!(Range::parse("bytes=100-"), Some(Range(Span::From { start: 100 })));
 		assert_eq!(Range::parse("bytes=-5"), Some(Range(Span::Suffix { len: 5 })));
 		assert_eq!(
+			Range::parse("bytes=7-9007199254740991"),
+			Some(Range(Span::From { start: 7 }))
+		);
+		assert_eq!(
 			Range::parse(" Bytes = 7 - 7 "),
 			Some(Range(Span::Closed { start: 7, end: 7 }))
 		);
@@ -117,6 +127,7 @@ mod tests {
 			"bytes=0-1,4-5",
 			"items=0-1",
 			"bytes=5-4",
+			"bytes=9007199254740992-9007199254740991",
 			"bytes=-",
 			"bytes=a-1",
 			"bytes=+1-2",

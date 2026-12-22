@@ -151,7 +151,7 @@ pub struct CaptureArgs {
 	#[usage(long, conflicts = "--software")]
 	pub hardware: bool,
 
-	/// Force the software encoder (openh264).
+	/// Force the software encoder (openh264 when built in, otherwise the slower kodecs-h264).
 	#[usage(long)]
 	pub software: bool,
 

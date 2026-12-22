@@ -257,8 +257,9 @@ func (p *Producer) Reservation() *moq.Reservation {
 
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
-func (p *Producer) Close() { p.inner.Destroy() }
+// request for it while a request handler is live. Later calls fail with moq.ErrClosed;
+// closing again does nothing.
+func (p *Producer) Close() { p.inner.Close() }
 
 // Finish flushes pending samples and ends the track.
 func (p *Producer) Finish() error { return p.inner.Finish() }
@@ -328,8 +329,9 @@ func (e *Encoder) Finish(ctx context.Context, pcm []float32) (EncoderFinish, err
 	})
 }
 
-// Close releases the encoder, dropping any packet not yet received.
-func (e *Encoder) Close() { e.inner.Destroy() }
+// Close releases the encoder, dropping any packet not yet received. Later calls fail with
+// moq.ErrClosed; closing again does nothing.
+func (e *Encoder) Close() { e.inner.Close() }
 
 // Consumer subscribes to an audio rendition and yields decoded PCM.
 type Consumer struct{ inner *ffi.MoqAudioConsumer }

@@ -380,7 +380,8 @@ impl Bind {
 		config.provider = Some(self.provider.clone());
 		let (socket, dual_stack): (driver::endpoint::Socket, _) = match &self.socket {
 			Socket::Udp(addr) => {
-				let socket = crate::bind::udp(crate::bind::Udp::new(*addr)).map_err(Error::BindSocket)?;
+				let socket = crate::bind::udp(crate::bind::Udp::new(*addr))
+					.map_err(|err| Error::BindSocket(crate::error::bind(*addr, err)))?;
 				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
 				(socket.into(), dual_stack)
 			}
@@ -1076,7 +1077,8 @@ impl Server {
 			None => {
 				let socket = match member {
 					Some(member) => member.into_inner(),
-					None => crate::bind::udp(crate::bind::Udp::new(listen)).map_err(Error::BindSocket)?,
+					None => crate::bind::udp(crate::bind::Udp::new(listen))
+						.map_err(|err| Error::BindSocket(crate::error::bind(listen, err)))?,
 				};
 				let dual_stack = crate::bind::udp_is_dual_stack(&socket);
 				(socket.into(), dual_stack)
@@ -1332,7 +1334,8 @@ impl Forwarding {
 		})
 		.map_err(Error::WatchPeers)?;
 
-		let socket = std::net::UdpSocket::bind(config.bind).map_err(Error::BindForward)?;
+		let socket = std::net::UdpSocket::bind(config.bind)
+			.map_err(|err| Error::BindForward(crate::error::bind(config.bind, err)))?;
 		let forward = driver::forward::Forward::new(socket, &id.0, peers, key, max_udp_payload_size)
 			.map_err(Error::BindForward)?;
 		tracing::info!(bind = %config.bind, "forwarding QUIC-LB packets");

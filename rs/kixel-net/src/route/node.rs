@@ -804,7 +804,7 @@ impl Stream {
 		state.flush(&self.node);
 	}
 
-	/// The peer turned stale, or was heard again: while stale, what it gave ranks below
+	/// The peer turned stale, or live again: while stale, what it gave ranks below
 	/// everything else.
 	pub fn stale(&self, stale: bool) {
 		let mut state = self.node.lock();

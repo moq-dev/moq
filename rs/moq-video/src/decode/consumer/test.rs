@@ -653,6 +653,36 @@ async fn leading_pictures_require_a_continuous_previous_group() {
 	);
 }
 
+/// A track that ends inside a picture costs that picture, not the read.
+#[tokio::test(start_paused = true)]
+async fn track_end_loses_a_partial_picture() {
+	use crate::decode::conformance::{BUFFERED_IDR, PARTIAL_P};
+
+	let (broadcast, track) = live_track();
+	let subscriber = broadcast.consume();
+	let mut producer = moq_mux::container::Producer::new(
+		track,
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
+	);
+	for (index, payload) in [BUFFERED_IDR, PARTIAL_P].into_iter().enumerate() {
+		let timestamp = Timestamp::from_micros(index as u64 * 33_333).unwrap();
+		producer
+			.write(moq_mux::container::Frame::new(timestamp, Bytes::from_static(payload)).with_keyframe(index == 0))
+			.unwrap();
+	}
+	let _finished = producer.finish().unwrap();
+
+	let options = Options {
+		decoder: Config {
+			backend: Backend::Named("kodecs-h264".into()),
+			..Config::new()
+		},
+		..Options::new()
+	};
+	let mut consumer = Consumer::new(&subscriber, &catalog(), "video", options).await.unwrap();
+	assert_eq!(read_all(&mut consumer).await, ["frame 0"]);
+}
+
 /// A track ends before a decoder that reorders pictures does. The consumer
 /// drains the backend once and returns its tail before reporting the end,
 /// each picture with the arrival of its own access unit rather than of the

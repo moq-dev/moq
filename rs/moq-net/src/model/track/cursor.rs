@@ -3144,7 +3144,7 @@ impl Cursor {
 								return Poll::Pending;
 							};
 							let start = slot.reached(key, time);
-							if !slot.filled && self.filter.window.found_live(time, start, &**state) {
+							if !slot.group.is_filled() && self.filter.window.found_live(time, start, &**state) {
 								Poll::Ready(())
 							} else {
 								Poll::Pending

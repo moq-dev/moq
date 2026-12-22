@@ -25,7 +25,10 @@ test("reports unsupported audio only when the broadcast has no video", async () 
 		connection: { url: new Signal(undefined), status: new Signal("connected"), error: new Signal(undefined) },
 		controls: { paused: new Signal(false) },
 		broadcast: { out: { status: new Signal("live"), error: new Signal(undefined) } },
-		video: { source: { pending: new Signal(false), out: { ...video, config: new Signal(undefined) } } },
+		video: {
+			out: { error: new Signal(undefined) },
+			source: { pending: new Signal(false), out: { ...video, config: new Signal(undefined) } },
+		},
 		audio: { in: { enabled: new Signal(false) }, source: { pending, out: audio } },
 	} as unknown as MoqWatch;
 

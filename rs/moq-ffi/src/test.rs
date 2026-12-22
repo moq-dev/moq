@@ -6089,6 +6089,80 @@ fn close_twice_is_a_noop() {
 	);
 }
 
+/// Closing a typed producer ends its unwanted track there, while the handle still lives, and
+/// leaves the handle refusing calls.
+#[tokio::test]
+async fn closing_a_typed_producer_ends_its_track() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = |name: &str| broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
+	let named = |name: &str| MoqMediaTarget::Named {
+		name: Some(name.into()),
+	};
+	async fn ended(demand: Arc<crate::demand::MoqTrackDemand>) {
+		kio::clock::timeout(TIMEOUT, async { while demand.wanted_changed().await.is_ok() {} })
+			.await
+			.expect("the track outlived its producer's close");
+	}
+
+	let config = MoqJsonSnapshotConfig { deltas: true };
+	let snapshot = MoqJsonSnapshotProducer::new(&broadcast, &track("snapshot"), config).unwrap();
+	let demand = snapshot.demand().unwrap();
+	snapshot.close();
+	snapshot.close();
+	ended(demand).await;
+	assert!(matches!(snapshot.update("1".into(), us(0)), Err(MoqError::Closed)));
+	assert!(matches!(snapshot.finish(), Err(MoqError::Closed)));
+
+	let stream = MoqJsonStreamProducer::new(&broadcast, &track("stream")).unwrap();
+	let demand = stream.demand().unwrap();
+	stream.close();
+	stream.close();
+	ended(demand).await;
+	assert!(matches!(stream.append("1".into(), us(0)), Err(MoqError::Closed)));
+
+	let config = MoqJsonWindowConfig {
+		checkpoint_records: None,
+	};
+	let window = MoqJsonWindowProducer::new(&track("window"), config).unwrap();
+	let demand = window.demand().unwrap();
+	window.close();
+	window.close();
+	ended(demand).await;
+	assert!(matches!(window.push("1".into(), us(0)), Err(MoqError::Closed)));
+
+	let init = audio_init(MoqAudioFormat::opus(), opus_head());
+	let media = MoqMediaTrackProducer::audio(&broadcast, named("media"), init).unwrap();
+	let demand = media.demand().unwrap();
+	media.close();
+	media.close();
+	ended(demand).await;
+	assert!(matches!(media.write_frame(frame(us(0), b"a")), Err(MoqError::Closed)));
+
+	let init = video_init(MoqVideoFormat::h264(), Vec::new());
+	let bytes = MoqMediaTrackStreamProducer::video(&broadcast, named("bytes"), init).unwrap();
+	let demand = bytes.demand().unwrap();
+	bytes.close();
+	bytes.close();
+	ended(demand).await;
+	assert!(matches!(bytes.write(vec![0]), Err(MoqError::Closed)));
+}
+
+/// A closed datagram producer reports `Closed` to a wait it interrupts and to every later call.
+#[tokio::test]
+async fn a_closed_datagram_producer_reports_closed() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let producer = broadcast.create_datagrams("events".into(), None).unwrap();
+	let pending = spawn_parked({
+		let producer = producer.clone();
+		async move { producer.priority_changed(None).await }
+	})
+	.await;
+	producer.close();
+	assert!(matches!(pending.await.unwrap(), Err(MoqError::Closed)));
+	assert!(matches!(producer.priority_changed(None).await, Err(MoqError::Closed)));
+	assert!(matches!(producer.finish(), Err(MoqError::Closed)));
+}
+
 /// Wait for the announcement of `path` to end, failing the test if it doesn't.
 async fn await_unannounced(announced: &MoqAnnounceConsumer) {
 	match next_event(announced).await {

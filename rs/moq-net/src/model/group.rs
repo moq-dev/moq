@@ -44,6 +44,7 @@ use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Poll, ready};
+use std::time::Duration;
 
 use crate::{Error, Result, StreamError, Timestamp};
 
@@ -2536,6 +2537,10 @@ struct Alive {
 	created: crate::clock::Instant,
 	// Whether this is a metadata copy, mirroring `GroupState::meta` for reads without its lock.
 	meta: bool,
+	// The budget a fill that delivers this copy asked under, `Duration::MAX` for none, unset for
+	// the live feed's: set before the copy is published and never after, so a reader of it always
+	// sees which.
+	filled: OnceLock<Duration>,
 }
 
 impl Drop for Producer {
@@ -2699,6 +2704,7 @@ impl Producer {
 			pace,
 			created: super::clock::now(),
 			meta,
+			filled: OnceLock::new(),
 		});
 		Self {
 			unpaced: AtomicBool::new(false),
@@ -2729,6 +2735,11 @@ impl Producer {
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
 		self.stats = meter.with_group();
 		self
+	}
+
+	/// Mark this copy, not yet published, as one a fill delivers; see [`Consumer::filled`].
+	pub(super) fn mark_filled(&self, budget: Duration) {
+		let _ = self.handle.alive.filled.set(budget);
 	}
 
 	/// Sample the track's ingress `timing` with this group's frames: only a live group
@@ -3862,6 +3873,11 @@ impl Handle {
 			Poll::<()>::Pending
 		});
 		committed
+	}
+
+	/// Whether a fill delivers this copy, rather than the live feed.
+	pub(super) fn is_filled(&self) -> bool {
+		self.alive.filled.get().is_some()
 	}
 
 	/// The frames this copy committed, from the first it was written from, watching for the next
@@ -5734,6 +5750,12 @@ impl Consumer {
 		shared
 	}
 
+	/// The budget of the fill that delivers the copy read, `Duration::MAX` for one that asked
+	/// under none, or `None` for the live feed's: what a too-old verdict on that copy answers.
+	pub(super) fn filled(&self) -> Option<Duration> {
+		self.cursor.alive.filled.get().copied()
+	}
+
 	/// Carry this group across a front's route changes; see [`super::resume`].
 	pub(super) fn with_recover(mut self, recover: super::resume::Recover) -> Self {
 		Idle::disarm(&mut self.idle);
@@ -6751,6 +6773,10 @@ impl Consumer {
 		self.cursor.end = end;
 		self.cursor.raw = raw;
 		drop_finishing(&mut self.carry);
+		let filled = self.filled();
+		if let Some(recover) = self.recover_mut() {
+			recover.reads(filled);
+		}
 	}
 
 	/// The frames this reader has yet to read from `index` on: up to its cap.

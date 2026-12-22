@@ -13,8 +13,7 @@ those containers cannot represent.
 Decided 2026-12-21 (maintainer, `/quest-import` of
 [moq-dev/moq#12943](https://github.com/moq-dev/moq/issues/12943)): ✅ split
 `#12943` into two `S` quests, landing
-[Preserve language, MKV display size, and MKV audio seek points in moq-mux](/quest/0.22.0/mux-export-language-aspect-seek.md)
-first, then carrying rotation across containers here (rejected: combining both
+language, MKV display size, and MKV audio seek points first, then carrying rotation across containers here (rejected: combining both
 into one `M` quest).
 
 - **Quarter-turn normalization**: match `hang`'s existing clockwise quarter-turn
@@ -56,10 +55,6 @@ into one `M` quest).
 Public API: additive at most (any new error variant on `#[non_exhaustive]`
 `isobmff::Error` or `mkv::Error`). Wire: none (`catalog.video.rotation` already
 exists in hang).
-
-## Required
-
-- [Preserve language, MKV display size, and MKV audio seek points in moq-mux](/quest/0.22.0/mux-export-language-aspect-seek.md) - touches `mkv/export.rs` and `fmp4/mod.rs` first and lands the metadata bug fixes ahead of rotation
 
 ## Closes
 

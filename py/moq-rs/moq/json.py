@@ -111,6 +111,13 @@ class SnapshotProducer:
         """Finish the track, closing any open group."""
         self._inner.finish()
 
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        Later calls raise ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
+
 
 class StreamProducer:
     """Publish an ordered log of JSON records (lossless).
@@ -135,6 +142,13 @@ class StreamProducer:
     def finish(self) -> None:
         """Finish the track, closing the group."""
         self._inner.finish()
+
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        Later calls raise ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
 
 
 class SnapshotConsumer(_Stream[Timed]):
@@ -241,6 +255,13 @@ class WindowProducer:
     def finish(self) -> None:
         """Finish the track, closing any open group."""
         self._inner.finish()
+
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        Later calls raise ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
 
 
 @dataclass(frozen=True)

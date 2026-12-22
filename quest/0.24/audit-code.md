@@ -39,7 +39,7 @@ Test cost belongs to [audit-cost](/quest/0.24/audit-cost.md).
 - Sample `fix` commits since `71450c60fa` for missing regression tests (count `#[kio::test]`).
 - Check wall-clock sleeps in binding tests (`go/wrapper/moq_test.go:2042` polls goroutine cleanup; `py/moq-ffi/tests/exit_inside_callback.py:49` intentionally releases the GIL).
 - Re-check every `.agents/skills/verify-*/SKILL.md` TLA+ model and `js/*/src/{flow,failover}.test.ts` model against its covered files since its sync commit (decided 2026-11-10).
-- Follow the [stale-copy recovery](/quest/0.22.0/formal-invariants/moq-net-stale-recover.md), [resume reader](/quest/0.22.0/formal-invariants/moq-net-resume-reader.md), and [failover chain](/quest/0.22.0/formal-invariants/moq-net-failover-chain.md) model replacements and [warm route selection](/quest/0.23/cache-routing/select.md) through retirement of the TLA+ models. Watch flow covers cold selection. Check rendition holds separately.
+- Follow the stale-copy recovery, [resume reader](/quest/0.22.0/formal-invariants/moq-net-resume-reader.md), and [failover chain](/quest/0.22.0/formal-invariants/moq-net-failover-chain.md) model replacements and [warm route selection](/quest/0.23/cache-routing/select.md) through retirement of the TLA+ models. Watch flow covers cold selection. Check rendition holds separately.
 - Check whether [GPU CI](/quest/m3/gpu-ci.md) landed before re-auditing the tests it owns.
 
 ## Role

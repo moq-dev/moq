@@ -402,13 +402,13 @@ fn idr_only_baseline() {
 
 // libx264 black 32x32 at 30 fps, slices=2:bframes=1:b-adapt=0, SEI removed.
 // The IDR is held for reordering. The P picture ends after its first slice.
-const BUFFERED_IDR: &[u8] = b"\
+pub(super) const BUFFERED_IDR: &[u8] = b"\
 	\x00\x00\x00\x01\x67\x64\x00\x0a\xac\xe4\x25\xb0\x11\x00\x00\x03\
 	\x00\x01\x00\x00\x03\x00\x3c\x0f\x12\x25\x12\x00\x00\x00\x01\x68\
 	\xeb\xe3\xcb\x22\xc0\x00\x00\x01\x65\x88\x84\x00\xbf\xfe\xf6\xae\
 	\xfc\xcb\x2b\x74\x7e\x95\x2f\x81\x00\x00\x01\x65\x62\x21\x00\x2f\
 	\xff\xfe\xf6\xae\xfc\xcb\x2b\x74\x7e\x95\x2f\x81";
-const PARTIAL_P: &[u8] = b"\x00\x00\x00\x01\x41\x9a\x29\xb1\x09\xff\xfe\x70";
+pub(super) const PARTIAL_P: &[u8] = b"\x00\x00\x00\x01\x41\x9a\x29\xb1\x09\xff\xfe\x70";
 
 #[test]
 fn kodecs_h264_retains_timestamp_after_a_bad_trailing_nal() {
@@ -430,8 +430,7 @@ fn kodecs_h264_releases_complete_picture_on_incomplete_flush() {
 		.decode(Bytes::from_static(PARTIAL_P), Timestamp::from_millis(3).unwrap(), false)
 		.unwrap();
 	assert!(decoder.receive().unwrap().is_none());
-	assert!(decoder.flush().is_err());
-	let frames = decoder.receive_all().unwrap();
+	let frames = decoder.flush_all().unwrap();
 	assert_eq!(frames.len(), 1);
 	assert_eq!(frames[0].timestamp, stamp);
 }
@@ -442,7 +441,7 @@ fn kodecs_h264_recovers_picture_and_timestamp_after_truncated_input() {
 	let units = access_units(&IDR_BLUE);
 	let truncated = units[0].payload.slice(..units[0].payload.len() - 1);
 	let refused = decoder.decode_all(truncated, Timestamp::from_micros(0).unwrap(), true);
-	assert!(refused.is_err(), "the truncated slice must report the codec refusal");
+	assert!(refused.unwrap().is_empty(), "the truncated slice costs its picture");
 	let mut recovered = decoder
 		.decode_all(units[1].payload.clone(), Timestamp::from_micros(33_333).unwrap(), true)
 		.unwrap();
@@ -500,8 +499,9 @@ fn check_refusal(corrupt: &'static [u8]) {
 	let mut decoder = primed();
 	assert!(
 		decoder
-			.decode(&Bytes::from_static(corrupt), Timestamp::from_micros(1).unwrap(), true)
-			.is_err()
+			.decode_all(&Bytes::from_static(corrupt), Timestamp::from_micros(1).unwrap(), true)
+			.unwrap()
+			.is_empty()
 	);
 	assert!(
 		decoder

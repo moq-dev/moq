@@ -197,6 +197,13 @@ class Producer:
         """Flush any pending samples and finalize the track."""
         self._inner.finish()
 
+    def close(self) -> None:
+        """Release the track without finishing it, without waiting for garbage collection.
+
+        Later calls raise ``moq.Error.Closed``; closing again is a no-op.
+        """
+        self._inner.close()
+
 
 class Consumer(_Stream[Read]):
     """Async iterator of decoded PCM :class:`Frame` reads, and the :class:`Gap` and
@@ -313,6 +320,14 @@ class Encoder:
     async def finish(self, pcm: list[float] | None = None) -> EncoderFinish:
         """Pad an optional partial frame and drain the codec, closing the encoder."""
         return await self._inner.finish(pcm or [])
+
+    def close(self) -> None:
+        """Release the codec now, dropping any packet not yet received.
+
+        A call in flight finishes first. Later calls raise ``moq.Error.Closed``; closing again
+        is a no-op.
+        """
+        self._inner.close()
 
 
 __all__ = [

@@ -67,10 +67,6 @@ Public API: breaking CLI flag removal in `moq` (`--listen-lb-*`,
 `--listen-preferred-*`), optional `moq_tokio::listen` config split, and
 breaking boolean flag normalization across `moq` / `moq-relay`. Wire: none.
 
-## Required
-
-- [Group CLI and relay help, enrich startup errors, and default sub-listener TLS certs](/quest/0.22.x/cli-relay-help-and-startup.md) - hides the flags in `0.22.x` and establishes the grouped help layout first
-
 ## Closes
 
 - [#12954](https://github.com/moq-dev/moq/issues/12954)

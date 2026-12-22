@@ -14,9 +14,13 @@ fn query_cannot_inject_playlist_lines_or_map_attributes() {
 			gap: false,
 			discontinuity: false,
 			program_date_time: None,
+			parts: Vec::new(),
 		}],
 		finished: false,
 		generation: None,
+		part_target: None,
+		hold_back: None,
+		open: None,
 	};
 
 	let out = render_media(
@@ -42,6 +46,7 @@ fn program_date_time_at_the_end_of_wall_renders() {
 		gap: false,
 		discontinuity: false,
 		program_date_time: Some(pdt),
+		parts: Vec::new(),
 	};
 	let snapshot = Snapshot {
 		target_duration: 1,
@@ -50,6 +55,9 @@ fn program_date_time_at_the_end_of_wall_renders() {
 		segments: vec![segment(0), segment(1)],
 		finished: false,
 		generation: None,
+		part_target: None,
+		hold_back: None,
+		open: None,
 	};
 
 	let out = render_media(&snapshot, "init", None);

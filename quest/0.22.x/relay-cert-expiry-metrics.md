@@ -44,5 +44,4 @@ Public API: additive methods/types on `moq_crypto::tls::Certificates` (re-export
 
 ## Related
 
-- [Add /ready endpoint for relay drain state](/quest/0.22.x/relay-ready-endpoint.md) - also edits `rs/moq-relay/src/internal.rs` and `doc/bin/relay/http.md`
 - [Expose per-session stats in /sessions and build_info in /metrics](/quest/0.22.x/relay-session-stats-build-info.md) - also edits `rs/moq-relay/src/internal.rs` and `doc/bin/relay/http.md`

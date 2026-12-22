@@ -946,6 +946,7 @@ impl TrackState {
 		let appended = key + 1;
 		let production = &mut self.data.production;
 		production.appended = Some(appended);
+		production.fill_drops.remove(0..appended);
 		if !production.produced.is_empty() {
 			production.produced.remove(0..appended);
 		}
@@ -1028,6 +1029,7 @@ impl TrackState {
 			return;
 		};
 		if from >= end {
+			self.data.production.fill_drops.remove(0..end);
 			return;
 		}
 		let cache = &self.data;
@@ -1048,36 +1050,33 @@ impl TrackState {
 			self.data.production.produced.remove(0..end);
 		}
 		self.data.production.appended = Some(end);
-		if let Some(span) = &mut self.data.production.dropped_span {
-			span.start = span.start.max(end);
-			if span.is_empty() {
-				self.data.production.dropped_span = None;
-			}
-		}
+		self.data.production.fill_drops.remove(0..end);
 	}
 
 	/// Skip `run`, which this track's own publisher never produced, skipped, or dropped,
-	/// except inside `dropped_span`, where only a retained skip proves the key never existed.
+	/// except inside exact fill-drop records, where only a retained skip proves the key never existed.
 	pub(super) fn settle_run(&mut self, run: ops::Range<u64>) {
-		let lost = match &self.data.production.dropped_span {
-			Some(span) => span.start.max(run.start)..span.end.min(run.end),
-			None => run.end..run.end,
-		};
-		if lost.is_empty() {
-			self.give_up_run(run, &Hole::Skip);
-			return;
+		let lost: Vec<_> = self
+			.data
+			.production
+			.fill_drops
+			.overlapping(&run)
+			.map(|drop| drop.start.max(run.start)..drop.end.min(run.end))
+			.collect();
+		let mut from = run.start;
+		for drop in lost {
+			self.give_up_run(from..drop.start, &Hole::Skip);
+			let gaps: Vec<_> = self.data.production.retired_skips.gaps(&drop).collect();
+			let mut inside = drop.start;
+			for gap in gaps {
+				self.give_up_run(inside..gap.start, &Hole::Skip);
+				inside = gap.end;
+				self.give_up_run(gap, &Hole::Drop);
+			}
+			self.give_up_run(inside..drop.end, &Hole::Skip);
+			from = drop.end;
 		}
-		self.give_up_run(run.start..lost.start, &Hole::Skip);
-		// A fill's coarse lost span cannot override a known skip.
-		let gaps: Vec<_> = self.data.production.retired_skips.gaps(&lost).collect();
-		let mut from = lost.start;
-		for gap in gaps {
-			self.give_up_run(from..gap.start, &Hole::Skip);
-			from = gap.end;
-			self.give_up_run(gap, &Hole::Drop);
-		}
-		self.give_up_run(from..lost.end, &Hole::Skip);
-		self.give_up_run(lost.end..run.end, &Hole::Skip);
+		self.give_up_run(from..run.end, &Hole::Skip);
 	}
 
 	pub(super) fn give_up_run(&mut self, run: ops::Range<u64>, hole: &Hole) {
@@ -1094,8 +1093,7 @@ impl TrackState {
 		}
 	}
 
-	/// Record that this track's own publisher dropped `groups` through a fill, widening
-	/// `dropped_span` over them.
+	/// Record that this track's own publisher dropped `groups` through a fill.
 	pub(super) fn record_lost(&mut self, groups: ops::Range<u64>) {
 		if self.data.upstream.anchors.received() {
 			return;
@@ -1108,10 +1106,14 @@ impl TrackState {
 		if start >= groups.end {
 			return;
 		}
-		self.data.production.dropped_span = Some(match self.data.production.dropped_span.take() {
-			Some(span) => span.start.min(start)..span.end.max(groups.end),
-			None => start..groups.end,
-		});
+		let fill_drops = &mut self.data.production.fill_drops;
+		fill_drops.insert(start..groups.end);
+		if fill_drops.len() > production::MAX_FILL_DROPS {
+			let start = fill_drops.iter().next().expect("nonempty").start;
+			let end = fill_drops.iter().next_back().expect("nonempty").end;
+			fill_drops.clear();
+			fill_drops.insert(start..end);
+		}
 	}
 
 	/// Forget every run held as stale, and every run the replaced subscription dropped for
@@ -3419,7 +3421,7 @@ impl TrackState {
 	/// eviction. Published groups reach arrival-order subscribers. A fetched backfill
 	/// is served by key only. A group counts as content only once [`Self::reveal`]
 	/// reports its first frame or finish.
-	fn insert_group(&mut self, group: &group::Handle, placement: Placement, filled: bool) {
+	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
 		let visible = placement != Placement::Backfill;
 		self.latch_settled();
 		let key = group.start;
@@ -3501,7 +3503,6 @@ impl TrackState {
 				stamp,
 				cached,
 				visible,
-				filled,
 				arrived: now,
 				#[cfg(feature = "_archive")]
 				expires: None,
@@ -3631,7 +3632,7 @@ impl TrackState {
 	/// expire idle groups.
 	pub(super) fn commit_group(&mut self, group: &group::Handle, placement: Placement) {
 		self.charge_debt();
-		self.insert_group(group, placement, false);
+		self.insert_group(group, placement);
 		self.evict_expired();
 	}
 
@@ -4334,7 +4335,7 @@ impl TrackState {
 			holes.remove(run.clone());
 		}
 		// Skipped outright, not through `settle_run`: a local track keeps every drop at or above
-		// its edge (see `kept_drops`), so `dropped_span`'s guard against forgotten fill drops says
+		// its edge (see `kept_drops`), so fill-drop records' guard against forgotten drops says
 		// nothing here, and widening it over these keys would report them lost.
 		for run in holes.iter().cloned().collect::<Vec<_>>() {
 			self.skip_groups(run);
@@ -5302,6 +5303,7 @@ impl TrackState {
 		}
 
 		let mut group = self.new_group(group::Info { start: key }, info, false);
+		group.mark_filled(Duration::MAX);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -5331,7 +5333,6 @@ impl TrackState {
 		match self.data.lookup.get_mut(&key).filter(|slot| slot.is_live()) {
 			_ if kept => self.detach(&group.handle()),
 			Some(slot) => {
-				slot.filled = true;
 				// Joins the slot's standing: demoted already unless it is the live edge.
 				match protected {
 					true => group.handle().cache_promote(),
@@ -5379,7 +5380,7 @@ impl TrackState {
 				} else {
 					Placement::Backfill
 				};
-				self.insert_group(&group.handle(), placement, true)
+				self.insert_group(&group.handle(), placement)
 			}
 		}
 		self.evict_expired();
@@ -5404,6 +5405,7 @@ impl TrackState {
 		}
 		let info = self.info.clone().unwrap();
 		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
+		group.mark_filled(Duration::MAX);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {

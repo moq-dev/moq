@@ -356,13 +356,16 @@ fn serve(
 	cors: &crate::web::Cors,
 ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
 	let app = server.router().layer(cors.layer([Method::GET])?);
-	let tls = if tls.cert.is_empty() && tls.generate.is_empty() {
+	let tls = if tls.cert.is_empty() && tls.key.is_empty() && tls.generate.is_empty() {
 		None
 	} else {
 		let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-		Some(tls.server_config(alpn)?)
+		Some(
+			tls.server_config(alpn)
+				.context("check --hls-tls-cert, --hls-tls-key, --hls-tls-generate and --hls-tls-root")?,
+		)
 	};
-	let listener = moq_tokio::bind::tcp(listen)?;
+	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HLS listener at {listen}"))?;
 	tracing::info!(%listen, "serving HLS");
 	Ok(crate::web::serve(listener, app, tls))
 }

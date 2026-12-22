@@ -11,6 +11,8 @@ origin: moq_net::origin::Producer
 use moq_net::origin::RouteOptions;
 @@ doc/lib/rs/kio.md#1
 // items
+@@ doc/lib/rs/moq-net.md#1
+// items
 @@ rs/moq-archive/README.md#1
 broadcast: moq_net::broadcast::Consumer, served: moq_net::broadcast::Producer
 @@ rs/moq-e2ee/README.md#1

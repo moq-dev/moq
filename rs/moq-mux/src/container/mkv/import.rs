@@ -12,6 +12,7 @@ use webm_iterable::matroska_spec::{Master, MatroskaSpec};
 use super::Error;
 use super::ebml::{self, Event, Header, id};
 use super::hvcc::HvccFilter;
+use crate::container::fmp4::MAX_HELD_BYTES;
 use crate::container::producer::Streamed;
 
 /// Default Matroska TimestampScale: 1 ms (in nanoseconds).
@@ -19,6 +20,9 @@ const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 
 /// The longest DocType or CodecID the importer supports, so a longer one is never read.
 const NAME_LEN: u64 = "V_MPEGH/ISO/HEVC".len() as u64;
+
+/// The buffer RFC 5646 section 4.4.1 recommends for a BCP-47 tag. A longer language is never read.
+const LANGUAGE_MAX_LEN: u64 = 35;
 
 /// An `A_FLAC` CodecPrivate holding only STREAMINFO: the `fLaC` marker, the block header, and the
 /// 34-byte body (RFC 9639 §8.2).
@@ -57,8 +61,9 @@ const AV1_SEQUENCE_HEADER_MAX_LEN: u64 = (3139 + 1u64).div_ceil(8);
 /// - FLAC (`A_FLAC`)
 /// - MP3 (`A_MPEG/L3`)
 ///
-/// Laced blocks space their frames by a BlockDuration that precedes the Block in its BlockGroup,
-/// else by the track's positive DefaultDuration; a block with neither fails the import.
+/// Laced blocks space their frames by a BlockDuration that precedes the Block in its BlockGroup (or
+/// follows a held one, see [One pass](#one-pass)), else by the track's positive DefaultDuration; a
+/// block with neither fails the import.
 ///
 /// Unsupported track roles are skipped; malformed tracks and unsupported codecs fail the import.
 ///
@@ -81,16 +86,20 @@ const AV1_SEQUENCE_HEADER_MAX_LEN: u64 = (3139 + 1u64).div_ceil(8);
 ///
 /// Each block's payload streams into its frame as its bytes arrive, readable before the block
 /// completes, and elements the importer does not use are discarded as they arrive. The importer
-/// retains no more than an element header and the track fields it reads, whatever sizes the input
-/// declares; the published frames are held by their tracks, which refuse one too large for a group.
+/// otherwise retains no more than an element header and the track fields it reads, whatever sizes the
+/// input declares; the published frames are held by their tracks, which refuse one too large for a group.
 ///
-/// Input whose output depends on bytes after a payload is refused before that payload is published:
-/// - a video `BlockGroup` whose `Block` neither follows a `ReferenceBlock` nor ends the group,
-///   since a later `ReferenceBlock` would decide whether it starts a group;
+/// The exception is a video `Block` that neither follows a `ReferenceBlock` nor ends its
+/// `BlockGroup`, as ffmpeg writes variable-frame-rate video: a later `ReferenceBlock` decides whether
+/// it starts a group. It is held whole, at most 32 MiB, and published once its `BlockGroup` ends. A
+/// larger one is refused before any of it is held.
+///
+/// Other input whose output depends on bytes after a payload is refused before that payload is
+/// published:
 /// - subtitle tracks, whose WebVTT cues change length with their content;
 /// - [`Cmaf`](hang::catalog::Container::Cmaf) output, whose `moof` describes a payload before it.
 ///
-/// Remux refused video so its blocks are `SimpleBlock`s, and extract subtitles separately.
+/// Extract subtitles separately.
 pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
@@ -112,7 +121,7 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	fields: Vec<Vec<MatroskaSpec>>,
 	/// TrackNumbers the Tracks element declared so far.
 	numbers: HashSet<u64>,
-	/// Whether a ReferenceBlock preceded the current BlockGroup's Block.
+	/// Whether the current BlockGroup has held a ReferenceBlock so far.
 	referenced: bool,
 	/// The current BlockGroup's BlockDuration, in Matroska ticks, once read.
 	block_duration: Option<u64>,
@@ -121,6 +130,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	ended: Option<Ended>,
 	/// The SimpleBlock or Block streaming in.
 	block: Option<Block>,
+	/// The current BlockGroup's video Block, whole, until the group ends and decides its keyframe flag.
+	held: Option<Held>,
 	/// The hvcC CodecPrivate streaming in.
 	hvcc: Option<HvccFilter>,
 	/// Whether input is still accepted. A refused chunk was never read to its end, so later input
@@ -254,17 +265,11 @@ enum Action {
 struct Block {
 	/// Body bytes still to arrive.
 	remaining: u64,
-	/// For a Block, how its BlockGroup decides its keyframe flag; a SimpleBlock's flags carry it.
-	grouped: Option<Grouped>,
+	/// A Block, whose BlockGroup decides its keyframe flag; a SimpleBlock's flags carry it.
+	grouped: bool,
+	/// Fields that may include the deciding ReferenceBlock follow the Block in its BlockGroup.
+	undecided: bool,
 	state: BlockState,
-}
-
-#[derive(Clone, Copy)]
-struct Grouped {
-	/// A ReferenceBlock preceded the Block, so it continues a group.
-	referenced: bool,
-	/// The Block ends its BlockGroup, so no ReferenceBlock can follow it.
-	last: bool,
 }
 
 enum BlockState {
@@ -274,8 +279,20 @@ enum BlockState {
 	Lacing(Lacing),
 	/// Frames streaming into their track.
 	Frames(Box<Frames>),
+	/// A video Block whose keyframe flag waits on the rest of its BlockGroup.
+	Held(Held),
 	/// A skipped track's payload, or the rest of a failed block, discarded.
 	Skip,
+}
+
+/// A video Block held until its BlockGroup ends.
+struct Held {
+	block: Fixed,
+	/// Every frame's size, in order.
+	sizes: Vec<u64>,
+	laced: bool,
+	/// The frames' bytes, at most [`MAX_HELD_BYTES`].
+	data: Vec<u8>,
 }
 
 /// Where an audio block's frames start, waiting to learn where they end.
@@ -351,6 +368,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			block_duration: None,
 			ended: None,
 			block: None,
+			held: None,
 			hvcc: None,
 			input: crate::container::Input::Open,
 			tracks_seen: false,
@@ -435,6 +453,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			(Some(TRACKS), TRACK_ENTRY) => Action::Collect,
 			(Some(TRACK_ENTRY), VIDEO | AUDIO) => Action::Collect,
 			(Some(TRACK_ENTRY), TRACK_NUMBER | TRACK_TYPE | DEFAULT_DURATION) => Action::Read,
+			(Some(TRACK_ENTRY), LANGUAGE | LANGUAGE_IETF)
+				if header.size.is_some_and(|size| size <= LANGUAGE_MAX_LEN) =>
+			{
+				Action::Read
+			}
 			// A longer CodecID is no supported codec, so it is skipped and recorded in `start`.
 			(Some(TRACK_ENTRY), CODEC_ID) if header.size.is_some_and(|size| size <= NAME_LEN) => Action::Read,
 			(Some(TRACK_ENTRY), CODEC_PRIVATE) => self.codec_private(header)?,
@@ -516,13 +539,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Action::Read => self.reader.read()?,
 			Action::Stream => {
 				self.reader.stream()?;
-				let grouped = (header.id == id::BLOCK).then(|| Grouped {
-					referenced: self.referenced,
-					last: header.end == self.reader.parent_end(),
-				});
+				// A BlockGroup holds one Block, so a second can't displace the one held.
+				if self.held.is_some() {
+					return Err(Error::InvalidBlock.into());
+				}
+				let grouped = header.id == id::BLOCK;
 				self.block = Some(Block {
 					remaining: header.size.unwrap_or_default(),
 					grouped,
+					undecided: grouped && !self.referenced && header.end != self.reader.parent_end(),
 					state: BlockState::Header(Vec::new()),
 				});
 			}
@@ -614,6 +639,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			}
 			id::SIMPLE_BLOCK | id::BLOCK => self.block_end()?,
 			id::BLOCK_GROUP => {
+				self.release()?;
 				self.settle()?;
 				self.block_duration = None;
 			}
@@ -649,6 +675,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let mut audio_children: Option<Vec<MatroskaSpec>> = None;
 		let mut video_children: Option<Vec<MatroskaSpec>> = None;
 		let mut default_duration = None;
+		let mut language: Option<String> = None;
+		let mut language_ietf: Option<String> = None;
 
 		for c in children {
 			match c {
@@ -659,6 +687,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				MatroskaSpec::TrackType(v) => track_type = Some(v),
 				MatroskaSpec::CodecID(v) => codec_id = Some(v),
 				MatroskaSpec::CodecPrivate(v) => codec_private = Some(Bytes::from(v)),
+				MatroskaSpec::Language(v) => language = Some(v),
+				MatroskaSpec::LanguageIETF(v) => language_ietf = Some(v),
 				MatroskaSpec::Audio(Master::Full(v)) => audio_children = Some(v),
 				MatroskaSpec::Video(Master::Full(v)) => video_children = Some(v),
 				_ => {}
@@ -741,6 +771,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			TrackKind::Audio => {
 				let mut config = build_audio_config(&codec_id, codec_private.as_ref(), audio_children.as_deref())?;
 				config.container = self.container.clone();
+				config.lang = matroska_lang(language.as_deref(), language_ietf.as_deref());
 				(Media::Audio(reserved.audio(track, wire, config)?), None)
 			}
 		};
@@ -791,13 +822,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					chunk = rest;
 					block.remaining -= 1;
 					header.push(byte);
-					let Some((fixed, lace)) = block_header(header, block.grouped.is_some())? else {
+					let Some((fixed, lace)) = block_header(header, block.grouped)? else {
 						continue;
 					};
-					if !self.tracks.contains_key(&fixed.track) {
+					let Some(track) = self.tracks.get(&fixed.track) else {
 						// Unknown or skipped track.
-						BlockState::Skip
-					} else if let Some(lace) = lace {
+						block.state = BlockState::Skip;
+						continue;
+					};
+					block.undecided &= track.kind == TrackKind::Video;
+					if block.undecided && block.remaining > MAX_HELD_BYTES as u64 {
+						return Err(Error::HeldBlockTooLarge(block.remaining).into());
+					}
+					if let Some(lace) = lace {
 						BlockState::Lacing(Lacing {
 							block: fixed,
 							lace,
@@ -807,12 +844,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 							vint: Vec::new(),
 						})
 					} else {
-						BlockState::Frames(Box::new(self.frames(
-							fixed,
-							block.grouped,
-							vec![block.remaining],
-							false,
-						)?))
+						self.plan(block, fixed, vec![block.remaining], false)?
 					}
 				}
 				BlockState::Lacing(lacing) => {
@@ -825,11 +857,21 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 						continue;
 					};
 					let fixed = lacing.block;
-					BlockState::Frames(Box::new(self.frames(fixed, block.grouped, sizes, true)?))
+					self.plan(block, fixed, sizes, true)?
 				}
 				BlockState::Frames(frames) => {
 					let written = self.write(frames, chunk)?;
 					block.remaining -= written as u64;
+					return Ok(());
+				}
+				BlockState::Held(held) => {
+					// Double as the bytes arrive, never past what the block declares.
+					if held.data.capacity() - held.data.len() < chunk.len() {
+						let grow = held.data.len().max(chunk.len()) as u64;
+						held.data.reserve_exact(grow.min(block.remaining) as usize);
+					}
+					held.data.extend_from_slice(chunk);
+					block.remaining -= chunk.len() as u64;
 					return Ok(());
 				}
 				BlockState::Skip => {
@@ -841,16 +883,31 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 	}
 
-	/// Check a block's frames before any is published, and plan them.
-	fn frames(&mut self, block: Fixed, grouped: Option<Grouped>, sizes: Vec<u64>, laced: bool) -> Result<Frames> {
-		let track = self.tracks.get(&block.track).expect("a planned block's track exists");
-		if track.kind == TrackKind::Video
-			&& let Some(grouped) = grouped
-			&& !grouped.referenced
-			&& !grouped.last
-		{
-			return Err(Error::TrailingReference.into());
+	/// Stream a block's frames, or hold them while its BlockGroup has yet to decide its keyframe flag.
+	fn plan(&mut self, block: &Block, fixed: Fixed, sizes: Vec<u64>, laced: bool) -> Result<BlockState> {
+		Ok(match block.undecided {
+			true => BlockState::Held(Held {
+				block: fixed,
+				sizes,
+				laced,
+				data: Vec::new(),
+			}),
+			false => BlockState::Frames(Box::new(self.frames(fixed, block.grouped, sizes, laced)?)),
+		})
+	}
+
+	/// The BlockGroup ended: publish the Block it held.
+	fn release(&mut self) -> Result<()> {
+		if let Some(held) = self.held.take() {
+			let mut frames = self.frames(held.block, true, held.sizes, held.laced)?;
+			self.write(&mut frames, &held.data)?;
 		}
+		Ok(())
+	}
+
+	/// Check a block's frames before any is published, and plan them.
+	fn frames(&mut self, block: Fixed, grouped: bool, sizes: Vec<u64>, laced: bool) -> Result<Frames> {
+		let track = self.tracks.get(&block.track).expect("a planned block's track exists");
 
 		// Compute PTS in MKV's native nanosecond units and stamp it on the
 		// timestamp at NANO scale so a passthrough re-emit preserves precision.
@@ -866,9 +923,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			.checked_mul(self.timestamp_scale_ns)
 			.ok_or(Error::TimestampOverflow)?;
 
-		// A BlockDuration that precedes the Block spans all of its frames.
+		// A BlockDuration read by now spans all of the Block's frames.
 		let block_duration = match (grouped, self.block_duration) {
-			(Some(_), Some(ticks)) => Some(
+			(true, Some(ticks)) => Some(
 				ticks
 					.checked_mul(self.timestamp_scale_ns)
 					.ok_or(Error::TimestampOverflow)?,
@@ -903,7 +960,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			kind: track.kind,
 			pts_ns,
 			step: step as u64,
-			keyframe: grouped.map_or(block.keyframe, |grouped| !grouped.referenced),
+			keyframe: if grouped { !self.referenced } else { block.keyframe },
 			duration,
 			sizes,
 			index: 0,
@@ -1026,8 +1083,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		match block.state {
 			BlockState::Header(_) => {
 				return Err(match block.grouped {
-					Some(_) => Error::InvalidBlock,
-					None => Error::InvalidSimpleBlock,
+					true => Error::InvalidBlock,
+					false => Error::InvalidSimpleBlock,
 				}
 				.into());
 			}
@@ -1043,10 +1100,11 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					});
 				}
 			}
+			BlockState::Held(held) => self.held = Some(held),
 			BlockState::Skip => {}
 		}
 		// A Block's BlockGroup may still hold its BlockDuration.
-		if block.grouped.is_none() {
+		if !block.grouped {
 			self.settle()?;
 		}
 		Ok(())
@@ -1174,10 +1232,14 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 }
 
 /// Decode a field the importer reads into its Matroska element.
-fn field(id: u32, data: Vec<u8>) -> Result<MatroskaSpec> {
-	let id = u64::from(id);
+fn field(header: u32, data: Vec<u8>) -> Result<MatroskaSpec> {
+	let id = u64::from(header);
 	let invalid = |_| Error::MatroskaParse;
 	let value = match MatroskaSpec::get_tag_data_type(id) {
+		// A language only describes its track, so an undecodable one reads as no language.
+		Some(TagDataType::Utf8) if matches!(header, id::LANGUAGE | id::LANGUAGE_IETF) => {
+			MatroskaSpec::get_utf8_tag(id, String::from_utf8_lossy(&data).into_owned())
+		}
 		Some(TagDataType::UnsignedInt) => {
 			MatroskaSpec::get_unsigned_int_tag(id, ebml_iterable::tools::arr_to_u64(&data).map_err(invalid)?)
 		}
@@ -1525,6 +1587,17 @@ pub(super) fn matroska_color(children: &[MatroskaSpec]) -> Result<Option<hang::c
 		});
 	}
 	Ok((color != Color::default()).then_some(color))
+}
+
+/// The BCP-47 tag a TrackEntry states, `None` for `und`. `LanguageIETF` replaces `Language`, an
+/// ISO 639-2 code that may carry a country (`fre-ca`), unless it is empty or malformed.
+fn matroska_lang(language: Option<&str>, ietf: Option<&str>) -> Option<String> {
+	// An EBML string ends at its first NUL.
+	let text = |value: &str| value.split('\0').next().unwrap_or_default().to_owned();
+	match ietf.map(text).filter(|tag| crate::container::lang::well_formed(tag)) {
+		Some(tag) => Some(tag).filter(|tag| !tag.eq_ignore_ascii_case(crate::container::lang::UNDETERMINED)),
+		None => crate::container::lang::iso639(text(language?).split('-').next()?.as_bytes()),
+	}
 }
 
 fn build_audio_config(
@@ -2030,7 +2103,7 @@ mod tests {
 	fn unused_track_fields_are_discarded_as_they_arrive() {
 		let _clock = crate::clock::mock();
 		const SIZE: u64 = 1024 * 1024;
-		// Name, Language, and LanguageIETF have no effect on output.
+		// Name has no effect on output, nor does a Language or LanguageIETF past any tag's length.
 		for id in [&[0x53, 0x6e][..], &[0x22, 0xb5, 0x9c], &[0x22, 0xb5, 0x9d]] {
 			let (mut import, _catalog, _consumer) = import();
 			import.decode(&entry_ending_in(&header(id, SIZE), SIZE)).unwrap();

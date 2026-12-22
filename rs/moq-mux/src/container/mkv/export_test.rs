@@ -975,6 +975,12 @@ async fn a_moved_rendition_continues_on_its_new_track() {
 		}
 
 		moving.point(track, broadcast, SPS);
+		// Showing the picture at another aspect decodes the same.
+		{
+			let mut catalog = moving.catalog.modify(None).unwrap();
+			let config = catalog.video.renditions.get_mut(Moving::RENDITION).unwrap();
+			(config.display_aspect_width, config.display_aspect_height) = (Some(16), Some(9));
+		}
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		let next = match broadcast {
 			None => &mut moving.b,
@@ -1050,6 +1056,15 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		live.track.write(video_frame(100_000, true)).unwrap();
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		let mut replacement = replacement.unwrap_or_else(|| add_aac(&mut live));
+		// The new microphone is captioned in another language, which decodes the same.
+		live.catalog
+			.modify(None)
+			.unwrap()
+			.audio
+			.renditions
+			.get_mut(replacement.name())
+			.unwrap()
+			.lang = Some("es".into());
 		out.extend(drain_now(&mut exporter).await.unwrap());
 		for ms in [200, 220, 240] {
 			replacement.write(raw_frame(ms * 1000, b"new", true)).unwrap();
@@ -1961,4 +1976,166 @@ async fn untimed_video_held_for_reordering_settles_when_catalog_adds_timing() {
 		.filter(|tag| matches!(tag, Ok(MatroskaSpec::SimpleBlock(_))))
 		.count();
 	assert_eq!(blocks, 1);
+}
+
+/// The fields of every TrackEntry in `mkv`.
+fn track_entries(mkv: &[u8]) -> Vec<Vec<MatroskaSpec>> {
+	WebmIterator::new(&mut Cursor::new(mkv), &[MatroskaSpec::Tracks(Master::Start)])
+		.filter_map(|tag| match tag.unwrap() {
+			MatroskaSpec::Tracks(Master::Full(entries)) => Some(entries),
+			_ => None,
+		})
+		.flatten()
+		.map(|entry| match entry {
+			MatroskaSpec::TrackEntry(Master::Full(fields)) => fields,
+			other => panic!("expected a TrackEntry, got {other:?}"),
+		})
+		.collect()
+}
+
+/// The catalog an import of `mkv` publishes.
+fn reimport(mkv: &[u8]) -> crate::catalog::hang::Catalog {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+	import.decode(mkv).unwrap();
+	catalog.snapshot()
+}
+
+/// Every track states its language, since an omitted one means English, and the exact tag survives.
+#[tokio::test(start_paused = true)]
+async fn languages_round_trip() {
+	for (lang, language, ietf, restored) in [
+		(Some("en"), "eng", Some("en"), Some("en")),
+		(Some("es"), "spa", Some("es"), Some("es")),
+		(Some("es-419"), "spa", Some("es-419"), Some("es-419")),
+		(Some("fr-CA"), "fre", Some("fr-CA"), Some("fr-CA")),
+		(Some("x-dub"), "und", Some("x-dub"), Some("x-dub")),
+		(Some("not a tag"), "und", None, None),
+		(None, "und", None, None),
+	] {
+		let mut live = Live::avc3();
+		let mut audio = add_aac(&mut live);
+		live.catalog
+			.modify(None)
+			.unwrap()
+			.audio
+			.renditions
+			.get_mut(audio.name())
+			.unwrap()
+			.lang = lang.map(str::to_owned);
+		live.track.write(video_frame(0, true)).unwrap();
+		audio.write(raw_frame(0, b"aac", true)).unwrap();
+		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
+		let mkv = drain_now(&mut exporter).await.unwrap();
+
+		let stated: Vec<_> = track_entries(&mkv)
+			.into_iter()
+			.map(|fields| {
+				let language = fields.iter().find_map(|field| match field {
+					MatroskaSpec::Language(v) => Some(v.clone()),
+					_ => None,
+				});
+				let ietf = fields.iter().find_map(|field| match field {
+					MatroskaSpec::LanguageIETF(v) => Some(v.clone()),
+					_ => None,
+				});
+				(language.expect("a stated language"), ietf)
+			})
+			.collect();
+		let audio = (language.to_string(), ietf.map(str::to_owned));
+		assert_eq!(stated, [("und".to_string(), None), audio], "{lang:?}");
+
+		let catalog = reimport(&mkv);
+		let config = catalog.audio.renditions.values().next().unwrap();
+		assert_eq!(config.lang.as_deref(), restored, "{lang:?}");
+	}
+}
+
+/// A display aspect that differs from the coded picture's survives exactly, as a size in pixels no
+/// smaller than the picture.
+#[tokio::test(start_paused = true)]
+async fn display_aspect_round_trips() {
+	for (aspect, display) in [
+		(Some((16, 11)), Some((352, 242))),
+		(Some((16, 9)), Some((432, 243))),
+		(Some((1, 1)), Some((320, 320))),
+		// The coded 320x240 itself, in any terms, has square samples.
+		(Some((4, 3)), None),
+		(Some((640, 480)), None),
+		(None, None),
+	] {
+		let mut live = Live::avc3();
+		{
+			let mut catalog = live.catalog.modify(None).unwrap();
+			let config = catalog.video.renditions.values_mut().next().unwrap();
+			config.display_aspect_width = aspect.map(|(width, _)| width);
+			config.display_aspect_height = aspect.map(|(_, height)| height);
+		}
+		live.track.write(video_frame(0, true)).unwrap();
+		// An H.264 rendition publishes from its first keyframe, so the cluster has to close.
+		live.track.finish_in_place().unwrap();
+		live.catalog.finish().unwrap();
+		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await);
+		let mkv = drain_now(&mut exporter).await.unwrap();
+
+		let entries = track_entries(&mkv);
+		let video = entries[0]
+			.iter()
+			.find_map(|field| match field {
+				MatroskaSpec::Video(Master::Full(video)) => Some(video),
+				_ => None,
+			})
+			.expect("a Video element");
+		let width = video.iter().find_map(|field| match field {
+			MatroskaSpec::DisplayWidth(v) => Some(*v),
+			_ => None,
+		});
+		let height = video.iter().find_map(|field| match field {
+			MatroskaSpec::DisplayHeight(v) => Some(*v),
+			_ => None,
+		});
+		assert_eq!(width.zip(height), display, "{aspect:?}");
+
+		let catalog = reimport(&mkv);
+		let config = catalog.video.renditions.values().next().unwrap();
+		assert_eq!(
+			config.display_aspect_width.zip(config.display_aspect_height),
+			aspect.filter(|_| display.is_some()),
+			"{aspect:?}"
+		);
+	}
+}
+
+/// Every audio block is a seek point, whichever frames open a group, while only a video keyframe is.
+#[tokio::test(start_paused = true)]
+async fn every_audio_block_is_a_seek_point() {
+	for fragment in [None, Some(std::time::Duration::ZERO)] {
+		let mut live = Live::avc3();
+		let mut audio = add_aac(&mut live);
+		for i in 0..6 {
+			live.track.write(video_frame(i * 20_000, i == 0)).unwrap();
+			audio.write(raw_frame(i * 20_000, b"aac", i % 5 == 0)).unwrap();
+		}
+		live.track.finish_in_place().unwrap();
+		let _finished = audio.finish().unwrap();
+		live.catalog.finish().unwrap();
+		let mut exporter = crate::container::mkv::Export::new(live.source().await, live.catalog_stream().await)
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_fragment_duration(fragment);
+		let mkv = drain_now(&mut exporter).await.unwrap();
+
+		let (mut audio, mut video) = (Vec::new(), Vec::new());
+		for tag in WebmIterator::new(&mut Cursor::new(mkv), &[]) {
+			if let MatroskaSpec::SimpleBlock(data) = tag.unwrap() {
+				let block = SimpleBlock::try_from(&data).unwrap();
+				match block.raw_frame_data() {
+					b"aac" => audio.push(block.keyframe),
+					_ => video.push(block.keyframe),
+				}
+			}
+		}
+		assert_eq!(audio, [true; 6], "{fragment:?}");
+		assert_eq!(video, [true, false, false, false, false, false], "{fragment:?}");
+	}
 }

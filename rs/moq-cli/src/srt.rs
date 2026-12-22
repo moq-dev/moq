@@ -197,7 +197,9 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr, args: ImportA
 	let ImportTarget { origin, name, ingest } = target;
 	let program = args.program();
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
+	let mut server = Server::bind(addr, config(args.endpoint.latency.into()))
+		.await
+		.with_context(|| format!("failed to bind SRT listener at {addr}"))?;
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
@@ -245,7 +247,9 @@ pub async fn listen_export(
 	args: ExportArgs,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
+	let mut server = Server::bind(addr, config(args.endpoint.latency.into()))
+		.await
+		.with_context(|| format!("failed to bind SRT listener at {addr}"))?;
 	let (follow, stitch) = (args.follow.into(), args.stitch);
 	tracing::info!(%addr, %name, "SRT listening (export)");
 	notify_ready();

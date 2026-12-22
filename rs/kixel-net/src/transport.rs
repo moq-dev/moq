@@ -361,19 +361,20 @@ pub enum LimitsError {
 /// The transport probes once the peer has been unheard for its PING interval, the configured
 /// one if it is shorter than the idle timeout, else 3/10 of that timeout (QUIC and QMux up to an eighth
 /// early, so idle sessions don't probe in lockstep), and reports the peer
-/// [`Stale`](Self::Stale) once unheard for twice the interval. Any packet the peer sends counts as
-/// hearing it, so a busy session pays nothing. Only the idle timeout closes a quiet peer.
+/// [`Stale`](Self::Stale) once unheard for twice the interval. QUIC also asks for an ACK at least
+/// once per interval, however much it hears, and reports `Stale` after two intervals with sends
+/// unacknowledged, so a cut either way shows within three intervals. Only the idle timeout closes a
+/// quiet peer.
 ///
 /// Evidence about the whole session, never one track: a quiet track on a live session stays
 /// live.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Liveness {
-	/// The peer was heard within twice the probe interval.
+	/// Neither direction has timed out.
 	#[default]
 	Live,
-	/// Twice the probe interval passed without hearing from the peer; the session closes if its
-	/// idle timeout does too.
+	/// The peer went quiet or stopped acknowledging QUIC sends for twice the probe interval.
 	Stale,
 }
 

@@ -1823,6 +1823,51 @@ mod tests {
 		);
 	}
 
+	/// A recording states each track's language, both fragmented and finished, and imports back with
+	/// it, less the region an ISO 639-2 code cannot carry.
+	#[tokio::test(start_paused = true)]
+	async fn a_recording_keeps_its_languages() {
+		for (lang, written, restored) in [
+			(Some("en"), "eng", Some("en")),
+			(Some("es-419"), "spa", Some("es")),
+			(None, "und", None),
+		] {
+			let mut live = Live::avc3();
+			let mut audio = add_opus(&mut live, 312);
+			live.catalog
+				.modify(None)
+				.unwrap()
+				.audio
+				.renditions
+				.get_mut(audio.name())
+				.unwrap()
+				.lang = lang.map(str::to_owned);
+			live.track.write(video_frame(0, true)).unwrap();
+			audio.write(raw_frame(0, OPUS, true)).unwrap();
+			live.track.finish_in_place().unwrap();
+			let _finished = audio.finish().unwrap();
+
+			let mut export = export(&live).await;
+			let mut file = Vec::new();
+			record(&mut export, &mut file).await;
+			let fragmented = file.clone();
+			finish(export, &mut file);
+			for data in [&fragmented, &file] {
+				let moov = moov(atoms(data));
+				assert_eq!(trak(&moov, b"soun").mdia.mdhd.language, written, "{lang:?}");
+				assert_eq!(trak(&moov, b"vide").mdia.mdhd.language, "und");
+			}
+
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+			let mut import = super::Import::new(broadcast, catalog.reserve());
+			import.decode(&file).unwrap();
+			let snapshot = catalog.snapshot();
+			let config = snapshot.audio.renditions.values().next().unwrap();
+			assert_eq!(config.lang.as_deref(), restored, "{lang:?}");
+		}
+	}
+
 	/// A recording reads back through a [`Reader`](super::Reader) sample for sample, fragmented
 	/// while it grows and regular once finished, with the audio starting 100 ms after the video in
 	/// both.

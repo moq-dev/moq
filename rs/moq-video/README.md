@@ -115,7 +115,7 @@ choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation | NVENC (feature `nvidia`), VAAPI (feature `vaapi`), Vulkan Video (feature `vulkan-video`, external Vulkan images only) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | VAAPI (feature `vaapi`) | none |
 
@@ -176,9 +176,10 @@ Public entry points:
 
 The default features are `nvidia`, `v4l2`, `vaapi`, and `mediacodec`.
 Enable `vulkan-video` for Vulkan Video encoding of external images on Linux.
-`openh264` adds the software H.264 fallback, the
-only H.264 encoder on a GPU-less host, at the cost of compiling vendored C++;
-enable it wherever that fallback is expected. `nvidia` and `vaapi` are
+Every build falls back to the pure-Rust `kodecs-h264` for software H.264, which
+warns when it encodes slower than real time. `openh264` selects a faster
+software H.264 codec at the cost of compiling vendored C++; enable it wherever
+a GPU-less host is expected. `nvidia` and `vaapi` are
 Linux-only, `dlopen` their drivers at runtime, and need no build-time toolkit
 (`kodecs-vaapi` checks its libva bindings in). `v4l2` is Linux-only and needs
 no build-time toolkit, since `kodecs-v4l` checks its bindings in. `vpx` is opt-in because
@@ -243,7 +244,7 @@ Backends are tried hardware-first, like encode:
 
 | Codec | Software | macOS | Windows | Linux | Android |
 |---|---|---|---|---|---|
-| H.264 | OpenH264 (feature `openh264`) | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
+| H.264 | OpenH264 (feature `openh264`), kodecs-h264 | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
 | H.265 | none | VideoToolbox | Media Foundation (DXVA) | NVDEC (feature `nvidia`), VAAPI (feature `vaapi`) | MediaCodec (feature `mediacodec`, API 26+) |
 | AV1 | none | none | none | NVDEC (feature `nvidia`) | MediaCodec (feature `mediacodec`, when the device provides it) |
 | VP8, VP9 | libvpx (feature `vpx`) | none | none | none | none |
@@ -252,7 +253,7 @@ On macOS and iOS VideoToolbox decodes H.264 and H.265 on hardware, pulling the p
 sets (SPS/PPS, plus VPS for H.265) out of each keyframe to build the format
 description. On Windows the Microsoft decoder MFT runs synchronously with a
 Direct3D11 device bound to it, so the decode happens on the GPU through DXVA
-(NVDEC / Intel / AMD). H.264 falls back to openh264 (with the `openh264` feature) on a GPU-less host; H.265 has
+(NVDEC / Intel / AMD). H.264 falls back to software on a GPU-less host; H.265 has
 no software decoder, so it needs the GPU path (on Windows, an HEVC decoder MFT:
 the inbox HEVC Video Extensions or a vendor one). On Linux, NVDEC decodes H.264,
 H.265, and 8-bit 4:2:0 AV1 to CUDA NV12 frames. VA-API encodes AV1 but does not
@@ -291,8 +292,8 @@ playout clock or split latency into network and decode time.
 Common feature sets:
 
 ```bash
-cargo add moq-video                                      # native defaults, no software fallback or renderer
-cargo add moq-video --features openh264                  # add the OpenH264 software fallback
+cargo add moq-video                                      # native defaults, no OpenH264 or renderer
+cargo add moq-video --features openh264                  # add the faster OpenH264 software fallback
 cargo add moq-video --no-default-features --features openh264  # software H.264 only
 cargo add moq-video --no-default-features --features nvidia    # Linux NVIDIA only
 cargo add moq-video --features render                    # add the wgpu renderer

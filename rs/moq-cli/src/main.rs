@@ -79,6 +79,13 @@ impl Net {
 	) -> anyhow::Result<moq_tokio::Server> {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen = config;
+		let listen = &mut server.listen;
+		if listen.serves_quic() || (listen.tcp.bind.is_some() && listen.tcp.tls == Some(true)) {
+			server.tls =
+				Some(std::mem::take(&mut listen.tls).load().context(
+					"check --listen-tls-cert, --listen-tls-key, --listen-tls-generate and --listen-tls-root",
+				)?);
+		}
 		server.admission = admission;
 		server.quic = self.quic.clone();
 		Ok(server.init()?)
@@ -1897,6 +1904,7 @@ mod tests {
 			panic!("the occupied port must fail startup");
 		};
 		assert!(err.to_string().contains("failed to bind listeners"), "{err:#}");
+		assert!(format!("{err:#}").contains(&addr), "{err:#}");
 		assert!(tasks.is_empty(), "no dial starts before the listener is up");
 	}
 

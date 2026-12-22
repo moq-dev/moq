@@ -184,6 +184,10 @@ public enum Video {
         public func finish() async throws {
             try await ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. A call in
+        /// flight throws `Closed`, as later calls do; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// Read side of a video track decoded inside the bindings. Iterating yields
@@ -250,5 +254,9 @@ public enum Video {
 
         /// Mark the end of input, so `receive` returns every access unit the codec still holds, without closing the encoder.
         public func flush() async throws { try await ffi.flush() }
+
+        /// Release the codec, dropping any access unit not yet received. A call in flight finishes
+        /// first. Later calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 }
