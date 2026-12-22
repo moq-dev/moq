@@ -108,6 +108,7 @@ fn a_fixed_bug_stays_fixed() {
 		"answered_edge_given_up",
 		"backfill_verdicts_after_handover",
 		"copy_past_its_max_age",
+		"drop_behind_folded_gap",
 		"drop_past_publisher_max_age",
 		"fetch_under_pending_start",
 		"finished_feed_start",
