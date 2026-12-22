@@ -494,12 +494,18 @@ export type Frame = {
 /** A video rendition the catalog advertised: one rung of the ladder. */
 export type Rung = {
 	name: string;
-	/** Its advertised bitrate, bits per second. */
+	/** Its advertised bitrate, bits per second, or absent when the publisher declared none. */
 	bitrate?: number;
 	/** Its coded height in pixels. */
 	height?: number;
 	/** Its advertised frame rate, frames per second. */
 	framerate?: number;
+};
+
+/** What the harness's own publisher encoded, as `ladder.json` holds it. Bitrates are bits per second. */
+export type Encoded = {
+	audio: number;
+	video: { width: number; height: number; bitrate: number }[];
 };
 
 /** One shaped downlink rate, from `at` until the next, on the `viewer` clock. */

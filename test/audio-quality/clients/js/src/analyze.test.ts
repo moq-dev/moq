@@ -194,4 +194,44 @@ describe("analyze", () => {
 		expect(summary.metrics.video_late_total).toBe(5);
 		expect(summary.voids.map((v) => v.assertion)).toContain("video");
 	});
+
+	test("an A/V row voids without every bitrate, and takes the ones its catalog leaves out", () => {
+		const frames = [480, 240].flatMap((height, half) =>
+			Array.from({ length: 600 }, (_, i) => {
+				const at = 1000 + (half * 600 + i) * (1000 / 30);
+				return { at, timestamp: at - 200, height };
+			}),
+		);
+		const samples = clean().map((s, i) => (i === 159 ? { ...s, frames } : s));
+		const environment = {
+			transport: "webtransport",
+			video: [
+				{ name: "hi", height: 480, framerate: 30 },
+				{ name: "lo", height: 240, framerate: 30 },
+			],
+		};
+		const unrated = analyze(input(samples, { environment }));
+		expect(unrated.voids).toEqual([{ assertion: "ladder", detail: "no bitrate is known for hi, lo, audio" }]);
+		expect(unrated.metrics.video_switches_total).toBeNull();
+
+		const encoded = {
+			audio: 128_000,
+			video: [
+				{ width: 640, height: 480, bitrate: 1_200_000 },
+				{ width: 320, height: 240, bitrate: 200_000 },
+			],
+		};
+		// Only 1.3 Mbit/s is left as the picture steps down, which the top rung fits without its audio.
+		const schedule = [
+			{ at: 0, bps: 4_000_000 },
+			{ at: 20_000, bps: 1_300_000 },
+		];
+		const known = analyze(input(samples, { environment, encoded, schedule }));
+		expect(known.voids).toEqual([]);
+		expect(known.metrics.video_switches_total).toBe(1);
+		expect(known.metrics.video_downgrade_ms_max).toBeCloseTo(1000, 0);
+
+		const silent = analyze(input(samples, { environment: { transport: "webtransport" }, encoded }));
+		expect(silent.voids).toEqual([{ assertion: "ladder", detail: "the catalog advertised no video" }]);
+	});
 });

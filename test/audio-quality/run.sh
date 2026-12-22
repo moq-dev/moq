@@ -14,6 +14,8 @@ fi
 AQ_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WORKSPACE=$(cd "$AQ_DIR/../.." && pwd)
 CLIENT="$AQ_DIR/clients/js"
+# The rates and sizes the A/V rows encode, which their analysis grades against.
+LADDER="$AQ_DIR/ladder.json"
 
 # shellcheck source-path=SCRIPTDIR source=../lib/harness.sh
 source "$AQ_DIR/../lib/harness.sh"
@@ -336,7 +338,7 @@ fi
 
 tools=(bun)
 [[ $LISTEN -eq 0 ]] || tools+=(nix)
-[[ ${#ROWS[@]} -eq 0 ]] || tools+=(cargo ffmpeg)
+[[ ${#ROWS[@]} -eq 0 ]] || tools+=(cargo ffmpeg jq)
 [[ $NATIVE -eq 0 ]] || tools+=(python3 pulseaudio)
 for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null 2>&1 || {
@@ -427,25 +429,30 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
 
     # The media QA pattern, as the native media QA publisher sends it (test/interop's
     # `run_native_media`): a frame counter over a sweeping bar, and a tone stepping through its table,
-    # both off ffmpeg's timestamps. The picture goes out as three constant-rate rungs, so each rung's
-    # advertised bitrate is what it costs on the wire, and the player has a ladder to adapt along.
+    # both off ffmpeg's timestamps. The picture goes out as ladder.json's constant-rate rungs, so each
+    # rung's bitrate there is what it costs on the wire, and the player has a ladder to adapt along.
+    # The analysis reads the same file, since the catalog need not declare a bitrate.
     # shellcheck disable=SC2329  # invoked indirectly via 'harness_spawn'
     publish_av() {
-        local codec="$1" picture tone encoder
+        local codec="$1" picture tone encoder audio graph rungs
         picture=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts video)
         tone=$(cd "$WORKSPACE/test/interop/clients/js" && bun src/native.ts audio "$(rate_of "$codec")")
         case "$codec" in
-            opus) encoder=(-c:a libopus -b:a 128k) ;;
-            aac) encoder=(-c:a aac -b:a 128k) ;;
+            opus) encoder=(-c:a libopus) ;;
+            aac) encoder=(-c:a aac) ;;
         esac
-        rung() { echo "-c:v:$1 libx264 -b:v:$1 $2 -minrate:v:$1 $2 -maxrate:v:$1 $2 -bufsize:v:$1 $3"; }
-        # shellcheck disable=SC2046  # each rung's flags are meant to split
+        audio=$(jq -er .audio "$LADDER")
+        graph=$(jq -er '.video | "[0:v]split=\(length)\([keys[] | "[s\(.)]"] | add);" +
+            (to_entries | map("[s\(.key)]scale=\(.value.width):\(.value.height)[v\(.key)]") | join(";"))' "$LADDER")
+        # Half a second of VBV buffer holds each rung to its rate.
+        rungs=$(jq -er '.video | to_entries | map(.key as $i | .value.bitrate as $b |
+            "-map [v\($i)] -c:v:\($i) libx264 -b:v:\($i) \($b) -minrate:v:\($i) \($b) -maxrate:v:\($i) \($b) -bufsize:v:\($i) \($b / 2)") |
+            join(" ")' "$LADDER")
+        read -ra rungs <<<"$rungs"
         ffmpeg -hide_banner -v error -re -f lavfi -i "$picture" -re -f lavfi -i "$tone" \
-            -filter_complex "[0:v]split=3[a][b][c];[a]scale=640:480[hi];[b]scale=480:360[mid];[c]null[lo]" \
-            -map '[hi]' -map '[mid]' -map '[lo]' -map 1:a \
-            $(rung 0 1200k 600k) $(rung 1 500k 250k) $(rung 2 200k 100k) \
+            -filter_complex "$graph" "${rungs[@]}" -map 1:a \
             -profile:v baseline -preset ultrafast -pix_fmt yuv420p \
-            -x264-params "keyint=30:min-keyint=30:scenecut=0:nal-hrd=cbr" "${encoder[@]}" \
+            -x264-params "keyint=30:min-keyint=30:scenecut=0:nal-hrd=cbr" "${encoder[@]}" -b:a "$audio" \
             -f mp4 -movflags cmaf+separate_moof+delay_moov+skip_trailer -frag_duration 1000 - |
             "$MOQ" --connect "$RELAY_URL" --broadcast "av-$codec.hang" import fmp4
     }
@@ -586,7 +593,7 @@ if [[ ${#ROWS[@]} -gt 0 ]]; then
             continue
         fi
         analyze=(bun "$CLIENT/analyze.ts" --run "$HARNESS_RUN" --row "$tag")
-        ! is_av "$profile" || analyze+=(--shaper-profile "$AQ_DIR/profiles/$profile.toml")
+        ! is_av "$profile" || analyze+=(--shaper-profile "$AQ_DIR/profiles/$profile.toml" --ladder "$LADDER")
         "${analyze[@]}" >"$HARNESS_RUN/$tag.summary.md" || {
             echo "analyze failed for $tag" >&2
             failed=1

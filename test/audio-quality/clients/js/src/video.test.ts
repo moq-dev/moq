@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import harness from "../../../ladder.json";
 import type { Frame, RateStep, Rung } from "./schema.ts";
-import { cadence, freezes, recovered, rungOf, video } from "./video.ts";
+import { cadence, freezes, rated, recovered, rungOf, video } from "./video.ts";
 
 const ladder: Rung[] = [
 	{ name: "hi", bitrate: 1_200_000, height: 480, framerate: 30 },
@@ -198,4 +199,39 @@ test("a ladder naming no frame rate falls back to the default interval", () => {
 		to: 1000,
 	});
 	expect(metrics.video_freezes_total).toBe(0);
+});
+
+test("a ladder without declared bitrates is rated by what the harness encoded, and grades its switches", () => {
+	// As the catalog advertises it: heights, one padded to whole macroblocks, and no bitrate.
+	const advertised: Rung[] = [
+		{ name: "hi", height: 480, framerate: 30 },
+		{ name: "mid", height: 368, framerate: 30 },
+		{ name: "lo", height: 240, framerate: 30 },
+	];
+	const known = rated(advertised, harness);
+	expect(known.map((r) => r.bitrate)).toEqual([1_200_000, 500_000, 200_000]);
+
+	const frames = [...run(0, 10_500, 480), ...run(10_500, 21_500, 360), ...run(21_500, 32_000, 240)];
+	const row = { frames: [...frames, ...run(32_000, 40_000, 480)], schedule, from: 0, to: 40_000 };
+	expect(video({ ...row, ladder: known, audioBitrate: harness.audio })).toMatchObject({
+		video_switches_total: 3,
+		video_downgrade_ms_max: expect.closeTo(1500, 0),
+		video_upgrade_ms_max: expect.closeTo(2000, 0),
+	});
+	// Unrated, none of them is measured, rather than a zero nobody counted.
+	expect(video({ ...row, ladder: advertised, audioBitrate: harness.audio })).toMatchObject({
+		video_switches_total: null,
+		video_reversals_max: null,
+		video_downgrade_ms_max: null,
+		video_upgrade_ms_max: null,
+	});
+});
+
+test("a declared bitrate wins, and a rung the harness never encoded stays unrated", () => {
+	const known = rated(
+		[{ name: "declared", bitrate: 900_000, height: 480 }, { name: "foreign", height: 720 }, { name: "sizeless" }],
+		harness,
+	);
+	expect(known.map((r) => r.bitrate)).toEqual([900_000, undefined, undefined]);
+	expect(rated([{ name: "hi", height: 480 }], undefined)[0]?.bitrate).toBeUndefined();
 });

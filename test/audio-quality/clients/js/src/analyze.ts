@@ -13,6 +13,7 @@
 import {
 	BUCKET_MS,
 	type Drift,
+	type Encoded,
 	type Environment,
 	type Gap,
 	MAX_RENDER_DRIFT,
@@ -28,7 +29,7 @@ import {
 	type Summary,
 	type Void,
 } from "./schema.ts";
-import { video } from "./video.ts";
+import { rated, video } from "./video.ts";
 
 /** Everything a row left behind. */
 export type Input = {
@@ -40,6 +41,8 @@ export type Input = {
 	shaper: Shaper | null;
 	/** The shaped downlink rate over the run, on the `viewer` clock, or empty when no rate was shaped. */
 	schedule: RateStep[];
+	/** What an A/V row's publisher encoded, for the bitrates its catalog leaves out. */
+	encoded?: Encoded;
 	/** Discarded after first audio: every profile spends its first seconds converging on purpose. */
 	warmupMs: Ms;
 };
@@ -289,21 +292,30 @@ export function analyze(input: Input): Summary {
 			detail: `the rate changed ${round(t0 - early.at)} ms before the graded window began`,
 		});
 	}
+	const ladder = rated(environment?.video ?? [], input.encoded);
+	const audioBitrate = environment?.bitrate ?? input.encoded?.audio;
 	const pictures = video({
 		frames: samples.flatMap((s) => s.frames ?? []),
-		ladder: environment?.video ?? [],
+		ladder,
 		schedule: input.schedule,
-		audioBitrate: environment?.bitrate ?? 0,
+		audioBitrate,
 		from: t0,
 		to: t1,
 	});
 	// An A/V row graded on audio alone would pass as a baseline for video it never showed.
-	if (
-		(input.schedule.length > 0 || (environment?.video?.length ?? 0) > 0) &&
-		first &&
-		pictures.video_freezes_total === null
-	) {
+	const av = input.encoded !== undefined || input.schedule.length > 0 || ladder.length > 0;
+	if (av && first && pictures.video_freezes_total === null) {
 		voids.push({ assertion: "video", detail: "the player put up no picture in the graded window" });
+	}
+	// Without every rate, no switch can be told from another, nor what fits the link.
+	if (av && environment) {
+		const unrated = ladder.filter((r) => r.bitrate === undefined).map((r) => r.name);
+		if (audioBitrate === undefined) unrated.push("audio");
+		if (ladder.length === 0) {
+			voids.push({ assertion: "ladder", detail: "the catalog advertised no video" });
+		} else if (unrated.length > 0) {
+			voids.push({ assertion: "ladder", detail: `no bitrate is known for ${unrated.join(", ")}` });
+		}
 	}
 	const videoLate = rise((s) => s.videoLate);
 

@@ -144,7 +144,9 @@ The publisher sends media QA's pattern, as its native publisher does (`run_nativ
 [`../interop/interop.sh`](../interop/interop.sh)): ffmpeg's frame counter and sweeping bar as three
 constant-rate H.264 rungs (640x480 at 1.2 Mbit/s, 480x360 at 500 kbit/s, 320x240 at 200 kbit/s, one
 keyframe a second), beside its stepped tone at 128 kbit/s, in one fMP4 into `moq import`. Constant
-rate is what makes each rung's advertised bitrate what it costs on the wire. The page shows the
+rate is what makes each rung's bitrate what it costs on the wire. [`ladder.json`](ladder.json) holds
+the sizes and rates for both the encoder and the analysis, which fills in any bitrate the catalog
+does not declare. The page shows the
 player at the top rung's size, since the player never picks a rendition larger than it is shown.
 
 The audio metrics are the tone rows'. The probe also records every picture the canvas paints, with
@@ -558,6 +560,7 @@ replay row crosses no shaper, so the `shaper` void does not apply to it.
 | `clock` | The render clock (the AudioContext's, or the native device's) was unreadable or ran more than 1% off the viewer's from first audio on. |
 | `window` | No audio after the warmup, or an A/V row's rate changed before the graded window began. |
 | `video` | An A/V row put up no picture in its graded window. |
+| `ladder` | An A/V row's catalog advertised no video, or a rung or the audio has no bitrate from the catalog or `ladder.json`. |
 | `driver` | The player never reached a session and first audio within 20 s, failed mid-row, did not exit cleanly on Ctrl-C (which includes `--metrics` falling behind its device), or the driver threw. |
 
 ## Budgets
@@ -596,6 +599,7 @@ record.sh              records traces/, by hand
 clips/                 the listening lane's speech and music, with their licenses
 relay.toml             anonymous relay, self-signed cert
 profiles/              the A/V rows' shaper profiles
+ladder.json            the sizes and rates the A/V rows encode
 budgets.json           a ceiling per metric per row
 traces/                recorded arrivals, one replay profile each
 clients/js/
