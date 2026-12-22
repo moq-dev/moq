@@ -1259,6 +1259,74 @@ fn unchanged_routes_keep_groups_owed() {
 	});
 }
 
+/// A route dies with groups cut partway that an ordered reader had yet to read, and the route
+/// replacing it delivers them while it still owes an answer about the empty keys between: each
+/// one is handed out or reported as a gap before the reader passes it.
+#[test]
+fn a_lost_session_accounts_for_every_group_an_ordered_reader_was_owed() {
+	const DYING: usize = 2;
+	const STANDBY: usize = 0;
+	kio::clock::sim::run(async {
+		// The front switches routes while the reader is busy elsewhere, so nothing is read.
+		async fn unread() {
+			for _ in 0..64 {
+				kio::clock::sim::yield_now().await;
+			}
+		}
+		let mut model = Model::new(false);
+		model.up(0, DYING);
+		unread().await;
+		let spec = Spec {
+			ordered: true,
+			budget: Budget::Hour,
+			range: None,
+			drops: false,
+		};
+		model.join(0, spec).await.unwrap();
+		model.write(0, DYING, 0, usize::MAX);
+		model.settle().await.unwrap();
+		let handed = |model: &Model| model.readers[0].as_ref().unwrap().handed.clone();
+		assert_eq!(handed(&model), [0]);
+
+		model.up(0, STANDBY);
+		model.settle().await.unwrap();
+		let dying = model.identities[0].routes[DYING].as_ref().unwrap();
+		dying.track.skip_groups(1..2);
+		dying.track.skip_groups(3..4);
+		for group in [2, 4, 5] {
+			model.write(0, DYING, group, 1);
+		}
+		unread().await;
+		model.down(0, DYING);
+		unread().await;
+
+		// Its feed starts at the group the reader resumes from, so the ones below are asked of it
+		// as fills, which it answers only at the end.
+		let standby = model.identities[0].routes[STANDBY].as_mut().unwrap();
+		standby.track.start_resolved(5).unwrap();
+		let fills = standby.fills.take();
+		model.write(0, STANDBY, 5, usize::MAX);
+		model.poll(0).unwrap();
+		unread().await;
+		for group in [2, 4] {
+			model.write(0, STANDBY, group, usize::MAX);
+			unread().await;
+			model.poll(0).unwrap();
+			let reader = model.readers[0].as_ref().unwrap();
+			let lost: Vec<u64> = [2, 4]
+				.into_iter()
+				.filter(|key| reader.handed.last().is_some_and(|last| last > key))
+				.filter(|key| !reader.handed.contains(key) && !reader.dropped.contains(key))
+				.collect();
+			assert!(lost.is_empty(), "passed {lost:?} silently: {:?}", reader.handed);
+		}
+
+		model.identities[0].routes[STANDBY].as_mut().unwrap().fills = fills;
+		model.settle().await.unwrap();
+		assert_eq!(handed(&model), [0, 2, 4, 5]);
+	});
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Target {
