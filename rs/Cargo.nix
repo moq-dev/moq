@@ -15766,9 +15766,9 @@ rec {
       };
       "kodecs-srt" = rec {
         crateName = "kodecs-srt";
-        version = "0.5.0";
+        version = "0.5.2";
         edition = "2024";
-        sha256 = "023986cpansik4drwg3ss1yx9v2g90nrrxqhd8b6d9xdq2brbg3h";
+        sha256 = "1mcld2kpa90n35lrvf105wjyz7crj23zb7lv2vs8a0hn5j4qbn52";
         libName = "kodecs_srt";
         authors = [
           "Luke Curley <kixelated@gmail.com>"

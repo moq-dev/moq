@@ -127,7 +127,7 @@ kodecs-opus = "0.2.0"
 # RTMP chunk, message, and session protocol (fork of rml_rtmp), published from moq-dev/kodecs.
 kodecs-rtmp = "0.4.0"
 # Sans-io live-mode SRT (fork of srt-protocol), published from moq-dev/kodecs.
-kodecs-srt = "0.5.0"
+kodecs-srt = "0.5.2"
 # Fork of `v4l` (moq-dev/kodecs) with the videodev2.h bindings checked in, so
 # moq-video's `capture` and `v4l2` need no libclang or kernel headers. Linux
 # only; an empty stub elsewhere.
