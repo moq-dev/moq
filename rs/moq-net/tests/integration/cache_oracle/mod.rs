@@ -119,6 +119,7 @@ fn a_fixed_bug_stays_fixed() {
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
 		"supersession_across_refetch",
+		"time_answered_by_nothing",
 		"told_drop_widened",
 	];
 	for (name, case) in cases {
