@@ -38,7 +38,6 @@ pub struct Args {
 
 	/// Audio target as comma-separated `key=value` pairs, repeatable. For example,
 	/// `--audio-rung codec=opus,bitrate=96000,layout=stereo` or `--audio-rung codec=aac`.
-	/// AAC requires a platform encoder. Linux supports Opus and uncompressed PCM.
 	/// Each language and label keeps its originals and gets missing targets on demand.
 	#[usage(long = "audio-rung")]
 	audio: Vec<AudioArg>,

@@ -1290,8 +1290,7 @@ async fn raw_audio_frame_durations() {
 	broadcast.close().unwrap();
 }
 
-/// An absent frame duration takes the codec's own frame, and AAC, which encodes only
-/// through a platform encoder, opens where there is one and is refused elsewhere.
+/// An absent frame duration takes the codec's own frame, 1024 samples for AAC.
 #[tokio::test]
 async fn raw_audio_codec_default_frame() {
 	use crate::audio::*;
@@ -1333,7 +1332,7 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	aac_opens_where_encoded(aac);
+	aac.unwrap().finish().unwrap();
 
 	// 0 still means 1024 samples after an output-rate override, not the input rate.
 	let mut resampled = output(MoqAudioCodec::aac());
@@ -1351,23 +1350,9 @@ async fn raw_audio_codec_default_frame() {
 			bandwidth: None,
 		},
 	);
-	aac_opens_where_encoded(aac);
+	aac.unwrap().finish().unwrap();
 
 	broadcast.close().unwrap();
-}
-
-/// AAC opens through a platform encoder (AudioToolbox on macOS and iOS, Media
-/// Foundation on Windows), whose frames are 1024 samples, and is refused on hosts
-/// with no platform encoder.
-fn aac_opens_where_encoded(aac: Result<std::sync::Arc<crate::audio::MoqAudioProducer>, MoqError>) {
-	if cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows")) {
-		aac.expect("the platform encodes AAC").finish().unwrap();
-		return;
-	}
-	let Err(MoqError::Audio { reason: message }) = aac else {
-		panic!("no platform AAC encoder on this host");
-	};
-	assert!(message.contains("no aac audio encoder"), "{message}");
 }
 
 #[tokio::test]
@@ -11750,9 +11735,7 @@ async fn audio_subscribe_configuration_boundary() {
 	let consumer = broadcast.consume().unwrap();
 	// The names alone cannot decide: an mp4a.40.2 description may declare another
 	// profile, and a present, malformed OpusHead must never be replaced by catalog
-	// fields. AudioToolbox decodes HE-AAC without a description on Apple platforms;
-	// every other refusal is one no backend opens on any platform.
-	let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+	// fields. Every refusal is one no backend opens on any platform.
 	for (codec, description, channels, supported) in [
 		("opus", None, 2, true),
 		("opus", Some(opus_head()), 2, true),
@@ -11773,7 +11756,7 @@ async fn audio_subscribe_configuration_boundary() {
 		("mp4a.40.2", Some(vec![0x17, 0x90]), 2, false),
 		// Seven channels have no channelConfiguration to synthesize.
 		("mp4a.40.2", None, 7, false),
-		("mp4a.40.5", None, 2, apple),
+		("mp4a.40.5", None, 2, true),
 	] {
 		let mut config = sibling_audio("");
 		config.codec = codec.into();

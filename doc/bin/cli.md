@@ -113,7 +113,7 @@ Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM o
 
 ## Transcode
 
-Requires the `transcode` Cargo feature. Publishes `<broadcast>/transcode.hang` referencing the source rendition and encoding additional rungs on demand only while someone subscribes. AAC output needs macOS or Windows; Linux encodes Opus and PCM:
+Requires the `transcode` Cargo feature. Publishes `<broadcast>/transcode.hang` referencing the source rendition and encoding additional rungs on demand only while someone subscribes. Add `--audio-rung codec=aac` for HLS on Safari and for RTMP, which need AAC-LC:
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast cam.hang transcode

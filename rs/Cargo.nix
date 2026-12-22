@@ -18011,6 +18011,10 @@ rec {
             ];
           }
           {
+            name = "oxideav-aac";
+            packageId = "oxideav-aac";
+          }
+          {
             name = "oxideav-ac3";
             packageId = "oxideav-ac3";
           }
@@ -40288,6 +40292,23 @@ rec {
           "std"
           "variable-fonts"
         ];
+      };
+      "oxideav-aac" = rec {
+        crateName = "oxideav-aac";
+        version = "0.2.0";
+        edition = "2024";
+        sha256 = "0p8pq0bd2s3ksi3365p7h7v9i9mabwph6nnza34d5wrq602xmapi";
+        libName = "oxideav_aac";
+        authors = [
+          "Mark Karpeles"
+        ];
+        dependencies = [
+          {
+            name = "oxideav-core";
+            packageId = "oxideav-core";
+          }
+        ];
+
       };
       "oxideav-ac3" = rec {
         crateName = "oxideav-ac3";

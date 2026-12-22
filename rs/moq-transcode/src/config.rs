@@ -10,12 +10,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::Ladder;
 
 /// An audio target offered for each language and label in the source catalog.
-/// AAC requires a platform encoder on macOS or Windows. Linux supports Opus and uncompressed
-/// PCM. Linux AAC support awaits the clean-room `kodecs-aac` encoder.
+/// AAC uses the platform encoder on macOS and Windows, and a pure-Rust one elsewhere.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AudioRung {
-	/// Output codec. AAC requires a platform encoder.
+	/// Output codec.
 	pub codec: moq_audio::encode::Codec,
 	/// Target bits per second, or the encoder's default.
 	pub bitrate: Option<moq_net::bandwidth::Rate>,
