@@ -113,6 +113,7 @@ fn a_fixed_bug_stays_fixed() {
 		"drop_behind_folded_gap",
 		"drop_past_publisher_max_age",
 		"edge_below_gap",
+		"ended_copy_edge",
 		"fetch_under_pending_start",
 		"finished_feed_start",
 		"folded_drop_untold",
