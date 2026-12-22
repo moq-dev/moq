@@ -62,6 +62,7 @@ To publish or subscribe over the network, attach a session to the origin as in t
 - **Bounding publishers**: `session::Limits::live_edges` (256 MiB by default) caps the bytes held by the newest groups of a peer's tracks; `origin::Producer::with_live_edges` sets the same bound on an in-process publisher, as the gateways do for each one they ingest.
 - **Group errors are gaps**: an error from reading a group belongs to that group alone; keep reading the next group. An error from the track reader ends the track, except a refused time-start lookup, which changing the subscription's ranges asks again. Never match on error variants.
 - **In-band auth (`moq-lite-07`)**: use `session.auth()` to inspect granted [prefixes](/concept/moq-lite#grants-and-listings) and present/renew tokens without reconnecting.
+- **Publish grants**: an uncovered local broadcast is withheld and logged until a grant covers it. The connection stays up, and requests for that broadcast are refused. Pending token answers settle before the check.
 - **Runtime-agnostic**: default features provide `poll_*` APIs and `transport::memory::pair` for in-process testing; enable `async` for `.await` helpers and `Reconnect`.
 
 See the [Rust quick start](/lib/rs/#quick-start), [docs.rs/moq-net](https://docs.rs/moq-net), and the TypeScript twin [`@moq/net`](/lib/js/net).

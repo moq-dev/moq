@@ -234,16 +234,15 @@ WebTransport alone and offer it there. The rest keep
 their defaults, so the matrix also crosses versions through the relay, which
 accepts both.
 
-After the matrix, each publisher whose refusal the harness can read (Rust,
+After the matrix, each publisher whose withholding the harness can read (Rust,
 Python, Go, Kotlin, Swift, and C++, which log moq-net's error) runs once more with a token that
-excludes its broadcast. It must fail loud, logging
-Unauthorized and naming the path, and every subscriber must time out. The
-browser publisher enforces its grant too, but its driver reports no session
-error to read.
+excludes its broadcast. It must log an error naming the path without losing its session, and
+every subscriber must time out. The Rust CLI must then exit non-zero naming the path too. The
+browser publisher withholds as well, but its driver reports no error to read.
 
 Every cell checks that AUTH\_OK delivers its token's grant as minted: a
 publisher and its subscribers are granted their broadcast's prefix, and the
-refused publisher `interop-allowed`, a prefix that does not cover its
+withheld publisher `interop-allowed`, a prefix that does not cover its
 broadcast.
 
 ## moq-transport

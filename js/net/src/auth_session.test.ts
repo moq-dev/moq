@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { type Getter, Signal } from "@moq/signals";
 import { type Grant, Handle } from "./auth.ts";
@@ -47,8 +47,8 @@ test.each([2, 64])("churn over %i live broadcasts leaves no reaction behind per 
 
 test("a session that closes during an authorization wait ends enforcement without closing it again", async () => {
 	const { promise: closed, resolve: close } = Promise.withResolvers<WebTransportCloseInfo>();
-	let closes = 0;
-	const quic = fakeTransport({ closed, close: () => closes++ });
+	const quic = fakeTransport({ closed });
+	using reported = spyOn(console, "error").mockImplementation(() => {});
 	// Nothing granted yet, and an authorization that is never answered.
 	const grant = new Signal<Grant | undefined>({ publish: new Path.Prefixes(), subscribe: new Path.Prefixes() });
 	const table = new Signal<ReadonlyMap<Path.Valid, unknown> | undefined>(new Map([[Path.from("live"), 0]]));
@@ -84,15 +84,15 @@ test("a session that closes during an authorization wait ends enforcement withou
 	close({});
 	for (let i = 0; i < 10 && !done; i++) await yieldNow();
 	expect(done).toBe(true);
-	expect(closes).toBe(0);
+	expect(reported).not.toHaveBeenCalled();
 	await enforcing;
 	expect(registered).toBe(0);
 });
 
 test("a session close that releases an authorization wait judges nothing", async () => {
 	const { promise: closed, resolve: close } = Promise.withResolvers<WebTransportCloseInfo>();
-	let closes = 0;
-	const quic = fakeTransport({ closed, close: () => closes++ });
+	const quic = fakeTransport({ closed });
+	using reported = spyOn(console, "error").mockImplementation(() => {});
 	const grant = new Signal<Grant | undefined>({
 		publish: new Path.Prefixes([Path.Prefix.parse("baz")]),
 		subscribe: new Path.Prefixes(),
@@ -120,7 +120,7 @@ test("a session close that releases an authorization wait judges nothing", async
 	isClosed = true;
 	release(true);
 	await enforcing;
-	expect(closes).toBe(0);
+	expect(reported).not.toHaveBeenCalled();
 	close({});
 });
 
@@ -183,8 +183,8 @@ test("an unanswered session leaves an absent handle grant quiet", async () => {
 
 test("a grant shrinking during authorization does not invalidate a sibling admitted in the same table", async () => {
 	const { promise: closed, resolve: close } = Promise.withResolvers<WebTransportCloseInfo>();
-	let closes = 0;
-	const quic = fakeTransport({ closed, close: () => closes++ });
+	const quic = fakeTransport({ closed });
+	using reported = spyOn(console, "error").mockImplementation(() => {});
 	const advertised = new Signal(
 		new Map([
 			[Path.from("pending"), 0],
@@ -208,5 +208,5 @@ test("a grant shrinking during authorization does not invalidate a sibling admit
 	await yieldNow();
 	close({});
 	await enforcing;
-	expect(closes).toBe(0);
+	expect(reported).not.toHaveBeenCalled();
 });

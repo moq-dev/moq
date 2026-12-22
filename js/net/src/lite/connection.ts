@@ -84,7 +84,7 @@ export interface ConnectionProps {
 	/** The auth handle to build the session on, or undefined for one of its own. */
 	handle?: Auth.Handle;
 	/**
-	 * Whether this side dialed. Only the dialing side aborts on a publication its grant does
+	 * Whether this side dialed. Only the dialing side reports a publication its grant does
 	 * not cover: a server publishes whatever the peer may read, not what it intends to push.
 	 * Defaults to true.
 	 */
@@ -451,7 +451,7 @@ export class Connection implements Session {
 			effect.spawn(() => this.#subscriber.runProbe(effect.abort, this.#probeTarget));
 		});
 
-		// Fail loud on a publication our grant never covers, once the peer has answered the
+		// Report a publication our grant never covers, once the peer has answered the
 		// credential we presented at setup.
 		if (this.#client && hasAuth(this.#version)) {
 			tasks.push(this.#publisher.runEnforce(this.#auth.setupAnswered(), this.#auth));

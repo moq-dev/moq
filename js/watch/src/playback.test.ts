@@ -1,9 +1,9 @@
 import { expect, mock, onTestFinished, spyOn, test } from "bun:test";
-import { Duration, now, sleepUntil } from "@moq/clock";
+import { Duration, now, sleepUntil, yieldNow } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { JOIN, Legacy, MAX_AGE } from "@moq/hang/container";
 import { Snapshot } from "@moq/json";
-import { Connection, Identity, Origin, Path, Time } from "@moq/net";
+import { Auth, Connection, Identity, Origin, Path, Time } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import type { Frame, RateStep } from "../../../test/audio-quality/clients/js/src/schema.ts";
 import { video } from "../../../test/audio-quality/clients/js/src/video.ts";
@@ -14,10 +14,12 @@ import { createMockTransportPair, type MockTransport, manual } from "../../net/s
 import { wireOf } from "../../net/src/wire.ts";
 import { QUANTUM } from "./audio/replay.test-util.ts";
 import { defined } from "./defined.test-util.ts";
+import { Echo } from "./echo.ts";
 import { browser, DECODE, mediaOf, type Output, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
 import { type Delay, STRETCH } from "./sync.ts";
 import { type Indicators, observeIndicators } from "./ui/indicators.ts";
 import * as playhead from "./video/playhead.ts";
+import { waitFor } from "./wait-for.test-util.ts";
 
 // Skip only the Vite URL loader. The node runs the actual processor.
 mock.module("./audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:render" }));
@@ -40,7 +42,7 @@ const NAME = Path.from("live.hang");
 function publish(
 	server: Origin.Producer,
 	publisher: number,
-	{ timed = true, warmup, join }: { timed?: boolean; warmup?: number; join?: Duration } = {},
+	{ timed = true, warmup, join, echo }: { timed?: boolean; warmup?: number; join?: Duration; echo?: string } = {},
 ) {
 	const route = server.route(NAME, { identity: { id: Identity.parse(`feed-${publisher}`), epoch: 0n } });
 	const { broadcast } = route;
@@ -58,6 +60,7 @@ function publish(
 	});
 	catalog.update(
 		{
+			...(echo ? { echo: { path: Path.normalizeRelative(echo) } } : {}),
 			video: {
 				renditions: Object.fromEntries(
 					LADDER.map(({ name, height, bitrate, framerate }) => [
@@ -143,6 +146,72 @@ function fixture() {
 	}
 	return { scope, clock, during, advance: (duration: Duration) => during(clock.advance(duration)) };
 }
+
+test("a view-only token withholds Echo without redialing or dropping video", async () => {
+	using clock = manual();
+	clock.jump(Duration.secs(1));
+	const url = new URL("https://relay.example/");
+	const relay = new Origin.Producer();
+	const viewer = new Origin.Producer();
+	const publication = publish(relay, 0, { echo: "viewers" });
+	const auth = new Auth.Handle();
+	const credential = auth.add("view-only");
+	const link = createMockTransportPair(ALPN_07);
+	const [server, client] = await Promise.all([
+		Connection.accept({ transport: link.server, url, publish: relay.consume(), consume: relay }),
+		Connection.connect({ transport: link.client, url, consume: viewer, publish: viewer.consume(), auth }),
+	]);
+	const requests = server.auth.requests();
+	const grant = { publish: new Path.Prefixes(), subscribe: new Path.Prefixes([Path.Prefix.parse("")]) };
+	void (async () => {
+		for (;;) {
+			const request = await requests.next();
+			if (!request) return;
+			request.accept(grant);
+		}
+	})();
+	await credential.answered;
+	using device = browser(undefined);
+	const player = new Player({
+		origin: viewer,
+		name: NAME,
+		catalogFormat: "hang",
+		delay: Duration.millis(FRAME),
+		video: { canvas: device.canvas, visible: "always", backend: "2d" },
+	});
+	const echo = new Echo({ broadcast: player.broadcast, origin: viewer, name: "alice", sources: [] });
+	const echoes = new Set<string>();
+	const listing = relay.announced();
+	const watch = (async () => {
+		for (;;) {
+			const event = await listing.next();
+			if (!event) return;
+			if (event.kind === "absent") echoes.delete(event.prefix);
+			else echoes.add(event.prefix);
+		}
+	})();
+	try {
+		await waitFor(player.broadcast.out.catalog, (catalog) => catalog !== undefined);
+		for (let timestamp = 1000; timestamp < 1200; timestamp += FRAME) {
+			publication.write(timestamp, true, true);
+		}
+		for (let i = 0; i < 20 && (player.video.out.stats.peek()?.frames ?? 0) < 5; i++)
+			await clock.advance(Duration.millis(FRAME));
+		expect(player.video.out.stats.peek()?.frames).toBe(5);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		expect([...echoes].filter((path) => path.endsWith("/alice.echo"))).toEqual([]);
+		expect(client.closed.peek()).toBeUndefined();
+	} finally {
+		echo.close();
+		player.close();
+		publication.close();
+		client.abort();
+		server.abort();
+		viewer.close();
+		relay.close();
+		await watch;
+	}
+});
 
 for (const kind of ["sealed", "growing", "local"]) {
 	const sealed = kind !== "growing";

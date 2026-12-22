@@ -189,7 +189,7 @@ pub struct Config {
 	pub stats: crate::stats::Session,
 
 	/// Whether we dialed the session. Only the dialing side, publishing from a
-	/// `Link::Local` handle, aborts on a publication its grant does not cover: a
+	/// `Link::Local` handle, reports a publication its grant does not cover: a
 	/// server's publish origin is everything the peer may read, not what it intends
 	/// to push.
 	pub client: bool,

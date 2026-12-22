@@ -3,9 +3,11 @@ use crate::path::Rejoin as _;
 use crate::transport::open::{Admit, Cursor};
 use crate::transport::poll::Session as _;
 
+#[cfg(test)]
+use crate::SessionError;
 use crate::model::record::Report;
 use crate::model::track::{Hole, SourceStart};
-use crate::{SessionError, datagram, frame, group, origin, track};
+use crate::{datagram, frame, group, origin, track};
 use rangemap::RangeMap;
 use std::{
 	borrow::Cow,
@@ -63,8 +65,8 @@ pub(super) struct PublisherConfig {
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
 	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
-	/// Whether we dialed: only then, from a `Link::Local` handle, does a publication
-	/// outside our grant abort.
+	/// Whether we dialed: only then, from a `Link::Local` handle, do we report a
+	/// publication outside our grant.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
 	pub subscriptions: crate::session::Slots,
@@ -276,8 +278,8 @@ pub(super) struct Publisher {
 	// Each control child reaches the whole track model: the cell proves `Send + Sync` once
 	// here, so the session driver's proof stays within the default recursion limit.
 	children: SendCell<kio::Tasks<Control>>,
-	/// Aborts the session on a publication outside our grant (dialing side only, and not on
-	/// a cluster link), boxed because a server holds none and its state is most of this
+	/// Reports a publication outside our grant (dialing side only, and not on a cluster
+	/// link), boxed because a server holds none and its state is most of this
 	/// struct.
 	enforce: Option<Box<Enforce>>,
 }
@@ -764,9 +766,8 @@ impl AuthServe {
 	}
 }
 
-/// Aborts the session when our origin announces a broadcast our grant does not
-/// cover, instead of leaving it to wait for a subscription that never comes. See
-/// [`crate::auth::Enforce`].
+/// Logs each broadcast our grant does not cover. The announce paths withhold it until a
+/// later grant covers it. See [`crate::auth::Enforce`].
 #[derive(Default)]
 struct Enforce {
 	check: crate::auth::Enforce,
@@ -783,19 +784,10 @@ impl Enforce {
 				self.announced.insert(origin.untagged().routes())
 			}
 		};
-		let Some(path) = ready!(self.check.poll(&shared.auth, announced, waiter)) else {
-			return Poll::Ready(Ok(()));
-		};
-		tracing::error!(
-			broadcast = %crate::path::Rooted(shared.origin.root(), &path),
-			"publishing outside our grant; closing the session"
-		);
-		let err = Error::Stream(StreamError::Unauthorized);
-		shared.session.clone().close(
-			crate::lite::error::to_session_code(&SessionError::from(&err)),
-			&crate::auth::unauthorized_reason(&path),
-		);
-		Poll::Ready(Err(err))
+		while let Some(path) = ready!(self.check.poll(&shared.auth, announced, waiter)) {
+			tracing::error!(broadcast = %crate::path::Rooted(shared.origin.root(), &path), "publishing outside our grant");
+		}
+		Poll::Ready(Ok(()))
 	}
 }
 

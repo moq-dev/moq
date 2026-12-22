@@ -61,7 +61,7 @@ A subscriber connected to a URL path sees broadcast paths relative to that root.
 
 Every connection carries an initial credential (in `SETUP`, `?jwt=`, or mTLS). On `moq-lite-07`, a session can also present additional tokens **in band** over an Auth stream to renew expiring credentials or add permissions without reconnecting, and reads back the exact publish/subscribe grant the relay approved.
 
-Losing access to a path resets only the affected subscriptions; publishing outside the session's grant closes the session. See [Authentication](/bin/relay/auth).
+Losing access to a path resets only the affected subscriptions. A broadcast published outside the session's grant is withheld and logged while the session stays up, and announced if a later grant covers it. See [Authentication](/bin/relay/auth).
 
 ## Subscriptions
 

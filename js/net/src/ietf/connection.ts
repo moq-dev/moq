@@ -88,7 +88,7 @@ export class Connection implements Session {
 	#quic: WebTransport;
 
 	// Whether this side opened the session. Only a server may name a redirect, and only
-	// the dialing side fails loud on a publication its grant does not cover.
+	// the dialing side reports a publication its grant does not cover.
 	#client: boolean;
 
 	// Draft 18's client GOAWAY names the first odd ID past the server's requests.
@@ -347,7 +347,7 @@ export class Connection implements Session {
 				this.#runDatagrams(),
 				this.#publisher.runPublishNamespaces(),
 			];
-			// Fail loud on a publication our grant never covers, once the peer has answered the
+			// Report a publication our grant never covers, once the peer has answered the
 			// credential we presented at setup.
 			if (this.#client) tasks.push(this.#publisher.runEnforce(this.#auth.setupAnswered(), this.#auth));
 			await Promise.all(tasks);
