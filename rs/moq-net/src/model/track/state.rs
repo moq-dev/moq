@@ -1141,6 +1141,10 @@ impl TrackState {
 	}
 
 	fn change_from(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, source: Source<'_>) {
+		// A fast reader is owed the verdict. An evicted group's span was told with its GROUP_END.
+		if hole.is_some() && !matches!(source, Source::Eviction(_)) {
+			self.close_log();
+		}
 		// A group skipped never arrives to take the head lent for it. A drop, stale or not, can
 		// still be followed by the group, so its loan stands until the pool reclaims it.
 		if hole == Some(Hole::Skip) {
@@ -3287,6 +3291,7 @@ impl TrackState {
 		self.release_ingress();
 		let released = self.outcome.is_released();
 		let edge = self.settled_edge();
+		self.close_log();
 		self.outcome = Outcome::Aborted {
 			refusal,
 			end: None,
@@ -3436,6 +3441,7 @@ impl TrackState {
 		// The live edge is tracked separately from `max_key`, which can run past
 		// any cached group: demotion must still fire when the next group lands beyond it.
 		let mut demoted = None;
+		let next = self.data.newest_produced.is_none_or(|newest| key > newest) && group.live_first_frame() == Some(0);
 		if self.data.latest_group.is_none_or(|latest| key >= latest) {
 			// Demote the previous latest: it joins the eviction order (and the
 			// pool's access average) like any other cached group.
@@ -3560,6 +3566,7 @@ impl TrackState {
 			self.data.arrival.push_back(Arrived { at, key, stamp });
 			self.data.next_arrival += 1;
 			self.compact_arrival();
+			self.log_landed(group, next);
 			// Publishes the landing to reads judging expiry without the track lock, then
 			// checks for one parked. Reveal only holds a read lock and cannot use the shortcut.
 			if self.cache.wakes().land(key) {
@@ -4427,6 +4434,7 @@ impl TrackState {
 		for run in past {
 			self.change_drops(run, None);
 		}
+		self.close_log();
 		self.outcome = Outcome::Ending(End {
 			at: end,
 			tail,

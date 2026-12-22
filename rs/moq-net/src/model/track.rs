@@ -1024,6 +1024,8 @@ pub(crate) struct CacheState {
 	// both of which pressure passes over; see [`kept`].
 	pins: kept::Pins,
 	floor: kept::Floor,
+	// Spike: the live groups caught-up readers take without this lock; see [`fast`].
+	log: std::sync::Mutex<Option<ring::Writer<fast::Landed>>>,
 }
 
 /// The channel's type fixes the backend before the first reader can join. Only handles
@@ -1107,6 +1109,7 @@ mod cursor;
 mod drops;
 mod eviction;
 mod expiry;
+mod fast;
 mod flight;
 mod ordered;
 mod producer;
@@ -1120,6 +1123,8 @@ pub(super) use reuse::{Check as ReuseCheck, Recent};
 	expect(dead_code, reason = "only ranked reads consult the memo")
 )]
 mod proven;
+mod ring;
+mod ring_sync;
 mod slot;
 mod spans;
 mod state;
@@ -1130,6 +1135,7 @@ use copies::Copies;
 use drops::Drops;
 pub(super) use drops::MAX_FINAL_RUNS;
 use eviction::Eviction;
+pub(crate) use fast::{Fast, FastRead};
 use production::Production;
 #[cfg(feature = "async")]
 use proven::Basis;

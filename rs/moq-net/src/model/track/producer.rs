@@ -131,6 +131,8 @@ impl Writer<'_> {
 		if info.start == u64::MAX {
 			return Err(coding::BoundsExceeded.into());
 		}
+		// Spike: the log wakes its readers as it is written, under the lock.
+		let _hold = kio::hold();
 		let mut state = self.modify()?;
 		if !passed.is_empty() {
 			let cached = state.skip_groups(passed.clone());
@@ -816,6 +818,7 @@ impl Producer {
 				Ok(())
 			}
 			Outcome::Ending(declared) if declared.at == end => {
+				state.close_log();
 				state.outcome = Outcome::Ending(declared);
 				Ok(())
 			}
@@ -828,11 +831,13 @@ impl Producer {
 				};
 				let refined = state.declare(end, keep, declared.settled());
 				if refined.is_err() {
+					state.close_log();
 					state.outcome = Outcome::Ending(declared);
 				}
 				refined
 			}
 			outcome => {
+				state.close_log();
 				state.outcome = outcome;
 				Err(Error::ProtocolViolation)
 			}
@@ -2183,6 +2188,7 @@ impl Drop for Alive {
 			// Groups still missing below the boundary can no longer arrive, so a reader
 			// waiting on one ends cleanly instead of with `Dropped`.
 			Outcome::Ending(end) => {
+				state.close_log();
 				state.outcome = Outcome::Sealed(end);
 				state.close_cache();
 				handoff.settle(&state);
@@ -2191,6 +2197,7 @@ impl Drop for Alive {
 				return;
 			}
 			outcome => {
+				state.close_log();
 				state.outcome = outcome;
 				state.release_fills();
 				return;
@@ -2309,6 +2316,7 @@ impl Alive {
 				// for a declared end.
 				let kept = handoff.kept || (handoff.homed && state.holds_groups());
 				let end = Position::group(state.next_key());
+				state.close_log();
 				state.outcome = match !kept && state.declare(end, TailState::Local, true).is_ok() {
 					true => match std::mem::take(&mut state.outcome) {
 						Outcome::Ending(end) => Outcome::Sealed(end),
@@ -2319,12 +2327,14 @@ impl Alive {
 				Some(open)
 			}
 			Outcome::Ending(end) => {
+				state.close_log();
 				state.outcome = Outcome::Sealed(end);
 				None
 			}
 			// Only an abort, which closes the channel, leaves another outcome while a producer
 			// remains, and `write_unwanted` found it open.
 			outcome => {
+				state.close_log();
 				state.outcome = outcome;
 				return;
 			}
@@ -2357,6 +2367,7 @@ impl Alive {
 	) {
 		handoff.settle(&state);
 		tracing::warn!(track = %name, "track::Producer dropped without finish()");
+		state.close_log();
 		state.outcome = Outcome::Dropped { resume, edge };
 		state.close_cache();
 		state.close();

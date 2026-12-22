@@ -922,6 +922,50 @@ impl Subscriber {
 	}
 }
 
+#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+impl Subscriber {
+	/// Spike: join the serving copy's fast path; see [`track::Subscriber::join_fast`]. Only
+	/// while that copy is all this reader has: a route change wakes `watch`.
+	pub(in super::super) fn join_fast(&mut self, watch: &kio::Waiter) -> Option<track::Fast> {
+		let fast = {
+			let mut reader = self.reader();
+			reader.route.register(watch);
+			let (generation, _, ended) = reader.route.answering();
+			if ended || reader.generation != Some(generation) || reader.resumed.is_some() {
+				return None;
+			}
+			let [copy] = &mut reader.copies[..] else {
+				return None;
+			};
+			if copy.replaced || copy.done.is_some() || copy.until.is_some() || copy.generation != generation {
+				return None;
+			}
+			let Sub::Ready(sub) = &mut copy.sub else {
+				return None;
+			};
+			sub.join_fast(watch)?
+		};
+		self.idle = None;
+		Some(fast)
+	}
+
+	pub(in super::super) fn hand_out_fast(&mut self, group: &group::Handle) -> group::Consumer {
+		let mut reader = self.reader();
+		let Sub::Ready(sub) = &mut reader.copies[0].sub else {
+			unreachable!("a fast reader has one copy, which answered")
+		};
+		let group = sub.hand_out_fast(group);
+		reader.hand_out(0, group)
+	}
+
+	pub(in super::super) fn settle_taken(&mut self, keys: &[u64], arrivals: usize) {
+		self.disarm();
+		if let Some(Sub::Ready(sub)) = self.reader().copies.first_mut().map(|copy| &mut copy.sub) {
+			sub.settle_taken(keys, arrivals);
+		}
+	}
+}
+
 /// A group a [`Reader`] reserved on one of its copies.
 pub(in super::super) struct Candidate {
 	/// Its copy's lease, which names that copy: one route can back several. A route may

@@ -271,6 +271,7 @@ pub(super) fn commit_abort(mut state: kio::Mut<'_, TrackState>, err: Error, retr
 		Outcome::Ending(end) | Outcome::Sealed(end) => Some(end),
 		_ => None,
 	};
+	state.close_log();
 	state.outcome = Outcome::Aborted {
 		refusal: Refusal::Failed { err, retry },
 		end,

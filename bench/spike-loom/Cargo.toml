@@ -1,0 +1,16 @@
+[package]
+name = "spike-loom"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+loom = "0.7"
+
+[profile.test]
+opt-level = 2
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(broken, values(any()))"] }

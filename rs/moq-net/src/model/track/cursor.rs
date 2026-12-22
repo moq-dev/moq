@@ -1339,7 +1339,7 @@ pub(super) struct Filter {
 	/// them is visited once.
 	pub(super) owed: RangeInclusiveSet<u64>,
 	/// Unread returns still pacing their copies, independent of other readers' deliveries.
-	returned: BTreeMap<u64, kio::Consumer<()>>,
+	pub(super) returned: BTreeMap<u64, kio::Consumer<()>>,
 	/// What a ranked read ruled out per policy, forgotten as it is owed anew.
 	pub(super) proven: Proven,
 	/// The keys the arrival walk just took in, until [`Cursor::owe_arrivals`] owes them.

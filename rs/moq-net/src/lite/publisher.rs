@@ -4747,6 +4747,9 @@ struct TrackRun {
 	idle: Option<Box<Idle>>,
 	/// Whether [`Self::poll_track`] parked waiting for [`Self::children`] to drain.
 	waited_on_children: bool,
+	/// Spike: set while the subscription reads the live edge off its track's log, in place of
+	/// [`Self::poll_track`].
+	fast: Option<Box<FastRun>>,
 	/// Lite-05/06: the name's datagram track, which the subscription carries too.
 	datagrams: Option<LegacyDatagrams>,
 	/// How many ranges the SUBSCRIBE carried, which the first SUBSCRIBE_START answers once
@@ -4757,6 +4760,13 @@ struct TrackRun {
 	/// Lite-07: whether the subscriber cleanly FINed its send direction (no further updates;
 	/// close the Subscribe Stream cleanly once every requested range is accounted for).
 	peer_fin: bool,
+}
+
+/// Spike: a subscription's place on its track's fast path.
+struct FastRun {
+	fast: track::Fast,
+	/// Fires on what ends it besides the log.
+	watch: Option<Box<Idle>>,
 }
 
 /// A lite-07 range still waiting for its SUBSCRIBE_START, as it was asked.
@@ -5009,12 +5019,14 @@ impl TrackRun {
 			children: SendCell::default(),
 			idle: None,
 			waited_on_children: false,
+			fast: None,
 			datagrams: None,
 		}
 	}
 
 	/// Note that the subscriber cleanly FINed its send direction (no further updates will come).
 	fn set_peer_fin(&mut self) {
+		self.leave_fast();
 		self.peer_fin = true;
 		Idle::disarm(&mut self.idle);
 	}
@@ -5033,6 +5045,7 @@ impl TrackRun {
 	/// what lets relays pause an upstream subscription across consumer churn without
 	/// tearing it down. Lite-07 keeps every subscription open until the subscriber FINs.
 	fn update(&mut self, upd: LiveUpdate) {
+		self.leave_fast();
 		if let Some(datagrams) = &mut self.datagrams {
 			datagrams.steer(upd.priority);
 		}
@@ -5720,6 +5733,10 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<ControlFlow<()>, Error>> {
+		// Before anything here may block: the thread's other readers wait on this one's wake.
+		if let Some(run) = &self.fast {
+			run.fast.relay();
+		}
 		// Deliver the buffered range messages before selecting more work.
 		ready!(writer.poll_flush(waiter))?;
 
@@ -5833,6 +5850,10 @@ impl TrackRun {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 
+		if let Some(polled) = self.poll_fast(waiter) {
+			return polled;
+		}
+
 		// Most wakes are a group machine's frame or the writer's credit. Nothing the track
 		// side parked on fired then, so it would park again: skip it rather than lock the
 		// shared track state every subscriber of the track reads through.
@@ -5842,7 +5863,76 @@ impl TrackRun {
 		let mut idle = Idle::start(&mut self.idle, waiter);
 		let polled = idle.with_waiter(|waiter| self.poll_track(writer, waiter));
 		idle.finish(&mut self.idle, (), polled.is_pending());
+		if polled.is_pending() && self.join_fast(waiter) {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
 		polled
+	}
+
+	/// Take the next live group off the track's log, `None` once this is on the general path.
+	fn poll_fast(&mut self, waiter: &kio::Waiter) -> Option<Poll<Result<ControlFlow<()>, Error>>> {
+		let run = self.fast.as_mut()?;
+		// A route change, or a group waiting on stream credit, which the general path ranks
+		// against the backlog behind it.
+		if !Idle::parked(&run.watch, (), waiter) || self.opening.is_some() {
+			self.leave_fast();
+			return None;
+		}
+		match self.track.poll_fast(&mut run.fast, waiter) {
+			track::FastRead::Group(group) => {
+				self.serve(group);
+				Some(Poll::Ready(Ok(ControlFlow::Continue(()))))
+			}
+			track::FastRead::Parked => Some(Poll::Pending),
+			track::FastRead::Closed => {
+				self.leave_fast();
+				None
+			}
+		}
+	}
+
+	/// Move a parked subscription onto the fast path, if it is simply waiting for the next live
+	/// group: one open live range, answered, with nothing owed on the control stream.
+	fn join_fast(&mut self, waiter: &kio::Waiter) -> bool {
+		let answered = matches!(
+			&self.answer,
+			Answer::Ranges(Ranges { waiting, edge, feed, due, delivery: Delivery::Answered { .. }, .. })
+				if waiting.is_empty() && edge.is_empty() && feed.is_empty() && due.is_empty()
+		);
+		let simple = answered
+			&& self.cap == Bound::Unbounded
+			&& self.steerings.ranges.len() == 1
+			&& self.positions.is_empty()
+			&& self.stops.is_empty()
+			&& self.unplaced.is_empty()
+			&& self.unended.is_empty()
+			&& self.history.is_empty()
+			&& self.opening.is_none()
+			&& self.refused.is_none()
+			&& self.datagrams.is_none()
+			&& !self.gave_way
+			&& !self.end_sent
+			&& !self.peer_fin
+			&& !self.waited_on_children;
+		if !simple {
+			return false;
+		}
+		let mut watch = None;
+		let mut idle = Idle::start(&mut watch, waiter);
+		let track = &mut self.track;
+		let fast = idle.with_waiter(|waiter| track.join_fast(waiter));
+		idle.finish(&mut watch, (), true);
+		let Some(fast) = fast else { return false };
+		self.idle = None;
+		self.fast = Some(Box::new(FastRun { fast, watch }));
+		true
+	}
+
+	fn leave_fast(&mut self) {
+		if let Some(run) = self.fast.take() {
+			self.track.leave_fast(run.fast);
+			Idle::disarm(&mut self.idle);
+		}
 	}
 
 	/// The track side of [`Self::poll_step`]: forward drops, resolve the start, and take the
