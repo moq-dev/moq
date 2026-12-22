@@ -68,6 +68,8 @@ moq repair mp4 recording.mp4
 
 `export mp4` writes fragmented MP4 while recording so a crash remains playable, then finalizes a standard MP4 index on Ctrl-C or broadcast end (run `moq repair mp4 <file>` to finalize after a crash). See [MPEG-TS export](/bin/ts#export) for TS options.
 
+`flv` and the RTMP exports carry on when a source changes its codec configuration, such as its resolution: the old track ends, and the rendition that starts after it follows under a new sequence header. A change of codec, such as H.264 to HEVC, ends the export with an error, unless the RTMP peer can't play the new codec: then only that medium ends. Media that ends with nothing after it leaves the rest playing.
+
 ## Play
 
 Requires the `play` Cargo feature. H.264 falls back to a built-in software decoder without hardware; H.265 and AV1 need hardware, and VP8/VP9 the `vpx` feature:

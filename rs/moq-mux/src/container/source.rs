@@ -79,12 +79,22 @@ enum SourceState {
 	Lost,
 }
 
+/// Which group a source starts at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+	/// The oldest group the delay still reaches.
+	Delay,
+	/// The newest group.
+	Live,
+	/// The oldest group held, whatever the delay.
+	Oldest,
+}
+
 /// How a source subscribes, fixed before its first poll.
 struct Start {
 	/// Wire format the consumer decodes.
 	media: HangWire,
-	/// Start at the newest group, rather than the oldest the max delay still reaches.
-	live: bool,
+	join: Join,
 	/// Read only groups from this one, so a resubscription skips groups already read.
 	floor: Bound<u64>,
 	/// Where the groups read before ended, so the first group after them reads as continuing.
@@ -120,7 +130,7 @@ impl Target {
 			subscribing: None,
 			start: Start {
 				media,
-				live: false,
+				join: Join::Delay,
 				floor: Bound::Unbounded,
 				reached: Reached::default(),
 			},
@@ -253,6 +263,8 @@ pub(crate) struct ExportSource {
 	reached: Reached,
 	/// Set while continuing another source, until the first sync frame past what it delivered.
 	splice: Option<Splice>,
+	/// Whether the splice dropped any media, kept once it is past.
+	overlapped: bool,
 	/// Counts the payload of its frames the export emits, once subscribed under a
 	/// [billed](crate::Source::bill) source.
 	bill: moq_net::stats::Bill,
@@ -420,6 +432,7 @@ impl ExportSource {
 			reading: None,
 			reached: Reached::default(),
 			splice: None,
+			overlapped: false,
 			bill: Default::default(),
 		}
 	}
@@ -486,7 +499,7 @@ impl ExportSource {
 				None => {}
 			}
 		} else {
-			self.start().live = true;
+			self.start().join = Join::Live;
 			self.splice = resume.latest.map(|read| Splice { read, group: None });
 		}
 		self.latest = resume.latest;
@@ -499,8 +512,28 @@ impl ExportSource {
 	/// the max delay from the start: under a zero budget every hop drops each group a newer one
 	/// supersedes, and raising it later cannot recover the groups that follow the edge.
 	pub fn live(mut self) -> Self {
-		self.start().live = true;
+		self.start().join = Join::Live;
 		self
+	}
+
+	/// Start at the oldest group held and skip none, whatever the delay, until [`Self::set_delay`].
+	pub(crate) fn oldest(mut self) -> Self {
+		self.start().join = Join::Oldest;
+		self.delay = crate::container::Delay::default().with_max(None);
+		self
+	}
+
+	/// Skip groups at `delay` from here on, keeping where this source started.
+	pub(crate) fn set_delay(&mut self, delay: crate::container::Delay) {
+		self.delay = delay;
+		if let SourceState::Active(active) = &mut self.state {
+			active.consumer.set_delay(delay);
+		}
+	}
+
+	/// The latest presentation time delivered, here or by the source this one resumes.
+	pub(crate) fn latest(&self) -> Option<Duration> {
+		self.latest
 	}
 
 	/// Ask for groups in `order` and skip at `delay`, independently of the subscription's join.
@@ -681,6 +714,12 @@ impl ExportSource {
 		true
 	}
 
+	/// Whether this source, [continuing](Self::continuing) another, read media the other had
+	/// already reached.
+	pub(crate) fn overlapped(&self) -> bool {
+		self.overlapped
+	}
+
 	/// Whether `frame` goes out, rather than being dropped as media the previous track of a
 	/// [continued](Self::continuing) rendition already covered.
 	fn spliced(&mut self, frame: &Frame) -> crate::Result<bool> {
@@ -694,6 +733,7 @@ impl ExportSource {
 			self.splice = None;
 			return Ok(true);
 		}
+		self.overlapped = true;
 		let first = *splice.group.get_or_insert_with(|| group.unwrap_or_default());
 		if frame.keyframe && group != Some(first) {
 			return Err(crate::Error::RenditionRewound {
@@ -722,9 +762,9 @@ impl ExportSource {
 				None => {
 					// A live start reads from the newest group, so it joins there: history behind the
 					// edge would only be skipped, after crowding out the newest group on a narrow path.
-					let delay = match start.live {
-						true => self.delay.with_min(Duration::ZERO),
-						false => self.delay,
+					let delay = match start.join {
+						Join::Live => self.delay.with_min(Duration::ZERO),
+						Join::Delay | Join::Oldest => self.delay,
 					};
 					// Drain a buffered join in playback order before its oldest group expires.
 					// An edge join needs fresh groups first to keep up on a congested path.
@@ -733,7 +773,14 @@ impl ExportSource {
 						None if delay.min.or(delay.max) == Some(Duration::ZERO) => moq_net::track::Order::Descending,
 						None => moq_net::track::Order::Ascending,
 					};
-					let range = floor_range(start.floor, delay).with_order(order);
+					let range = match start.join {
+						// A live join rather than history, so a later max delay still reaches it.
+						Join::Oldest => {
+							moq_net::track::Range::from(moq_net::track::Start::Live { min: None, max: None })
+						}
+						Join::Delay | Join::Live => floor_range(start.floor, delay),
+					};
+					let range = range.with_order(order);
 					let subscription = self.source.subscription(delay.subscription(range.into()));
 					subscribing.insert(binding.subscribe(&self.target.track, subscription).into_inner())
 				}
@@ -749,7 +796,7 @@ impl ExportSource {
 			};
 			let Start {
 				media,
-				live,
+				join,
 				floor,
 				reached,
 			} = requesting.start;
@@ -770,9 +817,9 @@ impl ExportSource {
 				Bound::Excluded(group) => consumer.floored(group.saturating_add(1)),
 				Bound::Unbounded => consumer,
 			};
-			let consumer = match live {
-				true => consumer.live(),
-				false => consumer,
+			let consumer = match join {
+				Join::Live => consumer.live(),
+				Join::Delay | Join::Oldest => consumer,
 			};
 			self.bill = bill;
 			self.state = SourceState::Active(Box::new(Active {

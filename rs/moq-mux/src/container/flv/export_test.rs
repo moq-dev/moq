@@ -1822,6 +1822,264 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 	}
 }
 
+/// A publisher whose decoder config changes lists the new rendition, finishes the old track and
+/// delists it. The FLV video goes on with the new one under its own sequence header, whether the
+/// catalog update or the old track's end is read first. A change of codec fails the export, and
+/// a video that just ends leaves the audio playing to a clean end. A rendition of either codec
+/// that ran beside the old one is no successor, even listed later and still playing.
+#[tokio::test(start_paused = true)]
+async fn a_finished_rendition_continues_on_its_successor() {
+	use hang::catalog::{AAC, AudioConfig, Container, H264, H265, VideoCodec, VideoConfig};
+	use moq_net::Timestamp;
+
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Next {
+		Avc,
+		Hevc,
+		/// Nothing follows; one more rendition that ran beside the old one is listed instead.
+		Nothing,
+	}
+
+	let avc = |level: u8| {
+		VideoCodec::from(H264 {
+			profile: 0x42,
+			constraints: 0xc0,
+			level,
+			in_band: false,
+		})
+	};
+	let hevc = || {
+		VideoCodec::from(H265 {
+			in_band: false,
+			profile_space: 0,
+			profile_idc: 1,
+			profile_compatibility_flags: [0x60, 0, 0, 0],
+			tier: hang::catalog::Tier::Main,
+			level_idc: 93,
+			constraint_flags: [0; 6],
+		})
+	};
+	let legacy = || crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
+	let frame = |timestamp_ms: u64, payload: &'static [u8], keyframe| crate::container::Frame {
+		timestamp: Timestamp::from_millis(timestamp_ms).unwrap(),
+		decode: None,
+		duration: None,
+		payload: Bytes::from_static(payload),
+		keyframe,
+	};
+
+	for next in [Next::Avc, Next::Hevc, Next::Nothing] {
+		for (listed_first, max) in [false, true]
+			.into_iter()
+			.flat_map(|listed_first| [(listed_first, RECORDING_MAX_DELAY), (listed_first, Duration::ZERO)])
+		{
+			let case = format!("{next:?}, listed first: {listed_first}, max delay {max:?}");
+			let mut producer = moq_net::broadcast::Info::new().produce();
+			let consumer = producer.consume();
+			let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
+			let mut audio_config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+			audio_config.container = Container::Legacy;
+			audio_config.description = Some(Bytes::from_static(&ASC));
+			let track = producer.create_track("audio", timed()).unwrap();
+			let mut audio = crate::container::Producer::new(track, legacy());
+			catalog
+				.modify(None)
+				.unwrap()
+				.audio
+				.renditions
+				.insert("audio".to_string(), audio_config);
+			let mut add = |name: &str, codec: VideoCodec, description: Vec<u8>, width: u32| {
+				let track = producer.create_track(name, timed()).unwrap();
+				let mut config = VideoConfig::new(codec);
+				config.container = Container::Legacy;
+				config.description = Some(Bytes::from(description));
+				(config.coded_width, config.coded_height) = (Some(width), Some(width));
+				(catalog.modify(None).unwrap().video.renditions).insert(name.to_string(), config);
+				crate::container::Producer::new(track, legacy())
+			};
+			let mut old = add("old", avc(0x1e), avcc_level(0x1e), 640);
+			let mut siblings = [
+				add("low", avc(0x1f), avcc_level(0x1f), 320),
+				add("low-hevc", hevc(), vec![1; 23], 320),
+			];
+			for sibling in &mut siblings {
+				sibling.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			}
+			old.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			audio.write(frame(0, &[0xde, 0xad], true)).unwrap();
+
+			let mut exporter = open_export(crate::source::announced(&consumer).await)
+				.await
+				.with_delay(crate::container::Delay::default().with_max(max))
+				.with_replay();
+			let mut exported = Vec::new();
+			assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none(), "{case}");
+
+			let mut list = || match next {
+				Next::Avc => add("new", avc(0x1f), avcc_level(0x1f), 1280),
+				Next::Hevc => add("new", hevc(), vec![1; 23], 1280),
+				Next::Nothing => {
+					let mut late = add("late", hevc(), vec![1; 23], 1280);
+					late.write(frame(0, &[0, 0, 0, 1, 0x65], true)).unwrap();
+					late
+				}
+			};
+			let mut new = None;
+			if listed_first {
+				new = Some(list());
+				assert!(
+					drain_until_idle(&mut exporter, &mut exported).await.is_none(),
+					"{case}: nothing changes while the old track reads"
+				);
+			}
+			// Past the old track's end before it is read, beside the frame that overlaps it.
+			for sibling in &mut siblings {
+				sibling.write(frame(40, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			}
+			let _finished = old.finish().unwrap();
+			let mut end = drain_until_idle(&mut exporter, &mut exported).await;
+			if !listed_first {
+				assert!(end.is_none(), "{case}: an ended video alone is no failure: {end:?}");
+				new = Some(list());
+				end = drain_until_idle(&mut exporter, &mut exported).await;
+			}
+			assert!(end.is_none(), "{case}: {end:?}");
+
+			catalog.modify(None).unwrap().video.renditions.remove("old");
+			// More than a group is already there when the export next reads.
+			for track in new.iter_mut().chain(&mut siblings) {
+				track.write(frame(100, &[0, 0, 0, 1, 0x65], true)).unwrap();
+				track.write(frame(133, &[0, 0, 0, 1, 0x41], false)).unwrap();
+				track.write(frame(166, &[0, 0, 0, 1, 0x65], true)).unwrap();
+			}
+			if next == Next::Hevc {
+				let end = drain_until_idle(&mut exporter, &mut exported).await;
+				assert!(
+					matches!(
+						&end,
+						Some(Err(crate::Error::Flv(super::Error::CodecChanged(name)))) if name == "old"
+					),
+					"{case}: {end:?}"
+				);
+				continue;
+			}
+			audio.write(frame(200, &[0xbe, 0xef], true)).unwrap();
+			for track in new.into_iter().chain(siblings) {
+				let _finished = track.finish().unwrap();
+			}
+			let _finished = audio.finish().unwrap();
+			catalog.finish().unwrap();
+			let end = drain_until_idle(&mut exporter, &mut exported).await;
+			assert!(matches!(end, Some(Ok(()))), "{case}: {end:?}");
+
+			let tags = parse_tags(&exported);
+			let audio = (tags.iter())
+				.filter(|t| t.tag_type == super::TAG_AUDIO && t.body[1] == super::AAC_RAW)
+				.count();
+			assert_eq!(audio, 2, "{case}");
+			let video: Vec<_> = (tags.iter())
+				.filter(|t| t.tag_type == super::TAG_VIDEO)
+				.map(|t| match t.body[1] {
+					super::AVC_SEQUENCE_HEADER => format!("config {:#x}", t.body[5 + 3]),
+					_ => (i64::from(t.timestamp) + i64::from(super::read_i24(&t.body[2..5]))).to_string(),
+				})
+				.collect();
+			let expected: &[&str] = match next {
+				Next::Avc => &["config 0x1e", "0", "config 0x1f", "100", "133", "166"],
+				_ => &["config 0x1e", "0"],
+			};
+			assert_eq!(video, expected, "{case}");
+		}
+	}
+}
+
+/// While a sibling is read to see whether it continues a video that ended, the ended video is still
+/// what the export follows: a move of its own rendition is taken, a failure of the last other track
+/// is the export's, and the sibling's own failure costs nothing.
+#[tokio::test(start_paused = true)]
+async fn a_rendition_on_trial_leaves_the_export_alone() {
+	use crate::container::test_util::{Moving, SPS, marked_frame, marks};
+	use hang::catalog::{AAC, AudioConfig, Container};
+
+	#[derive(Clone, Copy, Debug, PartialEq)]
+	enum Then {
+		Moved,
+		AudioFails,
+		SiblingBroken,
+	}
+
+	for then in [Then::Moved, Then::AudioFails, Then::SiblingBroken] {
+		let mut moving = Moving::new();
+		let mut audio_config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
+		audio_config.container = Container::Legacy;
+		audio_config.description = Some(Bytes::from_static(&ASC));
+		let live = moving.routes[0].broadcast().clone();
+		let track = live.create_track("audio", timed()).unwrap();
+		let legacy = crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
+		let mut audio = crate::container::Producer::new(track, legacy);
+		let broken = live.create_track("broken", timed()).unwrap();
+		{
+			let mut catalog = moving.catalog.modify(None).unwrap();
+			(catalog.audio.renditions).insert("audio".to_string(), audio_config);
+			let track = if then == Then::SiblingBroken { "broken" } else { "b" };
+			(catalog.video.renditions).insert("sibling".to_string(), Moving::config(track, None, SPS));
+			// The export picks the larger one.
+			let main = catalog.video.renditions.get_mut(Moving::RENDITION).unwrap();
+			(main.coded_width, main.coded_height) = (Some(640), Some(480));
+		}
+		moving.a.write(marked_frame(0, 1)).unwrap();
+		audio.write(marked_frame(0, 9)).unwrap();
+
+		let mut exporter = open_export(moving.source().await)
+			.await
+			.with_delay(crate::container::Delay::default().with_max(RECORDING_MAX_DELAY))
+			.with_replay();
+		let mut exported = Vec::new();
+		assert!(
+			drain_until_idle(&mut exporter, &mut exported).await.is_none(),
+			"{then:?}"
+		);
+		let _finished = moving.a.finish().unwrap();
+		let end = drain_until_idle(&mut exporter, &mut exported).await;
+		assert!(end.is_none(), "{then:?}: the sibling has sent nothing yet: {end:?}");
+
+		let expected: &[u8] = match then {
+			Then::Moved => {
+				let config = Moving::config("a", Some("other"), SPS);
+				let mut catalog = moving.catalog.modify(None).unwrap();
+				(catalog.video.renditions).insert(Moving::RENDITION.to_string(), config);
+				drop(catalog);
+				assert!(drain_until_idle(&mut exporter, &mut exported).await.is_none());
+				moving.other.write(marked_frame(30, 3)).unwrap();
+				let _finished = moving.other.finish().unwrap();
+				&[1, 9, 3, 9]
+			}
+			Then::AudioFails => {
+				drop(audio);
+				let end = drain_until_idle(&mut exporter, &mut exported).await;
+				assert!(matches!(end, Some(Err(_))), "nothing else reads: {end:?}");
+				continue;
+			}
+			Then::SiblingBroken => {
+				// A timestamp cut short, so the container cannot be parsed.
+				let frame =
+					moq_net::frame::Frame::new(moq_net::Timestamp::from_secs(1).unwrap(), Bytes::from_static(&[0xff]));
+				broken.append_group(frame).unwrap().finish().unwrap();
+				&[1, 9, 9]
+			}
+		};
+		let end = drain_until_idle(&mut exporter, &mut exported).await;
+		assert!(end.is_none(), "{then:?}: {end:?}");
+		audio.write(marked_frame(60, 9)).unwrap();
+		let _finished = audio.finish().unwrap();
+		let _finished = moving.b.finish().unwrap();
+		moving.catalog.finish().unwrap();
+		let end = drain_until_idle(&mut exporter, &mut exported).await;
+		assert!(matches!(end, Some(Ok(()))), "{then:?}: {end:?}");
+		assert_eq!(marks(&exported), expected, "{then:?}");
+	}
+}
+
 /// A video replacement that declares a reorder depth deepens the shift before its first DTS, so
 /// a group presenting from just past zero still decodes at or after it.
 #[tokio::test(start_paused = true)]
