@@ -777,7 +777,8 @@ impl Enforce {
 			Some(announced) => announced,
 			None => {
 				let origin = ready!(shared.poll_serving_origin(waiter));
-				self.announced.insert(origin.routes())
+				// Untagged: checking an announcement must not count it as egress.
+				self.announced.insert(origin.untagged().routes())
 			}
 		};
 		let Some(path) = ready!(self.check.poll(&shared.auth, announced, waiter)) else {

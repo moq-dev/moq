@@ -1841,8 +1841,9 @@ impl EnforceGrant {
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> std::task::Poll<Result<(), Error>> {
 		let origin: origin::Consumer = wait!(Origin => self.publisher.poll_serving_origin(waiter));
-		// Checking what we publish is not a local reader asking to discover anything.
-		let mut announced: crate::origin::Routes = origin.clone().serving().routes();
+		// Checking what we publish is not a local reader asking to discover anything, and is
+		// untagged so it does not count as egress.
+		let mut announced: crate::origin::Routes = origin.untagged().serving().routes();
 		let mut check: crate::auth::Enforce = crate::auth::Enforce::default();
 		let path = wait!(Check => check.poll(&self.auth, announced, waiter));
 		let Some(path) = path else {
