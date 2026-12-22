@@ -472,6 +472,16 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether that copy knows where its feed starts too; see
+	/// [`track::Subscriber::places_as_source`].
+	pub(in super::super) fn places_as_source(&mut self, waiter: &kio::Waiter) -> bool {
+		let mut reader = self.reader();
+		match reader.poll_serving(waiter) {
+			Poll::Ready(Some(sub)) => sub.places_as_source(waiter),
+			_ => false,
+		}
+	}
+
 	/// Where the source starts a range on the copy serving the reader; see
 	/// [`track::Subscriber::source_start`].
 	pub(in super::super) fn source_start(

@@ -151,6 +151,15 @@ impl GivenUp {
 		}
 		given_up
 	}
+
+	/// [`Self::poll`] on a [backfill](Copy::backfills), without the skips it declares, which
+	/// [`Reader::poll_skip`] reports for every copy: it repeats each one the reader was told
+	/// before the backfill began.
+	fn poll_backfill(sub: &mut track::Subscriber, probe: bool, waiter: &kio::Waiter) -> Vec<Self> {
+		let mut given_up = Self::poll(sub, probe, waiter);
+		given_up.retain(|given_up| given_up.hole != track::Hole::Skip);
+		given_up
+	}
 }
 
 impl Drop for Reader {
@@ -821,7 +830,7 @@ impl Reader {
 					if newest.as_ref().is_some_and(|serving| copy.backfills(serving))
 						&& let Sub::Ready(sub) = &mut copy.sub
 					{
-						given_up.extend(GivenUp::poll(sub, false, &kio::Waiter::noop()));
+						given_up.extend(GivenUp::poll_backfill(sub, false, &kio::Waiter::noop()));
 					}
 				}
 			}
@@ -1935,7 +1944,7 @@ impl Reader {
 				if copy.backfills(&serving.track)
 					&& let Sub::Ready(sub) = &mut copy.sub
 				{
-					given_up.extend(GivenUp::poll(sub, probe, waiter));
+					given_up.extend(GivenUp::poll_backfill(sub, probe, waiter));
 				}
 			}
 		}

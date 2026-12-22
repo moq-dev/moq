@@ -124,6 +124,14 @@ pub(super) fn settling(old: &Coverage, new: &Coverage) -> Option<Option<ops::Ran
 }
 
 impl Drift {
+	/// The lowest group this reader judges; see [`TrackState::cache_floor`].
+	pub(super) fn floor(&self) -> u64 {
+		match self.budget.widest() {
+			Duration::MAX => 0,
+			_ => self.edge.floor,
+		}
+	}
+
 	pub(super) fn named(&self, key: u64) -> Duration {
 		self.naming.as_ref().unwrap_or(&self.budget).at(key)
 	}

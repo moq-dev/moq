@@ -1202,16 +1202,21 @@ impl Misses {
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
 		let (bound, awaited) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
-		// take nothing from a cache that does not reflect the feed. A fetch still judges the
-		// groups no subscription feeds, which no start the feed resolves to delivers, so an
-		// upstream range waiting past the live edge holds back none of them. A group the
-		// subscription already dropped can also be filled.
+		// take nothing from a cache that does not reflect the feed. A group the subscription
+		// already dropped is still filled, since no start the feed resolves to delivers it: a
+		// live join waiting on an empty track would otherwise hold back a bounded range beside
+		// it for good. A fetch also judges the groups no subscription feeds.
+		let mut any = RangeSet::new();
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
-			(super::FeedStart::Pending(_), _) => return asks,
+			(super::FeedStart::Pending(_), _) if state.data.eviction.lost.dropped.is_empty() => return asks,
+			(super::FeedStart::Pending(_), _) => {
+				any.insert(0..u64::MAX);
+				Some(&any)
+			}
 			_ => None,
 		};
-		if !state.readable() && bound.is_none() {
+		if !state.readable() && bound.is_none() && unresolved.is_none() {
 			return asks;
 		}
 		// A received stale run this reader cannot trust is still asked for, though nothing above
@@ -1681,7 +1686,7 @@ impl Misses {
 
 		// An old cache's floor is a boundary inside a missing run, not a drift verdict
 		// for that whole run. Discard only its prefix before asking for the fresh suffix.
-		let floor = state.cache_floor(drift.budget.widest());
+		let floor = drift.floor();
 		let old: Vec<_> = asks
 			.overlapping(&(0..floor))
 			.map(|run| run.start..run.end.min(floor))
@@ -1948,7 +1953,7 @@ impl Misses {
 					if let Some(at) = expiry.wall {
 						state.cache.watch_wall(at, parked);
 					}
-					self.settle_expired(state, drift, given_up, stale, arrived);
+					self.settle_expired(drift, given_up, stale, arrived);
 				});
 				idle.finish(slot, (), true);
 				Poll::<()>::Pending
@@ -1959,7 +1964,6 @@ impl Misses {
 
 	fn settle_expired(
 		&mut self,
-		state: &TrackState,
 		drift: &Drift,
 		given_up: &mut GivenUp,
 		stale: RangeSet<u64>,
@@ -1978,7 +1982,7 @@ impl Misses {
 		self.release(&released);
 		// Below an old cache's floor is a boundary, not a drift verdict; above it, a stretch
 		// went stale under this reader's budget.
-		let floor = state.cache_floor(drift.budget.widest());
+		let floor = drift.floor();
 		for run in stale.iter() {
 			self.give_up(run.start..run.end.min(floor), given_up);
 			for (run, budget) in drift.budget.runs(run.start.max(floor)..run.end) {
@@ -1997,7 +2001,7 @@ impl Misses {
 		waiter: &kio::Waiter,
 		fresh: &mut Fresh,
 	) -> (RangeSet<u64>, RangeSet<u64>) {
-		let floor = state.cache_floor(drift.budget.widest());
+		let floor = drift.floor();
 		// A floor raised after this fill was asked can cut through its wanted run.
 		let mut stale: RangeSet<u64> = self
 			.wanted

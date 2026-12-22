@@ -1038,8 +1038,12 @@ impl Subscriber {
 		};
 		let state = cursor.state.read();
 		// A finite budget skips the cache below its floor at once, so it is not unread.
-		let budget = cursor.filter.window.budget().clamped(state.max_age_bound());
-		let floor = cursor.floor().max(state.cache_floor(budget.widest())).max(unread.start);
+		let asked = cursor.filter.window.budget();
+		let floor = cursor
+			.floor()
+			.max(state.cache_floor(asked.widest()))
+			.max(unread.start);
+		let budget = asked.clamped(state.max_age_bound());
 		let local = unread
 			.after_expiry
 			.map(|waiter| (cursor.servable.below(unread.end), waiter));
@@ -1606,6 +1610,18 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.state.read().own_publisher(),
 			Inner::Resume(resume, _) => resume.reads_source(waiter),
+		}
+	}
+
+	/// [`Self::reads_source`], once where the track's whole feed starts is known too, whatever this
+	/// subscriber's own live joins still wait on.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn places_as_source(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.state.read().own_publisher() && Consumer::poll_state_start(&cursor.state, waiter).is_ready()
+			}
+			Inner::Resume(resume, _) => resume.places_as_source(waiter),
 		}
 	}
 

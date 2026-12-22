@@ -3802,16 +3802,17 @@ fn an_unjudgeable_gap_does_not_hide_a_fresh_ordered_gap() {
 	assert_eq!(read_now(&mut reader, true), Some(Some(6)));
 }
 
-/// Cache pressure can make one missing run span the old cache floor. A finite
-/// reader gives up only the unjudgeable prefix, keeping the fresh suffix's fill.
+/// A history range is unlimited, however short the track's max age: below a resumed cache's
+/// floor it takes what the cache holds and asks for the rest, since only the publisher knows
+/// whether a group there is still fresh.
 #[test]
 #[cfg(feature = "async")]
-fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
+fn history_is_owed_below_the_cache_floor() {
 	let budget = Duration::from_millis(400);
 	for cached in [false, true] {
-		// A max age past the budget: the default zero one refuses the history as old, as a
-		// fetch of it does, once the live group past the reader's cap arrived.
-		let mut producer = track_producer("test", Info::default().with_max_age(budget * 2));
+		// A max age as long as the budget: the default zero one refuses the history as old,
+		// as a fetch of it does, once the live group past the reader's cap arrived.
+		let mut producer = track_producer("test", Info::default().with_max_age(budget));
 		let requests = producer.requests();
 		producer.received();
 		for key in 0..3 {
@@ -3826,27 +3827,24 @@ fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
 				evict(&producer, key);
 			}
 		}
-		let mut reader = producer.subscribe(Subscription::default().with_max(budget).with_range(0..6));
+		let mut reader = producer.subscribe(Subscription::default().with_range(0..6));
 		let waiter = kio::Waiter::noop();
-		assert_eq!(read_now(&mut reader, false), None);
+		let mut got = Vec::new();
+		while let Some(Some(key)) = read_now(&mut reader, false) {
+			got.push(key);
+		}
 		let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) else {
 			panic!("cached: {cached}: missing history must be requested");
 		};
-		assert_eq!(
-			(fill.start().group, fill.end()),
-			(3, 6),
-			"only fresh history is fetched"
-		);
-		assert_eq!(read_now(&mut reader, false), None, "the fill is still owed");
-		assert_eq!(fill.wanted(), Some(5), "the fresh suffix stays wanted");
-		for key in 3..6 {
+		let missing = if cached { 3 } else { 0 };
+		assert_eq!((fill.start().group, fill.end()), (missing, 6), "cached: {cached}");
+		for key in missing..6 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 			group
 				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
-		let mut got = Vec::new();
 		loop {
 			match read_now(&mut reader, false) {
 				Some(Some(key)) => got.push(key),
@@ -3855,7 +3853,7 @@ fn a_fill_crossing_the_cache_floor_keeps_its_fresh_suffix() {
 			}
 		}
 		got.sort_unstable();
-		assert_eq!(got, [3, 4, 5], "cached: {cached}");
+		assert_eq!(got, [0, 1, 2, 3, 4, 5], "cached: {cached}");
 	}
 }
 
