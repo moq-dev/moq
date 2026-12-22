@@ -36,7 +36,7 @@ const track = route.broadcast.createTrack("messages", { timescale: Moq.Time.Time
 if (!track) throw new Error("track name taken");
 const now = Moq.Time.Timestamp.now();
 const group = track.appendGroup({ payload: new TextEncoder().encode("hello"), timestamp: now });
-group.finish();
+group.finishAt(BigInt(Math.floor(now.value)));
 route.announce();
 ```
 

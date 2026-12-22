@@ -61,3 +61,18 @@ export function refreshTime(track: Moq.Track.Producer, at?: Moq.Time.Timestamp):
 export function frameTime(group: Moq.Group.Producer, at: Moq.Time.Timestamp): Moq.Time.Timestamp {
 	return at.scale === undefined ? Moq.Time.Timestamp.unscaled(group.start) : at;
 }
+
+/** Finish an open group at its latest written tick, preserving untimed compatibility. @internal */
+export function finishLatest(
+	track: Moq.Track.Producer,
+	group: Moq.Group.Producer,
+	at?: Moq.Time.Timestamp,
+): void {
+	const scale = track.timescale;
+	if (!at || at.scale === undefined || !scale) {
+		group.finish();
+		return;
+	}
+	const latest = BigInt(Moq.Time.floorAt(at, scale));
+	group.finishAt(latest < group.start ? group.start : latest);
+}

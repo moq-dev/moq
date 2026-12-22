@@ -3425,7 +3425,7 @@ impl Producer {
 	/// group that expired or arrived partial. Fails with the abort error if the group was
 	/// already aborted.
 	#[deprecated(
-		note = "use finish_at(end), passing the next group's start for live timed tracks or the final start for the last group"
+		note = "use finish_at(next.start) for a live timed group, latest() for a timed final group, or start + 1 for an untimed final group"
 	)]
 	pub fn finish(self) -> Result<Finished> {
 		self.end(None)

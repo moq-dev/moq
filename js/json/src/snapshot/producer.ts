@@ -1,7 +1,7 @@
 import type { Time } from "@moq/net";
 import * as Moq from "@moq/net";
 import { MAX_FRAME_BYTES } from "../limits.ts";
-import { frameTime, noteEdit, refreshTime } from "../time.ts";
+import { finishLatest, frameTime, noteEdit, refreshTime } from "../time.ts";
 
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -232,7 +232,7 @@ export class Producer<T> {
 		// than as a delta with nowhere to put it.
 		this.#encoder.reset();
 		if (finish) {
-			this.#group?.finish();
+			if (this.#group) finishLatest(this.#track, this.#group, this.#at);
 			this.#track.finish();
 		}
 		this.#track.close();

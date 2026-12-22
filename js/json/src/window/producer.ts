@@ -1,7 +1,7 @@
 import type * as Moq from "@moq/net";
 import type { Time } from "@moq/net";
 
-import { frameTime, noteEdit, refreshTime } from "../time.ts";
+import { finishLatest, frameTime, noteEdit, refreshTime } from "../time.ts";
 import type { Span } from "./decoder.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
@@ -204,7 +204,7 @@ export class Producer<T> {
 		this.#unwatch = undefined;
 
 		if (finish) {
-			this.#group?.finish();
+			if (this.#group) finishLatest(this.#track, this.#group, this.#at);
 			this.#track.finish();
 		}
 		this.#track.close();
