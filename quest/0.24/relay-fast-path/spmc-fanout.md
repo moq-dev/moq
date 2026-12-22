@@ -8,7 +8,7 @@ Non-goals: changing wire protocols or public API; eliminating session/transport 
 
 ## Plan
 
-Follows the measured architecture validated in [the spike](/quest/0.24/relay-fast-path/spike.md).
+Follows the measured architecture validated in [the spike](/quest/0.22.x/relay-fast-path-spike.md).
 
 Core design:
 
@@ -28,7 +28,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Spike: lock-free SPMC fanout ring and live-edge fast path](/quest/0.24/relay-fast-path/spike.md) - proves the win across chat, fanout, and video-heavy before implementation
+- [Spike: lock-free SPMC fanout ring and live-edge fast path](/quest/0.22.x/relay-fast-path-spike.md) - proves the win across chat, fanout, and video-heavy before implementation
 
 ## Related
 

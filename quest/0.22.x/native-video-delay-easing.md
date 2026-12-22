@@ -51,7 +51,7 @@ tests need none of its harness. If it has merged, also tighten the bound in its
 `a_cold_join_on_a_bluetooth_output_sounds_in_sync`
 (`rs/moq-audio/src/playout/tests.rs`), which pins today's freeze; otherwise
 measure a cold join through `moq-watch`. Describe native easing in
-`doc/concept/audio-jitter.md`.
+`doc/concept/audio-jitter/SPEC.md`.
 
 Public API: additive on `moq_mux::sync`. Wire: none.
 

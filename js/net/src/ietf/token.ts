@@ -153,7 +153,7 @@ function decode(raw: Uint8Array, setup: boolean): Token {
 			if (setup) throw new ProtocolViolation("AUTHORIZATION TOKEN alias in SETUP");
 			// Section 9.1.3: a cache size of 0 prohibits aliases, so none was ever registered.
 			// Section 8.9 rejects the message, but 0x17 is only a session code (section 12.2),
-			// so the session closes; doc/concept/standard.md records the deviation.
+			// so the session closes; rs/moq-net/INTEROP.md records the deviation.
 			throw new ProtocolViolation("unknown AUTHORIZATION TOKEN alias", {
 				code: IetfSessionCode.UnknownAuthTokenAlias,
 			});

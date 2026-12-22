@@ -92,8 +92,7 @@ pub(crate) trait Backend {
 	}
 
 	/// Flush and collect the tail.
-	#[cfg(test)]
-	#[expect(dead_code, reason = "only the platform backends' tests use it")]
+	#[cfg(all(test, apple))]
 	fn flush_all(&mut self) -> Result<Vec<Encoded>, Error> {
 		self.flush()?;
 		self.receive_all()
@@ -737,6 +736,11 @@ pub(crate) mod test_util {
 	/// second at 30 fps. `None` when the backend `config` names cannot open on
 	/// this machine. rs/moq-android-test keeps a copy over the public API;
 	/// keep the two measuring alike.
+	#[cfg(any(
+		apple,
+		target_os = "windows",
+		all(target_os = "linux", any(feature = "nvidia", feature = "v4l2", feature = "vaapi"))
+	))]
 	pub(crate) fn still_keyframe(config: &crate::encode::Config) -> Option<(usize, String)> {
 		let config = crate::encode::Config {
 			framerate: crate::FrameRate::new(30, 1).expect("30 fps"),

@@ -369,7 +369,7 @@ impl Clock {
 			return;
 		}
 		if pid == Pid::PAT {
-			if let Some(pat) = self.pat.push(packet, &mut 0) {
+			if let Some(psi::PatUpdate::Changed(pat)) = self.pat.push(packet, &mut 0) {
 				let association = pat.programs.into_iter().find(|program| {
 					program.program_number != 0 && self.program.is_none_or(|wanted| wanted == program.program_number)
 				});

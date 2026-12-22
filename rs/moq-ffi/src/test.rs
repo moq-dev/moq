@@ -840,6 +840,54 @@ async fn audio_consumer_drops_a_packet_the_codec_rejects() {
 	broadcast.close().unwrap();
 }
 
+/// Swift polls these calls on a 512 KiB cooperative thread, so opening Opus beneath the
+/// driver's poll frames must fit there even unoptimized. An overflow aborts the process.
+#[test]
+fn opus_opens_on_a_foreign_thread() {
+	use crate::audio::*;
+	std::thread::Builder::new()
+		.name("foreign-audio".into())
+		.stack_size(512 * 1024)
+		.spawn(|| {
+			let broadcast = MoqBroadcastProducer::new().unwrap();
+			let consumer = broadcast.consume().unwrap();
+			let catalogs = pollster::block_on(MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)).unwrap();
+			let _audio = MoqAudioProducer::new(
+				&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
+				MoqAudioProducerOptions {
+					input: MoqAudioEncoderInput {
+						format: MoqAudioSampleFormat::f32(),
+						sample_rate: 48_000,
+						channels: 2,
+					},
+					output: MoqAudioEncoderOutput {
+						codec: MoqAudioCodec::opus(),
+						sample_rate: None,
+						channels: None,
+						bitrate: None,
+						frame_duration: None,
+					},
+					track: Some("tone".into()),
+					bandwidth: None,
+				},
+			)
+			.unwrap();
+			let snapshot = pollster::block_on(catalogs.next()).unwrap().unwrap();
+			pollster::block_on(MoqAudioConsumer::subscribe(
+				&consumer,
+				MoqAudioTrackConfig {
+					id: "tone".into(),
+					rendition: snapshot.audio["tone"].clone(),
+					output: audio_output(),
+				},
+			))
+			.unwrap();
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
 /// PCM written and finished from separate host threads survives the binding's locking and drain.
 #[tokio::test]
 async fn audio_raw_publish_from_many_threads() {

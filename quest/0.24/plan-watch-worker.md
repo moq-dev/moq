@@ -20,7 +20,7 @@ Moved from the lab (m9) to m4 2026-11-13 (maintainer, /quest-plan):
 [watch-worker](/quest/0.24/watch-worker.md) in m4 requires it, and no quest
 requires one in a later milestone. ✅ m4, beside its only consumer, which
 waits for the cut too (rejected: m3, planning ahead of a consumer that cannot
-start; moving watch-worker and watch-decode-gate to the lab).
+start; moving watch-worker to the lab).
 
 Prototype both models on the same pipeline and measure them against each other:
 

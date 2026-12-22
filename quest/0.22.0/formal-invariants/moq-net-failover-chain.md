@@ -30,6 +30,10 @@ Retirement checklist (only after the `klaw` / `klaw::live` checks and their muta
 
 Public API: none. Wire: none.
 
+## Required
+
+- [Spike: one logical track per front](/quest/0.22.0/failover-one-track-spike.md) - decides whether this engine stays or is replaced before anyone proves it
+
 ## Related
 
 - [A route's forwarding and advertising decide reachability in one place](/quest/m4/route-forward-states.md) - extends this failover machine with disappearing claims and returning routes

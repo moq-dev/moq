@@ -2,7 +2,7 @@
 //!
 //! A [`Playout`] reads a [`decode::Consumer`] and places its audio where a
 //! [`sync::Producer`] says each sample is due, so a native player's audio and
-//! video share one clock, as `doc/concept/audio-jitter.md` describes. It holds the
+//! video share one clock, as `doc/concept/audio-jitter/SPEC.md` describes. It holds the
 //! track's jitter target on that clock, anchors each write to when its media is
 //! due, fills holes with silence and skips those too long to fill, plays a
 //! declared silence as comfort noise until the next utterance is due, and resumes

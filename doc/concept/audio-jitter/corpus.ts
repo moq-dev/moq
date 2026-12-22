@@ -1,4 +1,4 @@
-// Builds the conformance corpus described in /concept/audio-jitter.
+// Builds the conformance corpus described in doc/concept/audio-jitter/SPEC.md.
 //
 // Run `bun doc/concept/audio-jitter/corpus.ts` to rewrite the JSON; `corpus.test.ts`
 // fails when the checked-in files no longer match, so the corpus cannot be edited by

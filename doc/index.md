@@ -82,20 +82,21 @@ See the [concepts](/concept/) page for a breakdown of the layering, rationale, a
 
 | Use case | Reach for |
 | --- | --- |
-| Live streaming | Ingest with [OBS](/bin/obs), [RTMP](/bin/rtmp), or [SRT](/bin/srt); distribute with [moq-relay](/bin/relay/); watch with [`<moq-watch>`](/lib/js/watch); keep legacy players via [HLS](/bin/hls). |
-| Conferencing | [`@moq/room`](/lib/js/room) for the roster, [`<moq-publish>`](/lib/js/publish) and [`<moq-watch>`](/lib/js/watch) in the browser, plus [WebRTC](/bin/webrtc) for WHIP/WHEP clients. |
-| Voice and video AI | Server-side media in [Rust](/lib/rs/) or [Python](/lib/py/), faster-than-real-time playback in the browser. See [MoQ for AI](/concept/use-case/ai). |
-| Real-time data | Chat, game state, telemetry, and control channels over the same relays with [`moq-net`](/lib/rs/moq-net) or [`@moq/net`](/lib/js/net). |
-| Interactive streams | Media down, input up. [MoQ Boy](/bin/demo) is a crowd-controlled Game Boy built this way. |
+| [Robotics](/concept/use-case/robotics) | Pull-based multi-camera uplinks, priority controls, and telemetry with [`moq-video`](/lib/rs/moq-video), [`moq-net`](/lib/rs/moq-net), and [`<moq-watch>`](/lib/js/watch). |
+| [Voice and video AI](/concept/use-case/ai) | Server-side media in [Rust](/lib/rs/) or [Python](/lib/py/), faster-than-real-time playback in the browser. |
+| [Interactive streams](/concept/use-case/interactive) | Sub-second video down, bids or controls up over [`@moq/json`](/lib/js/json). See [MoQ Boy](/bin/demo#moq-boy). |
+| [Conferencing](/concept/use-case/conferencing) | [`@moq/room`](/lib/js/room) for the roster, [`<moq-publish>`](/lib/js/publish) and [`<moq-watch>`](/lib/js/watch) in the browser, plus [WebRTC](/bin/webrtc) for WHIP/WHEP clients. |
+| [Live streaming](/concept/use-case/distribution) | Ingest with [OBS](/bin/obs), [RTMP](/bin/rtmp), or [SRT](/bin/srt); distribute with [moq-relay](/bin/relay/); watch with [`<moq-watch>`](/lib/js/watch); keep legacy players via [HLS](/bin/hls). |
 
 ## Start here
 
 | Goal | Next step |
 | --- | --- |
 | Try MoQ locally | [Quick start](/setup/) starts a relay, publisher, and web player. |
-| Add MoQ to an application | [Choose a library](/lib/) and find an [example](/setup/examples) to adapt. |
+| Add MoQ to an application | [Choose a library](/lib/), [React/Vue/Svelte integration](/lib/js/frameworks), and [examples](/setup/examples). |
+| Secure & tune your app | [Authentication guide](/guide/auth) and [Media & latency](/guide/media). |
 | Use existing media tools | [Applications](/bin/) covers the CLI, OBS, GStreamer, and gateways. |
-| Operate a relay | [Install](/setup/install), then [deploy](/setup/prod); [inspect](/bin/inspect) it when running. |
+| Host & operate a relay | [Hosting & proxies](/setup/hosting), [Install](/setup/install), and [Production](/setup/prod); [inspect](/bin/inspect) when running. |
 | Understand a feature | [Concepts](/concept/) explains the layers and links to the [drafts](/draft/). |
 | Diagnose a problem | [Troubleshooting](/setup/troubleshooting) points to the relevant diagnostics. |
 | Contribute to MoQ | [Repository map](/setup/repository) locates source and tests; [Development](/setup/dev) covers the workflow. |

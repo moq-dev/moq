@@ -33,6 +33,10 @@ Retirement checklist (only after the `klaw` check and its mutants/witnesses pass
 
 Public API: none. Wire: none.
 
+## Required
+
+- [Spike: one logical track per front](/quest/0.22.0/failover-one-track-spike.md) - decides whether this engine stays or is replaced before anyone proves it
+
 ## Closes
 
 - [#11099](https://github.com/moq-dev/moq/issues/11099)

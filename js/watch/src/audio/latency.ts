@@ -22,7 +22,7 @@ export interface Target {
  * The advertised span is a floor rather than an addend, because the receiver's measurement already
  * contains the publisher's batching. The catalog delay is an addend, because the measurement is
  * taken against the track's own fastest frame and cancels any offset between tracks. See
- * doc/concept/audio-jitter.md.
+ * doc/concept/audio-jitter/SPEC.md.
  */
 export function target(props: Target): Duration {
 	const delay = playoutDelay(props);

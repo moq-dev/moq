@@ -110,7 +110,7 @@ pub(crate) struct Stream {
 	/// ceiling the picture resizes below in band, so it says nothing a device
 	/// could refuse.
 	#[cfg_attr(
-		not(all(target_os = "linux", feature = "nvidia")),
+		not(any(test, all(target_os = "linux", feature = "nvidia"))),
 		expect(dead_code, reason = "only NVDEC checks a size before the first keyframe")
 	)]
 	pub size: Option<Size>,
@@ -201,15 +201,6 @@ pub(crate) trait Backend {
 
 	/// Flush and collect the tail.
 	#[cfg(test)]
-	#[cfg_attr(
-		not(any(
-			apple,
-			feature = "openh264",
-			feature = "vpx",
-			all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
-		)),
-		expect(dead_code, reason = "only backend tests that drain delayed frames use this helper")
-	)]
 	fn flush_all(&mut self) -> Result<Vec<Frame>, Error> {
 		self.flush()?;
 		self.receive_all()
