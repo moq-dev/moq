@@ -71,9 +71,9 @@ use kodecs_v4l::sys::{
 use moq_net::Timestamp;
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Encoded, keyframe_annexb};
-use crate::v4l2::{self, Dequeue, Device, Dir, Planes, Queue, Rect, Request, Role};
-use crate::{Error, Frame, Size, Surface};
+use super::{Backend, Choice, Encoded, keyframe_annexb};
+use crate::v4l2::{self, Dequeue, Device, Dir, Engine, Planes, Queue, Rect, Request, Role};
+use crate::{Error, Frame, FrameRate, I420, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
 
@@ -90,10 +90,49 @@ fn role(codec: Codec) -> Role {
 	}
 }
 
-/// `libnvv4l2`'s controls (`V4L2_CID_MPEG_BASE + 514` and `+ 535` in `v4l2_nv_extensions.h`):
-/// how many frames apart IDR pictures fall, and whether each carries the parameter sets.
+/// `libnvv4l2`'s controls, as offsets from `V4L2_CID_MPEG_BASE` in `v4l2_nv_extensions.h`: how
+/// many frames apart IDR pictures fall, whether each carries the parameter sets, whether the SPS
+/// carries a VUI, and whether that VUI says the samples are full range.
 const V4L2_CID_MPEG_VIDEO_IDR_INTERVAL: u32 = 0x0099_0900 + 514;
 const V4L2_CID_MPEG_VIDEOENC_INSERT_SPS_PPS_AT_IDR: u32 = 0x0099_0900 + 535;
+const V4L2_CID_MPEG_VIDEOENC_INSERT_VUI: u32 = 0x0099_0900 + 546;
+const V4L2_CID_MPEG_VIDEOENC_EXTENDED_COLORFORMAT: u32 = 0x0099_0900 + 548;
+
+/// Whether this process's Jetson can encode, from the first open that has to know.
+static ENGINE: Engine = Engine::new();
+
+/// Encode one picture on the Jetson's engine.
+fn try_engine() -> Result<(), Error> {
+	let size = Size::new(320, 240);
+	let config = Config {
+		// Named, which opens without asking for the verdict this is for.
+		backend: Choice::Named(NAME.to_owned()),
+		..Config::new(size.width, size.height, FrameRate::integer(30))
+	};
+	answers(V4l2::open(&config)?.as_mut(), size)
+}
+
+/// Whether `encoder`, opened at `size`, gives back an access unit for a picture.
+fn answers(encoder: &mut dyn Backend, size: Size) -> Result<(), Error> {
+	let grey = I420::new(size, vec![0x80; I420::len(size)?])?;
+	encoder.encode(&Frame::new(Timestamp::from_micros(0)?, Surface::I420(grey)), false)?;
+	encoder.flush()?;
+	match encoder.receive()? {
+		Some(_) => Ok(()),
+		None => Err(Error::codec(anyhow::anyhow!("a picture encoded to no access unit"))),
+	}
+}
+
+/// Whether the node [`V4l2::open`] would pick for `codec` honors a cut, or there is none to pick.
+pub(super) fn always_cuts(codec: Codec, device: &crate::Device) -> bool {
+	v4l2::open(&role(codec), device.video()).map_or(true, |device| takes_cuts(&device))
+}
+
+/// Whether `device` takes a keyframe request. `libnvv4l2` answers no `VIDIOC_QUERYCTRL`; its
+/// request is the one in `v4l2_nv_extensions.h`.
+fn takes_cuts(device: &Device) -> bool {
+	device.jetson() || device.has_control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME)
+}
 
 /// Raw frames the driver may hold at once. Enough to keep the hardware fed
 /// while the caller converts the next frame, and no more: every buffer is a
@@ -187,6 +226,10 @@ impl V4l2 {
 
 		let role = role(config.codec);
 		let device = v4l2::open(&role, config.device.video())?;
+		// A caller that named this backend gets it, and any fault at the first frame.
+		if device.jetson() && !matches!(config.backend, Choice::Named(_)) {
+			ENGINE.check(try_engine)?;
+		}
 
 		let codec = config.codec;
 		// The name this node takes the codec under, which `open` checked it offers.
@@ -656,7 +699,26 @@ impl Backend for V4l2 {
 /// driver has a ceiling control, and is put back when the driver refuses the
 /// ceiling, so a ceiling that does not take leaves the floor as it was. A
 /// floor `qp` asks for itself stays set either way.
+///
+/// A Jetson takes both bounds in one control and reads neither back, so they are reported
+/// unconfirmed.
 fn set_qp(device: &Device, codec: Codec, qp: Qp) -> String {
+	if device.jetson() {
+		if qp == Qp::default() {
+			return String::new();
+		}
+		let outcome = match device.set_qp_range(qp.min, qp.max) {
+			Ok(()) => "unconfirmed",
+			Err(err) => {
+				tracing::warn!(encoder = NAME, %err, "the Jetson's encoder refused the quantizer bounds");
+				"refused"
+			}
+		};
+		return [("floor", qp.min), ("ceiling", qp.max)]
+			.into_iter()
+			.filter_map(|(name, value)| Some(format!(", QP {name} {} {outcome}", value?)))
+			.collect();
+	}
 	// Each codec has its own pair: an H.265 encoder never reads the H.264 one.
 	let (floor_id, ceiling_id) = match codec {
 		Codec::H265 => (V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP),
@@ -939,6 +1001,18 @@ fn configure(device: &Device, config: &Config) -> Result<Settings, Error> {
 			V4L2_CID_MPEG_VIDEO_IDR_INTERVAL,
 			config.keyframe_interval().min(i32::MAX as u32) as i32,
 		)?;
+		// Without a VUI the stream names no colour at all, and a decoder guesses one from the size.
+		// It is filled from the colorimetry of the raw format, except the range, which has a control
+		// of its own.
+		let full = config.resolved_color().range == crate::color::Range::Full;
+		let described = device.try_control(V4L2_CID_MPEG_VIDEOENC_INSERT_VUI, 1)
+			&& (!full || device.try_control(V4L2_CID_MPEG_VIDEOENC_EXTENDED_COLORFORMAT, 1));
+		if !described {
+			tracing::warn!(
+				encoder = NAME,
+				"the Jetson's encoder takes no colour description; players will guess the stream's colour"
+			);
+		}
 	}
 	if !repeat {
 		tracing::warn!(
@@ -951,8 +1025,7 @@ fn configure(device: &Device, config: &Config) -> Result<Settings, Error> {
 	// A driver without the control keeps to `V4L2_CID_MPEG_VIDEO_GOP_SIZE`
 	// alone, so every group falls on its boundary rather than the caller's.
 	// Said once here; each refused cut then names the backend in its error.
-	// `libnvv4l2` answers no `VIDIOC_QUERYCTRL`; its request is the one in `v4l2_nv_extensions.h`.
-	let cuts = device.jetson() || device.has_control(V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME);
+	let cuts = takes_cuts(device);
 	if !cuts {
 		tracing::info!(
 			encoder = NAME,
@@ -1263,7 +1336,12 @@ mod tests {
 		};
 		let controls = encoder.applied().controls;
 		for name in ["floor", "ceiling"] {
-			assert!(reached(&controls, name), "{name}: {controls}");
+			// A Jetson reads no bound back; `a_qp_ceiling_keeps_a_still_keyframe_sharp` sees it act.
+			let taken = crate::v4l2::jetson_codecs() && controls.contains(&format!("QP {name} "));
+			assert!(
+				taken && !controls.contains("refused") || reached(&controls, name),
+				"{name}: {controls}"
+			);
 		}
 	}
 
@@ -1616,6 +1694,80 @@ mod tests {
 		}
 	}
 
+	/// An encoder that takes a picture without coding it, as a Jetson's does where a container
+	/// leaves the engines out, does not pass for one that works.
+	#[test]
+	fn only_an_encoder_that_codes_the_picture_answers() {
+		use super::super::{open, probe};
+
+		let config = Config {
+			backend: Choice::Named("kodecs-h264".to_owned()),
+			..config(320, 240, 30)
+		};
+		let mut encoder = open(&config).expect("open the software encoder");
+		answers(encoder.as_mut(), config.size()).expect("a software encoder answers");
+
+		let _exclusive = probe::exclusive();
+		probe::lose_tail();
+		let config = Config {
+			backend: Choice::Named(probe::NAME.to_owned()),
+			..config
+		};
+		let mut encoder = open(&config).expect("open the probe");
+		assert!(answers(encoder.as_mut(), config.size()).is_err());
+	}
+
+	/// Pictures the CPU writes into the encoder's reused buffers are the ones coded, with none of
+	/// the previous picture's bytes: the hardware reads through the CPU's caches. Skips on a host
+	/// without a Jetson's codecs.
+	#[test]
+	fn cpu_frames_reach_the_jetson_encoder() {
+		use crate::decode::backend::{self as decode, Codec as DecodeCodec};
+
+		if !crate::v4l2::jetson_codecs() {
+			return;
+		}
+		let size = Size::new(320, 240);
+		let config = Config {
+			backend: Choice::Named(NAME.into()),
+			..config(size.width, size.height, 30)
+		};
+		let mut encoder = V4l2::open(&config).expect("open the encoder");
+		let luma = |index: usize| [40u8, 200][index % 2];
+		let mut units = Vec::new();
+		for index in 0..40 {
+			let mut data = vec![128u8; I420::len(size).unwrap()];
+			data[..size.pixels() as usize].fill(luma(index));
+			let picture = Surface::I420(I420::new(size, data).unwrap());
+			encoder
+				.encode(&Frame::new(micros(index as u64 * 33_333), picture), false)
+				.expect("encode");
+			units.extend(encoder.receive_all().expect("receive"));
+		}
+		units.extend(encoder.flush_all().expect("flush"));
+
+		let config = crate::decode::Config {
+			backend: crate::decode::Backend::Named(NAME.into()),
+			..crate::decode::Config::new()
+		};
+		let mut decoder = decode::open(&DecodeCodec::H264.into(), &config).expect("open the decoder");
+		let mut pictures = Vec::new();
+		for unit in units {
+			pictures.extend(
+				decoder
+					.decode_all(unit.payload, unit.timestamp, unit.keyframe)
+					.expect("decode"),
+			);
+		}
+		pictures.extend(decoder.flush_all().expect("decoder flush"));
+		assert_eq!(pictures.len(), 40, "pictures went missing");
+		for (index, picture) in pictures.iter().enumerate() {
+			let i420 = picture.surface.to_i420().unwrap();
+			let stale = i420.y().iter().filter(|&&y| y.abs_diff(luma(index)) > 40).count();
+			assert_eq!(stale, 0, "picture {index} carries samples of the one before it");
+		}
+	}
+
 	/// A flush that starts with a size change still pending gives back every picture: the old
 	/// size's end of sequence is not taken for the end of the stream, so the picture after the
 	/// change is not dropped. Skips on a host without a Jetson's codecs.
@@ -1742,6 +1894,18 @@ mod tests {
 		assert!(
 			parameters(&units[0].payload),
 			"{codec:?}: the first keyframe carries no SPS"
+		);
+		// The transfer curves of BT.601 and BT.709 are one curve under two code points.
+		let declared = match codec {
+			Codec::H264 => moq_mux::codec::h264::config(&units[0].payload),
+			Codec::H265 => moq_mux::codec::h265::config(&units[0].payload),
+		};
+		let color = declared.expect("parameter sets").color;
+		let color = color.unwrap_or_else(|| panic!("{codec:?}: the SPS describes no colour"));
+		assert_eq!(
+			(color.primaries, color.matrix),
+			(Some(6), Some(6)),
+			"{codec:?}: {color:?}"
 		);
 		assert!(encoder.can_cut(), "{codec:?}: the encoder takes no keyframe request");
 		assert!(units[CUT as usize].keyframe, "{codec:?}: the cut did not key");

@@ -550,7 +550,7 @@ fn capture_tracks<E: CatalogExt>(
 ) -> Result<Vec<moq_net::track::Producer>, Error> {
 	// Advertised only when every backend the encoder may open honors a cut, since the info
 	// is fixed before the capture learns which one it got.
-	let ratio = super::backend::always_cuts(options.codec, &options.backend).then_some(REFRESH);
+	let ratio = super::backend::always_cuts(options.codec, &options.backend, &options.device).then_some(REFRESH);
 	let refresh = moq_net::track::Refresh::default().with_ratio(ratio);
 	let mut tracks: Vec<moq_net::track::Producer> = Vec::with_capacity(options.renditions.len() + 1);
 	// Each rung takes the priority one below the rendition under it, as `Options::lower` does,

@@ -44,8 +44,8 @@ use kodecs_v4l::sys::{V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, V4L2_DEC_CMD_START, V4L2
 use moq_net::Timestamp;
 
 use super::submitted::Submitted;
-use super::{Backend, Codec, Config, Stream};
-use crate::v4l2::{self, Dequeue, Device, Dir, Format, Linear, Planes, Queue, Rect, Request, Role};
+use super::{Backend, Choice, Codec, Config, Stream};
+use crate::v4l2::{self, Dequeue, Device, Dir, Engine, Format, Linear, Planes, Queue, Rect, Request, Role};
 use crate::{Error, Frame, Output, Size, Surface};
 
 pub(crate) const NAME: &str = "v4l2";
@@ -72,10 +72,47 @@ const V4L2_CID_MPEG_VIDEO_DISABLE_COMPLETE_FRAME_INPUT: u32 = 0x0099_0900 + 515;
 /// Access units the driver may hold at once.
 const CODED_BUFFERS: u32 = 4;
 
-/// Bytes to reserve per access unit. The catalog does not reach a backend, so
-/// there is no resolution to size this from, and one megabyte clears a 1080p
-/// keyframe at any bitrate worth sending over a network.
+/// Bytes to reserve per access unit. The stream's resolution is not known until
+/// its first keyframe, and one megabyte clears a 1080p keyframe at any bitrate
+/// worth sending over a network.
 const CODED_SIZE: u32 = 1024 * 1024;
+
+/// The same on a Jetson, which decodes 4K: the most our own V4L2 encoder reserves for an access
+/// unit, and what `00_video_decode` gives every stream (4,000,000 bytes).
+const JETSON_CODED_SIZE: u32 = 4 * 1024 * 1024;
+
+/// The first picture [`answers`] decodes: a flat grey 160x144 IDR, no smaller than a picture a
+/// Jetson is known to decode.
+///
+/// ```text
+/// ffmpeg -f lavfi -i "color=c=gray:s=160x144:r=30" -frames:v 1 -c:v libx264 -profile:v baseline \
+///     -x264-params "keyint=1:bframes=0:no-info=1:slices=1" -bsf:v "filter_units=remove_types=6" \
+///     -pix_fmt yuv420p -f h264 keyframe.h264
+/// ```
+const KEYFRAME: &[u8] = include_bytes!("v4l2/keyframe.h264");
+
+/// Whether this process's Jetson can decode, from the first open that has to know.
+static ENGINE: Engine = Engine::new();
+
+/// Decode one picture on the Jetson's engine, read out through the VIC.
+fn try_engine() -> Result<(), Error> {
+	let config = Config {
+		// Named, which opens without asking for the verdict this is for.
+		backend: Choice::Named(NAME.to_owned()),
+		..Config::new()
+	};
+	answers(V4l2::open(&Codec::H264.into(), &config)?.as_mut())
+}
+
+/// Whether `decoder` gives back [`KEYFRAME`]'s picture.
+fn answers(decoder: &mut dyn Backend) -> Result<(), Error> {
+	decoder.decode(Bytes::from_static(KEYFRAME), Timestamp::from_micros(0)?, true)?;
+	decoder.flush()?;
+	match decoder.receive()? {
+		Some(_) => Ok(()),
+		None => Err(Error::codec(anyhow::anyhow!("a keyframe decoded to no picture"))),
+	}
+}
 
 /// Pictures to allocate beyond the driver's stated minimum, so a caller holding
 /// a frame or two does not stall decoding.
@@ -182,6 +219,10 @@ impl V4l2 {
 		};
 
 		let device = v4l2::open(&role, config.device.video())?;
+		// A caller that named this backend gets it, and any fault at the first picture.
+		if device.jetson() && !matches!(config.backend, Choice::Named(_)) {
+			ENGINE.check(try_engine)?;
+		}
 		// The name this node takes the codec under, which `open` checked it offers.
 		let offered = device.formats(Dir::Output)?;
 		let input = role
@@ -202,7 +243,10 @@ impl V4l2 {
 				// only a hint for how large a coded buffer to allocate, which the
 				// explicit `sizeimage` overrides anyway.
 				size: Size::new(1920, 1088),
-				sizeimage: Some(CODED_SIZE),
+				sizeimage: Some(match device.jetson() {
+					true => JETSON_CODED_SIZE,
+					false => CODED_SIZE,
+				}),
 				color: None,
 			},
 		)?;
@@ -802,3 +846,6 @@ impl Backend for V4l2 {
 		NAME
 	}
 }
+
+#[cfg(test)]
+mod test;

@@ -850,7 +850,7 @@ mod tests {
 	/// frame of which has to come through.
 	#[cfg_attr(
 		all(target_os = "linux", not(any(feature = "nvidia", feature = "v4l2"))),
-		allow(dead_code, reason = "only the hardware codecs' tests fetch a rung")
+		expect(dead_code, reason = "only the hardware codecs' tests fetch a rung")
 	)]
 	async fn fetch_rung(config: Config) {
 		let source = source_broadcast(2, 5);

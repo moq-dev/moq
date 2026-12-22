@@ -25,6 +25,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Size;
+use crate::frame::Cache;
 
 /// The surface library, with no version suffix and then with the one JetPack ships.
 const SURFACE: [&str; 2] = ["libnvbufsurface.so", "libnvbufsurface.so.1.0.0"];
@@ -576,6 +577,10 @@ unsafe impl Send for Owned {}
 /// in flight, beyond which a returned surface is freed instead.
 const IDLE_LIMIT: usize = 8;
 
+/// Sizes a pool keeps scaled surfaces for, the count the other platforms' scalers keep: enough
+/// for a large rendition ladder, without retaining every size a resized window went through.
+const SCALED_LIMIT: usize = 16;
+
 /// Pitch-linear NV12 surfaces of one size and colour format, which the VIC copies Jetson pictures
 /// into: decoded frames out of the decoder's block-linear buffers, and scaled frames out of other
 /// surfaces. The format is the source's (see [`Lib::pooled_format`]), so neither copy converts
@@ -588,6 +593,8 @@ pub(crate) struct Pool {
 	size: Size,
 	format: c_int,
 	idle: Mutex<Vec<Owned>>,
+	/// Pools of this one's surfaces scaled to other sizes, freed with it when its stream ends.
+	scaled: Mutex<Cache<Size, Arc<Pool>>>,
 }
 
 impl Pool {
@@ -597,12 +604,19 @@ impl Pool {
 			size,
 			format,
 			idle: Mutex::new(Vec::new()),
+			scaled: Mutex::new(Cache::new(SCALED_LIMIT)),
 		})
 	}
 
-	/// The size of every surface the pool hands out.
-	pub(crate) fn size(&self) -> Size {
-		self.size
+	/// The pool for this one's surfaces scaled to `size`, in the same colour format, so the VIC
+	/// scales the samples without converting them.
+	fn scaled(&self, size: Size) -> Arc<Pool> {
+		let mut scaled = self.scaled.lock().unwrap_or_else(|poison| poison.into_inner());
+		let Ok(pool) = scaled.get_or_insert_with(size, || {
+			Ok::<_, std::convert::Infallible>(Pool::new(self.lib, size, self.format))
+		});
+		let pool = pool.lock().unwrap_or_else(|poison| poison.into_inner());
+		pool.clone()
 	}
 
 	/// The colour format of every surface the pool hands out.
@@ -725,6 +739,11 @@ impl Nvmm {
 	/// The surface's size, which is its pool's.
 	pub(crate) fn size(&self) -> Size {
 		self.pool.size
+	}
+
+	/// An unwritten surface of `size` to scale this one into, in this one's colour format.
+	pub(crate) fn take_scaled(&self, size: Size) -> io::Result<Nvmm> {
+		self.pool.scaled(size).take()
 	}
 
 	/// The surface's colour format, which is its pool's.

@@ -332,7 +332,7 @@ impl DmaBuf {
 	/// The producer's own surface, when it is a `T`.
 	#[cfg_attr(
 		not(all(target_os = "linux", feature = "v4l2")),
-		allow(dead_code, reason = "only the Jetson's codecs take a producer's surface as it is")
+		expect(dead_code, reason = "only the Jetson's codecs take a producer's surface as it is")
 	)]
 	pub(crate) fn producer<T: 'static>(&self) -> Option<&T> {
 		self.inner.as_any()?.downcast_ref()
@@ -1316,21 +1316,22 @@ pub(crate) fn deinterleave_uv(uv: &[u8], u: &mut [u8], v: &mut [u8]) {
 
 /// A bounded least-recently-used cache that never evicts a value in use.
 ///
-/// Both GPU scalers want the same thing: the object that does the scaling is
+/// The GPU scalers want the same thing: the object that does the scaling is
 /// expensive to build, cheap to reuse, and not safe to drive from two threads at
 /// once, while a rendition ladder resizes on a thread per rung. So each key owns
 /// a serialized value, rungs share rather than contend, and a long-lived process
-/// does not retain every size it has ever seen.
-#[cfg(any(apple, target_os = "windows"))]
-struct Cache<K, T> {
+/// does not retain every size it has ever seen. A Jetson keeps its pools of scaled
+/// surfaces the same way.
+#[cfg(any(apple, target_os = "windows", all(target_os = "linux", feature = "v4l2")))]
+pub(crate) struct Cache<K, T> {
 	values: std::collections::HashMap<K, std::sync::Arc<std::sync::Mutex<T>>>,
 	order: std::collections::VecDeque<K>,
 	capacity: usize,
 }
 
-#[cfg(any(apple, target_os = "windows"))]
+#[cfg(any(apple, target_os = "windows", all(target_os = "linux", feature = "v4l2")))]
 impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
-	fn new(capacity: usize) -> Self {
+	pub(crate) fn new(capacity: usize) -> Self {
 		Self {
 			values: std::collections::HashMap::new(),
 			order: std::collections::VecDeque::new(),
@@ -1338,7 +1339,7 @@ impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
 		}
 	}
 
-	fn get_or_insert_with<E>(
+	pub(crate) fn get_or_insert_with<E>(
 		&mut self,
 		key: K,
 		create: impl FnOnce() -> Result<T, E>,
@@ -1378,9 +1379,27 @@ impl<K: Clone + Eq + std::hash::Hash, T> Cache<K, T> {
 	}
 }
 
-#[cfg(all(test, any(apple, target_os = "windows")))]
+#[cfg(all(test, any(apple, target_os = "windows", all(target_os = "linux", feature = "v4l2"))))]
 mod cache_tests {
 	use super::Cache;
+
+	/// Every frame of a ladder scales to each rung's size in turn, the order that defeats a
+	/// least-recently-used cache one entry too small.
+	#[test]
+	fn a_ladder_builds_each_size_once() {
+		let mut cache = Cache::new(16);
+		let mut built = 0;
+		for _frame in 0..3 {
+			for rung in 0..16 {
+				let value = cache.get_or_insert_with(rung, || {
+					built += 1;
+					Ok::<_, ()>(())
+				});
+				drop(value.unwrap());
+			}
+		}
+		assert_eq!(built, 16);
+	}
 
 	#[test]
 	fn evicts_the_least_recently_used_idle_value() {

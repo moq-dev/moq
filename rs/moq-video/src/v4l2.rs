@@ -26,7 +26,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kodecs_v4l::sys::{
@@ -269,6 +269,44 @@ pub(crate) fn jetson_codecs() -> bool {
 	jetson_lib().is_ok() && nv::NODES.iter().all(|node| Path::new(node).exists())
 }
 
+/// Whether the engine behind a Jetson's codec node works, tested once per process.
+///
+/// A container can hold the nodes and the libraries without the engines: opening, formats and
+/// buffers all succeed there, and only a coded frame tells. Automatic selection has to know before
+/// it settles on this backend, so the first open pays for one frame and every later one shares the
+/// answer.
+pub(crate) struct Engine(OnceLock<Result<(), String>>);
+
+impl Engine {
+	pub(crate) const fn new() -> Self {
+		Self(OnceLock::new())
+	}
+
+	/// The verdict of `test`, which runs only on the first call. Calls made meanwhile wait for it.
+	pub(crate) fn check(&self, test: impl FnOnce() -> Result<(), Error>) -> Result<(), Error> {
+		self.0
+			.get_or_init(|| test().map_err(|err| err.to_string()))
+			.clone()
+			.map_err(|err| Error::codec(anyhow::anyhow!("the Jetson's codec engine does not work: {err}")))
+	}
+}
+
+/// `libnvv4l2`'s control bounding the quantizer (`V4L2_CID_MPEG_BASE + 539` in
+/// `v4l2_nv_extensions.h`), which takes a [`QpRange`].
+const V4L2_CID_MPEG_VIDEOENC_QP_RANGE: u32 = 0x0099_0900 + 539;
+
+/// `QP_RETAIN_VAL`, which keeps a bound as it was.
+const QP_RETAIN: u32 = u32::MAX;
+
+/// `v4l2_ctrl_video_qp_range`: a minimum and maximum per frame type.
+#[repr(C)]
+struct QpRange {
+	i: [u32; 2],
+	p: [u32; 2],
+	b: [u32; 2],
+	_reserved: [u8; 8],
+}
+
 /// An open V4L2 M2M device node.
 pub(crate) struct Device {
 	node: Node,
@@ -362,7 +400,7 @@ impl Device {
 		// stays valid for the call, which is the only thing the driver needs.
 		match &self.node {
 			Node::Kernel(file) => unsafe { kodecs_v4l::v4l2::ioctl(file.as_raw_fd(), request, arg) },
-			#[allow(clippy::unnecessary_cast, reason = "`_IOC_TYPE` is `c_int` on musl")]
+			// `_IOC_TYPE` is a `c_int` on musl.
 			Node::Jetson(fd) => unsafe { fd.ioctl(request as std::ffi::c_ulong, arg) },
 		}
 	}
@@ -372,6 +410,12 @@ impl Device {
 	///
 	/// A Jetson node's buffers are not mapped through the node: `libnvv4l2` exports each plane as
 	/// a DMA-BUF, and that descriptor is what maps, at the same offset.
+	///
+	/// The mapping is cached and needs no maintenance around the hardware's access, which
+	/// `NvBufSurfaceSyncForDevice` refuses for a mapping `NvBufSurfaceMap` did not make. The
+	/// surface libraries a Jetson node needs arrived with L4T r34, whose oldest board is a Xavier,
+	/// and from Xavier on NVIDIA's devices read through the CPU's caches ("I/O Coherency" in the
+	/// CUDA for Tegra guide). `cpu_frames_reach_the_jetson_encoder` holds an encoder to it.
 	///
 	/// # Safety
 	///
@@ -420,13 +464,41 @@ impl Device {
 		let mut control = v4l2_ext_control::zeroed();
 		control.id = id;
 		control.__bindgen_anon_1.value = value;
+		// SAFETY: a plain value points at nothing.
+		unsafe { self.set_ext(control) }
+	}
+
+	/// Set one control through `VIDIOC_S_EXT_CTRLS`.
+	///
+	/// # Safety
+	///
+	/// A control that takes a pointer must hold one to the struct it is defined for, valid for the
+	/// call.
+	unsafe fn set_ext(&self, mut control: v4l2_ext_control) -> std::io::Result<()> {
 		let mut controls = v4l2_ext_controls::zeroed();
-		controls.__bindgen_anon_1.ctrl_class = id & 0xffff_0000;
+		controls.__bindgen_anon_1.ctrl_class = control.id & 0xffff_0000;
 		controls.count = 1;
 		controls.controls = &mut control;
 		// SAFETY: `VIDIOC_S_EXT_CTRLS` takes a `v4l2_ext_controls`, whose one control lives for
 		// the call.
 		unsafe { self.ioctl(vidioc::VIDIOC_S_EXT_CTRLS, &mut controls) }
+	}
+
+	/// Bound the quantizer of every frame type a Jetson's encoder codes. `None` keeps the
+	/// encoder's own bound. Taken only between the formats and the buffers.
+	pub(crate) fn set_qp_range(&self, min: Option<u8>, max: Option<u8>) -> Result<(), Error> {
+		let (min, max) = (min.map_or(QP_RETAIN, u32::from), max.map_or(QP_RETAIN, u32::from));
+		let mut range = QpRange {
+			i: [min, max],
+			p: [min, max],
+			b: [min, max],
+			_reserved: [0; 8],
+		};
+		let mut control = v4l2_ext_control::zeroed();
+		control.id = V4L2_CID_MPEG_VIDEOENC_QP_RANGE;
+		control.__bindgen_anon_1.string = (&raw mut range).cast();
+		// SAFETY: the control takes a `v4l2_ctrl_video_qp_range`, which outlives the call.
+		unsafe { self.set_ext(control) }.map_err(|err| self.err("S_EXT_CTRLS QP_RANGE", err))
 	}
 
 	/// Wrap an ioctl failure with the node and the operation that failed.
@@ -936,13 +1008,13 @@ impl Queue {
 		unsafe { std::slice::from_raw_parts(mapping.ptr.as_ptr(), mapping.len) }
 	}
 
-	/// One plane of a dequeued buffer from where its payload starts, which a
-	/// driver that puts a header on the plane reports through `data_offset`.
 	/// The DMA-BUF a Jetson node's plane maps through, which is how the hardware names it.
 	fn dmabuf(&self, index: u32, plane: usize) -> Option<RawFd> {
 		self.buffers.get(index as usize)?.get(plane)?.dmabuf
 	}
 
+	/// One plane of a dequeued buffer from where its payload starts, which a
+	/// driver that puts a header on the plane reports through `data_offset`.
 	pub(crate) fn payload(&self, buffer: &Dequeued, plane: usize) -> &[u8] {
 		let mapping = self.plane(buffer.index, plane);
 		&mapping[(buffer.data_offset[plane] as usize).min(mapping.len())..]
@@ -1572,36 +1644,10 @@ pub(crate) fn nvmm(buffer: &DmaBuf) -> Option<&nvbuf::Nvmm> {
 	buffer.producer()
 }
 
-/// Pools for scaled frames, one per size and colour format: few, since a stream scales to the
-/// handful of sizes its renditions use. A scaled surface keeps its source's format, so the VIC
-/// scales the samples without converting them.
-static SCALED: Mutex<Vec<Arc<nvbuf::Pool>>> = Mutex::new(Vec::new());
-
-/// Pools kept for scaled frames before the oldest is dropped.
-const SCALED_POOLS: usize = 4;
-
 /// Scale a Jetson surface to `size` on the VIC, into a new surface.
 pub(crate) fn resize(source: &nvbuf::Nvmm, size: Size) -> Result<DmaBuf, Error> {
-	let lib = nvbuf::lib().ok_or_else(|| Error::Unsupported("libnvbufsurftransform is not loaded".into()))?;
-	let pool = {
-		let mut pools = SCALED.lock().unwrap_or_else(|poison| poison.into_inner());
-		match pools
-			.iter()
-			.position(|pool| pool.size() == size && pool.format() == source.format())
-		{
-			Some(at) => pools[at].clone(),
-			None => {
-				if pools.len() >= SCALED_POOLS {
-					pools.remove(0);
-				}
-				let pool = nvbuf::Pool::new(lib, size, source.format());
-				pools.push(pool.clone());
-				pool
-			}
-		}
-	};
-	let mut scaled = pool
-		.take()
+	let mut scaled = source
+		.take_scaled(size)
 		.map_err(|err| Error::codec(anyhow::anyhow!("NvBufSurfaceAllocate: {err}")))?;
 	scaled
 		.fill_from(source)
@@ -1716,6 +1762,19 @@ mod tests {
 				sizeimage: stride * rows * 3 / 2,
 			}],
 		}
+	}
+
+	/// A failed engine stays failed: a later open neither tests it again nor finds it working.
+	#[test]
+	fn an_engine_is_tested_once() {
+		let engine = Engine::new();
+		assert!(
+			engine
+				.check(|| Err(Error::codec(anyhow::anyhow!("no answer"))))
+				.is_err()
+		);
+		let again = engine.check(|| panic!("tested twice")).unwrap_err();
+		assert!(again.to_string().contains("no answer"), "{again}");
 	}
 
 	/// A `tv_usec` past a `u32` of nanoseconds used to panic in debug rather than

@@ -124,7 +124,7 @@ impl FrameRate {
 		Duration::from_nanos((1_000_000_000 * u64::from(self.denominator)).div_ceil(u64::from(self.numerator)))
 	}
 
-	#[cfg(feature = "capture")]
+	#[cfg(any(feature = "capture", all(target_os = "linux", feature = "v4l2")))]
 	pub(crate) const fn integer(value: u32) -> Self {
 		Self {
 			numerator: value,
