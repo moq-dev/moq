@@ -459,6 +459,14 @@ impl Report {
 			.any(|arrived| self.fresh(relay, start, arrived, max_age))
 	}
 
+	/// Whether group `start` still judges the ones below it at `at`: it was neither given up nor cut
+	/// short by its own max age before it finished.
+	fn stands(&self, start: u64, at: Duration, max_age: Duration) -> bool {
+		let group = &self.truth.groups[&start];
+		let until = group.end.as_ref().map_or(at, |end| end.at.min(at));
+		group.live(at) && !self.outlived(start, until, max_age)
+	}
+
 	/// When each copy of group `start` the relay `hops` past the publisher may serve at `at` under
 	/// `max_age` arrived there: it has neither sat a whole max age nor been superseded for one, or
 	/// a live feed says nothing came after it.
@@ -471,7 +479,7 @@ impl Report {
 	) -> impl Iterator<Item = Duration> + '_ {
 		let arrivals = move || self.arrivals[hops - 1].iter().filter(move |(arrived, _)| *arrived <= at);
 		let above = arrivals()
-			.filter(move |(_, key)| *key > start)
+			.filter(move |(_, key)| *key > start && self.stands(*key, at, max_age))
 			.map(|(above, _)| *above)
 			.min();
 		let unspent = move |arrived: Duration| at < arrived + max_age + SETTLE;
