@@ -22849,6 +22849,15 @@ rec {
             packageId = "tracing-test";
           }
           {
+            name = "windows";
+            packageId = "windows 0.62.2";
+            target = { target, features }: (target."windows" or false);
+            features = [
+              "Win32_UI_Accessibility"
+              "Win32_UI_Input_KeyboardAndMouse"
+            ];
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -60018,7 +60027,10 @@ rec {
           "Win32_System_WinRT_Graphics"
           "Win32_System_WinRT_Graphics_Capture"
           "Win32_UI"
+          "Win32_UI_Accessibility"
           "Win32_UI_HiDpi"
+          "Win32_UI_Input"
+          "Win32_UI_Input_KeyboardAndMouse"
           "Win32_UI_Shell"
           "Win32_UI_Shell_PropertiesSystem"
           "Win32_UI_WindowsAndMessaging"
@@ -63972,7 +63984,9 @@ rec {
               "Win32_System_Variant"
               "Win32_System_WinRT_Direct3D11"
               "Win32_System_WinRT_Graphics_Capture"
+              "Win32_UI_Accessibility"
               "Win32_UI_HiDpi"
+              "Win32_UI_Input_KeyboardAndMouse"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
             ];
@@ -65529,7 +65543,9 @@ rec {
               "Win32_System_Variant"
               "Win32_System_WinRT_Direct3D11"
               "Win32_System_WinRT_Graphics_Capture"
+              "Win32_UI_Accessibility"
               "Win32_UI_HiDpi"
+              "Win32_UI_Input_KeyboardAndMouse"
               "Win32_UI_Shell_PropertiesSystem"
               "Win32_UI_WindowsAndMessaging"
             ];
