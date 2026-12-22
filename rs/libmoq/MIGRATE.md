@@ -2,6 +2,14 @@
 
 How to update your code for each breaking change, newest first.
 
+## 0.22.7 -> 0.22.8
+
+### Default builds fall back to software H.264 ([#12637](https://github.com/moq-dev/moq/pull/12637))
+
+A bare `cargo build -p libmoq` now falls back to the pure-Rust `kodecs-h264` when no hardware codec opens, instead of failing.
+Its software encoder can run slower than real time at higher resolutions: add `--features openh264` to keep the previous software-encode speed.
+The release archives and the CMake build still carry OpenH264, so they need no change.
+
 ## 0.6 -> 0.22
 
 Rebuild against the 0.22 `moq.h` and library together, and zero-initialize every struct you fill: many structs gain fields or change layout, and several changes below compile unchanged while behaving differently.

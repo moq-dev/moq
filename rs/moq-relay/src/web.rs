@@ -104,7 +104,7 @@ pub struct Https {
 	)]
 	pub listen: Option<net::SocketAddr>,
 
-	/// Load the given certificate chain files from disk.
+	/// Load certificate chains from disk. The relay defaults both files to listen.tls unless a resolver is set.
 	///
 	/// In config files, accepts either a single string or a TOML array.
 	#[usage(
@@ -383,12 +383,14 @@ impl Web {
 			"web::Https::acme_tls_alpn01 needs web::Https::resolver to serve the validation certificate"
 		);
 		if self.https_tls.is_none() && self.config.https.listen.is_some() {
-			self.https_tls = Some(build_https_tls(&self.config.https)?);
+			self.https_tls =
+				Some(build_https_tls(&self.config.https).context("check --web-https-cert and --web-https-key")?);
 		}
 		if let Some(listen) = self.config.http.listen
 			&& self.http_listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind HTTP listener")?;
+			let listener =
+				moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HTTP listener at {listen}"))?;
 			let addr = listener.local_addr().context("failed to resolve HTTP bind address")?;
 			self.addrs.http = Some(addr);
 			tracing::info!(%addr, kind = "http", "listening");
@@ -397,7 +399,8 @@ impl Web {
 		if let Some(listen) = self.config.https.listen
 			&& self.https_listener.is_none()
 		{
-			let listener = moq_tokio::bind::tcp(listen).context("failed to bind HTTPS listener")?;
+			let listener =
+				moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HTTPS listener at {listen}"))?;
 			let addr = listener.local_addr().context("failed to resolve HTTPS bind address")?;
 			self.addrs.https = Some(addr);
 			tracing::info!(%addr, kind = "https", "listening");
@@ -446,6 +449,12 @@ impl Web {
 	pub fn accept_health(&self) -> Option<moq_tokio::accept::Health> {
 		let configured = self.config.http.listen.is_some() || self.config.https.listen.is_some();
 		configured.then(|| self.health.clone())
+	}
+
+	/// A live handle to the certificates the HTTPS listener serves from
+	/// [`Https::cert`], or `None` before [`bind`](Self::bind) or without `https.listen`.
+	pub fn https_certificates(&self) -> Option<moq_tokio::tls::Certificates> {
+		self.https_tls.as_ref().map(|tls| tls.serve.certificates())
 	}
 
 	/// Build the default web router with `state` applied, returning a
@@ -690,7 +699,9 @@ fn build_https_config(https: &Https) -> anyhow::Result<(moq_tokio::tls::Serve, A
 	tls.root = https.root.clone();
 	tls.resolver = https.resolver.clone();
 
-	let serve = tls.load().context("failed to load https TLS")?;
+	let serve = tls
+		.load()
+		.context("failed to load HTTPS TLS (--web-https-cert, --web-https-key, --web-https-root)")?;
 	let config = serve
 		.config(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
 		.context("failed to build https TLS config")?;

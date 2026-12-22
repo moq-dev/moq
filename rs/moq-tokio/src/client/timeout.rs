@@ -238,19 +238,20 @@ async fn a_websocket_dial_names_its_refused_address() {
 		};
 		let alpns = client.versions.alpns();
 		let dial = client.websocket_dial(&alpns);
+		let refused = tokio::sync::Notify::new();
 		let websocket = async {
-			Some(
-				dial.connect(url.clone().into(), &arms.websocket)
-					.await
-					.map_err(Error::from),
-			)
+			let dialed = dial.connect(url.clone().into(), &arms.websocket).await;
+			refused.notify_one();
+			Some(dialed.map_err(Error::from))
 		};
 		let quic = std::future::pending::<crate::Result<()>>();
-		let raced = kio::clock::timeout(
-			Duration::from_secs(1),
-			race_transport_connect(&url, &arms, quic, websocket),
-		);
-		assert!(raced.await.is_err(), "the refusal ended the race");
+		// Windows retries a refused loopback connect for about two seconds, so wait for the
+		// refusal itself. Biased, so the race handles it first.
+		tokio::select! {
+			biased;
+			_ = race_transport_connect(&url, &arms, quic, websocket) => panic!("the refusal ended the race"),
+			_ = refused.notified() => {}
+		}
 		let lost: Vec<_> = record.take().iter().map(|f| (f.transport, f.addr)).collect();
 		assert_eq!(lost, [(Transport::WebSocket, Some(closed))], "{scheme}");
 	}

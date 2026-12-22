@@ -43,7 +43,7 @@ pub struct Config {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bind: Option<moq_tokio::listen::Bind>,
 
-	/// Certificate(s) the cluster listener serves, selected by SNI like `--listen-tls-cert`.
+	/// Certificate(s) the cluster listener serves, defaulting with the key to the listen.tls files.
 	#[usage(
 		name = "cluster-listen-cert",
 		long = "cluster-listen-cert",
@@ -123,8 +123,8 @@ impl Config {
 			return Ok(());
 		}
 		anyhow::ensure!(
-			!self.cert.is_empty() && !self.key.is_empty(),
-			"--cluster-listen needs --cluster-listen-cert and --cluster-listen-key"
+			!self.cert.is_empty() && self.cert.len() == self.key.len(),
+			"--cluster-listen needs --cluster-listen-cert and --cluster-listen-key in pairs (both default to --listen-tls-cert and --listen-tls-key)"
 		);
 		anyhow::ensure!(
 			!self.root.is_empty(),

@@ -20462,10 +20462,6 @@ rec {
         ];
         devDependencies = [
           {
-            name = "crossbeam-epoch";
-            packageId = "crossbeam-epoch";
-          }
-          {
             name = "futures";
             packageId = "futures";
           }
@@ -20967,6 +20963,12 @@ rec {
           {
             name = "pem";
             packageId = "pem";
+          }
+          {
+            name = "proptest";
+            packageId = "proptest";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
           }
           {
             name = "rcgen";
@@ -22133,6 +22135,10 @@ rec {
               "full"
               "test-util"
             ];
+          }
+          {
+            name = "tracing-test";
+            packageId = "tracing-test";
           }
           {
             name = "url";

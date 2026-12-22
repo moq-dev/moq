@@ -97,6 +97,7 @@ test("the badge says CONNECTING or DISCONNECTED in place of OFFLINE, and a refus
 		out: { connection: new Signal(connection) },
 		controls: { paused: new Signal(false) },
 		video: {
+			out: { error: new Signal(undefined) },
 			source: {
 				out: { catalog: new Signal(undefined), config: new Signal(undefined), error: new Signal(undefined) },
 			},

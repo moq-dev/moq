@@ -3911,7 +3911,7 @@ export class Publisher {
 	}
 
 	/**
-	 * Close the session when our origin publishes a broadcast our grant does not cover;
+	 * Report each broadcast our origin publishes that our grant does not cover;
 	 * see {@link enforceGrant}.
 	 *
 	 * @internal

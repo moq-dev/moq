@@ -349,7 +349,9 @@ impl Listener {
 	/// Bind a TCP listener to the given address.
 	pub async fn bind(addr: net::SocketAddr) -> Result<Self> {
 		crate::runtime::scope(async move {
-			let listener = tokio::net::TcpListener::bind(addr).await?;
+			let listener = tokio::net::TcpListener::bind(addr)
+				.await
+				.map_err(|err| crate::error::bind(addr, err))?;
 			Ok(Self {
 				listener,
 				protocols: Vec::new(),

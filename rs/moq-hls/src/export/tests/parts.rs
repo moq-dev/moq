@@ -330,11 +330,7 @@ async fn protocols_cut_the_same_parts() {
 			None,
 		)
 		.unwrap();
-	// Whole-second transport timestamps keep the legacy group keys consecutive.
-	let video = broadcast
-		.broadcast()
-		.create_track("video0", timed().with_timescale(moq_net::Timescale::SECOND))
-		.unwrap();
+	let video = broadcast.broadcast().create_track("video0", timed()).unwrap();
 	let mut renditions = Vec::new();
 	let mut broadcasters = Vec::new();
 	for consuming in [&origin, &relays[0].1, &relays[1].1] {
@@ -353,18 +349,19 @@ async fn protocols_cut_the_same_parts() {
 	while !demand.wanted_changed().await.unwrap() {}
 	// Every edge subscribes before the media starts.
 	kio::clock::sleep(Duration::from_secs(1)).await;
-	// Thirty frames a second, a GOP a second, each group keyed by its second.
+	// Thirty frames a second, a GOP a second, each group keyed by its start in milliseconds.
 	for gop in 0..9u64 {
 		let start = gop * 1_000;
 		let frames = (0..30u64).map(|index| {
-			let sample = vp8_frame((start * 1_000) + index * 33_333, index == 0);
+			let micros = start * 1_000 + index * 33_333;
+			let sample = vp8_frame(micros, index == 0);
 			let frame = hang::container::Frame {
 				timestamp: sample.timestamp,
 				payload: sample.payload,
 			};
 			let mut bytes = bytes::BytesMut::new();
 			frame.encode(&mut bytes).unwrap();
-			moq_net::frame::Frame::new(moq_net::Timestamp::from_secs(gop).unwrap(), bytes.freeze())
+			moq_net::frame::Frame::new(moq_net::Timestamp::from_millis(micros / 1_000).unwrap(), bytes.freeze())
 		});
 		let mut frames = frames.peekable();
 		let mut group = video.append_group(frames.next().unwrap()).unwrap();

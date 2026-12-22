@@ -58,7 +58,7 @@ export type SessionProps = {
 	publish?: OriginConsumer;
 	/** The auth handle the session is built on, or undefined for one of its own. */
 	handle?: Auth.Handle;
-	/** Whether this side dialed; only the dialing side aborts on a publication its grant does not cover. */
+	/** Whether this side dialed; only the dialing side reports a publication its grant does not cover. */
 	client: boolean;
 	/** The connection credential SETUP presents, on versions that carry one. */
 	token?: string | Ietf.Token;

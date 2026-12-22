@@ -9,7 +9,7 @@ use super::{Error, Kind, edit::Edit, sample};
 use crate::Result;
 use crate::catalog::Estimator;
 use crate::container::isobmff::Captioned;
-use crate::container::producer::{Streamed, finish_group};
+use crate::container::producer::{Streamed, finish_group, lost};
 
 /// Imports fragmented MP4 (fMP4/CMAF) into a MoQ broadcast.
 ///
@@ -243,6 +243,9 @@ enum Group {
 		group: moq_net::group::Producer,
 		end: Option<Timestamp>,
 	},
+	/// The cache took the group back while a fragment was streaming into it. The fragments that
+	/// continue it are dropped, until one opens the next group.
+	Lost,
 }
 
 /// Where the fragments planned so far leave the track, even before their bytes arrive.
@@ -329,7 +332,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 				Group::Open { group, end } | Group::Closed { group, end } => {
 					finish_group(group, end, None)?;
 				}
-				Group::Empty => {}
+				Group::Empty | Group::Lost => {}
 				Group::Writing { .. } => unreachable!("aborted incomplete fragment"),
 			}
 			// The importer keeps its own clone, whose appends the end refuses.
@@ -360,7 +363,7 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 			}
 			Group::Open { group, .. } => group.abort(),
 			Group::Writing { frame, .. } => frame.abort(),
-			Group::Empty => {}
+			Group::Empty | Group::Lost => {}
 		}
 	}
 
@@ -1799,13 +1802,14 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 					Group::Closed { group, end } => {
 						finish_group(group, end, Some(next))?;
 					}
-					Group::Empty => {}
+					Group::Empty | Group::Lost => {}
 					// The resolver keeps a track's samples disjoint and in byte order across its
 					// trafs, so its previous fragment completed before this one starts.
 					Group::Open { .. } | Group::Writing { .. } => unreachable!("sealed, and fragments write in order"),
 				}
 				self.estimator.cut(Some(timestamp));
 			}
+			Land::Continues if matches!(self.group, Group::Lost) => {}
 			Land::Continues => {
 				if !matches!(self.group, Group::Open { .. }) {
 					return Err(Error::NoKeyframe.into());
@@ -1822,10 +1826,13 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 	}
 
 	fn write(&mut self, data: &[u8]) -> Result<()> {
-		let Group::Writing { frame, .. } = &mut self.group else {
-			unreachable!("opened fragment")
-		};
-		frame.write(data)?;
+		match &mut self.group {
+			// Before the write, so a lost fragment stops buffering bytes nobody can read.
+			Group::Writing { frame, .. } if lost(frame) => self.group = Group::Lost,
+			Group::Writing { frame, .. } => frame.write(data)?,
+			Group::Lost => {}
+			_ => unreachable!("opened fragment"),
+		}
 		Ok(())
 	}
 
@@ -1834,10 +1841,19 @@ impl<E: crate::catalog::hang::CatalogExt> Passthrough<E> {
 		let timestamp = pending.placement.offset.apply(run.earliest)?;
 		let end = pending.placement.offset.apply(run.end)?;
 
-		let Group::Writing { frame, end: exact } = std::mem::take(&mut self.group) else {
-			unreachable!("opened fragment");
+		let written = match std::mem::take(&mut self.group) {
+			Group::Writing { frame, .. } if frame.remaining() > 0 => return Err(moq_net::Error::WrongSize.into()),
+			// A whole frame is refused only once its group ended under it.
+			Group::Writing { frame, end } => frame.finish().ok().map(|group| (group, end)),
+			Group::Lost => None,
+			_ => unreachable!("opened fragment"),
 		};
-		let group = frame.finish()?;
+		let Some((group, exact)) = written else {
+			tracing::debug!(?timestamp, "the cache dropped the group being written");
+			self.group = Group::Lost;
+			self.sent.skip(run.samples.len() as u64);
+			return Ok(());
+		};
 		self.group = Group::Open { group, end: exact };
 
 		// Audio is always independently decodable; video counts the IDRs it carries.
@@ -2267,12 +2283,21 @@ mod tests {
 
 	/// An import of `count` copies of the test file's audio track, returning their ids.
 	fn initialized_tracks(passthrough: bool, count: u32) -> (Import, Vec<u32>, moq_net::cache::Pool) {
-		let _clock = crate::clock::mock();
-		use mp4_atom::Decode;
 		let mut info = moq_net::broadcast::Info::new();
 		info.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_capacity(1024 * 1024));
 		let pool = info.pool.clone();
-		let mut broadcast = info.produce();
+		let (import, ids) = initialized_on(info.produce(), passthrough, count);
+		(import, ids, pool)
+	}
+
+	/// [`initialized_tracks`] into `broadcast`.
+	fn initialized_on(
+		mut broadcast: moq_net::broadcast::Producer,
+		passthrough: bool,
+		count: u32,
+	) -> (Import, Vec<u32>) {
+		let _clock = crate::clock::mock();
+		use mp4_atom::Decode;
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
 		let mut import = Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
 		let mut data = include_bytes!("test_data/bbb.mp4").as_slice();
@@ -2292,7 +2317,7 @@ mod tests {
 			}
 		}
 		import.init(moov).unwrap();
-		(import, ids, pool)
+		(import, ids)
 	}
 
 	// Only the headers are supplied. The declared mdat may never finish.
@@ -2662,6 +2687,49 @@ mod tests {
 			);
 			assert!(import.tracks.is_empty() && import.text.is_empty());
 			assert!(usage.peak <= MAX_HELD_BYTES, "{count} tracks held {} bytes", usage.peak);
+		}
+	}
+
+	/// A fragment whose group the cache takes back while it streams in is discarded, and the
+	/// import carries on into the track's next group, as when one HLS rendition's write takes back
+	/// what another is still receiving.
+	#[tokio::test]
+	async fn a_fragment_survives_losing_its_group() {
+		const SIZE: usize = 10_000;
+		for passthrough in [false, true] {
+			let (origin, _driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
+			let origin = origin.with_live_edges(Some(SIZE as u64));
+			let route = |path: &str| origin.route(path, moq_net::origin::RouteOptions::default()).unwrap();
+			let (lost, other) = (route("lost"), route("other"));
+			let (mut import, ids) = initialized_on(lost.broadcast().clone(), passthrough, 1);
+			let (mut writer, others) = initialized_on(other.broadcast().clone(), passthrough, 1);
+			let whole = |id: u32, at: u64, size: usize| {
+				let mut data = media_header(id, at, &[0], size as u32, Some(size));
+				data.resize(data.len() + size, 0xA5);
+				data
+			};
+
+			import
+				.decode(&media_header(ids[0], 0, &[0], SIZE as u32, Some(SIZE)))
+				.unwrap();
+			import.decode(&[0xA5; SIZE / 2]).unwrap();
+			// Past the budget, which only the fragment still streaming in can pay.
+			writer.decode(&whole(others[0], 0, 2 * SIZE)).unwrap();
+			import.decode(&[0xA5; SIZE / 2]).unwrap();
+			// The next fragment continues a lost passthrough group, so the one after opens another.
+			import.decode(&whole(ids[0], 1024, 8)).unwrap();
+			import.cut().unwrap();
+			import.decode(&whole(ids[0], 2048, 8)).unwrap();
+
+			let name = media!(&import.tracks[&ids[0]].output, producer => producer.name().to_string(), output => {
+				output.track.name().to_string()
+			});
+			let track = lost.broadcast().consume().track(&name).unwrap();
+			let mut reader = track.subscribe(None).await.unwrap();
+			let mut group = reader.recv_group().await.unwrap().expect("the next group");
+			assert!(group.start > 0, "passthrough {passthrough}");
+			assert!(group.read_frame().await.unwrap().is_some(), "passthrough {passthrough}");
+			let _finished = import.finish().unwrap();
 		}
 	}
 

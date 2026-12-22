@@ -24,6 +24,7 @@ Public API: `moq-relay` `[kixel]` default flipped to enabled (`kixel-00-wip` fir
 ## Required
 
 - [Run hop-by-hop MoQ as a kixel-00-wip service on opt-in 0.22.x relays](/quest/0.22.x/kixel-net/moq-service.md) - provides the `kixel-00-wip` MoQ service and `[kixel]` relay plumbing
+- [Add timing-only metadata reader to libmoq and moq-ffi bindings](/quest/0.22.x/bindings-timing-metadata-reader.md) - gives binding metadata readers an optional-size timing reader before `moq-lite-08-wip` becomes a default
 - [Implement @kixel/net and @moq/net over kixel-00-wip in JS](/quest/0.23/kixel-net/js-kixel-net.md) - ensures Rust and JS `@moq/net` / `@kixel/net` interop before promoting defaults
 
 ## Related

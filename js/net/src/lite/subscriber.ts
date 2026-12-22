@@ -296,6 +296,8 @@ interface SubscribeEntry {
 	// A recovery's own subscription. A time probe holds its group until it can place the reader
 	// that wants it.
 	filling?: "range" | "probe";
+	// The budget in milliseconds that recovery asks under, infinite for none.
+	fillBudget?: number;
 	// Lite-07: the copy's fills of more than one group, which ask through this subscription.
 	fills?: RangeFills;
 	// The Range IDs of the fills' live ranges; with the probes', the rest are the demand's, which
@@ -2704,6 +2706,11 @@ export class Subscriber {
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
 			filling: "time" in asked ? "probe" : "range",
+			// Only lite-07 carries one, and no probe does.
+			fillBudget:
+				"time" in asked || !hasRanges(this.version)
+					? Number.POSITIVE_INFINITY
+					: (maxAge ?? Number.POSITIVE_INFINITY),
 			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			fillIds: new Set(),
 			probeIds: new Set(),
@@ -3871,7 +3878,7 @@ export class Subscriber {
 			producer ??= hooks.receiveGroup(track, {
 				start: group.key,
 				offset: group.frameStart,
-				fill: entry.filling !== undefined,
+				fill: entry.fillBudget,
 			});
 			if (hasTrackStream(this.version) && !hasSkip(this.version)) {
 				entry.writers ??= new Set();

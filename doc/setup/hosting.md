@@ -29,7 +29,27 @@ If you need a load balancer in front of multiple relays, use a **Layer-4 UDP+TCP
 
 ## Docker Compose
 
-Expose both UDP and TCP 443, mount your TLS certs, and keep `[internal]` private. The auth server only binds beyond loopback with `--listen-secret`, so share a Unix socket instead, with `[auth] url = "unix:///run/moq/auth.sock"` in `relay.toml`:
+Point `relay.example.com` at the host, then create `relay.toml` next to `compose.yaml`:
+
+```toml
+[listen]
+bind = "[::]:443"
+
+[listen.tls]
+cert = "/etc/moq/certs/tls.crt"
+key = "/etc/moq/certs/tls.key"
+
+# HTTPS and the WebSocket fallback
+[web.https]
+listen = "[::]:443"
+cert = "/etc/moq/certs/tls.crt"
+key = "/etc/moq/certs/tls.key"
+
+[auth]
+url = "unix:///run/moq/auth.sock"
+```
+
+The containers share that Unix socket because the auth server only binds beyond loopback with `--listen-secret`:
 
 ```yaml
 services:
@@ -52,19 +72,77 @@ services:
       - ./run:/run/moq
 ```
 
-Both images run as uid 65532, which must be able to read the keys and certificates and write the socket directory:
+Copy your certificate chain and key to `certs/tls.crt` and `certs/tls.key`. Both images run as uid 65532, which must be able to read them and write `run` and `keys`:
 
 ```bash
-mkdir -p run && sudo chown -R 65532 run certs keys
+mkdir -p run keys && sudo chown -R 65532 run certs keys
+
+# Create the signing key and mint a token for paths under demo/
+docker run --rm -v ./keys:/keys moqdev/moq auth generate --algorithm ES384 --out /keys/private.jwk --public /keys/public.jwk
+docker run --rm -v ./keys:/keys moqdev/moq auth sign --key /keys/private.jwk --publish demo --subscribe demo > demo.jwt
+
+docker compose up -d
 ```
+
+Clients present `demo.jwt` to publish and play under `demo/` ([Verify](/setup/prod#verify)). Only `public.jwk` is mounted into the stack: move `private.jwk` to wherever your backend [mints tokens](/guide/auth).
 
 On the host, allow inbound `443/udp` and `443/tcp`, and raise the UDP buffer limits, which containers can't set for themselves ([Production](/setup/prod#socket-buffers)).
 
 ## Kubernetes
 
-Use a `LoadBalancer` (or `hostPort`) service exposing both `UDP` and `TCP` on port 443 with `externalTrafficPolicy: Local` so client IPs and QUIC flows stick to one node:
+Load the same `relay.toml`, key, and certificate as above:
+
+```bash
+kubectl create configmap moq-relay --from-file=relay.toml --from-file=keys/public.jwk
+sudo cat certs/tls.key | kubectl create secret tls moq-relay --cert=certs/tls.crt --key=/dev/stdin
+```
+
+Then apply a `Deployment` and a `LoadBalancer` service exposing both `UDP` and `TCP` on port 443. `externalTrafficPolicy: Local` keeps each flow on the node it reached, so the relay sees client addresses:
 
 ```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: moq-relay
+spec:
+  selector:
+    matchLabels:
+      app: moq-relay
+  template:
+    metadata:
+      labels:
+        app: moq-relay
+    spec:
+      enableServiceLinks: false # Both binaries refuse the MOQ_RELAY_* variables it would inject.
+      securityContext:
+        sysctls: # Let uid 65532 bind port 443.
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: "0"
+      containers:
+        - name: auth
+          image: moqdev/moq:latest
+          args: ["auth", "serve", "--listen", "unix:///run/moq/auth.sock", "--key", "/etc/moq/public.jwk"]
+          volumeMounts:
+            - { name: config, mountPath: /etc/moq }
+            - { name: run, mountPath: /run/moq }
+        - name: relay
+          image: moqdev/moq-relay:latest
+          args: ["/etc/moq/relay.toml"]
+          ports:
+            - { containerPort: 443, protocol: UDP }
+            - { containerPort: 443, protocol: TCP }
+          volumeMounts:
+            - { name: config, mountPath: /etc/moq }
+            - { name: certs, mountPath: /etc/moq/certs }
+            - { name: run, mountPath: /run/moq }
+      volumes:
+        - name: config
+          configMap: { name: moq-relay }
+        - name: certs
+          secret: { secretName: moq-relay }
+        - name: run
+          emptyDir: {}
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -85,7 +163,7 @@ spec:
       protocol: TCP
 ```
 
-If your cloud provider does not support mixed TCP+UDP on one `LoadBalancer` service, split them into two services or run `moq-relay` on dedicated nodes with `hostNetwork: true`.
+If your cloud provider does not support mixed TCP+UDP on one `LoadBalancer` service, split them into two services that share one IP address, or drop the service and set `hostPort: 443` on both container ports. `hostNetwork: true` refuses the `sysctls` entry, so the relay can't bind 443 as uid 65532.
 
 ## Local development & self-signed TLS
 

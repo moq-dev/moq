@@ -39,6 +39,7 @@ jobs:
         # It also runs the anycast and multicast routers' ignored sweeps.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
         # `test cache-oracle` compares what relays that cached answer against ones that did not over random scripts from a fresh seed; PRs run a fixed few.
+        # `test fault-schedules` cuts links, collapses them, and kills relays and clients of a simulated cluster from a fresh seed; PRs run a fixed 2.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
         # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
@@ -75,6 +76,8 @@ jobs:
           - recipe: test route-race
             shell: .#rs
           - recipe: test cache-oracle
+            shell: .#rs
+          - recipe: test fault-schedules
             shell: .#rs
           - recipe: rs quic-sim
             shell: .#rs

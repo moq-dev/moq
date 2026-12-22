@@ -320,13 +320,14 @@ enum SinkPhase {
 	Idle(moq_video::encode::Sink),
 	/// A call holds the sink.
 	Busy,
-	/// Released by a panic mid-call, so later calls fail rather than reuse it.
+	/// Closed, or released by a panic mid-call, so later calls fail. A call still holding the
+	/// sink releases it when it finishes.
 	Closed,
 }
 
 impl MoqVideoEncoder {
-	/// Take the sink for one call: `Busy` while another call holds it, `Closed` once a panic
-	/// released it.
+	/// Take the sink for one call: `Busy` while another call holds it, `Closed` once it
+	/// closed or a panic released it.
 	fn lease(&self) -> Result<SinkLease, MoqError> {
 		let mut phase = self.inner.lock().map_err(|_| panic_error())?;
 		match std::mem::replace(&mut *phase, SinkPhase::Busy) {
@@ -366,11 +367,16 @@ impl std::ops::DerefMut for SinkLease {
 
 impl Drop for SinkLease {
 	fn drop(&mut self) {
-		let phase = match self.sink.take() {
-			Some(sink) if !std::thread::panicking() => SinkPhase::Idle(sink),
-			_ => SinkPhase::Closed,
-		};
-		*self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
+		let Some(sink) = self.sink.take() else { return };
+		let mut phase = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if matches!(*phase, SinkPhase::Busy) && !std::thread::panicking() {
+			*phase = SinkPhase::Idle(sink);
+		} else {
+			*phase = SinkPhase::Closed;
+			// Outside the lock: releasing the sink joins its codec thread.
+			drop(phase);
+			drop(sink);
+		}
 	}
 }
 
@@ -429,6 +435,17 @@ impl MoqVideoEncoder {
 	pub async fn flush(&self) -> Result<(), MoqError> {
 		let mut sink = self.lease()?;
 		codec(async move { sink.flush().await }).await
+	}
+
+	/// Release the codec, dropping any access unit not yet received, as dropping the handle does
+	/// but without waiting for a garbage collector. A call in flight finishes, then releases it.
+	/// Later calls fail with `Closed`; closing again is a no-op.
+	pub fn close(&self) {
+		let mut phase = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let released = std::mem::replace(&mut *phase, SinkPhase::Closed);
+		// Outside the lock: releasing the sink joins its codec thread.
+		drop(phase);
+		drop(released);
 	}
 }
 
@@ -552,11 +569,10 @@ pub struct MoqVideoProducer {
 	children: crate::producer::Children,
 }
 
-/// A video producer's phase under its one lock, and the signal its broadcast's close stops a
-/// call with.
+/// A video producer's phase under its one lock, and the signal a close stops a call with.
 struct VideoState {
 	phase: std::sync::Mutex<VideoPhase>,
-	/// Closed by a broadcast close. A call in flight holds the producer, and with it the track,
+	/// Closed by the handle's close or its broadcast's. A call in flight holds the producer, and with it the track,
 	/// so the close can't release it directly: it stops the call, whose lease then drops it.
 	stop: kio::Producer<()>,
 }
@@ -599,7 +615,7 @@ enum VideoPhase {
 		/// its drain as it would without a handle reading it.
 		reservation: std::sync::Weak<moq_net::bandwidth::Reservation>,
 	},
-	/// Finished, released with its broadcast, or released by a panic.
+	/// Finished, closed, released with its broadcast, or released by a panic.
 	Closed,
 }
 
@@ -767,6 +783,13 @@ impl MoqVideoProducer {
 			VideoPhase::Busy { .. } | VideoPhase::Closed => return Err(MoqError::Closed),
 		};
 		Ok(MoqTrackDemand::new(demand))
+	}
+
+	/// Release the track without finishing it, as dropping the handle does but without waiting
+	/// for a garbage collector. A call in flight fails with `Closed` and releases the encoder, as
+	/// every later call does; closing again is a no-op.
+	pub fn close(&self) {
+		crate::producer::Child::close(&*self.phase);
 	}
 
 	/// Encode and publish one raw frame.
@@ -1751,6 +1774,44 @@ mod rung_tests {
 		assert!(matches!(call.await.unwrap(), Err(MoqError::Closed)));
 		track_closed(demand).await;
 		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
+	}
+
+	/// Closing the handle itself releases its track and claim, and again does nothing.
+	#[tokio::test]
+	async fn closing_the_handle_releases_its_track() {
+		let ladder = ladder().await;
+		let demand = track_demand(&ladder.low);
+		let reservation = ladder.low.reservation().unwrap();
+		ladder.low.close();
+		ladder.low.close();
+		track_closed(demand).await;
+		assert!(reservation.rate().is_none());
+		assert!(ladder.low.reservation().is_none());
+		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
+		assert!(matches!(ladder.low.finish().await, Err(MoqError::Closed)));
+	}
+
+	/// An encoder closed mid-call stays closed, and the call releases the codec it holds rather
+	/// than handing it back.
+	#[tokio::test]
+	async fn an_encoder_closed_during_a_call_stays_closed() {
+		let encoder = MoqVideoEncoder::open(input(), output(500_000)).await.unwrap();
+		let held = encoder.lease().unwrap();
+		encoder.close();
+		assert!(matches!(encoder.encode(picture()).await, Err(MoqError::Closed)));
+		drop(held);
+		assert!(matches!(*encoder.inner.lock().unwrap(), SinkPhase::Closed));
+		assert!(matches!(encoder.receive(), Err(MoqError::Closed)));
+	}
+
+	/// Closing an idle encoder releases its codec there, and again does nothing.
+	#[tokio::test]
+	async fn an_idle_encoder_closes() {
+		let encoder = MoqVideoEncoder::open(input(), output(500_000)).await.unwrap();
+		encoder.close();
+		encoder.close();
+		assert!(matches!(*encoder.inner.lock().unwrap(), SinkPhase::Closed));
+		assert!(matches!(encoder.encode(picture()).await, Err(MoqError::Closed)));
 	}
 
 	/// A close still releases the track of a call whose handle was released while it ran.

@@ -597,6 +597,36 @@ from other host work.
 
 ### kuic
 
+[kuic landing count](/.github/workflows/kuic-landing.yml) runs after each
+affected squash lands on `main`. It compares the landing with its first parent,
+posts increases and moved controls on the PR, and includes SwoleSim's function
+deltas for control misses. A maintainer with push access can accept an increase
+in a PR comment or review with a line like
+`kuic-accept: sent_packets.rs::typical_connection +42`. Copy the exact row
+from the report. The largest such allowance covers that row alone, in absolute
+instructions. A decrease on an untouched control still fails.
+
+For the push head, `quest land` reads `result.json` from the hosted reporter's
+`kuic-landing` artifact. It files a release blocker in `quest/0/` for an
+unaccepted control movement or a failed measurement. Earlier affected commits
+in a multi-commit push get PR reports but need manual filing.
+
+The policy is one exact instruction-count rule for every kuic change. PRs count
+against their merge-base with `main`, and the landing workflow counts each
+affected squash against its first parent. Batch counts skip landings already
+judged by that workflow. Hardware counters, timing, code size, and relay rounds
+are separate comparison work for the nightly series, pre-release audits, or an
+on-demand investigation, rather than a per-PR gate.
+
+Batch counts use the landing PR's moq-bot comment
+`<!-- kuic-landing SHA RESULT -->` with the full squash SHA. Skip `passed`
+and `accepted`. Skip `regression` only once the linked run ID appears in the
+landing filer's `quest/0/` history on main, even if the quest was later deleted.
+A missing result or `failed` count still needs measuring. For local inspection,
+add `--landing-report /tmp/kuic.json` to the count command and run
+`python3 bench/kuic_landing.py report --dry-run /tmp/kuic.json` at the same commit.
+The dry run ignores GitHub allowances.
+
 `rs/kuic/AGENTS.md` asks every PR changing code kuic can run per packet to
 count instructions against its merge-base with `main` (`count`, on any x86-64
 Linux host swole's `sim` runs on). Hardware benchmarks (`compare`: code size,
@@ -625,8 +655,9 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    explain (`rs/kuic/AGENTS.md`), and fails none of them. A row of a bench that runs no connection code
    (`schedule/*`, `sent_packets/*`) may not move at all unless the change
    touched the sources it measures or what builds every bench (`Cargo.lock`,
-   the root or kuic's `Cargo.toml`, the toolchain, `flake.lock`, or
-   `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
+   the root or kuic's `Cargo.toml`, the toolchain, `.cargo/config.toml`,
+   `flake.lock`, `flake.nix`, `rs/kio/`, `rs/kongest/`, `rs/moq-crypto/`,
+   `rs/workspace-hack/`, or `sh/rs/instructions.sh`). Head commits that touch only `rs/*/benches/` are
    first applied to the base, so rows they add count on both sides; when they
    do not apply or do not build there, those rows show as head only and
    nothing judges them. A `*_negotiated` row counts a connection that
@@ -691,8 +722,8 @@ the NMI watchdog holds one). It also refuses when repetitions of one binary
 spread more than 3% (0.6% on a quiet host), or copies of one side more than 15%
 (placement alone moved them up to 9% in cycles and 12% in refills). Those mean
 the host was not quiet, and it names how busy the pinned CPU's SMT sibling was.
-The hardware pass needs the quiet measurement host (`quest/0.22.0/kuic-perf/README.md`)
-and takes about 15 minutes, plus the relay rounds.
+The hardware pass needs a quiet measurement host and takes about 15 minutes,
+plus the relay rounds.
 
 ### Fan-out
 
@@ -764,6 +795,30 @@ that takes over 15 s). `jeprof`, from the dev shell, symbolizes them:
 All are jemalloc's sampled estimates. A run without resolved MoQ frames in its
 churn is refused.
 
+The `idle` workload, for this mode only, reports what each connection costs the
+relay before it carries anything:
+
+```bash
+nix develop --command just bench-profile heap idle 4
+```
+
+It dials 2,000 connections over 10 s that neither publish nor subscribe, then
+measures once their count has held for 15 s: RSS is flat within 3 s of the last
+connect, and the rest outlasts the relay's 10 s idle timeout. The control and the profiled run
+each write `idle.json`; both must find the relay's `/sessions` list holding
+exactly as many connections as the generator counts, and divide by that. Each
+figure is the growth since a baseline taken before dialing:
+
+- `control-RSS/c`: resident bytes per connection without heap profiling, the
+  number to quote. `profiled-RSS/c` adds jemalloc's sampling records.
+- `heap/c`: sampled heap per connection, also `heap_bytes_per_connection` in
+  `heap.json`. It repeats more closely than RSS, so compare this one first.
+- `heap/growth.folded`: that growth by stack, sampled every 4 KiB. Divide a
+  stack by `connections` for its bytes per connection.
+
+An idle relay may allocate nothing in the steady window, so this workload needs
+resolved MoQ frames in the growth instead of the churn.
+
 ## Workloads
 
 The `workloads/` TOML files contain only traffic shape. The harness supplies the
@@ -775,6 +830,7 @@ interval, and output paths so every runtime receives the same load.
 - `video-heavy`: multicore many-to-many video traffic.
 - `fanout-heavy`: multicore one-to-many traffic near saturation.
 - `chat`: one broadcast to 2,000 viewers, one small message per group.
+- `idle`: 2,000 connections and no traffic, for `bench-profile heap` alone.
 - `audio` and `audio-fanout`: small, 50 fps audio-shaped frames; `bench-audio`
   sweeps grouping and load shape through command-line overrides.
 
@@ -1234,6 +1290,13 @@ fails, as when the base cannot build or run, its head is timed alone: the run
 keeps its trend points, the comparison lists those benchmarks as unpaired, and
 the gate fails the job after the upload. A head that fails alone too fails the
 job without a report.
+
+swole refuses a harness that speaks another protocol, so a base that pins another
+`swole` is paired as a commit holding that base with this commit's `swole`
+(`bench/swole_base.py`), as `just bench <base>` does too. The comparison still
+names the base, while swole's own report and output name that commit. When such a pair fails and the base's benchmarks compile with their own
+`swole` but not with this commit's, the comparison lists them as mismatched, a
+pair skipped for a `swole` version mismatch, instead of unpaired.
 
 Pairing cancels load common to both samples of a pair, but not load that slows
 one side more, which a hosted runner's neighbors can; the 10% bar leaves room

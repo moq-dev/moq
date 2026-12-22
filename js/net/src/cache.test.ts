@@ -849,9 +849,9 @@ test("only a whole fill clears an unscoped drop", async () => {
 		for (const hole of [dropHole(), { reason: "old" } as const]) {
 			const producer = new TrackProducer("test", { maxAge: null });
 			hooks.dropTrackGroups(producer, 0n, 1n, hole);
-			hooks.receiveGroup(producer, { start: 0n, offset: 1, fill: true }).finish();
+			hooks.receiveGroup(producer, { start: 0n, offset: 1, fill: Number.POSITIVE_INFINITY }).finish();
 			expect(dropsHeld(producer)).toEqual([0n]);
-			hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: true }).finish();
+			hooks.receiveGroup(producer, { start: 0n, offset: 0, fill: Number.POSITIVE_INFINITY }).finish();
 			expect(dropsHeld(producer)).toEqual([]);
 			expect(await cached(producer)).toEqual([0n]);
 			producer.close();
@@ -915,7 +915,7 @@ test("a forgotten failed fill answer leaves its gap owed", async () => {
 		const reader = producer.subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
 		for (const key of [0n, 2n]) hooks.receiveGroup(producer, { start: key, offset: 0 }).finish();
 		hooks.abortGroup(
-			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true }),
+			hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: Number.POSITIVE_INFINITY }),
 			new Error("archive failed"),
 		);
 		hooks.endTrack(producer, { group: 3n, frame: 0 });
@@ -939,7 +939,7 @@ test("a held failed fill answer stays readable", async () => {
 	const producer = pooled(pool);
 	hooks.receiveTrack(producer);
 	const reader = producer.subscribe({ ranges: [{}] });
-	const answer = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: true });
+	const answer = hooks.receiveGroup(producer, { start: 1n, offset: 0, fill: Number.POSITIVE_INFINITY });
 	answer.writeFrame({ payload: new Uint8Array(10_000), timestamp: Timestamp.unscaled(answer.start) });
 	const group = await reader.recvGroup();
 	expect(group?.start).toBe(1n);

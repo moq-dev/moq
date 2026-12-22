@@ -110,8 +110,14 @@ impl Writer<'_> {
 	/// stream (a moq-transport Prior Group ID Gap), so one that saw the group first would
 	/// leave its reader waiting on keys that never come.
 	#[cfg(feature = "async")]
-	pub(super) fn create_group_at(&self, group: group::Info, start: u64, passed: ops::Range<u64>) -> Result<Received> {
-		let received = self.create_group_inner(group, Admit::Received(start), passed)?;
+	pub(super) fn create_group_at(
+		&self,
+		group: group::Info,
+		start: u64,
+		fill: Option<Duration>,
+		passed: ops::Range<u64>,
+	) -> Result<Received> {
+		let received = self.create_group_inner(group, Admit::Received { start, fill }, passed)?;
 		Ok(received.expect("a received copy is refused or held, never passed over"))
 	}
 
@@ -176,7 +182,7 @@ impl Writer<'_> {
 			Admit::Replace => (0, None),
 			Admit::Claim if state.holding_group(info.start, 0).is_some() => return Ok(None),
 			Admit::Claim => (0, None),
-			Admit::Received(start) => {
+			Admit::Received { start, .. } => {
 				if let Some(holding) = state.holding_group(info.start, start) {
 					if holding.is_settled() {
 						return Err(Error::Duplicate);
@@ -203,11 +209,14 @@ impl Writer<'_> {
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
 		// An upstream subscription can also answer fills outside the ranges feeding the copy.
-		let live = !matches!(admit, Admit::Received(_)) || state.data.upstream.fed.covers(info.start);
+		let live = !matches!(admit, Admit::Received { .. }) || state.data.upstream.fed.covers(info.start);
 		if live {
 			state.lapse();
 		}
 		let mut group = state.new_group(info, track, live);
+		if let Admit::Received { fill: Some(budget), .. } = admit {
+			group.mark_filled(budget);
+		}
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}
@@ -560,7 +569,14 @@ impl Producer {
 	/// [`Writer::create_group_at`].
 	#[cfg(feature = "async")]
 	pub(crate) fn create_group_at(&self, group: group::Info, start: u64, passed: ops::Range<u64>) -> Result<Received> {
-		self.writer().create_group_at(group, start, passed)
+		self.writer().create_group_at(group, start, None, passed)
+	}
+
+	/// [`Self::create_group_at`] for a copy that answers a fill on a subscription of its own,
+	/// asked under `budget`, `Duration::MAX` for none.
+	#[cfg(feature = "async")]
+	pub(crate) fn fill_group_at(&self, group: group::Info, start: u64, budget: Duration) -> Result<Received> {
+		self.writer().create_group_at(group, start, Some(budget), 0..0)
 	}
 
 	/// Create the next group, after every group this track holds, whose first frame is `frame`,
@@ -2505,7 +2521,7 @@ impl EdgesBench {
 		// What an edge of one frame bills, measured on a session that never sheds.
 		let probe = Self::session(Some(u64::MAX));
 		let (_edge, edge) = (Self::quiet(&probe, "probe", &frame), probe.edges.used());
-		let slots = 2 * kio::log::Writer::<group::Entry>::SEGMENT_HEAP as u64;
+		let slots = 2 * group::SEGMENT_HEAP;
 		let room = edge + 2 * frame.len() as u64 + slots;
 		let broadcast = Self::session(Some(edge * quiet as u64 + room));
 		let quiet = (0..quiet)

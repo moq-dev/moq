@@ -6516,7 +6516,7 @@ async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6635,7 +6635,7 @@ async fn a_group_that_beats_its_track_info_waits_for_it() {
 	let framing = lite::Framing::new(track.info(), version);
 	subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6698,7 +6698,7 @@ async fn a_burst_of_group_streams_opens_its_groups_in_order() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -6757,7 +6757,7 @@ async fn an_evicted_group_stream_gives_up_the_starts_its_span_named() {
 		let tail = kio::Producer::new(Tail::proven());
 		let mut entry = TrackEntry::new(None, tail.clone());
 		let accepted = Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing: lite::Framing::new(track.info(), version),
 		};
@@ -6829,7 +6829,7 @@ async fn a_failed_parked_stream_withdraws_its_group() {
 	let framing = lite::Framing::new(track.info(), version);
 	entry.accept(
 		Accepted {
-			recovery: false,
+			recovery: None,
 			producer: track.clone(),
 			framing,
 		},
@@ -10870,5 +10870,6 @@ async fn control_reply_ends() {
 
 mod accounting;
 mod announce_model;
+mod judging_model;
 mod relay_model;
 mod tail_model;

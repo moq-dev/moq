@@ -184,6 +184,11 @@ impl Tls {
 /// announced under `identity`. Once the playlist ends, serve the finished broadcast for the linger.
 pub async fn import(target: ImportTarget, args: ImportArgs, identity: moq_net::Identity) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
+	// A budget of its own, so this import's newest groups never crowd out another publisher's.
+	let origin = match ingest.live_edges {
+		Some(limit) => origin.with_live_edges(Some(limit)),
+		None => origin,
+	};
 	// Held through the linger, so the finished broadcast stays announced while it serves the tail.
 	let route = origin
 		.route(
@@ -356,13 +361,16 @@ fn serve(
 	cors: &crate::web::Cors,
 ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
 	let app = server.router().layer(cors.layer([Method::GET])?);
-	let tls = if tls.cert.is_empty() && tls.generate.is_empty() {
+	let tls = if tls.cert.is_empty() && tls.key.is_empty() && tls.generate.is_empty() {
 		None
 	} else {
 		let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-		Some(tls.server_config(alpn)?)
+		Some(
+			tls.server_config(alpn)
+				.context("check --hls-tls-cert, --hls-tls-key, --hls-tls-generate and --hls-tls-root")?,
+		)
 	};
-	let listener = moq_tokio::bind::tcp(listen)?;
+	let listener = moq_tokio::bind::tcp(listen).with_context(|| format!("failed to bind HLS listener at {listen}"))?;
 	tracing::info!(%listen, "serving HLS");
 	Ok(crate::web::serve(listener, app, tls))
 }
@@ -611,6 +619,33 @@ pub(crate) mod test {
 			.unwrap();
 		for track in [&mut media, &mut listing] {
 			while track.recv_group().await.expect("finished cleanly").is_some() {}
+		}
+	}
+
+	/// An import publishes under the ingest's `live_edges` in place of the caller's budget, which
+	/// `None` keeps.
+	#[tokio::test(start_paused = true)]
+	async fn an_import_applies_its_live_edge_limit() {
+		for limit in [moq_mux::Ingest::default().live_edges, None] {
+			let dir = tempfile::tempdir().unwrap();
+			write_playlist(dir.path(), 2, false);
+			let origin = moq_tokio::origin::spawn().with_live_edges(Some(0));
+			let consumer = origin.consume();
+			let mut ingest = moq_mux::Ingest::default();
+			ingest.live_edges = limit;
+			let target = ImportTarget {
+				origin,
+				name: "hls".to_string(),
+				ingest,
+			};
+			let args = ImportArgs {
+				playlist: dir.path().join("media.m3u8").to_str().unwrap().to_string(),
+				cmaf: false,
+			};
+			let importing = tokio::spawn(import(target, args, moq_net::Identity::random()));
+			let kept = crate::moq::test::cached(&consumer, "hls", std::time::Duration::from_secs(10)).await;
+			assert_eq!(kept, limit.is_some());
+			importing.abort();
 		}
 	}
 

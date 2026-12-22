@@ -94,6 +94,28 @@ fn bounds_project_the_ranges_for_older_wires() {
 	);
 }
 
+/// `subscribe` takes `None`, a [`Subscription`] with or without `Some`, a [`Range`], or a
+/// [`Start`], directly and through a generic forwarder.
+#[test]
+fn subscribe_accepts_every_short_form() {
+	fn forward(track: &crate::track::Producer, sub: impl Into<Option<Subscription>>) -> Subscription {
+		track.subscribe(sub).subscription()
+	}
+
+	let broadcast = crate::broadcast::Info::new().produce();
+	let track = broadcast.create_track("track", None).unwrap();
+	let sub = Subscription::default().with_ranges([groups(2, 5)]);
+	assert_eq!(forward(&track, None), Subscription::default());
+	assert_eq!(forward(&track, Some(sub.clone())), sub);
+	assert_eq!(forward(&track, sub.clone()), sub);
+	assert_eq!(forward(&track, groups(2, 5)), sub);
+	assert_eq!(
+		forward(&track, Start::Time(2)),
+		Subscription::default().with_ranges([groups(2, None)])
+	);
+	assert_eq!(track.subscribe(Range::ALL).subscription().ranges, [Range::ALL]);
+}
+
 /// The aggregate is the union: overlapping and adjacent time ranges merge, an open range
 /// absorbs what starts inside it, a range from the oldest group absorbs everything, and
 /// live joins of one lag and end merge under their widest `max`.

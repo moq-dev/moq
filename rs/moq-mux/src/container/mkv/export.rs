@@ -619,7 +619,12 @@ impl<S: Stream> Export<S> {
 					if track.moved
 						&& let Some(catalog) = self.catalog_snapshot.as_ref()
 					{
-						if Some(track.track_entry(catalog, &track.rendition)?) != track.entry {
+						let entry = track.track_entry(catalog, &track.rendition)?;
+						if !track
+							.entry
+							.as_ref()
+							.is_some_and(|declared| same_decoder(declared, &entry))
+						{
 							return Err(Error::TrackChanged(name.clone()).into());
 						}
 						track.moved = false;
@@ -987,7 +992,8 @@ impl<S: Stream> Export<S> {
 		let track = self.tracks.get_mut(name).ok_or(Error::MissingTrack)?;
 		let track_number = track.track_number;
 		let is_video = track.kind == TrackKind::Video;
-		let keyframe = frame.keyframe;
+		// Every audio frame is a seek point; its keyframe bit only marks where a group starts.
+		let keyframe = !is_video || frame.keyframe;
 
 		// MKV's wire scale is ms (TIMESTAMP_SCALE_NS = 1_000_000). Re-express the
 		// frame's timestamp directly at MILLI rather than going through micros.
@@ -1057,6 +1063,49 @@ fn ensure_legacy(container: &Container, kind: &str, name: &str) -> Result<()> {
 	}
 }
 
+/// Whether two TrackEntries configure the same decoder. The fields that only describe the track may
+/// differ: a replacement in another language, or shown at another size, still decodes.
+fn same_decoder(a: &MatroskaSpec, b: &MatroskaSpec) -> bool {
+	match (a, b) {
+		(MatroskaSpec::TrackEntry(Master::Full(a)), MatroskaSpec::TrackEntry(Master::Full(b)))
+		| (MatroskaSpec::Video(Master::Full(a)), MatroskaSpec::Video(Master::Full(b))) => {
+			let configures = |field: &&MatroskaSpec| {
+				!matches!(
+					field,
+					MatroskaSpec::Language(_)
+						| MatroskaSpec::LanguageIETF(_)
+						| MatroskaSpec::DisplayWidth(_)
+						| MatroskaSpec::DisplayHeight(_)
+				)
+			};
+			let (mut a, mut b) = (a.iter().filter(configures), b.iter().filter(configures));
+			loop {
+				match (a.next(), b.next()) {
+					(None, None) => return true,
+					(Some(a), Some(b)) if same_decoder(a, b) => {}
+					_ => return false,
+				}
+			}
+		}
+		_ => a == b,
+	}
+}
+
+/// The size in pixels that shows `config`'s coded picture at its display aspect, or `None` when it
+/// has square samples: the smallest multiple of the aspect that covers the picture, so the ratio
+/// stays exact.
+fn display_size(config: &VideoConfig) -> Option<(u64, u64)> {
+	let positive = |size: Option<u32>| size.filter(|size| *size > 0).map(u64::from);
+	let (width, height) = (positive(config.coded_width)?, positive(config.coded_height)?);
+	let aspect_width = positive(config.display_aspect_width)?;
+	let aspect_height = positive(config.display_aspect_height)?;
+	if width * aspect_height == height * aspect_width {
+		return None;
+	}
+	let scale = width.div_ceil(aspect_width).max(height.div_ceil(aspect_height));
+	Some((aspect_width * scale, aspect_height * scale))
+}
+
 fn build_video_track_entry(
 	track_number: u64,
 	config: &VideoConfig,
@@ -1088,6 +1137,10 @@ fn build_video_track_entry(
 	if let Some(h) = config.coded_height {
 		video_children.push(MatroskaSpec::PixelHeight(h as u64));
 	}
+	if let Some((width, height)) = display_size(config) {
+		video_children.push(MatroskaSpec::DisplayWidth(width));
+		video_children.push(MatroskaSpec::DisplayHeight(height));
+	}
 	if let Some(colour) = config.color.as_ref().and_then(matroska_colour) {
 		video_children.push(colour);
 	}
@@ -1096,6 +1149,8 @@ fn build_video_track_entry(
 		MatroskaSpec::TrackNumber(track_number),
 		MatroskaSpec::TrackUID(track_number),
 		MatroskaSpec::TrackType(1),
+		// An omitted Language means English.
+		MatroskaSpec::Language(crate::container::lang::UNDETERMINED.into()),
 		MatroskaSpec::CodecID(codec_id.to_string()),
 	];
 	if let Some(cp) = codec_private {
@@ -1189,8 +1244,16 @@ pub(super) fn build_audio_track_entry(track_number: u64, config: &AudioConfig) -
 		MatroskaSpec::TrackNumber(track_number),
 		MatroskaSpec::TrackUID(track_number),
 		MatroskaSpec::TrackType(2),
-		MatroskaSpec::CodecID(codec_id.to_string()),
+		MatroskaSpec::Language(crate::container::lang::bibliographic(config.lang.as_deref())),
 	];
+	if let Some(lang) = config
+		.lang
+		.as_ref()
+		.filter(|lang| crate::container::lang::well_formed(lang))
+	{
+		entry.push(MatroskaSpec::LanguageIETF(lang.clone()));
+	}
+	entry.push(MatroskaSpec::CodecID(codec_id.to_string()));
 	// The catalog names the output rate. Under explicit SBR, Matroska puts the core's rate first
 	// and the output after it, as a separate field.
 	let core_rate = match (&config.codec, &codec_private) {

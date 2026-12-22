@@ -3467,7 +3467,7 @@ impl TrackState {
 	/// eviction. Published groups reach arrival-order subscribers. A fetched backfill
 	/// is served by key only. A group counts as content only once [`Self::reveal`]
 	/// reports its first frame or finish.
-	fn insert_group(&mut self, group: &group::Handle, placement: Placement, filled: bool) {
+	fn insert_group(&mut self, group: &group::Handle, placement: Placement) {
 		let visible = placement != Placement::Backfill;
 		self.latch_settled();
 		let key = group.start;
@@ -3552,7 +3552,6 @@ impl TrackState {
 				stamp,
 				cached,
 				visible,
-				filled,
 				arrived: now,
 				succeeded,
 				#[cfg(feature = "_archive")]
@@ -3693,7 +3692,7 @@ impl TrackState {
 	/// expire idle groups.
 	pub(super) fn commit_group(&mut self, group: &group::Handle, placement: Placement) {
 		self.charge_debt();
-		self.insert_group(group, placement, false);
+		self.insert_group(group, placement);
 		self.evict_expired();
 	}
 
@@ -5391,6 +5390,7 @@ impl TrackState {
 		}
 
 		let mut group = self.new_group(group::Info { start: key }, info, false);
+		group.mark_filled(Duration::MAX);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -5420,7 +5420,6 @@ impl TrackState {
 		match self.data.lookup.get_mut(&key).filter(|slot| slot.is_live()) {
 			_ if kept => self.detach(&group.handle()),
 			Some(slot) => {
-				slot.filled = true;
 				// Joins the slot's standing: demoted already unless it is the live edge.
 				match protected {
 					true => group.handle().cache_promote(),
@@ -5468,7 +5467,7 @@ impl TrackState {
 				} else {
 					Placement::Backfill
 				};
-				self.insert_group(&group.handle(), placement, true)
+				self.insert_group(&group.handle(), placement)
 			}
 		}
 		self.evict_expired();
@@ -5493,6 +5492,7 @@ impl TrackState {
 		}
 		let info = self.info.clone().unwrap();
 		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
+		group.mark_filled(Duration::MAX);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {

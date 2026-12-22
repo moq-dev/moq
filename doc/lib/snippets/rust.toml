@@ -8,13 +8,14 @@ edition = "2024"
 anyhow = "1"
 axum = { version = "0.8", default-features = false }
 object_store = { version = "0.14", default-features = false }
-tokio = { version = "1", features = ["net", "rt"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tokio-rustls = { version = "0.26", default-features = false }
 tracing = "0.1"
 url = "2"
 hang = { path = "../../rs/hang", features = ["async"] }
 kio = { path = "../../rs/kio", features = ["sim"] }
 moq-archive = { path = "../../rs/moq-archive" }
+moq-audio = { path = "../../rs/moq-audio" }
 moq-e2ee = { path = "../../rs/moq-e2ee" }
 moq-mux = { path = "../../rs/moq-mux", features = ["async"] }
 moq-net = { path = "../../rs/moq-net", features = ["async"] }

@@ -130,5 +130,27 @@ impl<K: Copy + Eq> Idle<K> {
 	}
 }
 
+// Only sessions, which need `async`, gate whole halves of a driver.
+#[cfg(feature = "async")]
+impl Idle {
+	/// Run `read` for `task`, or answer `Pending` at once while it is parked with nothing woken.
+	///
+	/// The read is a [batch](kio::Waiter::batch) of the gate's own waiter: a set it pushes to
+	/// and then polls would otherwise wake the task running it.
+	pub(crate) fn poll<T>(
+		this: &mut Option<Box<Self>>,
+		task: &kio::Waiter,
+		read: impl FnOnce(&kio::Waiter) -> Poll<T>,
+	) -> Poll<T> {
+		if Self::parked(this, (), task) {
+			return Poll::Pending;
+		}
+		let mut idle = Self::start(this, task);
+		let polled = idle.with_waiter(|waiter| waiter.batch(|| read(waiter)));
+		idle.finish(this, (), polled.is_pending());
+		polled
+	}
+}
+
 #[cfg(test)]
 mod test;

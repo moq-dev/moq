@@ -80,6 +80,10 @@ extension Json {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// Read side of a JSON snapshot track (lossy latest-value). Iterating yields each state in
@@ -160,6 +164,10 @@ extension Json {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// Read side of a JSON stream track (lossless append-log). Iterating yields every record in
@@ -246,6 +254,10 @@ extension Json {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// One change to a window, as a `WindowConsumer` sees it. Ranges are absolute record indices.

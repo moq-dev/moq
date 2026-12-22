@@ -35,10 +35,11 @@ pub(in super::super) struct Recover {
 	pub(super) news: Option<u64>,
 	/// A recovery started and has not ended, so its events are logged once each.
 	pub(super) recovering: bool,
-	/// The group being read came from the reader's own fetch, which judged it under the reader's
-	/// own terms, or from looking past a copy's too-old verdict once already: its own too old
-	/// stands, which bounds the route to one request more per group.
-	pub(super) judged: bool,
+	/// The budget of the fill that delivers the copy being read, `None` for its route's live
+	/// feed; see [`group::Consumer::filled`]. Its too-old verdict stands for a reader no wider,
+	/// so for every reader once it asked under none. It says nothing of another copy's: not the
+	/// next route's, nor the live feed's own on the same route.
+	pub(super) filled: Option<Duration>,
 	/// Last reader priority, retained if the subscriber releases the group.
 	pub(super) priority: i8,
 	/// Charge at issue, even when a reset arrives before the first frame.
@@ -74,7 +75,7 @@ impl Clone for Recover {
 			fetch: None,
 			news: self.news,
 			recovering: false,
-			judged: self.judged,
+			filled: self.filled,
 			priority: self.priority,
 			attempts: self.attempts,
 			live: self.live.clone(),
@@ -180,26 +181,21 @@ impl Recover {
 			|| copy_failed(&self.copy)
 			|| delivery_loss(err)
 			|| (StreamError::from(err) == StreamError::Old
-				&& !self.judged
-				&& (self.reader.is_none() || self.excuses_old(&self.copy)))
+				&& match self.filled {
+					Some(Duration::MAX) => false,
+					Some(budget) => self.reader.is_none() || self.outgrows(budget),
+					None => self.reader.is_none() || self.excuses_old(&self.copy),
+				})
 	}
 
-	/// Whether a reset's too-old verdict from `copy` is no verdict on the reader because the reader
-	/// is wider than the budget the copy's upstream may have judged it under.
-	pub(super) fn excuses(&self, copy: &track::Consumer) -> bool {
-		!self.judged && self.outgrows_judging(copy)
-	}
-
-	/// Whether an OLD drop carried a budget wider than this reader's terms. Drops name their own
-	/// budget, while a stream reset has no carried max age and uses the copy's judging instead.
-	fn excuses_drop(&self, copy: &track::Consumer) -> bool {
-		!self.judged && copy.stale_drop(self.key).is_some_and(|budget| self.outgrows(budget))
-	}
-
-	/// Whether an OLD verdict is too narrow for this reader. An OLD drop carries the budget that
-	/// produced it. A reset has no carried budget and uses the copy's narrowest judging instead.
+	/// Whether an OLD verdict of `copy`'s live feed is too narrow for this reader. An OLD drop
+	/// carries the budget that produced it. A reset has no carried budget and uses the copy's
+	/// narrowest judging instead.
 	fn excuses_old(&self, copy: &track::Consumer) -> bool {
-		self.excuses_drop(copy) || (copy.stale_drop(self.key).is_none() && self.excuses(copy))
+		match copy.stale_drop(self.key) {
+			Some(budget) => self.outgrows(budget),
+			None => self.outgrows_judging(copy),
+		}
 	}
 
 	/// Whether the reader is wider than the narrowest budget `copy`'s upstream asked, which a
@@ -440,7 +436,6 @@ impl Recover {
 				generation: copy.generation,
 				copy: copy.track.clone(),
 				fetched: false,
-				judged: copy.track.filled(self.key),
 			})
 		})
 	}
@@ -469,7 +464,6 @@ impl Recover {
 						generation,
 						copy: serving.clone(),
 						fetched: false,
-						judged: serving.filled(self.key),
 					}));
 				}
 			}
@@ -591,7 +585,6 @@ impl Recover {
 								generation,
 								copy: serving.clone(),
 								fetched: true,
-								judged: true,
 							}));
 						}
 						*fetch = Fetch::Refused(Error::Stream(StreamError::NotFound));
@@ -663,10 +656,14 @@ impl Recover {
 	pub(in super::super) fn successor(&mut self, group: &group::Consumer) {
 		if matches!(self.fetch, Some((generation, Fetch::Pending(_))) if generation == self.generation) {
 			self.fetch = None;
-			self.judged = true;
 		}
 		lend_head(&self.handoff, self.key, &self.copy, group);
 		self.handoff = group.handoff();
+	}
+
+	/// The read continues on a copy a fill delivers, or not; see [`Self::filled`].
+	pub(in super::super) fn reads(&mut self, filled: Option<Duration>) {
+		self.filled = filled;
 	}
 
 	/// Commit the replacement only once the caller has acquired its cursor or frame.
@@ -691,7 +688,7 @@ impl Recover {
 		if !replacement.fetched && self.news.is_some() {
 			self.news = Some(self.route.consumer().read().news);
 		}
-		self.judged = replacement.fetched || replacement.judged;
+		self.filled = replacement.group.filled();
 		// The generation moved without `wants` seeing it ready, so it judges the new one.
 		self.route.reset();
 		self.copy = replacement.copy.clone();
@@ -768,6 +765,4 @@ pub(in super::super) struct Replacement {
 	pub(super) generation: u64,
 	/// Whether this replacement came from this recovery's own fill request.
 	pub(super) fetched: bool,
-	/// Whether the copy's recorded fill request delivered it.
-	pub(super) judged: bool,
 }

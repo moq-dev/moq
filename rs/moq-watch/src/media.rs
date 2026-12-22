@@ -165,8 +165,7 @@ impl<O: Output> Media<O> {
 		// Numbers each task, so the end of one a replacement stopped re-arms nothing.
 		let mut spawned = 0u64;
 		// Held by the video task playing, and taken by its replacement only once the task it
-		// replaced lets go: the presentation clock keeps one track per kind, and the old one's
-		// release would clear the new one's.
+		// replaced lets go. Only one decoder writes pictures and reports at a time.
 		let video_clock = Arc::new(tokio::sync::Mutex::new(()));
 		// Keep only the last promoted rendition, even if it ends before its successor opens.
 		let mut previous_video = None;
@@ -258,19 +257,19 @@ impl<O: Output> Media<O> {
 						let finished = if current {
 							let (finished, tail) = result?;
 							if kind == Kind::Audio {
-								// The track released its target, which can lower the delay that
-								// video's decoder and window are asleep on.
+								// The old arrivals stop anchoring the reference even if
+								// the sink still holds its delay while draining.
+								resume = None;
 								self.drained.notify_one();
 								self.output.send(Event::Wake);
-								resume = None;
 							}
 							// The retired sink still holds a delay of audio, and a replacement
 							// holds its own before its first sample sounds. Played one after
 							// the other, a rendition switch costs that delay in silence, so the
 							// tail plays out while the replacement fills.
-							if let Some((Tail { sink, end, .. }, track)) = tail {
+							if let Some((tail @ Tail { end, .. }, track)) = tail {
 								resume = end.map(|end| (track, end));
-								tails.spawn(drain(sink));
+								tails.spawn(drain(tail));
 							}
 							finished
 						} else {
@@ -311,7 +310,11 @@ impl<O: Output> Media<O> {
 							}
 						}
 					}
-					() = kio::wait(|waiter| tails.poll_next(waiter)), if !tails.is_empty() => {}
+					() = kio::wait(|waiter| tails.poll_next(waiter)), if !tails.is_empty() => {
+						// Draining the last sample releases the old track's delay.
+						self.drained.notify_one();
+						self.output.send(Event::Wake);
+					}
 					opened = async { video.opening_mut().expect("guarded").future.as_mut().await }, if video.opening().is_some() => {
 						let complete = opened.ready.is_none()
 							&& (playback.latest()).is_some_and(|snapshot| played_out(snapshot.video.enabled(), &source, &playback));
@@ -359,6 +362,7 @@ impl<O: Output> Media<O> {
 								let clock = video_clock.clone();
 								let target = kio::Lock::new(ready.target);
 								previous_video = Some((ready.reference.clone(), target.clone()));
+								let play = player.resume(Some(first), track, decoder, target);
 								tasks.spawn(async move {
 									// The task it replaces is stopped as this starts, so this waits only
 									// for that task to let go of the video clock.
@@ -366,7 +370,7 @@ impl<O: Output> Media<O> {
 										clock = clock.lock_owned() => clock,
 										_ = &mut stopped => return (Kind::Video, task, Ok((false, None))),
 									};
-									let result = until_stopped(player.resume(Some(first), track, decoder, target), stopped).await;
+									let result = until_stopped(play, stopped).await;
 									// Its hold on the video clock went with `resume`.
 									drop(clock);
 									(Kind::Video, task, result.map(|(finished, _)| (finished, None)))
@@ -1532,7 +1536,7 @@ impl<O: Output> AudioPlay<O> {
 		// Ends once the playout does, and its observer with it.
 		let follow = async {
 			let mut seen = moq_audio::playout::Observation::default();
-			let mut schedule = clock.schedule();
+			let mut schedule = clock.video();
 			let mut utterances = true;
 			loop {
 				tokio::select! {
@@ -1553,7 +1557,7 @@ impl<O: Output> AudioPlay<O> {
 					},
 					// Whatever sleeps on a deadline computed from the old schedule wakes,
 					// since every queued frame may be due earlier now.
-					moved = clock.changed(schedule) => {
+					moved = clock.video_changed(schedule) => {
 						schedule = moved;
 						changed.notify_one();
 						output.send(Event::Wake);
@@ -1571,8 +1575,6 @@ impl<O: Output> AudioPlay<O> {
 	}
 }
 
-/// Play out what a retired sink still holds, instead of cutting the tail off
-/// by dropping it.
 /// The media loop's children, each rendition's playout or a retired sink draining, polled by
 /// the loop beside its own work. Dropping them stops them.
 struct Children<T> {
@@ -1637,7 +1639,9 @@ async fn beside<F: Future + Unpin>(mut future: F, mut drive: impl FnMut(&kio::Wa
 	.await
 }
 
-async fn drain(sink: impl moq_audio::playout::Sink) {
+/// Keep the retired track's clock hold until its sink has drained.
+async fn drain<S: moq_audio::playout::Sink>(tail: Tail<S>) {
+	let sink = tail.sink;
 	// The estimated target moves, so the depth the sink was opened with says
 	// nothing about what it holds now: read it at retirement instead.
 	let _ = kio::clock::timeout(sink.buffered() + AUDIO_DRAIN_GRACE, sink.finish()).await;

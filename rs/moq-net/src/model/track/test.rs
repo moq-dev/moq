@@ -28922,10 +28922,6 @@ fn shed_credits_canonical_payload_once() {
 #[cfg(feature = "async")]
 fn pool_debt_sheds_a_flight() {
 	const POOL: u64 = 4 * 1024 * 1024;
-	// A read held open elsewhere in the process stalls the log's deferred frees, which
-	// must not stall what the pool counts as freed.
-	#[cfg(feature = "unsafe")]
-	let _read = crossbeam_epoch::pin();
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
 	let producer = Producer::new(
 		Arc::new(broadcast::Info {
@@ -29049,10 +29045,6 @@ fn a_flight_asks_with_its_riders_priority() {
 #[cfg(feature = "async")]
 fn pool_debt_sheds_a_flight_without_its_cached_group() {
 	const POOL: u64 = 4 * 1024 * 1024;
-	// A read held open elsewhere in the process stalls the log's deferred frees, which
-	// must not stall what the pool counts as freed.
-	#[cfg(feature = "unsafe")]
-	let _read = crossbeam_epoch::pin();
 	let pool = cache::Pool::new(cache::Config::default().with_capacity(POOL));
 	let producer = Producer::new(
 		Arc::new(broadcast::Info {

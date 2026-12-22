@@ -830,7 +830,12 @@ impl Recovery {
 				order: Order::Ascending,
 			}),
 		];
-		Self::open(serve, serving, groups, subscription, ranges, !one_start)
+		// Only lite-07 carries it.
+		let budget = match serve.subscriber.version.has_ranges() {
+			true => max_age,
+			false => std::time::Duration::MAX,
+		};
+		Self::open(serve, serving, groups, subscription, ranges, !one_start, budget)
 	}
 
 	/// Lite-07: a one-shot time-containment probe `[Time(time), Time(time)]` on a finished copy.
@@ -855,7 +860,8 @@ impl Recovery {
 				order: Order::Ascending,
 			}),
 		];
-		Self::open(serve, serving, groups, subscription, ranges, true)
+		let budget = std::time::Duration::MAX;
+		Self::open(serve, serving, groups, subscription, ranges, true, budget)
 	}
 
 	fn open(
@@ -865,10 +871,11 @@ impl Recovery {
 		subscription: Subscription,
 		ranges: Vec<lite::Range>,
 		capped: bool,
+		budget: std::time::Duration,
 	) -> Self {
 		let one_shot = serve.subscriber.version.keeps_subscribe_open();
 		let copy = super::Accepted {
-			recovery: true,
+			recovery: Some(budget),
 			producer: serving.clone(),
 			framing: lite::Framing::new(serving.info(), serve.subscriber.version),
 		};

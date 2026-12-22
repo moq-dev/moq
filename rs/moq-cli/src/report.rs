@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use moq_mux::catalog::{CatalogFormat, Stream};
 use moq_mux::container::ts;
 use moq_tokio::connection::Monitor;
@@ -166,8 +168,21 @@ pub struct EchoTarget {
 	pub name: EchoName,
 	/// The connection whose transport the feedback reports, when one was dialed.
 	pub connection: Option<Monitor>,
+	/// The session's grant once it settles, which warns of feedback it leaves out.
+	pub grant: Option<Shared<BoxFuture<'static, Arc<moq_net::auth::Watch>>>>,
 	/// A passive handle used to acquire a receive estimate while the feedback track is wanted.
 	pub recv_bandwidth: Option<moq_net::bandwidth::Weak>,
+}
+
+/// The [`EchoTarget::grant`] of a dialed `connection` presenting `tokens`.
+pub(crate) fn echo_grant(
+	connection: &moq_tokio::Connecting,
+	tokens: &[moq_net::auth::Token],
+) -> Shared<BoxFuture<'static, Arc<moq_net::auth::Watch>>> {
+	crate::settled_grant(connection.clone(), tokens.to_vec())
+		.map(Arc::new)
+		.boxed()
+		.shared()
 }
 
 /// The feedback broadcast in force: where it is published and its snapshot tracks.
@@ -192,6 +207,8 @@ pub struct Echo {
 	format: CatalogFormat,
 	sections: Sections,
 	feedback: Option<Feedback>,
+	/// The session's grant, once it has settled.
+	grant: Option<Arc<moq_net::auth::Watch>>,
 	/// When the export started, which each snapshot's uptime counts from.
 	started: kio::clock::Instant,
 }
@@ -205,6 +222,7 @@ impl Echo {
 			format,
 			sections: Sections::default(),
 			feedback: None,
+			grant: None,
 			started: kio::clock::now(),
 		}
 	}
@@ -242,8 +260,13 @@ impl Echo {
 			}
 		};
 		let mut interval = kio::clock::interval(INTERVAL);
+		let mut settling = self.target.grant.clone();
 		loop {
 			tokio::select! {
+				grant = settled(&mut settling) => {
+					self.grant = Some(grant);
+					self.warn_uncovered();
+				},
 				change = self.demand_changed() => match change {
 					Ok(()) => {},
 					Err(err) => {
@@ -291,9 +314,20 @@ impl Echo {
 			Ok(feedback) => {
 				tracing::info!(path = %path.as_str(), "publishing feedback");
 				self.feedback = Some(feedback);
+				self.warn_uncovered();
 				self.write();
 			}
 			Err(err) => tracing::warn!(%err, path = %path.as_str(), "failed to publish feedback"),
+		}
+	}
+
+	/// Warn if the settled grant leaves out the feedback in force.
+	fn warn_uncovered(&self) {
+		if let Some(feedback) = &self.feedback
+			&& let Some(grant) = self.grant.as_ref().and_then(|grant| grant.peek())
+			&& !grant.publish.matches(feedback.path.as_str())
+		{
+			tracing::warn!(broadcast = %feedback.path, "optional viewer feedback is outside our publish grant");
 		}
 	}
 
@@ -350,6 +384,16 @@ impl Drop for Echo {
 	fn drop(&mut self) {
 		self.retire();
 	}
+}
+
+/// The grant once it settles, then never again.
+async fn settled<F: Future + Unpin>(settling: &mut Option<F>) -> F::Output {
+	let Some(future) = settling else {
+		return std::future::pending().await;
+	};
+	let grant = future.await;
+	*settling = None;
+	grant
 }
 
 /// The next catalog update, or never once there is no catalog to read.

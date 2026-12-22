@@ -98,6 +98,10 @@ public enum Audio {
         public func finish() throws {
             try ffi.finish()
         }
+
+        /// Release the track without finishing it, as releasing the last reference does. Later
+        /// calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 
     /// Read side of a raw-audio track. Iterating yields decoded PCM frames in the
@@ -193,5 +197,9 @@ public enum Audio {
 
         /// Pad an optional partial frame, drain the codec, and close the encoder.
         public func finish(_ pcm: [Float] = []) async throws -> EncoderFinish { try await ffi.finish(pcm: pcm) }
+
+        /// Release the codec, dropping any packet not yet received. A call in flight finishes
+        /// first. Later calls throw `Closed`; closing again is a no-op.
+        public func close() { ffi.close() }
     }
 }

@@ -42,6 +42,8 @@
 //! receiver backpressure, so an ingest past the cap plus its burst closes with
 //! [`Error::RateLimited`], a reason for the embedder to log, since an established SRT session
 //! carries none on the wire. Refuse a caller outright with [`Reject::Forbidden`] instead.
+//! [`Export::rate`] caps what a player pulls, or a dial-out restream sends, the same way, but by
+//! pacing it and skipping whole groups rather than closing the session.
 //!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ

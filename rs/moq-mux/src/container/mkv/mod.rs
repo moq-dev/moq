@@ -9,6 +9,8 @@ mod export;
 mod hvcc;
 mod import;
 
+use crate::container::fmp4::MAX_HELD_BYTES;
+
 pub use export::*;
 pub use import::*;
 
@@ -34,8 +36,9 @@ pub enum Error {
 	#[error("MKV subtitle track {0} is unsupported: its cues cannot stream")]
 	SubtitleTrack(String),
 
-	/// A video Block neither follows a ReferenceBlock nor ends its BlockGroup, so whether it starts
-	/// a group would wait on fields after its payload.
+	/// No longer returned: a video Block whose BlockGroup has fields after it is held until the group
+	/// ends, and only one too large to hold is refused, with [`HeldBlockTooLarge`](Self::HeldBlockTooLarge).
+	#[deprecated(note = "no longer returned; an oversized Block fails with HeldBlockTooLarge")]
 	#[error("video BlockGroup with fields after its Block is unsupported: a later ReferenceBlock decides its group")]
 	TrailingReference,
 
@@ -67,8 +70,8 @@ pub enum Error {
 	#[error("invalid MKV lacing")]
 	InvalidLacing,
 
-	/// A laced Block has no BlockDuration before it, nor a track DefaultDuration, to time the frames
-	/// after its first.
+	/// A laced Block has no BlockDuration before it (or after it, when the Block is held), nor a track
+	/// DefaultDuration, to time the frames after its first.
 	#[error("MKV lacing requires a positive BlockDuration before the Block, or TrackEntry DefaultDuration")]
 	LacingDuration,
 
@@ -219,6 +222,11 @@ pub enum Error {
 	/// Building the Opus codec-private OpusHead for an audio track failed.
 	#[error(transparent)]
 	Opus(#[from] crate::codec::opus::Error),
+
+	/// A video Block with fields after it in its BlockGroup is held whole, since a later
+	/// ReferenceBlock decides its group, so one this many bytes long is refused before any is held.
+	#[error("video Block of {0} bytes is more than the {MAX_HELD_BYTES} an importer holds")]
+	HeldBlockTooLarge(u64),
 }
 
 // Flattened to its message so webm-iterable stays out of this crate's public API. The chain

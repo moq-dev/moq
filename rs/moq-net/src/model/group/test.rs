@@ -403,7 +403,24 @@ fn demand_watches_readers_without_keeping_the_group_alive() {
 	));
 }
 
-/// The fixed overhead covers the first segment of frame slots, and each later segment
+/// What outlives a group, such as the [`Fate`] a track keeps, pins none of its frames.
+#[test]
+fn a_dropped_group_frees_its_frames() {
+	let mut group = Info::from(0u64).produce();
+	let fate = group.handle().fate();
+	let payload = Bytes::from(vec![7; 100]);
+	for _ in 0..10 {
+		group
+			.write_frame(Frame::new(group.key_time(), payload.clone()))
+			.unwrap();
+	}
+	assert!(!payload.is_unique());
+	drop(group.finish().unwrap());
+	assert!(payload.is_unique(), "a frame outlived its group");
+	assert!(!fate.failed());
+}
+
+/// The fixed overhead covers the first frame's slot, and each segment of slots after it
 /// is charged when it is allocated, whichever way the frame is written. All of it is
 /// released with the frames.
 #[test]
@@ -412,16 +429,8 @@ fn frame_slots_are_charged_and_released() {
 		let pool = cache::Pool::unbounded();
 		let cache = cache::Track::new(pool.clone(), Default::default(), Default::default(), kio::Weak::new());
 		let mut group = Producer::new(Info::from(0u64), track::Info::timed(), cache);
-		// Cargo may enable kio's default through a different dependency. Check
-		// the actual log growth at each step, whichever backend it selected.
-		for index in 0..5 {
-			let heap = group
-				.handle
-				.state
-				.read()
-				.log
-				.heap()
-				.max(kio::log::Writer::<Entry>::HEAP);
+		for index in 0..6 {
+			let heap = group.handle.state.read().log.heap();
 			let before = pool.used();
 			match mode {
 				0 => group
@@ -444,20 +453,16 @@ fn frame_slots_are_charged_and_released() {
 			}
 			let grown = group.handle.state.read().log.heap() - heap;
 			assert_eq!(pool.used() - before, grown as u64);
-			if index == 0 {
-				assert_eq!(grown, 0, "the fixed overhead covers the first entry");
-			} else if index == 1 {
-				assert!(grown > 0, "the second entry needs another slot");
+			match index {
+				0 => assert_eq!(grown, 0, "the fixed overhead covers the first slot"),
+				1 | 5 => assert!(grown > 0, "frame {index} needs a segment"),
+				_ => assert_eq!(grown, 0, "frame {index} fits its segment"),
 			}
 		}
 		let consumer = group.consume();
-		let before = consumer.cursor.state.read().log.heap();
 		group.handle().abort(Error::Stream(StreamError::Cancel)).unwrap();
 		drop(group);
-		assert!(
-			consumer.cursor.state.read().log.heap() < before,
-			"the segments are freed"
-		);
+		assert_eq!(consumer.cursor.state.read().log.heap(), 0, "the segments are freed");
 		assert!(consumer.cursor.state.read().is_empty());
 	}
 }
@@ -902,7 +907,7 @@ fn abort_clears_cached_frames() {
 
 	// A stale consumer that never reads must not pin the cached frames.
 	let _consumer = producer.consume();
-	assert_eq!(producer.handle.state.read().entries(0, usize::MAX).count(), 1);
+	assert_eq!(producer.handle.state.read().frames().range(0, usize::MAX).count(), 1);
 
 	producer
 		.handle()
@@ -1301,7 +1306,7 @@ fn drop_unfinished_clears_cached_frames() {
 
 	// A stale consumer keeps the channel (and thus the cache) alive.
 	let mut consumer = producer.consume();
-	assert_eq!(producer.state.read().entries(0, usize::MAX).count(), 1);
+	assert_eq!(producer.state.read().frames().range(0, usize::MAX).count(), 1);
 
 	// Drop every producer without finishing: the cache is released.
 	drop(writer);
@@ -1420,41 +1425,25 @@ fn empty_frames_shed_by_their_slots() {
 	}
 	let state = producer.handle.state.read();
 	assert!(state.held() > 0, "the front was shed");
-	// The log retires slots a segment at a time, so the oldest live segment may
-	// leave one segment of capacity after the front is shed.
-	let segment = 64 * size_of::<Entry>() as u64;
-	assert!(
-		state.slots() <= MAX_CACHE_BYTES + segment,
-		"{} bytes of slots",
-		state.slots()
-	);
+	assert!(state.slots() <= MAX_CACHE_BYTES, "{} bytes of slots", state.slots());
 	assert!(state.outcome.error().is_none());
 }
 
 /// A trim sheds only as many frames as it needs, crediting each the heap its eviction
 /// really frees: it holds the tail within one eviction's worth of the cap, and never past
-/// it, even where the safe log's deques double just as the tail reaches the cap (shedding
-/// never shrinks them, so only the entries' own allocations pay for the growth).
+/// it, even as the log reserves its next segment.
 #[test]
 #[cfg_attr(miri, ignore = "fills the 32 MiB group tail, past Miri's 15-minute cap")]
 fn frames_shed_only_what_a_growing_log_needs() {
 	const ENTRIES: usize = 1 << 16;
-	// Each entry's payload, allocation, and pointers fill the cap just short of
-	// `ENTRIES`, so the next reservation doubles the deques past it.
-	let entry = kio::log::Writer::<Entry>::SEGMENT_HEAP;
-	let payload = (MAX_CACHE_BYTES as usize / ENTRIES).saturating_sub(entry + 1).max(1);
+	let payload = (MAX_CACHE_BYTES as usize / ENTRIES)
+		.saturating_sub(size_of::<Entry>())
+		.max(1);
 	let count = 2 * MAX_CACHE_BYTES as usize / (payload + size_of::<Entry>());
 	let mut producer = Info { start: 0 }.produce();
-	// The most one eviction step frees: a whole segment, or one entry in the safe log,
-	// with the frame's payload.
-	let step = (kio::log::Writer::<Entry>::SEGMENT_HEAP + payload) as u64 + 1;
+	// The most one shed frame frees: a whole segment, with the frame's payload.
+	let step = SEGMENT_HEAP + payload as u64 + 1;
 	let payload = Bytes::from(vec![0; payload]);
-	// Only the safe model reserves the next slot before trimming, so otherwise the commit
-	// after it may add a segment.
-	let over = match cfg!(feature = "unsafe") {
-		true => step,
-		false => 0,
-	};
 	for _ in 0..count {
 		producer
 			.write_frame(Frame::new(Timestamp::ZERO, payload.clone()))
@@ -1464,7 +1453,7 @@ fn frames_shed_only_what_a_growing_log_needs() {
 			continue;
 		}
 		let held = state.tail() + state.slots();
-		assert!(held <= MAX_CACHE_BYTES + over, "{held} bytes held past the cap");
+		assert!(held <= MAX_CACHE_BYTES, "{held} bytes held past the cap");
 		assert!(
 			held + step > MAX_CACHE_BYTES,
 			"{held} bytes held: shed more than the cap needed"
@@ -1489,13 +1478,7 @@ fn empty_frame_batches_shed_by_their_slots() {
 	}
 	let state = producer.handle.state.read();
 	assert!(state.held() > 0, "the front was shed");
-	// Slots free a segment at a time, so the oldest segment may linger part-shed.
-	let segment = 64 * size_of::<Entry>() as u64;
-	assert!(
-		state.slots() <= MAX_CACHE_BYTES + segment,
-		"{} bytes of slots",
-		state.slots()
-	);
+	assert!(state.slots() <= MAX_CACHE_BYTES, "{} bytes of slots", state.slots());
 	assert!(state.outcome.error().is_none());
 }
 
@@ -1513,7 +1496,7 @@ fn a_group_has_no_frame_cap() {
 
 	let state = producer.handle.state.read();
 	assert_eq!(state.offset, 0);
-	assert_eq!(state.entries(0, usize::MAX).count(), 10_000);
+	assert_eq!(state.frames().range(0, usize::MAX).count(), 10_000);
 	assert!(state.outcome.error().is_none());
 }
 
@@ -2573,7 +2556,7 @@ fn inflated_group(pool: &cache::Pool) -> (Producer, Arc<Plain>, Vec<u64>) {
 	}
 	take_slices(&group.handle, 3).run(&stats::Meter::default());
 	let state = group.handle.state.read();
-	let ends = (0..4).map(|index| state.entry(index).unwrap().end).collect();
+	let ends = (0..4).map(|index| state.frames().get(index).unwrap().end).collect();
 	let copy = state.flate.as_ref().unwrap().plain.clone();
 	drop(state);
 	assert_eq!(copy.len.load(Ordering::Acquire), 4, "every slice inflated");
@@ -2650,7 +2633,7 @@ fn a_finished_job_relists_the_frames_it_pinned() {
 	}
 	// Inflated without telling the session, so only the job's drop can list the edge.
 	take_slices(&group.handle, 3).inflate(&stats::Meter::default());
-	let end = group.handle.state.read().entry(3).unwrap().end;
+	let end = group.handle.state.read().frames().get(3).unwrap().end;
 	// Taken before the copy is the live edge, so it lists nothing; a reclaim that visited
 	// it meanwhile would have left it unlisted the same way.
 	group.handle.state.read().pace.took(end);
@@ -3088,7 +3071,7 @@ fn compressed_writes_meter_the_stored_bytes() {
 	group = frame.finish().unwrap();
 	let group = group.finish().unwrap();
 
-	let stored: u64 = (group.handle.state.read().entries(0, usize::MAX))
+	let stored: u64 = (group.handle.state.read().frames().range(0, usize::MAX))
 		.map(|entry| entry.frame.payload.len() as u64)
 		.sum();
 	let plain: u64 = (0..4).map(|index| verbose(index).len() as u64).sum();

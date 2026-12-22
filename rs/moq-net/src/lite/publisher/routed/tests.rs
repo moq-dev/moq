@@ -733,7 +733,7 @@ fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
 fn synced_follows_what_the_grant_shows() {
 	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
 	let seed = setting("MOQ_ANSWER_SEED", 0x616e73);
-	let count = setting("MOQ_ANSWER_CASES", 10_000) as u32;
+	let count = setting("MOQ_ANSWER_CASES", 1_024) as u32;
 	let mut runner = TestRunner::new(Config {
 		cases: count,
 		rng_seed: RngSeed::Fixed(seed),

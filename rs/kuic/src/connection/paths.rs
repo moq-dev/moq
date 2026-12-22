@@ -538,6 +538,14 @@ impl<R: Route> Path<R> {
 		}
 	}
 
+	/// Whether untracked 1-RTT packet `pn`, acknowledged as the largest yet, may be a probe the full
+	/// [`Self::keep_alive_probes_sent`] dropped, older than all it holds, rather than an ACK-only packet
+	#[cold]
+	pub(super) fn forgot_probe(&self, pn: u64) -> bool {
+		let probes = &self.keep_alive_probes_sent;
+		probes.len() >= super::MAX_TRACKED_PROBES && probes.front().is_some_and(|&oldest| pn < oldest)
+	}
+
 	/// Update counters to account for a packet becoming acknowledged, lost, or abandoned
 	pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) {
 		// Visit the 4-tuples from newest to oldest to find the one `packet` was sent on

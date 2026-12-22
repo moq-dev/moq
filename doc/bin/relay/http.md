@@ -48,6 +48,7 @@ Key metrics to watch and alert on:
 - **Traffic & sessions**: payload bytes/frames/groups, `moq_relay_sessions_connected{tier,state="active"|"idle"}`, `moq_relay_wire_tx_bytes_total` / `rx`, `moq_relay_wire_lost_bytes_total`, and `moq_relay_stale_bytes_total` (dropped past latency budget).
 - **Cache**: `moq_relay_cache_used_bytes`, `moq_relay_cache_pinned_bytes`, and `moq_relay_cache_capacity_bytes`.
 - **Health & errors**: `moq_relay_accept_failures_total`, `moq_relay_sessions_refused_total{reason}`, `moq_relay_sessions_failed_total{kind}`, `moq_relay_draining_sessions`, and `moq_relay_panics_total`.
+- **TLS certificates**: `moq_relay_tls_certificate_not_after_seconds{listener,index,name}` is each served certificate's expiry in Unix seconds, and `moq_relay_tls_reload_failures_total{listener}` counts reloads that failed and kept the old certificate. `listener` is `quic`, `https`, or `cluster` (`tcp` when TLS over TCP runs without QUIC), and `index` is the certificate's place in the config. An expired certificate is still served, with a warning in the log. Alert before expiry with `moq_relay_tls_certificate_not_after_seconds - time() < 7 * 86400`. The counter follows file changes, not rotations: writing files in place, or the certificate and key one at a time, can count failures before the reload succeeds. Certificates an embedder's custom resolver serves are not listed.
 - **Flow control & routing**: `moq_relay_credit_stalls_total`, `moq_relay_cwnd_blocked_microseconds_total`, and `moq_relay_route_*` counters for cluster health.
 
 ### GET /sessions

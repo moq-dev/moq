@@ -11,6 +11,8 @@ origin: moq_net::origin::Producer
 use moq_net::origin::RouteOptions;
 @@ doc/lib/rs/kio.md#1
 // items
+@@ doc/lib/rs/moq-net.md#1
+// items
 @@ rs/moq-archive/README.md#1
 broadcast: moq_net::broadcast::Consumer, served: moq_net::broadcast::Producer
 @@ rs/moq-e2ee/README.md#1
@@ -47,4 +49,6 @@ mut config: moq_transcode::Config
 @@ rs/moq-transcode/README.md#3
 mut config: moq_transcode::Config
 @@ rs/moq-transcode/README.md#4
+mut config: moq_transcode::Config
+@@ rs/moq-transcode/README.md#5
 config: &moq_transcode::Config, catalog: &hang::Catalog

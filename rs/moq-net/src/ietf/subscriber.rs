@@ -3173,8 +3173,8 @@ impl Subscriber {
 		tasks.poll(waiter)
 	}
 
-	/// Rank one attached route last (the peer sent a GOAWAY or is stale), or not (it was
-	/// heard again): every other candidate outranks a draining one while it stays
+	/// Rank one attached route last (the peer sent a GOAWAY or is stale), or not (it is
+	/// live again): every other candidate outranks a draining one while it stays
 	/// selectable as the last path, at its real cost.
 	fn drain_route(&self, path: &Path, draining: bool) {
 		let mut state = self.state.lock();

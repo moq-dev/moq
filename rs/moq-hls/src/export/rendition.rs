@@ -4169,6 +4169,9 @@ impl WatchMedia {
 					}
 					let groups = self.groups.as_mut().expect("subscribed above");
 					follow.try_prove_pending(&self.rendition, groups, waiter);
+					// Before moq-lite-07, a drop names skipped keys and lost groups alike, so on the
+					// untimed copy it leaves, a hole that can't be recovered is no evidence of loss.
+					let timed = self.source.as_ref().is_none_or(|source| source.timed);
 					let note_unproven =
 						|follow: &mut Follow, span: &Span, groups: &index::Reader, hole: std::ops::Range<u64>| {
 							let rem = follow.clip_group_end(hole);
@@ -4177,7 +4180,7 @@ impl WatchMedia {
 							}
 							if span.is_skipped(rem.clone()) {
 								follow.record_recovered_skip(&self.rendition, groups, rem);
-							} else if !groups.is_skipped(rem.clone()) {
+							} else if timed && !groups.is_skipped(rem.clone()) {
 								follow.record_unproven(&self.rendition, rem);
 							}
 						};
@@ -4300,7 +4303,12 @@ impl WatchMedia {
 							if skipped {
 								continue;
 							}
-							let rem = follow.clip_group_end(range);
+							let mut rem = follow.clip_group_end(range);
+							// A group that lands below the last one read, such as a join's backlog,
+							// is reported once it is too late to place.
+							if let Some(last) = follow.last_group {
+								rem.start = rem.start.max(last.saturating_add(1));
+							}
 							if rem.is_empty() || groups.is_skipped(rem.clone()) {
 								continue;
 							}
@@ -4586,8 +4594,7 @@ impl Reach {
 
 	/// The newest sample's pts, which places a pending group once it passes the next line.
 	fn newest(&self) -> Option<moq_net::Timestamp> {
-		let newest = self.stamps.iter().max()?;
-		moq_net::Timestamp::from_nanos(u64::try_from(*newest).ok()?).ok()
+		self.stamps.iter().max().copied().map(super::timestamp)
 	}
 
 	/// Where the last sample starts, which places the group on the grid, and where the content
@@ -4606,7 +4613,6 @@ impl Reach {
 		}
 		self.stamps.sort_unstable();
 		self.stamps.dedup();
-		let timestamp = |nanos: u128| moq_net::Timestamp::from_nanos(u64::try_from(nanos).ok()?).ok();
 		let Some(&newest) = self.stamps.last() else {
 			return (None, None);
 		};
@@ -4621,7 +4627,7 @@ impl Reach {
 			.ends
 			.filter(|end| *end > newest)
 			.or_else(|| step.map(|step| newest + step));
-		(timestamp(newest), end.and_then(timestamp))
+		(Some(super::timestamp(newest)), end.map(super::timestamp))
 	}
 }
 

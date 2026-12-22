@@ -245,10 +245,7 @@ pub(crate) struct Conn<R: Route> {
 	ping_interval: Option<Duration>,
 	/// How much earlier than [`Self::probe_interval`] this connection probes
 	keep_alive_jitter: keep_alive::Jitter,
-	/// The peer went unheard for [`keep_alive::stale_after`] the probe interval
-	stale: bool,
-	/// When the peer was last heard: the latest authenticated packet
-	heard: Instant,
+	liveness: keep_alive::Liveness,
 	timers: TimerTable,
 	/// Number of packets received which could not be authenticated
 	authentication_failures: u64,
@@ -387,9 +384,8 @@ impl<R: Route> Conn<R> {
 				Some(dur) => Some(Duration::from_millis(dur.0)),
 			},
 			ping_interval: config.limits.ping_interval,
-			keep_alive_jitter: keep_alive::Jitter::new(&init_cid),
-			stale: false,
-			heard: now,
+			keep_alive_jitter: keep_alive::Jitter::new(&init_cid, side),
+			liveness: keep_alive::Liveness::new(now),
 			timers: TimerTable::default(),
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
@@ -920,6 +916,12 @@ impl<R: Route> Conn<R> {
 			if space_id == SpaceId::Data {
 				can_send.acks |= route_due.acks;
 				can_send.other |= route_due.other;
+				// An endpoint only acknowledging needs evidence that its replies get through (RFC 9000
+				// §13.2.4), and a PING riding an ACK saves the datagram the keep-alive timer would send
+				if DATA && can_send.acks && !can_send.other && !close && self.wants_proof(now) {
+					self.paths[path].spaces[space_id].ping_pending = true;
+					can_send.other = true;
+				}
 			}
 			// The packet still being built isn't in flight yet; assume it gets padded to fill
 			// the segment
@@ -2011,9 +2013,17 @@ impl<R: Route> Conn<R> {
 					self.endpoint_events.push_back(EndpointEventInner::Drained);
 				}
 				Timer::Stale => {
-					if !mem::replace(&mut self.stale, true) {
-						debug!("peer is stale");
-						self.streams.waits.wake_stale();
+					if let Some(interval) = self.probe_interval() {
+						match self.liveness.stale_deadline(interval) {
+							// Only ACK progress moves the timer, so it may fire early
+							Some(at) if at > now => self.timers.set(Timer::Stale, at),
+							Some(_) => {
+								self.liveness.on_timeout(now, interval);
+								debug!("peer is stale");
+								self.streams.waits.wake_stale();
+							}
+							None => {}
+						}
 					}
 				}
 				Timer::KeyDiscard => {
@@ -2371,7 +2381,7 @@ impl<R: Route> Conn<R> {
 	}
 
 	pub fn is_stale(&self) -> bool {
-		self.stale
+		self.liveness.is_stale()
 	}
 
 	pub fn poll_stale(&mut self, waiter: &kio::Waiter, stale: bool) -> Poll<bool> {
@@ -2508,6 +2518,9 @@ impl<R: Route> Conn<R> {
 				{
 					conn.on_forgotten_acked(now, R::id(path));
 				}
+				if space == SpaceId::Data && self.paths[path].forgot_probe(ack.largest) {
+					self.on_ack_progress(now, path, now);
+				}
 				self.set_loss_detection_timer(now, path);
 			}
 			if open {
@@ -2618,6 +2631,17 @@ impl<R: Route> Conn<R> {
 		}
 		if response_heard && let Some(conn) = R::many(self) {
 			conn.on_response_heard(now, R::id(path));
+		}
+
+		if open && space == SpaceId::Data {
+			let p = &self.paths[path];
+			if ack_eliciting_acked || (new_largest && !largest_tracked && p.forgot_probe(ack.largest)) {
+				self.on_ack_progress(now, path, now);
+			} else if new_largest && largest_tracked {
+				// Nothing makes the peer acknowledge an ACK-only packet promptly, so its ACK proves only
+				// that the peer heard us as that left
+				self.on_ack_progress(now, path, p.spaces[space].largest_acked_packet_sent);
+			}
 		}
 
 		// Explicit congestion notification
@@ -3140,17 +3164,20 @@ impl<R: Route> Conn<R> {
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
 		// Version Negotiation packet.
 		if packet.is_some() {
-			self.heard = self.heard.max(now);
+			self.liveness.heard = self.liveness.heard.max(now);
 			self.paths[path].route.on_heard(now);
-			if mem::take(&mut self.stale) {
+			if self.liveness.is_stale()
+				&& let Some(interval) = self.probe_interval()
+				&& self.liveness.on_heard(now, interval)
+			{
 				debug!("peer is live again");
 				self.streams.waits.wake_stale();
+				self.arm_stale(interval);
 			}
 			// Only a packet on the path itself keeps it from idling out
 			if let Some(conn) = R::many(self) {
 				conn.reset_path_idle(now, R::id(path));
 			}
-			self.arm_keep_alive(Some(path));
 		}
 		if packet.is_some() || self.is_handshaking() {
 			self.reset_idle_timeout(now, space_id);
@@ -3208,6 +3235,30 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
+	/// An ACK of `path` proved the peer heard us at `heard_us` or later. Count only flight left after
+	/// this ACK's loss detection, on the current data path.
+	fn on_ack_progress(&mut self, now: Instant, path: R::Path, heard_us: Instant) {
+		let data_path = R::data_path(self);
+		let p = &self.paths[data_path];
+		let remaining = p.data.in_flight.ack_eliciting > 0 && p.spaces[SpaceId::Data].has_in_flight();
+		if self
+			.liveness
+			.on_ack_progress(now, heard_us, R::id(path) == R::id(data_path), remaining)
+		{
+			self.streams.waits.wake_stale();
+		}
+		self.arm_keep_alive(Some(path));
+	}
+
+	/// Whether an ACK about to go out should ask for one back, see [`keep_alive::Liveness::wants_proof`]
+	///
+	/// Out of line, as `transmit_on` runs for every packet but asks only for one that is all ACKs.
+	#[inline(never)]
+	fn wants_proof(&self, now: Instant) -> bool {
+		self.probe_interval()
+			.is_some_and(|interval| self.liveness.wants_proof(now, interval))
+	}
+
 	/// The interval to probe an unheard peer at, once established: the configured
 	/// [`Limits::ping_interval`] if it is shorter than the effective idle timeout, else one
 	/// derived from that timeout (see [`transport::ping_interval`])
@@ -3229,33 +3280,49 @@ impl<R: Route> Conn<R> {
 		}
 	}
 
-	/// Arm the probe timer of `heard`, the path the peer was just heard on, and the connection's
-	/// stale timer, from when the peer was last heard; every path's probe timer when `heard` is
-	/// `None`, as when the probe interval itself may have changed
+	/// When `path` is next due a probe: once the peer has been unheard on it for the jittered
+	/// interval or, on the data path, once [`keep_alive::Liveness::outbound_due`] says so, and no
+	/// sooner than the jittered interval after the last ack-eliciting send
 	///
-	/// Each path's timer runs from its own last hearing, so re-arming a quiet one for a packet on
-	/// another would put its deadline back in the past and fire it again for each such packet.
-	#[inline]
-	fn arm_keep_alive(&mut self, heard: Option<R::Path>) {
+	/// `None` for a deadline too far out to represent, which never fires.
+	fn keep_alive_due(&self, path: R::Path, interval: Duration) -> Option<Instant> {
+		let after = self.keep_alive_jitter.probe_after(interval);
+		let p = &self.paths[path];
+		let mut due = p.route.heard(self.liveness.heard).checked_add(after)?;
+		if R::id(path) == R::id(R::data_path(self))
+			&& let Some(outbound) = self.liveness.outbound_due(interval)
+		{
+			due = due.min(outbound);
+		}
+		match p.spaces[SpaceId::Data].time_of_last_ack_eliciting_packet {
+			Some(sent) => Some(due.max(sent.checked_add(after)?)),
+			None => Some(due),
+		}
+	}
+
+	/// Arm the probe timer of `path`, or of every path when `None`, and the connection's stale timer
+	///
+	/// Called when ACK progress or the probe interval changes them. Packets heard or sent since only
+	/// put the deadlines off, so neither pays for a timer: each is checked again when it fires, which
+	/// is also when a path that took over the data picks up the probe it now owes.
+	fn arm_keep_alive(&mut self, path: Option<R::Path>) {
 		let Some(interval) = self.probe_interval() else {
 			self.paths.for_each_mut(|p| p.timers.stop(PathTimer::KeepAlive));
 			self.timers.stop(Timer::Stale);
 			return;
 		};
-		let connection = self.heard;
-		let after = self.keep_alive_jitter.probe_after(interval);
 		let arm = |conn: &mut Self, path| {
 			if path != R::ZERO && !conn.sends_on(path) {
 				return;
 			}
+			let due = conn.keep_alive_due(path, interval);
 			let p = &mut conn.paths[path];
-			// A deadline too far out to represent never fires.
-			match p.route.heard(connection).checked_add(after).filter(|_| p.is_open()) {
+			match due.filter(|_| p.is_open()) {
 				Some(at) => p.timers.set(PathTimer::KeepAlive, at),
 				None => p.timers.stop(PathTimer::KeepAlive),
 			}
 		};
-		match heard {
+		match path {
 			Some(path) => arm(self, path),
 			None => {
 				let mut next = Some(self.paths.lowest());
@@ -3265,36 +3332,33 @@ impl<R: Route> Conn<R> {
 				}
 			}
 		}
-		match self.heard.checked_add(keep_alive::stale_after(interval)) {
-			Some(at) if !self.stale => self.timers.set(Timer::Stale, at),
+		self.arm_stale(interval);
+	}
+
+	fn arm_stale(&mut self, interval: Duration) {
+		match self.liveness.stale_deadline(interval) {
+			Some(at) => self.timers.set(Timer::Stale, at),
 			_ => self.timers.stop(Timer::Stale),
 		}
 	}
 
-	/// Probe the unheard peer, unless something ack-eliciting went out within the probe interval,
-	/// then check again an interval after the latest
+	/// Probe `path` if it is due by now ([`Self::keep_alive_due`]), then check again when it next is
 	///
 	/// Even a capped PTO can exceed the probe interval on a long path. Keep probing at the
 	/// requested interval when the congestion window is full or nothing is in flight.
 	fn probe(&mut self, now: Instant, path: R::Path) {
-		let Some(after) = self
-			.probe_interval()
-			.map(|interval| self.keep_alive_jitter.probe_after(interval))
-		else {
+		let Some(interval) = self.probe_interval() else {
 			return;
 		};
-		let sent = self.paths[path].spaces[SpaceId::Data].time_of_last_ack_eliciting_packet;
-		match sent.and_then(|sent| sent.checked_add(after)).filter(|&at| at > now) {
-			Some(at) => self.paths[path].timers.set(PathTimer::KeepAlive, at),
-			None => {
-				trace!("queueing keep-alive probe");
-				// See `send_keep_alive_probe` for why it skips the congestion window and pacer.
-				self.paths[path].keep_alive_probe = true;
-				match now.checked_add(after) {
-					Some(at) => self.paths[path].timers.set(PathTimer::KeepAlive, at),
-					None => self.paths[path].timers.stop(PathTimer::KeepAlive),
-				}
-			}
+		let mut due = self.keep_alive_due(path, interval);
+		if due.is_some_and(|at| at <= now) {
+			trace!("queueing keep-alive probe");
+			// See `send_keep_alive_probe` for why it skips the congestion window and pacer.
+			self.paths[path].keep_alive_probe = true;
+			due = now.checked_add(self.keep_alive_jitter.probe_after(interval));
+		}
+		if let Some(at) = due {
+			self.paths[path].timers.set(PathTimer::KeepAlive, at);
 		}
 	}
 
@@ -4242,6 +4306,7 @@ impl<R: Route> Conn<R> {
 
 				self.streams.waits.connected();
 				self.state = State::Established;
+				self.liveness = keep_alive::Liveness::new(now);
 				self.report_address(path);
 				// Swap the handshake idle timeout for the negotiated one.
 				self.reset_idle_timeout(now, SpaceId::Data);
@@ -4667,6 +4732,14 @@ impl<R: Route> Conn<R> {
 					self.paths[path].spaces[SpaceId::Data]
 						.pending_acks
 						.set_immediate_ack_required();
+					// A probe's prompt answer asks for one too when we need proof the peer hears us,
+					// so an idle link settles both directions within a round trip
+					if R::id(path) == R::id(R::data_path(self))
+						&& self.peer_supports_ack_frequency()
+						&& self.wants_proof(now)
+					{
+						self.paths[path].spaces[SpaceId::Data].immediate_ack_pending = true;
+					}
 				}
 				Frame::HandshakeDone => {
 					if self.side.is_server() {
