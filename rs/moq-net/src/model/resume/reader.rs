@@ -1458,6 +1458,7 @@ impl Reader {
 		let resumed = self.resumed.is_some();
 		let groups = self.groups;
 		let widest = self.mirrored.widest();
+		let bounded = self.bounded_end().is_some();
 		let floor = if ordered { delivered.floor() } else { 0 };
 		let ascending = ordered || self.mirrored.policy().order == track::Order::Ascending;
 		let mut first: Option<Candidate> = None;
@@ -1578,10 +1579,12 @@ impl Reader {
 						break;
 					}
 					// Drained: the track ended as the copy did, which is not cleanly when
-					// its session went away short of the declared end.
+					// its session went away short of the declared end. A bounded read ends short of
+					// it, and the copy already judged the read whole wherever the track was cut.
 					Poll::Ready(Ok(None)) => {
 						// Counted before the read, so a group landing during it is read again.
 						copy.done = Some(match copy.track.poll_complete(&kio::Waiter::noop()) {
+							_ if bounded => Ok(arrivals),
 							Poll::Ready(end) => end.map(|()| arrivals),
 							Poll::Pending => Ok(arrivals),
 						});
