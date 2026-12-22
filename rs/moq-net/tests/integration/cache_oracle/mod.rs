@@ -140,6 +140,7 @@ fn a_fixed_bug_stays_fixed() {
 		"dropped_range_placed_past_its_end",
 		"edge_below_gap",
 		"ended_copy_edge",
+		"ended_group_no_longer_placed",
 		"expired_group_after_a_drain",
 		"fetch_under_pending_start",
 		"finished_feed_start",
