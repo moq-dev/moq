@@ -117,12 +117,12 @@ pub(super) struct Reader {
 	pub(super) skips_queued: RangeSet<u64>,
 }
 
-/// A run a copy gave up, and whether the copy received it as its upstream's verdict rather than
-/// judging it.
+/// A run a copy gave up, and the parts the copy received as its upstream's verdict rather than
+/// judging them.
 struct GivenUp {
 	run: std::ops::Range<u64>,
 	hole: track::Hole,
-	received: bool,
+	received: RangeSet<u64>,
 }
 
 impl GivenUp {
@@ -133,7 +133,10 @@ impl GivenUp {
 		}
 		// A stale run the copy holds came from its upstream, which a new upstream subscription
 		// may supersede.
-		let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
+		let received = match hole.stale_budget() {
+			Some(_) => sub.stale_held(run.clone()),
+			None => RangeSet::new(),
+		};
 		Some(Self { run, hole, received })
 	}
 
@@ -2299,10 +2302,8 @@ impl Reader {
 	/// Record a queued copy drop, marking `stale_drops` and invalidating `rejudged` if a stale
 	/// drop enters narrower than the last rejudged budget.
 	fn insert_drop(&mut self, GivenUp { run, hole, received }: GivenUp) {
-		match received {
-			true => self.received.insert(run.clone()),
-			false => self.received.remove(run.clone()),
-		}
+		self.received.remove(run.clone());
+		self.received.extend(received);
 		if let Some(judged) = hole.stale_budget() {
 			self.stale_drops = true;
 			if self

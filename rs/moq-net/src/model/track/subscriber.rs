@@ -2494,8 +2494,6 @@ impl Subscriber {
 		}
 	}
 
-	/// Bumped whenever a run [`Self::stale_held`] reported may no longer be held, so a caller
-	/// rechecks the runs it holds only after a change.
 	/// Whether the copy ended abruptly with an error asking again may cure, as a route
 	/// failure does: what it gives up since is no verdict on the groups.
 	pub(crate) fn route_failed(&self) -> bool {
@@ -2505,6 +2503,8 @@ impl Subscriber {
 		}
 	}
 
+	/// Bumped whenever a run [`Self::stale_held`] reported may no longer be held, so a caller
+	/// rechecks the runs it holds only after a change.
 	pub(crate) fn stale_revision(&self) -> u64 {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().data.drops.stale_revision,
