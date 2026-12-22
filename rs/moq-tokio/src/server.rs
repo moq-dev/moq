@@ -30,7 +30,7 @@ struct QuicAccept {
 	tls: crate::tls::Serve,
 	deadline: Option<kio::clock::Instant>,
 	active: Admitted,
-	pre_handshake: Option<crate::quic::PreHandshakePermit>,
+	pre_handshake: crate::quic::PreHandshakePermit,
 }
 
 fn accept_quic(

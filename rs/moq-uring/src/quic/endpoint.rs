@@ -40,9 +40,12 @@ pub struct Config {
 	/// How many incoming connections may await acceptance at once (default 1024).
 	///
 	/// This bounds both handshakes in flight and completed connections queued
-	/// for [`Endpoint::accept`]. An Initial past the cap is dropped; a real
-	/// peer retransmits and lands once the application drains the backlog or
-	/// a handshake fails.
+	/// for [`Endpoint::accept`]. Handshakes from peers that have not proven
+	/// their address are held to it apart from those that have, so spoofed
+	/// addresses cannot crowd out real peers. Past the cap, an unproven peer is
+	/// asked to prove its address with a QUIC Retry, and a proven peer's Initial
+	/// is dropped. A real peer retransmits, and lands once the application
+	/// drains the backlog or a handshake ends. Zero drops every Initial.
 	pub backlog: usize,
 
 	/// How incoming handshakes are bounded.

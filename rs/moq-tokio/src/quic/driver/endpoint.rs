@@ -630,6 +630,10 @@ impl EndpointInner {
 		respond(transmit, &response_buffer, &self.slot);
 	}
 
+	pub(crate) fn ignore(&self, incoming: kuic::endpoint::Incoming) {
+		self.state.lock().inner.ignore(incoming);
+	}
+
 	/// Answer an unvalidated incoming with a Retry
 	pub(crate) fn retry(&self, incoming: kuic::endpoint::Incoming) {
 		let mut state = self.state.lock();
