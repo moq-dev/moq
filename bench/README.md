@@ -229,7 +229,7 @@ lost; losses within that second are its `skipped_groups`. Each case runs one
 seed, `KIO_SIM_SEED` or the first default, since queueing alone draws nothing from it, and
 returns the relays' state, so `retained_bytes` reads what they hold once the run ends. It runs
 weekly in its own leg on x86-64, timing its head alone, since a paired run of calls this long
-outgrows the hour. It stays out of the Valgrind instruction count for the same reason; count it
+outgrows the hour. It stays out of the nightly instruction count for the same reason; count it
 locally with `nix run .#swole -- sim -- -p moq-relay --features test-support --bench relay_sim`.
 
 The ingest and egress gateways each publish or serve through one origin, run weekly in
@@ -614,7 +614,7 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
 
 1. **Instructions**, always: `sh/rs/instructions.sh compare <base> --package
    kuic` counts every row of the `endpoint`, `receive`, `sent_packets`, and
-   `streams` targets under Callgrind, without `mbx`. A row has no bound
+   `streams` targets under SwoleSim, without `mbx`. A row has no bound
    against its base: the table marks each row that rose, for the PR to
    explain (`rs/kuic/AGENTS.md`), and fails none of them. A row of a bench that runs no connection code
    (`schedule/*`, `sent_packets/*`) may not move at all unless the change
@@ -671,9 +671,10 @@ outside its bound, and 2, with the cause and no table, when it refuses a number.
    copies may not exceed the base's by more than that. A relay case misses
    when every pair finds it slower in CPU per frame, by more than its A/A's
    widest pair.
-4. **Attribution**, on a miss: for each bench with a missed count, a Callgrind
-   run of its target, every row once a side, lists the functions whose
-   instructions moved most. `nm` lists the functions whose size
+4. **Attribution**, on a miss: for each bench with a missed count,
+   `sh/rs/instructions.sh inspect` profiles its worst row on both sides and
+   lists which of the row's hottest functions moved; stderr has the source
+   lines and assembly that did. `nm` lists the functions whose size
    moved.
 
 It refuses rather than reports when a build could reuse another tree's
@@ -1255,17 +1256,17 @@ next run; delete the directory, then `git worktree prune`, to reclaim them.
 ### Instruction counts
 
 The Instructions workflow counts each deterministic bench's instructions every
-night on `main`, under stock Valgrind on a hosted runner, through
+night on `main`, on a hosted runner, under SwoleSim, the simulator in
 [swole](https://github.com/kixel-ai/swole). Each
-benchmark runs alone in its own Valgrind process and counts once, so a change of
-a few percent shows without pairing. swole pins each counted process's randomness
-and clock and launches it from constant-length paths, so the same code counts the
+benchmark runs alone in its own SwoleSim process and counts once, so a change of
+a few percent shows without pairing. SwoleSim pins each counted process's randomness,
+clock, and addresses, so the same code counts the
 same at any `--jobs`, host load, or checkout path. Beside
-each count, swole writes its estimated cycles, which weigh Callgrind's simulated
+each count, swole writes its estimated cycles, which weigh SwoleSim's simulated
 cache misses and branch mispredicts. A count sees no syscall's kernel work, and
 holds whatever another thread ran beside the call, which swole counts five
 times to take the median, so `sh/rs/instructions.sh` selects only
-single-threaded targets without I/O, and Weekly keeps timing every bench.
+single-threaded targets without real I/O, and Weekly keeps timing every bench.
 Nothing gates on it.
 
 Instruction builds bypass the `mbx` Cargo shim, including both sides of a
@@ -1287,17 +1288,18 @@ of full 1-RTT packets on a connection warmed past its first key update.
 merge-base with `main` (see [kuic](#kuic)).
 
 Each count's measure names the environment it ran in, such as `instructions
-(x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
-simulated CPU, glibc's tunables, the Valgrind version, the library swole preloads
-into each counted process to pin its randomness and clock, and the cache and
-branch simulation with its cycle model, which swole's flake input pins. Counts
-compare only within one fingerprint, and a bump that moves any of them starts
-new series. A matching fingerprint reproduces CI's counts exactly. On x86-64 Linux:
+(x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: SwoleSim's
+version and guest CPU (the host's, less the features it hides), glibc's tunables,
+the libc the benches link, from moq's dev shell, and the cache and branch
+simulation with its cycle model. Counts compare only within one fingerprint, and a
+bump that moves any of them starts new series, as the switch from Valgrind to
+SwoleSim did. A matching fingerprint reproduces CI's counts exactly. On x86-64 Linux:
 
 ```bash
 nix develop --command just rs instructions fingerprint
 nix develop --command just rs instructions run --out metrics.json
 nix develop --command just rs instructions compare origin/main  # a table of each bench's change
+nix develop --command just rs instructions inspect <benchmark> origin/main  # the functions and lines that moved it
 ```
 
 Add `--benchmarks <file>`, one name a line, to count only those benchmarks and

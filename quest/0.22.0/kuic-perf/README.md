@@ -108,7 +108,7 @@ benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
    artifact the shim left is reused, and its `RUSTFLAGS`:
 
    ```bash
-   MBX_DISABLE=1 CARGO_INCREMENTAL=0 VALGRIND_BUG_494162=1 \
+   MBX_DISABLE=1 CARGO_INCREMENTAL=0 \
    RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
    nix run --inputs-from . swole -- sim "$(git merge-base HEAD origin/main)" -- \
      --locked --target-dir "${CARGO_TARGET_DIR:-target}/instructions" \

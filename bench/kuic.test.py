@@ -313,24 +313,43 @@ class Hardware(unittest.TestCase):
 
 
 class Attribution(unittest.TestCase):
-    def test_callgrind_annotate_functions(self):
-        text = """\
---------------------------------------------------------------------------------
-Ir                 file:function
---------------------------------------------------------------------------------
-1,234,567 (100.0%)  PROGRAM TOTALS
-  355,872 (28.8%)  ???:kuic::connection::streams::send::synthetic_regression [/x/streams-1]
-   48,048 ( 3.9%)  ???:<kuic::connection::streams::send::Stream>::poll_write::<&[u8]> [/x/streams-1]
-      442 ( 0.0%)  ???:0x00000000052ea6c0 [/x/streams-1]
+    TABLE = """\
+rs/kuic/benches/streams.rs::row: 1 → 2 (+100.0%) cycles, simulated by one run under SwoleSim
+
+Hottest functions by self cost, and their code size in the benchmark's executable:
+
+| function | cycles | instructions | code bytes |
+|---|---:|---:|---:|
+| <kuic::Stream>::poll_write::<&[u8]> | 9,000 → 9,900 (+10.0%) | 1,234,567 → 1,234,600 (+0.0%) | 656 → 656 (+0.0%) |
+| kuic::held | 5 → 5 (+0.0%) | 5 → 5 (+0.0%) | n/a |
+| kuic::a \\| b | 0 → 7 | 0 → 7 | n/a → 12 |
+| kuic::added | 80 (head, new) | 48,048 (head, new) | 90 (head, new) |
+| kuic::removed (base copy 2) | 70 (base, unpaired) | 442 (base, unpaired) | n/a |
+
+Whole executable `.text`: 383,521 → 383,521 (+0.0%) bytes.
 """
+
+    def test_inspected_functions(self):
         self.assertEqual(
-            kuic.functions(text),
-            {
-                "kuic::connection::streams::send::synthetic_regression": 355872,
-                "<kuic::connection::streams::send::Stream>::poll_write::<&[u8]>": 48048,
-                "0x00000000052ea6c0": 442,
-            },
+            kuic.functions(self.TABLE),
+            [
+                (33, "<kuic::Stream>::poll_write::<&[u8]>"),
+                (0, "kuic::held"),
+                (7, "kuic::a \\| b"),
+                (48048, "kuic::added"),
+                (-442, "kuic::removed (base copy 2)"),
+            ],
         )
+
+    def test_only_moved_functions_largest_first(self):
+        result = mock.Mock(stdout=self.TABLE)
+        with mock.patch.object(kuic, "run", return_value=result), mock.patch.object(kuic, "log"):
+            self.assertEqual([d for d, _ in kuic.inspect(STREAMS, "base", {})], [48048, -442, 33, 7])
+
+    def test_unreadable_output_is_refused(self):
+        for text in ("", self.TABLE.replace("48,048 (head, new)", "unknown")):
+            with self.assertRaises(kuic.Refused):
+                kuic.functions(text)
 
 
 if __name__ == "__main__":
