@@ -5396,6 +5396,99 @@ async fn video_raw_publish_consume() {
 	broadcast.close().unwrap();
 }
 
+/// A simulcast rung written while nobody watches it stays in the catalog and publishes nothing;
+/// its first viewer starts at the first frame written after it joined, on a keyframe.
+#[tokio::test]
+async fn an_unwatched_video_rung_publishes_nothing() {
+	use crate::video::*;
+
+	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
+	let broadcast = create_announced(&origin, "video-rung-test");
+	let media = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	let bandwidth = std::sync::Arc::new(crate::bandwidth::MoqAllocator::new(
+		moq_net::bandwidth::Allocator::unlimited(),
+	));
+	let publish = |track: &str, bitrate, lower| {
+		MoqVideoProducer::open(
+			&media,
+			MoqVideoProducerOptions {
+				input: MoqVideoEncoderInput {
+					format: MoqVideoPixelFormat::rgba(),
+					width: 320,
+					height: 240,
+					framerate: MoqVideoFrameRate {
+						numerator: 30,
+						denominator: 1,
+					},
+				},
+				output: MoqVideoEncoderOutput {
+					codec: MoqVideoCodec::h264(),
+					bitrate: Some(bitrate),
+					join: None,
+					backend: Some(MoqVideoBackend::Software),
+				},
+				track: Some(track.into()),
+				bandwidth: Some(bandwidth.clone()),
+				lower,
+			},
+		)
+	};
+	let low = publish("low", 500_000, None).await.unwrap();
+	let high = publish("high", 1_000_000, Some(low.clone())).await.unwrap();
+	let write = async |index: u64| {
+		let frame = MoqVideoFrame {
+			timestamp: us(index * 33_333),
+			data: vec![0x80u8; 320 * 240 * 4],
+		};
+		high.write(frame).await.unwrap();
+	};
+	for index in 0..5 {
+		write(index).await;
+	}
+
+	let consumer = await_announced(&origin.consume(), "video-rung-test").await;
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
+	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
+		.await
+		.expect("timed out")
+		.unwrap()
+		.expect("expected catalog");
+	assert!(catalog.video["high"].enabled, "an unwatched rung stays advertised");
+	let viewer = MoqMediaTrackConsumer::subscribe(
+		&consumer,
+		MoqMediaTrackConfig {
+			rendition: MoqRendition::Video {
+				id: "high".into(),
+				config: catalog.video["high"].clone(),
+			},
+			subscription: None,
+		},
+	)
+	.await
+	.unwrap();
+	kio::clock::timeout(TIMEOUT, high.demand().unwrap().until_wanted())
+		.await
+		.expect("timed out waiting for video demand")
+		.unwrap();
+	for index in 5..10 {
+		write(index).await;
+	}
+
+	let first = kio::clock::timeout(TIMEOUT, next_encoded_frame(&viewer))
+		.await
+		.expect("timed out")
+		.unwrap()
+		.expect("expected frame");
+	assert_eq!(micros(first.timestamp), 5 * 33_333, "an unwatched frame was published");
+	assert!(first.keyframe);
+
+	high.finish().await.unwrap();
+	low.finish().await.unwrap();
+	broadcast.close().unwrap();
+}
+
 /// A decoded frame owns its surface and converts on demand: one frame yields
 /// both CPU layouts, a portable decode has no surface view, and the frame stays
 /// readable after its consumer is cancelled and dropped and the track is gone.

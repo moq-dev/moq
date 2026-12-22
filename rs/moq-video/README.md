@@ -159,8 +159,9 @@ Public entry points:
   connection's bandwidth allocator, it retunes the encoder to its grant between
   frames; given the next lower rendition as `Options::lower`, it is a simulcast
   rung that stops encoding while the grant cannot fund it and resumes on a
-  keyframe. `finish()` drains the encoder and returns a `Finished` that keeps the
-  track published.
+  keyframe. While nobody watches, it closes its encoder unless
+  `Options::retain` keeps a rendition with no lower one encoding. `finish()`
+  drains the encoder and returns a `Finished` that keeps the track published.
 - `encode::Publisher` publishes frames you encoded yourself (`publish(&Encoded)`),
   handling the catalog and framing. Each is published at its own timestamp.
 

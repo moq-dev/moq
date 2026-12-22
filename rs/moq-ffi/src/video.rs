@@ -231,7 +231,9 @@ pub struct MoqVideoProducerOptions {
 	/// it, it stops encoding and advertises itself disabled, so the lower renditions keep
 	/// their share, and it resumes once the grant recovers. It takes the track priority
 	/// one below the lower rendition's, so the allocator fills the lower one first. Needs
-	/// [`bandwidth`](Self::bandwidth), and a ceiling above the lower rendition's.
+	/// [`bandwidth`](Self::bandwidth), and a ceiling above the lower rendition's. While nobody
+	/// watches it, it closes its encoder but still follows the grant, so the catalog keeps
+	/// saying whether the connection could fund it.
 	#[uniffi(default = None)]
 	pub lower: Option<Arc<MoqVideoProducer>>,
 }
@@ -748,7 +750,7 @@ impl Drop for MoqVideoProducer {
 #[uniffi::export]
 impl MoqVideoProducer {
 	/// A watch-only handle to whether this video track has subscribers.
-	/// Wait for demand before writing a finite clip without a lower rendition.
+	/// Wait for demand before writing a finite clip, since unwatched writes are dropped.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let demand = match &*self.phase.lock().map_err(|_| panic_error())? {
 			VideoPhase::Idle(producer) => producer.demand(),
@@ -763,8 +765,9 @@ impl MoqVideoProducer {
 	/// A backend that pipelines publishes an earlier frame's output here, so a
 	/// call that emits nothing on the wire is normal rather than an error. While a
 	/// [`lower`](MoqVideoProducerOptions::lower) rung is disabled for lack of
-	/// bandwidth, the frame is dropped without encoding. Without a lower rendition,
-	/// unwatched writes drop the frame and close the encoder until the next viewer.
+	/// bandwidth, the frame is dropped without encoding. Unwatched writes drop the frame and
+	/// close the encoder, leaving the rendition advertised, until the next viewer reopens it
+	/// on a keyframe.
 	///
 	/// Published against a [`MoqAllocator`], the encoder follows the bandwidth grant here,
 	/// before encoding, so it retunes between frames rather than mid-encode.

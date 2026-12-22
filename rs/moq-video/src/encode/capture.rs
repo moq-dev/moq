@@ -787,8 +787,8 @@ fn next_step<F: std::future::Future + Unpin>(
 
 /// What a rendition does with one source frame.
 enum Work {
-	/// Nobody watches it: stop its encoder if one was encoding, and follow the grant unwritten.
-	Unwatched { stop: bool },
+	/// Nobody watches it: close its encoder and follow the grant with nothing written.
+	Unwatched,
 	/// Encode the frame, cutting a group at it first when asked.
 	Write {
 		frame: std::sync::Arc<crate::Frame>,
@@ -804,15 +804,7 @@ async fn step(producer: &mut Producer, work: Work) -> (&mut Producer, Result<(),
 
 async fn run_step(producer: &mut Producer, work: Work) -> Result<(), Error> {
 	match work {
-		Work::Unwatched { stop } => {
-			// Its last viewer left: drain and close its encoder, so the next opens fresh.
-			if stop {
-				producer.stop().await?;
-			}
-			// A rung disabled under congestion loses its viewers to the one below, so it follows
-			// the grant meanwhile to re-enable once funded, and they can come back.
-			producer.follow_unwritten().await;
-		}
+		Work::Unwatched => producer.skip().await?,
 		Work::Write { frame, cut } => {
 			if cut {
 				producer.cut().await?;
@@ -855,9 +847,8 @@ impl Lane {
 	fn take(&mut self, producer: &Producer, seq: u64, frame: &std::sync::Arc<crate::Frame>, watched: bool) -> Work {
 		let seen = self.seen.replace(seq);
 		if !watched {
-			return Work::Unwatched {
-				stop: std::mem::take(&mut self.encoding),
-			};
+			self.encoding = false;
+			return Work::Unwatched;
 		}
 		match (self.encoding, seen) {
 			// The frames between went to no encoder of its: the camera replaced them, or this

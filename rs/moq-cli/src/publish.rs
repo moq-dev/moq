@@ -194,7 +194,8 @@ pub struct CaptureArgs {
 	#[usage(long)]
 	pub audio_bitrate: Option<u32>,
 
-	/// Video mode: on keeps the recent past; demand captures only while subscribed;
+	/// Video mode: on keeps the recent past, except of a file with --rendition, whose
+	/// sizes each encode only while watched; demand captures only while subscribed;
 	/// off publishes no video. Video probes its source once at startup even in demand mode.
 	#[usage(long, value_enum, default = "on")]
 	pub video: Mode,
@@ -1767,8 +1768,7 @@ pub(crate) mod tests {
 		assert_eq!(attempts, 5);
 	}
 
-	#[cfg(feature = "capture")]
-	fn capture_args(flags: &[&str]) -> CaptureArgs {
+	pub(super) fn capture_args(flags: &[&str]) -> CaptureArgs {
 		let mut argv = vec!["moq", "--connect", "http://localhost", "import", "capture"];
 		argv.extend_from_slice(flags);
 		let cli = crate::args::Invocation::try_parse_from(argv).unwrap();

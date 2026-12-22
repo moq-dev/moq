@@ -109,7 +109,7 @@ moq ... import capture --video-file in.y4m --audio-file in.wav
 moq ... import capture --video-file in.y4m --audio off --loop    # publish a clip forever
 ```
 
-Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. Files and devices can't be mixed, so give both files or turn the other medium off.
+Y4M must be progressive 8-bit 4:2:0 at an even size, and WAV 48 kHz 16-bit PCM or 32-bit float, mono or stereo. Files and devices can't be mixed, so give both files or turn the other medium off. With `--rendition`, the file's own size also encodes only while watched, even under `--video on`.
 
 ## Transcode
 
