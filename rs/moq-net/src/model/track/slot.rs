@@ -25,10 +25,6 @@ pub(super) struct Slot {
 	// subscription content. Fetch-only backfill stays cached but never anchors drift.
 	pub(super) visible: bool,
 
-	// Whether a fill wrote this incarnation, as a lookup's answer its probe places, even one
-	// the live feed then takes as its own.
-	pub(super) filled: bool,
-
 	// When the group arrived here, before its first frame: the start of the wall clock for
 	// the group before it (see [`CacheState::arrival`]). Read on the pool's clock.
 	pub(super) arrived: crate::clock::Instant,

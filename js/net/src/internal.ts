@@ -1355,7 +1355,7 @@ interface Hooks {
 	 * Create a received group at its wire offset before publishing it to readers; `fill` marks one a
 	 * fill's subscription answered, which the feed never promised. Assigned by `track.ts`.
 	 */
-	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: boolean }) => GroupProducer;
+	receiveGroup: (producer: Producer, group: { start: bigint; offset: number; fill?: number }) => GroupProducer;
 	/**
 	 * Hold the copy of `key` still arriving, if one is, for a duplicate to wait on: until
 	 * released, that copy's failure leaves its readers open for the duplicate to continue. Assigned
@@ -1911,8 +1911,12 @@ interface Hooks {
 	 * asked, undefined while none asked one. Mirrors the Rust `track::Consumer::judged_under`.
 	 */
 	judgedUnder: (subscriber: Subscriber) => number | undefined;
-	/** Whether the cached group was delivered by a fill request. */
-	filled: (subscriber: Subscriber, key: bigint) => boolean;
+	/**
+	 * The budget in milliseconds of the fill that delivered this copy, infinite for one that asked
+	 * under none, or false for the live feed's: what a too-old verdict on it answers. Undefined if no
+	 * track took it. Mirrors the Rust `group::Consumer::filled`.
+	 */
+	groupFilled: (group: GroupConsumer) => number | false | undefined;
 	/** The max age carried by the copy's OLD drop for `key`, if any. */
 	staleDrop: (subscriber: Subscriber, key: bigint) => number | undefined;
 	/**
@@ -2025,6 +2029,8 @@ interface Hooks {
 	groupCacheBytes: (group: GroupProducer) => number;
 	/** Record a cached group's accesses to `charge` from now on, or stop with undefined. */
 	chargeGroup: (group: GroupProducer, charge: Charge | undefined) => void;
+	/** Record what delivers a copy a track takes; see {@link groupFilled}. */
+	markFilled: (group: GroupProducer, filled: number | false) => void;
 	/** Frame count without creating a read handle. */
 	groupFrameCount: (group: GroupProducer) => number;
 	/**

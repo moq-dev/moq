@@ -381,15 +381,6 @@ impl Consumer {
 		self.with_state(|state| state?.read().data.upstream.judging)
 	}
 
-	/// Whether the cached group was delivered by a fill request rather than the live feed.
-	pub(crate) fn filled(&self, key: u64) -> bool {
-		if let Some(serving) = self.serving() {
-			return serving.filled(key);
-		}
-		self.with_state(|state| state.map(|state| state.read().data.lookup.get(&key).is_some_and(|slot| slot.filled)))
-			.unwrap_or(false)
-	}
-
 	/// The max age carried by the copy's OLD drop for `key`, if it has one.
 	pub(crate) fn stale_drop(&self, key: u64) -> Option<Duration> {
 		if let Some(serving) = self.serving() {
@@ -597,6 +588,12 @@ impl Consumer {
 		for group in copies {
 			group.adopt_head(head);
 		}
+	}
+
+	/// How many frames of group `key` wait here for a copy that starts past its first to take.
+	#[cfg(all(test, feature = "async"))]
+	pub(in super::super) fn lent_frames(&self, key: u64) -> Option<u64> {
+		self.with_state(|state| state?.read().peek_lent(key)?.frames_from_first())
 	}
 
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,

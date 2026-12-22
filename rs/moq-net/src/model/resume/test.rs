@@ -6,6 +6,9 @@ use futures::FutureExt;
 use super::*;
 use crate::{SessionError, Timestamp, broadcast};
 
+#[cfg(feature = "async")]
+mod stale_model;
+
 #[test]
 fn retrying_a_read_yields_and_reopens_the_parked_read() {
 	let wake = Arc::new(Wake::default());
@@ -7853,6 +7856,27 @@ fn a_preempted_unread_fill_gets_one_more_attempt() {
 	last.finish().unwrap();
 	assert_eq!(read(&mut reading), Some(b"b".to_vec()));
 	assert_eq!(read(&mut reading), None);
+}
+
+/// A fetch a fill answers asked under no budget, so the publisher's too old ends it unasked.
+#[test]
+#[cfg(feature = "async")]
+fn a_fetched_group_a_fill_delivers_ends_on_its_stale_reset() {
+	let routes = Producer::new();
+	let a = copy();
+	let requests = a.requests();
+	routes.serve(a.consume());
+	let mut fetch = logical(&routes).consume().fetch_group(0, None);
+	assert!(kio::Task::poll(&mut *fetch, &kio::Waiter::noop()).is_pending());
+	let request = requests.requested_fill_group().now_or_never().unwrap().unwrap();
+	let mut filled = request.accept(None).unwrap().expect("a fresh group");
+	filled.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+	let mut fetched = fetch.now_or_never().unwrap().unwrap();
+	assert_eq!(read(&mut fetched), Some(b"a".to_vec()));
+	filled.handle().abort(Error::Stream(StreamError::Old)).unwrap();
+	let res = fetched.read_frame().now_or_never();
+	assert!(matches!(res, Some(Err(Error::Stream(StreamError::Old)))), "{res:?}");
+	assert!(requests.requested_fill_group().now_or_never().is_none());
 }
 
 /// A fetch answered from a group still arriving over a subscription outlives that

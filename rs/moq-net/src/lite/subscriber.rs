@@ -311,9 +311,21 @@ impl TrackEntry {
 struct Accepted {
 	producer: track::Producer,
 	/// A separate recovery supplies history even where the feed overlaps it.
-	recovery: bool,
+	/// Holds the budget it asked under, `Duration::MAX` for none.
+	recovery: Option<Duration>,
 	/// How to read the track, from its TRACK_INFO.
 	framing: lite::Framing,
+}
+
+impl Accepted {
+	/// Create the group a stream whose header is `hdr` carries.
+	fn receive(&self, hdr: &lite::Group) -> Result<track::Received, Error> {
+		let info = group::Info { start: hdr.key };
+		match self.recovery {
+			Some(budget) => self.producer.fill_group_at(info, hdr.frame_start, budget),
+			None => self.producer.create_group_at(info, hdr.frame_start, 0..0),
+		}
+	}
 }
 
 /// Group streams that beat their subscription's TRACK_INFO, each parked unread after its
@@ -468,7 +480,7 @@ impl TrackEntry {
 			Some(Accepted {
 				producer,
 				framing,
-				recovery: false,
+				recovery: None,
 			}),
 			tail,
 		)
@@ -564,16 +576,15 @@ impl TrackEntry {
 
 	/// Open the group of a stream whose header is `hdr` in the copy or fill.
 	fn open(&mut self, hdr: &lite::Group, version: Version, now: crate::clock::Instant) -> Result<Open, Error> {
-		let producer = match &mut self.target {
+		let copy = match &self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(Reading::open(&self.tail, Some(hdr.key), now))),
-			TrackTarget::Copy(Accepted { producer, .. }) => producer,
+			TrackTarget::Copy(copy) => copy,
 			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
-		let group_info = group::Info { start: hdr.key };
 		// Stats (groups/frames/bytes) are counted in the model as the group
 		// is written, through the tagged `track::Producer`. The track counts
 		// it as content once its first frame lands.
-		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		// The subscription's end waits until this stream is read. Counted
 		// whatever the cache said, since the publisher counts every stream it
 		// opens (a resubscribe resends a cached group), and only after the
@@ -591,13 +602,12 @@ impl TrackEntry {
 		version: Version,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let producer = match &mut self.target {
+		let copy = match &self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(reading)),
-			TrackTarget::Copy(Accepted { producer, .. }) => producer,
+			TrackTarget::Copy(copy) => copy,
 			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
-		let group_info = group::Info { start: hdr.key };
-		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		self.finish_open(hdr, version, received, reading, now)
 	}
 
@@ -671,10 +681,10 @@ impl TrackEntry {
 		reading: Reading,
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
-		let TrackTarget::Copy(Accepted { producer, .. }) = &self.target else {
+		let TrackTarget::Copy(copy) = &self.target else {
 			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
-		let received = producer.create_group_at(group::Info { start: hdr.key }, hdr.frame_start, 0..0);
+		let received = copy.receive(hdr);
 		self.place(hdr, version, received, reading, now)
 	}
 
@@ -728,7 +738,7 @@ impl TrackEntry {
 				return Err(err);
 			}
 		};
-		if *recovery {
+		if recovery.is_some() {
 			group.historical();
 		}
 		if version.has_track_stream() {
@@ -5403,7 +5413,7 @@ impl TrackServe {
 		let mut establish = self.register(
 			request,
 			Some(Accepted {
-				recovery: false,
+				recovery: None,
 				producer: producer.clone(),
 				framing,
 			}),
@@ -5438,7 +5448,7 @@ impl TrackServe {
 			return;
 		};
 		let copy = Accepted {
-			recovery: false,
+			recovery: None,
 			producer: producer.clone(),
 			framing,
 		};

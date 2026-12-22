@@ -2514,7 +2514,7 @@ export class Producer {
 			producer.#state.closed.peek() !== undefined ||
 			producer.#state.end.peek() !== undefined;
 		hooks.receiveGroup = (producer, { start: sequence, offset: start, fill }) =>
-			producer.#createGroup(sequence, start, { fetched: fill });
+			producer.#createGroup(sequence, start, { fetched: fill !== undefined, budget: fill });
 		hooks.arrivingGroup = (producer, key) => {
 			const group = producer.#cached.get(key)?.group;
 			if (!group || group.closed.peek() !== undefined) return undefined;
@@ -3994,6 +3994,7 @@ export class Producer {
 		group: GroupProducer,
 		fetched = false,
 		succeeds?: { failed: GroupProducer; kept?: Map<TrackState, GroupConsumer> },
+		budget = Number.POSITIVE_INFINITY,
 	): void {
 		this.#settle();
 		const entry: CachedGroup = {
@@ -4004,6 +4005,7 @@ export class Producer {
 			fetched: fetched || undefined,
 		};
 		hooks.chargeGroup(group, entry.charge);
+		hooks.markFilled(group, fetched && budget);
 		if (succeeds) hooks.succeedGroup(group, succeeds.failed);
 		this.#undrop(group, fetched);
 		hooks.onGroupAbort(group, (error) => {
@@ -4431,7 +4433,8 @@ export class Producer {
 			fetched = false,
 			replace = false,
 			first = false,
-		}: { fetched?: boolean; replace?: boolean; first?: boolean } = {},
+			budget,
+		}: { fetched?: boolean; replace?: boolean; first?: boolean; budget?: number } = {},
 	): GroupProducer {
 		checkKey(key);
 		this.#writable(key, fetched);
@@ -4470,7 +4473,7 @@ export class Producer {
 		hooks.startGroup(group, start);
 		this.#bind(group);
 		this.#cap(group);
-		this.#publish(group, fetched, failed && { failed, kept });
+		this.#publish(group, fetched, failed && { failed, kept }, budget);
 		return group;
 	}
 
@@ -8098,10 +8101,6 @@ export class Subscriber {
 		hooks.judgedUnder = (subscriber) => {
 			const producer = subscriber.#state.producer;
 			return producer && judgingOf(producer);
-		};
-		hooks.filled = (subscriber, key) => {
-			const producer = subscriber.#state.producer;
-			return producer !== undefined && filledAt(producer, key);
 		};
 		hooks.staleDrop = (subscriber, key) => subscriber.#state.drops.at(key)?.maxAge;
 		hooks.givenUp = (subscriber, key, lost) => {

@@ -1268,6 +1268,7 @@ impl Reader {
 		self.out.push((key, Arc::downgrade(&out)));
 		let copy = &self.copies[index];
 		let handoff = group.handoff();
+		let filled = group.filled();
 		group.with_recover(Recover {
 			key,
 			reader: Some(self.this.clone()),
@@ -1281,7 +1282,7 @@ impl Reader {
 			fetch: None,
 			news: None,
 			recovering: false,
-			judged: false,
+			filled,
 			priority: self.mirrored.policy().priority,
 			attempts: None,
 			live: Arc::default(),

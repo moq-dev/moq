@@ -3835,11 +3835,18 @@ class Recover implements GroupRecover {
 	/** The failed generation whose group this older cache is continuing. */
 	#failedGeneration?: number;
 	/**
-	 * The group being read came from the reader's own fetch, judged under the reader's own terms, or
-	 * from looking past a copy's too-old verdict once already: its own too old stands, which bounds
-	 * the route to one request more per group.
+	 * The budget of the fill that delivers the copy being read, false for its route's live feed; see
+	 * `hooks.groupFilled`. Its too-old verdict stands for a reader no wider, so for every reader once
+	 * it asked under none. It says nothing of another copy's: not the next route's, nor the live
+	 * feed's own on the same route. Mirrors the Rust `Recover::filled`.
 	 */
-	#judged = false;
+	get #filled(): number | false {
+		return hooks.groupFilled(this.#group) ?? (this.#fetched && Number.POSITIVE_INFINITY);
+	}
+	/** The group handed out, which reads each copy it moves to. */
+	readonly #group: GroupConsumer;
+	/** The reader's own fetch delivers the copy being read, for one no track took. */
+	#fetched = false;
 	#attempts = new Attempts();
 
 	/**
@@ -3848,6 +3855,7 @@ class Recover implements GroupRecover {
 	 */
 	constructor(reader: Reader, group: GroupConsumer, copy: Copy) {
 		this.#reader = reader;
+		this.#group = group;
 		this.key = group.start;
 		this.#copy = copy;
 		this.#generation = copy.generation;
@@ -3924,14 +3932,22 @@ class Recover implements GroupRecover {
 			deliveryLoss(failed) ||
 			sourceFailed(failed, copy.source) ||
 			copyFailed(copy) ||
-			this.#excusesOld(failed, copy)
+			this.#outlasts(failed, copy)
 		);
 	}
 
-	/** Whether an OLD verdict is too narrow for this reader. Drops carry their own max age, while
-	 * resets have no carried budget and use the copy's narrowest judging instead. */
+	/** Whether `failed` judged the copy being read, `copy`'s, too old under less than this reader's budget. */
+	#outlasts(failed: Error, copy: Copy): boolean {
+		const filled = this.#filled;
+		if (filled === false) return this.#excusesOld(failed, copy);
+		if (!(failed instanceof StreamError) || failed.code !== StreamCode.Old) return false;
+		return filled !== Number.POSITIVE_INFINITY && this.#outgrows(filled);
+	}
+
+	/** Whether an OLD verdict of `copy`'s live feed is too narrow for this reader. Drops carry their
+	 * own max age, while resets have no carried budget and use the copy's narrowest judging instead. */
 	#excusesOld(err: Error, copy: Copy): boolean {
-		if (!(err instanceof StreamError) || err.code !== StreamCode.Old || this.#judged) return false;
+		if (!(err instanceof StreamError) || err.code !== StreamCode.Old) return false;
 		const maxAge = hooks.staleDrop(copy.sub, this.key);
 		return maxAge === undefined ? this.#outgrowsJudging(copy) : this.#outgrows(maxAge);
 	}
@@ -4134,7 +4150,7 @@ class Recover implements GroupRecover {
 				// Only a failure moves the read backwards onto a replaced copy's cache.
 				this.#failedGeneration = generation < this.#generation ? this.#generation : undefined;
 				this.#generation = generation;
-				this.#judged = fetched || hooks.filled(copy.sub, this.key);
+				this.#fetched = fetched;
 			},
 			discard: () => group.close(),
 		};
@@ -5297,13 +5313,15 @@ export class Front {
 		if (!hooks.groupExpiry(fetched.group)) hooks.expireGroup(fetched.group, judge);
 		// Too old and evicted judge a subscription's delivery, not whether the group exists, so
 		// neither is a verdict on a fetch: one answered from a group still arriving over a
-		// subscription asks the route again for the rest when that delivery gives up on it.
+		// subscription asks the route again for the rest when that delivery gives up on it. The too old
+		// of a fill under no budget is the publisher's, which stands, as does a fetch's no track took.
 		const attempts = new Attempts();
-		let judged = false;
 		const undelivered = (failed: Error) =>
 			sourceFailed(failed, current) ||
 			deliveryLoss(failed) ||
-			(!judged && failed instanceof StreamError && failed.code === StreamCode.Old);
+			(failed instanceof StreamError &&
+				failed.code === StreamCode.Old &&
+				(hooks.groupFilled(fetched.group) ?? Number.POSITIVE_INFINITY) !== Number.POSITIVE_INFINITY);
 		// Carried across route changes like a subscribed group, but by fetching again: a fetch has
 		// no copy of its own to find the rest in.
 		hooks.recoverGroup(fetched.group, {
@@ -5345,7 +5363,6 @@ export class Front {
 						current.release();
 						current = next.source;
 						asked = next.asked;
-						judged = true;
 						judge.moved();
 						// Its fetch may hold its subscription until its reader lets go, and the
 						// reader is now `fetched.group`.

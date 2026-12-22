@@ -9487,6 +9487,90 @@ test("a fetched replacement from a non-OLD failure stands on its stale reset", a
 	requests.close();
 });
 
+test("the next route's stale drop is judged for itself after a fill", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	const first = ta.producer.requests();
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+
+	// The first route's fill continues the group its live feed gave up.
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Old));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	const fill = defined(await first.requestedFill());
+	const filled = defined(fill.accept(0n));
+	for (const frame of ["0.0", "0.1"].slice(fill.frameStart(0n)))
+		filled.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	fill.close();
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+
+	// The next route dropped the group under a narrower budget than the reader's.
+	hooks.judgeUnder(tb.producer, 0);
+	hooks.dropTrackGroups(tb.producer, 0n, 1n, staleHole(0));
+	const requests = tb.producer.requests();
+	front.serve(b.consume());
+	await clock.advance(Duration.ZERO);
+	hooks.abortGroup(filled, new StreamError(StreamCode.Cancel));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	const again = defined(await requests.requestedFill());
+	const last = defined(again.accept(0n));
+	for (const frame of ["0.0", "0.1", "0.2"].slice(again.frameStart(0n)))
+		last.writeFrame({ payload: enc.encode(frame), timestamp: Timestamp.unscaled(0n) });
+	last.finish();
+	again.close();
+	expect(dec.decode((await rest)?.payload)).toBe("0.2");
+	first.close();
+	requests.close();
+});
+
+test("a live copy that answers the fetch asks on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	hooks.judgeUnder(ta.producer, 0);
+	const arriving = ta.write(0n, 1, false);
+	const requests = ta.producer.requests();
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	hooks.abortGroup(arriving, new StreamError(StreamCode.Old));
+	const read = group.readFrame();
+	expect(await isPending(read)).toBe(true);
+	defined(await requests.requestedFill());
+	const live = ta.write(0n, 2, false);
+	expect(dec.decode((await read)?.payload)).toBe("0.1");
+	hooks.abortGroup(live, new StreamError(StreamCode.Old));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	expect(await isPending(requests.requestedFill())).toBe(false);
+	requests.close();
+});
+
 test("a live replacement from another route asks on its stale reset", async () => {
 	const { clock } = manual();
 	const front = new Front();
@@ -10668,6 +10752,113 @@ for (const code of [StreamCode.Old, StreamCode.Evicted, StreamCode.TooFarBehind,
 		group.close();
 	});
 }
+
+test("a fetched group a fill delivers ends on its stale reset", async () => {
+	const front = new Front();
+	const source = new BroadcastProducer();
+	const requests = copy(source).producer.requests();
+	front.serve(source.consume());
+	defer(() => {
+		requests.close();
+		front.consumer.close();
+		source.close();
+	});
+	const fetching = front.consumer.track("seq").fetchGroup(0n);
+	const filled = defined(defined(await requests.requestedFill()).accept(0n));
+	filled.writeFrame({ payload: enc.encode("0.0"), timestamp: Timestamp.unscaled(0n) });
+	const group = await fetching;
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	hooks.abortGroup(filled, new StreamError(StreamCode.Old));
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Old });
+	expect(await isPending(requests.requestedFill())).toBe(true);
+	group.close();
+});
+
+test("a fetched group asks past the stale reset of the next route's live copy", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const first = copy(a).write(0n, 1, false);
+	const tb = copy(b);
+	const live = tb.write(0n, 2, false);
+	const requests = tb.producer.requests();
+	front.serve(a.consume());
+	defer(() => {
+		requests.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	});
+	const group = await front.consumer.track("seq").fetchGroup(0n);
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	front.serve(b.consume());
+	hooks.abortGroup(first, new StreamError(StreamCode.Cancel));
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.1");
+	hooks.abortGroup(live, new StreamError(StreamCode.Old));
+	const rest = group.readFrame();
+	expect(await isPending(rest)).toBe(true);
+	expect(await isPending(requests.requestedFill())).toBe(false);
+	group.close();
+	await rest.catch(() => {});
+});
+
+for (const [budget, asks] of [
+	[1_000, true],
+	[10_000, false],
+] as const) {
+	test(`a stale reset of a recovery asked under ${budget} ms judges only readers as narrow`, async () => {
+		const { clock } = manual();
+		const front = new Front();
+		const a = new BroadcastProducer();
+		const ta = copy(a);
+		const requests = ta.producer.requests();
+		const recovered = hooks.receiveGroup(ta.producer, { start: 0n, offset: 0, fill: budget });
+		recovered.writeFrame({ payload: enc.encode("0.0"), timestamp: Timestamp.unscaled(0n) });
+		front.serve(a.consume());
+		const sub = front.consumer.track("seq").subscribe(withMax({ delay: { max: Duration.millis(10_000) } }));
+		defer(() => {
+			requests.close();
+			sub.close();
+			front.consumer.close();
+			a.close();
+		});
+		await clock.advance(Duration.ZERO);
+		const group = defined(sub.tryRecvGroup());
+		expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+		hooks.abortGroup(recovered, new StreamError(StreamCode.Old));
+		const rest = group.readFrame();
+		if (asks) expect(await isPending(rest)).toBe(true);
+		else await expect(rest).rejects.toMatchObject({ code: StreamCode.Old });
+		expect(await isPending(requests.requestedFill())).toBe(!asks);
+	});
+}
+
+test("a group handed out as a fill delivers it ends on its stale reset", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const ta = copy(a);
+	hooks.judgeUnder(ta.producer, 0);
+	const requests = ta.producer.requests();
+	const filled = hooks.createFetched(ta.producer, 0n);
+	filled.writeFrame({ payload: enc.encode("0.0"), timestamp: Timestamp.unscaled(0n) });
+	front.serve(a.consume());
+	const sub = front.consumer
+		.track("seq")
+		.subscribe(withMax({ delay: { max: Duration.millis(10_000) }, ranges: [{ start: 0n, end: 1n }] }));
+	defer(() => {
+		requests.close();
+		sub.close();
+		front.consumer.close();
+		a.close();
+	});
+	await clock.advance(Duration.ZERO);
+	const group = defined(sub.tryRecvGroup());
+	expect(dec.decode((await group.readFrame())?.payload)).toBe("0.0");
+	hooks.abortGroup(filled, new StreamError(StreamCode.Old));
+	await expect(group.readFrame()).rejects.toMatchObject({ code: StreamCode.Old });
+	expect(await isPending(requests.requestedFill())).toBe(true);
+});
 
 test("metadata completion keeps unread headers beyond a shorter replacement", async () => {
 	const { a, b, active, swap, close } = await setup();
