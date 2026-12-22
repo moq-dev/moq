@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-video-v0.22.5...moq-video-v0.22.6) - 2026-12-22
+
+### Other
+
+- updated the following local packages: moq-mux
+
 ## [0.22.5](https://github.com/moq-dev/moq/compare/moq-video-v0.22.4...moq-video-v0.22.5) - 2026-12-20
 
 ### Fixed

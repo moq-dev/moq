@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.6](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.5...moq-srt-v0.22.6) - 2026-12-22
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.22.5](https://github.com/moq-dev/moq/compare/moq-srt-v0.22.4...moq-srt-v0.22.5) - 2026-12-20
 
 ### Added
