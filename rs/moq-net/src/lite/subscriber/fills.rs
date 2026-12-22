@@ -285,6 +285,12 @@ impl RangeFills {
 		}
 	}
 
+	/// Whether group `key` is being recovered.
+	#[cfg(test)]
+	pub fn recovers(&self, key: u64) -> bool {
+		self.recovering.contains(&key)
+	}
+
 	/// Record `groups` recovered once already.
 	#[cfg(test)]
 	pub fn recovered_once(&mut self, groups: Range<u64>) {
@@ -382,21 +388,37 @@ impl RangeFills {
 			}
 		}
 		let mut asked = RangeSet::new();
+		let mut fronted = RangeSet::new();
 		let mut unfit = RangeSet::new();
 		for fill in self.held.iter().filter(|fill| !fill.is_paced()) {
 			if let Some(run) = fill.next_run() {
+				if fill.is_fronted() {
+					fronted.insert(run.clone());
+				}
 				asked.insert(run);
 			}
 			unfit.extend(fill.unfit());
 		}
+		// Recovered once and owed still, so the cache evicted it before its reader took it. Behind
+		// what that reader is owed first nothing holds the next copy, which a full pool would evict
+		// as it lands and have recovered again without end: it waits for a reader to front its fill.
+		let mut behind = RangeSet::new();
+		for run in self.recovered.iter() {
+			for held in asked.overlapping(run) {
+				behind.insert(held.start.max(run.start)..held.end.min(run.end));
+			}
+		}
+		for run in fronted.iter().chain(self.recovering.iter()) {
+			behind.remove(run.clone());
+		}
 		// The groups the subscription already spent (accounted for, or forgot whether it did),
 		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
-		// while a fill could hold them: a fill holds the first to land until its reader takes
-		// it, so each recovery serves at least that one. Past that, the pool would evict a
-		// recovered group again as it lands, so one recovered already is refused rather than
-		// recovered again without end. A fill whose answer no reader picked up yet asks for
-		// nothing more.
+		// while a fill could hold them: a fill its reader fronts holds the first to land until
+		// that reader takes it, so each recovery serves at least that one. Past that, the pool
+		// would evict a recovered group again as it lands, so one recovered already is refused
+		// rather than recovered again without end. A fill whose answer no reader picked up yet
+		// asks for nothing more.
 		if let Some(accounted) = accounted
 			&& !asked.is_empty()
 		{
@@ -424,7 +446,7 @@ impl RangeFills {
 									self.refuse_unholdable(serving, once, &unfit);
 								}
 								for fresh in self.refused.gaps(&owed).collect::<Vec<_>>() {
-									self.recover.insert(fresh);
+									self.recover.extend(behind.gaps(&fresh));
 								}
 							}
 						}
@@ -497,27 +519,32 @@ impl RangeFills {
 		self.cover();
 		if self.per_run {
 			// A legacy recovery caps at the first group it gets. Only its final
-			// range has been tried, and explicit upstream verdicts still stand.
+			// range has been tried, and explicit upstream verdicts still stand. What it tried
+			// and a fill still owes stays recovered once.
+			let mut tried = behind.clone();
 			for groups in done {
 				for gap in self.recovering.gaps(&groups).collect::<Vec<_>>() {
 					for owed in self.unrefused(gap) {
 						for run in asked.overlapping(&owed) {
 							let still = run.start.max(owed.start)..run.end.min(owed.end);
-							self.refuse_unholdable(serving, still, &unfit);
+							self.refuse_unholdable(serving, still.clone(), &unfit);
+							tried.insert(still);
 						}
 					}
 				}
 			}
-			self.recovered = self.recovering.clone();
+			tried.extend(self.recovering.iter().cloned());
+			self.recovered = tried;
 		}
 
 		let mut ask = FillAsk::default();
 		// Every run a held fill still owes, recovered or not.
 		let mut owed = RangeSet::new();
 		let mut held = std::mem::take(&mut self.held);
-		// Not asked of the subscription: a run being recovered waits on its own, and a group
-		// already refused is answered once its fill reaches it.
+		// Not asked of the subscription: a run being recovered waits on its own, one recovered and
+		// evicted on its reader, and a group already refused is answered once its fill reaches it.
 		let mut waiting = self.recovering.clone();
+		waiting.extend(behind);
 		for (groups, _) in self.refused.iter() {
 			waiting.insert(groups.clone());
 		}

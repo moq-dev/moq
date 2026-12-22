@@ -3809,6 +3809,81 @@ async fn an_evicted_recovered_group_is_recovered_again() {
 	assert_eq!(group.start, 0);
 }
 
+/// A group recovered once and evicted again before its reader took it waits for the reader to
+/// reach it: behind another the reader is owed first, nothing would hold the next copy, so a
+/// full pool would evict each one as it lands and the source would serve it without end.
+#[kio::test]
+async fn an_evicted_recovered_group_waits_for_its_reader_to_reach_it() {
+	// A wire asking every range at once, and one recovering run by run.
+	for fills in [fills::RangeFills::default as fn() -> _, fills::RangeFills::per_run] {
+		let (serve, _serving, tail, _broadcast) = lite07_serving(Duration::from_millis(500)).await;
+		let waiter = kio::Waiter::noop();
+		let copy = crate::track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::default()
+				.with_timescale(crate::Timescale::MILLI)
+				.with_max_age(None),
+		);
+		let requests = copy.requests();
+		let write = |key: u64| {
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Frame::new(
+					crate::Timestamp::from_millis(key * 1000).unwrap(),
+					b"x".as_slice(),
+				))
+				.unwrap();
+			group.finish().unwrap();
+		};
+		for key in 0..5 {
+			write(key);
+		}
+		copy.evict_expired_group(0);
+		copy.evict_expired_group(2);
+		let mut reader = copy
+			.subscribe(
+				crate::track::Subscription::default()
+					.with_range(0..3)
+					.ordered(crate::track::Order::Ascending),
+			)
+			.ordered();
+		assert!(reader.poll_next_group(&waiter).is_pending(), "group 0 is owed first");
+		let mut fills = fills();
+		while let Poll::Ready(Ok(Some(fill))) = requests.poll_requested_fill(&waiter) {
+			fills.push(fill);
+		}
+		// Group 2 was delivered on the subscription before, and recovered once since.
+		let Ok(mut accounted) = tail.write() else {
+			unreachable!("the tail is open");
+		};
+		accounted.account(2..3, serve.subscriber.runtime.now());
+		drop(accounted);
+		fills.recovered_once(2..3);
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		assert!(!fills.recovers(2), "nothing would hold it yet");
+
+		// The reader reaches it, still owed rather than given up, so it is recovered and held.
+		write(0);
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		for key in [0, 1] {
+			let Poll::Ready(Ok(Some(group))) = reader.poll_next_group(&waiter) else {
+				panic!("group {key} reaches the reader");
+			};
+			assert_eq!(group.start, key);
+		}
+		assert!(reader.poll_next_group(&waiter).is_pending(), "group 2 is owed");
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		assert!(fills.recovers(2), "recovered for the reader waiting on it");
+		write(2);
+		fills.poll(&serve, &copy, Some(&tail), true, &waiter).unwrap();
+		let Poll::Ready(Ok(Some(group))) = reader.poll_next_group(&waiter) else {
+			panic!("group 2 reaches the reader");
+		};
+		assert_eq!(group.start, 2);
+	}
+}
+
 /// Whether a fill owing group 0, recovered once already as `size` bytes and evicted for
 /// debt, recovers it again once `room` resizes the pool. If `lands`, the recovery landed in
 /// the run the fill awaits, held, and was evicted for debt before the fill answered it,

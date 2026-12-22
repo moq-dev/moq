@@ -1,0 +1,64 @@
+{
+	"pace": {
+		"Racing": {
+			"secs": 0,
+			"nanos": 43000000
+		}
+	},
+	"relays": 1,
+	"latency": {
+		"secs": 0,
+		"nanos": 0
+	},
+	"max_age": null,
+	"capacity": 20000,
+	"twin": false,
+	"history": false,
+	"steps": [
+		{
+			"Append": {
+				"frames": 2,
+				"size": 16,
+				"end": "Whole",
+				"hole": "Dropped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 1,
+				"size": 16,
+				"end": "Open",
+				"hole": "Skipped"
+			}
+		},
+		{
+			"Append": {
+				"frames": 3,
+				"size": 40000,
+				"end": "Open",
+				"hole": "Dropped"
+			}
+		},
+		"Finish",
+		{
+			"Read": {
+				"hop": 2,
+				"read": {
+					"Live": {
+						"behind": {
+							"secs": 1,
+							"nanos": 0
+						},
+						"history": null,
+						"tune": {
+							"priority": 2,
+							"ascending": false,
+							"max_age": null,
+							"widen": false
+						}
+					}
+				}
+			}
+		}
+	]
+}

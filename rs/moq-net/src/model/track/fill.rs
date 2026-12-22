@@ -1752,6 +1752,12 @@ impl FillGroups {
 		self.inner.untaken_front().is_some()
 	}
 
+	/// Whether some reader fronts the fill: only then does the cache hold what lands for it.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn is_fronted(&self) -> bool {
+		self.inner.fills.read().fronted(self.inner.id)
+	}
+
 	/// Refuse every group still owed with `err`, which says nothing about whether the source
 	/// has them, so nothing is recorded dropped.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
