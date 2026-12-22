@@ -255,7 +255,8 @@ pub fn racing() -> impl Strategy<Value = Case> {
 			proptest::option::weighted(0.6, age(false)),
 			any::<bool>(),
 			any::<bool>(),
-			0u64..60,
+			// Two groups can't share a timestamp.
+			1u64..60,
 			proptest::option::of(prop_oneof![Just(0u64), Just(20_000), Just(200_000)]),
 		),
 		proptest::collection::vec(step(false), 6..32),

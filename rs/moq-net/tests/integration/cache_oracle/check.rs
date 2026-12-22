@@ -20,14 +20,20 @@ struct Said<'a> {
 }
 
 impl<'a> Said<'a> {
-	fn new(answer: &'a Answer) -> Self {
-		let groups = answer.groups.iter();
-		Self {
-			groups: groups
+	/// What each topology answered `read`.
+	fn all(report: &Report, read: &'a Asked) -> [Self; 3] {
+		// Whether it was skipped, dropped or never heard of, no group is no group.
+		const ABSENT: &Option<Result<(), String>> = &None;
+		let absent = matches!(read.read, Request::Fetch(start, _) if !report.truth.groups.contains_key(&start));
+		read.answers.each_ref().map(|answer| Self {
+			groups: (answer.groups.iter())
 				.map(|group| (group.start, (group.from, group.frames.as_slice(), &group.end)))
 				.collect(),
-			end: &answer.end,
-		}
+			end: match &answer.end {
+				Some(Err(_)) if absent => ABSENT,
+				end => end,
+			},
+		})
 	}
 }
 
@@ -39,16 +45,30 @@ pub fn same(report: &Report) {
 		if read.cancelled.is_some() && read.answers.iter().any(|answer| answer.end.is_none()) {
 			continue;
 		}
-		let [direct, cold, mut warm] = read.answers.each_ref().map(Said::new);
-		// A live join's own max age judges a group yet to say where it ends by the one after it,
-		// which a relay holding the group learns of only once its upstream answers.
-		if read.live().flatten().is_some() {
+		let [direct, cold, mut warm] = Said::all(report, read);
+		// Each hop judges a live join's own max age by when groups reached it, so a warm one may
+		// serve what a cold one, further along, gives up or cuts short.
+		if let Some(max_age) = read.widest() {
 			for group in &read.answers[2].groups {
-				let ended = report.truth.groups[&group.start].end.as_ref();
-				let reaches = ended.is_some_and(|ended| ended.reach.is_some() && ended.at <= group.at);
-				if !reaches && !cold.groups.contains_key(&group.start) {
-					warm.groups.remove(&group.start);
+				let start = group.start;
+				let more = match cold.groups.get(&start) {
+					None => true,
+					Some((from, frames, end)) => {
+						matches!(end, Some(Closed::Failed(_)))
+							&& *from == group.from && group.frames.starts_with(frames)
+					}
+				};
+				if !more {
+					continue;
 				}
+				assert!(
+					max_age.is_none_or(|max_age| (report.unspent(read.hops, start, group.at, max_age)).next().is_some()),
+					"read {index} {read}: a warm relay served group {start} past the reader's max age"
+				);
+				match cold.groups.get(&start) {
+					Some(said) => warm.groups.insert(start, *said),
+					None => warm.groups.remove(&start),
+				};
 			}
 		}
 		assert_eq!(
@@ -68,7 +88,7 @@ pub fn same(report: &Report) {
 pub fn fresh(case: &Case, report: &Report) {
 	let max_age = case.max_age.expect("a finite max age");
 	for (index, read) in report.reads.iter().enumerate() {
-		let [_, cold, warm] = read.answers.each_ref().map(Said::new);
+		let [_, cold, warm] = Said::all(report, read);
 		let mut extra = false;
 		for group in &read.answers[2].groups {
 			if cold.groups.contains_key(&group.start) {
@@ -113,6 +133,24 @@ impl Asked {
 			Start::Live { max, .. } => Some(max),
 			_ => None,
 		})
+	}
+
+	/// The widest max age its live join ever had, if any bounded it: `None` within once one didn't.
+	fn widest(&self) -> Option<Option<Duration>> {
+		let tuned = self.tunes.iter().map(|(_, tune)| tune.max_age);
+		let ages: Vec<_> = std::iter::once(self.live()?).chain(tuned).collect();
+		let bounded = ages.iter().any(Option::is_some);
+		bounded.then(|| ages.into_iter().collect::<Option<Vec<_>>>().and_then(|ages| ages.into_iter().max()))
+	}
+
+	/// Whether it follows the live edge at `at`.
+	fn follows(&self, at: Duration) -> bool {
+		let Request::Subscribe(subscription) = &self.read else {
+			return false;
+		};
+		let widened = self.tunes.iter().any(|(tuned, tune)| tune.widen && *tuned <= at);
+		let open = widened || subscription.ranges.iter().any(|range| range.end.is_none());
+		open && self.at <= at && self.cancelled.is_none_or(|cancelled| cancelled > at)
 	}
 }
 
@@ -377,8 +415,16 @@ impl Report {
 		Some((self.ended.saturating_sub(arrived)).max(media))
 	}
 
+	/// Whether a live feed reaches past the relay `hops` past the publisher at `at`.
+	fn fed(&self, hops: usize, at: Duration) -> bool {
+		let over = |end: Option<Duration>| end.is_some_and(|end| end <= at);
+		!over(self.truth.finished)
+			&& !over(self.truth.vanished)
+			&& self.reads.iter().any(|read| read.hops >= hops && read.follows(at))
+	}
+
 	/// Whether the relay `hops` past the publisher may still serve group `start` at `at`: it came
-	/// from a hop that could, and has neither sat here a whole max age nor been superseded for one.
+	/// from a hop that could, and is within `max_age` here.
 	fn fresh(&self, hops: usize, start: u64, at: Duration, max_age: Duration) -> bool {
 		let Some(relay) = hops.checked_sub(1) else {
 			// The publisher itself, which knows what supersedes it.
@@ -386,16 +432,31 @@ impl Report {
 			let arrived = above.map(|(_, group)| group.at).min();
 			return arrived.is_none_or(|arrived| at < arrived + max_age + SETTLE);
 		};
-		let arrivals = || self.arrivals[relay].iter().filter(|(arrived, _)| *arrived <= at);
-		let unspent = |arrived: Duration| at < arrived + max_age + SETTLE;
-		arrivals().filter(|(_, key)| *key == start).any(|&(arrived, _)| {
-			let above = arrivals()
-				.filter(|(_, key)| *key > start)
-				.map(|(above, _)| *above)
-				.min();
-			// A successor starts the clock over, as this hop now knows when it came.
-			(unspent(arrived) || above.is_some_and(unspent)) && self.fresh(relay, start, arrived, max_age)
-		})
+		self.unspent(hops, start, at, max_age)
+			.any(|arrived| self.fresh(relay, start, arrived, max_age))
+	}
+
+	/// When each copy of group `start` the relay `hops` past the publisher may serve at `at` under
+	/// `max_age` arrived there: it has neither sat a whole max age nor been superseded for one, or
+	/// a live feed says nothing came after it.
+	fn unspent(
+		&self,
+		hops: usize,
+		start: u64,
+		at: Duration,
+		max_age: Duration,
+	) -> impl Iterator<Item = Duration> + '_ {
+		let arrivals = move || self.arrivals[hops - 1].iter().filter(move |(arrived, _)| *arrived <= at);
+		let above = arrivals()
+			.filter(move |(_, key)| *key > start)
+			.map(|(above, _)| *above)
+			.min();
+		let unspent = move |arrived: Duration| at < arrived + max_age + SETTLE;
+		// A successor starts the clock over, as this hop now knows when it came.
+		let superseded = above.map_or_else(|| self.fed(hops, at), unspent);
+		arrivals()
+			.filter(move |(arrived, key)| *key == start && (superseded || unspent(*arrived)))
+			.map(|(arrived, _)| *arrived)
 	}
 }
 
