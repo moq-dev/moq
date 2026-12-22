@@ -19,7 +19,7 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Relay fast-path spike](/quest/0.22.x/relay-fast-path-spike.md) - evaluates `video-heavy` delta-frame latency
+- [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) - needs live p99 and `video-heavy` delta-frame latency, which its spike could not read
 
 ## Closes
 
