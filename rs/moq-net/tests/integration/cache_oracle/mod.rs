@@ -130,6 +130,7 @@ fn a_fixed_bug_stays_fixed() {
 		"time_in_retracted_group",
 		"told_drop_widened",
 		"unplaced_time_feeds_from_itself",
+		"written_off_group_evicted",
 	];
 	for (name, case) in cases {
 		let case = serde_json::from_str(case).unwrap_or_else(|err| panic!("{name}: {err}"));
