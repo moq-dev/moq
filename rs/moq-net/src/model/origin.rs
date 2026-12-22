@@ -7276,11 +7276,13 @@ impl FrontServe {
 					}
 					// While another copy may still deliver, a matching replacement answers only
 					// once it delivers or ends: one failing first refuses, and that copy keeps
-					// serving. Different metadata is refused at once. An ended track's readers
-					// stay on its last copy, so a copy rerouted for its group reads answers with
-					// its info alone: it may never deliver anything unasked.
+					// serving. Different metadata is refused at once. One no subscription asks for
+					// answers with its info alone, as it may never deliver anything unasked: a copy
+					// rerouted for an ended track's group reads, whose readers stay on its last copy,
+					// or one whose readers only want history the old copy already reached.
 					if let Some(info) = &asked.info
 						&& (matches!(io.logical, Logical::Ended)
+							|| asked.sub.is_none()
 							|| io
 								.copy
 								.as_ref()
