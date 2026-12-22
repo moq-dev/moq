@@ -3347,26 +3347,3 @@ async fn a_fetch_reply_ranks_with_the_group_streams() {
 		"ranked by the queue, not at control priority"
 	);
 }
-
-/// A reply parked with frames it already read resets once the cache evicts their group.
-#[kio::test]
-async fn a_parked_fetch_resets_once_its_group_is_evicted() {
-	let (origin, _broadcast, track) = fetch_origin(3);
-	let request = fetch_request(0, 0, None)
-		.encode_bytes(Version::Lite06)
-		.unwrap()
-		.to_vec();
-	let mut wire = FetchWire::build(Version::Lite06, origin.consume(), request, |script| {
-		ScriptedSession::new(script).with_send_window(1)
-	})
-	.await;
-	assert!(!wire.drive().await, "parked on the transport");
-	assert!(wire.resets().is_empty());
-
-	track.evict(0);
-	assert!(wire.drive().await, "it left with its group");
-	assert_eq!(
-		wire.resets(),
-		[Version::Lite06.encode_stream_code(&StreamError::Evicted)]
-	);
-}

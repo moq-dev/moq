@@ -55,7 +55,7 @@ gso = true                           # UDP segmentation offload.
 mtu_discovery = true                 # Path MTU discovery.
 receive_window = 4194304             # Per-connection receive window (4 MiB; ~270 Mbps at 100 ms RTT).
 stream_receive_window = 4194304      # Per-stream receive window (4 MiB).
-send_window = 4194304                # Unacknowledged outgoing bytes (4 MiB).
+send_window = 4194304                # Outgoing data held until acknowledged (4 MiB).
 # qlog = "/var/log/moq/qlog"         # Write qlog traces to an existing directory.
 # keylog = "/private/keys.log"       # TLS keylog for packet captures (mode 0600; debugging only).
 ```

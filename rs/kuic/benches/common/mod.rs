@@ -85,7 +85,7 @@ pub(crate) struct Setup {
 	pub(crate) client_cid_len: usize,
 	/// The server's connection receive window, unbounded by default.
 	pub(crate) server_receive_window: VarInt,
-	/// The client's send window: how many written bytes it retains until they are acknowledged.
+	/// The client's send window: how much memory its writes hold until they are acknowledged.
 	pub(crate) client_send_window: u64,
 	/// The rate the client probes up to, in bytes per second, under a controller that always
 	/// lets it; zero never probes.

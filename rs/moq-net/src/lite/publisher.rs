@@ -3378,15 +3378,12 @@ impl Request for FetchServe {
 					// Parked on the transport, the group's budget still applies, as it does to a
 					// subscription's Group Stream: flow control must not pin a stale reply.
 					let Poll::Ready(flushed) = writer.poll_flush(waiter) else {
-						let holding = chunk.is_some() || frame.is_some() || *batch_pos < batch.len();
-						return poll_given_up(group, holding, waiter)
-							.map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
+						return poll_given_up(group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
 					};
 					flushed?;
 					if let Some(pending) = chunk {
 						let Poll::Ready(written) = writer.poll_write(waiter, pending) else {
-							return poll_given_up(group, true, waiter)
-								.map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
+							return poll_given_up(group, waiter).map_or(Poll::Pending, |err| Poll::Ready(Err(err)));
 						};
 						written?;
 						if !bytes::Buf::has_remaining(pending) {
@@ -7519,18 +7516,14 @@ enum Rank {
 }
 
 /// Why to stop writing `group` while the transport parks it: the subscription's budget gave
-/// it up, the frames this cursor has yet to read are gone with no route to continue them, or
-/// the cache evicted the group while the stream is `holding` frames of it: they leave with their
-/// group. A clean finish is no reason.
+/// it up, or the frames this cursor has yet to read are gone with no route to continue them.
+/// A clean finish is no reason.
 ///
 /// Waking on every frame written to a parked group costs what a reader parked at the live
 /// edge already pays: each of its pending reads judges the budget too.
-fn poll_given_up(group: &mut group::Consumer, holding: bool, waiter: &kio::Waiter) -> Option<Error> {
+fn poll_given_up(group: &mut group::Consumer, waiter: &kio::Waiter) -> Option<Error> {
 	if group.poll_expired(waiter) {
 		return Some(Error::Stream(StreamError::Old));
-	}
-	if holding && group.poll_evicted(waiter) {
-		return Some(Error::Stream(StreamError::Evicted));
 	}
 	match group.poll_finished(waiter) {
 		Poll::Ready(Err(err)) => Some(err),
@@ -7808,7 +7801,7 @@ impl GroupServe {
 		if !matches!(self.state, GroupState::Open) {
 			return Poll::Ready(Ok(()));
 		}
-		if let Some(err) = poll_given_up(&mut self.group, false, waiter) {
+		if let Some(err) = poll_given_up(&mut self.group, waiter) {
 			self.settle_open(false);
 			self.state = GroupState::Done;
 			return Poll::Ready(Err(err));
@@ -7973,10 +7966,9 @@ impl GroupServe {
 									// Parking on the transport is the one stall the group cursor cannot
 									// see, and the only place a served group applies the drift budget:
 									// flow control must not pin a stream that has gone stale, or one
-									// whose group the cache evicted.
+									// whose unread rest the cache evicted.
 									Poll::Pending => {
-										let holding = frame.is_some() || *batch_pos < batch.len();
-										if let Some(err) = poll_given_up(&mut self.group, holding, waiter) {
+										if let Some(err) = poll_given_up(&mut self.group, waiter) {
 											break 'serve Err(err);
 										}
 										return Poll::Pending;
@@ -8001,9 +7993,9 @@ impl GroupServe {
 									// Parking on the transport is the one stall the group cursor cannot
 									// see, and the only place a served group applies the drift budget:
 									// flow control must not pin a stream that has gone stale, or one
-									// whose group the cache evicted.
+									// whose unread rest the cache evicted.
 									Poll::Pending => {
-										if let Some(err) = poll_given_up(&mut self.group, true, waiter) {
+										if let Some(err) = poll_given_up(&mut self.group, waiter) {
 											break 'serve Err(err);
 										}
 										return Poll::Pending;

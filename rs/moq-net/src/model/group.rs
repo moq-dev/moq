@@ -6040,13 +6040,6 @@ impl Consumer {
 		self.poll_expiry(waiter, true)
 	}
 
-	/// Whether the pool evicted the copy read, waking once it does, even for a reader at the end
-	/// of the group.
-	#[cfg(feature = "async")]
-	pub(crate) fn poll_evicted(&self, waiter: &kio::Waiter) -> bool {
-		self.cursor.state.poll_closed(waiter).is_ready() && self.cursor.state.read().outcome.evicted()
-	}
-
 	/// Whether the group has aged past `budget` under the subscription it was handed out
 	/// under, waking once it does: a range wanting it for that long stops wanting it then,
 	/// though another may still. `false` for a group handed out under none.

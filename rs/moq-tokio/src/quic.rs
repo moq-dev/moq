@@ -469,7 +469,7 @@ pub struct Config {
 	)]
 	pub stream_receive_window: Option<u64>,
 
-	/// Cap on unacknowledged outgoing data, in bytes, regardless of what the peer
+	/// Cap on outgoing data held until acknowledged, in bytes, regardless of what the peer
 	/// allows. Defaults to 4 MiB.
 	///
 	/// This bounds the transport send buffer.
