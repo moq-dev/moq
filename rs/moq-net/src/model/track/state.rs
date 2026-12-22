@@ -5013,6 +5013,16 @@ impl TrackState {
 		})
 	}
 
+	/// Whether the track declared its end and [`Self::largest`] is the last group before it, or it
+	/// ended with no group. A copy that ended holding less, such as one asked only for history,
+	/// has a largest that says nothing of the track's.
+	pub(super) fn holds_final(&self) -> bool {
+		self.final_key().is_some_and(|end| match self.largest() {
+			Some(largest) => largest.group.checked_add(1) == Some(end),
+			None => end == 0,
+		})
+	}
+
 	pub(super) fn poll_finished(&self) -> Poll<Result<Position>> {
 		if let Some(end) = self.declared() {
 			Poll::Ready(Ok(end))

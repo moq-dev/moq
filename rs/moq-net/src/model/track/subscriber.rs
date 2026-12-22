@@ -1566,7 +1566,7 @@ impl Subscriber {
 					let ended = state.outcome.is_final() || state.declared().is_some();
 					match state.data.upstream.edge {
 						EdgeSource::Cache => true,
-						EdgeSource::Answer { answered } => answered || ended,
+						EdgeSource::Answer { answered } => answered || state.holds_final(),
 						EdgeSource::FirstGroup { .. } => state.largest().is_some() || ended,
 					}
 				};
