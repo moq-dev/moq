@@ -1995,6 +1995,8 @@ export class Producer {
 	#onHistoryEnd: (() => void)[] = [];
 	// Told once, released, it keeps nothing to read; see `hooks.onUnkept`.
 	#onUnkept: (() => void)[] = [];
+	// Called on whatever may lower what this copy owes; see `hooks.watchDebt`.
+	#debtWatchers = new Set<(committed: boolean) => void>();
 	// Ends its history once its broadcast closes, disposed as the history ends otherwise.
 	#homeWatch?: () => void;
 	// The keys the live feed delivered as a group, and the drops a reclaim forgot, which `drops`
@@ -2250,6 +2252,11 @@ export class Producer {
 		}
 		this.#trimDrops(source && !(source instanceof Instant) ? { span: source, key: start } : undefined);
 		this.#account.dropsChanged();
+		if (hole) this.#debtChanged();
+	}
+
+	#debtChanged(committed = false): void {
+		for (const fn of this.#debtWatchers) fn(committed);
 	}
 
 	// Keep the highest runs below the edge. Which payloads are still cached
@@ -2702,6 +2709,8 @@ export class Producer {
 			producer.#wire.served = served;
 			producer.#owe();
 			for (const state of [producer.#state, ...producer.#sinks]) state.startChanged.update((rev) => rev + 1);
+			// The feed it declares may not cover a key owed until now.
+			producer.#debtChanged();
 		};
 		hooks.restateTrack = (producer) => {
 			const served = producer.#wire?.served;
@@ -2749,7 +2758,18 @@ export class Producer {
 				group: (key) => cachedSource(producer, key),
 			};
 		};
-		hooks.cachedOwed = (producer, key, from) => producer.#owedFrom(key, from);
+		hooks.cachedDebt = (producer, key, first, last) => {
+			const lacking = producer.#owedFrom(key, first);
+			const group = producer.#cached.get(key)?.group;
+			if (!group) return { lacking, delivered: false };
+			// Judged whatever the drops say: a group given up after it delivered still delivered.
+			const from = Math.max(first, hooks.groupOffset(group));
+			return { lacking, delivered: from <= last && hooks.groupFrameCount(group) > from };
+		};
+		hooks.watchDebt = (producer, fn) => {
+			producer.#debtWatchers.add(fn);
+			return () => producer.#debtWatchers.delete(fn);
+		};
 		hooks.cachedProgress = (producer) => {
 			const key = producer.#state.latest;
 			const group = key === undefined ? undefined : producer.#cached.get(key)?.group;
@@ -3895,7 +3915,7 @@ export class Producer {
 		return largest;
 	}
 
-	// See `hooks.cachedOwed`. Unlike the Rust `owed_from`, a key below where the feed began, or one
+	// See `Debt.lacking`. Unlike the Rust `lacking`, a key below where the feed began, or one
 	// its feed does not cover, is owed nothing even while a fill waits on it: a standby reports the
 	// live edge alone, which such a feed never asked for. Until its publisher declares the feed, the
 	// end its subscription asks bounds it.
@@ -4056,9 +4076,11 @@ export class Producer {
 			// A frame can change an owed hole's reach or drift edge without adding a group.
 			for (const sink of this.#sinks)
 				if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
+			this.#debtChanged(total > hooks.groupOffset(group));
 		});
 		void group.closed.then((closed) => {
 			stop();
+			this.#debtChanged();
 			for (const sink of this.#sinks)
 				if (sink.waitingOrdered) sink.timelineChanged.update((revision) => revision + 1);
 			if (closed === null) this.#finishLargest(group.start);
@@ -4542,6 +4564,7 @@ export class Producer {
 		// Only a gap folds, so an in-order feed never reads the subscription.
 		if (this.#arrivals.hasGaps()) this.#arrivals.expire(at, this.#grace());
 		this.#owe();
+		this.#debtChanged();
 	}
 
 	// The grace the session's tail uses, from the widest budget the track's subscribers ask for,

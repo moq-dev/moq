@@ -30998,7 +30998,9 @@ fn routed_track_consumer_waits_on_routes_from_birth() {
 	assert_eq!(consumer.span_end(5), 5);
 	assert_eq!(consumer.landed(0..5), None);
 	assert_eq!(consumer.hole_end(0, true), None);
-	assert_eq!(consumer.owed_from(0, 3), Some(3), "nothing held, so the rest is owed");
+	let mut lacking = None;
+	consumer.debts(&noop, &mut |debt_of| lacking = debt_of(0, 3..=3).lacking);
+	assert_eq!(lacking, Some(3), "nothing held, so the rest is owed");
 	let mut skipped = None;
 	consumer.with_skips(&mut |skip_end| skipped = Some(skip_end(0)));
 	assert_eq!(skipped, Some(None));

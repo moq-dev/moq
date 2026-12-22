@@ -5,7 +5,8 @@
 //! alternate route of its identity ([`super::front`]). Every frame that subscription reports
 //! and the copy the track reads lacks is owed from the moment it was reported; while the track
 //! has no copy yet, its route still asked, every reported frame is. A stall lasts from the first missing
-//! report across stale group replacements, even if the next report arrives just after the drop.
+//! report across stale group replacements, even if the next report arrives just after the drop,
+//! until the copy delivers a frame or owes nothing for a full budget.
 //! Only a currently owed frame can trigger a move, so silence alone never proves lag.
 //!
 //! When neither the standby nor the copy shows progress for its patience, or the standby's
@@ -176,6 +177,8 @@ struct Evidence {
 	budget: Duration,
 	/// How many frames the standby reported.
 	reports: u64,
+	/// Whether the copy delivered a reported frame since the verdict was last judged.
+	delivered: bool,
 }
 
 impl Evidence {
@@ -188,8 +191,16 @@ impl Evidence {
 	/// track has no copy yet.
 	fn report(&mut self, copy: Option<&track::Consumer>, group: u64, frame: u64, now: Instant) {
 		self.reports += 1;
-		if copy.is_some_and(|copy| copy.owed_from(group, frame).is_none_or(|lacking| lacking > frame)) {
-			return;
+		if let Some(copy) = copy {
+			let mut owes = false;
+			copy.debts(&kio::Waiter::noop(), &mut |debt_of| {
+				let debt = debt_of(group, frame..=frame);
+				self.delivered |= debt.delivered;
+				owes = debt.lacking.is_some_and(|lacking| lacking <= frame);
+			});
+			if !owes {
+				return;
+			}
 		}
 		let window = self.budget / GRANULARITY;
 		if let Some(last) = self.owed.back_mut()
@@ -213,22 +224,33 @@ impl Evidence {
 		});
 	}
 
-	/// Drop what `copy` no longer owes from the oldest entries. An entry it holds the start of
-	/// keeps the rest as if all reported at its latest report, so a lag is never judged early.
-	fn settle(&mut self, copy: &track::Consumer) {
-		while let Some(owed) = self.owed.front_mut() {
-			match copy.owed_from(owed.group, owed.first) {
-				Some(lacking) if lacking <= owed.first => return,
-				Some(lacking) if lacking <= owed.last => {
+	/// Drop what `copy` no longer owes, noting whether it delivered any of it rather than gave it
+	/// up, and register `waiter` for what it still owes. An entry it holds the start of keeps the
+	/// rest as if all reported at its latest report, so a lag is never judged early.
+	fn settle(&mut self, copy: &track::Consumer, waiter: &kio::Waiter) {
+		if self.owed.is_empty() {
+			return;
+		}
+		copy.debts(waiter, &mut |debt_of| {
+			// Frames land in order, so a group lacking one entry's lacks every later entry's.
+			let mut lacks = None;
+			self.owed.retain_mut(|owed| {
+				if lacks == Some(owed.group) {
+					return true;
+				}
+				let debt = debt_of(owed.group, owed.first..=owed.last);
+				self.delivered |= debt.delivered;
+				let Some(lacking) = debt.lacking.filter(|lacking| *lacking <= owed.last) else {
+					return false;
+				};
+				if lacking > owed.first {
 					owed.first = lacking;
 					owed.at = owed.latest;
-					return;
 				}
-				_ => {
-					self.owed.pop_front();
-				}
-			}
-		}
+				lacks = Some(owed.group);
+				true
+			});
+		});
 	}
 }
 
@@ -274,6 +296,7 @@ impl Standby {
 				owed: VecDeque::new(),
 				budget,
 				reports: 0,
+				delivered: false,
 			},
 			doublings: patience,
 			progress: (now, None, 0),
@@ -309,8 +332,11 @@ impl Standby {
 		loop {
 			let now = self.observe(copy, budget, waiter);
 			let seen = (copy.and_then(|copy| copy.progress(waiter)), self.evidence.reports);
-			// Payload progress or a full budget without debt ends the carried stall.
-			if seen.0.is_some() && seen.0 != self.progress.1
+			// A delivery, of a reported frame or in the newest group, or a full budget without debt
+			// ends the carried stall.
+			let delivered = std::mem::take(&mut self.evidence.delivered);
+			if delivered
+				|| seen.0.is_some() && seen.0 != self.progress.1
 				|| matches!(self.stall, Stall::Gap { cleared, .. } if self.evidence.due(cleared) <= now)
 			{
 				self.stall = Stall::Clear;
@@ -351,7 +377,7 @@ impl Standby {
 	}
 
 	/// Take every header the standby reported, under the readers' `budget` as it stands, and
-	/// settle what `copy` no longer owes, registering `waiter` for the next report: what
+	/// settle what `copy` no longer owes, registering `waiter` for the next report or change to it: what
 	/// [`Self::owes`] and [`Self::accepted`] tell, as of the returned now.
 	pub(super) fn observe(
 		&mut self,
@@ -373,7 +399,7 @@ impl Standby {
 			self.progress.0 = now;
 		}
 		if let Some(copy) = copy {
-			self.evidence.settle(copy);
+			self.evidence.settle(copy, waiter);
 		}
 		now
 	}

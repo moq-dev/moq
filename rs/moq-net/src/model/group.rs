@@ -3839,6 +3839,17 @@ impl Handle {
 		committed
 	}
 
+	/// The frames this copy committed, from the first it was written from, watching for the next
+	/// commit or its end as [`Self::watch_committed`] does.
+	pub(super) fn watch_held(&self, waiter: &kio::Waiter) -> std::ops::Range<u64> {
+		let mut held = 0..0;
+		let _ = self.state.poll_ref(waiter, |state| {
+			held = state.offset as u64..state.committed() as u64;
+			Poll::<()>::Pending
+		});
+		held
+	}
+
 	/// Whether `reader` reads this copy.
 	pub(super) fn is_read_by(&self, reader: &Consumer) -> bool {
 		Arc::ptr_eq(&self.alive, &reader.cursor.alive)
