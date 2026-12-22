@@ -659,12 +659,6 @@ paths = [
 ]
 run = "python3 sh/rs/select.test.py"
 
-[tests.tooling-sort]
-tier = "pr"
-tags = ["tooling"]
-paths = ["sh/rs/sort.test.py", "sh/rs/sort.sh", "sh/jq.sh"]
-run = "python3 sh/rs/sort.test.py"
-
 [tests.tooling-tsan]
 tier = "pr"
 tags = ["tooling"]

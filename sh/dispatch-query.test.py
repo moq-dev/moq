@@ -1024,11 +1024,14 @@ esac
         lock = json.loads((ROOT / "flake.lock").read_text())
         (self.repo / "flake.lock").write_text(json.dumps(lock))
         self.commit_base()
+        # Lock node names shift as inputs nest; nixpkgs is a follows path, not a node.
+        root = lock["nodes"]["root"]["inputs"]
+        names = {"quest": root["quest"], "swole": root["swole"], "nixpkgs": "nixpkgs"}
         for nodes in (("quest",), ("swole",), ("nixpkgs",)):
             with self.subTest(nodes=nodes):
                 bumped = json.loads(json.dumps(lock))
                 for node in nodes:
-                    bumped["nodes"][node]["locked"]["rev"] = "0" * 40
+                    bumped["nodes"][names[node]]["locked"]["rev"] = "0" * 40
                 (self.repo / "flake.lock").write_text(json.dumps(bumped))
                 calls = self.run_ci()
                 (self.repo / "flake.lock").write_text(json.dumps(lock))

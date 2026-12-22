@@ -401,7 +401,8 @@ class NightlyTest(unittest.TestCase):
         # The flake's runner drives the benchmarks the Cargo-locked harness builds.
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         library = {package["source"].rsplit("#", 1)[1] for package in lock["package"] if package["name"] == "swole"}
-        runner = json.loads((ROOT / "flake.lock").read_text())["nodes"]["swole"]["locked"]["rev"]
+        nodes = json.loads((ROOT / "flake.lock").read_text())["nodes"]
+        runner = nodes[nodes["root"]["inputs"]["swole"]]["locked"]["rev"]
         self.assertEqual(library, {runner})
 
     def test_only_a_pre_rename_base_takes_the_legacy_fuzz_feature(self):
