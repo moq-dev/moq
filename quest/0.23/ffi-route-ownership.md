@@ -20,7 +20,7 @@ Reproduced in Python on `moq-rs` 0.22.1: a helper that returns only the track le
 
 Check in `moq-ffi`: for each kind of publishing handle, drop every other handle and request the path successfully, then drop that one and see the path become unroutable. Also cover `cancel()` with a live track, `close()` with live children, and a drop racing a close. In Go (`runtime.GC()`) and Python (a helper returning only the track), prove the original report fixed. Run `just test interop --all`.
 
-If [ffi-exporter](/quest/0.23/ffi-exporter.md) lands first, build this into its facade instead.
+The [unpublished facade](/quest/0.22.x/ffi-facade/core.md) builds the same rule for the exporter's bindings. This quest changes `rs/moq-ffi`, so drop it if [ffi-exporter](/quest/0.23/ffi-exporter.md) lands first.
 
 Public API: no signature changes, but dropping a route no longer unpublishes while another publishing handle lives; list it in the PR's `## Impact` with `cancel()` as the replacement. Wire: none.
 

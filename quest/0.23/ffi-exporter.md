@@ -64,9 +64,10 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   `moq-net`, `moq-mux` and the rest. Export a curated facade instead: only
   what a wrapper uses or a binding user needs. That keeps the binding surface
   reviewable, and lets the linker drop the rest of each native library.
-  Settle the mechanism with rust2's exporter (a path allow-list, or a facade
-  crate that re-exports), and report the per-target library size before and
-  after.
+  Settled 2026-12-22 (maintainer): ✅ an unpublished crate that re-exports
+  chosen items, built ahead of this switch by
+  [ffi-facade](/quest/0.22.x/ffi-facade/README.md) (rejected: a path
+  allow-list). Report the per-target library size before and after.
 - **C names** (maintainer, 2026-10-24 and 2026-10-25): rust2's C generator
   names in GLib style
   ([kixel-ai/rust2#66](https://github.com/kixel-ai/rust2/pull/66)).
@@ -289,3 +290,7 @@ becomes `MoqFfi`, moq-ffi's floors rise to macOS 13 and Swift
 6.2 with no sdist, and any other generated name the wrappers
 re-export may change, each listed in the PR.
 Wire: none.
+
+## Required
+
+- [The bindings' shipping API as an unpublished facade crate](/quest/0.22.x/ffi-facade/README.md) - the crate this switch exports and ships
