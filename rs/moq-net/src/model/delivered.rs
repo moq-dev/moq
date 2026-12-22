@@ -320,6 +320,12 @@ impl Delivered {
 		(self.unjudged.overlapping(key..u64::MAX).next()).map(|run| run.start.max(key)..run.end)
 	}
 
+	/// The parts of `groups` a fold counted as handed out while no range held them.
+	pub fn unjudged(&self, groups: &std::ops::Range<u64>) -> impl Iterator<Item = std::ops::Range<u64>> + '_ {
+		let (start, end) = (groups.start, groups.end);
+		(self.unjudged.overlapping(start..end)).map(move |run| run.start.max(start)..run.end.min(end))
+	}
+
 	/// Take back each key a fold counted as handed out unjudged that `judged` now holds, so it
 	/// is owed again.
 	pub fn reopen(&mut self, judged: &Cover) {

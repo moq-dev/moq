@@ -122,6 +122,7 @@ fn a_fixed_bug_stays_fixed() {
 		"miss_under_pending_start",
 		"oldest_start_from_upstream",
 		"parked_stream_failed",
+		"passed_run_owed_to_waiting_range",
 		"reached_group_evicted",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
