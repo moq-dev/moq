@@ -56,7 +56,10 @@ before executing it.
   `exemptions` and `groups`): check each against its registry by hand, move a
   broken group together with `just version --group <group> <minor>`, bump any
   changed exempt package past its newest published version, and raise each
-  workspace requirement to match.
+  workspace requirement to match. If `rs/libmoq` still exists, exempt it first so
+  it stays on [0.22, its final line](/quest/0.24/c-retire.md), and pin its
+  baseline to 0.22 in `sh/api-diff/ffi_baseline.py`, since `just api-diff
+  --since-minor` fails when a minor has no `libmoq` release.
   Regenerate `rs/Cargo.nix` with `just rs cargo-nix`.
 - List every package the cut publishes that its registry does not have yet.
   New crates first-publish through release-plz on `release` with the
