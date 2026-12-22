@@ -32,6 +32,7 @@ registry! {
 	video::keyframe_carries_parameter_sets,
 	video::burst_preserves_frames_and_cut,
 	video::encodes_again_after_a_flush,
+	video::decodes_again_after_a_flush,
 	video::qp_ceiling_is_requested,
 	video::ruling_out_frame_drops_falls_past_mediacodec,
 	video::auto_prefers_mediacodec_over_openh264,
