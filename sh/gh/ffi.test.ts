@@ -29,14 +29,15 @@ async function read(name: string): Promise<Workflow> {
 	return YAML.parse(await Bun.file(`.github/workflows/${name}.yml`).text()) as Workflow;
 }
 
-test("FFI tags queue through completion while Nightly cancels superseded runs", async () => {
+test("FFI tags queue through completion while Nightly runs wait in line", async () => {
 	expect((await read("release-shared-ffi")).concurrency).toEqual({
 		group: "release-shared-ffi-${{ github.event_name == 'push' && 'publish' || github.run_id }}",
 		queue: "max",
 	});
 	expect((await read("nightly")).concurrency).toEqual({
 		group: "nightly-${{ github.ref }}",
-		"cancel-in-progress": true,
+		"cancel-in-progress": false,
+		queue: "max",
 	});
 });
 
@@ -177,13 +178,17 @@ test("Homebrew publisher dispatches on the release tag", async () => {
 test("Nightly and alert chains retain packaged outputs with one shared producer", async () => {
 	const nightly = await read("nightly");
 	expect(nightly.jobs["release-shared-ffi"].uses).toBe("./.github/workflows/release-shared-ffi.yml");
-	const sizes = await read("sizes");
-	expect(sizes.on.workflow_run?.workflows).toEqual(["Nightly"]);
-	expect(sizes.jobs.build.steps?.find((step) => step.env?.RUN_ID)?.env?.RUN_ID).toBe(
-		"${{ github.event.workflow_run.id }}",
-	);
-	expect(nightly.jobs.sizes).toBeUndefined();
-	expect(nightly.jobs["release-py-ffi"]).toBeDefined();
+	// Sizes reads their uploads from its own run, so it runs only once all of them passed.
+	expect(nightly.jobs.sizes.needs).toEqual([
+		"batch",
+		"release-py-ffi",
+		"release-shared-ffi",
+		"release-libmoq",
+		"release-c",
+		"release-moq-relay",
+		"release-moq-cli",
+	]);
+	expect(nightly.jobs.sizes.if).not.toContain("always()");
 	expect((await read("alert")).on.workflow_run?.workflows).toContain("Release FFI");
 });
 
@@ -191,8 +196,8 @@ test("C and C++ stop when the build they consume failed", async () => {
 	const nightly = await read("nightly");
 	// Without `always()`, a failed shared build skips them instead of failing every target again.
 	for (const job of ["release-cpp", "release-c"]) {
-		expect(nightly.jobs[job].needs).toEqual(["release-shared-ffi"]);
-		expect(nightly.jobs[job].if).toBeUndefined();
+		expect(nightly.jobs[job].needs).toEqual(["batch", "release-shared-ffi"]);
+		expect(nightly.jobs[job].if).not.toContain("always()");
 	}
 	// `native` is skipped outside the prebuilt-test dispatch, which must still build.
 	const build = (await read("release-cpp")).jobs.build;

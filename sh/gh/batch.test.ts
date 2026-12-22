@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { Glob } from "bun";
 import { choose, definitions, prefetch, type Range, readConfig, reader, readWorkflow, records } from "./batch.ts";
 
 const quest = process.env.QUEST_SOURCE;
@@ -29,7 +28,8 @@ describe("nightly.yml and suites.toml", () => {
 		expect(nightly.jobs.verdict.needs).toEqual(expect.arrayContaining(["batch", ...all]));
 	});
 
-	test("every declaration is valid and names something that exists", async () => {
+	test("every declaration is valid and names something that exists", () => {
+		const tracked = Bun.spawnSync(["git", "ls-files", "-z"]).stdout.toString().split("\0");
 		const patterns = [
 			...Object.values(config.groups).flat(),
 			...Object.values(config.suites).flatMap(({ paths = [], exclude = [] }) => [...paths, ...exclude]),
@@ -41,10 +41,7 @@ describe("nightly.yml and suites.toml", () => {
 		}
 		for (const pattern of patterns) {
 			expect(patternError(pattern)).toBeNull();
-			const found = await Array.fromAsync(
-				new Glob(pattern.replace(/\/$/, "/**")).scan({ dot: true, onlyFiles: true }),
-			);
-			expect({ pattern, found: found.length > 0 }).toEqual({ pattern, found: true });
+			expect({ pattern, found: tracked.some((path) => matches(pattern, path)) }).toEqual({ pattern, found: true });
 		}
 	});
 
@@ -55,6 +52,29 @@ describe("nightly.yml and suites.toml", () => {
 		const step = nightly.jobs.batch.steps.find(({ id }: { id?: string }) => id === "select");
 		expect(step.env.WEEKLY).toBe(`\${{ github.event.schedule == '${weekly}' }}`);
 		expect(nightly["run-name"]).toBe(`Nightly\${{ github.event.schedule == '${weekly}' && ' (weekly)' || '' }}`);
+	});
+
+	// GitHub refuses to start a run that breaks either rule, so no suite would run at all.
+	test("GitHub accepts the calls: enough permissions, and at most 50 workflows", () => {
+		const level = { none: 0, read: 1, write: 2 } as Record<string, number>;
+		const called = new Set<string>();
+		// biome-ignore lint/suspicious/noExplicitAny: a parsed workflow has no schema here.
+		const check = (path: string, granted: Record<string, string>, trail: string) => {
+			called.add(path);
+			// biome-ignore lint/suspicious/noExplicitAny: as above.
+			const workflow = readWorkflow(path) as any;
+			// biome-ignore lint/suspicious/noExplicitAny: as above.
+			for (const [id, job] of Object.entries<any>(workflow.jobs)) {
+				const wanted: Record<string, string> = job.permissions ?? workflow.permissions ?? granted;
+				for (const [scope, access] of Object.entries(wanted)) {
+					const enough = level[access] <= level[granted[scope] ?? "none"];
+					expect({ job: `${trail} / ${id}`, scope, access, enough }).toMatchObject({ enough: true });
+				}
+				if (job.uses?.startsWith("./")) check(job.uses.slice(2), wanted, `${trail} / ${id}`);
+			}
+		};
+		for (const suite of all) check(nightly.jobs[suite].uses.slice(2), nightly.jobs[suite].permissions, suite);
+		expect(called.size).toBeLessThanOrEqual(50);
 	});
 
 	test("runs wait for each other", () => {
