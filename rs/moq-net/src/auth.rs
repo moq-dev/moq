@@ -3296,29 +3296,33 @@ pub(crate) struct DefaultGrant {
 	handle: Link,
 	base: Grant,
 	epoch: u64,
-	limit: Option<Grant>,
-	/// The grant last handed out, so an unrelated wakeup sends nothing.
+	/// The grant last handed out, so a limit that leaves it unchanged sends nothing.
 	sent: Option<Grant>,
 }
 
 impl DefaultGrant {
 	pub(crate) fn new(handle: Link, base: Grant) -> Self {
-		let limit = handle.state().read().limit.clone();
 		Self {
 			handle,
 			base,
 			epoch: 0,
-			limit,
 			sent: None,
 		}
 	}
 
 	/// The grant to send next: the first, then each one a new limit changes.
 	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Grant> {
+		let mut changed = None;
 		while let Poll::Ready(limit) = self.handle.poll_limit(&mut self.epoch, waiter) {
-			self.limit = limit;
+			changed = Some(limit);
 		}
-		let grant = match &self.limit {
+		// The limit is not kept: this lives as long as the session, and a grant is large.
+		let limit = match changed {
+			Some(limit) => limit,
+			None if self.sent.is_none() => self.handle.state().read().limit.clone(),
+			None => return Poll::Pending,
+		};
+		let grant = match &limit {
 			Some(limit) => self.base.intersect(limit),
 			None => self.base.clone(),
 		};
