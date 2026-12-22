@@ -45,7 +45,7 @@ pub fn same(report: &Report) {
 		if read.cancelled.is_some() && read.answers.iter().any(|answer| answer.end.is_none()) {
 			continue;
 		}
-		let [direct, cold, mut warm] = Said::all(report, read);
+		let [mut direct, mut cold, mut warm] = Said::all(report, read);
 		// Each hop judges a live join's own max age by when groups reached it, so a warm one may
 		// serve what a cold one, further along, gives up or cuts short.
 		if let Some(max_age) = read.widest() {
@@ -71,6 +71,11 @@ pub fn same(report: &Report) {
 					Some(said) => warm.groups.insert(start, *said),
 					None => warm.groups.remove(&start),
 				};
+			}
+			if let Some(max_age) = max_age {
+				let warm = &warm.groups;
+				(cold.groups).retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
+				(direct.groups).retain(|start, _| warm.contains_key(start) || !report.outlived(*start, read.at, max_age));
 			}
 		}
 		assert_eq!(
@@ -108,8 +113,9 @@ pub fn fresh(case: &Case, report: &Report) {
 			// How far it got as its publisher expired it, whichever route said so and how.
 			let failed = |(_, _, end): &(u64, &[Sample], &Option<Closed>)| matches!(end, Some(Closed::Failed(_)));
 			let expired = failed(said) && got.is_some_and(|got| failed(got) && (got.0, got.1) == (said.0, said.1));
+			let outlived = || got.is_none() && report.outlived(*start, read.at, max_age);
 			assert!(
-				expired || got == Some(said),
+				expired || got == Some(said) || outlived(),
 				"read {index} {read}: a warm relay lost group {start} a cold one serves: {got:?} for {said:?}"
 			);
 		}
@@ -419,14 +425,19 @@ impl Report {
 			&& self.reads.iter().any(|read| read.hops >= hops && read.follows(at))
 	}
 
+	/// Whether something past group `start` was a whole `max_age` old by `at`, which gives it up on
+	/// a hop that never heard of a group inserted between them since.
+	fn outlived(&self, start: u64, at: Duration, max_age: Duration) -> bool {
+		(self.truth.groups.range(start + 1..)).any(|(_, group)| group.at + max_age <= at)
+	}
+
 	/// Whether the relay `hops` past the publisher may still serve group `start` at `at`: it came
 	/// from a hop that could, and is within `max_age` here.
 	fn fresh(&self, hops: usize, start: u64, at: Duration, max_age: Duration) -> bool {
 		let Some(relay) = hops.checked_sub(1) else {
-			// The publisher itself, which knows what supersedes it.
-			let above = self.truth.groups.range(start + 1..).filter(|(_, group)| group.live(at));
-			let arrived = above.map(|(_, group)| group.at).min();
-			return arrived.is_none_or(|arrived| at < arrived + max_age + SETTLE);
+			// The publisher itself, which judges it by the group after it.
+			let above = self.truth.groups.range(start + 1..).find(|(_, group)| group.live(at));
+			return above.is_none_or(|(_, group)| at < group.at + max_age + SETTLE);
 		};
 		self.unspent(hops, start, at, max_age)
 			.any(|arrived| self.fresh(relay, start, arrived, max_age))

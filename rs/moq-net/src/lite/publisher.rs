@@ -4817,7 +4817,8 @@ impl Unstarted {
 	/// past its live join is served the history the source still keeps, and one in which no group
 	/// will start has none. Elsewhere, a time lookup or a range a copy placed as its upstream answered starts
 	/// where it was placed; one reaching back there starts where the copy's feed does, once the
-	/// copy knows; and any other starts no earlier than delivery.
+	/// copy knows, but not below a time no group contains, as a start there would name the one
+	/// that does; and any other starts no earlier than delivery.
 	fn start(
 		&self,
 		track: &mut track::Subscriber,
@@ -4852,7 +4853,7 @@ impl Unstarted {
 			Placer::Upstream(feed) => match feed {
 				// Nothing feeds the copy any more, so it asks for what this range misses itself.
 				Poll::Ready(None) if self.oldest => Some(resolved.start),
-				Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
+				Poll::Ready(source) => Some(self.reach(resolved).max(source.unwrap_or(from))),
 				Poll::Pending if finished => Some(resolved.start.max(from)),
 				Poll::Pending => return Poll::Pending,
 			},
