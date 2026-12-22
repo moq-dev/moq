@@ -289,13 +289,13 @@ impl Rendition {
 		}
 	}
 
-	/// Fallback duration for a trailing frame that carries no per-sample duration.
-	fn default_frame(&self) -> Duration {
+	/// The frame duration the catalog implies, or `None` for video without a usable framerate.
+	fn default_frame(&self) -> Option<Duration> {
 		match self {
 			Rendition::Video(config) => {
-				Duration::from_secs_f64(1.0 / super::usable_video_framerate(config).unwrap_or(30.0))
+				super::usable_video_framerate(config).map(|framerate| Duration::from_secs_f64(1.0 / framerate))
 			}
-			Rendition::Audio(config) => super::audio_default_frame(config),
+			Rendition::Audio(config) => Some(super::audio_default_frame(config)),
 		}
 	}
 }
@@ -514,8 +514,13 @@ struct Fmp4Track {
 	opus: bool,
 
 	/// Fallback duration for a trailing frame that carries no per-sample duration
-	/// (Legacy / LOC sources). Derived from the catalog framerate / sample rate.
-	default_frame: Duration,
+	/// (Legacy / LOC sources). Derived from the catalog framerate / sample rate, or `None` when
+	/// the catalog has neither and [`Self::fallback`] goes by the frames themselves.
+	default_frame: Option<Duration>,
+
+	/// The open group's last two frame durations, oldest first, which time its last frame when the
+	/// catalog has no framerate.
+	recent: [Option<Duration>; 2],
 
 	/// Highest source PTS, before the declared clock rounds or separates ties.
 	latest: Option<Timestamp>,
@@ -551,6 +556,7 @@ impl Fmp4Track {
 			is_video: config.is_video(),
 			opus: matches!(&config, Rendition::Audio(config) if matches!(config.codec, AudioCodec::Opus)),
 			default_frame: config.default_frame(),
+			recent: [None; 2],
 			config,
 			declaration: None,
 			pending: VecDeque::new(),
@@ -582,6 +588,37 @@ impl Fmp4Track {
 			self.latest = Some(timestamp);
 		}
 		Ok(())
+	}
+
+	/// The duration of a frame nothing else times, in a run followed by `successor`: the catalog's,
+	/// else the lesser of the two before it in its group, else 1/30 s.
+	///
+	/// One duration alone may be a pause, which would push the decode timeline past the next group.
+	fn fallback(&mut self, frames: &[Frame], successor: Option<&Frame>, run: Run) -> Result<Duration> {
+		if let Some(known) = self.default_frame {
+			return Ok(known);
+		}
+		if frames.first().is_some_and(|frame| frame.keyframe) {
+			self.recent = [None; 2];
+		}
+		// In reordered video a gap in decode order can span several frames.
+		if run == Run::Whole && pts_monotonic(frames, successor) {
+			let scale = moq_net::Timescale::new(self.timescale)?;
+			for (index, frame) in frames.iter().enumerate() {
+				let duration = match (frame.duration, duration_bound(frames, successor, index)) {
+					(Some(stated), _) if !stated.is_zero() => Some(stated),
+					(_, Some(next)) => timestamp_gap(frame.timestamp, next.timestamp, scale)?,
+					_ => None,
+				};
+				if let Some(duration) = duration {
+					self.recent = [self.recent[1], Some(duration.try_into()?)];
+				}
+			}
+			if let [Some(older), Some(newer)] = self.recent {
+				return Ok(older.min(newer));
+			}
+		}
+		Ok(Duration::from_secs_f64(1.0 / 30.0))
 	}
 
 	/// When the next content this track will contribute starts: the first frame of
@@ -1737,6 +1774,14 @@ fn emit_fragment(
 		independent,
 	} = batch;
 	apply_codec_durations(&mut frames, track.opus);
+	// A run that starts or ends inside a GOP sees only part of its reordering.
+	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
+	let run = if partial && frames.first().is_some_and(|frame| frame.decode.is_none()) && track.config.may_reorder() {
+		Run::PartialGop
+	} else {
+		Run::Whole
+	};
+	let fallback = track.fallback(&frames, successor, run)?;
 	if let Some(decode) = frames.first().and_then(|frame| frame.decode) {
 		time_group(
 			&mut frames,
@@ -1745,11 +1790,9 @@ fn emit_fragment(
 			None,
 			track.clock.cadence(),
 			moq_net::Timescale::new(track.timescale)?,
-			track.default_frame,
+			fallback,
 		)?;
 	}
-	// A run that starts or ends inside a GOP sees only part of its reordering.
-	let partial = !independent || successor.is_some_and(|next| !next.keyframe);
 	// Every audio sample is independently decodable, so every audio fragment is
 	// independent; video is only when its buffer opened on a keyframe (a GOP boundary).
 	let independent = !track.is_video || independent;
@@ -1759,13 +1802,8 @@ fn emit_fragment(
 		}
 	}
 	let timescale = moq_net::Timescale::new(track.timescale)?;
-	let run = if partial && frames.first().is_some_and(|frame| frame.decode.is_none()) && track.config.may_reorder() {
-		Run::PartialGop
-	} else {
-		Run::Whole
-	};
-	infer_missing_durations(&mut frames, successor, track.default_frame, timescale, run)?;
-	let duration = fragment_duration(&frames, track.default_frame, timescale)?;
+	infer_missing_durations(&mut frames, successor, fallback, timescale, run)?;
+	let duration = fragment_duration(&frames, fallback, timescale)?;
 	let samples = frames.len() as u64;
 	let data = encode_fragment(track, sequence_number, frames, independent)?;
 	Ok(Cut {
@@ -1845,8 +1883,9 @@ pub(crate) fn apply_codec_durations(frames: &mut [Frame], opus: bool) {
 /// video timeline 9620 seconds ahead of audio and stalled the player outright.
 ///
 /// The last frame before a boundary falls back to `default_frame` (the catalog framerate /
-/// sample rate), which is what the gap works out to anyway on a continuous constant-rate
-/// source -- the two answers only diverge when there IS a gap.
+/// sample rate, or in [`Export`] the spacing of the frames before it when the catalog has
+/// none), which is what the gap works out to anyway on a continuous constant-rate source --
+/// the two answers only diverge when there IS a gap.
 ///
 /// The publisher is the one that actually knows where its group's content ends, and
 /// [`Producer::cut`](crate::container::Producer::cut) is how it says so: the durations it
