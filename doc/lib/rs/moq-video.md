@@ -35,9 +35,9 @@ way the driver first opens the camera once to learn its mode, which can raise a
 permission prompt before anyone subscribes. A viewer who joins
 once the current group's deltas outweigh twice its keyframe gets a fresh
 keyframe, so `encode::Config::join` is only the longest a group runs. Through a moq-lite
-relay, only the join that opens the relay's upstream subscription counts. Where
-a V4L2 node encodes the codec, an `Auto` or `Hardware` selection keeps to its
-GOP, whichever encoder it lands on, since that driver may refuse the request.
+relay, only the join that opens the relay's upstream subscription counts. On a
+host whose V4L2 encoder refuses keyframe requests, an `Auto` or `Hardware`
+selection keeps to its GOP, whichever encoder it lands on.
 Backends that can
 change bitrate live follow the connection's send estimate while someone
 watches, and return to the configured bitrate while nobody does.
