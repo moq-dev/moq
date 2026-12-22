@@ -68,21 +68,19 @@ impl Session {
 		options: SendOptions<'_, Group>,
 		preempt: u32,
 	) -> Poll<Result<SendStream, Error>> {
-		open.poll(&self.opens, Dir::Uni, waiter, &options, |waiter| {
+		open.poll_listed(&self.opens, Dir::Uni, waiter, &options, |waiter, line| {
 			let SendStream(Sender::Own(stream)) = ready!(self.inner.session.poll_open_uni(waiter, options))? else {
 				unreachable!("a stream is listed only here");
 			};
 			let listed = Arc::new(Listed {
 				state: Mutex::new(ListedState {
 					stream,
-					group: options.group.map(|group| group.rank.clone()),
-					priority: options.priority,
 					preempt,
 					status: Status::Open,
 					waiters: Default::default(),
 				}),
 			});
-			let key = self.opens.list(&listed);
+			let key = line.list(&listed, options.group.map(|group| group.rank.clone()), options.priority);
 			Poll::Ready(Ok(SendStream(Sender::Listed(Listing {
 				listed,
 				lines: self.opens.clone(),
@@ -372,9 +370,13 @@ pub(crate) struct Group {
 	/// Shared by every clone, like the group itself, so an open ranks by the group's current
 	/// priority and turn.
 	rank: Arc<GroupRank>,
+	/// Its session's lines, where its open streams move with it.
+	lines: Arc<open::Lines>,
 }
 
 /// Where a send group ranks against the session's others: its priority, then its turn.
+///
+/// Both change only through [`open::Lines::regroup`], under the lock that orders its open streams.
 pub(super) struct GroupRank {
 	priority: std::sync::atomic::AtomicI64,
 	/// When the group last took stream credit, counted by its session's [`open::Lines`].
@@ -386,6 +388,11 @@ impl GroupRank {
 	pub(super) fn read(&self) -> (i64, u64) {
 		(self.priority.load(Ordering::Relaxed), self.turn.load(Ordering::Relaxed))
 	}
+
+	/// Mark the group as having just taken stream credit, at `turn`.
+	pub(super) fn take_turn(&self, turn: u64) {
+		self.turn.store(turn, Ordering::Relaxed);
+	}
 }
 
 impl Group {
@@ -394,9 +401,9 @@ impl Group {
 		self.rank.read()
 	}
 
-	/// Mark the group as having just taken stream credit, at `turn`.
-	pub(super) fn take_turn(&self, turn: u64) {
-		self.rank.turn.store(turn, Ordering::Relaxed);
+	/// The rank every clone shares.
+	pub(super) fn shared(&self) -> &GroupRank {
+		&self.rank
 	}
 }
 
@@ -405,13 +412,15 @@ impl Clone for Group {
 		Self {
 			inner: self.inner.clone_box(),
 			rank: self.rank.clone(),
+			lines: self.lines.clone(),
 		}
 	}
 }
 
 impl poll::SendGroup for Group {
 	fn set_priority(&mut self, priority: i64) {
-		self.rank.priority.store(priority, Ordering::Relaxed);
+		self.lines
+			.regroup(&self.rank, |rank| rank.priority.store(priority, Ordering::Relaxed));
 		self.inner.set_priority(priority)
 	}
 }
@@ -566,12 +575,9 @@ pub(super) struct Listed {
 
 struct ListedState {
 	stream: Held,
-	/// The rank of the send group the stream is in, shared with the group's handles.
-	group: Option<Arc<GroupRank>>,
-	priority: i64,
 	/// The stream code a reset to make room uses.
 	preempt: u32,
-	/// A scheduler snapshot may outlive the stream's membership in the list.
+	/// The stream leaves the list only after it ends, so the list may still hold an ended one.
 	status: Status,
 	/// The writer's waits, woken once the stream is preempted.
 	waiters: kio::WaiterList,
@@ -611,12 +617,6 @@ impl Listed {
 		self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 	}
 
-	/// Where the stream ranks now.
-	pub(super) fn rank(&self) -> open::Rank {
-		let state = self.lock();
-		open::Rank::new(state.group.as_ref().map(|group| group.read()), state.priority)
-	}
-
 	/// Whether the peer acknowledged everything written to it, always so for a transport that
 	/// cannot see acknowledgments.
 	pub(super) fn acknowledged(&self) -> bool {
@@ -627,7 +627,7 @@ impl Listed {
 	/// what it [held](SendStream::hold).
 	pub(super) fn preempt(&self) -> bool {
 		let mut state = self.lock();
-		// The scheduler may have snapshotted this stream just before it left the list.
+		// The stream may have just ended, and be about to leave the list.
 		if state.status != Status::Open {
 			return false;
 		}
@@ -889,7 +889,7 @@ pub(super) trait ErasedSession: Send + Sync {
 		options: SendOptions<'_, Group>,
 		budget: Budget,
 	) -> Poll<Result<(SendStream, RecvStream), Error>>;
-	fn send_group(&self, priority: i64) -> Option<Group>;
+	fn send_group(&self, priority: i64) -> Option<Box<dyn ErasedGroup>>;
 	fn send_datagram(&self, payload: Bytes, options: SendOptions<'_, Group>) -> Result<(), Error>;
 	fn poll_recv_datagram(&self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>>;
 	fn max_datagram_size(&self) -> usize;
@@ -908,7 +908,7 @@ pub(super) trait ErasedSession: Send + Sync {
 	fn poll_liveness(&self, waiter: &kio::Waiter, last: Liveness) -> Poll<Liveness>;
 }
 
-trait ErasedGroup: Send + Sync {
+pub(super) trait ErasedGroup: Send + Sync {
 	fn clone_box(&self) -> Box<dyn ErasedGroup>;
 	fn set_priority(&mut self, priority: i64);
 	fn as_any(&self) -> &dyn Any;
@@ -998,14 +998,8 @@ impl<S: poll::Boxable> ErasedSession for S {
 			.map(|res| res.map(|bis| bi::<S>(bis, budget)).map_err(Error::new))
 	}
 
-	fn send_group(&self, priority: i64) -> Option<Group> {
-		poll::Session::send_group(self, priority).map(|group| Group {
-			inner: Box::new(group),
-			rank: Arc::new(GroupRank {
-				priority: priority.into(),
-				turn: AtomicU64::new(0),
-			}),
-		})
+	fn send_group(&self, priority: i64) -> Option<Box<dyn ErasedGroup>> {
+		poll::Session::send_group(self, priority).map(|group| Box::new(group) as _)
 	}
 
 	fn send_datagram(&self, payload: Bytes, options: SendOptions<'_, Group>) -> Result<(), Error> {
@@ -1320,10 +1314,15 @@ impl poll::Session for Session {
 	}
 
 	fn send_group(&self, priority: i64) -> Option<Group> {
-		let group = self.inner.session.send_group(priority)?;
-		// A new group waits its turn behind the groups already waiting, not ahead of them.
-		group.take_turn(self.opens.next_turn());
-		Some(group)
+		Some(Group {
+			inner: self.inner.session.send_group(priority)?,
+			rank: Arc::new(GroupRank {
+				priority: priority.into(),
+				// A new group waits its turn behind the groups already waiting, not ahead of them.
+				turn: self.opens.next_turn().into(),
+			}),
+			lines: self.opens.clone(),
+		})
 	}
 
 	fn send_datagram(&self, payload: Bytes, options: SendOptions<'_, Group>) -> Result<(), Error> {
@@ -1428,15 +1427,19 @@ impl poll::SendStream for SendStream {
 	}
 
 	fn set_priority(&mut self, priority: i64) {
-		if let Sender::Listed(listing) = &self.0 {
-			listing.listed.lock().priority = priority;
+		if let Sender::Listed(listing) = &self.0
+			&& let Some(key) = listing.key
+		{
+			listing.lines.set_priority(key, priority);
 		}
 		self.with(|held| held.stream.set_priority(priority))
 	}
 
 	fn set_group(&mut self, group: &Group) {
-		if let Sender::Listed(listing) = &self.0 {
-			listing.listed.lock().group = Some(group.rank.clone());
+		if let Sender::Listed(listing) = &self.0
+			&& let Some(key) = listing.key
+		{
+			listing.lines.set_group(key, &group.rank);
 		}
 		self.with(|held| held.stream.set_group(group))
 	}

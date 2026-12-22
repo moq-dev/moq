@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::walk::Walk;
 use super::*;
 
 /// A peer's stream credit, granted a stream at a time.
@@ -143,7 +144,7 @@ fn dropping_the_head_wakes_the_next() {
 	assert!(next.woken());
 	credit.lock().unwrap().grant(1);
 	assert!(next.poll(&lines, &credit));
-	assert!(lines.line(Dir::Uni).state.line.waiting.is_empty());
+	assert!(lines.line(Dir::Uni).state.line.is_empty());
 }
 
 /// Out of credit, each waiting open resets the lowest stream below it, one reset in flight
@@ -369,6 +370,41 @@ fn tied_groups_never_reset_each_other() {
 	drop(higher);
 }
 
+/// An open keeps its place while its group moves away and back, and may then reset a stream of
+/// the group that fell below it meanwhile, whichever open's poll looks for one.
+#[test]
+fn a_group_moved_back_rejoins_its_waiting_open() {
+	use super::super::poll::{SendGroup as _, SendStream as _, Session as _};
+
+	let credit = kio::Producer::new(true);
+	let session =
+		boxed::Session::new(crate::lite::test_transport::SinkSession::gated_open_uni(credit.consume()).with_groups());
+	let waiter = kio::Waiter::noop();
+	let [ahead, mut served] = [0, 0].map(|priority| session.send_group(priority).expect("the sink opens groups"));
+	let open = |open: &mut Open, group: &boxed::Group, priority| {
+		let options = SendOptions {
+			group: Some(group),
+			priority,
+		};
+		session.poll_open_group(open, &waiter, options, 7)
+	};
+	let Poll::Ready(Ok(mut stream)) = open(&mut Open::default(), &served, 5) else {
+		panic!("credit is free");
+	};
+	*credit.write().ok().expect("the gate stays open") = false;
+
+	let [mut first, mut second] = [Open::default(), Open::default()];
+	assert!(open(&mut first, &ahead, 0).is_pending());
+	assert!(open(&mut second, &served, 3).is_pending());
+	served.set_priority(1);
+	stream.set_priority(2);
+	served.set_priority(0);
+	assert!(!stream.preempted());
+
+	assert!(open(&mut first, &ahead, 0).is_pending());
+	assert!(stream.preempted(), "the second open outranks its group's stream");
+}
+
 /// A wake may poll inline. By then the new stream must be visible to preemption
 /// and the direction lock available to the next open, even on a failed open or drop.
 #[test]
@@ -429,15 +465,17 @@ fn handoff_publishes_before_waking_outside_the_lock() {
 #[test]
 fn failed_reset_does_not_spend_the_opens_claim() {
 	let mut line = Line::default();
-	line.join(Rank::Ungrouped { stream: 3 });
-	let mut open = BTreeMap::from([1, 2].map(|stream| ((Rank::Ungrouped { stream }, 0), ())));
-	let mut room = line.room();
-	let (stale, _) = room.next(&open).unwrap();
-	open.remove(&stale);
-	let (second, _) = room.next(&open).unwrap();
-	assert_eq!(second.0, Rank::Ungrouped { stream: 2 });
-	room.confirmed();
-	assert_eq!(line.resets, 1);
+	let open = line.join(Rank::Ungrouped { stream: 3 });
+	let [stale, second] = [1, 2].map(|stream| (Rank::Ungrouped { stream }, 0));
+	line.list(stale);
+	line.list(second);
+	assert_eq!(line.victim(None), Some((open, stale)));
+	line.unlist(stale);
+	assert_eq!(line.victim(None), Some((open, second)));
+	assert!(line.owed.is_empty());
+	line.reset(second);
+	assert_eq!(line.owed.len(), 1);
+	assert_eq!(line.victim(Some(open)), None);
 }
 
 /// An executor can drop a task after catching a transport panic. Even a newly joined
@@ -502,4 +540,240 @@ async fn a_stall_ignores_polls_nothing_woke() {
 		[false, false, false, false, true, true, true, true],
 		"both give up two STALLs after arming"
 	);
+}
+
+/// Over random sessions, the line opens, orders and resets exactly the streams that walking
+/// every waiting open and every open stream picks.
+#[test]
+fn resets_match_a_walk_over_every_stream() {
+	use super::super::poll::{SendGroup as _, SendStream as _, Session as _};
+	use rand::{RngExt, SeedableRng};
+
+	/// An open waiting in line.
+	struct Waiting {
+		open: Open,
+		key: Key,
+		group: Option<usize>,
+		priority: i64,
+	}
+
+	/// A stream a session opened, and what it ranks by.
+	struct Opened {
+		stream: boxed::SendStream,
+		group: Option<usize>,
+		priority: i64,
+		/// Reset or finished, though the session may still list it.
+		ended: bool,
+	}
+
+	/// How often each case the line tells apart came up, so none passes for want of trying.
+	#[derive(Debug, Default)]
+	struct Seen {
+		opened: usize,
+		reset: usize,
+		/// Resets by an open while one ahead of it had nothing to reset.
+		behind: usize,
+		/// Passes that met a stream already ended.
+		ended: usize,
+	}
+
+	let waiter = kio::Waiter::noop();
+	let mut seen = Seen::default();
+	for seed in 0..if cfg!(miri) { 2 } else { 1000 } {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+		let credit = kio::Producer::new(false);
+		let session = boxed::Session::new(
+			crate::lite::test_transport::SinkSession::gated_open_uni(credit.consume()).with_groups(),
+		);
+		let grant = |open: bool| *credit.write().ok().expect("the gate stays open") = open;
+		let mut groups: Vec<_> = (0..3)
+			.map(|i| session.send_group(i / 2).expect("the sink opens groups"))
+			.collect();
+		let mut walk = Walk::default();
+		let mut arrivals = 0;
+		let mut waiting: Vec<Waiting> = Vec::new();
+		let mut streams: Vec<Opened> = Vec::new();
+
+		for step in 0..120 {
+			let context = format!("seed {seed} step {step}");
+			let group = rng.random_range(0..4usize).checked_sub(1);
+			let priority = rng.random_range(0..6);
+			let live: Vec<_> = (0..streams.len()).filter(|&i| !streams[i].ended).collect();
+			let pick = |rng: &mut rand::rngs::StdRng, len: usize| (len > 0).then(|| rng.random_range(0..len));
+			let stream = pick(&mut rng, live.len()).map(|i| live[i]);
+			let place = pick(&mut rng, waiting.len());
+			let polled = match rng.random_range(0..12) {
+				// A new open.
+				0..=2 => Some((Open::default(), None, group, priority)),
+				// A waiting one polls again, at a new priority or its own.
+				3..=5 => place.map(|i| {
+					let Waiting {
+						open,
+						key,
+						group,
+						priority: own,
+					} = waiting.swap_remove(i);
+					let priority = if rng.random() { priority } else { own };
+					(open, Some(key), group, priority)
+				}),
+				// Or gives up.
+				6 => {
+					if let Some(i) = place {
+						walk.leave(Some(waiting.swap_remove(i).key), false);
+					}
+					None
+				}
+				7 => {
+					if let Some(i) = stream {
+						streams[i].ended = true;
+						match rng.random_range(0..3) {
+							0 => streams[i].stream.finish().unwrap(),
+							1 => streams[i].stream.reset(1),
+							// It ends, and the pass runs before it leaves the list.
+							_ => {
+								let listed = session.opens.line(Dir::Uni).streams[&(i as u64)].stream.upgrade();
+								assert!(listed.unwrap().preempt());
+							}
+						}
+					}
+					None
+				}
+				8 => {
+					if let Some(i) = stream {
+						streams[i].stream.set_priority(priority);
+						streams[i].priority = priority;
+					}
+					None
+				}
+				9 => {
+					if let (Some(i), Some(group)) = (stream, group) {
+						streams[i].stream.set_group(&groups[group]);
+						streams[i].group = Some(group);
+					}
+					None
+				}
+				10 => {
+					if let Some(group) = group {
+						groups[group].set_priority(rng.random_range(0..3));
+					}
+					None
+				}
+				// A two-way open takes its group's turn too.
+				_ => {
+					let options = SendOptions {
+						group: group.map(|group| &groups[group]),
+						priority,
+					};
+					let opened = Open::default().poll(&session.opens, Dir::Bi, &waiter, &options, |_| {
+						Poll::Ready(Ok::<_, ()>(()))
+					});
+					assert!(opened.is_ready());
+					None
+				}
+			};
+
+			if let Some((mut open, place, group, priority)) = polled {
+				let credited = rng.random_range(0..3) == 0;
+				grant(credited);
+				let options = SendOptions {
+					group: group.map(|group| &groups[group]),
+					priority,
+				};
+				let rank = Rank::of(&options);
+				let key = Key {
+					rank: Reverse(rank),
+					arrival: place.map_or(arrivals, |key| key.arrival),
+				};
+				// With nobody waiting, an open asks for credit before it takes a place.
+				let alone = place.is_none() && walk.waiting.is_empty();
+				if let Some(place) = place {
+					walk.waiting.remove(&place);
+				}
+				if !alone {
+					walk.waiting.insert(key);
+				}
+				let first = walk.waiting.first().is_none_or(|head| *head == key);
+				let listed = session.opens.line(Dir::Uni).streams.len();
+				let polled = session.poll_open_group(&mut open, &waiter, options, 7);
+				grant(false);
+				assert_eq!(polled.is_ready(), first && credited, "{context}");
+				if place.is_none() && !(alone && credited) {
+					arrivals += 1;
+				}
+				match polled {
+					Poll::Ready(stream) => {
+						walk.leave((!alone).then_some(key), true);
+						seen.opened += 1;
+						streams.push(Opened {
+							stream: stream.unwrap(),
+							group,
+							priority,
+							ended: false,
+						});
+					}
+					Poll::Pending => {
+						walk.waiting.insert(key);
+						waiting.push(Waiting {
+							open,
+							key,
+							group,
+							priority,
+						});
+						let front = walk.waiting.iter().nth(walk.resets).copied();
+						let resets = walk.make_room(&ranked(&streams, &groups).into_iter().collect(), |key| {
+							streams[key as usize].ended
+						});
+						seen.reset += resets.len();
+						seen.behind += usize::from(resets.first().is_some_and(|(key, _)| Some(*key) != front));
+						let left = listed - session.opens.line(Dir::Uni).streams.len();
+						seen.ended += usize::from(left > resets.len());
+						for (_, (_, key)) in resets {
+							assert!(streams[key as usize].stream.preempted(), "{context}: {key} is reset");
+							streams[key as usize].ended = true;
+						}
+					}
+				}
+			}
+
+			let driver = session.opens.line(Dir::Uni);
+			let line = &driver.state.line;
+			let expected: Vec<_> = walk.waiting.iter().copied().collect();
+			let places: Vec<_> = line.owed.iter().chain(&line.waiting).copied().collect();
+			assert_eq!(places, expected, "{context}");
+			assert_eq!(line.owed.len(), walk.resets, "{context}");
+			let listed: Vec<_> = line
+				.streams()
+				.filter(|(_, key)| !streams[*key as usize].ended)
+				.collect();
+			assert_eq!(
+				listed,
+				ranked(&streams, &groups)
+					.into_iter()
+					.filter(|(_, key)| !streams[*key as usize].ended)
+					.collect::<Vec<_>>(),
+				"{context}"
+			);
+			drop(driver);
+			for (key, opened) in streams.iter().enumerate() {
+				assert!(
+					opened.ended || !opened.stream.preempted(),
+					"{context}: {key} is not reset"
+				);
+			}
+		}
+	}
+	if !cfg!(miri) {
+		assert!(
+			seen.opened > 100 && seen.reset > 100 && seen.behind > 100 && seen.ended > 100,
+			"{seen:?}"
+		);
+	}
+
+	/// Every stream opened, the lowest ranked first, each keyed by when it opened.
+	fn ranked(streams: &[Opened], groups: &[boxed::Group]) -> Vec<Stream> {
+		let rank = |opened: &Opened| Rank::new(opened.group.map(|group| groups[group].rank()), opened.priority);
+		let mut ranked: Vec<_> = (0..).zip(streams).map(|(key, opened)| (rank(opened), key)).collect();
+		ranked.sort();
+		ranked
+	}
 }

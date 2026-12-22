@@ -10,17 +10,20 @@
 //! stream, such as a WebTransport header, as the stream's first data. So a pending head of the
 //! line means the peer's credit has run out.
 //!
-//! The session also lists the group streams it has open, each with its rank and whether the
-//! peer has acknowledged everything written to it. A unidirectional open waiting for the peer's
-//! credit resets the lowest-ranked one it preempts to make room: one in a lower-priority group,
-//! or an older one of its own group, never a tied group's. At most one reset is in flight per
-//! waiting open, since each frees credit only once the peer's MAX_STREAMS arrives.
+//! The session also lists the group streams it has open. A unidirectional open waiting for the
+//! peer's credit resets the lowest-ranked one it preempts to make room: one in a lower-priority
+//! group, or an older one of its own group, never a tied group's. At most one reset is in flight
+//! per waiting open, since each frees credit only once the peer's MAX_STREAMS arrives.
+//!
+//! Every poll that stays pending looks for such a reset, so the lookup never walks the open
+//! streams or the waiting opens: the line keeps both ordered as they change. See [`Line`].
 //!
 //! Each line counts the opens it admits, so an open that must not wait on credit the peer
 //! never returns can tell a slow return from none: see [`Stall`].
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, ready};
@@ -31,6 +34,8 @@ pub(crate) use cursor::{Admit, Cursor};
 
 #[cfg(test)]
 mod model;
+#[cfg(test)]
+mod walk;
 
 use super::boxed;
 use super::poll::SendOptions;
@@ -99,13 +104,36 @@ impl Rank {
 	fn of(options: &SendOptions<'_, super::boxed::Group>) -> Self {
 		Self::new(options.group.map(super::boxed::Group::rank), options.priority)
 	}
+
+	fn split(self) -> (Class, i64) {
+		match self {
+			Self::Grouped { group, turn, stream } => (Class::Group { group, turn }, stream),
+			Self::Ungrouped { stream } => (Class::Ungrouped, stream),
+		}
+	}
 }
 
-/// The group streams a session has open, keyed so each can leave.
-#[derive(Default)]
-struct Listing {
-	streams: HashMap<u64, Weak<boxed::Listed>>,
-	next: u64,
+/// A send group's place among the session's others, or the streams outside every group: the
+/// part of a [`Rank`] shared by streams that may always reset one another.
+///
+/// Every group's turn is its own, so no two groups share a class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Class {
+	Group { group: i64, turn: Reverse<u64> },
+	Ungrouped,
+}
+
+impl Class {
+	fn new(group: Option<(i64, u64)>) -> Self {
+		Rank::new(group, 0).split().0
+	}
+
+	fn rank(self, stream: i64) -> Rank {
+		match self {
+			Self::Group { group, turn } => Rank::Grouped { group, turn, stream },
+			Self::Ungrouped => Rank::Ungrouped { stream },
+		}
+	}
 }
 
 /// A place in line: the highest rank first, then the earliest arrival.
@@ -115,85 +143,228 @@ struct Key {
 	arrival: u64,
 }
 
-/// The opens waiting for credit in one direction, ordered independently of their waiters.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct Line {
-	waiting: BTreeSet<Key>,
-	arrivals: u64,
-	/// The first this many opens are already owed credit from a reset.
-	resets: usize,
+impl Key {
+	/// Before every place in line of an open in `class`.
+	fn first(class: Class) -> Self {
+		Self {
+			rank: Reverse(class.rank(i64::MAX)),
+			arrival: 0,
+		}
+	}
+
+	fn split(&self) -> (Class, i64) {
+		self.rank.0.split()
+	}
 }
 
+/// The opens waiting for credit in one direction, ordered independently of their waiters, and
+/// the open streams they may reset to make room.
+///
+/// The line is sorted by rank, so only the first open not yet owed a reset can outrank the
+/// lowest stream of another class, and the opens of one class stand together. Every other open
+/// can only reset an older stream of its own class, which `newer` finds without walking them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Line {
+	/// The front of the line: the opens already owed credit from a reset.
+	owed: BTreeSet<Key>,
+	/// The rest of the line, all behind `owed`.
+	waiting: BTreeSet<Key>,
+	arrivals: u64,
+	/// The open group streams by class, each its priority and listing key. None is empty, and
+	/// moving a group moves one entry however many streams it has open.
+	open: BTreeMap<Class, BTreeSet<(i64, u64)>>,
+	/// The classes whose first open in `waiting` outranks their own lowest open stream, in line
+	/// order.
+	newer: BTreeSet<Reverse<Class>>,
+}
+
+/// An open group stream: its rank, and the key it is listed under.
+type Stream = (Rank, u64);
+
 impl Line {
+	fn len(&self) -> usize {
+		self.owed.len() + self.waiting.len()
+	}
+
+	fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+
+	/// The open that asks the transport for credit.
+	fn head(&self) -> Option<Key> {
+		self.owed.first().or_else(|| self.waiting.first()).copied()
+	}
+
 	fn join(&mut self, rank: Rank) -> Key {
 		let key = Key {
 			rank: Reverse(rank),
 			arrival: self.arrivals,
 		};
 		self.arrivals += 1;
-		self.waiting.insert(key);
+		self.insert(key);
 		key
+	}
+
+	/// Take a place in line, leaving as many opens owed as before.
+	fn insert(&mut self, key: Key) {
+		let last = self.owed.last().copied();
+		if last.is_some_and(|last| key < last) {
+			self.owed.insert(key);
+			self.owe(self.owed.len() - 1);
+		} else {
+			self.waiting.insert(key);
+			self.index(key.split().0);
+		}
+	}
+
+	/// Give up a place in line. The next open is owed in its stead, if any is left.
+	fn remove(&mut self, key: Key) {
+		let owed = self.owed.len();
+		if self.owed.remove(&key) {
+			self.owe(owed);
+		} else {
+			let removed = self.waiting.remove(&key);
+			debug_assert!(removed);
+			self.index(key.split().0);
+		}
+	}
+
+	/// Move a place to `rank`, leaving as many opens owed as before.
+	fn rerank(&mut self, key: Key, rank: Rank) -> Key {
+		let owed = self.owed.len();
+		let moved = Key {
+			rank: Reverse(rank),
+			..key
+		};
+		self.remove(key);
+		self.insert(moved);
+		self.owe(owed);
+		moved
+	}
+
+	/// Owe the first `count` opens credit, or all of them if fewer wait. The count moves by at
+	/// most one at a time, so this never walks the line.
+	fn owe(&mut self, count: usize) {
+		while self.owed.len() > count {
+			let key = self.owed.pop_last().expect("more than count");
+			self.waiting.insert(key);
+			self.index(key.split().0);
+		}
+		while self.owed.len() < count {
+			let Some(key) = self.waiting.pop_first() else { return };
+			self.owed.insert(key);
+			self.index(key.split().0);
+		}
 	}
 
 	/// Leaving and moving back both pass responsibility for polling the transport to the new head.
 	fn wake_head(&self, was_head: bool) -> Option<Key> {
-		self.waiting.first().copied().filter(|_| was_head)
+		self.head().filter(|_| was_head)
 	}
 
 	fn leave(&mut self, key: Key) -> Option<Key> {
-		let was_head = self.waiting.first() == Some(&key);
-		let removed = self.waiting.remove(&key);
-		debug_assert!(removed);
-		self.resets = self.resets.min(self.waiting.len());
+		let was_head = self.head() == Some(key);
+		self.remove(key);
 		self.wake_head(was_head)
 	}
 
-	/// Freeze the owed prefix for this pass. An unsuccessful reset (a concurrent finish)
-	/// discards only that candidate, leaving the same open at the front of the pass.
-	fn room(&mut self) -> Room<'_> {
-		Room {
-			owed: self.waiting.iter().skip(self.resets).peekable(),
-			resets: &mut self.resets,
-		}
-	}
-}
-
-struct Room<'a> {
-	owed: std::iter::Peekable<std::iter::Skip<std::collections::btree_set::Iter<'a, Key>>>,
-	resets: &'a mut usize,
-}
-
-impl Room<'_> {
-	/// The lowest preemptible listing and the open it would make room for.
-	fn next<T>(&mut self, open: &BTreeMap<(Rank, u64), T>) -> Option<((Rank, u64), Rank)> {
-		let (&lowest, _) = open.first_key_value()?;
-		while let Some(key) = self.owed.peek() {
-			let rank = key.rank.0;
-			if rank.preempts(lowest.0) {
-				return Some((lowest, rank));
-			}
-			// No lower priority remains. A tied group's turn cannot make it a victim,
-			// but the opening group's own oldest stream may still qualify.
-			if let Rank::Grouped { group, turn, .. } = rank {
-				let first = Rank::Grouped {
-					group,
-					turn,
-					stream: i64::MIN,
-				};
-				if let Some((&oldest, _)) = open.range((first, 0)..).next()
-					&& rank.preempts(oldest.0)
-				{
-					return Some((oldest, rank));
-				}
-			}
-			self.owed.next();
-		}
-		None
+	/// List an open stream.
+	fn list(&mut self, (rank, key): Stream) {
+		let (class, stream) = rank.split();
+		self.open.entry(class).or_default().insert((stream, key));
+		self.index(class);
 	}
 
-	fn confirmed(&mut self) {
-		self.owed.next();
-		*self.resets += 1;
+	/// Remove a listed stream.
+	fn unlist(&mut self, (rank, key): Stream) {
+		let (class, stream) = rank.split();
+		let Some(streams) = self.open.get_mut(&class) else {
+			debug_assert!(false, "unlisted twice");
+			return;
+		};
+		let removed = streams.remove(&(stream, key));
+		debug_assert!(removed);
+		if streams.is_empty() {
+			self.open.remove(&class);
+		}
+		self.index(class);
+	}
+
+	/// Move a group's open streams with it. Its waiting opens move as each is next polled.
+	fn regroup(&mut self, from: Class, to: Class) {
+		if from == to {
+			return;
+		}
+		if let Some(streams) = self.open.remove(&from) {
+			let shared = self.open.insert(to, streams);
+			debug_assert!(shared.is_none(), "every group's turn is its own");
+			self.index(from);
+			self.index(to);
+		}
+	}
+
+	/// Bring `newer` up to date after a change to a class's waiting opens or open streams.
+	fn index(&mut self, class: Class) {
+		let newer = self
+			.oldest(class)
+			.is_some_and(|(oldest, _)| self.first(class).is_some_and(|key| key.rank.0.preempts(oldest)));
+		if newer {
+			self.newer.insert(Reverse(class));
+		} else {
+			self.newer.remove(&Reverse(class));
+		}
+	}
+
+	/// The first open of `class` not yet owed credit.
+	fn first(&self, class: Class) -> Option<Key> {
+		let key = self.waiting.range(Key::first(class)..).next()?;
+		(key.split().0 == class).then_some(*key)
+	}
+
+	/// The lowest-ranked open stream of `class`.
+	fn oldest(&self, class: Class) -> Option<Stream> {
+		let (stream, key) = self.open.get(&class)?.first()?;
+		Some((class.rank(*stream), *key))
+	}
+
+	/// The lowest-ranked open stream.
+	fn lowest(&self) -> Option<Stream> {
+		self.oldest(*self.open.first_key_value()?.0)
+	}
+
+	/// The open streams, the lowest ranked first.
+	fn streams(&self) -> impl Iterator<Item = Stream> {
+		self.open
+			.iter()
+			.flat_map(|(class, streams)| streams.iter().map(|(stream, key)| (class.rank(*stream), *key)))
+	}
+
+	/// The next open after `last` that may reset a stream, and the lowest one it preempts.
+	///
+	/// A pass resets one stream per open: [`Self::reset`] it and continue after that open, or
+	/// [`Self::unlist`] a stream that already ended and ask again.
+	fn victim(&self, last: Option<Key>) -> Option<(Key, Stream)> {
+		let after = last.map_or(Bound::Unbounded, Bound::Excluded);
+		let next = *self.waiting.range((after, Bound::Unbounded)).next()?;
+		let (class, _) = next.split();
+		let preempts = |stream: &Stream| next.rank.0.preempts(stream.0);
+		if let Some(stream) = self
+			.lowest()
+			.filter(preempts)
+			.or_else(|| self.oldest(class).filter(preempts))
+		{
+			return Some((next, stream));
+		}
+		// The rest of its class ranks no higher, and no later class outranks the lowest stream.
+		let later = (Bound::Excluded(Reverse(class)), Bound::Unbounded);
+		let Reverse(class) = *self.newer.range(later).next()?;
+		Some((self.first(class)?, self.oldest(class)?))
+	}
+
+	/// Take a stream reset to make room off the list, owing one more open its credit.
+	fn reset(&mut self, stream: Stream) {
+		self.unlist(stream);
+		self.owe(self.owed.len() + 1);
 	}
 }
 
@@ -215,22 +386,15 @@ impl StateMachine {
 		let line = &mut self.line;
 		let mut displaced = false;
 		let key = match place {
-			None if line.waiting.is_empty() => return Request::Ask(None),
+			None if line.is_empty() => return Request::Ask(None),
 			None => line.join(rank),
 			Some(key) if key.rank.0 != rank => {
-				displaced = line.waiting.first() == Some(&key);
-				let removed = line.waiting.remove(&key);
-				debug_assert!(removed);
-				let moved = Key {
-					rank: Reverse(rank),
-					..key
-				};
-				line.waiting.insert(moved);
-				moved
+				displaced = line.head() == Some(key);
+				line.rerank(key, rank)
 			}
 			Some(key) => key,
 		};
-		if line.waiting.first() == Some(&key) {
+		if line.head() == Some(key) {
 			Request::Ask(Some(key))
 		} else {
 			Request::Wait {
@@ -244,7 +408,7 @@ impl StateMachine {
 	fn leave(&mut self, place: Option<Key>, opened: bool) -> Option<Key> {
 		if opened {
 			self.admitted += 1;
-			self.line.resets = self.line.resets.saturating_sub(1);
+			self.line.owe(self.line.owed.len().saturating_sub(1));
 		}
 		place.and_then(|key| self.line.leave(key))
 	}
@@ -256,9 +420,27 @@ impl StateMachine {
 /// A place keeps its waiter list across rank changes and loses it on every exit path.
 /// Queue wakes under the lock. Deliver them after release so wakers can poll inline.
 #[derive(Default)]
-struct Driver {
+pub(super) struct Driver {
 	state: StateMachine,
 	waiters: HashMap<u64, kio::WaiterList>,
+	/// The open group streams, by listing key. Only the one-way line has any.
+	streams: HashMap<u64, Listed>,
+	/// The next listing key.
+	next: u64,
+}
+
+/// An open group stream and what it ranks by, which moves only with its entry in the line.
+struct Listed {
+	stream: Weak<boxed::Listed>,
+	/// The rank of the send group the stream is in, shared with the group's handles.
+	group: Option<Arc<boxed::GroupRank>>,
+	priority: i64,
+}
+
+impl Listed {
+	fn rank(&self) -> Rank {
+		Rank::new(self.group.as_ref().map(|group| group.read()), self.priority)
+	}
 }
 
 impl Driver {
@@ -279,13 +461,87 @@ impl Driver {
 		}
 	}
 
+	/// List an open group stream, returning the key it leaves with.
+	pub(super) fn list(
+		&mut self,
+		stream: &Arc<boxed::Listed>,
+		group: Option<Arc<boxed::GroupRank>>,
+		priority: i64,
+	) -> u64 {
+		let key = self.next;
+		self.next += 1;
+		let listed = Listed {
+			stream: Arc::downgrade(stream),
+			group,
+			priority,
+		};
+		self.state.line.list((listed.rank(), key));
+		self.streams.insert(key, listed);
+		key
+	}
+
+	/// Remove the group stream listed under `key`, unless a reset already did.
+	fn unlist(&mut self, key: u64) {
+		if let Some(listed) = self.streams.remove(&key) {
+			self.state.line.unlist((listed.rank(), key));
+		}
+	}
+
+	/// Change what the group stream listed under `key` ranks by.
+	fn relist(&mut self, key: u64, change: impl FnOnce(&mut Listed)) {
+		if let Some(listed) = self.streams.get_mut(&key) {
+			let from = listed.rank();
+			change(listed);
+			let to = listed.rank();
+			if from != to {
+				self.state.line.unlist((from, key));
+				self.state.line.list((to, key));
+			}
+		}
+	}
+
+	/// Change a send group's priority or turn, moving its open streams with it.
+	fn regroup(&mut self, group: &boxed::GroupRank, change: impl FnOnce(&boxed::GroupRank)) {
+		let from = Class::new(Some(group.read()));
+		change(group);
+		self.state.line.regroup(from, Class::new(Some(group.read())));
+	}
+
+	/// Reset the lowest-ranked open group stream each waiting open not yet owed a reset preempts.
+	fn make_room(&mut self) {
+		let line = &mut self.state.line;
+		let mut last = None;
+		while let Some((open, stream)) = line.victim(last) {
+			let (lowest, key) = stream;
+			let listed = self.streams.remove(&key).and_then(|listed| listed.stream.upgrade());
+			if listed.is_some_and(|listed| listed.preempt()) {
+				tracing::debug!(?lowest, waiting = ?open.rank.0, "reset a lower-ranked stream to make room");
+				line.reset(stream);
+				last = Some(open);
+			} else {
+				// It ended, and its owner is about to remove it.
+				line.unlist(stream);
+			}
+		}
+	}
+
+	/// The session's open group streams, the lowest ranked first.
+	///
+	/// A stream is open from when it opens until it is finished, reset, or dropped.
+	fn open_streams(&self) -> Vec<(Rank, Arc<boxed::Listed>)> {
+		let streams = self.state.line.streams();
+		streams
+			.filter_map(|(rank, key)| Some((rank, self.streams.get(&key)?.stream.upgrade()?)))
+			.collect()
+	}
+
 	/// Say that the line starts waiting for the peer's stream credit, and what the session's open
 	/// group streams could make room with.
-	fn start(lines: &Lines) {
+	fn start(&self) {
 		if !tracing::enabled!(tracing::Level::DEBUG) {
 			return;
 		}
-		let open = lines.open_streams();
+		let open = self.open_streams();
 		let open_streams = open.len();
 		let acknowledged = open.iter().filter(|(_, stream)| stream.acknowledged()).count();
 		let lowest = open.first().map(|(rank, _)| *rank);
@@ -303,8 +559,8 @@ impl Driver {
 #[derive(Default)]
 pub(crate) struct Lines {
 	uni: Mutex<Driver>,
+	/// Never locked by the holder of `uni`, which a grouped open here locks to move its group.
 	bi: Mutex<Driver>,
-	listing: Mutex<Listing>,
 	/// The last turn handed to a send group, so every group's turn is its own.
 	turns: AtomicU64,
 }
@@ -315,60 +571,31 @@ impl Lines {
 		self.turns.fetch_add(1, Ordering::Relaxed) + 1
 	}
 
-	/// List an open group stream, returning the key it leaves with.
-	pub(super) fn list(&self, stream: &Arc<boxed::Listed>) -> u64 {
-		let mut listing = self.listing();
-		let key = listing.next;
-		listing.next += 1;
-		listing.streams.insert(key, Arc::downgrade(stream));
-		key
-	}
-
 	/// Remove the group stream listed under `key`.
 	pub(super) fn unlist(&self, key: u64) {
-		self.listing().streams.remove(&key);
+		self.line(Dir::Uni).unlist(key);
 	}
 
-	/// Reset the lowest-ranked open group stream each waiting open not yet owed a reset preempts.
-	fn make_room(&self, line: &mut Line) {
-		if line.waiting.len() == line.resets {
-			return;
-		}
-		// Read each stream outside the listing's lock, which its owner takes to leave.
-		let listed: Vec<_> = self
-			.listing()
-			.streams
-			.iter()
-			.filter_map(|(key, stream)| Some((*key, stream.upgrade()?)))
-			.collect();
-		let mut open: BTreeMap<(Rank, u64), _> = listed
-			.into_iter()
-			.map(|(key, stream)| ((stream.rank(), key), stream))
-			.collect();
-		let mut room = line.room();
-		while let Some((candidate, rank)) = room.next(&open) {
-			let ((lowest, key), stream) = open.remove_entry(&candidate).expect("just found");
-			tracing::debug!(?lowest, waiting = ?rank, "reset a lower-ranked stream to make room");
-			if stream.preempt() {
-				self.unlist(key);
-				room.confirmed();
-			}
-		}
+	/// Move the group stream listed under `key` to `priority`.
+	pub(super) fn set_priority(&self, key: u64, priority: i64) {
+		self.line(Dir::Uni).relist(key, |listed| listed.priority = priority);
+	}
+
+	/// Move the group stream listed under `key` to `group`.
+	pub(super) fn set_group(&self, key: u64, group: &Arc<boxed::GroupRank>) {
+		self.line(Dir::Uni)
+			.relist(key, |listed| listed.group = Some(group.clone()));
+	}
+
+	/// Change a send group's priority or turn, moving its open streams with it.
+	pub(super) fn regroup(&self, group: &boxed::GroupRank, change: impl FnOnce(&boxed::GroupRank)) {
+		self.line(Dir::Uni).regroup(group, change);
 	}
 
 	/// The session's open group streams, the lowest ranked first.
-	///
-	/// A stream is open from when it opens until it is finished, reset, or dropped.
+	#[cfg(test)]
 	pub(super) fn open_streams(&self) -> Vec<(Rank, Arc<boxed::Listed>)> {
-		// Read each stream outside the listing's lock, which its owner takes to leave.
-		let streams: Vec<_> = self.listing().streams.values().filter_map(Weak::upgrade).collect();
-		let mut open: Vec<_> = streams.into_iter().map(|stream| (stream.rank(), stream)).collect();
-		open.sort_by_key(|(rank, _)| *rank);
-		open
-	}
-
-	fn listing(&self) -> std::sync::MutexGuard<'_, Listing> {
-		self.listing.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+		self.line(Dir::Uni).open_streams()
 	}
 
 	fn line(&self, dir: Dir) -> std::sync::MutexGuard<'_, Driver> {
@@ -400,6 +627,19 @@ impl Open {
 		options: &SendOptions<'_, super::boxed::Group>,
 		open: impl FnOnce(&kio::Waiter) -> Poll<Result<T, E>>,
 	) -> Poll<Result<T, E>> {
+		self.poll_listed(lines, dir, waiter, options, |waiter, _| open(waiter))
+	}
+
+	/// Like [`Self::poll`], for an `open` that [lists](Driver::list) the stream it opens before
+	/// another open can look for one to reset.
+	pub(super) fn poll_listed<T, E>(
+		&mut self,
+		lines: &Arc<Lines>,
+		dir: Dir,
+		waiter: &kio::Waiter,
+		options: &SendOptions<'_, super::boxed::Group>,
+		open: impl FnOnce(&kio::Waiter, &mut Driver) -> Poll<Result<T, E>>,
+	) -> Poll<Result<T, E>> {
 		let _hold = kio::hold();
 		let mut driver = lines.line(dir);
 		let rank = Rank::of(options);
@@ -419,16 +659,20 @@ impl Open {
 				if let Some(key) = place {
 					register(&mut driver, key);
 				}
-				if let Poll::Ready(result) = open(waiter) {
+				if let Poll::Ready(result) = open(waiter, &mut driver) {
 					self.place = None;
 					driver.leave(place, result.is_ok());
 					if let (Ok(_), Some(group)) = (&result, options.group) {
-						group.take_turn(lines.next_turn());
+						let turn = lines.next_turn();
+						match dir {
+							Dir::Uni => driver.regroup(group.shared(), |rank| rank.take_turn(turn)),
+							Dir::Bi => lines.regroup(group.shared(), |rank| rank.take_turn(turn)),
+						}
 					}
 					return Poll::Ready(result);
 				}
 				if place.is_none() {
-					Driver::start(lines);
+					driver.start();
 					let key = driver.state.line.join(rank);
 					register(&mut driver, key);
 				}
@@ -439,7 +683,7 @@ impl Open {
 			}
 		}
 		if dir == Dir::Uni {
-			lines.make_room(&mut driver.state.line);
+			driver.make_room();
 		}
 		Poll::Pending
 	}

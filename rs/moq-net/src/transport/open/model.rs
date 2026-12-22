@@ -7,7 +7,11 @@
 //! until first use, and an unconstrained cache may return *any* group when no open waits
 //! (including the ranked refill after a give-back). The driver assigns distinct turns at
 //! group creation and narrows the cache choice.
+//!
+//! Every pending poll also checks that the line resets exactly the streams a walk over all of
+//! them picks, and every state that its index matches what is open and waiting.
 
+use super::walk::Walk;
 use super::*;
 use crate::{priority, track};
 use klaw::{Disabled, Explore, Fair, Machine, Property};
@@ -130,6 +134,24 @@ impl<const S: usize, const G: usize> World<S, G> {
 		Rank::new(Some((i64::from(high), self.subs[s].turn)), self.rank(s, k).1)
 	}
 
+	fn class(&self, s: usize) -> Class {
+		self.stream(s, 0).split().0
+	}
+
+	/// The listing key of a group's stream.
+	fn id(&self, s: usize, k: usize) -> u64 {
+		(s * G + k) as u64
+	}
+
+	/// The open streams, as the session would list them.
+	fn serving(&self) -> BTreeSet<Stream> {
+		let groups = (0..S).flat_map(|s| (0..G).map(move |k| (s, k)));
+		groups
+			.filter(|&(s, k)| self.subs[s].groups[k] == Group::Serving)
+			.map(|(s, k)| (self.stream(s, k), self.id(s, k)))
+			.collect()
+	}
+
 	fn wake(&mut self, wake: Option<Key>) {
 		if let Some(key) = wake {
 			self.subs
@@ -147,7 +169,10 @@ impl<const S: usize, const G: usize> World<S, G> {
 			Request::Ask(place) if self.state.admitted < self.limit() => {
 				let wake = self.state.leave(place, true);
 				self.wake(wake);
+				self.state.line.list((self.stream(s, k), self.id(s, k)));
+				let from = self.class(s);
 				self.subs[s].turn = self.state.admitted;
+				self.state.line.regroup(from, self.class(s));
 				self.subs[s].groups[k] = Group::Serving;
 				return;
 			}
@@ -161,21 +186,23 @@ impl<const S: usize, const G: usize> World<S, G> {
 			}
 		};
 		self.subs[s].place = Some(key);
-		let mut listed = BTreeMap::new();
-		for (t, sub) in self.subs.iter().enumerate() {
-			for (j, g) in sub.groups.iter().enumerate() {
-				if *g == Group::Serving {
-					listed.insert((self.stream(t, j), (t * G + j) as u64), (t, j));
-				}
-			}
-		}
-		let mut room = self.state.line.room();
-		while let Some((candidate, _)) = room.next(&listed) {
-			let (t, j) = listed.remove(&candidate).unwrap();
+		let mut walk = Walk {
+			waiting: self.subs.iter().filter_map(|sub| sub.place).collect(),
+			resets: self.state.line.owed.len(),
+		};
+		let expected = walk.make_room(&self.serving(), |_| false);
+		let mut last = None;
+		let mut resets = Vec::new();
+		while let Some((open, stream)) = self.state.line.victim(last) {
+			let (t, j) = (stream.1 as usize / G, stream.1 as usize % G);
 			self.subs[t].groups[j] = Group::Reset;
 			self.subs[t].awake = true;
-			room.confirmed();
+			self.state.line.reset(stream);
+			last = Some(open);
+			resets.push((open, stream));
 		}
+		assert_eq!(resets, expected, "the line resets what the walk does");
+		assert_eq!(self.state.line.owed.len(), walk.resets);
 
 		// TLC records rank at join. Run the real re-key and all its effects first,
 		// then project the surviving place back to that label for state comparison.
@@ -185,11 +212,9 @@ impl<const S: usize, const G: usize> World<S, G> {
 			&& old != key
 		{
 			assert_eq!(self.config, Config::Mixed);
-			assert_eq!(self.state.line.waiting.len(), 1);
+			assert_eq!(self.state.line.len(), 1);
 			assert_eq!(old.arrival, key.arrival);
-			assert!(self.state.line.waiting.remove(&key));
-			self.state.line.waiting.insert(old);
-			self.subs[s].place = Some(old);
+			self.subs[s].place = Some(self.state.line.rerank(key, old.rank.0));
 		}
 	}
 
@@ -304,6 +329,7 @@ impl<const S: usize, const G: usize> Machine for World<S, G> {
 		match event {
 			Event::Poll(s, pick) => self.poll(s, pick),
 			Event::Finish(s, k) => {
+				self.state.line.unlist((self.stream(s, k), self.id(s, k)));
 				self.subs[s].groups[k] = Group::Fin;
 				self.subs[s].awake = true;
 			}
@@ -319,7 +345,12 @@ impl<const S: usize, const G: usize> Machine for World<S, G> {
 				self.subs[0].awake = true;
 			}
 			Event::Age => {
+				let from = self.stream(0, 1);
 				self.aged = true;
+				if self.subs[0].groups[1] == Group::Serving {
+					self.state.line.unlist((from, self.id(0, 1)));
+					self.state.line.list((self.stream(0, 1), self.id(0, 1)));
+				}
 				let sub = &mut self.subs[0];
 				sub.awake = true;
 				if sub.opening() == Some(1) {
@@ -335,10 +366,24 @@ impl<const S: usize, const G: usize> Machine for World<S, G> {
 			return Err("WithinCredit");
 		}
 		let line = &self.state.line;
-		if line.resets > line.waiting.len()
-			|| line.waiting.len() != self.subs.iter().filter(|sub| sub.place.is_some()).count()
+		if !line.owed.iter().chain(&line.waiting).is_sorted()
+			|| line.owed.union(&line.waiting).copied().collect::<BTreeSet<_>>()
+				!= self.subs.iter().filter_map(|sub| sub.place).collect()
 		{
 			return Err("Line");
+		}
+		let serving = self.serving();
+		if !line.streams().eq(serving.iter().copied()) {
+			return Err("Listed");
+		}
+		// The classes where some open not yet owed credit outranks an open stream of its own.
+		let newer = line.waiting.iter().filter_map(|key| {
+			let (class, _) = key.split();
+			let older = |(rank, _): &Stream| rank.split().0 == class && key.rank.0.preempts(*rank);
+			serving.iter().any(older).then_some(Reverse(class))
+		});
+		if newer.collect::<BTreeSet<_>>() != line.newer {
+			return Err("Newer");
 		}
 		for (s, sub) in self.subs.iter().enumerate() {
 			if let Some(k) = sub.opening()
@@ -471,11 +516,15 @@ fn witnesses() {
 			.any(|s| s.groups.contains(&Group::Reset))),
 		"NeverPreempts"
 	);
-	assert!(
-		reaches(Config::Base, |w, _| !w.state.line.waiting.is_empty()),
-		"NeverWaits"
-	);
+	assert!(reaches(Config::Base, |w, _| !w.state.line.is_empty()), "NeverWaits");
 	assert!(reaches(Config::Base, |w, _| w.gave), "NeverGivesWay");
+	assert!(
+		reaches(Config::Base, |w, _| w.state.line.len() == 2
+			&& w.subs.iter().any(
+				|s| s.place != w.state.line.head() && s.groups.contains(&Group::Reset)
+			)),
+		"NeverResetsFromBehind"
+	);
 	assert!(
 		reaches(Config::Live, |w, quiet| quiet
 			&& w.subs.iter().any(|s| s.opening().is_some())),
