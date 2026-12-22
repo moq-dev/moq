@@ -2060,7 +2060,7 @@ mod tests {
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
 		let config = snapshot.video.renditions.values().next().unwrap();
-		assert_eq!(config.jitter, None, "{config:?}");
+		assert_eq!(config.jitter, Some(std::time::Duration::from_millis(40)), "{config:?}");
 	}
 
 	/// One-byte video pictures, non-sync unless the run overrides their flags.

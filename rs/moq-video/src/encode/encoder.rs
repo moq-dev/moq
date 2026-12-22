@@ -571,9 +571,9 @@ impl Config {
 			))
 		})?;
 
-		// Neither is in the bitstream: the target bitrate is nowhere in it, and the framerate only
-		// rides in an optional VUI. Fill them from the config that produced the rest.
-		rendition.bitrate.get_or_insert(self.resolved_bitrate().as_bps());
+		// The target bitrate is nowhere in the bitstream, whose HRD only bounds the decoder's buffer, and
+		// the framerate only rides in an optional VUI. Fill them from the config that produced the rest.
+		rendition.bitrate = Some(self.resolved_bitrate().as_bps());
 		rendition.framerate.get_or_insert(self.framerate.as_f64());
 		rendition.reorder = sink.applied().reorder(rendition.reorder);
 		rendition.delay = sink.applied().delay();
@@ -999,6 +999,29 @@ mod tests {
 			assert_eq!(codec.to_string().parse::<Codec>().unwrap(), codec);
 		}
 		assert!(matches!("vp9".parse::<Codec>(), Err(Error::UnsupportedConfig(_))));
+	}
+
+	/// The rate an encoder writes for its decoder's buffer is not the target it was asked for.
+	#[test]
+	fn a_probe_declares_the_configured_bitrate() {
+		let _probe = crate::encode::backend::probe::exclusive();
+		let mut config = Config::new(64, 64, crate::FrameRate::new(25, 1).unwrap());
+		config.codec = Codec::H264;
+		config.backend = Backend::Named(crate::encode::backend::probe::NAME.into());
+		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(5_000_000));
+		let sink = pollster::block_on(super::super::Sink::open(&config)).unwrap();
+		// x264's `nal-hrd=cbr:bitrate=9000`.
+		let annexb = [
+			0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1e, 0xac, 0xe4, 0x10, 0x9b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00,
+			0x00, 0x03, 0x03, 0x2e, 0x04, 0x00, 0x00, 0x89, 0x54, 0x40, 0x00, 0x11, 0x2a, 0x8e, 0x4c, 0x30, 0x07, 0x8b,
+			0x16, 0x89, 0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+		];
+		let declared = moq_mux::codec::h264::config(&annexb).unwrap().bitrate;
+		assert!(declared.is_some_and(|declared| declared > 5_000_000));
+		assert_eq!(
+			config.probed_rendition(&sink, &annexb).unwrap().bitrate,
+			Some(5_000_000)
+		);
 	}
 
 	#[test]

@@ -1522,3 +1522,87 @@ async fn truncated_cc_data_keeps_media_flowing() {
 		3
 	);
 }
+
+/// An `onMetaData` tag stating 30 fps, 2500 kbps of video, and 128 kbps of audio.
+fn metadata_body() -> Vec<u8> {
+	let mut body = b"\x02\x00\x0aonMetaData\x08\x00\x00\x00\x03".to_vec();
+	for (name, value) in [
+		("framerate", 30.0f64),
+		("videodatarate", 2500.0),
+		("audiodatarate", 128.0),
+	] {
+		body.extend_from_slice(&(name.len() as u16).to_be_bytes());
+		body.extend_from_slice(name.as_bytes());
+		body.push(0);
+		body.extend_from_slice(&value.to_be_bytes());
+	}
+	body.extend_from_slice(&[0, 0, 9]);
+	body
+}
+
+/// `onMetaData` ahead of the sequence headers is in the first catalog, which waits for nothing but
+/// the first frame.
+#[test]
+fn metadata_fills_the_first_catalog() {
+	let _clock = crate::clock::mock();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut consumer = catalog.consume().unwrap();
+	let mut import = Import::new(broadcast, catalog.reserve());
+	let mut data = flv_header(0x05);
+	write_tag(&mut data, super::TAG_SCRIPT, 0, &metadata_body());
+	data.extend_from_slice(&synth_flv()[13..]);
+	import.decode(&data).unwrap();
+	assert_eq!(import.dropped_metadata(), 0);
+
+	let std::task::Poll::Ready(first) = crate::catalog::Stream::poll_next(&mut consumer, &kio::Waiter::noop()) else {
+		panic!("the first keyframe publishes the catalog");
+	};
+	let first = first.unwrap().unwrap().value;
+	let video = first.video.renditions.values().next().unwrap();
+	assert_eq!((video.framerate, video.bitrate), (Some(30.0), Some(2_500_000)));
+	let audio = first.audio.renditions.values().next().unwrap();
+	assert_eq!(audio.bitrate, Some(128_000));
+}
+
+/// Metadata sent ahead of a new sequence header describes the video that header starts.
+#[test]
+fn new_metadata_describes_the_next_sequence_header() {
+	let _clock = crate::clock::mock();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = Import::new(broadcast, catalog.reserve());
+	import.decode(&synth_flv()).unwrap();
+	let mut data = Vec::new();
+	write_tag(&mut data, super::TAG_SCRIPT, 40, &metadata_body());
+	let header = |kind| vec![(super::FRAME_TYPE_KEY << 4) | super::VIDEO_CODEC_AVC, kind, 0, 0, 0];
+	let mut sequence = header(super::AVC_SEQUENCE_HEADER);
+	sequence.extend_from_slice(&avcc_level(0x28));
+	write_tag(&mut data, super::TAG_VIDEO, 40, &sequence);
+	let mut keyframe = header(super::AVC_NALU);
+	keyframe.extend_from_slice(&[0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00]);
+	write_tag(&mut data, super::TAG_VIDEO, 40, &keyframe);
+	import.decode(&data).unwrap();
+	let snapshot = catalog.snapshot();
+	let video = snapshot.video.renditions.values().next().unwrap();
+	assert_eq!((video.framerate, video.bitrate), (Some(30.0), Some(2_500_000)));
+}
+
+/// New metadata alone never rebuilds a track, whose repeated sequence header still matches.
+#[test]
+fn later_metadata_keeps_the_track() {
+	let _clock = crate::clock::mock();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
+	let mut import = Import::new(broadcast, catalog.reserve());
+	import.decode(&synth_flv()).unwrap();
+	let before = catalog.snapshot();
+	let mut data = Vec::new();
+	write_tag(&mut data, super::TAG_SCRIPT, 40, &metadata_body());
+	let mut sequence = vec![super::AAC_AUDIO_TAG_HEADER, super::AAC_SEQUENCE_HEADER];
+	sequence.extend_from_slice(&ASC);
+	write_tag(&mut data, super::TAG_AUDIO, 40, &sequence);
+	import.decode(&data).unwrap();
+	assert_eq!(catalog.snapshot().audio, before.audio);
+	assert_eq!(catalog.snapshot().video, before.video);
+}
