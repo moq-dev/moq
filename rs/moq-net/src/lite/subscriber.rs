@@ -4159,9 +4159,10 @@ impl SubStream {
 	/// serves Largest waits for it, so an old cache is judged against that edge. A range still
 	/// unanswered is not waited on: going live is decided once, and it may yet answer with no
 	/// group, which would leave the wait unreleased, while the recorded Largest still bounds reads.
+	/// Nor is a join the publisher [holds back](Self::withheld).
 	fn never_serves(&self, largest: Option<Position>) -> Option<Position> {
 		largest.filter(|largest| {
-			self.live.iter().all(|(_, range)| range.end.is_some())
+			(self.live.iter()).all(|(id, range)| range.end.is_some() || self.withheld(id, range))
 				&& self
 					.spans()
 					.is_none_or(|spans| !spans.iter().any(|span| span.contains(&largest.group)))
@@ -4190,10 +4191,12 @@ impl SubStream {
 	}
 
 	/// Where each bounded range delivers, as its reported start resolved it, up to its end.
-	/// `None` when a range is open, or nothing says yet where one starts.
+	/// `None` when a range is open, or nothing says yet where one starts, but for a join the
+	/// publisher [holds back](Self::withheld).
 	fn spans(&self) -> Option<Vec<std::ops::Range<u64>>> {
 		self.live
 			.iter()
+			.filter(|(id, range)| !self.withheld(*id, range))
 			.map(|(id, range)| {
 				range.end?;
 				let end = through(range.end).map_or(0, |last| last.saturating_add(1));
