@@ -418,10 +418,9 @@ impl World {
 		}
 		let hole = self.holes.remove(at % self.holes.len());
 		let start = hole.start + (hole.end - hole.start) / 2;
-		// A group whose declared end took the hole in leaves no room there.
+		// A group whose frames or declared end took the hole in leaves no room there.
 		let below = self.truth.groups.range(..start).next_back();
-		let reach = below.map_or(0, |(_, group)| group.reach());
-		if reach > start {
+		if below.is_some_and(|(_, group)| group.reach() > start || group.frames.last().unwrap().0 == start) {
 			return;
 		}
 		let requests = track.requests();

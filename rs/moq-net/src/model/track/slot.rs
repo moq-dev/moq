@@ -468,7 +468,8 @@ impl Holdings for TrackState {
 			_ => None,
 		};
 		let Some(edge) = newest.max(held).max(answered) else {
-			return Join::Unknown;
+			// An ended copy that holds nothing never will: from 0, its upstream says what is left.
+			return if ended { Join::Time(0) } else { Join::Unknown };
 		};
 		let target = edge.saturating_sub(back);
 		// No group starts before time 0, so a join reaching back that far starts where a time
