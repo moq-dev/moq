@@ -200,6 +200,81 @@ async fn split_groups_hold_objects_only_in_their_turn() {
 	assert!(mock.reading().1 <= TURNS + 1);
 }
 
+/// A split group the cache holds is served at once, however long the store stalls for others.
+#[tokio::test(start_paused = true)]
+async fn a_cached_split_group_waits_for_no_turn() {
+	let archive = singles(TURNS as u64).await;
+	let split = 50;
+	archive.object("t", 0, vec![frames(false, split, 0..1)]).await;
+	archive.object("t", 1, vec![frames(false, split, 1..2)]).await;
+	archive.object("t", 0, groups(&[60])).await;
+	let broadcast = broadcast::Info::new().produce();
+	let config = Config::default().with_refresh(REFRESH);
+	let consumer = Consumer::open(archive.store.clone(), broadcast.clone(), config)
+		.await
+		.unwrap();
+	// Cache its objects apart from the track, which would answer from its own copy.
+	for frame in 0..2 {
+		let (index, path) = (&consumer.tracks["t"].index, key(split, frame).into());
+		let object = consumer.loader.object(index, &path, (split, frame), false, Line::Live);
+		assert!(object.await.unwrap().is_some());
+	}
+	let _run = tokio::spawn(consumer.run());
+
+	let mock = archive.store.inner().clone();
+	let _gate = mock.stall_gets("rec/t/");
+	let _stalled: Vec<_> = (0..TURNS as u64)
+		.map(|sequence| spawn_fetch(&broadcast, sequence))
+		.collect();
+	settle().await;
+	assert_eq!(mock.reading().0, TURNS);
+	let fetched = timeout(REFRESH, spawn_fetch(&broadcast, split)).await;
+	assert_eq!(
+		fetched.expect("nothing is read").unwrap().unwrap(),
+		expected(false, split, 0..2)
+	);
+}
+
+/// Split groups pruned while their fills wait for a turn give it up before reading what bounds the
+/// hole they leave, so they never hold every turn while waiting for one.
+#[tokio::test(start_paused = true)]
+async fn split_groups_pruned_in_line_give_up_their_turn() {
+	let blockers = TURNS as u64;
+	let archive = singles(blockers).await;
+	let splits = blockers + 1..3 * blockers;
+	for sequence in splits.clone() {
+		archive.object("t", 0, vec![frames(false, sequence, 0..1)]).await;
+		archive.object("t", 1, vec![frames(false, sequence, 1..2)]).await;
+	}
+	archive.object("t", 0, groups(&[100])).await;
+	archive.object("t", 0, groups(&[101])).await;
+	let (broadcast, _run) = serve(&archive.store).await;
+	let mock = archive.store.inner().clone();
+	let gate = mock.stall_gets("rec/t/");
+	let blocked: Vec<_> = (0..blockers)
+		.map(|sequence| spawn_fetch(&broadcast, sequence))
+		.collect();
+	settle().await;
+	let waiting: Vec<_> = splits
+		.clone()
+		.map(|sequence| spawn_fetch(&broadcast, sequence))
+		.collect();
+	settle().await;
+
+	for sequence in 0..=splits.end - 1 {
+		for frame in 0..1 + u64::from(sequence > blockers) {
+			let path = object_store::path::Path::from(key(sequence, frame));
+			mock.delete(&path).await.unwrap();
+		}
+	}
+	gate.add_permits(1000);
+	for fetch in blocked.into_iter().chain(waiting) {
+		let fetched = timeout(REFRESH, fetch).await.expect("no fill holds up the others");
+		not_found(fetched.unwrap());
+	}
+	assert_eq!(fetch(&broadcast, "t", 100).await.unwrap(), expected(false, 100, 0..1));
+}
+
 /// Reads that fail together share the listing that says whether their objects are gone.
 #[tokio::test(start_paused = true)]
 async fn failed_reads_share_a_confirming_listing() {

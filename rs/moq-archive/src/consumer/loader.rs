@@ -174,6 +174,11 @@ impl<S: ObjectStore> Loader<S> {
 		});
 	}
 
+	/// Whether the cache holds every object at `paths`.
+	pub fn cached<'a>(&self, mut paths: impl Iterator<Item = &'a Path>) -> bool {
+		paths.all(|path| self.cache.contains_key(path))
+	}
+
 	/// Wait for a turn, which covers holding objects while reading more of them one at a time with
 	/// [`Line::Held`].
 	pub async fn turn(&self) -> Turn {

@@ -959,7 +959,13 @@ async fn serve_stored<S: ObjectStore>(
 			}
 			(holding, after, timed, index.timescale)
 		};
-		if snapshot.0.len() < 2 || turn.is_some() {
+		if snapshot.0.len() < 2 {
+			// Nothing to hold across reads, so give up any turn before waiting in line for another.
+			turn = None;
+			break snapshot;
+		}
+		// Cached objects are all at hand at once, so nothing waits.
+		if turn.is_some() || loader.cached(snapshot.0.iter().map(|(_, path)| path)) {
 			break snapshot;
 		}
 		// Retention may prune while it waits, so look again after.
