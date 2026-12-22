@@ -499,11 +499,23 @@ impl Report {
 		Some((self.ended.saturating_sub(arrived)).max(media))
 	}
 
-	/// Whether the group a history lookup placed the read's time in was lost before saying where it
-	/// ended, so where the read starts is unknown.
+	/// Whether the group a history lookup placed the read's time in, a live join's reach back
+	/// included, was lost before saying where it ended, so where the read starts is unknown.
 	fn lost(&self, case: &Case, read: &Asked) -> bool {
-		if let Request::Subscribe(subscription) = &read.read
-			&& let Start::Time(time) = subscription.ranges[0].start
+		let time = match &read.read {
+			Request::Subscribe(subscription) => match &subscription.ranges[0].start {
+				Start::Time(time) => Some(*time),
+				Start::Live { min: Some(back), .. } => {
+					let made = self.truth.groups.values().filter(|group| group.at <= read.at);
+					let frames = made.flat_map(|group| &group.frames);
+					let edge = frames.map(|(time, _)| *time).max();
+					edge.map(|edge| edge.saturating_sub(back.as_millis() as u64))
+				}
+				_ => None,
+			},
+			Request::Fetch(..) => None,
+		};
+		if let Some(time) = time
 			&& case.history
 			&& let Some((_, group)) = self.truth.groups.range(..=time).next_back()
 		{

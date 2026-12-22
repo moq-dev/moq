@@ -1209,15 +1209,13 @@ impl Misses {
 		// take nothing from a cache that does not reflect the feed. A group the subscription
 		// already dropped is still filled, since no start the feed resolves to delivers it: a
 		// live join waiting on an empty track would otherwise hold back a bounded range beside
-		// it for good. Nor does it deliver again one the cache held and evicted, which a range
-		// that ends asks for just the same. A fetch also judges the groups no subscription feeds.
+		// it for good. Nor does it deliver again a group it accounted for, evicted since, which a
+		// range that ends asks for just the same. A fetch also judges the groups no subscription feeds.
 		let lost = &state.data.eviction.lost;
 		let mut any = RangeSet::new();
 		let unresolved = match (&state.data.upstream.start, &state.data.upstream.fed) {
 			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
-			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !(ends && !lost.keys.is_empty()) => {
-				return asks;
-			}
+			(super::FeedStart::Pending(_), _) if lost.dropped.is_empty() && !ends => return asks,
 			(super::FeedStart::Pending(_), _) => {
 				any.insert(0..u64::MAX);
 				Some(&any)
@@ -1280,16 +1278,14 @@ impl Misses {
 				.flat_map(|unresolved| unresolved.overlapping(&fed))
 			{
 				let run = run.start.max(fed.start)..run.end.min(fed.end);
-				for covered in lost.not_dropped(&run) {
-					let held: Vec<u64> = match ends {
-						true => lost.keys.range(covered.clone()).map(|(key, _)| *key).collect(),
-						false => Vec::new(),
-					};
-					let held = held.into_iter().filter(|key| set.contains(key)).collect::<Vec<_>>();
-					set.remove(covered.start..=covered.end - 1);
-					for key in held {
-						set.insert(key..=key);
+				let mut waits: RangeSet<u64> = lost.not_dropped(&run).collect();
+				if ends {
+					for accounted in state.data.production.arrivals.accounted(run) {
+						waits.remove(accounted);
 					}
+				}
+				for run in waits.iter() {
+					set.remove(run.start..=run.end - 1);
 				}
 			}
 			set
@@ -1585,6 +1581,10 @@ impl Misses {
 				for gap in taken.gaps(*part.start()..*part.end() + 1) {
 					for judged in self.judged.overlapping(&gap) {
 						refills.insert(judged.start.max(gap.start)..judged.end.min(gap.end));
+					}
+					// Left out while cached, for the feed's start to settle, and owed to no feed now.
+					if has_unresolved {
+						candidates.extend(self.judged.gaps(&gap));
 					}
 				}
 			}
