@@ -86,6 +86,37 @@ test("the publish controls start idle and drive source, mute, and visibility", a
 	}
 }, 30_000);
 
+test("the hidden attribute hides the publish controls", async () => {
+	const server = await createServer({
+		configFile: false,
+		root: `${import.meta.dir}/publish-ui`,
+		plugins: [worklet()],
+		server: { host: "127.0.0.1", port: 0 },
+	});
+	await server.listen();
+	const browser = await launch();
+	try {
+		const page = await browser.newPage();
+		await page.goto(server.resolvedUrls?.local[0] ?? "");
+		await page.getByRole("button", { name: /mute audio/i }).waitFor();
+		const styles = await page.evaluate(() => {
+			const ui = document.querySelector("moq-publish-ui");
+			const player = ui?.shadowRoot?.querySelector(".player");
+			if (!ui || !player) throw new Error("missing publish controls");
+			const read = (hidden: string | null) => {
+				if (hidden === null) ui.removeAttribute("hidden");
+				else ui.setAttribute("hidden", hidden);
+				return `${getComputedStyle(ui).display} ${player.checkVisibility() ? "shown" : "hidden"}`;
+			};
+			return { hidden: read(""), found: read("until-found"), shown: read(null) };
+		});
+		expect(styles).toEqual({ hidden: "none hidden", found: "block hidden", shown: "block shown" });
+	} finally {
+		await browser.close();
+		await server.close();
+	}
+}, 30_000);
+
 test.each(["video", "canvas"] as const)(
 	"publish controls follow a %s preview's rendered size",
 	async (tag) => {
