@@ -8,7 +8,8 @@ impl Consumer {
 	pub(in super::super) fn lend(&self, key: u64, start: Option<u64>) -> Option<group::Handle> {
 		self.with_state(|state| {
 			let state = state?.read();
-			let covering = start.and_then(|start| state.covering_range(key, group::Bounds { start, end: None }).cloned());
+			let covering =
+				start.and_then(|start| state.covering_range(key, group::Bounds { start, end: None }).cloned());
 			covering.or_else(|| state.cached_handle(key))
 		})
 	}
@@ -76,7 +77,10 @@ impl Producer {
 			match arrivals.run_end(at) {
 				Some(end) if end > at => at = end,
 				_ => {
-					let next = arrivals.next_run_start(at).unwrap_or(groups.end).clamp(at + 1, groups.end);
+					let next = arrivals
+						.next_run_start(at)
+						.unwrap_or(groups.end)
+						.clamp(at + 1, groups.end);
 					runs.push(at..next);
 					at = next;
 				}

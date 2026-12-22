@@ -255,7 +255,11 @@ impl Holdings for TrackState {
 	}
 
 	fn containing(&self, time: u64, budget: Duration) -> Containing {
-		if let Some(serving) = self.data.front.as_ref().and_then(super::super::resume::Consumer::serving)
+		if let Some(serving) = self
+			.data
+			.front
+			.as_ref()
+			.and_then(super::super::resume::Consumer::serving)
 			&& let Some(placed) = serving.with_state(|state| Some(state?.read().containing(time, budget)))
 		{
 			return placed;

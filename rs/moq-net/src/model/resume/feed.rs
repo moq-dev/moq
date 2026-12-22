@@ -165,7 +165,10 @@ impl Feed {
 
 	/// Remember where the serving copy placed each range.
 	fn place(&mut self) {
-		let Some(Source { sub: Some((_, sub)), .. }) = &mut self.source else {
+		let Some(Source {
+			sub: Some((_, sub)), ..
+		}) = &mut self.source
+		else {
 			return;
 		};
 		let ranges: Vec<_> = (sub.preferences().read().ranges())
@@ -330,7 +333,9 @@ impl Feed {
 			if let Poll::Ready(None) = filling.fill.poll_wanted_changed(waiter) {
 				return false;
 			}
-			let Some(run) = filling.fill.next_run() else { return true };
+			let Some(run) = filling.fill.next_run() else {
+				return true;
+			};
 			let Some(source) = &self.source else {
 				filling.asked = None;
 				// Nothing will serve it once no front may.
@@ -374,9 +379,7 @@ impl Feed {
 						filling.asked = None;
 						*progress = true;
 						if !self.insert(vec![(asked.start, false)], Some(filling.fill.frame_start(asked.start))) {
-							filling
-								.fill
-								.refuse_groups(asked, Error::Stream(StreamError::NotFound));
+							filling.fill.refuse_groups(asked, Error::Stream(StreamError::NotFound));
 						}
 					}
 					Poll::Ready(Err(err)) => {
@@ -423,9 +426,7 @@ impl Feed {
 						Poll::Ready(Ok(None)) => {
 							filling.asked = None;
 							*progress = true;
-							filling
-								.fill
-								.refuse_groups(asked, Error::Stream(StreamError::NotFound));
+							filling.fill.refuse_groups(asked, Error::Stream(StreamError::NotFound));
 						}
 						Poll::Ready(Err(err)) => {
 							if self.routes.moves() && (err.retryable() || failed) {

@@ -1304,14 +1304,13 @@ fn regressions() {
 #[ignore = "spike report"]
 fn report() {
 	let caught = |case: &Case| {
-		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(case)))
-			.unwrap_or_else(|panic| {
-				let what = panic
-					.downcast_ref::<String>()
-					.cloned()
-					.or_else(|| panic.downcast_ref::<&str>().map(|what| what.to_string()));
-				Err(TestCaseError::fail(format!("PANIC {}", what.unwrap_or_default())))
-			})
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(case))).unwrap_or_else(|panic| {
+			let what = panic
+				.downcast_ref::<String>()
+				.cloned()
+				.or_else(|| panic.downcast_ref::<&str>().map(|what| what.to_string()));
+			Err(TestCaseError::fail(format!("PANIC {}", what.unwrap_or_default())))
+		})
 	};
 	let cases: Vec<Regression> =
 		serde_json::from_str(include_str!("../../../../vectors/resume-model/regressions.json")).unwrap();
@@ -1340,7 +1339,12 @@ fn report() {
 			let kind = |err: &TestCaseError| {
 				let text = err.to_string();
 				let text = text.split_once(": ").map_or("", |(_, text)| text);
-				text.split_once(": ").map_or("", |(_, text)| text).split(' ').next().unwrap_or("").to_string()
+				text.split_once(": ")
+					.map_or("", |(_, text)| text)
+					.split(' ')
+					.next()
+					.unwrap_or("")
+					.to_string()
 			};
 			let wanted = kind(&err);
 			let mut least = tree.current();
