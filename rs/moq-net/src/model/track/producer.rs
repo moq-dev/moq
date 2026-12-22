@@ -237,6 +237,7 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
+		state.passed(&groups);
 		let cached = match self.1 {
 			Some(_) => {
 				let span = state.data.fills.read().answer_span(&groups);
@@ -262,6 +263,7 @@ impl Writer<'_> {
 			return;
 		};
 		writers.retain(|group| !state.data.lookup.get(&group.start).is_some_and(Slot::finished_whole));
+		state.passed(&groups);
 		state.account_dropped(groups);
 		state.charge_dropped();
 		let deferred = state.deferred();
@@ -294,6 +296,7 @@ impl Writer<'_> {
 		let Ok(mut state) = self.modify() else {
 			return RangeSet::new();
 		};
+		state.passed(&groups);
 		let (runs, open) = Self::give_up_held(&mut state, groups, &hole, hole.stale_budget().is_none());
 		drop(state);
 		Self::abort_open(open, &hole);
