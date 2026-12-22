@@ -76,6 +76,7 @@ klaw = { workspace = true }
 # This crate's own doors, for its integration tests and benches.
 moq-net = { path = ".", default-features = false, features = ["_relay", "test-support"] }
 proptest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 swole = { workspace = true }
 # The benches run on tokio, the session fanout bench across worker threads. test-util

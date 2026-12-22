@@ -50,6 +50,8 @@ struct Line {
 	held: bool,
 	/// Once released, delivers what follows the first write; see [`MockSession::split_unis`].
 	split: Option<Arc<kio::Shared<bool>>>,
+	/// Where to log what is written on it, for the responses in [`MockSession::exchanges`].
+	log: Option<WriteLog>,
 }
 
 /// State shared by both sides of a pair.
@@ -515,8 +517,9 @@ struct Side {
 	history: Arc<History>,
 	/// What this side wrote on each uni stream it opened.
 	uni_writes: Mutex<Vec<WriteLog>>,
-	/// What this side wrote on each bidi stream it opened since [`MockSession::record_bidi_writes`].
-	bidi_writes: Mutex<Option<Vec<WriteLog>>>,
+	/// What this side wrote on each bidi stream it opened since
+	/// [`MockSession::record_bidi_writes`], and what its peer answered.
+	bidi_writes: Mutex<Option<Vec<[WriteLog; 2]>>>,
 	/// Stream resets sent by this side.
 	resets: Resets,
 	/// What [`poll::Session::metrics`] reports.
@@ -610,7 +613,10 @@ impl poll::Session for MockSession {
 	fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(Self::SendStream, Self::RecvStream), Self::Error>> {
 		let err = self.side.inc.route(&self.inner, waiter);
 		if let Poll::Ready(Ok(((send, back), (recv, forward)))) = self.side.inc.ready_bi.poll_pop(waiter) {
-			return Poll::Ready(Ok((self.send(send, back), self.recv(recv, forward))));
+			let log = back.log.clone();
+			let mut send = self.send(send, back);
+			send.log = log;
+			return Poll::Ready(Ok((send, self.recv(recv, forward))));
 		}
 		err.map_or(Poll::Pending, |err| Poll::Ready(Err(err)))
 	}
@@ -628,8 +634,14 @@ impl poll::Session for MockSession {
 			held,
 			..Default::default()
 		});
+		let logs = self.side.bidi_writes.lock().unwrap().as_mut().map(|logs| {
+			logs.push(Default::default());
+			logs.last().unwrap().clone()
+		});
+		let [asked, answered] = logs.map_or([None, None], |logs| logs.map(Some));
 		let back = Arc::new(Line {
 			split: self.side.inc.split_responses.lock().unwrap().clone(),
+			log: answered,
 			..Default::default()
 		});
 		lines.push_back([forward.clone(), back.clone()]);
@@ -641,11 +653,7 @@ impl poll::Session for MockSession {
 		if !self.side.conn.skip_history.load(Ordering::Relaxed) {
 			send.bidi = Some(Bidi::New(self.side.history.clone()));
 		}
-		if let Some(logs) = self.side.bidi_writes.lock().unwrap().as_mut() {
-			let log = Arc::new(Mutex::new(Vec::new()));
-			logs.push(log.clone());
-			send.log = Some(log);
-		}
+		send.log = asked;
 		Poll::Ready(Ok((send, self.recv(recv, back))))
 	}
 
@@ -1056,10 +1064,19 @@ impl MockSession {
 	/// What this side wrote, after the stream type, on each bidi stream it opened since
 	/// [`Self::record_bidi_writes`] whose first byte is `kind`.
 	pub fn bidi_writes(&self, kind: u8) -> Vec<Vec<u8>> {
-		Self::writes(
-			self.side.bidi_writes.lock().unwrap().as_deref().unwrap_or_default(),
-			kind,
-		)
+		self.exchanges(kind).into_iter().map(|[asked, _]| asked).collect()
+	}
+
+	/// What this side wrote after the stream type, then what its peer answered, on each bidi
+	/// stream it opened since [`Self::record_bidi_writes`] whose first byte is `kind`.
+	pub fn exchanges(&self, kind: u8) -> Vec<[Vec<u8>; 2]> {
+		let logs = self.side.bidi_writes.lock().unwrap();
+		logs.iter()
+			.flatten()
+			.map(|logs| logs.each_ref().map(|log| log.lock().unwrap().clone()))
+			.filter(|[asked, _]| asked.first() == Some(&kind))
+			.map(|[asked, answered]| [asked[1..].to_vec(), answered])
+			.collect()
 	}
 
 	fn writes(streams: &[WriteLog], kind: u8) -> Vec<Vec<u8>> {

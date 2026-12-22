@@ -7,7 +7,7 @@ pub const ANNOUNCE_START: u64 = 0;
 pub const ANNOUNCE_REQUEST: u64 = 5;
 
 /// A lite-07 varint off the front of `buf`: as many leading ones as bytes follow.
-fn varint(buf: &mut &[u8]) -> Option<u64> {
+pub fn varint(buf: &mut &[u8]) -> Option<u64> {
 	let first = *buf.first()?;
 	let more = first.leading_ones() as usize;
 	let rest = buf.get(1..1 + more)?;
