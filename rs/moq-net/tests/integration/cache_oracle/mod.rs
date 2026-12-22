@@ -118,6 +118,7 @@ fn a_fixed_bug_stays_fixed() {
 		"reached_group_evicted",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
+		"start_before_every_group",
 		"supersession_across_refetch",
 		"time_answered_by_nothing",
 		"told_drop_widened",
