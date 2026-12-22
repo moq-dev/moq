@@ -110,6 +110,11 @@ pub struct Decoder {
 	/// The hardware it opens; see [`decode::Config::device`](moq_video::decode::Config::device).
 	/// Name the encoders' device too, so a decoded frame reaches them without a copy.
 	pub device: moq_video::Device,
+	/// Idle hardware decoders shared by every transcoder whose config holds a clone: each
+	/// transcoder adds one per source track it moves to while there is room, and its decoder
+	/// goes back when nobody watches. `None` (the default) creates a decoder whenever a rung
+	/// gains demand.
+	pub pool: Option<moq_video::decode::Pool>,
 }
 
 /// Which implementation encodes the rungs, and on what hardware.
@@ -133,6 +138,13 @@ pub struct Encoder {
 	///
 	/// [`Transcoder::new`](crate::Transcoder::new) refuses bounds no encoder opens with.
 	pub qp: moq_video::encode::Qp,
+
+	/// Keep each rung's encoder open while the rung has no demand, so a viewer rarely waits for
+	/// one. They open one at a time once the ladder is published, and close as their rungs
+	/// retire. Each costs an idle hardware session, so [`Transcoder::new`](crate::Transcoder::new)
+	/// refuses it beside a [`Config::sessions`] budget. `false` (the default) opens an encoder
+	/// whenever a rung gains demand.
+	pub warm: bool,
 }
 
 impl Config {
@@ -148,6 +160,7 @@ impl Config {
 		decoder.output = self.output;
 		decoder.deinterlace = self.deinterlace;
 		decoder.device = self.decoder.device.clone();
+		decoder.pool = self.decoder.pool.clone();
 		decoder
 	}
 
