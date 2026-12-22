@@ -459,8 +459,9 @@ fn concurrent_groups_carry_bulk_transfers_losslessly() {
 	memory::run(|| bulk(SESSIONS, 64 * 1024, 1024 * 1024, Some(WINDOW)));
 }
 
-/// Replay the seed that exposed the relay wakeup regression. The sweep supplies
-/// `KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1` when checking the probe diagnostic.
+/// [`concurrent_groups_carry_bulk_transfers_losslessly`] on one fixed seed. It does not cover the
+/// wake of a retiring group's siblings that <https://github.com/moq-dev/moq/pull/12581> added: a
+/// track here holds one group, so no seed reaches it. moq-net's publisher tests do.
 #[test]
 fn concurrent_groups_carry_bulk_transfers_losslessly_seeded() {
 	memory::run_seeded(2427050527938544249, || {
