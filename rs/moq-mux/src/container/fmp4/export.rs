@@ -812,7 +812,11 @@ impl Fmp4Track {
 		let mut ftyp = None;
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
-		extract_init(init, self.track_id, &mut ftyp, &mut traks, &mut trexs)?;
+		let lang = match &self.config {
+			Rendition::Audio(config) => config.lang.as_deref(),
+			Rendition::Video(_) => None,
+		};
+		extract_init(init, self.track_id, lang, &mut ftyp, &mut traks, &mut trexs)?;
 		let mut trak = match <[mp4_atom::Trak; 1]>::try_from(traks) {
 			Ok([trak]) => trak,
 			Err(traks) if traks.is_empty() => return Err(Error::NoTracks.into()),
@@ -1579,9 +1583,13 @@ impl<S: Stream> Export<S> {
 /// loads an init declaring track N and then a fragment claiming a different track
 /// and rejects it ("no tfhd for track"). It also keeps a merged multi-track moov
 /// from colliding when two single-track source inits both used id `1`.
+///
+/// The catalog's `lang` replaces the source's `mdhd` language, which stands when the catalog
+/// names none, unless it is no ISO 639-2 code: a zero one reads as English.
 pub(crate) fn extract_init(
 	init: &Bytes,
 	track_id: u32,
+	lang: Option<&str>,
 	ftyp_data: &mut Option<mp4_atom::Ftyp>,
 	traks: &mut Vec<mp4_atom::Trak>,
 	trexs: &mut Vec<mp4_atom::Trex>,
@@ -1605,6 +1613,9 @@ pub(crate) fn extract_init(
 					// merged multi-track moov can't hold one scale that suits every
 					// source anyway, so declare it unknown like the rest of the init.
 					trak.tkhd.duration = super::UNKNOWN_DURATION;
+					if lang.is_some() || super::config::lang(&trak).is_none() {
+						trak.mdia.mdhd.language = crate::container::lang::terminology(lang);
+					}
 					traks.push(trak);
 				}
 				if let Some(mvex) = moov.mvex {
@@ -2388,7 +2399,7 @@ mod tests {
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
 		let mut ftyp = None;
-		extract_init(&Bytes::from(init), 1, &mut ftyp, &mut traks, &mut trexs).unwrap();
+		extract_init(&Bytes::from(init), 1, None, &mut ftyp, &mut traks, &mut trexs).unwrap();
 
 		assert_eq!(traks.len(), 1);
 		assert!(traks[0].edts.is_none(), "the source edit must not be applied twice");
@@ -2428,7 +2439,7 @@ mod tests {
 		let mut traks = Vec::new();
 		let mut trexs = Vec::new();
 		let mut ftyp = None;
-		extract_init(&Bytes::from(init), 1, &mut ftyp, &mut traks, &mut trexs).unwrap();
+		extract_init(&Bytes::from(init), 1, None, &mut ftyp, &mut traks, &mut trexs).unwrap();
 
 		assert_eq!(traks.len(), 1);
 		assert_eq!(
