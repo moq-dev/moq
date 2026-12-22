@@ -1876,6 +1876,10 @@ impl Subscriber {
 								Err(Error::Stream(crate::StreamError::Unauthorized)) => {
 									tracing::debug!(%path, "namespace outside the subscribe scope; ignoring");
 								}
+								// A name no broadcast may have costs the peer only that namespace.
+								Err(Error::Path(err)) => {
+									tracing::debug!(path = ?path.as_str(), %err, "namespace refused; ignoring");
+								}
 								Err(err) => return Poll::Ready(Err(err)),
 							}
 						}

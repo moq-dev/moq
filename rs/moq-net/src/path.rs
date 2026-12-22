@@ -44,7 +44,7 @@ impl From<Error> for DecodeError {
 	fn from(err: Error) -> Self {
 		match err {
 			Error::TooLong | Error::TooDeep => DecodeError::BoundsExceeded,
-			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation => {
+			Error::EmptySegment | Error::InvalidEscape | Error::Wildcard | Error::Navigation | Error::ControlChar => {
 				DecodeError::InvalidValue
 			}
 			// `kixel_net::path::Error` is `#[non_exhaustive]`; map any new variants explicitly above.

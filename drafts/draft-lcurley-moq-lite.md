@@ -70,6 +70,7 @@ The empty path has zero segments and prefixes every path.
 `\` (`0x5C`) escapes only `\` or `/`; any other `\` is a `PROTOCOL_VIOLATION`.
 Segment splitting, matching, and counting treat an escaped `\/` as part of one segment, and a prefix never ends inside an escape.
 Paths have at most 32 segments and 4,096 bytes.
+A published path MUST NOT contain a control character (`U+0000` to `U+001F` or `U+007F` to `U+009F`); a receiver refuses only the claim whose path holds one and MUST NOT close the session for it.
 
 A continuous stream is identified by a non-empty UTF-8 **Identity** (at most 256 bytes) and `Minted` flag carried on its claims ({{announce-start}}): `(path, Identity, Minted)` names one Broadcast whose Group starts never collide.
 Replicas of the same content share an Identity; a restart whose timestamps could move backwards MUST use a new Identity, while a restart whose Group starts stay strictly increasing MAY keep its Identity by raising its **Epoch** counter (never compared across Identities).
@@ -1132,6 +1133,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Bounded paths to 32 segments / 4,096 bytes, disallowed empty segments, and restricted `\` escapes to `\` and `/`.
+- Excluded control characters from published paths, refused per claim.
 - Added `.`-prefixed hidden path filtering and `ANNOUNCE_REQUEST.Hidden`.
 - Replaced bidirectional Announce Stream (`0x1`) with one unidirectional Announce Stream (`0x3`) per peer carrying prefix-set edits (`ANNOUNCE_REQUEST` with `More`, `ANNOUNCE_OK`), `SYNCED(Prefix ID)`, claims (`ANNOUNCE_START`/`UPDATE`/`END` with `Identity`, `Minted`, `Epoch`, `Above`, `Cost`, `Flags`, `Priority`, `Chain`, `Path Base`/`Path Keep`, `Lost`), and path-vector routing (`Node ID` parameter, `ROUTE`, `ROUTE_END`, `DEAD`, `DRAIN`, `ANNOUNCE_FLOOR`).
 - Added `Identity` (optional/empty on requests; non-empty UTF-8 up to 256 bytes on claims), `Minted`, and `Node` to `TRACK`, `TRACKS`, `SUBSCRIBE`, and `DATAGRAMS`; replaced Warm/Cold costs with single additive `Cost >= 1` and FNV-1a Rendezvous Hash tie-breaking.

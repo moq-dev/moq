@@ -729,12 +729,21 @@ interface ListingView {
 // that could serve it from above too (`covering`), or only those at or above it (`exact`).
 type Reach = "beneath" | "both" | "above";
 
-// Navigation belongs to relative references, resolved before publication.
-function publishPath(path: Path.Valid): void {
-	nameable(path);
+// Why no broadcast may be published at `path`, undefined when one may. Navigation belongs to
+// relative references, resolved before publication, and a control character would let a name
+// forge lines in logs and listings. `\p{Cc}` is exactly Rust's `char::is_control`.
+function unpublishable(path: Path.Valid): string | undefined {
+	if (path.includes("*")) return "path contains a `*`";
+	if (/\p{Cc}/u.test(path)) return "broadcast path contains a control character";
 	if (Path.parts(path).some((segment) => segment === "." || segment === "..")) {
-		throw new Error("broadcast path contains a navigation segment");
+		return "broadcast path contains a navigation segment";
 	}
+	return undefined;
+}
+
+function publishPath(path: Path.Valid): void {
+	const reason = unpublishable(path);
+	if (reason !== undefined) throw new Error(reason);
 }
 
 // A `*` stays out of every path while a prefix refuses one (so a pattern written where a
@@ -2342,14 +2351,14 @@ export class Producer implements Table {
 					for (const [prefix, count] of wants) for (let i = 0; i < count; i++) listener(prefix, false);
 				});
 			},
-			// A peer's route holding a `*`, or one that overflows the path bounds once rooted, is
-			// skipped: `receive` would refuse it (see `nameable`), and that throw would end
-			// discovery for the whole session.
+			// A peer's route no broadcast may be published at, or one that overflows the path bounds
+			// once rooted, is skipped: `receive` would refuse it (see `publishPath`), and that throw
+			// would end discovery for the whole session.
 			accepts: (prefix) => {
-				if (prefix.includes("*")) return false;
 				const path = Path.tryJoin(this.#scope.root, prefix);
+				if (path === undefined || unpublishable(path) !== undefined) return false;
 				// The wire still counts escaped `/`s, which `receive` checks when it encodes the path.
-				return path !== undefined && Path.check(path) === undefined && this.#scope.overlaps(path);
+				return Path.check(path) === undefined && this.#scope.overlaps(path);
 			},
 			attach: (discovery) => this.#attach(discovery),
 			snapshot: (prefix, kind = "session") => {
@@ -3980,9 +3989,9 @@ export class Consumer implements Reader {
 		signal?: AbortSignal,
 	): Promise<broadcast.Consumer | undefined> {
 		signal?.throwIfAborted();
-		// Nothing can serve a path holding `*` (see `nameable`), so a peer's request for one is
-		// refused here rather than handed to a claim whose answer would throw.
-		if (path.includes("*")) return undefined;
+		// Nothing can be published at such a path, so a peer's request for one is refused here
+		// rather than handed to a claim whose answer would throw.
+		if (unpublishable(path) !== undefined) return undefined;
 		const cancelled = new Once<true>();
 		let release: Dispose | undefined;
 		const abort = () => {

@@ -2038,9 +2038,14 @@ impl RouteEntry {
 }
 
 // Published names are literal coordinates. Navigation belongs to Relative,
-// resolved before publication, so a name remains stable when carried by a URL.
+// resolved before publication, so a name remains stable when carried by a URL. A control
+// character would let a name forge lines in logs and listings. Decoding still accepts both,
+// so a peer sending one loses that broadcast and not its session.
 fn publish_path(path: &Path) -> Result<(), Error> {
 	nameable(path)?;
+	if path.as_str().chars().any(char::is_control) {
+		return Err(Error::Path(path::Error::ControlChar));
+	}
 	if path.parts().any(|segment| matches!(segment, "." | "..")) {
 		return Err(Error::Path(path::Error::Navigation));
 	}
@@ -3473,19 +3478,19 @@ impl Producer {
 	/// (after [`scope_exact`](Self::scope_exact)), or beneath a [`mount`](Self::mount),
 	/// [`Error::BoundsExceeded`] if the full rooted path exceeds
 	/// [`Path::MAX_PARTS`] or [`Path::MAX_BYTES`], [`path::Error::Wildcard`] if it holds a `*`,
-	/// [`path::Error::Navigation`] for a literal `.` or `..`, or [`Error::Closed`] once the origin's
-	/// [`Driver`] has been dropped.
+	/// [`path::Error::Navigation`] for a literal `.` or `..`, [`path::Error::ControlChar`] for a
+	/// control character, or [`Error::Closed`] once the origin's [`Driver`] has been dropped.
 	pub fn route(&self, path: impl TryInto<Path, Error: Into<Error>>, options: RouteOptions) -> Result<Route, Error> {
 		let full = self.root.join(&path::convert(path)?)?;
 		self.exact(full, options, None)
 	}
 
-	/// Whether this handle could publish a route at the absolute `full` prefix: its
-	/// scope overlaps the subtree (as a forwarded claim is admitted, a covering prefix
+	/// Whether this handle could publish a route at the absolute `full` prefix: the name
+	/// is one a broadcast may have, its scope overlaps the subtree (as a forwarded claim is admitted, a covering prefix
 	/// serving the permitted descendants), and no mount or excluded subtree covers it.
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn publishable(&self, full: &Path) -> bool {
-		self.scope.allowed.overlaps(full.as_str()) && self.scope.publishes(full)
+		publish_path(full).is_ok() && self.scope.allowed.overlaps(full.as_str()) && self.scope.publishes(full)
 	}
 
 	/// An exact route at the absolute `full` path, answering `request` on its first
@@ -12515,6 +12520,11 @@ impl Consumer {
 			Ok(named) => named,
 			Err(err) => return kio::Pending::new(Lookup::failed(err.into())),
 		};
+		// Nothing can be published under such a name, so a request for one never reaches a claim,
+		// whose handler could only fail to answer it.
+		if publish_path(&named).is_err() {
+			return kio::Pending::new(Lookup::failed(Error::Stream(crate::StreamError::Unroutable)));
+		}
 		let scope = self.stats.egress(&named);
 		// The resolved handle is named by what *this* cursor asked for, not by the absolute
 		// path: a rooted cursor cannot name anything above its own root, so that is what a

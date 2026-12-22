@@ -1363,7 +1363,7 @@ impl NodePublisher {
 		let route = match task.origin.route(advertised, origin::RouteOptions::default()) {
 			Ok(route) => route,
 			Err(err) => {
-				tracing::warn!(advertised = %advertised, ?err, "stats: origin rejected stats broadcast");
+				tracing::warn!(advertised = ?advertised.as_str(), ?err, "stats: origin rejected stats broadcast");
 				return None;
 			}
 		};
