@@ -1195,10 +1195,6 @@ impl DropScan {
 				_ => None,
 			};
 			self.scanned = Some(scan);
-			// Whatever the window still holds none of goes back below.
-			for (run, hole) in std::mem::take(&mut record.unasked) {
-				DropCursor::give_up(record, run, hole);
-			}
 			self.missable = window.missable_groups().cloned();
 			self.groups = window.groups().cloned();
 			match grown {
@@ -1522,11 +1518,6 @@ impl Cursor {
 		if (self.filter.revision, self.fill_view()) != walks {
 			idle::Idle::reopen(&mut self.idle);
 		}
-		// What a wider budget offers again is no verdict to report to the range that widened it.
-		if !self.record.unasked.is_empty() {
-			let drift = self.drift(&self.state.read(), &self.servable, self.filter.window.budget());
-			self.reoffer(&drift.budget);
-		}
 		// A cap at or below the floor leaves nothing to report, not a reversed span.
 		let floor = self.floor();
 		let within = Within {
@@ -1785,6 +1776,40 @@ impl Cursor {
 		self.filter.proven.clear();
 		self.filter.revision += 1;
 		self.update_servable();
+		self.reask();
+	}
+
+	/// Take back what no range could miss when it was given up, now the ranges moved: judged
+	/// anew under a budget wider than the one that gave it up, else reported, or kept again
+	/// by the drop scan where still no range can miss it.
+	fn reask(&mut self) {
+		if self.record.unasked.is_empty() {
+			return;
+		}
+		let budget = self.filter.window.budget().clamped(self.state.read().max_age_bound());
+		for (run, hole) in std::mem::take(&mut self.record.unasked) {
+			let judged = hole.stale_budget();
+			for (part, within) in budget.runs(run) {
+				match judged.is_some_and(|judged| judged < within) {
+					true => self.reowe(part.start..=part.end - 1),
+					false => DropCursor::give_up(&mut self.record, part, hole.clone()),
+				}
+			}
+		}
+	}
+
+	/// Forget reporting `range`, which its publisher never told its wire, given up for good as
+	/// `hole` says: a range that later asks for it is owed the verdict. One the track itself
+	/// holds is found there again.
+	pub(super) fn untell(&mut self, range: ops::Range<u64>, hole: Option<&Hole>) {
+		self.record.untell(range.clone());
+		let Some(hole) = hole.filter(|hole| **hole != Hole::Skip && !range.is_empty()) else {
+			return;
+		};
+		let state = self.state.read();
+		for gap in state.data.drops.map.gaps(&range) {
+			self.record.unasked.insert(gap, hole.clone());
+		}
 	}
 
 	/// Settle a parked read's window on the groups that arrived since: a window waiting on a

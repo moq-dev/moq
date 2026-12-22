@@ -3129,7 +3129,7 @@ fn an_untold_run_is_reported_again_after_a_rescan() {
 		assert_eq!(drain(&mut sub, false), [0]);
 		a.drop_groups(2..4);
 		assert_eq!(dropped(&mut sub), [(2..4, StreamError::NotFound)], "routed={routed}");
-		sub.untell(2..4);
+		sub.untell(2..4, Some(&track::Hole::Drop));
 		assert_eq!(dropped(&mut sub), [], "routed={routed}: nothing changed");
 		sub.rescan_drops();
 		assert_eq!(dropped(&mut sub), [(2..4, StreamError::NotFound)], "routed={routed}");

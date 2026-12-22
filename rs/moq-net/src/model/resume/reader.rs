@@ -2300,7 +2300,7 @@ impl Reader {
 			return reopened;
 		}
 		for range in reopened.iter() {
-			self.untell(range.clone());
+			self.untell(range.clone(), None);
 		}
 		self.rescan_drops();
 		reopened
@@ -2326,11 +2326,11 @@ impl Reader {
 
 	/// Forget every copy's report of `range`, so the copy serving when the reader's ranges ask
 	/// for it again reports it again: each copy's record would otherwise hold it as reported.
-	pub(super) fn untell(&mut self, range: std::ops::Range<u64>) {
+	pub(super) fn untell(&mut self, range: std::ops::Range<u64>, hole: Option<&track::Hole>) {
 		self.remove_drop(range.clone());
 		for copy in &mut self.copies {
 			if let Sub::Ready(sub) = &mut copy.sub {
-				sub.untell(range.clone());
+				sub.untell(range.clone(), hole);
 			}
 		}
 	}
