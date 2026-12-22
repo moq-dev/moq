@@ -2708,7 +2708,7 @@ impl TrackWeak {
 	/// origin front asking again once a read failed refuses a replay itself, which reaches no
 	/// further than the copy that failed (see [`super::Consumer::written`]). A received copy
 	/// holds only what reached it, proving no gap: it answers only a read of groups it holds
-	/// whole, any other being upstream's.
+	/// whole and within the max age, any other being upstream's.
 	pub(in super::super) fn answers(&self, read: Read<'_>, handler: bool) -> bool {
 		let Backend::Cached(copy) = &self.state else {
 			return true;
@@ -2722,10 +2722,10 @@ impl TrackWeak {
 			Read::Fetch(key) => {
 				cut.is_none_or(|edge| key < edge)
 					&& (history
-						|| state.data.lookup.get(&key).is_some_and(|slot| match own {
-							true => !slot.is_aborted(),
-							false => slot.holds_whole(),
-						}))
+						|| match own {
+							true => state.data.lookup.get(&key).is_some_and(|slot| !slot.is_aborted()),
+							false => state.answers_group(key),
+						})
 			}
 			Read::Subscribe(subscription) => {
 				let below = (cut.or_else(|| state.final_key())).is_some_and(|edge| subscription.below(edge));

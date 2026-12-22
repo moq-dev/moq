@@ -5029,6 +5029,17 @@ impl TrackState {
 		self.data.lookup.values().rev().any(|slot| !slot.is_aborted())
 	}
 
+	/// Whether a read made now gets group `key` whole from this received copy: one the track's
+	/// max age expired since is refused, though the cache may hold it still.
+	pub(in super::super) fn answers_group(&self, key: u64) -> bool {
+		let now = self.cache.pool().now_wall();
+		(self.data.lookup.get(&key)).is_some_and(Slot::holds_whole)
+			&& !self.unfed_expired(key, now)
+			&& !self
+				.max_age_bound()
+				.is_some_and(|bound| self.drifted(key, &self.drift_edge(&Servable::ALL), bound))
+	}
+
 	/// Whether this copy answers `subscription` whole from what it holds, with nothing to fill it:
 	/// an [exact bounded](Subscription::exact_bounded) read whose every group up to each range's
 	/// end, or the track's declared end, it holds whole or knows was never produced. Walks only
@@ -5048,7 +5059,7 @@ impl TrackState {
 				};
 				while at <= end {
 					// A group held whole spans every time up to its end, where the next begins.
-					at = match self.data.lookup.get(&at).filter(|slot| slot.holds_whole()) {
+					at = match self.data.lookup.get(&at).filter(|_| self.answers_group(at)) {
 						Some(slot) => match slot.end().filter(|&next| next > at).or_else(|| at.checked_add(1)) {
 							Some(next) => next,
 							None => return true,
