@@ -129,10 +129,11 @@ like any other broadcast; it does not look in object storage on a cache miss.
 Each track starts live at its newest stored group and serves older groups
 from storage when requested by their start. It advertises no max age, so the
 source's live max age cannot make archived history stale. A growing recording is
-periodically listed for new tracks and objects, and each track is listed whole
-again as it grows, or once a read finds an object gone, so a server attached to
-a pruned recording tracks what the store retains. Once `.end` appears, refreshing
-stops and tracks end as recorded. Without it, including when a recorder stopped
+periodically listed for new tracks and objects while something reads it. With no
+readers it is not listed, and the next reader to arrive triggers a listing at
+once. Each track is listed whole again as it grows, or once a read finds an
+object gone, so a server attached to a pruned recording tracks what the store
+retains. Once `.end` appears, refreshing stops and tracks end as recorded. Without it, including when a recorder stopped
 early, the archive stays live. Fetching a last group without a declared end can
 wait for more frames or a boundary. Empty or unrecognized prefixes are refused.
 

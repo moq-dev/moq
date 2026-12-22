@@ -529,7 +529,7 @@ prefix `export archive` wrote, as an ordinary broadcast under a new identity: ev
 track, the catalog included, with its original groups, frames, timescale, and
 priority. Each track is live from its newest stored group and serves older
 groups from the store on request, with no max age, so the whole recording stays
-reachable. A recording still being made is followed, checked every `--refresh`
+reachable. A recording still being made is followed, checked every `--refresh` while read
 (default 1 s), until `export archive` marks it complete; one whose export
 stopped early stays live, so a fetch past its newest stored group waits for one
 that never comes until the reader gives up. It refuses a prefix with no recording, or with keys

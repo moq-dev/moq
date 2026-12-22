@@ -42,7 +42,8 @@ pub struct ImportArgs {
 	/// One recorded broadcast: the `<broadcast>/@<token>` key prefix `export archive` wrote.
 	pub store: Url,
 
-	/// How often a recording still growing is checked for new objects and tracks. Defaults to 1s.
+	/// How often a recording still growing is checked for new objects and tracks while it is
+	/// being read. Defaults to 1s.
 	#[usage(long)]
 	pub refresh: Option<moq_tokio::cli::Duration>,
 }
