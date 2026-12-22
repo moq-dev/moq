@@ -60,6 +60,18 @@ pub fn same(case: &Case, report: &Report) {
 				}
 			}
 		}
+		// A group still open may yet reach the time a read starts at, until its own hop hears that
+		// something else rules the time out.
+		if let Request::Subscribe(subscription) = &read.read
+			&& let Start::Time(time) = subscription.ranges[0].start
+			&& let Some((start, group)) = report.truth.groups.range(..=time).next_back()
+			&& group.end.as_ref().is_none_or(|end| end.at >= read.at)
+			&& group.reach() <= time
+		{
+			for said in [&mut direct, &mut cold, &mut warm] {
+				said.groups.remove(start);
+			}
+		}
 		// Each hop judges a live join's own max age by when groups reached it, so a warm one may
 		// serve what a cold one, further along, gives up or cuts short.
 		if let Some(max_age) = read.widest() {
