@@ -1211,6 +1211,8 @@ interface Hooks {
 	poolTrack: (producer: Producer, pool: Pool) => void;
 	/** How many runs a track's own publisher keeps settled past its last append. Tests only. */
 	producedRuns: (producer: Producer) => number;
+	/** How many exact fill-drop records a track retains. Tests only. */
+	fillDropRuns: (producer: Producer) => number;
 	/** Counts of retained publisher skip runs and freshness deadlines for cache tests. */
 	skipHistory: (producer: Producer) => { fresh: number; retired: number };
 	/**

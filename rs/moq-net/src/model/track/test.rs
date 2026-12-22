@@ -12766,7 +12766,7 @@ fn finish_ends_past_its_own_drops() {
 		assert_eq!(items(&mut ordered), read, "{name}: ends with the handle held");
 	}
 
-	// Fill misses above the newest group widen `dropped_span`, but the keys between them the
+	// Fill misses above the newest group retain exact records, but the keys between them the
 	// finish skips are skipped, not reported lost.
 	let producer = track_producer("test", None);
 	let requests = producer.requests();
@@ -24527,8 +24527,8 @@ fn publisher_skip_boundary_settles_retired_skips_inside_a_lost_span() {
 	state.record_lost(7..8);
 	state.settle_run(3..8);
 	assert!(state.skipped(5));
-	assert!(!state.skipped(4));
-	assert!(!state.skipped(6));
+	assert!(state.skipped(4));
+	assert!(state.skipped(6));
 }
 
 /// A debt can shed every withdrawable run and none of the final ones.
@@ -25893,6 +25893,65 @@ fn an_append_keeps_a_fill_drop_the_cache_forgot() {
 	let producer = fill_dropped_below_five();
 	producer.append_key(8).unwrap().finish().unwrap();
 	assert_eq!(drops_of(&producer), [(0..5, Hole::Drop), (6..8, Hole::Skip)]);
+}
+
+/// Keys between two separate fill drops were never asked for, so an append past both skips them.
+#[test]
+#[cfg(feature = "async")]
+fn an_append_skips_between_fill_drops_the_cache_forgot() {
+	let producer = track_producer("test", Info::timed());
+	producer.append_key(0).unwrap().finish().unwrap();
+	{
+		let mut state = producer.modify().unwrap();
+		for run in [2..3, 8..9] {
+			state.record_lost(run.clone());
+			state.drop_groups(run, Hole::Drop);
+		}
+	}
+	producer.forget_drops(2..3);
+	producer.forget_drops(8..9);
+	producer.append_key(10).unwrap().finish().unwrap();
+	assert_eq!(
+		drops_of(&producer),
+		[
+			(1..2, Hole::Skip),
+			(2..3, Hole::Drop),
+			(3..8, Hole::Skip),
+			(8..9, Hole::Drop),
+			(9..10, Hole::Skip)
+		]
+	);
+}
+
+/// Fill drops stay exact up to the cap, then become the one span holding them all.
+#[test]
+fn fill_drop_records_collapse_past_the_cap() {
+	let producer = track_producer("test", Info::timed());
+	let mut state = producer.modify().unwrap();
+	let cap = production::MAX_FILL_DROPS as u64;
+	let record = |key: u64| 2 * key..2 * key + 1;
+	for key in 0..cap {
+		state.record_lost(record(key));
+	}
+	assert!(
+		state
+			.data
+			.production
+			.fill_drops
+			.iter()
+			.cloned()
+			.eq((0..cap).map(record))
+	);
+	state.record_lost(record(cap));
+	assert!(
+		state
+			.data
+			.production
+			.fill_drops
+			.iter()
+			.cloned()
+			.eq(std::iter::once(0..2 * cap + 1))
+	);
 }
 
 /// A fill split off for a group's later frames keeps that group owed after the last

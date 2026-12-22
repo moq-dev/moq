@@ -460,8 +460,8 @@ test("publisher skip boundary settles a retired skip inside a lost span", async 
 		requests.close();
 		const reader = producer.subscribe(withMax({ delay: { max: null } }));
 		expect(reader.isSkipped(5n, 6n)).toBe(true);
-		expect(reader.isSkipped(4n, 5n)).toBe(false);
-		expect(reader.isSkipped(6n, 7n)).toBe(false);
+		expect(reader.isSkipped(4n, 5n)).toBe(true);
+		expect(reader.isSkipped(6n, 7n)).toBe(true);
 		reader.close();
 		producer.close();
 	});
