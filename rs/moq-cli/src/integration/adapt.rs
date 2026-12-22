@@ -426,7 +426,7 @@ async fn a_slow_viewer_slows_only_what_it_reads(publisher: Publisher, fast: View
 	let slow_audio = slow.audio().await;
 	// Long enough for the slow session's estimate to find the bottleneck.
 	kio::clock::sleep(SETTLE).await;
-	let alone = video.settle(|_| true).await;
+	let alone = video.settle(|size| size > full).await;
 	assert!(!slow_audio.seen().is_empty(), "the slow viewer heard nothing");
 
 	let slow_video = slow.video().await;
