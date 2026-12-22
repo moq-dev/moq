@@ -303,7 +303,7 @@ impl DmaBuf {
 		Self::adopt(layout, Arc::new(ExternalDmaBuf { fd, _owner: owner }))
 	}
 
-	#[cfg(any(test, feature = "vaapi", feature = "pipewire"))]
+	#[cfg(any(test, feature = "vaapi", feature = "v4l2", feature = "pipewire"))]
 	pub(crate) fn adopt(layout: DmaBufLayout, inner: Arc<dyn DmaBufFrame>) -> Result<Self, Error> {
 		let DmaBufLayout {
 			format,
@@ -389,7 +389,10 @@ impl DmaBuf {
 }
 
 /// The format, tiling, and plane layout of an external DMA-BUF.
-#[cfg(all(target_os = "linux", any(test, feature = "vaapi", feature = "pipewire")))]
+#[cfg(all(
+	target_os = "linux",
+	any(test, feature = "vaapi", feature = "v4l2", feature = "pipewire")
+))]
 #[derive(Clone, Debug)]
 pub(crate) struct DmaBufLayout {
 	/// DRM fourcc describing the pixel format.
