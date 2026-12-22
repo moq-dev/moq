@@ -21,9 +21,8 @@ new wire stream type, conversion machinery, and a new grant surface, and
 would not use. Client/server flows stay on plain two-track sockets
 (`.server` / `.client`), documented in the standalone draft
 `draft-lcurley-moq-socket`
-([moq-dev/moq#9817](https://github.com/moq-dev/moq/pull/9817)). Bounding a
-1:1 socket's per-hop cache is
-[unbounded groups](/quest/0.22.x/unbounded-groups/README.md)' job.
+([moq-dev/moq#9817](https://github.com/moq-dev/moq/pull/9817)). A group
+copy's 32 MB live tail bounds a 1:1 socket's per-hop cache.
 ✅ Landing order (maintainer, 2026-11-28): downstream planning references
 that read this epic's absence as "PROXY shipped" go first (rejected: delete
 first and update them after). Its three children were deleted in this

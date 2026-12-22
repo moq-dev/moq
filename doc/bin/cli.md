@@ -429,7 +429,7 @@ on audio-only broadcasts. Repeat the flag for more targets. Choose `mono` (1) or
 `stereo` (2), as in `layout=mono` or `bitrate=96000,layout=stereo`.
 Each language and label keeps its originals. A source with the requested codec
 and layout suffices if it meets the bitrate cap. Use `--no-video-rungs` to
-reference the original video without opening video codecs on this host. AAC output requires macOS or Windows. Linux supports Opus and PCM. Linux AAC support awaits the clean-room `kodecs-aac` encoder.
+reference the original video without opening video codecs on this host. AAC output requires macOS or Windows. Linux supports Opus and PCM. Linux has no AAC encoder yet.
 
 Video rung sizes are the coded frame's short side. A 1080x1920 portrait source
 produces 720x1280 and 360x640 rungs. Catalog rotation is preserved.
@@ -529,7 +529,7 @@ prefix `export archive` wrote, as an ordinary broadcast under a new identity: ev
 track, the catalog included, with its original groups, frames, timescale, and
 priority. Each track is live from its newest stored group and serves older
 groups from the store on request, with no max age, so the whole recording stays
-reachable. A recording still being made is followed, checked every `--refresh`
+reachable. A recording still being made is followed, checked every `--refresh` while read
 (default 1 s), until `export archive` marks it complete; one whose export
 stopped early stays live, so a fetch past its newest stored group waits for one
 that never comes until the reader gives up. It refuses a prefix with no recording, or with keys

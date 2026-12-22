@@ -102,7 +102,14 @@ async fn warmed(seed: u64, stage: &std::cell::Cell<&'static str>) -> String {
 	let network = Network::new(seed);
 	let auth = memory::public(&[""], &[], &[]);
 	let cluster_a = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
-	let a = serve_on(&network, SocketAddr::new(ip(1), PORT), &cluster_a, &auth, &[lite07()]).await;
+	let a = serve_on(
+		&network,
+		SocketAddr::new(ip(1), PORT),
+		&cluster_a,
+		&auth,
+		speaking(&[lite07()]),
+	)
+	.await;
 	let (b, _cluster_b) = peered(&network, &a, &auth, &[lite07()]).await;
 	let reader_ip = ip(5);
 	for (client, relay) in [(PUBLISHER, &a), (SUBSCRIBER, &b), (reader_ip, &b)] {
@@ -201,7 +208,7 @@ async fn peered(
 		connect.version = versions.to_vec();
 	}
 	let cluster = memory::start(memory::spawn_cluster(options), connect).await;
-	let relay = serve_on(network, b, &cluster, auth, versions).await;
+	let relay = serve_on(network, b, &cluster, auth, speaking(versions)).await;
 	lossy(network, peer, a.addr);
 	(relay, cluster)
 }
@@ -215,18 +222,25 @@ pub(crate) struct Relay {
 /// Serve `cluster` on `addr` through `auth`: each session the server accepts runs a relay
 /// [`Connection`] on its own simulator task.
 pub(crate) async fn serve(network: &Network, addr: SocketAddr, cluster: &cluster::Cluster, auth: &auth::Auth) -> Relay {
-	serve_on(network, addr, cluster, auth, &[]).await
+	serve_on(network, addr, cluster, auth, moq_tokio::server::Config::default()).await
 }
 
-/// [`serve`] accepting only `versions`, or the default ones when empty.
+/// A server accepting only `versions`, or the default ones when empty.
+fn speaking(versions: &[moq_net::Version]) -> moq_tokio::server::Config {
+	let mut config = moq_tokio::server::Config::default();
+	config.listen.version = versions.to_vec();
+	config
+}
+
+/// [`serve`] listening with `config`.
 async fn serve_on(
 	network: &Network,
 	addr: SocketAddr,
 	cluster: &cluster::Cluster,
 	auth: &auth::Auth,
-	versions: &[moq_net::Version],
+	config: moq_tokio::server::Config,
 ) -> Relay {
-	let (mut listener, relay) = listen(network, addr, versions).await;
+	let (mut listener, relay) = listen(network, addr, config).await;
 	let (cluster, auth) = (cluster.clone(), auth.clone());
 	drop(kio::clock::sim::spawn(async move {
 		while let Ok(request) = listener.accept().await {
@@ -237,12 +251,13 @@ async fn serve_on(
 	relay
 }
 
-/// A QUIC listener on `addr`, with a generated certificate, accepting only `versions`, or
-/// the default ones when empty
-async fn listen(network: &Network, addr: SocketAddr, versions: &[moq_net::Version]) -> (moq_tokio::Listener, Relay) {
+/// A QUIC listener on `addr`, with a generated certificate and the rest of `config`
+async fn listen(
+	network: &Network,
+	addr: SocketAddr,
+	mut config: moq_tokio::server::Config,
+) -> (moq_tokio::Listener, Relay) {
 	let _ = rind_rustls::default_provider().install_default();
-	let mut config = moq_tokio::server::Config::default();
-	config.listen.version = versions.to_vec();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.sim = Some(network.host(addr.ip()));
@@ -262,7 +277,7 @@ fn a_drain_waits_on_no_vanished_peer() {
 		let auth = memory::public(&[""], &[], &[]);
 		let cluster = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
 		let (trigger, observer) = moq_relay::shutdown::Observer::new(Duration::ZERO);
-		let (mut listener, relay) = listen(&network, addr, &[]).await;
+		let (mut listener, relay) = listen(&network, addr, moq_tokio::server::Config::default()).await;
 		let served = kio::clock::sim::spawn(async move {
 			let accept = async {
 				while let Ok(request) = listener.accept().await {
@@ -376,27 +391,25 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 
 /// A client on the host at `ip`, trusting `relay`'s certificate
 fn client(network: &Network, ip: IpAddr, relay: &Relay) -> moq_tokio::Client {
-	client_with(network, ip, relay, moq_tokio::connect::Config::default())
+	client_with(network, ip, relay, moq_tokio::client::Config::default())
 }
 
 /// [`client`] offering only `version`.
 fn client_on(network: &Network, ip: IpAddr, relay: &Relay, version: moq_net::Version) -> moq_tokio::Client {
-	let mut connect = moq_tokio::connect::Config::default();
-	connect.version = vec![version];
-	client_with(network, ip, relay, connect)
+	let mut config = moq_tokio::client::Config::default();
+	config.connect.version = vec![version];
+	client_with(network, ip, relay, config)
 }
 
-/// [`client`] dialing with `connect`.
+/// [`client`] with the rest of `config`.
 fn client_with(
 	network: &Network,
 	ip: IpAddr,
 	relay: &Relay,
-	mut connect: moq_tokio::connect::Config,
+	mut config: moq_tokio::client::Config,
 ) -> moq_tokio::Client {
-	connect.bind = Some(SocketAddr::new(ip, CLIENT_PORT));
-	connect.tls.fingerprint = relay.fingerprints.clone();
-	let mut config = moq_tokio::client::Config::default();
-	config.connect = connect;
+	config.connect.bind = Some(SocketAddr::new(ip, CLIENT_PORT));
+	config.connect.tls.fingerprint = relay.fingerprints.clone();
 	config.sim = Some(moq_tokio::client::Sim::Host(network.host(ip)));
 	config.init().expect("init client")
 }
@@ -435,22 +448,24 @@ const CHUNK: usize = 8 * 1024;
 /// connection window fills with bytes nobody takes and the transport evicts the stream.
 #[test]
 fn a_group_carries_a_bulk_transfer_losslessly() {
-	memory::run(|| bulk(1, CHUNK, BULK));
+	memory::run(|| bulk(1, CHUNK, BULK, None));
 }
 
 /// Many groups on one connection each carry a bulk transfer without loss, every one read
 /// slower than it is written, so every hop has all of them paused at once. A group that
-/// could not pause would read on and shed past the live tail before its reader got far.
+/// could not pause would read on, which the bytes each hop carried show.
 #[test]
 fn concurrent_groups_carry_bulk_transfers_losslessly() {
-	memory::run(|| bulk(SESSIONS, 64 * 1024, 1024 * 1024));
+	memory::run(|| bulk(SESSIONS, 64 * 1024, 1024 * 1024, Some(WINDOW)));
 }
 
 /// Replay the seed that exposed the relay wakeup regression. The sweep supplies
 /// `KIO_SIM_SCHEDULE=random KIO_SIM_PROBE=1` when checking the probe diagnostic.
 #[test]
 fn concurrent_groups_carry_bulk_transfers_losslessly_seeded() {
-	memory::run_seeded(2427050527938544249, || bulk(SESSIONS, 64 * 1024, 1024 * 1024));
+	memory::run_seeded(2427050527938544249, || {
+		bulk(SESSIONS, 64 * 1024, 1024 * 1024, Some(WINDOW))
+	});
 }
 
 /// [`concurrent_groups_carry_bulk_transfers_losslessly`] at [`MANY`] sessions, past what any
@@ -463,14 +478,20 @@ fn concurrent_groups_carry_bulk_transfers_losslessly_seeded() {
 #[test]
 #[ignore = "a hundred bulk transfers, about a minute in debug: run in release by `just rs quic-sim`"]
 fn many_groups_carry_their_highest_priorities_losslessly() {
-	memory::run(|| bulk(MANY, 64 * 1024, 1024 * 1024));
+	memory::run(|| bulk(MANY, 64 * 1024, 1024 * 1024, None));
 }
 
 /// How many bulk transfers share one connection in
-/// [`concurrent_groups_carry_bulk_transfers_losslessly`]: past the two that pause when each
-/// paused stream holds its whole stream window, which evicts one. Each costs the same CPU to
-/// simulate, about 8 MiB per hop before its ingest pauses, so more is left to [`MANY`].
+/// [`concurrent_groups_carry_bulk_transfers_losslessly`]: past the two that fit half the
+/// connection window when each paused stream holds its whole [`WINDOW`]. Each costs the same
+/// CPU to simulate, about 6 MiB into the relay and 3 MiB out before it pauses, so more is left
+/// to [`MANY`].
 const SESSIONS: usize = 3;
+
+/// The stream receive window in [`concurrent_groups_carry_bulk_transfers_losslessly`], a
+/// quarter of the connection's. A hop reads about twice it ahead of a slow reader, so it also
+/// sets how many bytes the run simulates.
+const WINDOW: u64 = moq_tokio::quic::DEFAULT_RECEIVE_WINDOW / 4;
 
 /// How many share one in [`many_groups_carry_their_highest_priorities_losslessly`]. Past a
 /// couple of hundred, the frames in flight at once each hold credit until they seal, and that
@@ -488,11 +509,29 @@ const LOSSLESS: usize = 12;
 /// has publisher priority `i - 128`, ordered for up to 256 tracks: the [`LOSSLESS`] highest
 /// must arrive whole, and a lower one may end early with an error but never delivers a wrong
 /// frame.
-async fn bulk(tracks: usize, chunk: usize, read: usize) {
+///
+/// Every endpoint grants each stream `window`, or the default when `None`. With one set, every
+/// track must also pause on both hops, having carried no more than its reader's pace allows.
+async fn bulk(tracks: usize, chunk: usize, read: usize, window: Option<u64>) {
+	// Every hop carries what is read. On each, a group also reads ahead of the next hop by its
+	// stream's window and as much again for the credit it gives up, and all of them hold at
+	// most the connection window besides.
+	let paced = window.map(|window| {
+		let least = (tracks * read) as u64;
+		let ahead = tracks as u64 * 2 * window + moq_tokio::quic::DEFAULT_RECEIVE_WINDOW;
+		(least..=least + 2 * ahead, least..=least + ahead)
+	});
 	let network = Network::new(0);
 	let auth = memory::public(&[""], &[], &[]);
 	let cluster = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
-	let relay = serve(&network, SocketAddr::new(ip(1), PORT), &cluster, &auth).await;
+	let mut server = moq_tokio::server::Config::default();
+	server.quic.stream_receive_window = window;
+	let relay = serve_on(&network, SocketAddr::new(ip(1), PORT), &cluster, &auth, server).await;
+	let client = |ip| {
+		let mut config = moq_tokio::client::Config::default();
+		config.quic.stream_receive_window = window;
+		client_with(&network, ip, &relay, config)
+	};
 
 	let origin = moq_tokio::origin::spawn();
 	let broadcast = origin
@@ -511,14 +550,18 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 		})
 		.collect();
 	broadcast.announce().expect("announce");
-	let _publisher = client(&network, PUBLISHER, &relay)
+	let publisher = client(PUBLISHER)
 		.with_publisher(&origin)
-		.connect(url(&relay));
+		.connect(url(&relay))
+		.await
+		.expect("connect the publisher");
 
 	let viewer = moq_tokio::origin::spawn();
-	let _subscriber = client(&network, SUBSCRIBER, &relay)
+	let subscriber = client(SUBSCRIBER)
 		.with_subscriber(viewer.clone())
-		.connect(url(&relay));
+		.connect(url(&relay))
+		.await
+		.expect("connect the subscriber");
 
 	let write = |mut track: moq_net::track::Producer| async move {
 		while track.subscription_changed().await.unwrap().is_none() {}
@@ -601,4 +644,19 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 	})
 	.await
 	.expect("the transfer stalled");
+
+	let Some((ingest, delivery)) = paced else { return };
+	// The first read asks for a fresh sample, which the session takes before time moves on.
+	let (publisher, subscriber) = (publisher.monitor(), subscriber.monitor());
+	let _ = (publisher.stats(), subscriber.stats());
+	kio::clock::sleep(Duration::from_millis(1)).await;
+	let ingested = publisher.stats().and_then(|stats| stats.bytes_sent);
+	let delivered = subscriber.stats().and_then(|stats| stats.bytes_received);
+	for (hop, bytes, paced) in [("ingested", ingested, ingest), ("delivered", delivered, delivery)] {
+		let bytes = bytes.expect("the session counts bytes");
+		assert!(
+			paced.contains(&bytes),
+			"{hop} {bytes} bytes, outside {paced:?}: past it, a track never paused"
+		);
+	}
 }

@@ -31,8 +31,8 @@ Previous run: [moq-dev/moq#12746](https://github.com/moq-dev/moq/pull/12746)
   `19b68cf50a` (2026-12-13) until
   [moq-dev/moq#12749](https://github.com/moq-dev/moq/issues/12749) restores the
   Weekly upload; read any newer weekly paired comparison first.
-- The Instructions workflow's `kixel-metrics` artifacts (30-day retention,
-  `ubuntu-24.04`) are the regression signal. Counts compare only within one
+- The Instructions workflow's counts (`ubuntu-24.04`), which `quest query` reads
+  as job `instructions`, are the regression signal. Counts compare only within one
   swole fingerprint (the simulated CPU changed between 2026-12-13 and
   2026-12-20) and one swole `PROTOCOL` (`0.1.3` until
   `5cbbd4d66f`, then `549d8cb`, then `0.2.0` from `695c1770c5`). Across either

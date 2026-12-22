@@ -327,8 +327,8 @@ module text ''
 # workspace crate's license file (any case) may add a text of its own.
 module notices '^(Cargo\.(toml|lock)|rs/[^/]+/Cargo\.toml|notices/.*|about\.toml|sh/notices\.sh|LICENSE-APACHE)$|^rs/.*/([Ll][Ii][Cc][Ee][Nn][CcSs][Ee]|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]|[Cc][Oo][Pp][Yy][Rr][Ii][Gg][Hh][Tt]|[Nn][Oo][Tt][Ii][Cc][Ee]|[Pp][Aa][Tt][Ee][Nn][Tt][Ss])[^/]*$' \
     tools='cargo cargo-about'
-# deny.toml alone can only move its bans, which `rs lint` runs on every Rust
-# diff, so it runs those rather than the Rust build.
+# deny.toml alone can only move its bans and licenses, which `rs lint` checks on
+# every Rust diff, so it checks those rather than running the Rust build.
 module deny '^deny\.toml$' \
     tools='cargo cargo-deny'
 # No tracked `[patch]` or `paths` override: builds resolve what crates.io users get.
@@ -530,7 +530,7 @@ files() {
 }
 
 # Whether a module's quest.toml task runs through `quest test`, which skips it
-# while its inputs match a pass this user recorded on this host: in the dev
+# while its inputs match a pass from this host or the shared cache: in the dev
 # shell with Nix and Quest on PATH. GitHub Actions runs each
 # module's own command instead, so the merge queue checks everything it
 # selects, as it does for a memo module, and so does a host toolchain.

@@ -22,16 +22,12 @@ fn presence(registry: &stats::Registry, tier: &str) -> stats::Presence {
 /// Exchange SDP directly with the gateway, then use real UDP on both sides.
 /// Only the client knows a candidate at first, so the mux has a route before
 /// the server's first check is answered.
-async fn connect(
+pub(super) async fn negotiate(
 	server: &Server,
 	origin: &moq_net::origin::Producer,
 	registry: &stats::Registry,
 	direction: Direction,
-) -> (
-	ice::Agent,
-	str0m::media::Mid,
-	tokio::task::JoinHandle<crate::Result<()>>,
-) {
+) -> (ice::Agent, str0m::media::Mid, server::Response) {
 	let socket = crate::session::bind_udp(Default::default())
 		.await
 		.unwrap()
@@ -58,8 +54,22 @@ async fn connect(
 	.unwrap();
 	let answer = str0m::change::SdpAnswer::from_sdp_string(&response.answer).unwrap();
 	rtc.sdp_api().accept_answer(pending, answer).unwrap();
+	(ice::Agent::new(rtc, socket).unwrap(), mid, response)
+}
+
+/// [`negotiate`], then run the session until the client connects.
+async fn connect(
+	server: &Server,
+	origin: &moq_net::origin::Producer,
+	registry: &stats::Registry,
+	direction: Direction,
+) -> (
+	ice::Agent,
+	str0m::media::Mid,
+	tokio::task::JoinHandle<crate::Result<()>>,
+) {
+	let (mut agent, mid, response) = negotiate(server, origin, registry, direction).await;
 	let task = tokio::spawn(response.run());
-	let mut agent = ice::Agent::new(rtc, socket).unwrap();
 	while !agent.rtc().is_connected() {
 		agent.next().await.unwrap();
 	}

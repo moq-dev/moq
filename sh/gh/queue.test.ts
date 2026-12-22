@@ -595,7 +595,7 @@ for (const checkout of request.steps.filter((step: { uses?: string }) => step.us
 }
 
 // Platform runs its native suites over every package, and Nightly runs it on main.
-assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "windows"]);
+assert.deepEqual(Object.keys(platform.jobs).sort(), ["macos", "post", "windows"]);
 assert.equal(nightly.jobs.platform.uses, "./.github/workflows/platform.yml");
 assert.deepEqual(platform.on.push.branches, ["release"]);
 

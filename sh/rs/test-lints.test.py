@@ -156,6 +156,33 @@ class TestLints(unittest.TestCase):
         )
         self.assertEqual(result.stdout.strip(), "None")
 
+    def test_nextest_wrapper_keeps_every_runs_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target, reports = Path(directory) / "target", Path(directory) / "reports"
+            junit = target / "nextest" / "ci" / "junit.xml"
+            junit.parent.mkdir(parents=True)
+            junit.write_text("stale")
+            env = dict(
+                os.environ,
+                LOCAL_SUPERVISED="1",
+                GITHUB_ACTIONS="true",
+                RUNNER_ENVIRONMENT="self-hosted",
+                CARGO_TARGET_DIR=str(target),
+                NEXTEST_PROFILE="ci",
+                NEXTEST_REPORTS=str(reports),
+            )
+
+            def run(script):
+                command = ["bash", "sh/rs/nextest.sh", "bash", "-c", script, "run", str(junit)]
+                return subprocess.run(command, cwd=ROOT, env=env, capture_output=True).returncode
+
+            # A run that writes no report keeps none, not the last run's, but still takes its number.
+            self.assertEqual(run("exit 101"), 101)
+            self.assertEqual(run('echo first >"$1"'), 0)
+            self.assertEqual(run('echo second >"$1"; exit 100'), 100)
+            kept = {str(path.relative_to(reports)): path.read_text() for path in reports.rglob("*.xml")}
+            self.assertEqual(kept, {"nextest-2/junit.xml": "first\n", "nextest-3/junit.xml": "second\n"})
+
 
 if __name__ == "__main__":
     unittest.main()
