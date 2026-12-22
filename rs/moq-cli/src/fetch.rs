@@ -1,7 +1,6 @@
 //! `moq fetch`: write one group of a track to stdout, the MoQ counterpart of the
 //! relay's HTTP `/fetch/<broadcast>/<track>?group=N`.
 
-use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -15,9 +14,6 @@ use crate::args::MoqSide;
 /// How long discovery, lookup, and every frame read may take in total, matching
 /// the relay's HTTP `/fetch`.
 const TIMEOUT: Duration = Duration::from_secs(30);
-
-/// How long to look for names to suggest, so a slow listing never holds up the diagnostic itself.
-const SUGGEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Read one group of a track and write it to stdout.
 #[derive(usage_rs::Args, Clone)]
@@ -109,14 +105,8 @@ async fn fetch(
 
 	// The session above hears only about `broadcast`, so names to suggest take another, which
 	// lists only what the relay lets this token see.
-	let suggest = async {
-		let path = moq_net::Path::new(&broadcast).ok()?;
-		let origin = moq_tokio::origin::spawn();
-		let connection = client.clone().with_subscriber(origin.clone()).connect(url).await.ok()?;
-		let nearby = crate::follow::unannounced(&origin.consume(), &path).await;
-		let _ = connection.close().await;
-		nearby
-	};
+	let path = moq_net::Path::new(&broadcast)?;
+	let suggest = crate::follow::suggest(client.clone(), url, &path);
 	let result = fetch_from(
 		Request {
 			args,
@@ -152,7 +142,7 @@ struct Request<'a> {
 async fn fetch_from(
 	request: Request<'_>,
 	setup: impl std::future::Future<Output = anyhow::Result<(moq_net::origin::Producer, Option<moq_tokio::Connection>)>>,
-	suggest: impl std::future::Future<Output = Option<Vec<String>>>,
+	suggest: impl std::future::Future<Output = Vec<String>>,
 	out: &mut (impl AsyncWrite + Unpin),
 ) -> anyhow::Result<()> {
 	let Request { args, path, deadline } = request;
@@ -176,31 +166,16 @@ async fn fetch_from(
 			Some(found) => found,
 			None => {
 				// The peer's initial announcements decide whether a route covers the path.
-				let announced = kio::wait(|waiter| match following.poll_available(waiter) {
-					Poll::Ready(available) => Poll::Ready(Some(available)),
-					Poll::Pending => following.poll_synced(waiter).map(|()| None),
-				})
-				.await;
-				let available = match announced {
+				let available = match crate::follow::announced(&mut following).await {
 					Some(available) => available,
 					None => {
 						let path = moq_net::Path::new(path)?;
-						let nearby = async {
-							// A hidden name is only ever asked for exactly.
-							match path.is_hidden() {
-								true => Vec::new(),
-								false => match kio::clock::timeout(SUGGEST_TIMEOUT, suggest).await {
-									Ok(nearby) => nearby.unwrap_or_default(),
-									Err(_) => Vec::new(),
-								},
-							}
-						};
 						if !args.wait {
 							let next = "pass --wait to wait for it";
-							anyhow::bail!(crate::follow::describe(&path, next, &nearby.await));
+							anyhow::bail!(crate::follow::describe(&path, next, &suggest.await));
 						}
 						let warn = async {
-							tracing::warn!("{}", crate::follow::describe(&path, "waiting", &nearby.await));
+							tracing::warn!("{}", crate::follow::describe(&path, "waiting", &suggest.await));
 							std::future::pending().await
 						};
 						tokio::select! {
@@ -334,7 +309,7 @@ mod tests {
 					deadline: Instant::now().saturating_add(timeout),
 				},
 				std::future::ready(Ok((self.origin.clone(), None))),
-				std::future::ready(Some(vec!["demo".to_string()])),
+				std::future::ready(vec!["demo".to_string()]),
 				&mut out,
 			)
 			.await;
@@ -709,7 +684,7 @@ mod tests {
 				tokio::time::advance(TIMEOUT / 2).await;
 				Ok((fixture.origin.clone(), None))
 			},
-			std::future::ready(None),
+			std::future::ready(Vec::new()),
 			&mut out,
 		)
 		.await;
@@ -733,7 +708,7 @@ mod tests {
 				deadline: started.saturating_add(TIMEOUT),
 			},
 			std::future::pending(),
-			std::future::ready(None),
+			std::future::ready(Vec::new()),
 			&mut Vec::new(),
 		)
 		.await;

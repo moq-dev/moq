@@ -2,7 +2,7 @@
 //! says about a broadcast nobody announced.
 #![cfg(unix)]
 
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, task::Poll, time::Duration};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Child;
@@ -148,7 +148,8 @@ async fn listening_export_drains_publishers_on_sigterm() {
 }
 
 /// A viewer publishing the feedback the catalog solicits stays connected, though a stdin import
-/// never reads it: the grant covers it, and a viewer publishing outside its grant closes.
+/// never reads it: the grant covers it, and a viewer publishing outside its grant closes. It is
+/// shared with no other session, where it could fall outside that session's own grant.
 #[tokio::test]
 async fn listening_import_accepts_the_feedback_it_solicits() {
 	let listening = listen("import", &[], &["--echo-path", "viewers"]).await;
@@ -177,6 +178,17 @@ async fn listening_import_accepts_the_feedback_it_solicits() {
 	};
 	assert!(grant.publish.matches("viewers/alice.echo"), "{grant:?}");
 	assert!(!grant.publish.matches("demo.hang"), "{grant:?}");
+	let (_other, listed) = connects(&listening, "import").await;
+	let mut listed = listed.announced();
+	let synced = kio::wait(|waiter| {
+		while let Poll::Ready(event) = listed.poll_next(waiter) {
+			if let moq_net::announce::Event::Present(route) = event.expect("the listing ended") {
+				assert_ne!(route.prefix.as_str(), "viewers/alice.echo", "relayed to another viewer");
+			}
+		}
+		listed.poll_synced(waiter)
+	});
+	kio::clock::timeout(TIMEOUT, synced).await.unwrap();
 	// The grant is judged before a second exchange on the session could complete.
 	let draining = connection.draining().unwrap();
 	listening.signal();

@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin, task::Poll};
+use std::{future::Future, pin::Pin, task::Poll, time::Duration};
 
 use moq_mux::catalog::CatalogFormat;
 
@@ -94,48 +94,93 @@ pub async fn serving(
 	Ok(Follower::new(origin, path, stop)?.source(format).await)
 }
 
+/// How long to look for names to suggest, so a slow listing never holds up the diagnostic itself.
+const SUGGEST_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Warn once if `path` is not announced when `connection` first establishes, then wait forever:
 /// run it beside whatever waits for the path, which otherwise shows nothing after `connected`.
+/// `client` dials `url` again for the names to suggest; see [`suggest`].
 pub async fn diagnose(
 	origin: moq_net::origin::Consumer,
 	path: moq_net::Path,
 	connection: moq_tokio::Connecting,
+	client: moq_tokio::Client,
+	url: url::Url,
 ) -> anyhow::Result<()> {
-	if let Some(nearby) = missing(&origin, &path, connection).await {
+	if let Some(nearby) = missing(&origin, &path, connection, suggest(client, url, &path)).await? {
 		tracing::warn!("{}", describe(&path, "waiting", &nearby));
 	}
 	std::future::pending().await
 }
 
-/// [`unannounced`] once `connection` establishes: an origin with no session yet has nothing to
-/// sync, so it would report every path missing. `None` if the dial fails, which its driver reports.
+/// The names `suggest` finds, once `connection` establishes and `path` turns out not to be
+/// announced: an origin with no session yet has nothing to sync, so it would report every path
+/// missing. `None` when it is announced, or if the dial fails, which its driver reports.
 async fn missing<T, E>(
 	origin: &moq_net::origin::Consumer,
 	path: &moq_net::Path,
 	connection: impl IntoFuture<Output = Result<T, E>>,
-) -> Option<Vec<String>> {
-	connection.await.ok()?;
-	unannounced(origin, path).await
+	suggest: impl Future<Output = Vec<String>>,
+) -> anyhow::Result<Option<Vec<String>>> {
+	if connection.await.is_err() {
+		return Ok(None);
+	}
+	match announced(&mut origin.follow(path, None)?).await {
+		Some(_) => Ok(None),
+		None => Ok(Some(suggest.await)),
+	}
+}
+
+/// What serves the followed path, or `None` once every session delivered its initial
+/// announcements and none covers it. Asks about that path alone, never the peer's whole listing.
+pub async fn announced(
+	following: &mut moq_net::origin::Following,
+) -> Option<moq_net::Result<Option<moq_net::broadcast::Consumer>>> {
+	kio::wait(|waiter| match following.poll_available(waiter) {
+		Poll::Ready(available) => Poll::Ready(Some(available)),
+		Poll::Pending => following.poll_synced(waiter).map(|()| None),
+	})
+	.await
+}
+
+/// The announced names closest to `path`, as far as `client` may see at `url`, or none when they
+/// cannot be listed in time.
+///
+/// Listed over a session of its own: a listing asked for on a long-lived one stays open while
+/// anything beneath it is wanted, delivering every broadcast the relay carries.
+pub async fn suggest(client: moq_tokio::Client, url: url::Url, path: &moq_net::Path) -> Vec<String> {
+	// A hidden name is only ever asked for exactly.
+	if path.is_hidden() {
+		return Vec::new();
+	}
+	let listing = async {
+		let origin = moq_tokio::origin::spawn();
+		let client = client.with_reconnect(false).with_subscriber(origin.clone());
+		let connection = client.connect(url).await.ok()?;
+		let nearby = nearby(&origin.consume(), path).await;
+		let _ = connection.close().await;
+		Some(nearby)
+	};
+	kio::clock::timeout(SUGGEST_TIMEOUT, listing)
+		.await
+		.ok()
+		.flatten()
+		.unwrap_or_default()
 }
 
 /// How many announced names a diagnostic suggests.
 const NEARBY: usize = 3;
 
-/// Wait for every session on `origin` to deliver its initial announcements, returning `None` once
-/// a route covers `path`, or the closest names that are announced when none does.
-pub async fn unannounced(origin: &moq_net::origin::Consumer, path: &moq_net::Path) -> Option<Vec<String>> {
-	// A hidden route covering a hidden path still counts, though it is never suggested.
-	let mut announced = origin.clone().with_hidden(path.is_hidden()).announced();
+/// The closest names to `path` among the initial announcements of every session on `origin`.
+async fn nearby(origin: &moq_net::origin::Consumer, path: &moq_net::Path) -> Vec<String> {
+	let mut announced = origin.announced();
 	let mut nearby: Vec<(usize, String)> = Vec::new();
 	kio::wait(|waiter| {
 		while let Poll::Ready(event) = announced.poll_next(waiter) {
 			match event {
 				Some(moq_net::announce::Event::Present(route)) => {
-					if path.has_prefix(&route.prefix) {
-						return Poll::Ready(None);
-					}
 					let name = route.prefix.as_str();
-					if route.prefix.is_hidden() || name.contains(char::is_control) {
+					if name.contains(char::is_control) {
 						continue;
 					}
 					if let Some(distance) = distance(path.as_str(), name) {
@@ -148,13 +193,13 @@ pub async fn unannounced(origin: &moq_net::origin::Consumer, path: &moq_net::Pat
 					nearby.retain(|(_, name)| name != route.prefix.as_str());
 				}
 				Some(_) => {}
-				None => return Poll::Ready(Some(())),
+				None => return Poll::Ready(()),
 			}
 		}
-		announced.poll_synced(waiter).map(Some)
+		announced.poll_synced(waiter)
 	})
-	.await?;
-	Some(nearby.into_iter().map(|(_, name)| name).collect())
+	.await;
+	nearby.into_iter().map(|(_, name)| name).collect()
 }
 
 /// "`cam` is not announced; waiting (nearby: `cam.hang`)". It may still exist, since an on-demand

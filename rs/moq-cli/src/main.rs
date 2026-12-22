@@ -228,10 +228,15 @@ impl Serving {
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
 			.flatten();
+		// Feedback no stage reads lands in an origin of its own: in the shared one it would be
+		// announced to every other session, and close an uplink whose grant does not cover it.
+		let (accepting, accepted) = match directions.consume.is_empty() {
+			true => (moq_tokio::origin::spawn(), &directions.feedback),
+			false => (origin.clone(), &directions.consume),
+		};
 		// Restrict the local origin before re-rooting it at the peer's grant.
-		let accepted = directions.consume.iter().chain(directions.feedback.iter()).cloned();
-		let subscribe = origin
-			.scope("", &accepted.collect())
+		let subscribe = accepting
+			.scope("", accepted)
 			.and_then(|origin| origin.scope(&token.root, &token.publish.path))
 			.ok();
 		if publish.is_none() && subscribe.is_none() {
@@ -500,8 +505,8 @@ async fn run() -> anyhow::Result<()> {
 struct Directions {
 	publish: bool,
 	consume: moq_net::Prefixes,
-	/// Where the published catalogs solicit viewer feedback. A listener accepts it there even
-	/// when no stage reads it, since a viewer publishing outside its grant closes its session.
+	/// Where the published catalogs may solicit viewer feedback that no stage reads. A listener
+	/// accepts and discards it, since a viewer publishing outside its grant closes its session.
 	feedback: moq_net::Prefixes,
 }
 
@@ -518,13 +523,17 @@ impl Directions {
 			match stage {
 				Command::Import(import) => {
 					directions.publish = true;
+					// A replay serves the recorded catalog, which may solicit feedback anywhere.
+					if matches!(import.source, args::ImportSource::Archive(_)) {
+						directions.feedback = moq_net::Prefixes::all();
+					}
 					if let Some(path) = &import.echo_path {
 						let prefix = feedback_prefix(&stage.broadcast(moq), &moq_net::path::Relative::new(path)?)?;
 						let prefix = moq_net::Prefix::try_from(prefix.as_str())?;
-						if import.source.is_capture() {
-							directions.consume.insert(prefix.clone());
-						}
-						directions.feedback.insert(prefix);
+						match import.source.is_capture() {
+							true => directions.consume.insert(prefix),
+							false => directions.feedback.insert(prefix),
+						};
 					}
 				}
 				Command::Export(export) => {
@@ -675,7 +684,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		..
 	} = spawn_moq(&moq, &net, cluster.clone(), directions, &mut tasks).await?;
 	moq::notify_ready();
-	spawn_diagnose(&origin, &name, connection.as_ref(), &mut tasks)?;
+	spawn_diagnose(&moq, &origin, &name, client.as_ref(), connection.as_ref(), &mut tasks)?;
 
 	let echo = args.echo.clone().map(|name| report::EchoTarget {
 		origin: origin.clone(),
@@ -730,6 +739,15 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		}
 		moq::notify_ready();
 
+		for stage in &stages {
+			// `echo` and `archive` list a prefix rather than waiting for one broadcast.
+			if let Command::Export(export) = stage
+				&& !matches!(export.sink, ExportSink::Echo | ExportSink::Archive(_))
+			{
+				let name = stage.broadcast(&moq);
+				spawn_diagnose(&moq, &origin, &name, client.as_ref(), connection.as_ref(), &mut tasks)?;
+			}
+		}
 		let locals = spawn_stages(
 			&moq,
 			stages,
@@ -828,10 +846,6 @@ fn spawn_stages(
 				if export.sink.is_stdout() {
 					claim("stdout", &mut stdout, &name)?;
 				}
-				// `export echo` lists a prefix rather than waiting for one broadcast.
-				if !matches!(export.sink, ExportSink::Echo) {
-					spawn_diagnose(origin, &name, connection, tasks)?;
-				}
 				let ssrc = default_ssrc(moq.target.url.as_ref(), &name);
 				spawn_export(origin, export, name, ssrc, connection, tasks, finishing)?;
 			}
@@ -844,15 +858,22 @@ fn spawn_stages(
 /// Report the broadcast `name` missing once the `--connect` dial establishes; see
 /// [`follow::diagnose`]. With only a listener, no peer has been asked yet, so nothing is missing.
 fn spawn_diagnose(
+	moq: &MoqSide,
 	origin: &moq_net::origin::Producer,
 	name: &str,
+	client: Option<&moq_tokio::Client>,
 	connection: Option<&moq_tokio::Connecting>,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
-	if let Some(connection) = connection.cloned() {
+	if let (Some(url), Some(client), Some(connection)) = (&moq.target.url, client, connection) {
 		let path = moq_net::Path::new(name)?;
-		let origin = origin.consume();
-		tasks.spawn(async move { follow::diagnose(origin, path, connection).await });
+		tasks.spawn(follow::diagnose(
+			origin.consume(),
+			path,
+			connection.clone(),
+			client.clone(),
+			url.clone(),
+		));
 	}
 	Ok(())
 }
@@ -1616,6 +1637,32 @@ mod tests {
 		assert_eq!(reason, moq_auth::lease::Reason::Shutdown);
 	}
 
+	/// A listener accepts feedback wherever a catalog it serves may solicit it, and shares only
+	/// what a stage reads.
+	#[test]
+	fn directions_accept_solicited_feedback() {
+		let viewers: moq_net::Prefixes = ["viewers".parse::<moq_net::Prefix>().unwrap()]
+			.into_iter()
+			.collect();
+		let none = moq_net::Prefixes::default;
+		for (stage, consume, feedback) in [
+			(["import", "ts"].as_slice(), none(), none()),
+			(&["import", "--echo-path", "viewers", "ts"], none(), viewers),
+			(
+				&["import", "archive", "file:///rec/@a"],
+				none(),
+				moq_net::Prefixes::all(),
+			),
+			(&["export", "ts"], moq_net::Prefixes::all(), none()),
+		] {
+			let argv = ["moq", "--listen-tcp-bind", "127.0.0.1:0", "--broadcast", "room"];
+			let cli = Invocation::try_parse_from(argv.into_iter().chain(stage.iter().copied())).unwrap();
+			let directions = Directions::of(&cli.moq, &cli.stages).unwrap();
+			assert_eq!(directions.consume, consume, "{stage:?}");
+			assert_eq!(directions.feedback, feedback, "{stage:?}");
+		}
+	}
+
 	mod listen_admission {
 		use super::*;
 		use futures::FutureExt;
@@ -1727,6 +1774,10 @@ mod tests {
 				publish: true,
 				..Default::default()
 			};
+			let replay = || Directions {
+				feedback: moq_net::Prefixes::all(),
+				..import()
+			};
 			let echo = || Directions {
 				feedback: ["viewers".parse::<moq_net::Prefix>().unwrap()].into_iter().collect(),
 				..import()
@@ -1749,7 +1800,7 @@ mod tests {
 			let publisher = Some(Role::Publisher);
 			// What the listener serves, the client's role, the token at admission and its re-check,
 			// and what the client hears of each.
-			let cases: [Case; 7] = [
+			let cases: [Case; 8] = [
 				(import(), None, [OTHER, NARROW], [(&[], OTHER.1), (&[], NARROW.1)]),
 				(import(), None, [ALL, OTHER], [(&[], ALL.1), (&[], OTHER.1)]),
 				(both(), subscriber, [ALL, OTHER], [(&[], ALL.1), (&[], OTHER.1)]),
@@ -1757,6 +1808,7 @@ mod tests {
 				(both(), None, [OTHER, NARROW], [OTHER, NARROW]),
 				(export(), None, [OTHER, NARROW], [(OTHER.0, &[]), (NARROW.0, &[])]),
 				(echo(), None, [ALL, OTHER], [(&["viewers"], ALL.1), (&[], OTHER.1)]),
+				(replay(), None, [ALL, OTHER], [ALL, OTHER]),
 			];
 			for (index, (directions, role, [token, recheck], [heard, reheard])) in cases.into_iter().enumerate() {
 				let mut listening = Listening::start("10s", directions, role).await;

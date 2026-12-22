@@ -118,8 +118,10 @@ async fn a_dial_is_awaited_before_a_path_is_missing() {
 	let (connected, connection) = tokio::sync::oneshot::channel::<()>();
 	let (local, _sessions) = relayed(&relay).await;
 	let consumer = local.consume();
-	let missing =
-		tokio::spawn(async move { super::missing(&consumer, &moq_net::Path::from_static("cam"), connection).await });
+	let missing = tokio::spawn(async move {
+		let path = moq_net::Path::from_static("cam");
+		super::missing(&consumer, &path, connection, super::nearby(&consumer, &path)).await
+	});
 	kio::clock::sleep(Duration::from_secs(60)).await;
 	assert!(!missing.is_finished(), "judged the path while still dialing");
 
@@ -127,11 +129,13 @@ async fn a_dial_is_awaited_before_a_path_is_missing() {
 	let nearby = kio::clock::timeout(Duration::from_secs(1), missing)
 		.await
 		.unwrap()
+		.unwrap()
 		.unwrap();
 	assert_eq!(nearby, Some(vec!["cam.hang".to_string()]));
 }
 
-/// A route at or above the path serves it, so it is not missing. One beneath it does not.
+/// A route at or above the path serves it, so it is not missing, and nothing is listed. One
+/// beneath it does not.
 #[tokio::test(start_paused = true)]
 async fn a_covering_route_is_not_missing() {
 	let relay = moq_tokio::origin::spawn();
@@ -139,8 +143,17 @@ async fn a_covering_route_is_not_missing() {
 	let (local, _sessions) = relayed(&relay).await;
 	for (path, covered) in [("room", true), ("room/cam", true), ("roomy", false)] {
 		let path = moq_net::Path::new(path).unwrap();
-		let nearby = super::unannounced(&local.consume(), &path).await;
-		assert_eq!(nearby.is_none(), covered, "{path}: {nearby:?}");
+		let listed = std::cell::Cell::new(false);
+		let suggest = async {
+			listed.set(true);
+			Vec::new()
+		};
+		let connected = std::future::ready(Ok::<_, ()>(()));
+		let missing = super::missing(&local.consume(), &path, connected, suggest)
+			.await
+			.unwrap();
+		assert_eq!(missing.is_none(), covered, "{path}");
+		assert_eq!(listed.get(), !covered, "{path}");
 	}
 }
 
