@@ -2,7 +2,11 @@
 //! the simulator, that reads a host clock.
 //!
 //! On wasm or without the `runtime` feature there are no tokio timers, and reads fall back to std.
-#![expect(clippy::disallowed_methods, reason = "this backend is where the host clock is read")]
+#![expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "this backend is where the host clock is read"
+)]
 
 #[cfg(all(feature = "runtime", not(target_family = "wasm")))]
 use std::{future::Future, pin::Pin};

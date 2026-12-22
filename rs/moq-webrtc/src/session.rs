@@ -1110,7 +1110,7 @@ pub(crate) fn advertised_candidates(advertise: &[SocketAddr], local: SocketAddr)
 
 #[cfg(test)]
 mod tests {
-	use std::time::{Duration, SystemTime, UNIX_EPOCH};
+	use std::time::{Duration, UNIX_EPOCH};
 
 	use str0m::media::Mid;
 	use str0m::rtp::Ssrc;
@@ -1498,7 +1498,8 @@ mod tests {
 		assert_eq!(times(&mut clock, [200, 266, 233]), [100_000, 166_000, 133_000]);
 	}
 
-	fn sender_info(ssrc: u32, ntp_time: SystemTime, rtp_us: u64) -> SenderInfo {
+	#[expect(clippy::disallowed_types, reason = "str0m sender reports carry SystemTime")]
+	fn sender_info(ssrc: u32, ntp_time: std::time::SystemTime, rtp_us: u64) -> SenderInfo {
 		SenderInfo {
 			ssrc: Ssrc::from(ssrc),
 			ntp_time,

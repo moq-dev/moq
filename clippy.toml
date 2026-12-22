@@ -1,5 +1,6 @@
-# Clippy reads the nearest clippy.toml above each crate, so this bans direct clock
-# reads and timers across the workspace; a crate with its own file replaces it whole.
+# The workspace's one Clippy policy, banning direct clock reads and timers. Clippy reads
+# only the nearest clippy.toml above each crate, so a crate with its own file would drop
+# all of this: put an `expect` on the exception instead.
 # Everything else reads the ambient clock: tests run on its simulator or paused tokio,
 # and real-I/O tests bound their waits with it. Only clock backends, explicit
 # measurements, and std clocks handed to third-party APIs touch the host clock,

@@ -24,7 +24,11 @@
 //! benchmarks time themselves, releasing every pass of a sample in one round.
 //!
 //! Run with `cargo bench -p kio --bench contended`.
-#![expect(clippy::disallowed_methods, reason = "host time times the re-poll rounds")]
+#![expect(
+	clippy::disallowed_methods,
+	clippy::disallowed_types,
+	reason = "host time times the re-poll rounds"
+)]
 
 use std::{
 	collections::VecDeque,
