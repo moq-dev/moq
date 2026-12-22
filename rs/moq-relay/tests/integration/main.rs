@@ -62,6 +62,9 @@ mod startup;
 #[cfg(feature = "test-support")]
 mod stats_cache;
 mod tenant_matrix;
+// Rotations are awaited through the OS file watcher, whose timing only Linux keeps short.
+#[cfg(target_os = "linux")]
+mod tls_metrics;
 #[cfg(feature = "test-support")]
 mod transport_peer_history;
 mod upstream_links;
