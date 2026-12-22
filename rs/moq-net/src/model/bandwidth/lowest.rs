@@ -15,7 +15,7 @@ use std::{
 	task::Poll,
 };
 
-use super::{Allocator, Claim, Combined, Consumer, Divider, Inner, Kind, Rate, Share, Source, poll_lowest};
+use super::{Allocator, Claim, Combined, Consumer, Divider, Inner, Kind, Rate, Share, Source, next_id, poll_lowest};
 use crate::track;
 
 /// Orders changes to what the sets nest and to their target overrides, so no two threads
@@ -173,8 +173,9 @@ struct Members {
 	next_id: u64,
 	/// Each [`Member`]'s allocator, in the order they joined.
 	allocators: BTreeMap<u64, Allocator>,
-	/// The reservations reaching this set, by [`Links::key`].
-	followers: BTreeMap<usize, Weak<Links>>,
+	/// The reservations reaching this set, by [`Links::id`]: a member claims for them in the
+	/// order they were made, as one there all along did.
+	followers: BTreeMap<u64, Weak<Links>>,
 }
 
 impl Members {
@@ -358,6 +359,7 @@ impl Drop for Dynamic {
 
 /// What a reservation follows, shared with its consumers and known to every set it reaches.
 pub(super) struct Links {
+	id: u64,
 	track: track::Demand,
 	/// The sets the reservation was made on.
 	roots: Vec<Nested>,
@@ -418,6 +420,7 @@ impl Links {
 			})
 			.collect();
 		let links = Arc::new(Self {
+			id: next_id(),
 			track: track.clone(),
 			roots: sets.to_vec(),
 			state: kio::Shared::new(State {
@@ -434,11 +437,6 @@ impl Links {
 		});
 		links.settle();
 		Dynamic(links)
-	}
-
-	/// Identifies this among a set's followers, for as long as one holds even a weak handle.
-	fn key(&self) -> usize {
-		std::ptr::from_ref(self).addr()
 	}
 
 	/// Claim on exactly the connections the sets lead to now.
@@ -469,10 +467,7 @@ impl Links {
 		while let Some(nested) = reached.get(at).cloned() {
 			at += 1;
 			let mut members = nested.set.0.lock();
-			members
-				.followers
-				.entry(self.key())
-				.or_insert_with(|| Arc::downgrade(self));
+			members.followers.entry(self.id).or_insert_with(|| Arc::downgrade(self));
 			open |= members.open;
 			for allocator in members.allocators.values() {
 				for divider in allocator.dividers() {
@@ -499,7 +494,7 @@ impl Links {
 
 		for before in &state.sets {
 			if !reached.iter().any(|now| now.set.0.is_clone(&before.set.0)) {
-				before.set.0.lock().followers.remove(&self.key());
+				before.set.0.lock().followers.remove(&self.id);
 			}
 		}
 		std::mem::swap(&mut state.sets, &mut reached);
@@ -537,7 +532,7 @@ impl Drop for Links {
 	fn drop(&mut self) {
 		let sets = std::mem::take(&mut self.state.lock().sets);
 		for nested in sets {
-			nested.set.0.lock().followers.remove(&self.key());
+			nested.set.0.lock().followers.remove(&self.id);
 		}
 	}
 }

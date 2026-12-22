@@ -355,7 +355,7 @@ struct Divider {
 	id: u64,
 }
 
-/// An identity for a registry or an estimate, never reused.
+/// An identity for a registry, an estimate or a reservation, never reused and ascending.
 fn next_id() -> u64 {
 	static NEXT: AtomicU64 = AtomicU64::new(0);
 	NEXT.fetch_add(1, Ordering::Relaxed)

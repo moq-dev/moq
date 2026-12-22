@@ -1428,6 +1428,28 @@ fn a_closed_track_is_not_claimed_on_a_new_member() {
 	assert_eq!(reservation.rate(), None);
 }
 
+/// A member claims for the reservations in the order they were made, whenever it joins, so
+/// one that rejoins splits an uneven remainder as it did before.
+#[test]
+fn a_rejoining_member_keeps_the_reservations_in_order() {
+	let set = Lowest::new();
+	let connection = Connection::new(1_000);
+	let tracks: Vec<_> = (0..7).map(|_| track(VIDEO)).collect();
+	let _subs: Vec<_> = (tracks.iter())
+		.map(|(_, track)| watched_by(track, connection.audience))
+		.collect();
+	let reservations: Vec<_> = (tracks.iter())
+		.map(|(_, track)| set.allocator().reserve(&track.demand(), bps(4_000)))
+		.collect();
+	for _ in 0..2 {
+		let _member = set.add(connection.allocator.clone());
+		let slices: Vec<_> = (reservations.iter())
+			.map(|reservation| reservation.rate().unwrap().as_bps())
+			.collect();
+		assert_eq!(slices, [142, 143, 143, 143, 143, 143, 143]);
+	}
+}
+
 /// A set keeps nothing of a reservation that is gone.
 #[test]
 fn a_dropped_reservation_is_forgotten_by_its_sets() {
@@ -1442,6 +1464,13 @@ fn a_dropped_reservation_is_forgotten_by_its_sets() {
 		drop(reservation);
 		assert_eq!(set.followers(), 0);
 	}
+
+	let nested = Lowest::new();
+	let _reservation = allocator.reserve(&producer.demand(), bps(4_000_000));
+	let member = set.add(nested.allocator());
+	assert_eq!(nested.followers(), 1);
+	drop(member);
+	assert_eq!(nested.followers(), 0, "no longer reached");
 }
 
 /// Members joining and leaving while reservations come and go on other threads settle on

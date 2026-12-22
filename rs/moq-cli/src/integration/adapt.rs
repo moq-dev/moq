@@ -17,6 +17,8 @@ const HEIGHT: u32 = 72;
 const FPS: u32 = 30;
 /// What the encoder runs at unconstrained.
 const BITRATE: u64 = 1_000_000;
+/// What the audio encoder runs at.
+const AUDIO_BITRATE: u64 = 128_000;
 /// The downlink while open, far above the encoder's rate.
 const OPEN: u64 = 50_000_000;
 /// The bottleneck, well under the encoder's rate.
@@ -133,7 +135,9 @@ impl Publisher {
 		if audio {
 			let path = directory.path().join("noise.wav");
 			noise(&path);
-			command.args(["--audio-bitrate", "64000", "--audio-file"]).arg(path);
+			command
+				.args(["--audio-bitrate", &AUDIO_BITRATE.to_string(), "--audio-file"])
+				.arg(path);
 		} else {
 			command.args(["--audio", "off"]);
 		}
@@ -192,11 +196,12 @@ impl Publisher {
 	}
 }
 
-/// A downlink from `target` starting at `bits_per_second`, with a deep queue: the bottleneck
-/// delays before it drops.
+/// A downlink from `target` starting at `bits_per_second` that passes `burst` bytes at once,
+/// with a deep queue: the bottleneck delays before it drops.
 async fn downlink(
 	target: std::net::SocketAddr,
 	bits_per_second: u64,
+	burst: u64,
 	steps: Vec<moq_shaper::Step>,
 ) -> moq_shaper::Shaper {
 	moq_shaper::Shaper::bind(moq_shaper::Setup {
@@ -208,7 +213,7 @@ async fn downlink(
 			down: moq_shaper::Profile {
 				rate: Some(moq_shaper::Rate {
 					bits_per_second,
-					burst: 16 * 1024,
+					burst,
 					queue: Duration::from_millis(200),
 				}),
 				..Default::default()
@@ -345,7 +350,13 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 		bits_per_second: Some(bits_per_second),
 		..Default::default()
 	};
-	let shaper = downlink(publisher.addr, OPEN, vec![step(NARROWS, NARROW), step(WIDENS, OPEN)]).await;
+	let shaper = downlink(
+		publisher.addr,
+		OPEN,
+		16 * 1024,
+		vec![step(NARROWS, NARROW), step(WIDENS, OPEN)],
+	)
+	.await;
 	let start = Instant::now();
 
 	let viewer = Viewer::connect(shaper.addr()).await;
@@ -375,8 +386,9 @@ async fn a_listening_publisher_adapts_to_its_subscriber() {
 	assert!(widened > narrow * 2, "the encoder never recovered: {timeline}");
 }
 
+/// A congested viewer of the audio alone never slows the video another viewer reads.
 #[tokio::test]
-async fn a_slow_audio_viewer_leaves_the_video_alone() {
+async fn a_congested_audio_viewer_leaves_the_video_alone() {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
 	let publisher = Publisher::spawn(true, None).await;
@@ -384,9 +396,9 @@ async fn a_slow_audio_viewer_leaves_the_video_alone() {
 	a_slow_viewer_slows_only_what_it_reads(publisher, fast).await;
 }
 
-/// Publishing both ways, the listener's viewers never slow what only the uplink reads.
+/// Publishing both ways, nor does it slow the video the uplink reads.
 #[tokio::test]
-async fn a_slow_audio_viewer_leaves_the_uplink_alone() {
+async fn a_congested_audio_viewer_leaves_the_uplink_alone() {
 	kio::clock::host_time();
 	moq_tokio::crypto::install_default();
 	let fixture = moq_relay::test_relay().await.unwrap();
@@ -401,15 +413,17 @@ async fn a_slow_audio_viewer_leaves_the_uplink_alone() {
 	relay.await.unwrap().unwrap();
 }
 
-/// `fast` watches everything while a viewer behind a bottleneck reads the audio, then the video
-/// too, then leaves.
+/// `fast` watches everything while a viewer on a link too narrow for the audio plays that,
+/// then the video too, then leaves.
 async fn a_slow_viewer_slows_only_what_it_reads(publisher: Publisher, fast: Viewer) {
+	// Most of what the encoder spends when nothing holds it back.
+	let full = (BITRATE / 8 / u64::from(FPS) * 2 / 3) as usize;
 	let video = fast.video().await;
 	let _audio = fast.audio().await;
-	let bottleneck = downlink(publisher.addr, NARROW, Vec::new()).await;
+	// A packet at a time, or the audio would pass in bursts and look like a wide link.
+	let bottleneck = downlink(publisher.addr, AUDIO_BITRATE / 2, 1500, Vec::new()).await;
 	let slow = Viewer::connect(bottleneck.addr()).await;
 	let slow_audio = slow.audio().await;
-
 	// Long enough for the slow session's estimate to find the bottleneck.
 	kio::clock::sleep(SETTLE).await;
 	let alone = video.settle(|_| true).await;
@@ -418,22 +432,17 @@ async fn a_slow_viewer_slows_only_what_it_reads(publisher: Publisher, fast: View
 	let slow_video = slow.video().await;
 	let shared = video.settle(|size| size * 2 < alone).await;
 	drop((slow_audio, slow_video, slow));
-	let left = video.settle(|size| size > shared * 2).await;
+	let left = video.settle(|size| size > full).await;
 
 	let published = publisher.stop().await;
 	let report = format!("mean frame bytes: alone {alone}, shared {shared}, left {left}\n{published}");
 	println!("{report}");
-	// The encoder's whole bitrate, far above the bottleneck, though not always met exactly.
-	let full = (BITRATE / 8 / u64::from(FPS)) as usize;
-	assert!(
-		alone > full / 2,
-		"a viewer of the audio alone slowed the video: {report}"
-	);
+	assert!(alone > full, "a viewer of the audio alone slowed the video: {report}");
 	assert!(
 		shared * 2 < alone,
 		"the encoder never lowered for both viewers: {report}"
 	);
-	assert!(left > shared * 2, "the encoder never recovered: {report}");
+	assert!(left > full, "the encoder never recovered: {report}");
 }
 
 #[test]

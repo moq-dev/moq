@@ -18773,7 +18773,6 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
-            features = [ "_relay" ];
           }
           {
             name = "moq-relay";
