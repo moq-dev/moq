@@ -997,6 +997,36 @@ fn token_bucket_bursts_never_raise_the_estimate() {
 	}
 }
 
+/// A 4 Mbit/s path drops to a 200 kbit/s token bucket. The step-down cuts the estimate, and once
+/// the media goes light no burst restores what the path no longer carries.
+#[test]
+fn token_bucket_bursts_never_restore_a_cut_estimate() {
+	let _guard = subscribe();
+	let (slow, light) = (Duration::from_secs(8), Duration::from_secs(12));
+	for (burst, rtt) in [(16_384, 20), (24_576, 40)] {
+		let outcome = run(&Scenario {
+			rates: vec![(Duration::ZERO, 500_000), (slow, 25_000)],
+			queue: Some(Duration::from_millis(200)),
+			burst,
+			latency: Duration::from_millis(rtt) / 2,
+			target: 625_000,
+			media: Media::Switch {
+				at: light,
+				from: 50_000,
+				to: 8_000,
+			},
+			keyframe: 0,
+			..Scenario::default()
+		});
+		let label = format!("cut, burst {burst}, rtt {rtt}ms");
+		outcome.report(&label);
+		let settled = light + Duration::from_secs(1);
+		let highest = outcome.samples.iter().filter(|sample| sample.at >= settled);
+		let highest = highest.map(|sample| sample.estimate).max().expect("sampled");
+		assert!(highest <= 31_250, "{label}: estimate reached {highest} B/s");
+	}
+}
+
 /// The path behind a token bucket widens after the media went light, and the probe finds it as
 /// soon as it does behind a plain bottleneck, burst or not
 #[test]

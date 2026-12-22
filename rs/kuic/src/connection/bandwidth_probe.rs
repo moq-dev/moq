@@ -344,7 +344,9 @@ impl<R: Route> Conn<R> {
 		};
 		let inflight = if self.find_bandwidth_probe_source(path) {
 			inflight
-		} else if matches!(self.bandwidth_probe.phase, Phase::Probing(_)) {
+		} else if matches!(self.bandwidth_probe.phase, Phase::Probing(_))
+			&& !paces_probe(&*self.paths[path].data.congestion)
+		{
 			// Padding fills a BDP, the bound less BBR3's probing gain of 5/4: it keeps the path busy
 			// until the next frame without queuing ahead of it
 			inflight * 4 / 5

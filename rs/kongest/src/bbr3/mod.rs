@@ -581,7 +581,8 @@ pub(crate) struct Bbr3 {
     rtt_step_down: Option<RttStepDown>,
     /// Holds the reported estimate to what the path sustained, `None` until Startup ends.
     sustained: Option<Sustained>,
-    /// Whether the transport ever filled a probe.
+    /// Whether the transport filled a probe since the last ProbeBW_DOWN: only then does a sample
+    /// claim more than the estimate.
     probed: bool,
     #[cfg(feature = "_ablation")]
     ablation: Ablation,
@@ -672,7 +673,12 @@ impl Surplus {
 }
 
 /// Holds the reported estimate to rates the path sustained, each bound on it by its own
-/// [`Surplus`]. BBR.max_bw itself follows the draft: it paces what the application sends next.
+/// [`Surplus`]. BBR.max_bw and `bw_delay` themselves follow every sample: they pace what the
+/// application sends next.
+///
+/// A raise is to a rate sampled, no more than the probing gain over the run's mean. The mean counts
+/// the burst too: over a run that began at `base`, a bucket of depth `b` lifts it past `r` by at
+/// most `b / BURST_ALLOWANCE` of what it is above `base`.
 #[derive(Debug, Clone, Copy)]
 struct Sustained {
     /// BBR.max_bw as far as the path sustained it.
@@ -681,6 +687,9 @@ struct Sustained {
     /// The aged estimate as far as the path sustained it.
     aged_bw: f64,
     aged_bw_run: Surplus,
+    /// `bw_delay` as far as the path sustained it, infinite while that is.
+    bw_delay: f64,
+    bw_delay_run: Surplus,
     /// The rate the latest sample claims above the estimate, or zero. Only a probe claims.
     claimed: f64,
     /// C.delivered as of the latest claim, which stands for the round after it.
@@ -688,12 +697,14 @@ struct Sustained {
 }
 
 impl Sustained {
-    fn new(now: Instant, delivered: u64, max_bw: f64, aged_bw: f64) -> Self {
+    fn new(now: Instant, delivered: u64, max_bw: f64, aged_bw: f64, bw_delay: f64) -> Self {
         Self {
             max_bw,
             max_bw_run: Surplus::new(now, delivered, max_bw),
             aged_bw,
             aged_bw_run: Surplus::new(now, delivered, aged_bw),
+            bw_delay,
+            bw_delay_run: Surplus::new(now, delivered, bw_delay),
             claimed: 0.0,
             claimed_at: 0,
         }
@@ -1054,7 +1065,13 @@ impl Bbr3 {
     fn weigh_sample(&mut self, now: Instant, sample: Sample) -> f64 {
         let aged_bw = self.aged_bw();
         if self.sustained.is_none() && self.full_bw_reached {
-            self.sustained = Some(Sustained::new(now, self.delivered, self.max_bw, aged_bw));
+            self.sustained = Some(Sustained::new(
+                now,
+                self.delivered,
+                self.max_bw,
+                aged_bw,
+                self.bw_delay,
+            ));
         }
         let Some(sustained) = &mut self.sustained else {
             return f64::INFINITY;
@@ -1064,12 +1081,21 @@ impl Bbr3 {
         let max_bw_proven = sustained.max_bw_run.on_ack(now, delivered, rate, max_bw);
         let aged_bw_proven = sustained.aged_bw_run.on_ack(now, delivered, rate, aged_bw);
         sustained.max_bw = sustained.max_bw.max(max_bw_proven);
+        sustained.bw_delay = sustained.bw_delay.min(self.bw_delay);
+        let bw_delay = (sustained.bw_delay * SAMPLE_NOISE).min(self.bw_delay);
+        if bw_delay.is_finite() {
+            let proven = sustained
+                .bw_delay_run
+                .on_ack(now, delivered, rate, bw_delay);
+            sustained.bw_delay = sustained.bw_delay.max(proven);
+        }
 
-        let reported = max_bw.min(aged_bw).min(self.bw_delay);
+        let reported = max_bw.min(aged_bw).min(bw_delay);
         let claims = self.probed
             && rate > reported * CLAIM_GAIN
             && (max_bw >= rate || sustained.max_bw_run.is_open(delivered))
-            && (aged_bw >= rate || sustained.aged_bw_run.is_open(delivered));
+            && (aged_bw >= rate || sustained.aged_bw_run.is_open(delivered))
+            && (bw_delay >= rate || sustained.bw_delay_run.is_open(delivered));
         sustained.claimed = 0.0;
         if claims {
             sustained.claimed = rate;
@@ -1718,8 +1744,7 @@ impl Bbr3 {
         self.bw = [self.max_bw, self.bw_shortterm, self.bw_delay]
             .iter()
             .copied()
-            .fold(f64::NAN, f64::min)
-            .max(self.claimed_bw());
+            .fold(f64::NAN, f64::min);
     }
 
     /// equivalent to BBRStartProbeBW_UP <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
@@ -2149,6 +2174,7 @@ impl Bbr3 {
 
     /// equivalent to BBRStartProbeBW_DOWN <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     fn start_probe_bw_down(&mut self, now: Instant) {
+        self.probed = false;
         self.reset_congestion_signals();
         self.probe_up_acked_per_inc = u64::MAX;
         self.pick_probe_wait();
@@ -2462,6 +2488,10 @@ impl Bbr3 {
         | StepDownPhase::Verifying { prev_bw_delay, .. } = phase
         {
             self.bw_delay = self.bw_delay.max(prev_bw_delay);
+            // The cut was wrong, so what it lowered needs no new proof.
+            if let Some(sustained) = &mut self.sustained {
+                sustained.bw_delay = self.bw_delay;
+            }
             self.bound_bw_for_model();
         }
     }
@@ -2740,10 +2770,14 @@ impl Controller for Bbr3 {
         // `bw_shortterm` and the delay bound's `bw_delay` both mark the path slower than
         // `max_bw`, so a bandwidth follower, such as an encoder, should follow them. Both are
         // infinite while unset.
-        let max_bw = self.sustained.map_or(self.max_bw, |sustained| {
-            (sustained.max_bw * SAMPLE_NOISE).min(self.max_bw)
-        });
-        let estimate = [max_bw, self.aged_bw(), self.bw_shortterm, self.bw_delay]
+        let (max_bw, bw_delay) = match &self.sustained {
+            Some(sustained) => (
+                (sustained.max_bw * SAMPLE_NOISE).min(self.max_bw),
+                (sustained.bw_delay * SAMPLE_NOISE).min(self.bw_delay),
+            ),
+            None => (self.max_bw, self.bw_delay),
+        };
+        let estimate = [max_bw, self.aged_bw(), self.bw_shortterm, bw_delay]
             .into_iter()
             .fold(f64::INFINITY, f64::min);
         Metrics {

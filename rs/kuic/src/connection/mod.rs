@@ -5738,6 +5738,7 @@ impl<R: Route> Conn<R> {
 					buf.write(frame::FrameType::PING);
 					buf.resize(max_size, 0);
 					sent.non_retransmits = true;
+					self.stats.frame_tx.ping += 1;
 				}
 				sent.bandwidth_probe = true;
 			}
