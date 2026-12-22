@@ -1272,6 +1272,13 @@ impl DropScan {
 				Hole::Skip => window.clip(from..end),
 				_ => window.clip_missable(from..end),
 			};
+			// The track keeps its own runs for the scan a moved window makes.
+			let unasked = from..clipped.as_ref().map_or(end, |clipped| clipped.start);
+			if !pending.received && pending.hole != Hole::Skip && !unasked.is_empty() {
+				for untold in record.untold(unasked).iter() {
+					record.unasked.insert(untold.clone(), pending.hole.clone());
+				}
+			}
 			let Some(clipped) = clipped else {
 				continue;
 			};
@@ -1479,6 +1486,7 @@ impl Cursor {
 			&& self.filter.lookups.is_empty()
 			&& self.filter.refused.is_none()
 			&& self.record.pending.is_empty()
+			&& self.record.unasked.is_empty()
 			&& self.drops.as_ref().is_some_and(|drops| drops.cursor.is_none())
 		{
 			let from = self.next_key.max(self.floor());
@@ -1782,6 +1790,40 @@ impl Cursor {
 		self.filter.proven.clear();
 		self.filter.revision += 1;
 		self.update_servable();
+		self.reask();
+	}
+
+	/// Take back what no range could miss when it was given up, now the ranges moved: judged
+	/// anew under a budget wider than the one that gave it up, else reported, or kept again
+	/// by the drop scan where still no range can miss it.
+	fn reask(&mut self) {
+		if self.record.unasked.is_empty() {
+			return;
+		}
+		let budget = self.filter.window.budget().clamped(self.state.read().max_age_bound());
+		for (run, hole) in std::mem::take(&mut self.record.unasked) {
+			let judged = hole.stale_budget();
+			for (part, within) in budget.runs(run) {
+				match judged.is_some_and(|judged| judged < within) {
+					true => self.reowe(part.start..=part.end - 1),
+					false => DropCursor::give_up(&mut self.record, part, hole.clone()),
+				}
+			}
+		}
+	}
+
+	/// Forget reporting `range`, which its publisher never told its wire, given up for good as
+	/// `hole` says: a range that later asks for it is owed the verdict. One the track itself
+	/// holds is found there again.
+	pub(super) fn untell(&mut self, range: ops::Range<u64>, hole: Option<&Hole>) {
+		self.record.untell(range.clone());
+		let Some(hole) = hole.filter(|hole| **hole != Hole::Skip && !range.is_empty()) else {
+			return;
+		};
+		let state = self.state.read();
+		for gap in state.data.drops.map.gaps(&range) {
+			self.record.unasked.insert(gap, hole.clone());
+		}
 	}
 
 	/// Settle a parked read's window on the groups that arrived since: a window waiting on a
@@ -2427,6 +2469,7 @@ impl Cursor {
 			misses.reopen(span.clone());
 		}
 		self.record.written_off.remove(span.clone());
+		self.record.unasked.remove(span.clone());
 		if self.drops.is_some() {
 			let old: Vec<_> = self
 				.record

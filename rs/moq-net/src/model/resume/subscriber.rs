@@ -279,7 +279,7 @@ impl Subscriber {
 		for copy in &mut self.reader().copies {
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.give_back(key);
-				sub.untell(key..key + 1);
+				sub.untell(key..key + 1, None);
 			}
 		}
 		self.disarm();
@@ -794,8 +794,8 @@ impl Subscriber {
 	}
 
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
-	pub(in super::super) fn untell(&mut self, range: std::ops::Range<u64>) {
-		self.reader().untell(range)
+	pub(in super::super) fn untell(&mut self, range: std::ops::Range<u64>, hole: Option<&track::Hole>) {
+		self.reader().untell(range, hole)
 	}
 
 	/// Rescan drops on every copy; see [`track::Subscriber::rescan_drops`].

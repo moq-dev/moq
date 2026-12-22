@@ -2093,6 +2093,11 @@ impl Reader {
 			}
 			let open = match err {
 				track::Hole::Skip => feeding.gaps(&run).next()?,
+				track::Hole::Drop | track::Hole::Old { max_age: Some(_), .. }
+					if !key_order && delivered.covers(run.clone()) =>
+				{
+					feeding.gaps(&Self::folded(record, &run)).next()?
+				}
 				// A superseded run an arrival-order reader passed without telling, which `passes`
 				// keeps. Any other covered run, such as one clipped to the cap, is no news.
 				track::Hole::Old { max_age: None, .. } if !key_order && delivered.covers(run.clone()) => {
@@ -2291,7 +2296,7 @@ impl Reader {
 			return reopened;
 		}
 		for range in reopened.iter() {
-			self.untell(range.clone());
+			self.untell(range.clone(), None);
 		}
 		self.rescan_drops();
 		reopened
@@ -2317,11 +2322,11 @@ impl Reader {
 
 	/// Forget every copy's report of `range`, so the copy serving when the reader's ranges ask
 	/// for it again reports it again: each copy's record would otherwise hold it as reported.
-	pub(super) fn untell(&mut self, range: std::ops::Range<u64>) {
+	pub(super) fn untell(&mut self, range: std::ops::Range<u64>, hole: Option<&track::Hole>) {
 		self.remove_drop(range.clone());
 		for copy in &mut self.copies {
 			if let Sub::Ready(sub) = &mut copy.sub {
-				sub.untell(range.clone());
+				sub.untell(range.clone(), hole);
 			}
 		}
 	}
@@ -2359,10 +2364,11 @@ impl Reader {
 	/// Whether a queued drop goes unreported, as keys `record` already handed out or passed.
 	/// Declared skips never do, even when `delivered` covers them (for example after an
 	/// ordered read's `forget_below` or debt compaction), so the logical `reported` map still
-	/// receives and coalesces them rather than fragmenting per group. Nor does a superseded
-	/// run an arrival-order reader passed without telling, as its budget fold passes the keys
-	/// between a lite-05/06 track's groups: a front's copy reads in arrival order, and the
-	/// front above it coalesces only what the copy reports, as a plain cursor reports it. Nor
+	/// receives and coalesces them rather than fragmenting per group. Nor does a dropped or
+	/// superseded run an arrival-order reader passed without telling, as its budget fold passes
+	/// the keys between a lite-05/06 track's groups: a front's copy reads in arrival order, and
+	/// the front above it coalesces only what the copy reports, as a plain cursor reports it. A
+	/// publisher whose delivery started above the run owes it to a range asking lower later. Nor
 	/// does a run a fold passed with no range over it while one still being placed may reach
 	/// there: once placed, that range is owed the verdict.
 	fn passes(&self, record: &Record, key_order: bool, run: &std::ops::Range<u64>, hole: &track::Hole) -> bool {
@@ -2371,8 +2377,19 @@ impl Reader {
 			_ if !record.delivered.covers(run.clone()) => false,
 			_ if !record.delivered.judged(run.clone()) && self.places_over(record, run) => false,
 			track::Hole::Old { max_age: None, .. } if !key_order => record.first_untold(run.clone()).is_none(),
+			_ if !key_order => Self::folded(record, run).is_empty(),
 			_ => true,
 		}
+	}
+
+	/// The first part of `run` a budget fold passed without telling, or an empty run.
+	fn folded(record: &Record, run: &std::ops::Range<u64>) -> std::ops::Range<u64> {
+		let folded = record.delivered.unreported();
+		let (start, end) = (run.start.max(folded.start), run.end.min(folded.end));
+		(start < end)
+			.then(|| record.first_untold(start..end))
+			.flatten()
+			.unwrap_or_default()
 	}
 
 	/// Drop `run`, which `record` already handed out or passed, unreported. A key-order

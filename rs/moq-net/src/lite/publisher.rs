@@ -6282,7 +6282,7 @@ impl TrackRun {
 				&& range.start < floor
 				&& (range.end < floor || hole.stale_budget().is_some())
 			{
-				self.track.untell(range.start..range.end.min(floor));
+				self.track.untell(range.start..range.end.min(floor), Some(&hole));
 				range.start = floor.min(range.end);
 			}
 			// A later update cannot attach a verdict to a group given up without a finite Max Age.
@@ -6999,7 +6999,7 @@ impl TrackRun {
 		// [`Self::lower_from`]), and otherwise only a rescan names them again.
 		for (range, hole) in skipped.iter() {
 			for below in send.gaps(range) {
-				self.track.untell(below);
+				self.track.untell(below, Some(hole));
 			}
 			for part in send.overlapping(range) {
 				let part = part.start.max(range.start)..part.end.min(range.end);

@@ -973,12 +973,12 @@ impl Subscriber {
 	/// Forget what this reader reported of `range`, which its publisher never told its wire: a
 	/// run given up below where delivery starts. Ranges that later ask for it report it again,
 	/// on a front through whichever copy serves then.
-	pub(crate) fn untell(&mut self, range: ops::Range<u64>) {
+	pub(crate) fn untell(&mut self, range: ops::Range<u64>, hole: Option<&Hole>) {
 		match &mut self.inner {
-			Inner::Plain(cursor) => cursor.record.untell(range),
+			Inner::Plain(cursor) => cursor.untell(range, hole),
 			Inner::Resume(resume, logical) => {
 				logical.record.untell(range.clone());
-				resume.untell(range);
+				resume.untell(range, hole);
 			}
 		}
 	}
