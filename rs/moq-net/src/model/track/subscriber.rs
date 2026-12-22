@@ -651,8 +651,8 @@ impl Subscriber {
 	/// Whether an ordered read here still waits for a group in `groups`: one a fill it asked
 	/// has yet to answer, one whose head a bounded window asked for, one it holds and parked
 	/// before handing out, or one this received copy's live feed owes within its arrival grace
-	/// (see `TrackState::owed`). Parks `waiter` until that grace folds. A front's logical track
-	/// asks the route copies it keeps.
+	/// (see `TrackState::owed`), or any before that feed starts. Parks `waiter` until that grace
+	/// folds. A front's logical track asks the route copies it keeps.
 	pub(in super::super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
 		let cursor = match &self.inner {
 			Inner::Plain(cursor) => cursor,
@@ -669,10 +669,14 @@ impl Subscriber {
 			return true;
 		}
 		let state = cursor.state.read();
-		// The read parked before the groups it holds from `withheld` on, on a key the caller may
+		// Its feed has yet to start, so nothing here is accounted for.
+		if !state.readable() && !state.outcome.is_released() {
+			return true;
+		}
+		// The read parked before the groups it holds from `reached` on, on a key the caller may
 		// know was skipped. Its answer wakes the read, which then hands them out or gives them up.
-		if let Some(withheld) = cursor.withheld.filter(|withheld| *withheld < groups.end)
-			&& (groups.contains(&withheld)
+		if let Some(reached) = cursor.reached.filter(|reached| *reached < groups.end)
+			&& (groups.contains(&reached)
 				|| (state.walk(groups.start, cursor.end_key, &cursor.filter.window).next())
 					.is_some_and(|slot| slot.group.start < groups.end))
 		{
@@ -1081,11 +1085,10 @@ impl Subscriber {
 						.any(|(key, slot)| eligible(*key) && slot.is_walked())
 			})
 		};
-		// The arrival walk never reaches a group only a fill brought.
-		let filled = || {
-			(cursor.misses.iter().flat_map(|misses| misses.untaken())).any(|run| {
-				(state.data.lookup.range(run)).any(|(key, slot)| eligible(*key) && slot.serves_end())
-			})
+		// The arrival walk never reaches a group a fill brought.
+		let reached = || {
+			(cursor.reached.filter(|key| eligible(*key)))
+				.is_some_and(|key| state.data.lookup.get(&key).is_some_and(Slot::serves_end))
 		};
 		state.readable()
 			&& (state.arrivals_from(cursor.index).any(|entry| {
@@ -1095,7 +1098,7 @@ impl Subscriber {
 						.lookup
 						.get(&entry.key)
 						.is_some_and(|slot| slot.stamp == entry.stamp && slot.is_walked())
-			}) || owed() || filled())
+			}) || owed() || reached())
 	}
 
 	/// The keys that landed on this copy since the last call, below `below`.

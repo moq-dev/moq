@@ -705,9 +705,10 @@ pub(super) struct Cursor {
 	pub(super) spare: Option<Box<Option<Peeked>>>,
 	/// Cache count when the ordered scan began, for an outer front's backfill check.
 	pub(super) ordered_seen: Option<u64>,
-	/// The group the ordered read last reached and parked on rather than hand out, as while a
-	/// fill still owes a key below it. An outer front counts it as owed; see [`Subscriber::owes`].
-	pub(super) withheld: Option<u64>,
+	/// The group the ordered read last reached, handed out or not: it may have parked there, as
+	/// while a fill still owes a key below it. Until it is delivered the read still holds it; see
+	/// [`Subscriber::owes`] and [`Subscriber::has_unread_group`].
+	pub(super) reached: Option<u64>,
 	/// [`Self::state`] for [`Self::poll_finished`], which a publisher re-polls on every
 	/// wake: one the track has not changed since skips the lock. Made on the first poll.
 	pub(super) finished: Option<Box<kio::Watch<TrackState>>>,
@@ -1440,7 +1441,7 @@ impl Cursor {
 			idle: None,
 			spare: None,
 			ordered_seen: None,
-			withheld: None,
+			reached: None,
 			finished: None,
 			asked: Asked::default(),
 		};
@@ -4071,7 +4072,7 @@ impl Cursor {
 			changed = self.cache.changes().count;
 		}
 		let group = loop {
-			self.withheld = None;
+			self.reached = None;
 			let window = &self.filter.window;
 			let began = Cell::new(None);
 			let polled = self.poll(waiter, |state| {
@@ -4112,7 +4113,7 @@ impl Cursor {
 				// uncounted with the cursor.
 				return Poll::Ready(self.end_read());
 			};
-			self.withheld = Some(producer.start);
+			self.reached = Some(producer.start);
 			// In order means a group a fill still owes below this one comes first. Its
 			// answer, or giving it up, wakes us.
 			if self
