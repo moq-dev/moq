@@ -6509,12 +6509,17 @@ fn a_read_finding_the_end_places_its_waiting_join_first() {
 		let noop = kio::Waiter::noop();
 		cursor.sync();
 		producer.finish_shared().unwrap();
-		let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &noop) else {
+		let Poll::Ready(Ok(mut drift)) = cursor.poll_drift(&cursor.servable, &noop) else {
 			panic!("a drift");
 		};
 		let walked = match ordered {
-			true => cursor.poll_next_with(cursor.next_key.max(cursor.floor()), drift, &mut Scan::next(true), &noop),
-			false => cursor.poll_recv_with(drift, Pick::Next, &noop),
+			true => cursor.poll_next_with(
+				cursor.next_key.max(cursor.floor()),
+				&mut drift,
+				&mut Scan::next(true),
+				&noop,
+			),
+			false => cursor.poll_recv_with(&mut drift, Pick::Next, &noop),
 		};
 		let Poll::Ready(Ok(Walked::Again)) = walked else {
 			panic!("ordered={ordered}: the read ended without the group");
@@ -9197,15 +9202,15 @@ fn the_first_arrival_retakes_a_pending_drift_snapshot() {
 		let waiter = kio::Waiter::noop();
 		cursor.sync();
 		assert!(cursor.filter.window.is_pending());
-		let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &waiter) else {
+		let Poll::Ready(Ok(mut drift)) = cursor.poll_drift(&cursor.servable, &waiter) else {
 			unreachable!("a drift snapshot is always ready");
 		};
 
 		append_at(&mut producer, 0);
 		append_at(&mut producer, 1000);
 		let res = match ordered {
-			true => cursor.poll_next_with(0, drift, &mut Scan::next(true), &waiter),
-			false => cursor.poll_recv_with(drift, Pick::Next, &waiter),
+			true => cursor.poll_next_with(0, &mut drift, &mut Scan::next(true), &waiter),
+			false => cursor.poll_recv_with(&mut drift, Pick::Next, &waiter),
 		};
 		let Poll::Ready(Ok(Walked::Found(peeked))) = res else {
 			panic!("group 0 is the newest group its range reads (ordered: {ordered})");
