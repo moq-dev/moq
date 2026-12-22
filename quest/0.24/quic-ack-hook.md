@@ -59,5 +59,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Deadline-aware delivery](/quest/0.23/quic-deadline.md) - the same pattern
+- [Deadline-aware delivery](/quest/0.22.x/quic-deadline.md) - the same pattern
   for a moq-net method backed by `kuic`

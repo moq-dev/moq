@@ -27,4 +27,4 @@ Public API: additive (defaulted no-op resume hook on `kongest::Controller`). Wir
 
 ## Related
 
-- [Per-stream and per-datagram deadlines](/quest/0.23/quic-deadline.md) - historical 2026-11-12 deletion record superseded by this quest
+- [Per-stream and per-datagram deadlines](/quest/0.22.x/quic-deadline.md) - historical 2026-11-12 deletion record superseded by this quest
