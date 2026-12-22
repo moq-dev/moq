@@ -604,11 +604,16 @@ struct Surplus {
 /// A [`Surplus`] for each bound a probe may raise, each weighed against what that bound holds.
 #[derive(Debug, Clone, Copy)]
 struct Surpluses {
+    /// The reported estimate's ceiling: BBR.max_bw as far as a run proved it. BBR.max_bw itself
+    /// follows the draft, since it also paces what the application sends next.
+    ceiling: f64,
     max_bw: Surplus,
     aged_bw: Surplus,
     bw_delay: Surplus,
     /// The rate the latest sample claims above the estimate, or zero.
     claimed: f64,
+    /// C.delivered as of the latest claim, which stands for the round after it.
+    claimed_at: u64,
     /// C.delivered as of the first ACK since which every RTT showed a queue standing, if the
     /// latest did.
     queued: Option<u64>,
@@ -973,8 +978,9 @@ impl Bbr3 {
         if rate_sample.delivery_rate <= 0.0 {
             return;
         }
-        let (max_bw, aged_bw) = (self.max_bw, self.aged_bw());
+        let aged_bw = self.aged_bw();
         if let Some(all) = &mut self.surplus {
+            let max_bw = all.ceiling;
             let rate = rate_sample.delivery_rate;
             let reported = max_bw.min(aged_bw).min(self.bw_delay);
             let mut open = rate > reported * std::env::var("CLAIM").map_or(1.125, |v| v.parse().unwrap());
@@ -989,6 +995,17 @@ impl Bbr3 {
                 }
             }
             all.claimed = if open { rate } else { 0.0 };
+            let fresh = open && rate_sample.prior_delivered >= all.claimed_at;
+            if open {
+                all.claimed_at = self.delivered;
+            }
+            // Rounds before the claim, which an earlier attempt in this ProbeBW_UP filled, are
+            // no plateau of this one.
+            if fresh && self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
+                self.full_bw = rate;
+                self.full_bw_count = 0;
+                self.full_bw_now = false;
+            }
             if std::env::var_os("TR").is_some() {
                 let f = |x: &Surplus, h: f64| format!("{h:.0}[b{:.0} s{:.0} m{:.0} p{:.0}]", x.base, self.delivered as f64 - x.delivered as f64 - x.base * now.saturating_duration_since(x.since).as_secs_f64(), (self.delivered - x.delivered) as f64 / now.saturating_duration_since(x.since).as_secs_f64(), x.proven);
                 eprintln!("TR {:.3} {:?} rate={rate:.0} claimed={:.0} rtt={:?} min={:?} appl={} max={} aged={} delay={}", now.saturating_duration_since(Instant::ZERO).as_secs_f64() - 4294967297.0, self.state, all.claimed, rate_sample.rtt, self.min_rtt, rate_sample.is_app_limited, f(&all.max_bw, max_bw), f(&all.aged_bw, aged_bw), f(&all.bw_delay, self.bw_delay));
@@ -1007,9 +1024,21 @@ impl Bbr3 {
             }
         }
         let rate = rate_sample.delivery_rate.round();
+        // A single packet measures the round trip rather than the path, so once the path has been
+        // measured it raises nothing.
+        if self.full_bw_reached
+            && rate_sample.is_app_limited
+            && rate_sample.delivered <= self.smss
+            && rate > self.max_bw.min(self.aged_bw())
+        {
+            return;
+        }
         if !rate_sample.is_app_limited || rate_sample.delivery_rate >= self.max_bw {
-            self.max_bw_filter.update(self.sustained(rate, self.max_bw, |s| s.max_bw));
+            self.max_bw_filter.update(rate);
             self.max_bw = self.max_bw_filter.max();
+        }
+        if let Some(all) = &mut self.surplus {
+            all.ceiling = all.ceiling.max(all.max_bw.proven).min(self.max_bw);
         }
         let starved =
             app_limited && rate_sample.is_app_limited && rate_sample.delivered > self.smss;
@@ -1479,8 +1508,20 @@ impl Bbr3 {
             if let Some(rate_sample) = self.rs {
                 self.full_bw = rate_sample.delivery_rate;
             }
-        } else if self.full_bw_now && self.claimed_bw() == 0.0 {
-            return true;
+        } else if self.full_bw_now {
+            let claiming = self.rs.is_some_and(|rs| {
+                self.surplus
+                    .is_some_and(|all| rs.prior_delivered < all.claimed_at)
+            });
+            if !claiming {
+                return true;
+            }
+            // The estimate stands still until the run proves the claim, so the rounds it stood
+            // are no plateau.
+            self.reset_full_bw();
+            if let Some(rate_sample) = self.rs {
+                self.full_bw = rate_sample.delivery_rate;
+            }
         }
         false
     }
@@ -2452,10 +2493,12 @@ impl Controller for Bbr3 {
             let new = |held| Surplus::new(now, delivered, held);
             let (max_bw, aged_bw, bw_delay) = (self.max_bw, self.aged_bw(), self.bw_delay);
             self.surplus.get_or_insert_with(|| Surpluses {
+                ceiling: max_bw,
                 max_bw: new(max_bw),
                 aged_bw: new(aged_bw),
                 bw_delay: new(bw_delay),
                 claimed: 0.0,
+                claimed_at: 0,
                 queued: None,
             });
         }
@@ -2692,8 +2735,9 @@ impl Controller for Bbr3 {
         // `bw_shortterm` and the delay bound's `bw_delay` both mark the path slower than
         // `max_bw`, so a bandwidth follower, such as an encoder, should follow them. Both are
         // infinite while unset.
+        let ceiling = self.surplus.map_or(self.max_bw, |all| all.ceiling);
         let estimate = [
-            self.max_bw,
+            ceiling.min(self.max_bw),
             self.aged_bw(),
             self.bw_shortterm,
             self.bw_delay,
