@@ -1514,6 +1514,7 @@ fn concurrent_membership_settles() {
 
 /// The contract of [`Lowest`], [`Allocator::lowest`] and [`Allocator::capped`] restated over
 /// plain lists and worked out from scratch on every read, to check the real ones against.
+#[cfg(feature = "async")]
 mod oracle {
 	use super::*;
 
