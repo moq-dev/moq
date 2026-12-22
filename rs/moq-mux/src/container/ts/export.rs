@@ -6230,7 +6230,10 @@ mod tests {
 		psi.pmt_pid = 0x30;
 		let moved = psi.current(false, first).unwrap();
 		assert_eq!(versions(&moved), (31, 1));
-		let pat = super::psi::PatAssembler::default().section(&moved.pat).unwrap();
+		let Some(super::psi::PatUpdate::Changed(pat)) = super::psi::PatAssembler::default().push([&moved.pat[..]])
+		else {
+			panic!("the PAT is one section");
+		};
 		assert_eq!(pat.programs[0].pmt_pid.as_u16(), 0x30);
 	}
 

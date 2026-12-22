@@ -400,8 +400,11 @@ impl Programs {
 					self.due = self.due.min(program.import.timing().due());
 				}
 			}
-			if let Some(pat) = &packet.pat {
-				self.follow(pat)?;
+			if let Some(update) = &packet.pat {
+				// A PAT repeats several times a second, mostly unchanged.
+				if let psi::PatUpdate::Changed(pat) = update {
+					self.follow(pat)?;
+				}
 			} else if self.pmt_pids[usize::from(packet.pid)] {
 				self.describe(&packet)?;
 			}
@@ -478,7 +481,7 @@ impl Programs {
 	/// Fails on a PAT naming another transport stream while a program runs, as each program's
 	/// importer would, and when a retired program cannot finish.
 	fn follow(&mut self, pat: &psi::Pat) -> Result<()> {
-		// The PAT repeats several times a second, mostly unchanged.
+		// Another version may carry the same table.
 		if self.pat.as_ref() == Some(pat) {
 			return Ok(());
 		}
@@ -1922,7 +1925,7 @@ mod test {
 		let mut demux = Demux::new(false);
 		demux.push(data, None);
 		while let Some(packet) = demux.next() {
-			if let Some(pat) = packet.pat {
+			if let Some(psi::PatUpdate::Changed(pat)) = packet.pat {
 				return Some(pat.programs.iter().map(|entry| entry.program_number).collect());
 			}
 		}
