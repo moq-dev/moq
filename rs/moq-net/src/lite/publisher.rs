@@ -6754,8 +6754,9 @@ impl TrackRun {
 		Ok(())
 	}
 
-	/// Resolve a start no group resolved: the lowest range start the cursor resolves, or
-	/// the explicit pre-07 floor. Without either, wait unless the caller supplies a fallback.
+	/// Resolve a start no group resolved: the lowest range start the cursor resolves, `floor`
+	/// once every range is placed with no group there, or the explicit pre-07 floor. Without
+	/// any, wait unless the caller supplies a fallback.
 	/// As in [`Self::start`], never start above a group lite-07 already served.
 	fn resolve_held(
 		&mut self,
@@ -6769,8 +6770,14 @@ impl TrackRun {
 				let starts = self.starts(floor, ..);
 				// An unplaced range could start below every one answered now.
 				let partial = fallback.is_none() && starts.len() < self.answer.waiting();
+				// Every range placed with no group there is an answer too, which no group follows.
+				let empty = !partial && !starts.is_empty();
 				let first = starts.into_iter().filter_map(|(_, start)| start).min();
-				first.map(|start| if partial { floor } else { start })
+				match first {
+					Some(start) if !partial => Some(start),
+					Some(_) => Some(floor),
+					None => empty.then_some(floor),
+				}
 			}
 			false => self.requested.start().map(|start| start.max(floor)),
 		};
