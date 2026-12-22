@@ -2058,7 +2058,7 @@ impl Reader {
 		// each poll reports one run, so such a pass would cost the queue squared to drain it,
 		// and a new reader can be handed one run per cached group and per gap between them.
 		while let Some((run, hole)) = (self.drops.first_range_value()).map(|(run, hole)| (run.clone(), hole.clone()))
-			&& Self::passes(record, key_order, &run, &hole)
+			&& self.passes(record, key_order, &run, &hole)
 		{
 			self.pass_drop(record, key_order, run, &hole);
 		}
@@ -2076,7 +2076,7 @@ impl Reader {
 		let feeding = self.feeding();
 		let mut passed = Vec::new();
 		let next = self.drops.iter().find_map(|(run, err)| {
-			if Self::passes(record, key_order, run, err) {
+			if self.passes(record, key_order, run, err) {
 				passed.push((run.clone(), err.clone()));
 				return None;
 			}
@@ -2338,17 +2338,33 @@ impl Reader {
 		}
 	}
 
+	/// Whether a range still waiting for its place may reach a part of `run` that a fold passed
+	/// with no range over it.
+	fn places_over(&self, record: &Record, run: &std::ops::Range<u64>) -> bool {
+		let window = &self.window;
+		if window.is_settled() {
+			return false;
+		}
+		let Some(missable) = window.missable_groups() else {
+			return true;
+		};
+		(record.delivered.unjudged(run)).any(|open| missable.first(open.start, open.end - 1).is_some())
+	}
+
 	/// Whether a queued drop goes unreported, as keys `record` already handed out or passed.
 	/// Declared skips never do, even when `delivered` covers them (for example after an
 	/// ordered read's `forget_below` or debt compaction), so the logical `reported` map still
 	/// receives and coalesces them rather than fragmenting per group. Nor does a superseded
 	/// run an arrival-order reader passed without telling, as its budget fold passes the keys
 	/// between a lite-05/06 track's groups: a front's copy reads in arrival order, and the
-	/// front above it coalesces only what the copy reports, as a plain cursor reports it.
-	fn passes(record: &Record, key_order: bool, run: &std::ops::Range<u64>, hole: &track::Hole) -> bool {
+	/// front above it coalesces only what the copy reports, as a plain cursor reports it. Nor
+	/// does a run a fold passed with no range over it while one still being placed may reach
+	/// there: once placed, that range is owed the verdict.
+	fn passes(&self, record: &Record, key_order: bool, run: &std::ops::Range<u64>, hole: &track::Hole) -> bool {
 		match hole {
 			track::Hole::Skip => false,
 			_ if !record.delivered.covers(run.clone()) => false,
+			_ if !record.delivered.judged(run.clone()) && self.places_over(record, run) => false,
 			track::Hole::Old { max_age: None, .. } if !key_order => record.first_untold(run.clone()).is_none(),
 			_ => true,
 		}
