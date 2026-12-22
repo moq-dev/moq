@@ -13,7 +13,7 @@ Start from the feeder in [moq-dev/moq#13050](https://github.com/moq-dev/moq/pull
 - **Drops:** the logical track never reports a drop for a group a reader already took. That caused three `resume_model.rs` failures.
 - **Source facts:** the largest object, given-up gaps, skips and the narrowest judging budget carry over, so a relay reads as its source does (`publisher_accounting`, `range_table`, `ietf/publisher/serve_tests`).
 - **Fetches:** one sent before the track's info arrives still goes out with it, and a run of history goes out as fetches.
-- **Recovery:** `recover.rs` judges a cut group from the logical track instead of the old `Reader` and `RoutedState`. The prototype left both out for lent groups.
+- **Recovery:** for a lent group, `Recover` judges from the logical track, which the prototype left out. It keeps judging from `Reader` and `RoutedState` for the old engine.
 - **Parity:** standbys, route health, audience stats and datagrams.
 
 One meaning changes: a reader capped below the switch now ends cleanly when the last route fails, as a plain cursor does. Update `resume_model.rs` to say so.

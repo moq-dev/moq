@@ -7,6 +7,7 @@
 ## Plan
 
 - Move tests that build a `RouteRequest` directly onto a front, and delete those that only exercise the old engine.
+- `Recover` drops its `Reader` and `RoutedState` side.
 - Delete `resume/fetch.rs` too if the logical track's fills cover it.
 - Quests that name `resume::Reader` or `resume::Subscriber`, such as the relay fast path's fallback, mean `track::Subscriber` from here on. Update them.
 - Drop the Rust half of [the owed-walk quest](/quest/m4/owed-walk-skipped-in.md), whose code goes with `Reader`.
