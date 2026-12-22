@@ -2598,13 +2598,20 @@ impl Reader {
 		let placed = self.window().floor();
 		let raised = self.raised();
 		let resumed = self.copies.last().and_then(|copy| copy.floor);
-		// A raised start whose groups from its time the reader already holds or passed owes
-		// nothing under the resume point: placed at its time, it hands out what the group
-		// holding it would, as none under it goes out.
-		let owed: BTreeMap<u64, u64> = raised
-			.iter()
-			.filter(|(_, time)| resumed.is_some_and(|resumed| !delivered.judged(**time..resumed)))
-			.map(|(key, time)| (*key, *time))
+		// A raised start whose groups from its time, through its range's end, the reader already
+		// holds or passed, or no publisher made, owes nothing under the resume point: placed at
+		// its time, it hands out what the group holding it would, as none under it goes out. A
+		// skip at the time itself says a lower group may hold it, which is owed.
+		let owes = |key: &u64, time: u64| {
+			let through = (self.mirrored.ranges()[key].end).map_or(u64::MAX, |end| end.saturating_add(1));
+			let groups = time..resumed?.min(through).max(time);
+			let mut missing = (delivered.gaps(groups.clone())).chain(delivered.unjudged(&groups));
+			missing
+				.any(|gap| gap.start == time || self.skipped_in(gap.clone(), waiter).gaps(&gap).next().is_some())
+				.then_some(time)
+		};
+		let owed: BTreeMap<u64, u64> = (raised.iter())
+			.filter_map(|(key, time)| Some((*key, owes(key, *time)?)))
 			.collect();
 		// Kept until a copy places the ranges, but those whose start the resume point raised,
 		// which only the backfill places: only then can the gaps they cover be judged.
