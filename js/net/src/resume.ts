@@ -1538,13 +1538,17 @@ class Reader implements ResumeSource {
 		let floor = window.floor();
 		const serving = this.#copies.at(-1);
 		const resumed = serving && resumePoint(serving);
+		// Where what a raised start owes under the resume point ends: its range may end first.
+		const ranges = this.#ranges();
+		const through = (key: bigint, resumed: bigint) => min(resumed, (ranges[Number(key)]?.end ?? resumed) + 1n);
 		if (floor === undefined && raisedAt.size !== window.unsettled().size) {
 			// The gaps wait for the other ranges to place, but an owed raised start is asked now: its
 			// backfill places it whatever they wait on, and a later ask finds it.
 			if (resumed === undefined) return;
 			let start: bigint | undefined;
-			for (const time of raisedAt.values()) {
-				if (!delivered.judged(time, resumed)) start = start === undefined ? time : min(start, time);
+			for (const [key, time] of raisedAt) {
+				if (!delivered.judged(time, through(key, resumed)))
+					start = start === undefined ? time : min(start, time);
 			}
 			if (start !== undefined) this.#backfill(start, resumed, true);
 			return;
@@ -1553,14 +1557,13 @@ class Reader implements ResumeSource {
 			if (raisedAt.size === 0) return;
 			floor = window.runs()[0]?.start ?? 0n;
 		}
-		// A raised start whose groups from its time the reader already holds or passed owes nothing
-		// under the resume point: placed at its time, it hands out what the group holding it would,
-		// as none under it goes out.
+		// A raised start whose groups from its time, through its range's end, the reader already holds
+		// or passed owes nothing under the resume point: placed at its time, it hands out what the
+		// group holding it would, as none under it goes out.
 		const owed: bigint[] = [];
 		const placed: (Resolved | undefined)[] = [];
-		const ranges = this.#ranges();
 		for (const [key, time] of raisedAt) {
-			if (resumed !== undefined && !delivered.judged(time, resumed)) {
+			if (resumed !== undefined && !delivered.judged(time, through(key, resumed))) {
 				owed.push(time);
 				continue;
 			}

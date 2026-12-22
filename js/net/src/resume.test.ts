@@ -1398,6 +1398,43 @@ test("a backfill places a raised start under an end past the resume point", asyn
 });
 
 /**
+ * A raised start owes only the groups its range can deliver: a bounded read whose groups were all
+ * handed out ends, though the reader lacks one past its range. Mirrors the Rust cache oracle's
+ * `raised_start_past_end`.
+ */
+test("a raised start owes no group past its range's end", async () => {
+	const { clock } = manual();
+	const front = new Front();
+	const sources = [new BroadcastProducer(), new BroadcastProducer()];
+	const handles = sources.map((source) => source.consume());
+	const [ta] = sources.map(copy);
+	for (const key of [8n, 10n]) ta.write(key);
+	front.serve(handles[0]);
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{ start: 8n }] });
+	defer(() => {
+		sub.close();
+		front.consumer.close();
+		for (const handle of handles) handle.close();
+		for (const source of sources) source.close();
+	});
+	await clock.advance(Duration.ZERO);
+	expect(drain(sub).sort()).toEqual([10n, 8n]);
+	front.serve(handles[1]);
+	await clock.advance(Duration.ZERO);
+	hooks.abortTrack(ta.producer, new StreamError(StreamCode.SessionClosed));
+	sub.update({ ranges: [{ start: 8n, end: 8n }] });
+	await clock.advance(Duration.ZERO);
+	let ended = false;
+	const read = sub.recvGroup().then((group) => {
+		ended = group === undefined;
+	});
+	await clock.advance(Duration.ZERO);
+	await clock.advance(Duration.ZERO);
+	expect(ended).toBe(true);
+	await read;
+});
+
+/**
  * As a backfill placing a raised start under an end past the resume point, with the received
  * replacement behind an inner front: the backfill through it places the start as a plain copy's
  * would, so the read ends once the range is read. Mirrors the Rust
