@@ -1,7 +1,11 @@
 //! What a peer's grant costs to read: collecting the prefixes an `AUTH_OK` carries, and
 //! comparing them with the previous grant, swept over encoded size up to a whole message.
+//! Then what placing one beneath a root costs, swept over the root's length and the number of
+//! prefixes: neither should multiply the other until the members are read out.
 //!
 //! Run with `cargo bench -p moq-net --bench prefixes`.
+
+use std::fmt;
 
 use moq_net::{Prefix, Prefixes};
 use swole::bench;
@@ -52,6 +56,84 @@ fn covers(grant: &Grant) -> bool {
 #[bench(args = BYTES, setup = setup, bytes = size)]
 fn intersect(grant: &Grant) -> usize {
 	grant.previous.intersect(&grant.reduced).len()
+}
+
+/// A root's length in bytes and how many prefixes go beneath it.
+#[derive(Clone, Copy)]
+struct Shape {
+	root: usize,
+	prefixes: usize,
+}
+
+impl fmt::Display for Shape {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "root{}x{}", self.root, self.prefixes)
+	}
+}
+
+const SHAPES: [Shape; 9] = {
+	let (roots, counts) = ([16, 256, 4000], [1, 64, 4096]);
+	let mut shapes = [Shape { root: 0, prefixes: 0 }; 9];
+	let mut i = 0;
+	while i < shapes.len() {
+		shapes[i] = Shape {
+			root: roots[i / 3],
+			prefixes: counts[i % 3],
+		};
+		i += 1;
+	}
+	shapes
+};
+
+/// A grant and the root it goes beneath, with the set it is checked against once there.
+struct Rooting {
+	root: String,
+	members: Prefixes,
+	/// What the root's parent grants: everything beneath it.
+	parent: Prefixes,
+}
+
+fn rooting(shape: Shape) -> Rooting {
+	// Eight segments, whatever the length, so only the bytes vary.
+	let segment = "r".repeat(shape.root / 8 - 1);
+	let root = [segment.as_str(); 8].join("/");
+	let members: Prefixes = (0..shape.prefixes)
+		.map(|index| format!("{index:05}/cam").parse::<Prefix>().unwrap())
+		.collect();
+	assert_eq!(members.len(), shape.prefixes);
+	let parent: Prefix = root.rsplit_once('/').unwrap().0.parse().unwrap();
+	Rooting {
+		root,
+		members,
+		parent: parent.into(),
+	}
+}
+
+/// Place a grant beneath its root.
+#[bench(args = SHAPES, setup = rooting)]
+fn rooted(grant: &Rooting) -> usize {
+	grant.members.rooted(&grant.root).unwrap().len()
+}
+
+/// Whether a key's scope allows a token's grant: both beneath their roots, then compared.
+#[bench(args = SHAPES, setup = rooting)]
+fn rooted_covers(grant: &Rooting) -> bool {
+	let scope = grant.members.rooted(&grant.root).unwrap();
+	scope.covers(&grant.members.rooted(&grant.root).unwrap())
+}
+
+/// Narrow an origin's scope to a grant, then name what is left from the root, as a session does.
+#[bench(args = SHAPES, setup = rooting)]
+fn rooted_scope(grant: &Rooting) -> usize {
+	let scope = grant.parent.intersect(&grant.members.rooted(&grant.root).unwrap());
+	scope.rebase(&grant.root).len()
+}
+
+/// Place a grant beneath its root and read every member out in full.
+#[bench(args = SHAPES, setup = rooting)]
+fn rooted_read(grant: &Rooting) -> usize {
+	let rooted = grant.members.rooted(&grant.root).unwrap();
+	rooted.iter().map(|member| member.as_str().len()).sum()
 }
 
 /// Distinct members two segments beneath a shared parent, filling at most `bytes` encoded
