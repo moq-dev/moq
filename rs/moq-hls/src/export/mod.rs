@@ -64,6 +64,23 @@ pub(crate) fn nanos(pts: moq_net::Timestamp) -> u128 {
 	pts.as_nanos().expect("the export places only scaled timestamps")
 }
 
+/// The timestamp `nanos` past the track's zero, rounded down to the finest scale it fits. A
+/// [`moq_net::Timestamp`] counts at most 73 years of nanoseconds, and a publisher's clock may start
+/// anywhere.
+pub(crate) fn timestamp(nanos: u128) -> moq_net::Timestamp {
+	const SECOND: u128 = 1_000_000_000;
+	[SECOND, 1_000_000, 1_000]
+		.into_iter()
+		.find_map(|scale| {
+			let value = u64::try_from(nanos / (SECOND / scale)).ok()?;
+			moq_net::Timestamp::from_scale(value, scale as u64).ok()
+		})
+		.unwrap_or_else(|| {
+			let seconds = (nanos / SECOND).min((1 << 61) - 1);
+			moq_net::Timestamp::from_secs(seconds as u64).expect("clamped to the largest timestamp")
+		})
+}
+
 /// `pts` as the time since the track's zero; see [`nanos`].
 pub(crate) fn span(pts: moq_net::Timestamp) -> Duration {
 	Duration::try_from(pts).expect("the export places only scaled timestamps")

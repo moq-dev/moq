@@ -49,4 +49,6 @@ mut config: moq_transcode::Config
 @@ rs/moq-transcode/README.md#3
 mut config: moq_transcode::Config
 @@ rs/moq-transcode/README.md#4
+mut config: moq_transcode::Config
+@@ rs/moq-transcode/README.md#5
 config: &moq_transcode::Config, catalog: &hang::Catalog
