@@ -296,16 +296,19 @@ impl TrackState {
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
-	/// its upstream reported, and that group too once it is held whole. The newest group may
-	/// still be growing, which only a feed delivers, and a key past it may yet be produced.
+	/// its upstream reported, and that group too once it was held whole, whether or not the
+	/// cache still holds it: a read of what it reached asks upstream for no feed, so it could
+	/// not wait on one once the group left. The newest group may still be growing, which only a
+	/// feed delivers, and a key past it may yet be produced.
 	pub(super) fn reached_end(&self) -> Option<u64> {
 		let c = &self.data;
 		let newest = (c.max_key)
 			.max(c.newest_produced)
 			.max(self.cache.largest().map(|largest| largest.group))
 			.max(c.upstream.object_edge.map(|((group, _), _)| group))?;
-		let whole = (self.covering_group(newest, 0))
-			.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished());
+		let whole = c.whole_key == Some(newest)
+			|| (self.covering_group(newest, 0))
+				.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished());
 		Some(newest.saturating_add(whole.into()))
 	}
 
@@ -3103,6 +3106,9 @@ impl TrackState {
 	/// Take `key` out of the cache, along with its checked span.
 	pub(super) fn remove_slot(&mut self, key: u64) -> Option<Slot> {
 		let slot = self.data.lookup.remove(&key)?;
+		if slot.finished_whole() {
+			self.data.whole_key = self.data.whole_key.max(Some(key));
+		}
 		self.remove_live(key);
 		self.trim_stamps(key);
 		// Even a group that bounds nothing below it was a reader's own key to judge.
