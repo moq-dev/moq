@@ -6,7 +6,7 @@ Repository-specific review rules for `moq` (extends Quest's shared review rules,
 - **Layer**: does logic live where it belongs (library vs runtime adapter, app vs relay, moq-lite model vs IETF layer, our crate vs upstream)? Does a package boundary leak?
 - **Public API & wire**: would we support this shape for years, in every language? Look for foot-guns, names tied to today's implementation, surfaces that could merge, and unneeded exports. Check that API/wire changes appear under Impact, with breaking ones marked `!`.
 - **Return what callers use**: an outcome enum earns its place only when callers handle variants differently. Flag enums callers collapse identically, `bool`/`Option`/`Poll`/`Result` in disguise, and error variants representing normal outcomes.
-- **Bounds**: can a peer grow a queue or map here? Hold latest state per key, or bound by credit the peer already spent, never one entry per event.
+- **Bounds**: can a peer grow a queue or map here, or make one message cost more than linear work? Hold latest state per key, or bound it per `AGENTS.md`, never one entry per event.
 
 # State
 

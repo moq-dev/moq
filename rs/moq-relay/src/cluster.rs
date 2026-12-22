@@ -2476,8 +2476,8 @@ impl Cluster {
 	/// [`Admitted::serve`] enforces the current grant within those bounds, including
 	/// prefixes added by a lease re-check or, with [`auth::Auth::admit`], in-band AUTH.
 	///
-	/// Fails with [`auth::Error::Forbidden`] when the grant allows neither the role
-	/// `request` asks for nor, without one, either direction.
+	/// Fails with [`auth::Error::Forbidden`] when the grant does not allow the role
+	/// `request` asks for or, without one, either direction or a tunnel.
 	pub fn scope(&self, lease: auth::Lease, request: &moq_auth::Request) -> Result<Admitted, auth::Error> {
 		let shutdown = match lease.granted().link {
 			Some(_) => &self.shared.shutdown,
@@ -2500,7 +2500,8 @@ impl Cluster {
 			Some(moq_auth::Role::Subscriber) => subscriber.is_some(),
 			// A direction this relay does not know admits nothing.
 			Some(_) => false,
-			None => publisher.is_some() || subscriber.is_some(),
+			// Tunnel rights alone admit too, unless the origin refused the grant's mounts.
+			None => publisher.is_some() || subscriber.is_some() || (token.tunnels() && self.mounted(token).is_some()),
 		};
 		if !allowed {
 			let wanted = match request.role {
@@ -2523,6 +2524,7 @@ impl Cluster {
 		tracing::info!(transport = %request.transport, ?request.role, tier = %token.tier, root = ?token.root,
 			publish = ?publisher.as_ref().map(origin::Producer::allowed),
 			subscribe = ?subscriber.as_ref().map(origin::Producer::allowed),
+			dial = ?token.dial, accept = ?token.accept,
 			"session accepted");
 		let publisher = match request.role {
 			Some(moq_auth::Role::Subscriber) => None,

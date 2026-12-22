@@ -249,6 +249,24 @@ test("hidden exclusions nest under publish, written as the Rust crate writes the
 	}
 });
 
+test("a tunnel-only grant is useful, spelled as the Rust crate writes it", () => {
+	const grant: Grant = { dial: ["svc"], accept: [""] };
+	expect(GrantSchema.parse(grant)).toEqual(grant);
+	// An older relay refuses even an empty verb, so parsing drops it.
+	const media = GrantSchema.parse({ publish: ["a"], dial: [], accept: [] });
+	expect(Object.keys(media)).toEqual(["publish"]);
+	for (const bad of [
+		{ dial: [], accept: [] },
+		{ dial: ["svc/**"] },
+		{ accept: ["**"] },
+		{ dial: "svc" },
+		{ accept: { path: ["svc"], rate: 1000 } },
+		{ publish: [""], dial: null },
+	]) {
+		expect(GrantSchema.safeParse(bad).success).toBe(false);
+	}
+});
+
 test("a grant with a field the relay does not know is refused", () => {
 	for (const extra of [{ publish_rate: 8000 }, { upstream: true }, { future: {} }, { link: "downstream" }]) {
 		expect(GrantSchema.safeParse({ publish: [""], ...extra }).success).toBe(false);

@@ -6,8 +6,9 @@ use crate::Prefixes;
 ///
 /// The paths are relative to the session's root, the same paths the session
 /// announces and subscribes with. Each is a set of prefixes, each covering its whole
-/// subtree: the empty prefix grants everything. `Grant::default()` grants nothing; set
-/// the fields on it to grant more.
+/// subtree: the empty prefix grants everything. Every verb stands alone: `publish` and
+/// `subscribe` never imply `dial` or `accept`, nor the reverse. `Grant::default()` grants
+/// nothing; set the fields on it, or chain the `with_*` builders, to grant more.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Grant {
@@ -15,6 +16,12 @@ pub struct Grant {
 	pub publish: Prefixes,
 	/// The paths this side may subscribe to from the peer.
 	pub subscribe: Prefixes,
+	/// The paths this side may dial a 1:1 tunnel to through the peer. A MoQ session neither
+	/// carries nor enforces it.
+	pub dial: Prefixes,
+	/// The paths this side may accept 1:1 tunnels at from the peer. A MoQ session neither
+	/// carries nor enforces it.
+	pub accept: Prefixes,
 	/// The wall-clock time the grant ends at, or `None` for never. Holding the grant does not
 	/// enforce it: whoever issued it revokes it at this time, unless the protocol carrying it
 	/// lapses it on its own (as a moq-transport route token's grant does).
@@ -22,38 +29,90 @@ pub struct Grant {
 }
 
 impl Grant {
-	/// A grant of everything that never expires.
+	/// A grant of every verb on every path that never expires.
 	pub fn all() -> Self {
 		Self {
 			publish: Prefixes::all(),
 			subscribe: Prefixes::all(),
+			dial: Prefixes::all(),
+			accept: Prefixes::all(),
 			expires: None,
 		}
 	}
 
-	/// The paths any of `grants` allows, lapsing at the earliest expiry, which is when
-	/// the union next shrinks. Reduced once over all of them, not pairwise.
+	/// A grant to publish and subscribe on every path, with no tunnel rights, that never expires.
+	pub fn moq() -> Self {
+		Self::default()
+			.with_publish(Prefixes::all())
+			.with_subscribe(Prefixes::all())
+	}
+
+	/// A grant to dial and accept tunnels on every path, with no MoQ rights, that never expires.
+	pub fn tunnel() -> Self {
+		Self::default().with_dial(Prefixes::all()).with_accept(Prefixes::all())
+	}
+
+	/// Replace the paths this side may publish.
+	pub fn with_publish(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.publish = prefixes.into();
+		self
+	}
+
+	/// Replace the paths this side may subscribe to.
+	pub fn with_subscribe(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.subscribe = prefixes.into();
+		self
+	}
+
+	/// Replace the paths this side may dial a tunnel to.
+	pub fn with_dial(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.dial = prefixes.into();
+		self
+	}
+
+	/// Replace the paths this side may accept tunnels at.
+	pub fn with_accept(mut self, prefixes: impl Into<Prefixes>) -> Self {
+		self.accept = prefixes.into();
+		self
+	}
+
+	/// End the grant at `expires`; `None` lifts the expiry.
+	pub fn with_expires(mut self, expires: impl Into<Option<kio::clock::Wall>>) -> Self {
+		self.expires = expires.into();
+		self
+	}
+
+	/// The paths any of `grants` allows, each verb on its own, lapsing at the earliest expiry,
+	/// which is when the union next shrinks. Reduced once over all of them, not pairwise.
 	pub fn union<'a>(grants: impl IntoIterator<Item = &'a Self>) -> Self {
 		let mut publish = Vec::new();
 		let mut subscribe = Vec::new();
+		let mut dial = Vec::new();
+		let mut accept = Vec::new();
 		let mut expires = None;
 		for grant in grants {
 			publish.extend(grant.publish.iter().cloned());
 			subscribe.extend(grant.subscribe.iter().cloned());
+			dial.extend(grant.dial.iter().cloned());
+			accept.extend(grant.accept.iter().cloned());
 			expires = earliest(expires, grant.expires);
 		}
 		Self {
 			publish: publish.into_iter().collect(),
 			subscribe: subscribe.into_iter().collect(),
+			dial: dial.into_iter().collect(),
+			accept: accept.into_iter().collect(),
 			expires,
 		}
 	}
 
-	/// The paths both grants allow, lapsing at the earlier expiry.
+	/// The paths both grants allow, each verb on its own, lapsing at the earlier expiry.
 	pub fn intersect(&self, other: &Self) -> Self {
 		Self {
 			publish: self.publish.intersect(&other.publish),
 			subscribe: self.subscribe.intersect(&other.subscribe),
+			dial: self.dial.intersect(&other.dial),
+			accept: self.accept.intersect(&other.accept),
 			expires: earliest(self.expires, other.expires),
 		}
 	}
@@ -117,3 +176,6 @@ impl From<Token> for String {
 #[error("a token cannot be empty")]
 #[non_exhaustive]
 pub struct EmptyToken;
+
+#[cfg(test)]
+mod tests;
