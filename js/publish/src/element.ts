@@ -308,6 +308,7 @@ export default class MoqPublish extends HTMLElement {
 
 		this.broadcast = new Broadcast({
 			origin: follow(new Derived([active], (connection) => connection.origin)),
+			bandwidth: allocator,
 			enabled: this.#enabled,
 			announce: this.#announcing,
 			name: this.#name,
@@ -325,7 +326,6 @@ export default class MoqPublish extends HTMLElement {
 			broadcast: this.broadcast,
 			capture: this.#capture,
 			enabled: this.#videoEnabled,
-			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.video.close());
 
@@ -334,7 +334,6 @@ export default class MoqPublish extends HTMLElement {
 			enabled: this.#enabled,
 			muted: this.controls.audio.muted,
 			capture: audioCapture,
-			bandwidth: allocator,
 		});
 		this.signals.cleanup(() => this.audio.close());
 
@@ -838,7 +837,8 @@ export default class MoqPublish extends HTMLElement {
 	/**
 	 * Where viewers may publish feedback, relative to the broadcast as a rendition reference is (from
 	 * `room/live`, `viewers` is `room/viewers`), mirrored by the `echo-path` attribute. Sets the
-	 * catalog's `echo` section, so a `<moq-watch echo>` publishes its feedback there. Undefined solicits none.
+	 * catalog's `echo` section and subscribes there to cap encoders for a single reporting viewer.
+	 * Undefined solicits none.
 	 */
 	get echoPath(): Moq.Path.Relative | undefined {
 		return this.controls.echoPath.peek();

@@ -5,6 +5,7 @@ import { Stats } from "@moq/hang";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Json from "@moq/json";
+import * as Net from "@moq/net";
 import { Errors as NetError, Origin, Path, Time, Track } from "@moq/net";
 import { Effect, Signal } from "@moq/signals";
 import { Broadcast } from "./broadcast.ts";
@@ -1117,6 +1118,23 @@ test("echoPath solicits feedback in the catalog unless it walks above the root",
 		expect((await readCatalog(broadcast))?.echo).toBeUndefined();
 	} finally {
 		broadcast.close();
+	}
+});
+
+test("without echoPath, Broadcast preserves the uplink allocator", async () => {
+	const uplink = new Net.Bandwidth.Allocator();
+	const broadcast = new Broadcast({
+		enabled: true,
+		origin: new Origin.Producer(),
+		name: Path.from("passthrough.hang"),
+		bandwidth: uplink,
+	});
+	try {
+		await settle();
+		expect(broadcast.out.bandwidth?.peek()).toBe(uplink);
+	} finally {
+		broadcast.close();
+		uplink.close();
 	}
 });
 

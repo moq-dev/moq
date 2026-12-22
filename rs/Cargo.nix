@@ -18960,6 +18960,12 @@ rec {
             packageId = "moq-shaper";
           }
           {
+            name = "moq-watch";
+            packageId = "moq-watch";
+            usesDefaultFeatures = false;
+            features = [ "test-support" ];
+          }
+          {
             name = "mp4-atom";
             packageId = "mp4-atom";
           }
@@ -23052,6 +23058,7 @@ rec {
           "nvidia"
           "openh264"
           "speaker"
+          "test-support"
           "v4l2"
           "vaapi"
           "vpx"
