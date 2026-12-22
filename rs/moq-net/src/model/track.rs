@@ -486,6 +486,9 @@ enum Feed {
 		/// The newest object the ended feed left in the cache. Snapshotted, since the next
 		/// feed's groups can land before its answer is judged.
 		held: Option<Position>,
+		/// The newest group past `newest` that landed and left again since, such as one the next
+		/// feed sent ahead of its answer and its max age let go: that feed sends it no more.
+		passed: Option<u64>,
 	},
 	/// The route answered that its feed reaches group `from`, which the cache cannot show
 	/// yet: until it can, the newest group cached would read as the live edge.

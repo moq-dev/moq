@@ -122,8 +122,9 @@ pub fn fresh(case: &Case, report: &Report) {
 				"read {index} {read}: a warm relay lost group {start} a cold one serves: {got:?} for {said:?}"
 			);
 		}
-		// A read served from cache ends as the publisher would have ended it back then.
-		if !differs {
+		// A read served from cache ends as the publisher would have ended it back then, unless a
+		// relay that knew what it asked for was over spared it a lookup that failed since.
+		if !differs && !(matches!(warm.end, Some(Ok(()))) && report.lost(case, read)) {
 			assert_eq!(
 				cold.end,
 				warm.end,
@@ -265,14 +266,7 @@ fn complete(case: &Case, report: &Report, name: &str, read: &Asked, topology: To
 		true => None,
 		false => subscription.ranges[0].end,
 	};
-	// The group a history lookup placed its time in was lost before saying where it ended, so where
-	// the read starts is unknown.
-	if let Start::Time(time) = subscription.ranges[0].start
-		&& case.history
-		&& matches!(answer.end, Some(Err(_)))
-		&& let Some((_, group)) = report.truth.groups.range(..=time).next_back()
-		&& (group.end.as_ref()).is_some_and(|end| end.at >= read.at && matches!(end.end, End::Aborted | End::Skipped))
-	{
+	if matches!(answer.end, Some(Err(_))) && report.lost(case, read) {
 		return;
 	}
 	for (&start, group) in report.truth.groups.range(floor..) {
@@ -432,6 +426,20 @@ impl Report {
 			.max()?;
 		let media = Duration::from_millis(newest.saturating_sub(group.reach().min(newest)));
 		Some((self.ended.saturating_sub(arrived)).max(media))
+	}
+
+	/// Whether the group a history lookup placed the read's time in was lost before saying where it
+	/// ended, so where the read starts is unknown.
+	fn lost(&self, case: &Case, read: &Asked) -> bool {
+		if let Request::Subscribe(subscription) = &read.read
+			&& let Start::Time(time) = subscription.ranges[0].start
+			&& case.history
+			&& let Some((_, group)) = self.truth.groups.range(..=time).next_back()
+		{
+			let end = group.end.as_ref();
+			return end.is_some_and(|end| end.at >= read.at && matches!(end.end, End::Aborted | End::Skipped));
+		}
+		false
 	}
 
 	/// Whether a live feed reaches past the relay `hops` past the publisher at `at`.
