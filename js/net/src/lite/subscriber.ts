@@ -115,6 +115,7 @@ import {
 	LiveRanges,
 	type RangeKind,
 	type Retune,
+	rangeKey,
 	requestedRange,
 	Subscribe,
 	type SubscribeStart,
@@ -4445,9 +4446,23 @@ export function joinProbes(
 			if (!entry.fillIds.has(id) && wireJoin(held) === key) live.push([id, entry.probeIds.has(id)]);
 		// A demand range answers only while this edit keeps it: one the going-out ranges no longer
 		// ask, hidden by a wider range or collapsed into another, is retired with its answer.
-		const kept = ranges.some((held) => wireJoin(held) === key);
-		const demandAnswers = kept && live.some(([id, probe]) => !probe && answers(id));
-		const added = kept && !live.some(([, probe]) => !probe);
+		// When it keeps fewer than are live, any of them may be the one that goes. This edit may also
+		// retune one it doesn't ask as is to any max it asks the join under, a narrower one placing
+		// nobody who waits with more.
+		const kept = ranges.filter((held) => wireJoin(held) === key);
+		const wide = (range: WireRange) => {
+			const asked = range.start?.live;
+			return asked !== undefined && wireBudget(asked.max) >= join.budget;
+		};
+		const narrowed = !kept.every(wide);
+		const stays = (id: bigint) => {
+			const held = entry.live.get(id);
+			return !narrowed || (held !== undefined && kept.some((range) => rangeKey(range) === rangeKey(held)));
+		};
+		const demand = live.filter(([, probe]) => !probe).map(([id]) => answers(id) && stays(id));
+		const demandAnswers =
+			kept.length < demand.length ? kept.length > 0 && demand.every(Boolean) : demand.some(Boolean);
+		const added = demand.length === 0 && kept.some(wide);
 		if (demandAnswers || added) continue;
 		const probing = live.filter(([, probe]) => probe).map(([id]) => id);
 		if (!probing.some(answers)) reasked.push(...probing);

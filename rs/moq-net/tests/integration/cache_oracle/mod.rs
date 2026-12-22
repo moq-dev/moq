@@ -172,6 +172,7 @@ fn a_fixed_bug_stays_fixed() {
 		"refused_below_the_feed",
 		"retune_waiting_range",
 		"settled_beside_unplaced_join",
+		"shared_join_narrowed_by_the_other_reader",
 		"stale_group_a_fill_asked",
 		"stale_group_in_an_oldest_range",
 		"start_before_every_group",

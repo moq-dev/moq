@@ -113,6 +113,50 @@ test("a join range retuned wider before its answer is probed", () => {
 	expect(joinProbes(entry, [join], [demand])).toEqual({ probes: [demand], reasked: [] });
 });
 
+// A demand range the edit narrows, as when a reader sharing it lowers its max, answers under less than
+// the reader waits with, and so does a narrower one the edit adds, so the join goes out on a probe of its
+// own. Mirrors the Rust `a_retired_unanswered_join_range_is_asked_again`.
+test("a join range the edit narrows is probed", () => {
+	const join = { min: 1000, end: undefined, budget: 300, since: 0 };
+	const asked = (max: number) => ({ start: { live: { min: 1000, max } } });
+	const entry = (live: LiveRanges) =>
+		({
+			live,
+			joinBudgets: new Map(),
+			joinTicks: new Map(),
+			starts: new Map(),
+			fillIds: new Set(),
+			probeIds: new Set(),
+		}) as unknown as Parameters<typeof joinProbes>[0];
+	const unanswered = entry(new LiveRanges(Version.DRAFT_07, [asked(300)]));
+	expect(joinProbes(unanswered, [join], [asked(300)]).probes).toEqual([]);
+	expect(joinProbes(unanswered, [join], [asked(0)]).probes).toEqual([asked(300)]);
+	const none = entry(new LiveRanges(Version.DRAFT_07, []));
+	expect(joinProbes(none, [join], [asked(0)]).probes).toEqual([asked(300)]);
+});
+
+// Two demand ranges asking one live join, one answered before the reader began waiting and one still to
+// answer, go out as one once their readers ask alike. The edit may keep the answered one, whose answer
+// places nobody new, so the join goes out on a probe of its own. Mirrors the Rust
+// `a_join_range_folded_into_an_answered_one_is_asked_again`.
+test("a join range folded into an answered one is probed", () => {
+	const join = { min: 1000, end: undefined, budget: 300, since: 5 };
+	const asked = (max: number) => ({ start: { live: { min: 1000, max } } });
+	const entry = {
+		live: new LiveRanges(Version.DRAFT_07, [asked(0), asked(300)]),
+		joinBudgets: new Map([
+			[0n, 0],
+			[1n, 300],
+		]),
+		joinTicks: new Map([[0n, 2]]),
+		starts: new Map([[0n, 4000n]]),
+		fillIds: new Set(),
+		probeIds: new Set(),
+	} as unknown as Parameters<typeof joinProbes>[0];
+	expect(joinProbes(entry, [join], [asked(0), asked(300)]).probes).toEqual([]);
+	expect(joinProbes(entry, [join], [asked(300)]).probes).toEqual([asked(300)]);
+});
+
 // A wider probe and a narrower demand range asking one live join, both answered in one burst, each
 // keep their answer: the narrower one processed last places no reader waiting with the wider max,
 // which only the probe's answer does, while `joinProbes` already counts the probe answered and asks no

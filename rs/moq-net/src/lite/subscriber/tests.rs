@@ -1131,6 +1131,17 @@ async fn a_retired_unanswered_join_range_is_asked_again() {
 	let (probes, _) = join_probes(Some(&sub), &[join], &[probe]);
 	assert_eq!(probes, [], "the kept demand range answers the join");
 
+	// Narrowed by the edit, as when a reader sharing it lowers its max age, it answers under
+	// less than the reader waits with, as a narrower one the edit adds would.
+	let narrow = join_probe(&track::JoinAsk {
+		budget: Duration::ZERO,
+		..join
+	});
+	let (probes, _) = join_probes(Some(&sub), &[join], &[narrow]);
+	assert_eq!(probes, [probe], "the narrowed demand range answers nothing");
+	let (probes, _) = join_probes(None, &[join], &[narrow]);
+	assert_eq!(probes, [probe], "nor does an added one");
+
 	// Hidden by an oldest range, it is retired, so the join is asked by a probe.
 	let (probes, _) = join_probes(
 		Some(&sub),

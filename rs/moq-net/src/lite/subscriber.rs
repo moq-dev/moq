@@ -4542,16 +4542,27 @@ fn join_probes(
 		// A demand range answers only while this edit keeps it: one the going-out ranges no longer
 		// ask, hidden by a wider range or collapsed into another, is retired with its answer.
 		// When it keeps fewer than are live, any of them may be the one that goes.
-		let kept = ranges.iter().filter(|range| wire_join(range) == key).count();
+		// This edit may also retune one it doesn't ask as is to any max age it asks the join under,
+		// a narrower one placing nobody who waits with more.
+		let kept: Vec<_> = ranges.iter().filter(|range| wire_join(range) == key).collect();
+		let wide = |range: &lite::Range| match range.start {
+			Some(lite::Anchor::Live { max, .. }) => crate::track::budget(max) >= join.budget,
+			_ => false,
+		};
+		let narrowed = !kept.iter().all(|range| wide(range));
+		let stays = |id: u64| {
+			let range = active.and_then(|active| active.live.get(id));
+			!narrowed || range.is_some_and(|range| kept.contains(&range))
+		};
 		let demand: Vec<bool> = (live.iter())
 			.filter(|(_, probe)| !probe)
-			.map(|&(id, _)| answers(id))
+			.map(|&(id, _)| answers(id) && stays(id))
 			.collect();
-		let demand_answers = match kept < demand.len() {
-			true => kept > 0 && demand.iter().all(|answers| *answers),
+		let demand_answers = match kept.len() < demand.len() {
+			true => !kept.is_empty() && demand.iter().all(|answers| *answers),
 			false => demand.iter().any(|answers| *answers),
 		};
-		let added = kept > 0 && demand.is_empty();
+		let added = demand.is_empty() && kept.iter().any(|range| wide(range));
 		if demand_answers || added {
 			continue;
 		}

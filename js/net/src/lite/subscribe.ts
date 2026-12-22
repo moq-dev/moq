@@ -801,8 +801,12 @@ export function rangeSize(range: WireRange): number {
 	return 2 + anchor(range.start, false) + anchor(range.end, true);
 }
 
-/** A range's anchors and policy as a key, so equal ranges compare equal. */
-function rangeKey(range: WireRange): string {
+/**
+ * A range's anchors and policy as a key, so equal ranges compare equal.
+ *
+ * @internal
+ */
+export function rangeKey(range: WireRange): string {
 	const { priority, order } = policyOf(range);
 	return `${anchorsKey(range)}@${priority}${order[0]}`;
 }
