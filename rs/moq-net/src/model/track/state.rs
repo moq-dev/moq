@@ -1,3 +1,4 @@
+use super::consumer::Debt;
 use super::*;
 
 /// How a new group enters the track's cache.
@@ -25,22 +26,48 @@ impl TrackState {
 		self.data.lookup.get(&key).map(|slot| slot.serving().clone())
 	}
 
-	/// See [`Consumer::owed_from`].
-	pub(super) fn owed_from(&self, key: u64, from: u64) -> Option<u64> {
+	/// What this copy owes of `frames` of group `key`, registering `waiter` for the group's next
+	/// commit; see [`Consumer::debts`].
+	pub(super) fn debt(&self, key: u64, frames: ops::RangeInclusive<u64>, waiter: &kio::Waiter) -> Debt {
+		let (from, last) = frames.into_inner();
+		// Whether the group ended is read before its frames, so a commit racing this is never
+		// taken for a group given up without it.
+		let group = self.cached_handle(key).map(|group| {
+			let over = group.is_aborted() || group.is_finished();
+			(over, group.watch_held(waiter))
+		});
+		// Judged before the drops: a group given up after it delivered still delivered.
+		let delivered = group.as_ref().is_some_and(|(_, held)| {
+			let first = held.start.max(from);
+			first <= last && held.end > first
+		});
+		Debt {
+			lacking: self.lacking(key, from, group.map(|(over, held)| (!over).then_some(held.end)), waiter),
+			delivered,
+		}
+	}
+
+	/// The first frame at or past `from` of group `key` still owed, with how far the cached
+	/// `group` got while it is still arriving, registering `waiter` for a fetch that owes it.
+	fn lacking(&self, key: u64, from: u64, group: Option<Option<u64>>, waiter: &kio::Waiter) -> Option<u64> {
 		let c = &self.data;
 		if c.drops.map.contains_key(&key) {
 			return None;
 		}
-		match self.cached_handle(key) {
-			Some(group) if group.is_aborted() || group.is_finished() => None,
+		match group {
 			// Still arriving, even below the start: an older subscription's group a reader drains.
-			Some(group) => Some(from.max(u64::try_from(group.committed()).unwrap_or(u64::MAX))),
+			Some(arriving) => arriving.map(|committed| from.max(committed)),
 			// Below the start, or past what its subscription feeds, only a fetch still waiting
 			// on it is owed.
 			None if self.data.upstream.start.key().is_some_and(|start| key < start)
 				|| !self.data.upstream.fed.covers(key) =>
 			{
-				self.data.fills.read().awaits(key).then_some(from)
+				let mut awaited = false;
+				let _ = self.data.fills.poll(waiter, |fills| {
+					awaited = fills.awaits(key);
+					Poll::Pending
+				});
+				awaited.then_some(from)
 			}
 			// Arrived and since let go, or a gap the live feed gave up on.
 			None if self.data.production.arrivals.covers(key..key.saturating_add(1)) => None,

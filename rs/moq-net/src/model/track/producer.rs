@@ -1879,6 +1879,9 @@ impl Requests {
 	/// group start must always name the same content. This method allows out-of-order
 	/// replay and does not compare frame bytes. Two writers that may race to one start use
 	/// [`Self::claim_group`] instead.
+	///
+	/// Refused with [`Error::Closed`] once the track is released, even while this handle still
+	/// answers fills of its history.
 	pub fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
 		self.writer()?.create_group(frame)
 	}

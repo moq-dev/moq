@@ -51,6 +51,13 @@
       # would move Valgrind and restart every series.
       inputs.flake-utils.follows = "flake-utils";
     };
+    # vango, which lints the Rust manifests (`just rs lint`).
+    rust2 = {
+      url = "github:kixel-ai/rust2";
+      # No `quest` or `swole` follows: a bump of either would move this input too, and
+      # sh/dispatch.sh would run the whole gate for it.
+      inputs.flake-utils.follows = "flake-utils";
+    };
   };
 
   outputs =
@@ -61,6 +68,7 @@
       rust-overlay,
       quest,
       swole,
+      rust2,
       ...
     }:
     let
@@ -152,6 +160,15 @@
           python3
         ];
 
+        # Lint needs neither the `rust2-vm` the package links for `vango test --mir` nor
+        # the toolchain std's panic locations name, 7 GiB in every Rust dev shell.
+        vango = rust2.packages.${system}.vango.overrideAttrs (old: {
+          nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.removeReferencesTo ];
+          postInstall = ''
+            remove-references-to -t "$(rustc --print sysroot)" $out/bin/vango
+          '';
+        });
+
         # Rust dependencies
         rustDeps =
           with pkgs;
@@ -174,8 +191,7 @@
             libvpx
             # MPEG-TS validation (tsp, tsanalyze) for the ts-compliance harness.
             tsduck
-            cargo-sort
-            cargo-shear
+            vango
             cargo-edit
             cargo-semver-checks
             cargo-deny

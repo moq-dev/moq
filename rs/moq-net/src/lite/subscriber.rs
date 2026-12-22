@@ -338,7 +338,8 @@ enum Open {
 	/// once SETUP has settled, so callers never observe a half-created group before its frames
 	/// and Group State are read.
 	Fill(Reading),
-	Duplicate(Duplicate),
+	/// Boxed: the rare arm, and the largest.
+	Duplicate(Box<Duplicate>),
 }
 
 #[expect(clippy::large_enum_variant, reason = "transient return value matching Open")]
@@ -697,11 +698,11 @@ impl TrackEntry {
 		let mut group = match received {
 			Ok(track::Received::Group(group)) => group,
 			Ok(track::Received::Held(arriving)) => {
-				return Ok(Open::Duplicate(Duplicate {
+				return Ok(Open::Duplicate(Box::new(Duplicate {
 					arriving,
 					track: producer.clone(),
 					reading,
-				}));
+				})));
 			}
 			// The group is at or past the end the publisher declared, which no
 			// later stream can repair. Before lite-05 only a local finish sets
@@ -1872,7 +1873,7 @@ impl GroupRecv {
 					};
 					let Duplicate {
 						arriving, mut reading, ..
-					} = duplicate;
+					} = *duplicate;
 					// Taking the group, this stream alone holds the end open for it.
 					reading.resume();
 					let reopened = entry.reopen(hdr, self.subscriber.version, reading, self.subscriber.runtime.now());
@@ -3066,7 +3067,9 @@ struct SourceServe {
 	/// Answers listings of the source with the peer's TRACKS.
 	lister: crate::broadcast::Lister,
 	/// The peer's listing, while anyone lists the source.
-	listing: Option<TracksRecv>,
+	///
+	/// Boxed: a poll takes it out while it runs, and most sources have none.
+	listing: Option<Box<TracksRecv>>,
 }
 
 /// Forwards the peer's TRACKS listing of a source into the source's lister.
@@ -3280,7 +3283,7 @@ impl SourceServe {
 						self.lister.abort(Error::Stream(crate::StreamError::NotSupported));
 						continue;
 					}
-					listing = Some(TracksRecv {
+					listing = Some(Box::new(TracksRecv {
 						open: Default::default(),
 						session: self.subscriber.session.clone(),
 						stream: None,
@@ -3289,7 +3292,7 @@ impl SourceServe {
 						budget: kio::coop::Budget::new(32),
 						gate: self.gate(),
 						unanswered: Some(self.dynamic.validity().start()),
-					});
+					}));
 				}
 				Some(_) if self.lister.poll_unwanted(waiter).is_ready() => {
 					// Dropping the stream resets it.

@@ -5077,10 +5077,14 @@ impl<R: Route> Conn<R> {
 			self.paths[path].prev = Some(Box::new((cid, prev, previous_local_ip)));
 		}
 
-		let timeout = cmp::max(self.validation_window(path), prev_timeout);
-		self.paths[path]
-			.timers
-			.set(PathTimer::PathValidation, now.saturating_add(timeout));
+		// A path still waiting for the peer's first connection ID cannot challenge the address yet:
+		// `Conn::start_path` starts its window once that arrives
+		if self.sends_on(path) {
+			let timeout = cmp::max(self.validation_window(path), prev_timeout);
+			self.paths[path]
+				.timers
+				.set(PathTimer::PathValidation, now.saturating_add(timeout));
+		}
 		// The loss detection timer was armed for the 4-tuple the peer left, whose counters went
 		// with it (moq-dev/moq#11210). Set for the new one, which has not yet been credited the
 		// datagram that moved here, it stops until a send there arms it again.

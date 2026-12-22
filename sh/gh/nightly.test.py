@@ -401,7 +401,8 @@ class NightlyTest(unittest.TestCase):
         # The flake's runner drives the benchmarks the Cargo-locked harness builds.
         lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
         library = {package["source"].rsplit("#", 1)[1] for package in lock["package"] if package["name"] == "swole"}
-        runner = json.loads((ROOT / "flake.lock").read_text())["nodes"]["swole"]["locked"]["rev"]
+        nodes = json.loads((ROOT / "flake.lock").read_text())["nodes"]
+        runner = nodes[nodes["root"]["inputs"]["swole"]]["locked"]["rev"]
         self.assertEqual(library, {runner})
 
     def test_only_a_pre_rename_base_takes_the_legacy_fuzz_feature(self):
@@ -498,6 +499,8 @@ class NightlyTest(unittest.TestCase):
         for argument in ("http_idle", "worker_turns", "containers", "wire"):
             self.assertIn(argument, shared)
         self.assertIn("moq-stats/bench,kuic/_fuzz", shared)
+        _, calls = self.run_group("rust-extra")
+        self.assertIn("media_paths", self.swole_cargo(calls)[0])
         # swole finds a workspace of its own in the base's worktree only by an absolute path.
         _, calls = self.run_group("rust-standalone")
         manifests = [

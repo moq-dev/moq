@@ -21,6 +21,16 @@ const globals = stubGlobals({
 			return { width: 0, height: 0 };
 		}
 		appendChild(_node: unknown): void {}
+		ownerDocument = {
+			defaultView: {
+				CSSStyleSheet: class {
+					replaceSync() {}
+				},
+			},
+		};
+		attachShadow() {
+			return { appendChild() {}, adoptedStyleSheets: [] };
+		}
 	},
 	customElements: registry,
 	document: { createElement: () => ({ style: {} }) },
@@ -120,6 +130,18 @@ test("a lent connection suspends the element's own and is followed, never config
 		el.close();
 		probe.mockRestore();
 		probeChanged.mockRestore();
+	}
+});
+
+test("mounting leaves the inline style to the page", async () => {
+	onTestFinished(new Manual().install().close);
+	const { default: MoqWatch } = await import("./element.ts");
+	const el = new MoqWatch();
+	try {
+		el.connectedCallback();
+		expect(Object.keys(el.style)).toEqual([]);
+	} finally {
+		el.close();
 	}
 });
 

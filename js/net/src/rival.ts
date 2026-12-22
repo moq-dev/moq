@@ -34,7 +34,7 @@
  * @module
  */
 import { Duration, type Instant, now, sleepUntil } from "@moq/clock";
-import { type Getter, race, Signal } from "@moq/signals";
+import { type Dispose, type Getter, race, Signal } from "@moq/signals";
 import type * as broadcast from "./broadcast.ts";
 import type * as Identity from "./identity.ts";
 import { hooks } from "./internal.ts";
@@ -89,10 +89,25 @@ export function patience(widest: Duration, doublings: number): Duration {
 /** The serving identity's progress on one probe as last seen. Mirrors the Rust `Seen`. */
 export class Seen {
 	#seen?: string;
+	#watched?: { copy: track.Producer; dispose: Dispose };
+	/** Whether the copy committed a frame since last asked, though its newest group may hold only a header. */
+	#committed = false;
 
 	/** Seeing `copy` as it stands. */
 	constructor(copy: track.Producer | undefined) {
+		this.#watch(copy);
 		this.#seen = copy && hooks.cachedProgress(copy);
+	}
+
+	#watch(copy: track.Producer | undefined): void {
+		if (copy === this.#watched?.copy) return;
+		this.close();
+		this.#watched = copy && {
+			copy,
+			dispose: hooks.watchDebt(copy, (committed) => {
+				this.#committed ||= committed;
+			}),
+		};
 	}
 
 	/**
@@ -101,9 +116,17 @@ export class Seen {
 	 */
 	heard(copy: track.Producer | undefined, owes: boolean): boolean {
 		const seen = copy && hooks.cachedProgress(copy);
-		const moved = seen !== this.#seen;
+		const moved = this.#committed || seen !== this.#seen;
+		this.#watch(copy);
+		this.#committed = false;
 		this.#seen = seen;
 		return moved || owes;
+	}
+
+	/** Stop watching the copy. Idempotent. */
+	close(): void {
+		this.#watched?.dispose();
+		this.#watched = undefined;
 	}
 }
 
@@ -357,8 +380,14 @@ export class Judge {
 		this.wake();
 		return () => {
 			this.#probes.delete(probe);
+			this.#unhear(probe);
 			this.wake();
 		};
+	}
+
+	#unhear(probe: Probe): void {
+		this.#heard.get(probe)?.close();
+		this.#heard.delete(probe);
 	}
 
 	/** Look again at the probes, as after a reader came or went. */
@@ -372,6 +401,7 @@ export class Judge {
 		this.#closed = true;
 		this.#closedOnce.resolve();
 		this.#endSweep();
+		for (const probe of this.#heard.keys()) this.#unhear(probe);
 		this.wake();
 	}
 
@@ -488,7 +518,7 @@ export class Judge {
 					watch.close();
 					watches.delete(probe);
 				}
-				for (const probe of this.#heard.keys()) if (!active.includes(probe)) this.#heard.delete(probe);
+				for (const probe of this.#heard.keys()) if (!active.includes(probe)) this.#unhear(probe);
 				const at = now();
 				// The judged identity's progress on any probe, before the rival's reports, restarts the window.
 				let progress = false;

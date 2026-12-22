@@ -16,6 +16,5 @@ Decided 2026-12-21 (maintainer, `/quest-plan` following [moq-dev/moq#11202](http
 ## Related
 
 - [Delete deprecated kio::log and crossbeam-epoch](/quest/0.23/delete-kio-log.md) - `0.23` removal of `rs/kio/src/log.rs` and `crossbeam-epoch`
-- [Shrink large group-serving and cursor state-machine stack moves](/quest/0.22.x/shrink-group-moves.md) - complementary non-skip group-open overhead
 - [Lock-free SPMC fanout ring and live-edge fast path](/quest/0.24/relay-fast-path/spmc-fanout.md) - references `kio::log` in its draft plan; update once `kio::log` is replaced
 - [moq-dev/moq#11202](https://github.com/moq-dev/moq/issues/11202) - group-open CPU investigation

@@ -2419,7 +2419,7 @@ enum SubscribeServe {
 	},
 	/// The track finished: draining the in-flight group streams before the FIN.
 	Drain {
-		children: SendCell<kio::Tasks<GroupServe>>,
+		children: SendCell<kio::Tasks<Box<GroupServe>>>,
 		/// The subscription's demand lasts until its groups drain. A relay cancels its
 		/// upstream subscription once nobody subscribes, and the publisher then resets
 		/// every group still on the wire. `None` only in passing between states.
@@ -4736,13 +4736,13 @@ struct TrackRun {
 	/// meanwhile: a machine per parked group would hold state for as long as the peer
 	/// withholds credit. One that cannot make room gives way to a group that outranks it
 	/// (see [`Self::stuck`]).
-	opening: Option<GroupServe>,
+	opening: Option<Box<GroupServe>>,
 	/// Admission and re-ranking for the one place, independent of its stream and cache.
 	cursor: Cursor,
 	/// Refill by rank until the cache drains after a group gives way.
 	gave_way: bool,
 	/// The groups with a stream, serving or awaiting the acknowledgement of their FIN.
-	children: SendCell<kio::Tasks<GroupServe>>,
+	children: SendCell<kio::Tasks<Box<GroupServe>>>,
 	/// Drop the writers first so their final ACK polls precede the viewer's closing lag sample.
 	track: track::Subscriber,
 	/// The track side's last poll, if it parked; see [`Self::poll_step`].
@@ -7013,9 +7013,9 @@ impl TrackRun {
 			.children
 			.iter()
 			.filter(|serve| serve.serving())
-			.map(GroupServe::rank);
+			.map(|serve| serve.rank());
 		self.cursor.admit(
-			self.opening.as_ref().map(GroupServe::rank),
+			self.opening.as_ref().map(|serve| serve.rank()),
 			held,
 			self.gave_way || self.ctx.steer_seen.mixed,
 		)
@@ -7090,7 +7090,8 @@ impl TrackRun {
 		debug_assert!(self.opening.is_none(), "one group waits for stream credit at a time");
 		// Held out of the record's fold, so giving way can take back its served mark.
 		self.track.hold(Some(key));
-		self.opening = Some(GroupServe::new(ctx, key, frame_start, end, rank, group).covered_by(covers));
+		let serve = Box::new(GroupServe::new(ctx, key, frame_start, end, rank, group));
+		self.opening = Some(serve.covered_by(covers));
 	}
 }
 
@@ -7589,6 +7590,9 @@ fn buffer_group_end<W: crate::transport::poll::SendStream>(
 
 /// Serves one group on its own unidirectional stream: the header, then every
 /// frame, applying queue and SUBSCRIBE_UPDATE priority changes as they land.
+///
+/// Boxed once it is built, holding its frame batch in the same allocation: it moves from
+/// waiting for credit to serving, and into and out of its task slot, for every group.
 struct GroupServe {
 	ctx: GroupContext,
 	rank: Rank,
@@ -7614,16 +7618,17 @@ struct GroupServe {
 	/// The priority and order the stream is ranked at; see [`Steer::serving`].
 	policy: lite::Policy,
 	state: GroupState,
+	/// The frame streamed chunk by chunk, before the next batch.
+	frame: Option<frame::Consumer>,
+	/// The frames read at once, written from `batch_pos` on.
+	batch: Objects,
+	batch_pos: usize,
 	// A long cached group drains a slice per poll, so its siblings still run.
 	budget: kio::coop::Budget,
 	/// Bills the group's payload as each stream delivers it.
 	meter: crate::stats::Meter,
 }
 
-#[expect(
-	clippy::large_enum_variant,
-	reason = "a state machine's enum is its storage: one transient instance per stream, so the big variant is the working state, not padding held in bulk"
-)]
 enum GroupState {
 	/// Waiting for stream credit on the subscription's session handle.
 	Open,
@@ -7631,10 +7636,7 @@ enum GroupState {
 	/// then the pending frame, then the next frame.
 	Serve {
 		writer: Writer<crate::transport::boxed::SendStream, Version>,
-		frame: Option<frame::Consumer>,
 		chunk: Option<crate::frame::Payload>,
-		batch: Box<Objects>,
-		batch_pos: usize,
 		/// The `ietf` extension's object records, when negotiated and the track carries them.
 		records: Option<lite::ietf::Records>,
 		ending: Ending,
@@ -7700,6 +7702,9 @@ impl GroupServe {
 			end,
 			stops,
 			state: GroupState::Open,
+			frame: None,
+			batch: Objects::new(),
+			batch_pos: 0,
 			budget: kio::coop::Budget::new(32),
 			meter,
 		}
@@ -7734,7 +7739,7 @@ impl GroupServe {
 	}
 
 	/// This, ranked by the policies of `covers`, the live ranges covering its group.
-	fn covered_by(mut self, members: Membership) -> Self {
+	fn covered_by(mut self: Box<Self>, members: Membership) -> Box<Self> {
 		self.policy = self.ctx.steer_seen.serving(&members.frontier, None).0;
 		self.covers = members.frontier.clone();
 		*self.members.lock() = members;
@@ -7743,7 +7748,7 @@ impl GroupServe {
 
 	/// Give up its place in line for stream credit, never having opened a stream, so its group
 	/// goes back to the cache.
-	fn give_way(self) {
+	fn give_way(self: Box<Self>) {
 		debug_assert!(
 			matches!(self.state, GroupState::Open),
 			"only a group waiting for credit gives way"
@@ -7853,10 +7858,7 @@ impl GroupServe {
 		};
 		self.state = GroupState::Serve {
 			writer,
-			frame: None,
 			chunk: None,
-			batch: Box::default(),
-			batch_pos: 0,
 			records,
 			ending: Ending::Group,
 		};
@@ -7928,13 +7930,11 @@ impl GroupServe {
 				GroupState::Open => unreachable!("the subscription opens a group before scheduling it"),
 				GroupState::Serve {
 					writer,
-					frame,
 					chunk,
-					batch,
-					batch_pos,
 					records,
 					ending,
 				} => {
+					let (frame, batch, batch_pos) = (&mut self.frame, &mut self.batch, &mut self.batch_pos);
 					let outcome = 'serve: {
 						// The stream closing first cancels the group, or fails it with the reason
 						// it was reset for.
@@ -8166,6 +8166,9 @@ impl GroupServe {
 						}
 					};
 
+					// Let go of what it read but never wrote, while the stream may live on.
+					*frame = None;
+					batch.clear();
 					let GroupState::Serve { mut writer, ending, .. } =
 						std::mem::replace(&mut self.state, GroupState::Done)
 					else {
@@ -8252,7 +8255,7 @@ impl GroupServe {
 	}
 }
 
-impl kio::Task for GroupServe {
+impl kio::Task for Box<GroupServe> {
 	type Output = ();
 
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
