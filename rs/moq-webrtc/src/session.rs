@@ -144,6 +144,11 @@ impl Session {
 		})
 	}
 
+	/// Watch for ICE connecting; closes once the session releases its transport.
+	pub(crate) fn connected(&self) -> kio::Consumer<bool> {
+		self.agent.connected()
+	}
+
 	/// Pace a viewer, including str0m's autonomous repairs.
 	pub(crate) fn pace(&mut self, limit: moq_net::bandwidth::Limit) {
 		self.agent.egress = Some(Box::new(rate::Egress::new(limit, Instant::now())));
