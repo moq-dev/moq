@@ -105,6 +105,7 @@ fn a_fixed_bug_stays_fixed() {
 	let replay = Replay::new(judge);
 	let cases: &[(&str, &str)] = &cases![
 		"aborted_copy_unfed",
+		"answered_edge_given_up",
 		"backfill_verdicts_after_handover",
 		"copy_past_its_max_age",
 		"drop_past_publisher_max_age",

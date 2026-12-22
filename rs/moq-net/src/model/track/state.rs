@@ -3648,6 +3648,16 @@ impl TrackState {
 		}
 	}
 
+	/// `groups` were given up: an answer waiting to be shown one of them waits for nothing any
+	/// more, so readers take the cache as it is, its live edge still where the answer put it.
+	pub(super) fn passed(&mut self, groups: &ops::Range<u64>) {
+		if let Feed::Answered { from } = self.data.upstream.feed
+			&& groups.contains(&from)
+		{
+			self.go_live(Some(from));
+		}
+	}
+
 	/// Admit a freshly-created group: settle eviction debt first (so the newcomer
 	/// can never be a victim of the very write that created it), insert it, then
 	/// expire idle groups.
