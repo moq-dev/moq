@@ -22126,6 +22126,10 @@ rec {
             ];
           }
           {
+            name = "tracing-test";
+            packageId = "tracing-test";
+          }
+          {
             name = "url";
             packageId = "url";
           }
