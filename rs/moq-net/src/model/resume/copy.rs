@@ -80,6 +80,9 @@ pub(super) struct Copy {
 	pub(super) drains: BTreeSet<u64>,
 	/// How far [`Reader::poll_next_skip`] read this copy's skips.
 	pub(super) skips_seen: track::SkipsSeen,
+	/// Whether the reader's drops are read (see [`Reader::dropping`]): a group this copy's first
+	/// read gives up is then a drop, though no drop poll came before it.
+	pub(super) dropping: bool,
 }
 
 // Boxed: a copy holds one for its whole life, and neither arm should pad every copy.
@@ -376,12 +379,15 @@ impl Copy {
 			let sub = ready!(pending.poll_reader(waiter))?;
 			// An anchor the wire kept may resolve below where the reader got to.
 			// The routes judge where the reader ends, not each copy.
-			let sub = sub
+			let mut sub = sub
 				.with_range((
 					Bound::Included(self.start(groups.0)),
 					groups.1.map_or(Bound::Unbounded, Bound::Excluded),
 				))
 				.parked();
+			if self.dropping {
+				sub.forward_drops();
+			}
 			self.sub = Sub::Ready(Box::new(sub));
 		}
 		let Sub::Ready(sub) = &mut self.sub else { unreachable!() };

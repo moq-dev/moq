@@ -755,6 +755,7 @@ impl Consumer {
 				received: RangeSet::new(),
 				received_checked: None,
 				fed: false,
+				dropping: false,
 				skips_seen: 0,
 				skips_view: None,
 				skips_queued: RangeSet::new(),

@@ -732,6 +732,15 @@ impl Subscriber {
 		reader.window.covered_by(from, cap, accounted)
 	}
 
+	/// Have every copy queue what it gives up; see [`track::Subscriber::forward_drops`].
+	pub(in super::super) fn forward_drops(&mut self) {
+		let mut reader = self.reader();
+		reader.dropping = true;
+		for copy in &mut reader.copies {
+			copy.dropping = true;
+		}
+	}
+
 	/// Poll for keys the serving copy gave up that no copy may still deliver; see
 	/// [`track::Subscriber::poll_drop`]. `record` is the logical reader's, read in key order
 	/// when `key_order` (see [`Reader::next_drop`]).

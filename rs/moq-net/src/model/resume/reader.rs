@@ -110,6 +110,9 @@ pub(super) struct Reader {
 	/// Whether a copy fed this reader's drops in key order yet: until then it holds no gap from
 	/// any copy, so the first copy's first scan may fold only what it may miss.
 	pub(super) fed: bool,
+	/// Whether a publisher reads this reader's drops, as each copy subscribed since does from its
+	/// first read.
+	pub(super) dropping: bool,
 	/// The [`Skips`] revision a drop poll last folded in.
 	pub(super) skips_seen: u64,
 	/// The local bounds and the window's groups a drop poll last folded [`Skips`] in under: a
@@ -694,6 +697,7 @@ impl Reader {
 			feeds: true,
 			drains: BTreeSet::new(),
 			skips_seen: track::SkipsSeen::default(),
+			dropping: self.dropping,
 		};
 		copy.reading(self.front(), self.groups);
 		self.copies.push(copy);
@@ -1932,6 +1936,11 @@ impl Reader {
 	/// Queue what the serving copy and its route's backfills gave up since the last look, judging
 	/// their live edge first only when `probe`, for a key-order reader when `key_order`.
 	pub(super) fn collect_drops(&mut self, key_order: bool, probe: bool, waiter: &kio::Waiter) {
+		if !std::mem::replace(&mut self.dropping, true) {
+			for copy in &mut self.copies {
+				copy.dropping = true;
+			}
+		}
 		let mut given_up = Vec::new();
 		let mut superseded = Vec::new();
 		let ready = matches!(self.poll_serving(waiter), Poll::Ready(Some(_)));
@@ -2556,6 +2565,7 @@ impl Reader {
 			feeds: true,
 			drains: BTreeSet::new(),
 			skips_seen: track::SkipsSeen::default(),
+			dropping: self.dropping,
 		};
 		copy.reading(self.front(), self.groups);
 		// The last copy stays the newest route's own.

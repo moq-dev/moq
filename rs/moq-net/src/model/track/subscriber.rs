@@ -1174,6 +1174,17 @@ impl Subscriber {
 		self.poll_group(true, waiter)
 	}
 
+	/// Queue what this copy gives up from its first read on, for the first drop poll to take.
+	pub(in super::super) fn forward_drops(&mut self) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => _ = cursor.drops.get_or_insert_default(),
+			Inner::Resume(resume, logical) => {
+				logical.dropping = true;
+				resume.forward_drops();
+			}
+		}
+	}
+
 	/// Feed a front's ordered reader that holds no gap yet; see [`Cursor::fresh_order`]. Only a
 	/// drop scan not yet run takes it.
 	pub(in super::super) fn feed_fresh_order(&mut self) {
