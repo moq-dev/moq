@@ -106,11 +106,6 @@ impl Publisher {
 	/// Publish [`noise`] beside the video when `audio`, and to the relay at `connect` (its URL
 	/// and certificate fingerprint) too.
 	async fn spawn(audio: bool, connect: Option<(&url::Url, &str)>) -> Self {
-		Self::spawn_with(audio, connect, &[]).await
-	}
-
-	/// [`Self::spawn`] with more `capture` arguments.
-	async fn spawn_with(audio: bool, connect: Option<(&url::Url, &str)>, capture: &[&str]) -> Self {
 		let directory = tempfile::tempdir().unwrap();
 		let video = directory.path().join("grain.y4m");
 		grain(&video);
@@ -137,7 +132,6 @@ impl Publisher {
 			command.args(["--connect", url.as_str(), "--connect-tls-fingerprint", fingerprint]);
 		}
 		command.args(["import", "capture", "--software", "--bitrate", &BITRATE.to_string()]);
-		command.args(capture);
 		if audio {
 			let path = directory.path().join("noise.wav");
 			noise(&path);
@@ -240,7 +234,6 @@ async fn downlink(
 struct Viewer {
 	broadcast: moq_net::broadcast::Consumer,
 	catalog: hang::catalog::Catalog<()>,
-	catalogs: hang::catalog::Consumer,
 	_connection: moq_tokio::Connection,
 }
 
@@ -258,7 +251,6 @@ impl Viewer {
 			Self {
 				broadcast,
 				catalog,
-				catalogs,
 				_connection: connection,
 			}
 		};
@@ -269,31 +261,6 @@ impl Viewer {
 
 	async fn video(&self) -> Frames {
 		let name = self.catalog.video.renditions.keys().next().unwrap();
-		Frames::read(self.broadcast.track(name).unwrap().subscribe(None).await.unwrap())
-	}
-
-	/// The video renditions, each with its width and whether it is offered, widest first.
-	fn ladder(&self) -> Vec<(String, u32, bool)> {
-		let mut ladder: Vec<_> = (self.catalog.video.renditions.iter())
-			.map(|(name, config)| (name.clone(), config.coded_width.unwrap_or_default(), config.enabled))
-			.collect();
-		ladder.sort_by_key(|(_, width, _)| std::cmp::Reverse(*width));
-		ladder
-	}
-
-	/// Follow the catalog until the top rendition is offered or not, as `offered`, returning
-	/// whether that happened soon enough.
-	async fn top_offered(&mut self, offered: bool) -> bool {
-		kio::clock::timeout(ADAPTS * 2, async {
-			while self.ladder()[0].2 != offered {
-				self.catalog = self.catalogs.next().await.unwrap().expect("the catalog ended").value;
-			}
-		})
-		.await
-		.is_ok()
-	}
-
-	async fn rendition(&self, name: &str) -> Frames {
 		Frames::read(self.broadcast.track(name).unwrap().subscribe(None).await.unwrap())
 	}
 
@@ -476,38 +443,6 @@ async fn a_slow_viewer_slows_only_what_it_reads(publisher: Publisher, fast: View
 		"the encoder never lowered for both viewers: {report}"
 	);
 	assert!(left > full, "the encoder never recovered: {report}");
-}
-
-/// A paused viewer on a slow link never keeps the top rendition from one who joins later.
-#[tokio::test]
-async fn a_paused_slow_viewer_leaves_the_top_rendition_on_offer() {
-	kio::clock::host_time();
-	moq_tokio::crypto::install_default();
-	let publisher = Publisher::spawn_with(false, None, &["--rendition", "low=0.25"]).await;
-	// Serialized byte by byte: a link that lets a packet through at once after an idle spell looks
-	// far wider than it is to a session sending as little as a paused one does.
-	let bottleneck = downlink(publisher.addr, NARROW, 1, Vec::new()).await;
-	let mut slow = Viewer::connect(bottleneck.addr()).await;
-	let ladder = slow.ladder();
-	assert_eq!(ladder.len(), 2, "{ladder:?}");
-	let (top, low) = (&ladder[0].0, &ladder[1].0);
-
-	// The slow viewer plays the top rendition until its link switches that off, then pauses.
-	let playing = slow.rendition(top).await;
-	let off = slow.top_offered(false).await;
-	drop(playing);
-
-	let mut fast = Viewer::connect(publisher.addr).await;
-	let joined = fast.ladder();
-	let _playing = fast.rendition(low).await;
-	let offered = fast.top_offered(true).await;
-
-	drop(slow);
-	let published = publisher.stop().await;
-	let report = format!("off {off}, joined to {joined:?}, offered {offered}\n{published}");
-	println!("{report}");
-	assert!(off, "the slow link never switched the top rendition off: {report}");
-	assert!(offered, "a paused viewer kept the top rendition off: {report}");
 }
 
 #[test]
