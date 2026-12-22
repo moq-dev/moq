@@ -2896,9 +2896,12 @@ impl Mount {
 				.into_iter()
 				.collect();
 		}
-		(prefixes.rebase(self.at.as_str()).iter())
-			.filter_map(|member| member.rooted(target).ok())
-			.collect()
+		let room = Path::MAX_PARTS.saturating_sub(self.target.parts().count());
+		(prefixes.rebase(self.at.as_str()).into_iter())
+			.filter(|member| kixel_net::path::parts(member.as_str()).count() <= room)
+			.collect::<Prefixes>()
+			.rooted(target)
+			.unwrap_or_default()
 	}
 
 	/// A handle-side interest head as an origin-side one: a head beneath the mount

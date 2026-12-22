@@ -280,3 +280,216 @@ fn agrees_with_brute_force() {
 		}
 	}
 }
+
+#[test]
+fn keeps_one_root_beside_relative_members() {
+	let set = prefixes(&["a/b", "c", ".d"]);
+	let rooted = set.rooted("/r//s/").unwrap();
+	assert_eq!(rooted.root.as_str(), "r/s");
+	assert_eq!(rooted.members, set.members);
+	// Rooting again, comparing and rebasing never spell the root into a member.
+	let deeper = rooted.rooted("q").unwrap();
+	assert_eq!(deeper.root.as_str(), "q/r/s");
+	assert!(prefixes(&["q"]).covers(&deeper));
+	assert_eq!(prefixes(&["q/r"]).intersect(&deeper), deeper);
+	assert_eq!(deeper.rebase("q/r").root.as_str(), "s");
+	assert!(deeper.matches("q/r/s/c/x") && deeper.overlaps("q"));
+	assert!(deeper.absolute.get().is_none());
+}
+
+#[test]
+fn a_root_split_anywhere_is_the_same_set() {
+	let flat = prefixes(&["a/b/c", "a/b/d"]);
+	let splits = [
+		prefixes(&["b/c", "b/d"]).rooted("a").unwrap(),
+		prefixes(&["c", "d"]).rooted("a/b").unwrap(),
+	];
+	let hash = |set: &Prefixes| {
+		let mut state = std::hash::DefaultHasher::new();
+		set.hash(&mut state);
+		state.finish()
+	};
+	for split in &splits {
+		assert_eq!(split, &flat);
+		assert_eq!(split, &splits[0]);
+		assert_eq!(hash(split), hash(&flat));
+		assert_eq!(format!("{split:?}"), format!("{flat:?}"));
+		assert_eq!(split.clone().into_iter().collect::<Vec<_>>(), flat.members);
+	}
+	assert_ne!(splits[1], prefixes(&["a/b", "a/b/c"]));
+	assert_eq!(
+		prefixes(&["a"]).rooted("r").unwrap(),
+		Prefixes::all().rooted("r/a").unwrap()
+	);
+}
+
+/// The reference a rooted set has to agree with: every member spelled in full, and each
+/// operation read member by member off [`Prefix`].
+#[derive(Clone, Debug, PartialEq)]
+struct Flat(Vec<Prefix>);
+
+impl Flat {
+	fn new(members: impl IntoIterator<Item = Prefix>) -> Self {
+		let mut all: Vec<Prefix> = members.into_iter().collect();
+		all.sort();
+		all.dedup();
+		let kept = all
+			.iter()
+			.filter(|member| !(all.iter()).any(|other| other != *member && other.matches(member.as_str())));
+		Self(kept.cloned().collect())
+	}
+
+	fn matches(&self, path: &str) -> bool {
+		self.0.iter().any(|member| member.matches(path))
+	}
+
+	fn overlaps(&self, path: &str) -> bool {
+		self.0.iter().any(|member| member.overlaps(path))
+	}
+
+	fn covers(&self, other: &Self) -> bool {
+		other.0.iter().all(|member| self.matches(member.as_str()))
+	}
+
+	fn rooted(&self, root: &str) -> Result<Self, InvalidPrefix> {
+		let members: Result<Vec<_>, _> = self.0.iter().map(|member| member.rooted(root)).collect();
+		Ok(Self::new(members?))
+	}
+
+	fn rebase(&self, root: &str) -> Self {
+		Self::new(self.0.iter().filter_map(|member| member.rebase(root)))
+	}
+
+	fn intersect(&self, other: &Self) -> Self {
+		let ours = self.0.iter().filter(|member| other.matches(member.as_str()));
+		let theirs = other.0.iter().filter(|member| self.matches(member.as_str()));
+		Self::new(ours.chain(theirs).cloned())
+	}
+
+	fn union(&self, other: &Self) -> Self {
+		Self::new(self.0.iter().chain(&other.0).cloned())
+	}
+}
+
+mod rooted_like_flat {
+	use proptest::prelude::*;
+	use proptest::sample::select;
+
+	use super::*;
+
+	/// Few enough segments that sets and roots nest, repeat, and just miss each other: a
+	/// hidden one, one that starts another, and ones holding an escape.
+	fn segment() -> impl Strategy<Value = &'static str> {
+		select(vec!["a", "b", "ab", ".a", ".", r"a\/b", r"\\", "é"])
+	}
+
+	fn path(depth: std::ops::Range<usize>) -> impl Strategy<Value = String> {
+		prop::collection::vec(segment(), depth).prop_map(|segments| segments.join("/"))
+	}
+
+	/// A root or a query: usually a path, sometimes with stray slashes, sometimes one no prefix
+	/// can spell or too deep to root most members beneath.
+	fn any_path() -> impl Strategy<Value = String> {
+		prop_oneof![
+			12 => path(0..4),
+			3 => path(0..4).prop_map(|path| format!("//{}/", path.replace("a/", "a//"))),
+			1 => path(0..3).prop_map(|path| format!("{path}/*")),
+			1 => path(0..3).prop_map(|path| format!(r"{path}/a\")),
+			1 => path(29..34),
+		]
+	}
+
+	fn set() -> impl Strategy<Value = (Prefixes, Flat)> {
+		prop::collection::vec(path(0..4), 0..5).prop_map(|texts| {
+			let members: Vec<Prefix> = texts.iter().map(|text| prefix(text)).collect();
+			(members.iter().cloned().collect(), Flat::new(members))
+		})
+	}
+
+	#[derive(Clone, Debug)]
+	enum Step {
+		Rooted(String),
+		Rebase(String),
+		Intersect(Option<String>, (Prefixes, Flat)),
+		Union(Option<String>, (Prefixes, Flat)),
+		Insert(String),
+	}
+
+	fn step() -> impl Strategy<Value = Step> {
+		let root = || prop::option::of(path(0..4));
+		prop_oneof![
+			4 => any_path().prop_map(Step::Rooted),
+			2 => any_path().prop_map(Step::Rebase),
+			2 => (root(), set()).prop_map(|(root, set)| Step::Intersect(root, set)),
+			2 => (root(), set()).prop_map(|(root, set)| Step::Union(root, set)),
+			1 => path(0..5).prop_map(Step::Insert),
+		]
+	}
+
+	/// The other operand, placed beneath a root of its own.
+	fn place(root: Option<String>, (set, flat): (Prefixes, Flat)) -> (Prefixes, Flat) {
+		match root {
+			Some(root) => (set.rooted(&root).unwrap(), flat.rooted(&root).unwrap()),
+			None => (set, flat),
+		}
+	}
+
+	fn check(set: &Prefixes, flat: &Flat, paths: &[String]) -> Result<(), TestCaseError> {
+		for path in paths {
+			prop_assert_eq!(set.matches(path), flat.matches(path), "{:?} matches {}", set, path);
+			prop_assert_eq!(set.overlaps(path), flat.overlaps(path), "{:?} overlaps {}", set, path);
+		}
+		prop_assert_eq!(set.len(), flat.0.len());
+		// Read out of a clone, so the set itself goes on without its members spelled.
+		prop_assert_eq!(set.clone().into_iter().collect::<Vec<_>>(), flat.0.clone());
+		prop_assert_eq!(set, &flat.0.iter().cloned().collect::<Prefixes>());
+		Ok(())
+	}
+
+	proptest! {
+		#![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 4 } else { 2048 }))]
+
+		/// Whatever a set is rooted beneath and combined with, it grants what the members
+		/// spelled in full grant, and fails to root where they do.
+		#[test]
+		fn over_any_steps(
+			start in set(),
+			steps in prop::collection::vec((step(), any::<bool>()), 1..7),
+			paths in prop::collection::vec(any_path(), 8),
+		) {
+			let (mut set, mut flat) = start;
+			for (step, read) in steps {
+				// Members spelled out before a step must not outlive it.
+				if read {
+					let _ = set.iter();
+				}
+				match step {
+					Step::Rooted(root) => match (set.rooted(&root), flat.rooted(&root)) {
+						(Ok(a), Ok(b)) => (set, flat) = (a, b),
+						(a, b) => prop_assert_eq!(a.err(), b.err(), "rooted at {}", root),
+					},
+					Step::Rebase(root) => (set, flat) = (set.rebase(&root), flat.rebase(&root)),
+					Step::Intersect(root, other) => {
+						let (other, theirs) = place(root, other);
+						prop_assert_eq!(set.covers(&other), flat.covers(&theirs), "{:?} covers {:?}", set, other);
+						prop_assert_eq!(other.covers(&set), theirs.covers(&flat), "{:?} covers {:?}", other, set);
+						prop_assert_eq!(set == other, flat == theirs, "{:?} == {:?}", set, other);
+						prop_assert_eq!(set.intersect(&other), other.intersect(&set));
+						(set, flat) = (set.intersect(&other), flat.intersect(&theirs));
+					}
+					Step::Union(root, other) => {
+						let (other, theirs) = place(root, other);
+						set.extend(other);
+						flat = flat.union(&theirs);
+					}
+					Step::Insert(text) => {
+						let added = prefix(&text);
+						prop_assert_eq!(set.insert(added.clone()), !flat.matches(&text));
+						flat = flat.union(&Flat(vec![added]));
+					}
+				}
+				check(&set, &flat, &paths)?;
+			}
+		}
+	}
+}

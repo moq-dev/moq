@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as fc from "fast-check";
 import * as Segments from "./prefix.ts";
 import { InvalidPrefix, Prefix, Prefixes, parts } from "./prefix.ts";
 
@@ -202,6 +203,21 @@ describe("Prefixes", () => {
 		expect(set("b", "c").rooted("a").toJSON()).toEqual(["a/b", "a/c"]);
 	});
 
+	test("a root split anywhere is the same set", () => {
+		const flat = set("a/b/c", "a/b/d");
+		const splits = [set("b/c", "b/d").rooted("a"), set("c", "d").rooted("a/b")];
+		for (const split of splits) {
+			expect(split.equals(flat)).toBe(true);
+			expect(flat.equals(split)).toBe(true);
+			expect(split.equals(splits[0])).toBe(true);
+			expect(split.toJSON()).toEqual(flat.toJSON());
+		}
+		expect(splits[1].equals(set("a/b", "a/b/c"))).toBe(false);
+		expect(splits[1].equals(set("a/b/c", "a/b/e"))).toBe(false);
+		expect(set("a").rooted("r").equals(Prefixes.all().rooted("r/a"))).toBe(true);
+		expect(set().rooted("*").size).toBe(0);
+	});
+
 	test("near-linear on a large grant", () => {
 		// A member per path and a query per member: quadratic work would take seconds here.
 		const n = 50_000;
@@ -212,6 +228,134 @@ describe("Prefixes", () => {
 		expect(wider.covers(grant)).toBe(true);
 		expect(grant.covers(wider)).toBe(false);
 		expect(wider.intersect(grant).size).toBe(n);
+	});
+});
+
+// The reference a rooted set has to agree with: every member spelled in full, and each
+// operation read member by member off `Prefix`.
+class Flat {
+	readonly members: Prefix[];
+
+	constructor(members: Prefix[]) {
+		const sorted = [...new Map(members.map((member) => [member.text, member])).values()].sort(Prefix.compare);
+		this.members = sorted.filter(
+			(member) => !sorted.some((other) => other !== member && other.matches(member.text)),
+		);
+	}
+
+	matches(path: string): boolean {
+		return this.members.some((member) => member.matches(path));
+	}
+
+	overlaps(path: string): boolean {
+		return this.members.some((member) => member.overlaps(path));
+	}
+
+	covers(other: Flat): boolean {
+		return other.members.every((member) => this.matches(member.text));
+	}
+
+	equals(other: Flat): boolean {
+		return JSON.stringify(this.members) === JSON.stringify(other.members);
+	}
+
+	rooted(root: string): Flat {
+		return new Flat(this.members.map((member) => member.rooted(root)));
+	}
+
+	rebase(root: string): Flat {
+		return new Flat(this.members.flatMap((member) => member.rebase(root) ?? []));
+	}
+
+	intersect(other: Flat): Flat {
+		return new Flat([
+			...this.members.filter((member) => other.matches(member.text)),
+			...other.members.filter((member) => this.matches(member.text)),
+		]);
+	}
+
+	union(other: Flat): Flat {
+		return new Flat([...this.members, ...other.members]);
+	}
+}
+
+describe("a rooted set grants what its members spelled in full do", () => {
+	// Few enough segments that sets and roots nest, repeat, and just miss each other: a hidden
+	// one, one that starts another, and ones holding an escape.
+	const segment = fc.constantFrom("a", "b", "ab", ".a", ".", "a\\/b", "\\\\", "é");
+	const path = (minLength: number, maxLength: number) =>
+		fc.array(segment, { minLength, maxLength }).map((segments) => segments.join("/"));
+	// Usually a path, sometimes with stray slashes, sometimes one no prefix can spell or too deep
+	// to root most members beneath.
+	const anyPath = fc.oneof(
+		{ weight: 12, arbitrary: path(0, 3) },
+		{ weight: 3, arbitrary: path(0, 3).map((text) => `//${text.replaceAll("a/", "a//")}/`) },
+		{ weight: 1, arbitrary: path(0, 2).map((text) => `${text}/*`) },
+		{ weight: 1, arbitrary: path(0, 2).map((text) => `${text}/a\\`) },
+		{ weight: 1, arbitrary: path(29, 33) },
+	);
+	const members = fc.array(path(0, 3), { maxLength: 4 });
+	const root = fc.option(path(0, 3), { nil: undefined });
+	const step = fc.oneof(
+		{ weight: 4, arbitrary: fc.record({ op: fc.constant("rooted" as const), path: anyPath }) },
+		{ weight: 2, arbitrary: fc.record({ op: fc.constant("rebase" as const), path: anyPath }) },
+		{ weight: 2, arbitrary: fc.record({ op: fc.constant("intersect" as const), root, members }) },
+		{ weight: 2, arbitrary: fc.record({ op: fc.constant("union" as const), root, members }) },
+		{ weight: 1, arbitrary: fc.record({ op: fc.constant("insert" as const), path: path(0, 4) }) },
+	);
+
+	// Both operands, placed beneath a root of their own.
+	const place = (texts: string[], root = ""): [Prefixes, Flat] => {
+		const parsed = texts.map((text) => Prefix.parse(text));
+		return [new Prefixes(parsed).rooted(root), new Flat(parsed).rooted(root)];
+	};
+
+	test("over any steps", async () => {
+		await fc.assert(
+			fc.property(
+				members,
+				fc.array(fc.tuple(step, fc.boolean()), { minLength: 1, maxLength: 6 }),
+				fc.array(anyPath, { minLength: 8, maxLength: 8 }),
+				(start, steps, paths) => {
+					let [grant, flat] = place(start);
+					for (const [step, read] of steps) {
+						// Members spelled out before a step must not outlive it.
+						if (read) grant.toArray();
+						if (step.op === "rooted") {
+							const failed = code(() => flat.rooted(step.path));
+							expect(code(() => grant.rooted(step.path))).toBe(failed);
+							if (failed === "ok") [grant, flat] = [grant.rooted(step.path), flat.rooted(step.path)];
+						} else if (step.op === "rebase") {
+							[grant, flat] = [grant.rebase(step.path), flat.rebase(step.path)];
+						} else if (step.op === "insert") {
+							const added = Prefix.parse(step.path);
+							expect(grant.insert(added)).toBe(!flat.matches(step.path));
+							flat = flat.union(new Flat([added]));
+						} else {
+							const [other, theirs] = place(step.members, step.root);
+							if (step.op === "union") {
+								[grant, flat] = [new Prefixes([...grant, ...other]), flat.union(theirs)];
+							} else {
+								expect(grant.covers(other)).toBe(flat.covers(theirs));
+								expect(other.covers(grant)).toBe(theirs.covers(flat));
+								expect(grant.equals(other)).toBe(flat.equals(theirs));
+								expect(grant.intersect(other).equals(other.intersect(grant))).toBe(true);
+								[grant, flat] = [grant.intersect(other), flat.intersect(theirs)];
+							}
+						}
+						for (const path of paths) {
+							expect(grant.matches(path), path).toBe(flat.matches(path));
+							expect(grant.overlaps(path), path).toBe(flat.overlaps(path));
+						}
+						expect(grant.size).toBe(flat.members.length);
+						expect(grant.equals(new Prefixes(flat.members))).toBe(true);
+						// Read out of a copy, so the set itself goes on without its members spelled.
+						expect(grant.rebase("").toJSON()).toEqual(flat.members.map((member) => member.text));
+					}
+				},
+			),
+			{ numRuns: 1000 },
+		);
 	});
 });
 

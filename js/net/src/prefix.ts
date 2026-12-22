@@ -129,6 +129,34 @@ function startsWith(outer: readonly string[], inner: readonly string[]): boolean
 	return outer.length <= inner.length && outer.every((segment, i) => segment === inner[i]);
 }
 
+// The index of the first member sorting at or after `segments`. Members are reduced and sorted.
+function indexOf(members: readonly Prefix[], segments: readonly string[]): number {
+	let lo = 0;
+	let hi = members.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (compareSegments(members[mid].segments, segments) < 0) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+// Whether the last member at or before `segments` covers them. In a reduced, sorted set it is
+// the only candidate: any covering member sorts before them, with only its own subtree, which
+// holds no other member, in between.
+function covering(members: readonly Prefix[], segments: readonly string[]): boolean {
+	const at = indexOf(members, segments);
+	const member = members[at] && compareSegments(members[at].segments, segments) === 0 ? at : at - 1;
+	return member >= 0 && startsWith(members[member].segments, segments);
+}
+
+// The end of the run of members at or beneath `segments` that starts at `at`.
+function runEnd(members: readonly Prefix[], segments: readonly string[], at: number): number {
+	let end = at;
+	while (end < members.length && startsWith(segments, members[end].segments)) end++;
+	return end;
+}
+
 function wildcard(text: string): InvalidPrefix {
 	const hint =
 		text === "**"
@@ -140,6 +168,15 @@ function wildcard(text: string): InvalidPrefix {
 		"wildcard",
 		`${JSON.stringify(text)} is a wildcard, but a grant is a prefix covering its whole subtree: ${hint}`,
 	);
+}
+
+// Makes a prefix of segments already checked, set by `Prefix` since only it makes one unparsed.
+let make: (segments: readonly string[]) => Prefix;
+
+// `prefix` beneath `root`, known to fit the segment limit.
+function join(root: Prefix, prefix: Prefix): Prefix {
+	if (root.isEmpty) return prefix;
+	return prefix.isEmpty ? root : make([...root.segments, ...prefix.segments]);
 }
 
 /**
@@ -230,11 +267,15 @@ export class Prefix {
 	 * malformed escape, or the result has more than 32 segments.
 	 */
 	rooted(root: string): Prefix {
-		const segments = [...Prefix.parse(splitPath(root).join("/")).segments, ...this.segments];
-		if (segments.length > MAX_SEGMENTS) {
+		const above = Prefix.parse(splitPath(root).join("/"));
+		if (above.segments.length + this.segments.length > MAX_SEGMENTS) {
 			throw new InvalidPrefix("path", `more than ${MAX_SEGMENTS} segments`);
 		}
-		return new Prefix(segments);
+		return join(above, this);
+	}
+
+	static {
+		make = (segments) => new Prefix(segments);
 	}
 
 	/**
@@ -250,18 +291,29 @@ export class Prefix {
 	}
 }
 
+// The root of a set that shares none.
+const NO_ROOT = Prefix.all();
+
 /**
  * A grant: a set of {@link Prefix}es, reduced so no member lies beneath another, and sorted
  * segment by segment, so two sets covering the same paths are {@link Prefixes.equals | equal}.
  * The empty set grants nothing.
  *
  * Every operation is near-linear in the members on every shape: a prefix's ancestors sort
- * right before it, so finding the member covering a path is one binary search.
+ * right before it, so finding the member covering a path is one binary search. A set
+ * {@link Prefixes.rooted | rooted} beneath a path holds that path once, and only reading the
+ * members out spells it into each of them.
  *
  * @public
  */
 export class Prefixes implements Iterable<Prefix> {
+	// The path every member lies beneath. Any split between it and the members means the same
+	// set, so nothing compares it alone.
+	#root = NO_ROOT;
+	// The members relative to the root, reduced and sorted.
 	#members: Prefix[] = [];
+	// The members with a non-empty root spelled into each, once something reads them.
+	#absolute?: Prefix[];
 
 	/** The reduced set of the given prefixes. Empty when none are given. */
 	constructor(prefixes?: Iterable<Prefix>) {
@@ -285,6 +337,21 @@ export class Prefixes implements Iterable<Prefix> {
 		return new Prefixes(Array.from(texts, (text) => Prefix.parse(text)));
 	}
 
+	// The set of the reduced, sorted `members` beneath `root`.
+	static #beneath(root: Prefix, members: Prefix[]): Prefixes {
+		const out = new Prefixes();
+		out.#root = root;
+		out.#members = members;
+		return out;
+	}
+
+	// The members, each spelled in full.
+	#spelled(): Prefix[] {
+		if (this.#root.isEmpty) return this.#members;
+		this.#absolute ??= this.#members.map((member) => join(this.#root, member));
+		return this.#absolute;
+	}
+
 	/**
 	 * Add a prefix, dropping the members beneath it.
 	 *
@@ -292,10 +359,15 @@ export class Prefixes implements Iterable<Prefix> {
 	 */
 	insert(prefix: Prefix): boolean {
 		if (this.#covering(prefix.segments)) return false;
-		const at = this.#after(prefix.segments);
-		let end = at;
-		while (end < this.#members.length && startsWith(prefix.segments, this.#members[end].segments)) end++;
-		this.#members.splice(at, end - at, prefix);
+		if (!startsWith(this.#root.segments, prefix.segments)) {
+			// It lies outside the shared root, so the set no longer has one.
+			this.#members = this.#spelled();
+			this.#root = NO_ROOT;
+		}
+		this.#absolute = undefined;
+		const added = prefix.rebase(this.#root.text) ?? prefix;
+		const at = indexOf(this.#members, added.segments);
+		this.#members.splice(at, runEnd(this.#members, added.segments, at) - at, added);
 		return true;
 	}
 
@@ -310,33 +382,71 @@ export class Prefixes implements Iterable<Prefix> {
 	/** Whether some member lies at, above, or beneath `path`, normalized like a broadcast path. */
 	overlaps(path: string): boolean {
 		const segments = splitPath(path);
-		if (this.#covering(segments)) return true;
+		const root = this.#root.segments;
+		// Every member lies beneath the root, so beneath a path at or above it too.
+		if (startsWith(segments, root)) return this.#members.length > 0;
+		if (!startsWith(root, segments)) return false;
+		const rest = segments.slice(root.length);
+		if (covering(this.#members, rest)) return true;
 		// Anything beneath the path sorts right after it.
-		const next = this.#members[this.#after(segments)];
-		return next !== undefined && startsWith(segments, next.segments);
+		const next = this.#members[indexOf(this.#members, rest)];
+		return next !== undefined && startsWith(rest, next.segments);
 	}
 
 	/** Whether every member of `other` is covered here: `other` grants nothing this set does not. */
 	covers(other: Prefixes): boolean {
-		return other.#members.every((prefix) => this.#covering(prefix.segments));
+		const root = other.#root.segments;
+		if (startsWith(this.#root.segments, root)) {
+			const members = this.#within(root);
+			return other.#members.every((prefix) => covering(members, prefix.segments));
+		}
+		// The root is deeper here, so each member of `other` has to reach it to be covered.
+		const rest = this.#root.segments.slice(root.length);
+		if (!startsWith(root, this.#root.segments)) return other.size === 0;
+		return other.#members.every(
+			(prefix) =>
+				startsWith(rest, prefix.segments) && covering(this.#members, prefix.segments.slice(rest.length)),
+		);
 	}
 
 	/** The paths in both sets: each member of one that the other covers. */
 	intersect(other: Prefixes): Prefixes {
-		return new Prefixes([
-			...this.#members.filter((prefix) => other.#covering(prefix.segments)),
-			...other.#members.filter((prefix) => this.#covering(prefix.segments)),
+		// Compared beneath the deeper of the two roots, which holds everything both grant.
+		const deeper = this.#root.segments.length > other.#root.segments.length;
+		const [outer, inner] = deeper ? [other, this] : [this, other];
+		if (!startsWith(outer.#root.segments, inner.#root.segments)) return new Prefixes();
+		const theirs = inner.#members;
+		const ours = outer.#within(inner.#root.segments);
+		const both = new Prefixes([
+			...ours.filter((prefix) => covering(theirs, prefix.segments)),
+			...theirs.filter((prefix) => covering(ours, prefix.segments)),
 		]);
+		return Prefixes.#beneath(inner.#root, both.#members);
 	}
 
 	/** What this set covers beneath `root`, named relative to it. See {@link Prefix.rebase}. */
 	rebase(root: string): Prefixes {
-		return new Prefixes(this.#members.flatMap((member) => member.rebase(root) ?? []));
+		const base = splitPath(root);
+		if (startsWith(base, this.#root.segments)) {
+			// The root starts with every segment of the path, so what is left of it is the new root.
+			return Prefixes.#beneath(this.#root.rebase(root) ?? NO_ROOT, [...this.#members]);
+		}
+		if (!startsWith(this.#root.segments, base)) return new Prefixes();
+		return Prefixes.#beneath(NO_ROOT, [...this.#within(base)]);
 	}
 
-	/** Every member placed beneath `root`. See {@link Prefix.rooted}. */
+	/**
+	 * Every member placed beneath `root`. See {@link Prefix.rooted}. The root is read and held
+	 * once, whatever the number of members.
+	 */
 	rooted(root: string): Prefixes {
-		return new Prefixes(this.#members.map((member) => member.rooted(root)));
+		if (this.#members.length === 0) return new Prefixes();
+		const above = this.#root.rooted(root);
+		const deepest = this.#members.reduce((max, member) => Math.max(max, member.segments.length), 0);
+		if (above.segments.length + deepest > MAX_SEGMENTS) {
+			throw new InvalidPrefix("path", `more than ${MAX_SEGMENTS} segments`);
+		}
+		return Prefixes.#beneath(above, [...this.#members]);
 	}
 
 	/** The number of members. */
@@ -346,42 +456,53 @@ export class Prefixes implements Iterable<Prefix> {
 
 	/** The members, in canonical order. */
 	[Symbol.iterator](): Iterator<Prefix> {
-		return this.#members[Symbol.iterator]();
+		return this.#spelled()[Symbol.iterator]();
 	}
 
 	/** The members as a fresh array, in canonical order. */
 	toArray(): Prefix[] {
-		return [...this.#members];
+		return [...this.#spelled()];
 	}
 
 	/** Serializes as a list of texts, matching the Rust crate's serde form. */
 	toJSON(): string[] {
-		return this.#members.map((member) => member.text);
+		return this.#spelled().map((member) => member.text);
 	}
 
 	/** Whether the two sets cover the same paths. */
 	equals(other: Prefixes): boolean {
-		return this.size === other.size && this.#members.every((member, i) => member.equals(other.#members[i]));
+		if (this.size !== other.size) return false;
+		if (this.size === 0) return true;
+		const deeper = this.#root.segments.length > other.#root.segments.length;
+		const [outer, inner] = deeper ? [other, this] : [this, other];
+		if (!startsWith(outer.#root.segments, inner.#root.segments)) return false;
+		// The sets may split the same paths differently: `a/b` beneath nothing is `b` beneath `a`.
+		const rest = inner.#root.segments.slice(outer.#root.segments.length);
+		return outer.#members.every(({ segments }, i) => {
+			const theirs = inner.#members[i].segments;
+			return (
+				segments.length === rest.length + theirs.length &&
+				startsWith(rest, segments) &&
+				theirs.every((segment, j) => segment === segments[rest.length + j])
+			);
+		});
 	}
 
-	// Whether the last member at or before `segments` covers them. In a reduced, sorted set it is
-	// the only candidate: any covering member sorts before them, with only its own subtree, which
-	// holds no other member, in between.
+	// Whether some member covers the absolute `segments`.
 	#covering(segments: readonly string[]): boolean {
-		const at = this.#after(segments);
-		const member = this.#members[at] && compareSegments(this.#members[at].segments, segments) === 0 ? at : at - 1;
-		return member >= 0 && startsWith(this.#members[member].segments, segments);
+		const root = this.#root.segments;
+		return startsWith(root, segments) && covering(this.#members, segments.slice(root.length));
 	}
 
-	// The index of the first member sorting at or after `segments`.
-	#after(segments: readonly string[]): number {
-		let lo = 0;
-		let hi = this.#members.length;
-		while (lo < hi) {
-			const mid = (lo + hi) >>> 1;
-			if (compareSegments(this.#members[mid].segments, segments) < 0) lo = mid + 1;
-			else hi = mid;
-		}
-		return lo;
+	// The members as seen from the absolute `segments`, at or beneath the root: the empty prefix
+	// alone when one covers it, and otherwise the rest of each one beneath it.
+	#within(segments: readonly string[]): readonly Prefix[] {
+		const rest = segments.slice(this.#root.segments.length);
+		if (rest.length === 0) return this.#members;
+		if (covering(this.#members, rest)) return [Prefix.all()];
+		const at = indexOf(this.#members, rest);
+		return this.#members
+			.slice(at, runEnd(this.#members, rest, at))
+			.map((member) => make(member.segments.slice(rest.length)));
 	}
 }
