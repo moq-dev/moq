@@ -103,7 +103,7 @@ io_uring = false                     # Experimental Linux 6.12+ io_uring workers
 
 ```toml
 [web.http]
-listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /fetch, /health, ws:// fallback.
+listen = "[::]:4443"                 # HTTP: /certificate.sha256, /announced, /fetch, /health, /ready, ws:// fallback.
 
 [web.https]
 listen = "[::]:443"                  # HTTPS, wss:// fallback, and tls:// cluster links.
@@ -111,7 +111,7 @@ cert = "cert.pem"
 key = "key.pem"
 
 [internal]
-listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes, /sessions, /sessions/revalidate. Keep private.
+listen = "127.0.0.1:9101"            # Unauthenticated /health, /ready, /metrics, /nodes, /sessions, /sessions/revalidate. Keep private.
 ```
 
 See [HTTP endpoints](/bin/relay/http).
@@ -205,7 +205,7 @@ See [Stats](/concept/stats) for track schemas and [`moq-stats`](https://docs.rs/
 drain_timeout = "10s"                # Top-level key (--drain-timeout / MOQ_DRAIN_TIMEOUT).
 ```
 
-On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports, then exits. A second signal exits immediately.
+On SIGTERM or SIGINT, the relay sends `GOAWAY` to active clients and cluster links so they reconnect elsewhere, waits up to `drain_timeout` for sessions to leave and finish auth `end` reports, then exits. [`/ready`](/bin/relay/http#public) answers `503` as soon as the drain starts. A second signal exits immediately.
 
 ## \[handoff]
 

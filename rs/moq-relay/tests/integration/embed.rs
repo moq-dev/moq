@@ -734,6 +734,7 @@ async fn cluster_listener_outlives_external_drain() {
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
+	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.cert = vec![server_cert];
 	config.cluster.listen.key = vec![server_key];
@@ -753,6 +754,14 @@ async fn cluster_listener_outlives_external_drain() {
 	let tcp = relay.tcp_addr().unwrap();
 	let http = relay.web_addrs().http.unwrap();
 	let internal = relay.cluster_addr().unwrap();
+	let ops = relay.internal().addr().unwrap();
+	let probe = async |path: &str| {
+		reqwest::get(format!("http://{ops}{path}"))
+			.await
+			.unwrap()
+			.status()
+			.as_u16()
+	};
 	#[cfg(target_os = "linux")]
 	let sockets = bound(socket2::Type::DGRAM, internal.port());
 	let trigger = relay.shutdown_trigger().clone();
@@ -777,7 +786,10 @@ async fn cluster_listener_outlives_external_drain() {
 	let goaway = first.draining().unwrap();
 	assert_eq!(external.tally().open, 0, "peer counted against the external cutoff");
 
+	assert_eq!(probe("/ready").await, 200);
 	trigger.start();
+	assert_eq!(probe("/ready").await, 503, "the external drain left the relay ready");
+	assert_eq!(probe("/health").await, 200);
 	assert!(external.admission().enter().is_none(), "external admission stayed open");
 	assert!(
 		client()

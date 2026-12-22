@@ -100,7 +100,7 @@ pub struct Config {
 	#[serde(default)]
 	pub cache: cache::Config,
 
-	/// Internal (ops) listener for `/metrics`, `/health`, and `/nodes`. Disabled unless
+	/// Internal (ops) listener for `/metrics`, `/health`, `/ready`, and `/nodes`. Disabled unless
 	/// `internal.listen` is set.
 	#[usage(flatten)]
 	#[serde(default)]

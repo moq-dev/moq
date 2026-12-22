@@ -13,7 +13,7 @@ description: The MoQ relay server
 - **Path-scoped auth**: JWTs, mTLS, or a custom auth server; see [Authentication](/bin/relay/auth).
 - **Clustering**: multi-region routing, link costs, upstream boundaries, and LAN discovery; see [Clustering](/bin/relay/cluster).
 - **Group cache**: byte- and memory-headroom-governed RAM cache for late joiners and HLS.
-- **HTTP & telemetry**: `/health`, `/metrics`, `/announced`, `/fetch`, and live `.stats` broadcasts; see [HTTP](/bin/relay/http).
+- **HTTP & telemetry**: `/health`, `/ready`, `/metrics`, `/announced`, `/fetch`, and live `.stats` broadcasts; see [HTTP](/bin/relay/http).
 - **Zero-downtime upgrades**: Linux socket handoff without dropping active sessions; see [Production](/setup/prod#upgrades).
 
 ## Run

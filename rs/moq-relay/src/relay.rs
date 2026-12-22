@@ -552,7 +552,7 @@ impl Relay {
 		&self.web
 	}
 
-	/// The internal (ops) surface: `/metrics`, `/health`, `/nodes`, `/sessions`.
+	/// The internal (ops) surface: `/metrics`, `/health`, `/ready`, `/nodes`, `/sessions`.
 	/// Call [`internal::Internal::routes`] and hand extras to [`Self::with_internal`].
 	pub fn internal(&self) -> &internal::Internal {
 		&self.internal
@@ -582,7 +582,7 @@ impl Relay {
 	///
 	/// Build `routes` from [`web::Web::routes`] plus whatever the
 	/// application nests or merges; this replaces the router, so a bare
-	/// `Router::new()` drops every built-in route (health, certificate
+	/// `Router::new()` drops every built-in route (health, ready, certificate
 	/// fingerprint, announced, fetch, WebSocket). [`Self::run`] still owns the
 	/// listeners.
 	#[must_use = "the relay with the extra routes is returned"]
@@ -596,7 +596,7 @@ impl Relay {
 	///
 	/// Build `routes` from [`internal::Internal::routes`] plus extras;
 	/// this replaces the router, so a bare `Router::new()` drops `/metrics`,
-	/// `/health`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
+	/// `/health`, `/ready`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
 	#[must_use = "the relay with the extra routes is returned"]
 	pub fn with_internal(mut self, routes: Router) -> Self {
 		self.internal_routes = Some(routes);

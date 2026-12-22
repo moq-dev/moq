@@ -76,10 +76,10 @@ The drop-in runs `moq-relay --handoff-supervise` with `RestartKillSignal=SIGUSR2
 
 ## Scaling out
 
-Connect relays into a [cluster](/bin/relay/cluster) for multi-region fan-out and redundancy, placing clients behind DNS, anycast, or a load balancer probing `/health`. For managed infrastructure, see [moq.pro](https://moq.pro).
+Connect relays into a [cluster](/bin/relay/cluster) for multi-region fan-out and redundancy, placing clients behind DNS, anycast, or a load balancer probing [`/ready`](/bin/relay/http#public), which fails once a relay starts draining (`/health` is for liveness). For managed infrastructure, see [moq.pro](https://moq.pro).
 
 ## Verify
 
 - Publish from outside the network with [`moq`](/bin/cli) and a signed JWT.
 - Play back with [`<moq-watch>`](/lib/js/watch) or `moq play`.
-- Check [`/health` and `/metrics`](/bin/relay/http) and confirm the startup log has a `listening` line for each QUIC, HTTP, and HTTPS address and no `UDP receive buffer is smaller than requested` warning.
+- Check [`/health`, `/ready`, and `/metrics`](/bin/relay/http) and confirm the startup log has a `listening` line for each QUIC, HTTP, and HTTPS address and no `UDP receive buffer is smaller than requested` warning.
