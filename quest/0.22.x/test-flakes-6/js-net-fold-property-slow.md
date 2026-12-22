@@ -25,7 +25,3 @@ Public API: none. Wire: none.
 ## Closes
 
 - [#12748](https://github.com/moq-dev/moq/issues/12748)
-
-## Related
-
-- [Keep js/room WatchingLiveAliases state exploration inside Bun's 5 s budget](/quest/0.22.x/test-flakes-6/0-js-room-watching-live-aliases.md) - related Bun 5 s timeout under `just ci` load ([#12659](https://github.com/moq-dev/moq/issues/12659))
