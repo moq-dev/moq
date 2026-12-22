@@ -520,7 +520,8 @@ impl TrackState {
 		c.upstream.anchors == Anchors::Wire
 			&& slot.arrived < opened
 			&& slot.finished_whole()
-			&& !c.upstream.fed.feeds_from(key)
+			// An aborted copy keeps the ranges that fed it, though nothing arrives on it.
+			&& (self.outcome.aborted().is_some() || !c.upstream.fed.feeds_from(key))
 			&& self.aged(slot.arrived, bound)
 			&& self.arrival(key, &Servable::ALL).is_none()
 			&& self.departed_above(key, &Servable::ALL, None).is_none()
