@@ -4571,10 +4571,12 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 }
 
 /// Why a lite-07 subscription whose tail lost the proof for what it owes gives its track back:
-/// this route cannot prove the track's end, so another one is asked, and the session stays up.
+/// only this subscription forgot, so the same route may still serve the rest on a fresh one, and
+/// the session stays up. Not `Unroutable`, which would leave the readers waiting for a route
+/// change that a relay with one route never sees.
 fn lost_proof(serve: &TrackServe) -> Error {
 	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
-	Error::Stream(crate::StreamError::Unroutable)
+	Error::Stream(crate::StreamError::Cancel)
 }
 
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
