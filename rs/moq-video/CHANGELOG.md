@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `encode::Producer::write` closes the encoder of a simulcast rung (`Options::lower`) while nobody watches it, as `capture` does, instead of encoding every frame its grant funds. The rung stays advertised, follows its grant without an encoder, and reopens on a keyframe for its next viewer. `Options::retain` still applies only without a lower rendition ([#12782](https://github.com/moq-dev/moq/issues/12782)).
 - The Windows Media Foundation encoder names the hardware MFT it opened in its `opened encoder` log, in `encode::Applied::controls`, and in an activation failure, so a host with more than one GPU shows whose encoder ran.
 
 ## [0.22.4](https://github.com/moq-dev/moq/compare/moq-video-v0.22.3...moq-video-v0.22.4) - 2026-12-13

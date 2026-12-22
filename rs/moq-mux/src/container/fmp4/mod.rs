@@ -26,12 +26,14 @@ pub use parts::{Part, Parts};
 /// The error fragmented and regular MP4 share, which [`isobmff`](crate::container::isobmff) names.
 pub use crate::container::isobmff::{Error, Result};
 
-/// The largest text sample [`Import`] holds whole.
+/// The largest text sample [`Import`] holds whole, and the largest video Block the
+/// [MKV import](crate::container::mkv::Import) does.
 ///
 /// A text sample is rewritten only once its last byte arrives, so a larger one is refused before
 /// any of it is staged. It matches moq-net's 32 MiB frame bound,
 /// which the rewritten sample must fit.
-/// Media samples stream into their frames and have no such bound.
+/// An MKV video Block is held when fields after it decide whether it is a keyframe.
+/// Other media samples stream into their frames and have no such bound.
 pub(crate) const MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 
 /// The largest metadata box body parsed on import or from received CMAF.
@@ -942,7 +944,9 @@ pub(crate) fn synthesize_audio_trak(track_id: u32, timescale: u64, config: &Audi
 		other => return Err(Error::UnsupportedSynthesis(format!("audio codec {:?}", other))),
 	};
 
-	Ok(build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry))
+	let mut trak = build_audio_trak(track_id, mdhd_timescale(timescale)?, sample_entry);
+	trak.mdia.mdhd.language = crate::container::lang::terminology(config.lang.as_deref());
+	Ok(trak)
 }
 
 /// All-ones: the ISO/IEC 14496-12 spelling of "duration not known up front", which is always
@@ -1077,6 +1081,8 @@ fn build_mdia(timescale: u32, handler: &[u8; 4], is_video: bool, sample_entry: m
 	mp4_atom::Mdia {
 		mdhd: mp4_atom::Mdhd {
 			timescale,
+			// An empty language packs to 0, the old Macintosh code for English.
+			language: crate::container::lang::UNDETERMINED.into(),
 			..Default::default()
 		},
 		hdlr: mp4_atom::Hdlr {
@@ -1475,7 +1481,7 @@ mod tests {
 						)
 						.unwrap();
 						let mut traks = Vec::new();
-						extract_init(&Bytes::from(init), 1, &mut None, &mut traks, &mut Vec::new()).unwrap();
+						extract_init(&Bytes::from(init), 1, None, &mut None, &mut traks, &mut Vec::new()).unwrap();
 						trak = traks.pop().unwrap();
 					}
 					let init = encode_init(None, vec![trak], Vec::new()).unwrap();

@@ -7,6 +7,7 @@
 		"test": "bun test --only-failures"
 	},
 	"dependencies": {
+		"@moq/browser": "workspace:*",
 		"@moq/clock": "workspace:*",
 		"@moq/hang": "workspace:*",
 		"@moq/json": "workspace:*",
@@ -19,6 +20,6 @@
 		"@moq/common": "workspace:*",
 		"playwright": "1.64.1",
 		"typescript": "7.1.2",
-		"vite": "^8.4.4"
+		"vite": "^8.4.5"
 	}
 }

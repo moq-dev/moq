@@ -22,7 +22,7 @@ test("an audio-only broadcast the browser can't decode shows the notice in place
 		await page.locator('body[data-audio-error="NotSupportedError"]').waitFor();
 		const notice = page.getByRole("status");
 		await notice.waitFor();
-		expect(await notice.textContent()).toBe("This audio codec is not supported by your browser: x-refused");
+		expect(await notice.innerText()).toBe("This audio codec is not supported by your browser: x-refused");
 		const play = page.getByRole("button", { name: "Play", exact: true });
 		expect(await play.isVisible()).toBe(false);
 

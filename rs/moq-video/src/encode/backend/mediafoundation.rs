@@ -58,7 +58,7 @@ use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantCl
 use windows::core::{GUID, Interface};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Qp};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::{Backend, Encoded, keyframe_unit};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, interleave_uv};
 use crate::mf::{ComGuard, Locked, allocated_string, create_attributes, memory_buffer, mf_err, pack_2x32};
@@ -165,7 +165,7 @@ impl MediaFoundation {
 				"no codec property governs the MFT's frame skipping",
 			));
 		}
-		let format = OutputFormat::for_codec(config.codec);
+		let format = OutputFormat::for_codec(config.codec)?;
 		let com = ComGuard::new()?;
 		let (transform, mft) = enumerate_encoder(format.subtype, config.adapter_luid)?;
 
@@ -432,7 +432,7 @@ impl MediaFoundation {
 	}
 
 	fn set_output_type(&self) -> Result<(), Error> {
-		let format = OutputFormat::for_codec(self.codec);
+		let format = OutputFormat::for_codec(self.codec)?;
 		let media = unsafe { MFCreateMediaType().map_err(|e| mf_err("create output type", e))? };
 		unsafe {
 			media
@@ -704,7 +704,7 @@ impl MediaFoundation {
 		let payload = sample_to_bytes(&sample)?;
 		// Read from the bitstream rather than `MFSampleExtension_CleanPoint`, which a
 		// hardware MFT is not required to set.
-		let keyframe = keyframe_annexb(self.codec, &payload);
+		let keyframe = keyframe_unit(self.codec, &payload);
 		Ok(Some(Encoded::new(self.take_timestamp(sample_time), payload, keyframe)))
 	}
 
@@ -1186,8 +1186,8 @@ struct OutputFormat {
 }
 
 impl OutputFormat {
-	fn for_codec(codec: Codec) -> Self {
-		match codec {
+	fn for_codec(codec: Codec) -> Result<Self, Error> {
+		Ok(match codec {
 			Codec::H264 => Self {
 				subtype: MFVideoFormat_H264,
 				profile: eAVEncH264VProfile_High.0 as u32,
@@ -1198,7 +1198,8 @@ impl OutputFormat {
 				profile: eAVEncH265VProfile_Main_420_8.0 as u32,
 				label: "H.265",
 			},
-		}
+			Codec::Av1 => return Err(super::refuse_codec(NAME, codec)),
+		})
 	}
 }
 

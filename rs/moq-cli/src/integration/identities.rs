@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use moq_mux::catalog::Stream;
 use moq_net::{Identity, Timestamp, origin, track};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const LITE_07: &str = "moq-lite-07";
 
@@ -22,7 +23,24 @@ impl Drop for Relay {
 	}
 }
 
+/// Print the relay's and the clients' events when a test fails.
+///
+/// Process-wide rather than scoped to the test's thread, so events from any thread the relay starts
+/// are kept. The test writer leaves a passing test silent.
+fn logs() {
+	static INSTALLED: std::sync::Once = std::sync::Once::new();
+	INSTALLED.call_once(|| {
+		let filter = tracing_subscriber::filter::Targets::new()
+			.with_default(tracing::Level::INFO)
+			.with_target("moq_net", tracing::Level::DEBUG)
+			.with_target("moq_relay", tracing::Level::DEBUG);
+		let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_test_writer();
+		tracing_subscriber::registry().with(filter).with(layer).init();
+	});
+}
+
 async fn relay() -> Relay {
+	logs();
 	kio::clock::host_time(); // a real relay on real sockets
 	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();

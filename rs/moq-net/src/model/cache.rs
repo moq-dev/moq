@@ -439,7 +439,8 @@ impl Pool {
 	}
 
 	/// The part of [`Self::used`] pressure never evicts while its tracks live: every live
-	/// track's fixed edge costs, finished non-reflyable edges, unread reflyable windows,
+	/// track's fixed edge costs, finished non-reflyable edges, the unread windows
+	/// of reflyable edges and of those a paced writer grows,
 	/// spare encoders, floors while they are protected, and
 	/// consumer [`Pin`]s.
 	pub fn pinned(&self) -> u64 {
@@ -1149,7 +1150,6 @@ type TakenKey = (EdgeKey, Id);
 
 impl Edges {
 	/// A budget of `limit` bytes, or unbounded for `None`.
-	#[cfg_attr(not(any(feature = "async", test)), expect(dead_code, reason = "sessions set it"))]
 	pub(crate) fn new(limit: Option<u64>) -> Self {
 		let budget = limit.map(|limit| {
 			Arc::new(EdgesInner {
@@ -1476,6 +1476,11 @@ pub(super) struct Report {
 impl Report {
 	pub(super) fn update(&self, change: impl FnOnce(&mut Window)) {
 		self.footprint.update_window(&self.track, change);
+	}
+
+	/// Count the copy's unread window as pinned.
+	pub(super) fn open(&self) {
+		self.footprint.window.get_or_init(Default::default);
 	}
 
 	/// A reader took a frame the group still holds.
@@ -2138,13 +2143,20 @@ impl Track {
 		}
 	}
 
-	/// Observe reader progress only for session budgets or reflyable windows.
+	/// Observe reader progress only for session budgets or reflyable windows: a writer that
+	/// turns out to pace asks for [`Self::watch`] then.
 	pub(super) fn report(self: &Arc<Self>, charge: &Charge, refly: bool) -> Option<Report> {
 		if refly {
 			charge.footprint.refly(self);
 		} else {
 			self.edges.budget.as_ref()?;
 		}
+		self.watch(charge)
+	}
+
+	/// Observe reader progress on `charge`'s copy, or `None` for one no account bills.
+	pub(super) fn watch(self: &Arc<Self>, charge: &Charge) -> Option<Report> {
+		charge.track.as_ref()?;
 		Some(Report {
 			track: self.clone(),
 			footprint: charge.footprint.clone(),
@@ -2586,8 +2598,8 @@ pub(super) struct Window {
 /// edge, which its session's [`Edges`] bill and the [`Pool`] pins.
 ///
 /// Its content bills the session, and is pinned once its group finished: a live edge still
-/// growing sheds its front under pool debt, while a whole one is what a new reader starts
-/// from. Its fixed costs, the [`ENTRY_OVERHEAD`] and codec state, are always pinned; see
+/// growing sheds its front under pool debt, all but the [`Window`] its fastest reader has yet
+/// to take, while a whole one is what a new reader starts from. Its fixed costs, the [`ENTRY_OVERHEAD`] and codec state, are always pinned; see
 /// [`Part`] for what else counts where.
 ///
 /// Each count is one atomic holding its flags in its top bits (no group bills 2^57 bytes),
@@ -2700,6 +2712,8 @@ impl Footprint {
 	/// The group finished, so its content no longer grows.
 	fn finish(&self, track: &Track) {
 		self.flag_part(track, Part::Content, FINAL, true);
+		// Pinned whole now, so its unread window no longer counts apart.
+		self.update_window(track, |_| {});
 	}
 
 	/// A flight refills what this copy sheds, so its content is pinned only within the unread window.

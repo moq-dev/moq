@@ -921,8 +921,10 @@ than the import's downtime plus the restarted import's first group. The
 downtime runs from the killed import's last PCR, where the object it held
 began, to the restarted import's first packet. The first group runs from the
 first random access point after the restarted import has seen the PMT and a
-PCR to the next one. The arm reports both, the gap, and whether the export
-resumed without being restarted. TSDuck ends a UDP input only on a receive
+PCR to the next one. At the gap, and nowhere else, the capture must carry the
+packets declaring the stitch: one per marked PID, the clock's first, each under
+the counter and PCR its PID's next packets continue. The arm reports both, the
+gap, the marked PIDs, and whether the export resumed without being restarted. TSDuck ends a UDP input only on a receive
 timeout of whole seconds, and the importer holds its last object until its
 input ends, so the export runs at `--delay 2s` unless one is given: delay is
 buffer, not loss, so the bound does not move with it.

@@ -38,6 +38,7 @@ jobs:
         # `test route-sweep` checks random lite-07 meshes against route rules, withdrawals, failure audits and catalog churn from a fresh seed.
         # It also runs the anycast and multicast routers' ignored sweeps.
         # `test route-race` races a lite-07 relay's session tasks in seeded orders from a fresh seed; PRs run a fixed 16.
+        # `test fault-schedules` cuts links, collapses them, and kills relays and clients of a simulated cluster from a fresh seed; PRs run a fixed 2.
         # `test drill impaired` runs the relay drills over a freshly seeded shaper; PRs run loopback.
         # `rs cli-export` runs moq-cli's export process tests, which take tens of seconds of real time.
         # `rs hls-conformance` probes every segment moq-hls serves with ffprobe, against its playlists and manifest.
@@ -72,6 +73,8 @@ jobs:
           - recipe: test route-sweep
             shell: .#rs
           - recipe: test route-race
+            shell: .#rs
+          - recipe: test fault-schedules
             shell: .#rs
           - recipe: rs quic-sim
             shell: .#rs

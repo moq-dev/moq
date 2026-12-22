@@ -234,9 +234,9 @@ func (t *TrackProducer) Largest() (*Position, error) {
 
 // Close releases the producer on the calling goroutine without finishing its track: a track nobody
 // wants ends cleanly, and a reader that joined since reads Dropped, unless this track served a
-// request and a request handler is live, which the next request for it then serves. The producer is
-// unusable afterwards.
-func (t *TrackProducer) Close() { t.inner.Destroy() }
+// request and a request handler is live, which the next request for it then serves. Later calls
+// fail with ErrClosed; closing again does nothing.
+func (t *TrackProducer) Close() { t.inner.Close() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
 // (delivery priority, group range); pass nil for defaults.

@@ -62,4 +62,4 @@ Public API: additive `moq_net::bandwidth::{Lowest, Member}`. Wire: none.
 
 ## Related
 
-- [Adapt publisher encoder bitrate from viewer .echo reports in Rust and @moq/publish](https://github.com/moq-dev/moq/pull/12741) - complementary publisher bitrate adaptation through relays via viewer `.echo` tracks
+- [Adapt publisher encoder bitrate from LISTEN/PUBLISH feedback](/quest/0.23/feedback-bitrate-adaptation.md) - complementary publisher bitrate adaptation through relays via `LISTEN`/`PUBLISH` feedback tracks

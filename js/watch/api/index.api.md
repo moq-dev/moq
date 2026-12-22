@@ -15,6 +15,8 @@ import { Path } from "@moq/net";
 import { Readonlys } from "@moq/signals";
 import { Root } from "@moq/hang/catalog";
 import { TextConfig } from "@moq/hang/catalog";
+import { ThumbnailBox } from "@moq/hang/catalog";
+import { ThumbnailConfig } from "@moq/hang/catalog";
 import { VideoConfig } from "@moq/hang/catalog";
 import { Wall } from "@moq/clock";
 
@@ -282,6 +284,44 @@ export namespace Text {
 	};
 	export type SourceProps = Inputs<Text.SourceInput>;
 	export function renderable(config: TextConfig): boolean;
+}
+
+export namespace Thumbnail {
+	export class Reader {
+		constructor(props: Thumbnail.ReaderProps);
+		close(): void;
+		readonly in: Readonlys<Thumbnail.ReaderInput>;
+		readonly out: Readonlys<Thumbnail.ReaderOutput>;
+		readonly source: Thumbnail.Source;
+	}
+	export type ReaderInput = {
+		enabled: Getter<boolean>;
+	};
+	export type ReaderOutput = {
+		error: Getter<Error | undefined>;
+		image: Getter<Blob | undefined>;
+	};
+	export type ReaderProps = Inputs<Thumbnail.ReaderInput> & {
+		source: Thumbnail.Source;
+	};
+	export class Source {
+		constructor(props?: Thumbnail.SourceProps);
+		close(): void;
+		readonly in: Readonlys<Thumbnail.SourceInput>;
+		readonly out: Readonlys<Thumbnail.SourceOutput>;
+	}
+	export type SourceInput = {
+		broadcast: Getter<Broadcast | undefined>;
+		target: Getter<ThumbnailBox | undefined>;
+	};
+	export type SourceOutput = {
+		available: Getter<Record<string, ThumbnailConfig>>;
+		catalog: Getter<import("@moq/hang/catalog").Thumbnail | undefined>;
+		config: Getter<ThumbnailConfig | undefined>;
+		error: Getter<Error | undefined>;
+		track: Getter<string | undefined>;
+	};
+	export type SourceProps = Inputs<Thumbnail.SourceInput>;
 }
 
 export namespace Video {

@@ -18,7 +18,6 @@ use std::{
 use crate::{
 	Error, Path, SessionError, coding,
 	discovery::Change,
-	driver::Transport,
 	lite::{self, AnnounceBroadcast as Msg, Version},
 	origin,
 	route::{node, relay},
@@ -38,7 +37,7 @@ pub(in crate::lite) type Reader = coding::Reader<crate::transport::boxed::RecvSt
 
 /// What the session answers its peer from.
 pub(in crate::lite) struct Publish {
-	pub origin: origin::Consumer,
+	pub origin: Arc<origin::Consumer>,
 	pub auth: crate::auth::Link,
 	pub withdrawal: crate::session::Withdrawal,
 	pub start: Start,
@@ -61,29 +60,26 @@ pub(in crate::lite) enum Start {
 const STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Closes the session whose peer stopped reading the stream.
+#[derive(Default)]
 struct Stall {
-	session: Transport,
-	runtime: crate::clock::Deadlines,
 	/// When the stream counts as stalled, and how much it had written when that was set.
 	armed: Option<(crate::clock::Deadline, u64)>,
 }
 
 impl Stall {
 	/// Ready once the writer made no progress for [`STALL`].
-	fn poll(&mut self, written: u64, waiter: &kio::Waiter) -> Poll<()> {
+	fn poll(&mut self, subscriber: &Subscriber, written: u64, waiter: &kio::Waiter) -> Poll<()> {
 		if self.armed.as_ref().is_none_or(|(_, at)| *at != written) {
-			let deadline = crate::clock::Deadline::after(&self.runtime, STALL);
+			let deadline = crate::clock::Deadline::after(&subscriber.runtime, STALL);
 			self.armed = Some((deadline, written));
 		}
 		let (deadline, _) = self.armed.as_mut().expect("armed above");
 		ready!(deadline.poll(waiter));
-		self.close("announce stream stalled");
+		subscriber.session.close(
+			lite::error::to_session_code(&SessionError::Timeout),
+			"announce stream stalled",
+		);
 		Poll::Ready(())
-	}
-
-	fn close(&self, reason: &str) {
-		self.session
-			.close(lite::error::to_session_code(&SessionError::Timeout), reason);
 	}
 }
 
@@ -325,11 +321,7 @@ impl RouteStream {
 			routed,
 			answer,
 			stale: false,
-			stall: Stall {
-				session: subscriber.session.clone(),
-				runtime: subscriber.runtime.clone(),
-				armed: None,
-			},
+			stall: Stall::default(),
 			budget: kio::coop::Budget::new(32),
 		}))
 	}
@@ -342,7 +334,7 @@ impl Running {
 		if subscriber.draining.going_away.poll(waiter).is_ready() {
 			self.routed.goaway();
 		}
-		// A stale peer's routes rank as draining until it is heard again, without the
+		// A stale peer's routes rank as draining until it is live again, without the
 		// GOAWAY's lasting word to the mesh.
 		while let Poll::Ready(stale) = subscriber.draining.poll_stale(waiter, self.stale) {
 			self.stale = stale;
@@ -417,7 +409,7 @@ impl Running {
 						Poll::Pending => {
 							// What the node has yet to send stays as large as what changed, however
 							// slowly the peer reads, so only a peer that stops reading is cut off.
-							if self.stall.poll(self.writer.written(), waiter).is_ready() {
+							if self.stall.poll(subscriber, self.writer.written(), waiter).is_ready() {
 								subscriber.origin.stats().route_closed(RouteClose::Stalled);
 								return Poll::Ready(Err(Error::Timeout));
 							}
@@ -496,7 +488,7 @@ impl Running {
 	fn poll_receive(&mut self, subscriber: &Subscriber, waiter: &kio::Waiter) -> Result<bool, Error> {
 		while let Poll::Ready(Ok(reader)) = subscriber.announce_streams.poll_pop(waiter) {
 			// The peer opens one stream for the session.
-			if self.reader.replace(reader).is_some() {
+			if self.reader.replace(*reader).is_some() {
 				subscriber.origin.stats().route_closed(RouteClose::Malformed);
 				return Err(protocol_violation(&subscriber.session, Error::ProtocolViolation));
 			}
@@ -582,9 +574,11 @@ impl Publish {
 	pub(in crate::lite) fn idle() -> Self {
 		use crate::model::ProduceTest as _;
 		Self {
-			origin: crate::origin::Config::new(std::num::NonZeroU64::new(0x7e57).unwrap())
-				.produce()
-				.consume(),
+			origin: Arc::new(
+				crate::origin::Config::new(std::num::NonZeroU64::new(0x7e57).unwrap())
+					.produce()
+					.consume(),
+			),
 			auth: crate::auth::Link::new(false),
 			withdrawal: Default::default(),
 			start: Start::Now,

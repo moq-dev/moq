@@ -39,8 +39,3 @@ Public API: additive `stats` field on `#[non_exhaustive] moq_relay::session::Vie
 ## Closes
 
 - [#12953](https://github.com/moq-dev/moq/issues/12953)
-
-## Related
-
-- [Add /ready endpoint for relay drain state](/quest/0.22.x/relay-ready-endpoint.md) - also edits `rs/moq-relay/src/internal.rs` and `doc/bin/relay/http.md`
-- [Warn on expired TLS certificates and expose cert metrics](/quest/0.22.x/relay-cert-expiry-metrics.md) - also edits `rs/moq-relay/src/internal.rs` and `doc/bin/relay/http.md`

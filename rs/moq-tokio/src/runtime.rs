@@ -61,7 +61,9 @@ impl Spawner {
 		}
 	}
 
-	/// Run `future` in the background, with nobody to join it.
+	/// Run `future` in the background, with nobody to join it. The simulator names a task by the
+	/// caller.
+	#[cfg_attr(feature = "test-support", track_caller)]
 	pub(crate) fn spawn<F>(&self, future: F)
 	where
 		F: Future + Send + 'static,

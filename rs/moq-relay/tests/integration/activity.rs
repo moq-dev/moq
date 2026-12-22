@@ -132,6 +132,8 @@ async fn scenario(metered: bool) {
 	let mut config = Config::default();
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.listen.tls.generate = vec!["localhost".into()];
+	// On this test's one thread, so a stats sample polled once is still unanswered.
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
 	config.stats.mode = metered.then_some(moq_relay::stats::Mode::Full);
 	config.stats.registry = config.stats.registry.with_tracks(true);
 	let mut relay = Relay::load(config).await.unwrap().with_signals(false);

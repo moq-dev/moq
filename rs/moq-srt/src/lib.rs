@@ -10,6 +10,9 @@
 //! - `m=request`: re-mux a broadcast from the origin back to MPEG-TS and stream
 //!   it to the caller, so a plain SRT player (VLC, ffmpeg) can watch it.
 //!
+//! With the `demux` feature, `Server::feed` serves SRT on a QUIC listener's port, from its
+//! `moq_tokio::quic::demux::Demux::srt` feed, instead of binding a socket of its own.
+//!
 //! Set [`Import::mode`] and [`Export::passthrough`] to carry whole multiplexes
 //! verbatim. A single-broadcast listener can use [`Server::accept_publish`] or
 //! [`Server::accept_play`] to accept callers without a stream ID.
@@ -39,6 +42,8 @@
 //! receiver backpressure, so an ingest past the cap plus its burst closes with
 //! [`Error::RateLimited`], a reason for the embedder to log, since an established SRT session
 //! carries none on the wire. Refuse a caller outright with [`Reject::Forbidden`] instead.
+//! [`Export::rate`] caps what a player pulls, or a dial-out restream sends, the same way, but by
+//! pacing it and skipping whole groups rather than closing the session.
 //!
 //! Beyond the listener, [`Client`] is the *dial-out* role: name a remote SRT
 //! listener and either [`Client::publish`] a MoQ broadcast to it (restream MoQ

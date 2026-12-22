@@ -136,7 +136,6 @@ import {
 	hasGroupEnd,
 	hasIdentity,
 	hasLengthFirst,
-	hasMeta,
 	hasOrder,
 	hasProbeRtt,
 	hasRanges,
@@ -149,6 +148,7 @@ import {
 	hasTrackStream,
 	hasTracks,
 	keepsSubscribeOpen,
+	metaFormat,
 	resolvesStart,
 	updateSupported,
 	Version,
@@ -296,6 +296,8 @@ interface SubscribeEntry {
 	// A recovery's own subscription. A time probe holds its group until it can place the reader
 	// that wants it.
 	filling?: "range" | "probe";
+	// The budget in milliseconds that recovery asks under, infinite for none.
+	fillBudget?: number;
 	// Lite-07: the copy's fills of more than one group, which ask through this subscription.
 	fills?: RangeFills;
 	// The Range IDs of the fills' live ranges; with the probes', the rest are the demand's, which
@@ -2704,6 +2706,11 @@ export class Subscriber {
 			// Its responses are read here, which owns this stream's end.
 			stream: { kind: "setup" },
 			filling: "time" in asked ? "probe" : "range",
+			// Only lite-07 carries one, and no probe does.
+			fillBudget:
+				"time" in asked || !hasRanges(this.version)
+					? Number.POSITIVE_INFINITY
+					: (maxAge ?? Number.POSITIVE_INFINITY),
 			feedEnded: "time" in asked ? new Once<"ended">() : undefined,
 			fillIds: new Set(),
 			probeIds: new Set(),
@@ -3871,7 +3878,7 @@ export class Subscriber {
 			producer ??= hooks.receiveGroup(track, {
 				start: group.key,
 				offset: group.frameStart,
-				fill: entry.filling !== undefined,
+				fill: entry.fillBudget,
 			});
 			if (hasTrackStream(this.version) && !hasSkip(this.version)) {
 				entry.writers ??= new Set();
@@ -4323,7 +4330,8 @@ class ConsumeBroadcast extends broadcast.Consumer {
 	constructor(subscriber: Subscriber, path: Path.Valid, consumed: Consumed, state?: never) {
 		super(state);
 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
-		if (hasMeta(subscriber.version)) hooks.serveMeta(this);
+		const format = metaFormat(subscriber.version);
+		if (format) hooks.serveMeta(this, format);
 		const baseFetchGroup = wireOf(this).fetchGroup;
 		overrideBroadcastWire(this, {
 			// Only lite-07 keeps a name's stream and datagram tracks apart.

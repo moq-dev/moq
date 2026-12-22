@@ -58,6 +58,7 @@ async fn export_echo_reports_where_the_import_solicits() {
 		origin: origin.clone(),
 		name: "alice".parse().unwrap(),
 		connection: None,
+		grant: None,
 		recv_bandwidth: None,
 	};
 	let mut echo = Echo::new(target, subscribe.source().clone(), CatalogFormat::Hang);
@@ -262,6 +263,7 @@ async fn receive_estimate_follows_demand_between_report_ticks() {
 		origin: origin.clone(),
 		name: "alice".parse().unwrap(),
 		connection: None,
+		grant: None,
 		recv_bandwidth: Some(receive.weak()),
 	};
 	let mut echo = Echo::new(

@@ -28,7 +28,7 @@ fn probe_every(pair: &mut Pair, ch: ConnectionHandle, interval: Duration) {
 
 /// A path whose rate collapses to nothing: its queue holds one packet and drops the rest, as a
 /// bufferbloated link does once its queue fills
-fn collapsed() -> Link {
+pub(super) fn collapsed() -> Link {
 	let mut link = Link::default();
 	link.bottleneck = Some(Bottleneck::timed(1, Duration::from_millis(200)));
 	link
@@ -264,11 +264,13 @@ fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 		// One packet of the peer's gets through, acknowledging nothing new, and the path goes dead
 		// again.
 		run(&mut pair, blackholed.saturating_add(straggler), |pair, _| send(pair));
-		pair.to_client = throttled();
-		pair.server_conn_mut(server_ch).ping();
+		// A queued application PING can also carry a new ACK for a pre-cut packet.
+		super::path_lifecycle::server_sends(&mut pair, server_ch, &[0x01]);
 		let through = pair.time.saturating_add(Duration::from_millis(100));
-		run(&mut pair, through, |pair, _| send(pair));
-		pair.to_client = collapsed();
+		run(&mut pair, through, |pair, _| {
+			send(pair);
+			assert!(pair.client_conn_mut(client_ch).is_stale());
+		});
 	}
 	run(&mut pair, blackholed.saturating_add(outage), |pair, _| send(pair));
 	assert!(pair.client_conn_mut(client_ch).is_stale());
@@ -783,4 +785,400 @@ fn asymmetric_jittered_intervals_keep_the_idle_bound() {
 			);
 		}
 	}
+}
+
+fn one_way_cut(active: bool) {
+	let _guard = subscribe();
+	let (mut pair, client, server) = connect();
+	pair.drive();
+	pair.server_conn_mut(server)
+		.set_limits(Limits {
+			ping_interval: Some(PROBE / 4),
+			..Limits::default()
+		})
+		.unwrap();
+	let before = pings(&mut pair, client);
+	pair.to_server = collapsed();
+	let cut = pair.time;
+	if active {
+		pair.client_conn_mut(client).ping();
+	}
+	let woken = Counter::new();
+	assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+	let mut stale = None;
+	run(&mut pair, cut.saturating_add(5 * PROBE), |pair, at| {
+		if pair.client_conn_mut(client).is_stale() {
+			stale.get_or_insert(at);
+		} else {
+			assert!(stale.is_none(), "peer traffic cleared stale");
+		}
+	});
+	let delay = stale.expect("one-way cut went undetected") - cut;
+	assert!(delay <= if active { STALE } else { STALE + PROBE }, "{delay:?}");
+	assert!(pings(&mut pair, client) > before);
+	assert_eq!(woken.wakes(), 1);
+	assert!(pair.client_conn_mut(client).poll_stale(&woken, true).is_pending());
+	pair.to_server = Link::default();
+	let end = pair.time.saturating_add(PROBE);
+	run(&mut pair, end, |_, _| {});
+	assert!(!pair.client_conn_mut(client).is_stale());
+	assert_eq!(woken.wakes(), 2);
+}
+
+#[test]
+fn one_way_cut_active() {
+	one_way_cut(true);
+}
+
+#[test]
+fn one_way_cut_idle() {
+	one_way_cut(false);
+}
+
+#[test]
+fn shorter_interval_preserves_unanswered_sends() {
+	let _guard = subscribe();
+	let (mut pair, client, server) = connect();
+	pair.drive();
+	probe_every(&mut pair, client, 4 * PROBE);
+	pair.to_server = collapsed();
+	pair.client_conn_mut(client).ping();
+	let end = pair.time.saturating_add(STALE + PROBE);
+	run(&mut pair, end, |_, _| {});
+	pair.server_conn_mut(server).ping();
+	pair.drive_server();
+	pair.drive_client();
+	assert!(!pair.client_conn_mut(client).is_stale());
+	probe_every(&mut pair, client, PROBE);
+	let now = pair.time;
+	let conn = pair.client_conn_mut(client);
+	assert!(conn.poll_timeout().unwrap() <= now);
+	conn.handle_timeout(now);
+	assert!(conn.is_stale());
+}
+
+#[test]
+fn receive_only_datagrams_detect_one_way_cut() {
+	let _guard = subscribe();
+	let (mut pair, client, server) = connect();
+	pair.drive();
+	let every = Duration::from_millis(20);
+	let media = |pair: &mut Pair, until| {
+		while pair.time < until {
+			pair.server_datagrams(server)
+				.send(Bytes::from_static(&[0; 160]), Default::default())
+				.unwrap();
+			pair.drive_server();
+			pair.drive_client();
+			pair.time = pair.time.saturating_add(every);
+		}
+	};
+	let woken = Counter::new();
+	assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+	let warm = pair.time.saturating_add(5 * PROBE);
+	media(&mut pair, warm);
+	assert_eq!(woken.wakes(), 0);
+	pair.to_server = collapsed();
+	let deadline = pair.time.saturating_add(3 * PROBE);
+	media(&mut pair, deadline);
+	pair.drive_client();
+	assert!(pair.client_conn_mut(client).is_stale());
+	assert_eq!(woken.wakes(), 1);
+}
+
+/// Once sends go unanswered, neither a repeated ACK nor the first ACK of an old ACK-only packet
+/// revives the peer, but one of a probe does, even one the sent history forgot
+#[test]
+fn only_new_ack_progress_revives_an_unanswered_peer() {
+	use crate::coding::BufMutExt;
+
+	let _guard = subscribe();
+	let (mut pair, client, server) = connect();
+	pair.drive();
+	let (_, old) = pair.client_conn_mut(client).packet_numbers(SpaceId::Data);
+	// The server never acknowledges the ACK this draws, as nothing it sends after needs to.
+	pair.server_conn_mut(server).ping();
+	pair.drive();
+	let (ack_only, acked) = pair.client_conn_mut(client).packet_numbers(SpaceId::Data);
+	assert_eq!(acked, old, "the ACK was acknowledged");
+	pair.time = pair.time.saturating_add(Duration::from_millis(1));
+
+	pair.to_server = collapsed();
+	// One more than stay tracked, so the first is forgotten.
+	for _ in 0..33 {
+		pair.client_conn_mut(client)
+			.queue_keep_alive_probe(crate::path::Id::ZERO);
+		pair.drive_client();
+	}
+	let end = pair.time.saturating_add(3 * PROBE);
+	run(&mut pair, end, |_, _| {});
+	assert!(pair.client_conn_mut(client).is_stale());
+
+	for (largest, stale) in [(old.unwrap(), true), (ack_only - 1, true), (ack_only, false)] {
+		let mut ack = vec![0x02];
+		ack.write_var(largest);
+		ack.extend([0, 0, 0]);
+		super::path_lifecycle::server_sends(&mut pair, server, &ack);
+		assert!(!pair.client_conn_mut(client).is_closed());
+		assert_eq!(
+			pair.client_conn_mut(client).is_stale(),
+			stale,
+			"acknowledging {largest}"
+		);
+	}
+}
+
+/// How often a receive-only client is pushed a datagram, as by an audio track
+const AUDIO: Duration = Duration::from_millis(20);
+
+/// A client that only receives, pushed a small datagram `every` so often until `until`
+fn receive_only(pair: &mut Pair, [client, server]: [ConnectionHandle; 2], until: Instant, every: Duration) {
+	let mut next = pair.time;
+	while pair.time < until {
+		let at = pair.time;
+		if at >= next {
+			pair.server_datagrams(server)
+				.send(Bytes::from_static(&[0; 160]), Default::default())
+				.unwrap();
+			while pair.client_datagrams(client).recv().is_some() {}
+			next = at.saturating_add(every);
+		}
+		if !pair.step() {
+			pair.time = min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()).map_or(next, |at| at.min(next));
+		}
+		pair.time = pair.time.min(next);
+	}
+}
+
+/// A lost PING nothing resends leaves nothing in flight to probe for once a later ACK reveals the
+/// loss, yet a receive-only connection on a healthy path still learns that it is heard
+#[test]
+fn unrepeated_loss_leaves_a_receiver_live() {
+	let _guard = subscribe();
+	let (mut pair, client, server) = connect();
+	pair.drive();
+	let woken = Counter::new();
+	assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+	pair.latency = Duration::from_millis(20);
+	pair.client_conn_mut(client).ping();
+	pair.drive_client();
+	pair.server.inbound.clear();
+	pair.time = pair.time.saturating_add(Duration::from_millis(1));
+	pair.client_conn_mut(client).ping();
+	let end = pair.time.saturating_add(6 * PROBE);
+	receive_only(&mut pair, [client, server], end, AUDIO);
+	assert_eq!(woken.wakes(), 0);
+}
+
+/// A connection receiving too rarely for the peer's own packets to acknowledge its ACKs in time asks
+/// for that on ACKs it sends anyway, not in datagrams of its own
+#[test]
+fn receiver_proof_rides_its_acks() {
+	let _guard = subscribe();
+	let run = |interval| {
+		let (mut pair, client, server) = connect();
+		probe_every(&mut pair, client, interval);
+		pair.drive();
+		pair.latency = Duration::from_millis(20);
+		let sent = |pair: &mut Pair| {
+			let stats = pair.client_conn_mut(client).stats();
+			[stats.udp_tx.datagrams, stats.frame_tx.ping]
+		};
+		let before = sent(&mut pair);
+		let end = pair.time.saturating_add(20 * PROBE);
+		receive_only(&mut pair, [client, server], end, Duration::from_millis(700));
+		let after = sent(&mut pair);
+		[after[0] - before[0], after[1] - before[1]]
+	};
+	let [datagrams, pings] = run(PROBE);
+	let [baseline, rare] = run(IDLE - PROBE);
+	assert_eq!(rare, 0);
+	assert!(pings >= 15, "{pings}");
+	assert!(
+		datagrams - baseline < pings / 2,
+		"{datagrams} over {baseline} for {pings} PINGs"
+	);
+}
+
+/// Traffic that stops short of the half interval where an ACK would carry a PING still draws one
+/// within an interval of the last proof the peer hears us
+#[test]
+fn quiet_after_early_traffic_probes_on_time() {
+	let _guard = subscribe();
+	let (mut pair, client, server) = connect();
+	pair.drive();
+	pair.client_conn_mut(client).ping();
+	pair.drive();
+	let proven = pair.time;
+	let early = proven.saturating_add(PROBE * 3 / 10);
+	run(&mut pair, early, |_, _| {});
+	pair.server_conn_mut(server).ping();
+	let before = pings(&mut pair, client);
+	let mut probed = None;
+	run(&mut pair, proven.saturating_add(2 * PROBE), |pair, at| {
+		if pings(pair, client) > before {
+			probed.get_or_insert(at);
+		}
+	});
+	let after = probed.expect("probed") - proven;
+	assert!(after > PROBE / 2 && after <= PROBE, "probed after {after:?}");
+}
+
+/// Proving both directions of an idle link takes three datagrams an interval, a PING, an ACK with a
+/// PING and an ACK, not a round trip from each end
+#[test]
+fn idle_link_proves_both_directions_with_three_datagrams() {
+	let _guard = subscribe();
+	let mut totals = Vec::new();
+	for ms in [5, 20, 50] {
+		for seed in 0..8 {
+			entropy::reseed(seed);
+			let mut server_config = server_config();
+			server_config.transport.limits.ping_interval = Some(PROBE);
+			let mut pair = Pair::new(Default::default(), server_config);
+			let (client, server) = pair.connect();
+			probe_every(&mut pair, client, PROBE);
+			pair.drive();
+			pair.latency = Duration::from_millis(ms);
+			let settle = pair.time.saturating_add(5 * PROBE);
+			run(&mut pair, settle, |_, _| {});
+			let sent = |pair: &mut Pair| {
+				[
+					pair.client_conn_mut(client).stats().udp_tx.datagrams,
+					pair.server_conn_mut(server).stats().udp_tx.datagrams,
+				]
+			};
+			let before = sent(&mut pair);
+			let end = pair.time.saturating_add(60 * PROBE);
+			run(&mut pair, end, |pair, _| {
+				assert!(!pair.client_conn_mut(client).is_stale() && !pair.server_conn_mut(server).is_stale());
+			});
+			let total: u64 = sent(&mut pair).iter().sum::<u64>() - before.iter().sum::<u64>();
+			totals.push(total);
+		}
+	}
+	// At most 60 / (7/8) exchanges of three. Ends whose own shares of the jitter happen to nearly
+	// match still cross, for a fourth, so not every seed keeps to it.
+	let kept = totals.iter().filter(|&&total| total <= 3 * 69).count();
+	assert!(kept * 10 >= totals.len() * 9, "{totals:?}");
+}
+
+/// Two idle ends probing at the same interval both learn of a cut either way within three
+/// intervals of the last proof that crossed before it, whatever the phase it falls on
+#[test]
+fn idle_ends_detect_a_cut_at_any_phase() {
+	let _guard = subscribe();
+	let latency = Duration::from_millis(10);
+	for seed in 0..4 {
+		for phase in (0..1_000).step_by(50) {
+			for deaf_server in [true, false] {
+				entropy::reseed(seed);
+				let mut server_config = server_config();
+				server_config.transport.limits.ping_interval = Some(PROBE);
+				let mut pair = Pair::new(Default::default(), server_config);
+				let (client, server) = pair.connect();
+				probe_every(&mut pair, client, PROBE);
+				pair.drive();
+				pair.latency = latency;
+				let cut = pair.time.saturating_add(3 * PROBE + Duration::from_millis(phase));
+				run(&mut pair, cut, |_, _| {});
+				match deaf_server {
+					true => pair.to_server = collapsed(),
+					false => pair.to_client = collapsed(),
+				}
+				let mut stale = [None; 2];
+				run(&mut pair, cut.saturating_add(5 * PROBE), |pair, at| {
+					for (stale, now) in stale.iter_mut().zip([
+						pair.client_conn_mut(client).is_stale(),
+						pair.server_conn_mut(server).is_stale(),
+					]) {
+						match stale {
+							Some(_) => assert!(now, "revived by a peer that cannot hear it"),
+							None if now => *stale = Some(at - cut),
+							None => {}
+						}
+					}
+				});
+				for (end, after) in ["client", "server"].iter().zip(stale) {
+					let after = after.expect("the cut went undetected");
+					assert!(
+						after <= 3 * PROBE + latency,
+						"{end} took {after:?}, seed {seed}, phase {phase} ms, deaf server {deaf_server}"
+					);
+				}
+			}
+		}
+	}
+}
+
+/// A brief outbound cut, or a standing queue longer than an interval, leaves a receive-only
+/// connection live throughout
+#[test]
+fn receiver_rides_out_bufferbloat_and_brief_cuts() {
+	let _guard = subscribe();
+	for ms in [1_100, 1_500, 1_800] {
+		let (mut pair, client, server) = connect();
+		pair.drive();
+		let woken = Counter::new();
+		assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+		// Cross traffic keeps the uplink's queue standing: each packet waits it out.
+		pair.latency = Duration::from_millis(ms / 2);
+		let end = pair.time.saturating_add(20 * PROBE);
+		receive_only(&mut pair, [client, server], end, AUDIO);
+		assert_eq!(woken.wakes(), 0, "stale behind {ms} ms of queue");
+	}
+	// Cuts begun at every phase of the probe cycle, healing before two intervals pass.
+	for phase in (0..1_000).step_by(100) {
+		let (mut pair, client, server) = connect();
+		pair.drive();
+		pair.latency = Duration::from_millis(10);
+		// Enough samples to settle the RTT, or its first guess leaves the probe timeout as long as
+		// the probe interval and nothing goes out between the path healing and the deadline.
+		for _ in 0..20 {
+			pair.client_conn_mut(client).ping();
+			pair.drive();
+		}
+		let woken = Counter::new();
+		assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+		let cut = pair.time.saturating_add(3 * PROBE + Duration::from_millis(phase));
+		receive_only(&mut pair, [client, server], cut, AUDIO);
+		pair.to_server = collapsed();
+		let healed = cut.saturating_add(STALE * 3 / 4);
+		receive_only(&mut pair, [client, server], healed, AUDIO);
+		pair.to_server = Link::default();
+		let end = healed.saturating_add(5 * PROBE);
+		receive_only(&mut pair, [client, server], end, AUDIO);
+		assert_eq!(woken.wakes(), 0, "a brief cut at {phase} ms turned the peer stale");
+	}
+}
+
+/// A sender filling a deep queue, whose acknowledgements lag by over two probe intervals and whose
+/// bursts overflow it, stays live as long as they keep coming
+#[test]
+fn sender_rides_out_bufferbloat_and_bursts() {
+	let _guard = subscribe();
+	// CUBIC keeps filling the queue until it overflows, where BBR would back off first.
+	let mut pair = Pair::default();
+	let mut config = client_config();
+	config.transport = cubic_transport();
+	let (client, server) = pair.connect_with(config);
+	probe_every(&mut pair, client, PROBE);
+	pair.drive();
+	pair.latency = Duration::from_millis(10);
+	let woken = Counter::new();
+	assert!(pair.client_conn_mut(client).poll_stale(&woken, false).is_pending());
+	let mut link = Link::default();
+	link.bottleneck = Some(Bottleneck::timed(30_000, Duration::from_millis(2_500)));
+	pair.to_server = link;
+	let s = pair.client_streams(client).open(Dir::Uni, Default::default()).unwrap();
+	let mut accepted = None;
+	let chunk = [0u8; 4_000];
+	let end = pair.time.saturating_add(Duration::from_secs(60));
+	run(&mut pair, end, |pair, _| {
+		let _ = pair.client_send(client, s).try_write(&mut &chunk[..]);
+		read_uni(pair, server, &mut accepted);
+	});
+	let queue = &pair.to_server.bottleneck.as_ref().unwrap().stats;
+	assert!(queue.max_delay > STALE && queue.dropped > 0, "{queue:?}");
+	assert_eq!(woken.wakes(), 0);
 }

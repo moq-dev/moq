@@ -3774,6 +3774,7 @@ dependencies = [
  "arc-swap",
  "cfg_aliases",
  "core_affinity",
+ "foldhash",
  "futures",
  "kio",
  "libc",
@@ -4214,6 +4215,7 @@ dependencies = [
  "objc2-core-media",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
+ "oxideav-aac",
  "oxideav-ac3",
  "oxideav-core",
  "pipewire",
@@ -4371,6 +4373,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-subscriber",
  "url",
  "usage-rs",
  "vt100",
@@ -4628,7 +4631,6 @@ version = "0.22.3"
 dependencies = [
  "arrayvec",
  "bytes",
- "crossbeam-epoch",
  "flate2",
  "futures",
  "hashbrown 0.17.2",
@@ -4696,6 +4698,7 @@ dependencies = [
  "moq-uring",
  "pem",
  "prometheus-client",
+ "proptest",
  "qmux 0.8.3",
  "rand 0.10.5",
  "rcgen",
@@ -4811,6 +4814,7 @@ dependencies = [
  "moq-mux",
  "moq-net",
  "moq-srt",
+ "moq-tokio",
  "rand 0.10.5",
  "swole",
  "thiserror 2.0.21",
@@ -4818,6 +4822,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "url",
  "workspace-hack",
 ]
 
@@ -4923,6 +4928,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-test",
  "url",
  "usage-rs",
  "workspace-hack",
@@ -6153,6 +6159,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "oxideav-aac"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1aada053038f3d2c850df5a032f5faaa698f681e7163346d47368d116c0175d"
+dependencies = [
+ "oxideav-core",
 ]
 
 [[package]]
@@ -10594,12 +10609,10 @@ dependencies = [
  "log",
  "md-5 0.11.0",
  "memchr",
- "miniz_oxide 0.8.9",
  "mio",
  "nix",
  "nom 7.1.3",
  "nom 8.0.0",
- "num-bigint",
  "num-complex",
  "num-integer",
  "num-rational",
@@ -10657,7 +10670,6 @@ dependencies = [
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "tower",
- "tower-http 0.6.11",
  "tracing",
  "tracing-core",
  "tracing-subscriber",

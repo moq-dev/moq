@@ -13,6 +13,7 @@ use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
 use crate::container::fmp4;
 use crate::container::isobmff::{Captioned, Error};
+use crate::container::rotation::Shared;
 
 /// Imports an MP4, fed in chunks split anywhere, into a MoQ broadcast.
 ///
@@ -462,6 +463,12 @@ impl<E: CatalogExt> Import<E> {
 		{
 			return Err(skipped.error);
 		}
+		// The rotation goes first, so no catalog lists a track without it.
+		let videos = declared
+			.iter()
+			.filter(|track| matches!(track.config, Config::Video(_)))
+			.map(|track| &moov.atom.trak[track.index]);
+		Shared::from_traks(videos)?.publish(&mut self.catalog)?;
 		let video = declared
 			.iter()
 			.position(|track| matches!(track.config, Config::Video(_)));
@@ -2060,7 +2067,7 @@ mod tests {
 		let _finished = import.finish().unwrap();
 		let snapshot = catalog.snapshot();
 		let config = snapshot.video.renditions.values().next().unwrap();
-		assert_eq!(config.jitter, None, "{config:?}");
+		assert_eq!(config.jitter, Some(std::time::Duration::from_millis(40)), "{config:?}");
 	}
 
 	/// One-byte video pictures, non-sync unless the run overrides their flags.

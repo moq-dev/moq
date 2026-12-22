@@ -171,7 +171,8 @@ impl Control {
 }
 
 /// What a played-out track leaves: its sink, still holding a delay of audio, and
-/// the media time where what it wrote ends.
+/// the media time where what it wrote ends. Keep the tail alive while finishing
+/// its sink so video follows the automatic delay of the audio still sounding.
 #[non_exhaustive]
 pub struct Tail<S> {
 	/// The last sink, which plays what it holds once [`finish`](Sink::finish)ed
@@ -180,6 +181,7 @@ pub struct Tail<S> {
 	/// Where the media written ends, or the [`Config::resume`] point inherited
 	/// when nothing was written. A replacement on the same timeline resumes here.
 	pub end: Option<Duration>,
+	_track: Option<sync::Track>,
 }
 
 /// Plays one decoded track on a shared clock. See the [module docs](self).
@@ -250,6 +252,7 @@ impl<O: Output> Playout<O> {
 		} = config;
 		let latency = latency.max(MIN_LATENCY);
 		let bound = stretch.max(lookahead);
+		let stretch_bound = if stretch.is_zero() { Duration::ZERO } else { bound };
 
 		// The playout delay is the consumer's to size, from how unevenly packets arrive,
 		// and the sink is where it lives: a sample handed over now sounds that much
@@ -414,11 +417,20 @@ impl<O: Output> Playout<O> {
 				extra: extra.min(moq_mux::container::DELAY_MAX.saturating_sub(network)),
 			}
 		};
+		let publish = |network: Duration, output: Duration, stated: Option<Duration>| {
+			let delay = capped(network, stated.unwrap_or_default().saturating_add(output));
+			*jitter.lock().unwrap() = Some((delay, output));
+			if estimate {
+				target_role.set_estimated_delay(delay, output, Instant::now());
+			} else {
+				target_role.set_delay(delay);
+			}
+		};
 		let retarget = |delay: Option<Duration>| {
-			let Some((network, output)) = *jitter.lock().unwrap() else {
+			let Some((previous, output)) = *jitter.lock().unwrap() else {
 				return;
 			};
-			target_role.set_delay(capped(network, delay.unwrap_or_default().saturating_add(output)));
+			publish(previous.network, output, delay);
 		};
 		// This is the receiver backlog, separate from the sink's startup cushion.
 		// Even a short lookahead must stop reads once that window is full.
@@ -689,6 +701,7 @@ impl<O: Output> Playout<O> {
 							Phase::Playing => {
 								sink.silence();
 								phase = Phase::Silent;
+								role.set_silent();
 							}
 						}
 						continue;
@@ -739,13 +752,18 @@ impl<O: Output> Playout<O> {
 				// clock holds both while the sink keeps sizing for jitter alone. The
 				// clock holds the whole measured target, which the subscription follows,
 				// though the sink holds no more of it than its cap: the rest stays encoded.
+				// The first latency reading can arrive several writes after a
+				// device opens. It completes the join, even if no rise began yet.
+				let opening = peak.peak().is_none();
 				let device = peak.observe(sink.output_latency(), Instant::now());
+				if opening && device.is_some() {
+					role.set_silent();
+				}
 				let end = start + Duration::from_secs_f64(length as f64 / sample_rate as f64);
 				let ends = moq_net::Timestamp::try_from(end).ok();
 				let output = audible(delay, device).saturating_sub(delay);
-				*jitter.lock().unwrap() = Some((delay, output));
 				stated = control.delay();
-				target_role.set_delay(capped(delay, stated.unwrap_or_default().saturating_add(output)));
+				publish(delay, output, stated);
 				// The consumer releases media due further out than the sink holds only
 				// when its timeline ends before the media behind it covers the hold, so
 				// that little waits here instead of overflowing the sink: until the frame
@@ -882,45 +900,68 @@ impl<O: Output> Playout<O> {
 						Phase::Fresh { silent: true } => Phase::Silent,
 						phase => phase,
 					};
+					match phase {
+						Phase::Playing => {
+							role.set_sounding(stretch_bound, Instant::now().saturating_add(sink.buffered()));
+						}
+						_ => role.set_silent(),
+					}
 				}
-
 				wrote = ends.map(|end| (end, timing.end));
 				steer(peak.peak(), wrote);
 				observing.wrote(timing.end, sink.buffered(), Instant::now());
 			}
 
 			let end = wrote.map(|(end, _)| Duration::try_from(end)).transpose()?;
-			Ok::<_, Error>(Tail {
-				sink: sink.into_inner(),
-				end,
-			})
+			Ok::<_, Error>((sink.into_inner(), end, matches!(phase, Phase::Playing)))
 		};
 
 		// Run both until both finish, or either fails.
-		let mut receive = std::pin::pin!(receive);
-		let mut play = std::pin::pin!(play);
 		let (mut unpassed, mut tail) = (None, None);
-		kio::wait(|waiter| {
-			if unpassed.is_none()
-				&& let Poll::Ready(result) = waiter.poll_future(receive.as_mut())
-			{
-				unpassed = Some(result?);
-			}
-			if tail.is_none()
-				&& let Poll::Ready(result) = waiter.poll_future(play.as_mut())
-			{
-				tail = Some(result?);
-			}
-			match unpassed.is_some() && tail.is_some() {
-				true => Poll::Ready(Ok::<_, Error>(())),
-				false => Poll::Pending,
-			}
-		})
-		.await?;
-		let mut tail = tail.expect("joined");
+		{
+			let mut receive = std::pin::pin!(receive);
+			let mut play = std::pin::pin!(play);
+			kio::wait(|waiter| {
+				if unpassed.is_none()
+					&& let Poll::Ready(result) = waiter.poll_future(receive.as_mut())
+				{
+					unpassed = Some(result?);
+				}
+				if tail.is_none()
+					&& let Poll::Ready(result) = waiter.poll_future(play.as_mut())
+				{
+					tail = Some(result?);
+				}
+				match unpassed.is_some() && tail.is_some() {
+					true => Poll::Ready(Ok::<_, Error>(())),
+					false => Poll::Pending,
+				}
+			})
+			.await?;
+		}
+		let (sink, end, sounding) = tail.expect("joined");
+		// Keep only the delay while draining. Dropping the arrival track
+		// preserves the last reference for queued pictures until another
+		// broadcast anchors its own timeline.
+		let hold = if estimate && !sink.buffered().is_zero() {
+			jitter.into_inner().unwrap().map(|(delay, output)| {
+				let track = presentation.track(moq_mux::container::Kind::Audio);
+				track.set_estimated_delay(delay, output, Instant::now());
+				if sounding {
+					track.set_sounding(stretch_bound, Instant::now().saturating_add(sink.buffered()));
+				}
+				track
+			})
+		} else {
+			None
+		};
+		drop(role);
 		// A replacement that wrote nothing hands on the switch point it inherited.
-		tail.end = tail.end.or(unpassed.flatten());
-		Ok(tail)
+		Ok(Tail {
+			sink,
+			end: end.or(unpassed.flatten()),
+			_track: hold,
+		})
 	}
 }
 

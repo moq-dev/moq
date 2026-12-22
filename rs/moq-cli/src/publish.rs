@@ -29,6 +29,8 @@ pub enum VideoCodec {
 	H264,
 	/// H.265 / HEVC (hardware-only).
 	H265,
+	/// AV1 (VA-API on Linux only).
+	Av1,
 }
 
 impl From<VideoCodec> for moq_video::encode::Codec {
@@ -36,6 +38,7 @@ impl From<VideoCodec> for moq_video::encode::Codec {
 		match codec {
 			VideoCodec::H264 => moq_video::encode::Codec::H264,
 			VideoCodec::H265 => moq_video::encode::Codec::H265,
+			VideoCodec::Av1 => moq_video::encode::Codec::Av1,
 		}
 	}
 }
@@ -52,7 +55,7 @@ pub enum Mode {
 	Off,
 }
 
-/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265) maps to
+/// Capture options. Video (camera/screen/Y4M file -> H.264/H.265/AV1) maps to
 /// `moq-video`; audio (microphone/system/WAV file -> Opus) to `moq-audio`. Both are
 /// captured by default; use `--video off` / `--audio off` to publish only one.
 ///
@@ -149,7 +152,7 @@ pub struct CaptureArgs {
 	#[usage(long, conflicts = "--software")]
 	pub hardware: bool,
 
-	/// Force the software encoder (openh264).
+	/// Force the software encoder (openh264 when built in, otherwise the slower kodecs-h264).
 	#[usage(long)]
 	pub software: bool,
 
@@ -195,7 +198,8 @@ pub struct CaptureArgs {
 	#[usage(long)]
 	pub audio_bitrate: Option<u32>,
 
-	/// Video mode: on keeps the recent past; demand captures only while subscribed;
+	/// Video mode: on keeps the recent past, except of a file with --rendition, whose
+	/// sizes each encode only while watched; demand captures only while subscribed;
 	/// off publishes no video. Video probes its source once at startup even in demand mode.
 	#[usage(long, value_enum, default = "on")]
 	pub video: Mode,
@@ -1784,8 +1788,7 @@ pub(crate) mod tests {
 		assert_eq!(attempts, 5);
 	}
 
-	#[cfg(feature = "capture")]
-	fn capture_args(flags: &[&str]) -> CaptureArgs {
+	pub(super) fn capture_args(flags: &[&str]) -> CaptureArgs {
 		let mut argv = vec!["moq", "--connect", "http://localhost", "import", "capture"];
 		argv.extend_from_slice(flags);
 		let cli = crate::args::Invocation::try_parse_from(argv).unwrap();
@@ -3291,6 +3294,104 @@ pub(crate) mod tests {
 		import.await.unwrap();
 		assert!(started.elapsed() >= LINGER, "returned after {:?}", started.elapsed());
 		assert!(consumer.is_closed(), "the broadcast ends with the linger");
+	}
+
+	/// `export ts` succeeds once an import it reads ends at EOF or on the first signal, and fails
+	/// once the import is dropped mid-stream, either way after waiting out its follow.
+	#[tokio::test(start_paused = true)]
+	async fn an_export_fails_only_when_its_import_is_dropped() {
+		use crate::subscribe::{Subscribe, SubscribeArgs, SubscribeFormat};
+		use tokio::io::AsyncWriteExt;
+
+		#[derive(Clone, Copy, Debug, PartialEq)]
+		enum End {
+			Eof,
+			Signal,
+			Drop,
+		}
+		const FOLLOW: Duration = Duration::from_secs(10);
+		/// 5 s of H.265 and Opus at a constant 400 kb/s.
+		const CLIP: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
+
+		for end in [End::Eof, End::Signal, End::Drop] {
+			let origin = moq_tokio::origin::spawn();
+			let format = PublishFormat::Ts { program: None };
+			let publish = Publish::stdin(
+				&origin,
+				"demo",
+				moq_net::Identity::random(),
+				&format,
+				Default::default(),
+			)
+			.unwrap();
+			let Source::Stream { decoder, catalog } = publish.source else {
+				panic!("expected stdin");
+			};
+			let stop = moq_mux::Stop::default();
+			let publication = Publication {
+				stop: stop.clone(),
+				linger: Duration::from_secs(1),
+				..Default::default()
+			};
+			let (mut stdin, input) = tokio::io::duplex(CLIP.len());
+
+			let import = async {
+				let mut import = Box::pin(decode(decoder, catalog, input, publication));
+				// About real time.
+				let feed = async {
+					for chunk in CLIP.chunks(188 * 40) {
+						stdin.write_all(chunk).await.unwrap();
+						kio::clock::sleep(Duration::from_millis(150)).await;
+					}
+				};
+				tokio::select! {
+					ended = &mut import => panic!("{end:?}: the import ended with stdin open: {ended:?}"),
+					() = feed => {}
+				}
+				let ended = kio::clock::now();
+				match end {
+					End::Eof => {
+						drop(stdin);
+						import.await.unwrap();
+					}
+					End::Signal => {
+						stop.stop();
+						import.await.unwrap();
+					}
+					End::Drop => drop(import),
+				}
+				ended
+			};
+			let export = async {
+				let consumer = origin.consume();
+				let mut following = consumer.follow("demo", None).unwrap();
+				let resolved = following.available().await.unwrap().unwrap();
+				let args = SubscribeArgs {
+					format: SubscribeFormat::Ts,
+					max_delay: Duration::from_secs(1),
+					follow: FOLLOW,
+					stitch: false,
+					fragment_duration: None,
+					mux_rate: None,
+					tracks: Vec::new(),
+					passthrough: false,
+					rtp: None,
+					output: None,
+					catalog: None,
+					select: Default::default(),
+				};
+				let source = moq_mux::Source::new(consumer, resolved);
+				let mut output = Vec::new();
+				let result = Subscribe::new(source, moq_mux::catalog::CatalogFormat::Hang, args)
+					.write_ts(&mut output)
+					.await;
+				(result, output, kio::clock::now())
+			};
+			let (ended, (result, output, exited)) = tokio::join!(import, export);
+			assert!(!output.is_empty(), "{end:?}: the export wrote media: {result:?}");
+			assert_eq!(result.is_err(), end == End::Drop, "{end:?}: {result:?}");
+			assert!(exited - ended >= FOLLOW, "{end:?}: exited after {:?}", exited - ended);
+		}
 	}
 
 	/// An fMP4 import whose last TTML cue has no duration, so nothing ever ends it, fails: the

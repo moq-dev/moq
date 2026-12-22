@@ -25,10 +25,6 @@ pub(super) struct Slot {
 	// subscription content. Fetch-only backfill stays cached but never anchors drift.
 	pub(super) visible: bool,
 
-	// Whether a fill wrote this incarnation, as a lookup's answer its probe places, even one
-	// the live feed then takes as its own.
-	pub(super) filled: bool,
-
 	// When the group arrived here, before its first frame: the start of the wall clock for
 	// the group before it (see [`CacheState::arrival`]). Read on the pool's clock.
 	pub(super) arrived: crate::clock::Instant,
@@ -223,8 +219,9 @@ pub(in super::super) const CACHE_OVERHEAD: u64 = 2
 
 /// Heap the track keeps per run of its drop set: the run and its reason in `drops.map`, at most
 /// one coalesced run in each of `drops.keys`, `drops.gone`, and `drops.old`, and its two entries
-/// in `drops.changes`. Doubled for half-full `BTreeMap` nodes, as [`CACHE_OVERHEAD`] is. Billed
-/// to the pool only for stale runs. Final runs have their own count bound.
+/// in `drops.changes`. Doubled for the spare room a window or a half-full `BTreeMap` node keeps, as
+/// [`CACHE_OVERHEAD`] is. Billed to the pool only for stale runs. Final runs have their own count
+/// bound.
 pub(in super::super) const RUN_OVERHEAD: u64 = 2
 	* (size_of::<(ops::Range<u64>, Hole)>()
 		+ 3 * size_of::<ops::Range<u64>>()

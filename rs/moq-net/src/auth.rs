@@ -3296,29 +3296,33 @@ pub(crate) struct DefaultGrant {
 	handle: Link,
 	base: Grant,
 	epoch: u64,
-	limit: Option<Grant>,
-	/// The grant last handed out, so an unrelated wakeup sends nothing.
+	/// The grant last handed out, so a limit that leaves it unchanged sends nothing.
 	sent: Option<Grant>,
 }
 
 impl DefaultGrant {
 	pub(crate) fn new(handle: Link, base: Grant) -> Self {
-		let limit = handle.state().read().limit.clone();
 		Self {
 			handle,
 			base,
 			epoch: 0,
-			limit,
 			sent: None,
 		}
 	}
 
 	/// The grant to send next: the first, then each one a new limit changes.
 	pub(crate) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Grant> {
+		let mut changed = None;
 		while let Poll::Ready(limit) = self.handle.poll_limit(&mut self.epoch, waiter) {
-			self.limit = limit;
+			changed = Some(limit);
 		}
-		let grant = match &self.limit {
+		// The limit is not kept: this lives as long as the session, and a grant is large.
+		let limit = match changed {
+			Some(limit) => limit,
+			None if self.sent.is_none() => self.handle.state().read().limit.clone(),
+			None => return Poll::Pending,
+		};
+		let grant = match &limit {
 			Some(limit) => self.base.intersect(limit),
 			None => self.base.clone(),
 		};
@@ -3330,18 +3334,18 @@ impl DefaultGrant {
 	}
 }
 
-/// The close reason naming a broadcast published outside the grant. [`Error`] carries
-/// no payload, so the path travels here, in the session's own terms.
+/// The reason a peer's request to publish `path` is refused, or ended, outside its grant.
+/// [`Error`] carries no payload, so the path travels here, in the session's own terms.
 pub(crate) fn unauthorized_reason(path: &crate::Path) -> String {
 	format!("unauthorized: {path}")
 }
 
-/// Finds a broadcast this side publishes that its grant never covered, so the session
-/// can fail loudly instead of waiting for a subscription that never comes.
+/// Finds a broadcast this side publishes that its grant never covered, so the
+/// session can log it instead of leaving it to wait for a subscription that never comes.
 ///
 /// Waits until the tokens the session presented at setup are answered, then checks
 /// each broadcast when it is first announced. A grant that later shrinks withdraws what
-/// it no longer covers without aborting: the union is processed before new
+/// it no longer covers without a report: the union is processed before new
 /// announcements, so a revocation is never mistaken for a new unauthorized
 /// publication. Only the dialing side enforces, and only from a [`crate::origin::Link::Local`]
 /// handle: a server's publish origin is everything the peer may read, and a cluster
@@ -3350,8 +3354,9 @@ pub(crate) fn unauthorized_reason(path: &crate::Path) -> String {
 pub(crate) struct Enforce {
 	epoch: u64,
 	replied: bool,
-	/// Every broadcast admitted so far, still announced.
-	live: std::collections::HashSet<crate::Path>,
+	/// Every broadcast admitted or reported so far, still announced. Each is judged once: the
+	/// publisher announces and withdraws it as the grant changes, with nothing more to report.
+	judged: std::collections::HashSet<crate::Path>,
 	setup: bool,
 	/// Broadcasts outside the union, still announced, waiting on tokens that might cover
 	/// them, in announcement order.
@@ -3359,8 +3364,8 @@ pub(crate) struct Enforce {
 }
 
 impl Enforce {
-	/// Resolve with the first broadcast announced outside the union, or `None` once the
-	/// origin ends.
+	/// Resolve with the next broadcast announced outside the union, once each until it ends, or
+	/// `None` once the origin ends.
 	pub(crate) fn poll(
 		&mut self,
 		handle: &Link,
@@ -3386,7 +3391,7 @@ impl Enforce {
 		}
 
 		// Withdrawals queued behind a wait apply before it is judged, so a broadcast that is
-		// no longer published never closes the session.
+		// no longer published is never reported.
 		while let Poll::Ready(event) = announced.poll_next(waiter) {
 			let Some(event) = event else {
 				return Poll::Ready(None);
@@ -3395,7 +3400,7 @@ impl Enforce {
 				crate::origin::RouteEvent {
 					kind: crate::origin::RouteKind::Start | crate::origin::RouteKind::Update,
 					announce: update,
-				} if !self.live.contains(&update.prefix) => {
+				} if !self.judged.contains(&update.prefix) => {
 					if self.pending.iter().any(|gate| gate.path == update.prefix) {
 						continue;
 					}
@@ -3404,16 +3409,16 @@ impl Enforce {
 						self.pending.push(gate);
 						continue;
 					}
+					self.judged.insert(gate.path.clone());
 					if !handle.within_grant(Direction::Publish, gate.path.as_str()) {
 						return Poll::Ready(Some(gate.path));
 					}
-					self.live.insert(gate.path);
 				}
 				crate::origin::RouteEvent {
 					kind: crate::origin::RouteKind::End | crate::origin::RouteKind::Offline,
 					announce: update,
 				} => {
-					self.live.remove(&update.prefix);
+					self.judged.remove(&update.prefix);
 					self.pending.retain(|gate| gate.path != update.prefix);
 				}
 				_ => {}
@@ -3426,10 +3431,10 @@ impl Enforce {
 			.position(|gate| gate.poll_ready(waiter).is_ready())
 		{
 			let gate = self.pending.remove(index);
+			self.judged.insert(gate.path.clone());
 			if !handle.within_grant(Direction::Publish, gate.path.as_str()) {
 				return Poll::Ready(Some(gate.path));
 			}
-			self.live.insert(gate.path);
 		}
 		Poll::Pending
 	}

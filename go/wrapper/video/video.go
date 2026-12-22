@@ -18,7 +18,7 @@ import (
 	"moq.dev/moq/media"
 )
 
-// Codec selects the video codec; build one with H264Codec or H265Codec.
+// Codec selects the video codec; build one with H264Codec, H265Codec, or AV1Codec.
 type Codec = *ffi.MoqVideoCodec
 
 // H264Codec publishes H.264 / AVC as an avc3 track.
@@ -27,6 +27,10 @@ func H264Codec() Codec { return ffi.MoqVideoCodecH264() }
 // H265Codec publishes H.265 / HEVC as a hev1 track. Hardware only, so it fails where no
 // hardware encoder is available.
 func H265Codec() Codec { return ffi.MoqVideoCodecH265() }
+
+// AV1Codec publishes AV1 as an av01 track. VA-API on Linux only, and AV1 cannot crop, so a size
+// off the hardware's block alignment fails too.
+func AV1Codec() Codec { return ffi.MoqVideoCodecAv1() }
 
 // PixelFormat is a CPU pixel layout; build one with I420PixelFormat or RgbaPixelFormat.
 type PixelFormat = *ffi.MoqVideoPixelFormat
@@ -224,8 +228,9 @@ func (p *Producer) Reservation() *moq.Reservation {
 
 // Close releases the producer on the calling goroutine without finishing its track: a
 // track nobody wants ends cleanly, and a reader that joined since is served by the next
-// request for it while a request handler is live. The producer is unusable afterwards.
-func (p *Producer) Close() { p.inner.Destroy() }
+// request for it while a request handler is live. A call in flight and later calls fail with
+// moq.ErrClosed; closing again does nothing.
+func (p *Producer) Close() { p.inner.Close() }
 
 // Finish drains the encoder and ends the track.
 func (p *Producer) Finish(ctx context.Context) error { return bridge.CallErr(ctx, nil, p.inner.Finish) }
@@ -268,8 +273,9 @@ func (e *Encoder) SetBitrate(ctx context.Context, value uint64) error {
 // Flush marks the end of input, so Receive returns every access unit the codec still holds, without closing the encoder.
 func (e *Encoder) Flush(ctx context.Context) error { return bridge.CallErr(ctx, nil, e.inner.Flush) }
 
-// Close releases the encoder, dropping any access unit not yet received.
-func (e *Encoder) Close() { e.inner.Destroy() }
+// Close releases the encoder, dropping any access unit not yet received. A call in flight
+// finishes first. Later calls fail with moq.ErrClosed; closing again does nothing.
+func (e *Encoder) Close() { e.inner.Close() }
 
 // Consumer subscribes to a video rendition and yields decoded frames.
 type Consumer struct{ inner *ffi.MoqVideoConsumer }
@@ -397,10 +403,10 @@ func (f *DecodedFrame) Surface() (Surface, error) {
 	return *surface, nil
 }
 
-// Close releases the frame's surface back to the decoder, on the calling goroutine. The
-// frame is unusable afterwards.
+// Close releases the frame's surface back to the decoder, on the calling goroutine. Later
+// Pixels and Surface calls fail with moq.ErrClosed; closing again does nothing.
 func (f *DecodedFrame) Close() {
-	f.inner.Destroy()
+	f.inner.Close()
 }
 
 type (

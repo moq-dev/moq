@@ -276,6 +276,7 @@ class Source {
 	readonly wire: BroadcastWire;
 	/** What a metadata reader reads of it: its metadata copies where it keeps them apart, else `wire`. */
 	readonly meta: BroadcastWire;
+	readonly sized: BroadcastWire;
 	/** The table's handle this was served from, so serving it again is a no-op. */
 	readonly from: broadcast.Consumer;
 	/** The local broadcast rather than a received route: its word on a track is the verdict. */
@@ -293,7 +294,8 @@ class Source {
 		this.#claimLost = claimLost;
 		this.#consumer = from.clone();
 		this.wire = wireOf(this.#consumer);
-		this.meta = metaWireOf(this.#consumer);
+		this.meta = metaWireOf(this.#consumer, false);
+		this.sized = metaWireOf(this.#consumer, true);
 	}
 
 	/**
@@ -319,7 +321,7 @@ class Source {
 class Route {
 	readonly name: string;
 	/** Whether it serves the track's metadata copy, which each source keeps apart or not. */
-	readonly meta: boolean;
+	readonly meta: Mode;
 	/** Bumped whenever `source` changes, so a reader can tell a replacement apart. */
 	generation = 0;
 	/** The serving route's broadcast; undefined between routes or once the front let go. */
@@ -373,14 +375,14 @@ class Route {
 	/** Called once a read strands after the table already moved, to ask again. */
 	again: () => void = () => {};
 
-	constructor(name: string, meta: boolean) {
+	constructor(name: string, meta: Mode) {
 		this.name = name;
 		this.meta = meta;
 	}
 
 	/** The copy of this track `source` serves. */
 	view(source: Source): BroadcastWire {
-		return this.meta ? source.meta : source.wire;
+		return viewOf(source, this.meta);
 	}
 
 	#bump(): void {
@@ -3835,11 +3837,18 @@ class Recover implements GroupRecover {
 	/** The failed generation whose group this older cache is continuing. */
 	#failedGeneration?: number;
 	/**
-	 * The group being read came from the reader's own fetch, judged under the reader's own terms, or
-	 * from looking past a copy's too-old verdict once already: its own too old stands, which bounds
-	 * the route to one request more per group.
+	 * The budget of the fill that delivers the copy being read, false for its route's live feed; see
+	 * `hooks.groupFilled`. Its too-old verdict stands for a reader no wider, so for every reader once
+	 * it asked under none. It says nothing of another copy's: not the next route's, nor the live
+	 * feed's own on the same route. Mirrors the Rust `Recover::filled`.
 	 */
-	#judged = false;
+	get #filled(): number | false {
+		return hooks.groupFilled(this.#group) ?? (this.#fetched && Number.POSITIVE_INFINITY);
+	}
+	/** The group handed out, which reads each copy it moves to. */
+	readonly #group: GroupConsumer;
+	/** The reader's own fetch delivers the copy being read, for one no track took. */
+	#fetched = false;
 	#attempts = new Attempts();
 
 	/**
@@ -3848,6 +3857,7 @@ class Recover implements GroupRecover {
 	 */
 	constructor(reader: Reader, group: GroupConsumer, copy: Copy) {
 		this.#reader = reader;
+		this.#group = group;
 		this.key = group.start;
 		this.#copy = copy;
 		this.#generation = copy.generation;
@@ -3924,14 +3934,22 @@ class Recover implements GroupRecover {
 			deliveryLoss(failed) ||
 			sourceFailed(failed, copy.source) ||
 			copyFailed(copy) ||
-			this.#excusesOld(failed, copy)
+			this.#outlasts(failed, copy)
 		);
 	}
 
-	/** Whether an OLD verdict is too narrow for this reader. Drops carry their own max age, while
-	 * resets have no carried budget and use the copy's narrowest judging instead. */
+	/** Whether `failed` judged the copy being read, `copy`'s, too old under less than this reader's budget. */
+	#outlasts(failed: Error, copy: Copy): boolean {
+		const filled = this.#filled;
+		if (filled === false) return this.#excusesOld(failed, copy);
+		if (!(failed instanceof StreamError) || failed.code !== StreamCode.Old) return false;
+		return filled !== Number.POSITIVE_INFINITY && this.#outgrows(filled);
+	}
+
+	/** Whether an OLD verdict of `copy`'s live feed is too narrow for this reader. Drops carry their
+	 * own max age, while resets have no carried budget and use the copy's narrowest judging instead. */
 	#excusesOld(err: Error, copy: Copy): boolean {
-		if (!(err instanceof StreamError) || err.code !== StreamCode.Old || this.#judged) return false;
+		if (!(err instanceof StreamError) || err.code !== StreamCode.Old) return false;
 		const maxAge = hooks.staleDrop(copy.sub, this.key);
 		return maxAge === undefined ? this.#outgrowsJudging(copy) : this.#outgrows(maxAge);
 	}
@@ -4134,7 +4152,7 @@ class Recover implements GroupRecover {
 				// Only a failure moves the read backwards onto a replaced copy's cache.
 				this.#failedGeneration = generation < this.#generation ? this.#generation : undefined;
 				this.#generation = generation;
-				this.#judged = fetched || hooks.filled(copy.sub, this.key);
+				this.#fetched = fetched;
 			},
 			discard: () => group.close(),
 		};
@@ -4255,7 +4273,11 @@ interface Watch {
 }
 
 /** A logical track: its name, and whether it is the metadata copy. Mirrors the Rust `track::Key`. */
-type TrackKey = { name: string; meta: boolean };
+function viewOf(source: Source, mode: Mode): BroadcastWire {
+	return mode === "sizes" ? source.sized : mode ? source.meta : source.wire;
+}
+type Mode = false | "times" | "sizes";
+type TrackKey = { name: string; meta: Mode };
 
 /**
  * One broadcast served through one route at a time; see the module docs.
@@ -4271,6 +4293,7 @@ export class Front {
 	#routes = new Map<string, Route>();
 	/** The metadata copies' routes, kept apart so no payload reader is ever handed one. */
 	#metaRoutes = new Map<string, Route>();
+	#sizedRoutes = new Map<string, Route>();
 	/**
 	 * Each track's properties as first committed, and the {@link Source.id} of the source that said
 	 * so: every later copy must match. Kept for the front's lifetime, so it holds no route.
@@ -4748,7 +4771,7 @@ export class Front {
 				}
 				let feed: Meta.Subscriber | undefined;
 				try {
-					feed = source.from.meta(route.name).subscribe(live(widest()));
+					feed = source.from.timestamps(route.name).subscribe(live(widest()));
 				} catch {
 					// A closing source has no feed: the standby reports quiet.
 				}
@@ -5098,10 +5121,15 @@ export class Front {
 	*#everyRoute(): Iterable<Route> {
 		yield* this.#routes.values();
 		yield* this.#metaRoutes.values();
+		yield* this.#sizedRoutes.values();
 	}
 
-	#route(name: string, meta: boolean): Route {
-		const routes = meta ? this.#metaRoutes : this.#routes;
+	#routesFor(mode: Mode) {
+		return mode === "sizes" ? this.#sizedRoutes : mode ? this.#metaRoutes : this.#routes;
+	}
+
+	#route(name: string, meta: Mode): Route {
+		const routes = this.#routesFor(meta);
 		let route = routes.get(name);
 		if (route) return route;
 		route = new Route(name, meta);
@@ -5173,7 +5201,7 @@ export class Front {
 	}
 
 	/** Subscribe the logical track `name`, or its metadata copy when `meta`. */
-	subscribe(name: string, options?: track.Subscription, meta = false, audience?: Audience): track.Subscriber {
+	subscribe(name: string, options?: track.Subscription, meta: Mode = false, audience?: Audience): track.Subscriber {
 		if (this.consumer.closed.peek() !== undefined) throw new Error("broadcast is closed");
 		const route = this.#route(name, meta);
 		const subscriber = hooks.resumeSubscriber(
@@ -5275,16 +5303,16 @@ export class Front {
 		}
 	}
 
-	largest(name: string, meta = false, timescale?: Timescale) {
+	largest(name: string, meta: Mode = false, timescale?: Timescale) {
 		const source = this.#source;
-		return source && (meta ? source.meta : source.wire).largest(name, timescale);
+		return source && viewOf(source, meta).largest(name, timescale);
 	}
 
 	async fetchGroup(
 		name: string,
 		key: bigint,
 		options?: track.FetchGroupOptions,
-		meta = false,
+		meta: Mode = false,
 	): Promise<GroupConsumer> {
 		const target = { name, meta };
 		const fetched = await this.#fetch(target, key, options);
@@ -5297,13 +5325,15 @@ export class Front {
 		if (!hooks.groupExpiry(fetched.group)) hooks.expireGroup(fetched.group, judge);
 		// Too old and evicted judge a subscription's delivery, not whether the group exists, so
 		// neither is a verdict on a fetch: one answered from a group still arriving over a
-		// subscription asks the route again for the rest when that delivery gives up on it.
+		// subscription asks the route again for the rest when that delivery gives up on it. The too old
+		// of a fill under no budget is the publisher's, which stands, as does a fetch's no track took.
 		const attempts = new Attempts();
-		let judged = false;
 		const undelivered = (failed: Error) =>
 			sourceFailed(failed, current) ||
 			deliveryLoss(failed) ||
-			(!judged && failed instanceof StreamError && failed.code === StreamCode.Old);
+			(failed instanceof StreamError &&
+				failed.code === StreamCode.Old &&
+				(hooks.groupFilled(fetched.group) ?? Number.POSITIVE_INFINITY) !== Number.POSITIVE_INFINITY);
 		// Carried across route changes like a subscribed group, but by fetching again: a fetch has
 		// no copy of its own to find the rest in.
 		hooks.recoverGroup(fetched.group, {
@@ -5345,7 +5375,6 @@ export class Front {
 						current.release();
 						current = next.source;
 						asked = next.asked;
-						judged = true;
 						judge.moved();
 						// Its fetch may hold its subscription until its reader lets go, and the
 						// reader is now `fetched.group`.
@@ -5369,7 +5398,7 @@ export class Front {
 
 	// The newest open copy of `target` a reader holds of `source`'s broadcast, if any.
 	#copyOn(target: TrackKey, source: Source): Copy | undefined {
-		const routes = target.meta ? this.#metaRoutes : this.#routes;
+		const routes = this.#routesFor(target.meta);
 		for (const reader of routes.get(target.name)?.readers ?? []) {
 			const copy = reader.copyOn(source);
 			if (copy) return copy;
@@ -5406,7 +5435,7 @@ export class Front {
 			try {
 				// Asked alongside the check that the source claims the track's recorded properties,
 				// rather than a round trip after it: only handing the group out waits for the check.
-				const fetchGroup = (meta ? source.meta : source.wire).fetchGroup;
+				const fetchGroup = viewOf(source, meta).fetchGroup;
 				const ahead = new AbortController();
 				let reported: Error | undefined;
 				const request: FetchOptions & broadcast.FetchFrom = {
@@ -5492,20 +5521,21 @@ class FrontConsumer extends broadcast.Consumer {
 		};
 		// Each route's source decides which copy a metadata reader gets; the front keeps the two
 		// apart either way. Both copies claim the same properties, so info is asked once.
-		const meta: BroadcastWire = {
+		const metadata = (mode: Mode): BroadcastWire => ({
 			...routed,
-			subscribe: (name, options, audience) => front.subscribe(name, options, true, audience),
-			largest: (name) => front.largest(name, true),
-			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, true),
-		};
+			subscribe: (name, options, audience) => front.subscribe(name, options, mode, audience),
+			largest: (name) => front.largest(name, mode),
+			fetchGroup: (name, key, options) => front.fetchGroup(name, key, options, mode),
+		});
 		// Read from the serving source when asked, since the route may change and none serves yet.
 		const serving = (wire: BroadcastWire): BroadcastWire =>
 			Object.defineProperties(wire, {
 				localDatagrams: { get: () => front.localDatagrams, enumerable: true },
 				distinguishesKinds: { get: () => front.distinguishesKinds, enumerable: true },
 			});
-		serving(meta);
-		registerWire(this, serving({ ...routed, meta: () => meta }));
+		const times = serving(metadata("times"));
+		const sizes = serving(metadata("sizes"));
+		registerWire(this, serving({ ...routed, meta: (requireSizes) => (requireSizes ? sizes : times) }));
 	}
 
 	static {

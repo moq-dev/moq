@@ -4,7 +4,7 @@
 
 Remove `rs/kio/src/log.rs` (3,060 lines of `unsafe` + Verus proof hooks), its `crossbeam-epoch` dependency and `unsafe` feature plumbing if no other `kio` module needs them, `rs/kio/benches/contended.rs`'s `kio::log` cases, and `/quest/parked/crossbeam-pin-fence.md`, bumping `kio` to `0.8` once `moq-net` no longer uses `kio::log`.
 
-Non-goals: changing `moq-net` behavior (already migrated in [Switch moq-net off kio::log](/quest/0.22.x/replace-kio-log/replace.md)); changing wire protocols.
+Non-goals: changing `moq-net` behavior (it stores group frames itself since `0.22.x`); changing wire protocols.
 
 ## Plan
 
@@ -22,6 +22,5 @@ Public API: breaking removal of `kio::log` in `kio 0.8`. Wire: none.
 
 ## Related
 
-- [Switch moq-net group frame storage off kio::log and deprecate kio::log](/quest/0.22.x/replace-kio-log/replace.md) - `0.22.x` migration off `kio::log`
 - [Drop kio's deprecated model feature and src/model.rs](/quest/0.23/kio-drop-model.md) - sibling `kio 0.8` breaking cleanup
 - [Drop kio's epoch fence once crossbeam fixes pin](/quest/parked/crossbeam-pin-fence.md) - deleted alongside `kio::log`

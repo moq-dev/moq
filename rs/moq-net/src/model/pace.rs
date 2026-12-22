@@ -21,15 +21,16 @@
 //! shed what all of its readers took (behind the slowest) before what only the fastest did.
 
 use std::sync::{
-	Arc, Mutex, PoisonError, Weak,
-	atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+	Arc, Mutex, OnceLock, PoisonError, Weak,
+	atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
 };
 use std::task::Waker;
 
 use super::cache;
-use super::group::MAX_CACHE_BYTES;
+use super::group::{ENTRY_HEAP, Entry, Log, MAX_CACHE_BYTES};
 #[cfg(any(test, feature = "async"))]
 use crate::transport::ReceiveWindow;
+use crate::util::SendCell;
 
 /// The furthest a paced writer runs ahead of its group's fastest reader: half the live
 /// tail, so the other half stays behind the fastest reader for slower ones.
@@ -56,6 +57,10 @@ pub(crate) fn window(receive: Option<ReceiveWindow>) -> u64 {
 
 /// One group copy's reader progress, shared by its writer and every cursor.
 pub(super) struct Pace {
+	// The copy's committed frames, here so every cursor reads them without the group's lock
+	// and a one-frame group allocates no storage of its own. The cell proves an entry `Send + Sync`
+	// once here, so the session driver's proof stays within the default recursion limit.
+	pub(super) log: SendCell<Log<Entry>>,
 	// Where the last frame the fastest reader took ends.
 	read: AtomicU64,
 	// Where the last committed frame ends.
@@ -67,8 +72,11 @@ pub(super) struct Pace {
 	// The writer's waker: a group has one writer, so one slot, far smaller than a list.
 	writer: Mutex<Option<Waker>>,
 	// Told when the fastest reader takes a frame the copy still holds, for the session
-	// live-edge budget and the pool's unread window.
-	report: Option<cache::Report>,
+	// live-edge budget and the pool's unread window. Installed late for a writer that only
+	// turns out to pace.
+	report: OnceLock<cache::Report>,
+	// How many cursors the copy has.
+	joined: AtomicUsize,
 	// Where each cursor of the copy reads next, and the slowest as a shed last found it.
 	readers: Mutex<Readers>,
 	// Set when a cursor joins, moves, or leaves, so the next shed looks for the slowest again
@@ -77,20 +85,25 @@ pub(super) struct Pace {
 	// The window the writer last paced at: [`AHEAD`] until it paces, the most any writer
 	// may run ahead of the fastest reader.
 	window: AtomicU64,
+	// Whether the writer ever paced: one that never did buffers whatever it is handed.
+	paces: AtomicBool,
 }
 
 impl Default for Pace {
 	fn default() -> Self {
 		Self {
+			log: SendCell::default(),
 			read: AtomicU64::default(),
 			written: AtomicU64::default(),
 			front: AtomicU64::default(),
 			parked: AtomicBool::default(),
 			writer: Mutex::default(),
-			report: None,
+			report: OnceLock::new(),
+			joined: AtomicUsize::default(),
 			readers: Mutex::default(),
 			moved: AtomicBool::default(),
 			window: AtomicU64::new(AHEAD),
+			paces: AtomicBool::default(),
 		}
 	}
 }
@@ -148,12 +161,8 @@ impl Pace {
 		}
 		cursors.push(Arc::downgrade(&reading));
 		self.moved.store(true, Ordering::Relaxed);
-		if let Some(report) = &self.report {
-			report.update(|window| {
-				window.readers += 1;
-				self.snapshot(window);
-			});
-		}
+		self.joined.fetch_add(1, Ordering::Relaxed);
+		self.recount();
 		Reading(reading)
 	}
 
@@ -170,10 +179,16 @@ impl Pace {
 	/// already under way, which then leaves the next to look again.
 	pub fn leave(&self, reading: &Reading) {
 		reading.0.gone.store(true, Ordering::SeqCst);
-		if let Some(report) = &self.report {
-			report.update(|w| w.readers -= 1);
-		}
+		self.joined.fetch_sub(1, Ordering::Relaxed);
+		self.recount();
 		self.moved.store(true, Ordering::SeqCst);
+	}
+
+	/// Report the cursors there are after one joined or left.
+	fn recount(&self) {
+		// Pairs with `start`: either this finds its report, or its snapshot counts this cursor.
+		fence(Ordering::SeqCst);
+		self.flush_window();
 	}
 
 	/// Note that the slowest cursor may have changed. Writes only once after each shed looked,
@@ -221,7 +236,7 @@ impl Pace {
 		// SeqCst pairs with `park`: either this sees the writer parked, or it sees the read.
 		self.read.fetch_max(end, Ordering::SeqCst);
 		self.wake();
-		if let Some(report) = &self.report
+		if let Some(report) = self.report.get()
 			&& end > self.front.load(Ordering::SeqCst)
 		{
 			if Self::sample(prior, end) {
@@ -234,7 +249,7 @@ impl Pace {
 	/// Install the copy's progress sink before any cursor can join.
 	pub fn new(report: Option<cache::Report>) -> Self {
 		Self {
-			report,
+			report: report.map(OnceLock::from).unwrap_or_default(),
 			..Self::default()
 		}
 	}
@@ -245,7 +260,7 @@ impl Pace {
 		// SeqCst pairs with the fence a reclaim's shed takes: either that shed sees what made
 		// the frames sheddable, or this sees the track unlisted.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = &self.report
+		if let Some(report) = self.report.get()
 			&& self.read() > self.front.load(Ordering::SeqCst)
 		{
 			report.took();
@@ -257,7 +272,7 @@ impl Pace {
 	pub fn retake_inflated(&self) {
 		// SeqCst pairs with the fence a reclaim's shed takes, as [`Self::retake`] does.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = &self.report {
+		if let Some(report) = self.report.get() {
 			report.took();
 		}
 	}
@@ -268,7 +283,7 @@ impl Pace {
 	pub fn decoded(&self) {
 		// SeqCst pairs with the fence a reclaim's shed takes, as [`Self::retake`] does.
 		std::sync::atomic::fence(Ordering::SeqCst);
-		if let Some(report) = &self.report {
+		if let Some(report) = self.report.get() {
 			report.decoded();
 		}
 	}
@@ -300,18 +315,16 @@ impl Pace {
 	}
 
 	fn snapshot(&self, window: &mut cache::Window) {
+		window.readers = self.joined.load(Ordering::Relaxed);
 		window.written = self.written();
-		// The log's first slot is already pinned in the entry overhead.
-		window.front = self
-			.read()
-			.max(self.front.load(Ordering::Acquire))
-			.max(kio::log::Writer::<super::group::Entry>::ENTRY_HEAP as u64);
+		// The log's inline slot is already pinned in the entry overhead.
+		window.front = self.read().max(self.front.load(Ordering::Acquire)).max(ENTRY_HEAP);
 	}
 
 	/// Flush any partial batch at the end of a copy.
 	#[inline(never)]
 	pub fn flush_window(&self) {
-		if let Some(report) = &self.report {
+		if let Some(report) = self.report.get() {
 			report.update(|window| self.snapshot(window));
 		}
 	}
@@ -323,7 +336,7 @@ impl Pace {
 		let prior = self.written();
 		let end = prior + cost;
 		self.written.store(end, Ordering::Release);
-		if self.report.is_some() && Self::sample(prior, end) {
+		if self.report.get().is_some() && Self::sample(prior, end) {
 			self.flush_window();
 		}
 		end
@@ -365,10 +378,29 @@ impl Pace {
 		self.paced(self.read.load(Ordering::SeqCst), partial, window)
 	}
 
+	/// The writer paces from now on, so the pool counts what its fastest reader has yet to
+	/// take as pinned through `report`, unless the copy already has one.
+	#[cold]
+	pub fn start(&self, report: Option<cache::Report>) {
+		if let Some(report) = report {
+			self.report.get_or_init(|| report).open();
+			// Pairs with `recount`.
+			fence(Ordering::SeqCst);
+			self.flush_window();
+		}
+		self.paces.store(true, Ordering::Relaxed);
+	}
+
 	pub fn pace_at(&self, window: u64) {
 		if self.window.load(Ordering::Relaxed) != window {
 			self.window.store(window, Ordering::Relaxed);
 		}
+	}
+
+	/// Whether the writer waits for the fastest reader, which bounds what that reader has yet
+	/// to take.
+	pub fn paces(&self) -> bool {
+		self.paces.load(Ordering::Relaxed)
 	}
 
 	/// How far the writer may run ahead of the fastest reader: the window it last paced at, or

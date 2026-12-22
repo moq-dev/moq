@@ -74,8 +74,10 @@ The relay runs on its own tokio runtime and is killed by dropping it. Aborting
 the `run` task is not enough, because the relay accept loop spawns a task per
 connection and those keep serving a relay whose accept loop is gone.
 
-A dropped runtime sends no `CONNECTION_CLOSE`, exactly like a killed process, so
-the clients discover the loss through the QUIC idle timeout. The drills set that
+The killed relay sets `runtime.workers = "shared"`, since per-core workers close
+their connections as they stop. Its dropped runtime then sends no
+`CONNECTION_CLOSE`, exactly like a killed process, so the clients discover the
+loss through the QUIC idle timeout. The drills set that
 to two seconds (and the PING interval well inside it), which is what keeps a crash
 bounded rather than fast.
 

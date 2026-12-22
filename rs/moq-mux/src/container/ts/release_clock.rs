@@ -68,6 +68,14 @@ impl Clock {
 		self.input.is_empty() && self.pending.is_empty() && self.ready.is_empty()
 	}
 
+	/// Every run on hand, in order, with the time of those the clock has placed.
+	pub(super) fn held(&self) -> impl Iterator<Item = (Option<moq_net::Timestamp>, &[u8])> {
+		let ready = (self.ready.iter()).map(|run| (Some(run.frame.timestamp), &run.frame.payload[..]));
+		let pending = (self.pending.iter()).map(|(_, run)| (None, &run.frame.payload[..]));
+		let input = (self.input.iter()).map(|input| (None, &input.frame.payload[input.from..]));
+		ready.chain(pending).chain(input)
+	}
+
 	pub(super) fn declare(&mut self, pid: Option<u16>, program: Option<u16>) -> crate::Result<()> {
 		if pid.is_some_and(|pid| pid == 0 || pid >= 0x1fff) {
 			return Err(unsupported!("invalid MPEG-TS PCR PID").into());

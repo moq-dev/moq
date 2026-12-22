@@ -35,6 +35,9 @@ mod select;
 mod stream;
 mod timebase;
 pub(crate) mod tracks;
+mod wait;
+#[cfg(test)]
+mod wait_test;
 
 pub(crate) use claim::Claim;
 pub use consumer::Consumer;

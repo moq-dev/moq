@@ -14,6 +14,7 @@ python3 bench/lock.test.py
 python3 bench/targets.test.py
 python3 bench/kuic.test.py
 python3 bench/legacy_fuzz.test.py
+python3 bench/swole_base.test.py
 python3 bench/local.test.py
 python3 sh/gh/gst-formula.test.py
 python3 sh/changed.test.py
@@ -39,6 +40,7 @@ bun test ./sh/gh/winget.test.ts
 sh/api-diff/breaks.test.sh
 python3 sh/api-diff/ffi_baseline.test.py
 python3 sh/api-diff/scope.test.py
+python3 sh/api-diff/floors.test.py
 python3 sh/api-diff/reexports.test.py
 python3 sh/api-diff/run.test.py
 python3 sh/api-diff/rustdoc-additions.test.py

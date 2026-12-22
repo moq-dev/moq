@@ -74,11 +74,12 @@ if [[ $suite == media || $suite == all ]]; then
         export "$flags=${!flags:-} -fsanitize=thread"
     done
     # Nightly's sanitizer linker does not inherit Nix's compiler wrapper RPATH.
-    # Keep the C++ runtime discoverable when nextest starts each instrumented
-    # binary, including on runners without a system libstdc++.
+    # Keep the C++ runtime and moq-audio's libasound discoverable when nextest
+    # starts each instrumented binary, including on runners without system copies.
     if [[ $host == *-linux-* ]]; then
         stdcxx=$(dirname "$(g++ -print-file-name=libstdc++.so.6)")
-        export LD_LIBRARY_PATH="$stdcxx${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        alsa=$(pkg-config --variable=libdir alsa)
+        export LD_LIBRARY_PATH="$stdcxx:$alsa${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
     "${nextest[@]}" "${common[@]}" -p moq-ffi -p moq-transcode --lib
     # Exercise device code without sound servers or a separately built plugin.

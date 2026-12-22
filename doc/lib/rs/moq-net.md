@@ -12,8 +12,45 @@ Transport-agnostic live pub/sub implementing [moq-lite](/concept/moq-lite) and I
 
 ```bash
 cargo add moq-net --features async
-cargo add moq-tokio
+cargo add moq-tokio anyhow
+cargo add tokio --features macros,rt-multi-thread
 ```
+
+Publish a track and read it back through one in-process origin:
+
+```rust
+use anyhow::Context;
+use moq_net::{Timestamp, frame::Frame, origin::RouteOptions, track::Range};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let origin = moq_tokio::origin::spawn();
+
+    // Announce a broadcast. Dropping the route retracts it.
+    let route = origin.route("room/alice", RouteOptions::default())?;
+    let chat = route.broadcast().create_track("chat", None).context("track already exists")?;
+
+    // Subscribe to every group. Pass `None` instead for only the latest.
+    let broadcast = origin.consume().request("room/alice", None).await?;
+    let mut subscriber = broadcast.track("chat")?.subscribe(Range::ALL).await?;
+
+    // Write group 0, holding one frame and ending before group 1.
+    let group = chat.append_group(Frame::new(Timestamp::unscaled(0), "hello"))?;
+    group.finish_at(1)?;
+
+    // End the track, holding the result while readers may still ask for its groups.
+    let _finished = chat.finish()?;
+
+    while let Some(mut group) = subscriber.recv_group().await? {
+        while let Some(frame) = group.read_frame().await? {
+            println!("{}", String::from_utf8_lossy(&frame.payload));
+        }
+    }
+    Ok(())
+}
+```
+
+To publish or subscribe over the network, attach a session to the origin as in the [Rust quick start](/lib/rs/#quick-start).
 
 ## Key behaviors
 
@@ -21,9 +58,12 @@ cargo add moq-tokio
 - **Follow vs request**: use `consumer.follow(path, None)` for players that switch across publisher restarts, or `consumer.request(path, None)` to hold one [publisher identity](/concept/moq-lite#publisher-identities). Pass `Some(identity)` to pin a specific stream. See [Identity and recovery](/concept/identity).
 - **Multi-CDN & relaying**: rank connections on one origin with `origin.with_priority(Priority::new(rank))` ([Multiple CDNs](/concept/moq-lite#multiple-cdns)). Enable `proxy` in `origin::Config` only when forwarding broadcasts between peers (like a relay); applications leave it off.
 - **Tracks, groups, and `max_age`**: `track::Info::default()` sets `max_age` to `0` (live edge only); set a longer duration (or `None` for no publisher limit) if readers need history. Each hop's cache still evicts by its own limits, so record an [archive](/concept/archives) for lasting history. Tracks are timed (`timescale`) or untimed (`Timestamp::unscaled(key)`). Finish tracks cleanly with `track.finish()`, and end groups with `finish_at(end)` when the exclusive end time is known.
-- **Demand & on-demand work**: watch `demand()` on a broadcast, track, or group to gate expensive encoding or bandwidth reservations. A request for a track may only want its info, so wait for a subscription or fill before producing media.
+- **Every message**: the default subscription is live-only too, so an app that wants every message, such as chat, sets both sides: `with_max_age(None)` on the publisher, and `Subscription::from(Start::Time(0))` with [`.ordered()`](https://docs.rs/moq-net/latest/moq_net/track/struct.Subscriber.html#method.ordered) on the subscriber (without it, held groups come newest first). Caches still drop idle groups (after 30 seconds by default), so this replays recent messages, not a full history.
+- **Demand & on-demand work**: watch `demand()` on a broadcast, track, or group to gate expensive encoding or bandwidth reservations. `broadcast::Producer::demand_where(|name| ...)` counts only the tracks it names, so a status track's readers don't keep an idle pipeline running. A request for a track may only want its info, so wait for a subscription or fill before producing media.
+- **Bounding publishers**: `session::Limits::live_edges` (256 MiB by default) caps the bytes held by the newest groups of a peer's tracks; `origin::Producer::with_live_edges` sets the same bound on an in-process publisher, as the gateways do for each one they ingest.
 - **Group errors are gaps**: an error from reading a group belongs to that group alone; keep reading the next group. An error from the track reader ends the track, except a refused time-start lookup, which changing the subscription's ranges asks again. Never match on error variants.
 - **In-band auth (`moq-lite-07`)**: use `session.auth()` to inspect granted [prefixes](/concept/moq-lite#grants-and-listings) and present/renew tokens without reconnecting.
+- **Publish grants**: an uncovered local broadcast is withheld and logged until a grant covers it. The connection stays up, and requests for that broadcast are refused. Pending token answers settle before the check.
 - **Runtime-agnostic**: default features provide `poll_*` APIs and `transport::memory::pair` for in-process testing; enable `async` for `.await` helpers and `Reconnect`.
 
 See the [Rust quick start](/lib/rs/#quick-start), [docs.rs/moq-net](https://docs.rs/moq-net), and the TypeScript twin [`@moq/net`](/lib/js/net).

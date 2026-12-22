@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kio::clock::Instant;
-use moq_mux::container::{Frame, Read};
+use moq_mux::container::{DELAY_MAX, Frame, Read};
 #[cfg(test)]
 use moq_mux::estimate::Mode;
 use moq_mux::estimate::Target;
@@ -76,7 +76,7 @@ enum Step {
 /// is skipped anyway once the next falls due. Making room then keeps a
 /// stalled window from stalling decode without dropping a picture a live one
 /// would show.
-fn vacancy(queue: &VecDeque<Picture>, presentation: &Presentation) -> Option<Instant> {
+fn vacancy(queue: &VecDeque<Picture>, presentation: &moq_mux::sync::VideoSchedule) -> Option<Instant> {
 	if queue.len() < MAX_FRAMES {
 		return None;
 	}
@@ -202,12 +202,44 @@ impl<O: Output> Video<O> {
 	}
 
 	/// Play `track` through `decoder`, starting with `first`, already read from it.
-	pub async fn resume<D: Decoder>(
+	pub fn resume<D: Decoder>(
+		mut self,
+		first: Option<Read>,
+		track: Track,
+		decoder: D,
+		estimate: kio::Lock<Target>,
+	) -> impl Future<Output = anyhow::Result<()>> {
+		// Take over the target before the outgoing rendition stops, even
+		// though its decoder must release the picture queue before we run.
+		let role = self.presentation.track(moq_mux::container::Kind::Video);
+		let delay = *self.delay.borrow_and_update();
+		self.target(&role, &estimate.lock(), delay);
+		self.play(first, track, decoder, estimate, role)
+	}
+
+	fn target(&self, role: &moq_mux::sync::Track, estimate: &Target, delay: Option<Duration>) {
+		if !estimate.is_auto() {
+			return;
+		}
+		let total = estimate.playout(delay);
+		let network = estimate.delay().min(total);
+		let delay = moq_mux::sync::Delay {
+			network,
+			extra: total.saturating_sub(network),
+		};
+		if role.set_estimated_delay(delay, Duration::ZERO, Instant::now()) {
+			self.changed.notify_one();
+			self.output.send(Event::Wake);
+		}
+	}
+
+	async fn play<D: Decoder>(
 		self,
 		mut first: Option<Read>,
 		mut track: Track,
 		mut decoder: D,
 		estimate: kio::Lock<Target>,
+		role: moq_mux::sync::Track,
 	) -> anyhow::Result<()> {
 		struct Screen<'a, O: Output>(&'a O);
 		impl<O: Output> Drop for Screen<'_, O> {
@@ -222,9 +254,8 @@ impl<O: Output> Video<O> {
 		let closed = std::sync::atomic::AtomicBool::new(false);
 		// One segment per encoder between declared ends, oldest first.
 		let buffers = Mutex::new(VecDeque::from([Segment::default()]));
-		// Signalled when a segment behind the front becomes the front.
+		// Signalled when a segment behind the front becomes the front, or the front gives up a frame.
 		let advanced = tokio::sync::Notify::new();
-		let role = self.presentation.track(moq_mux::container::Kind::Video);
 		let receive = async {
 			let mut encoder = self.delay.clone();
 			let auto = estimate.lock().is_auto();
@@ -235,20 +266,7 @@ impl<O: Output> Video<O> {
 				let budget: Duration = self.max_delay.saturating_add(held);
 				if auto { budget.max(DECODE_AHEAD) } else { budget }
 			};
-			let target = |delay| {
-				let estimate = estimate.lock();
-				let total = estimate.playout(delay);
-				let network = estimate.delay().min(total);
-				let delay = moq_mux::sync::Delay {
-					network,
-					extra: total.saturating_sub(network),
-				};
-				if auto && role.set_delay(delay) {
-					self.changed.notify_one();
-					self.output.send(Event::Wake);
-				}
-			};
-			target(*encoder.borrow_and_update());
+			let target = |delay| self.target(&role, &estimate.lock(), delay);
 			// Every budget follows the shared delay, whichever track set it, or media
 			// the later schedule still waits for would be evicted first.
 			let schedule = self.presentation.consume();
@@ -270,17 +288,22 @@ impl<O: Output> Video<O> {
 				// Stop reading while media queued behind the front segment arrived more
 				// than the age budget ago, as behind a decoder slower than real time, so
 				// the subscription evicts the excess. Each segment ages out only its own
-				// media, so without this the queue would grow a segment per restart.
-				while buffers
-					.lock()
-					.unwrap()
-					.iter()
-					.skip(1)
-					.filter(|segment| segment.oldest().is_some())
-					.filter_map(|segment| segment.arrived)
-					.min()
-					.is_some_and(|arrived| arrived.elapsed() > retention(held))
-				{
+				// media, so without this the queue would grow a segment per restart. The front
+				// segment keeps a group past the budget until a later keyframe, so one that
+				// spans the longest delay a player may ask for stops the reading too.
+				while {
+					let buffers = buffers.lock().unwrap();
+					buffers
+						.iter()
+						.skip(1)
+						.filter(|segment| segment.oldest().is_some())
+						.filter_map(|segment| segment.arrived)
+						.min()
+						.is_some_and(|arrived| arrived.elapsed() > retention(held))
+						|| buffers
+							.iter()
+							.any(|segment| segment.span() > retention(held).max(DELAY_MAX))
+				} {
 					tokio::select! {
 						() = advanced.notified() => {}
 						Ok(()) = encoder.changed() => target(*encoder.borrow_and_update()),
@@ -329,8 +352,8 @@ impl<O: Output> Video<O> {
 						// Only a group later than a declared end's starts the next encoder, as
 						// in `@moq/watch`: the stopped encoder's own group may still follow it.
 						if end.take_if(|end| group > *end).is_some() {
-							// A superseded segment never receives another picture, so one that
-							// eviction emptied has nothing left to decode.
+							// A superseded segment never receives another picture, so one still
+							// waiting for its keyframe has nothing to decode.
 							let mut index = 1;
 							while index < buffers.len() {
 								if buffers[index].oldest().is_some() {
@@ -446,7 +469,7 @@ impl<O: Output> Video<O> {
 				}
 				let step = {
 					let mut queue = self.frames.lock().unwrap();
-					let presentation = &self.presentation;
+					let presentation = &self.presentation.consume().video();
 					let now = Instant::now();
 					let mut placed = false;
 					while !pending.is_empty() && vacancy(&queue, presentation).is_none_or(|at| at <= now) {
@@ -530,6 +553,7 @@ impl<O: Output> Video<O> {
 							.unwrap()
 							.pop()
 							.expect("no await since inspecting the buffer");
+						advanced.notify_one();
 						generation = Some(current);
 						held.insert(Ordered(frame.timestamp));
 						// Never race a codec call: cancelling Sink::decode poisons it. The
@@ -539,8 +563,8 @@ impl<O: Output> Video<O> {
 					Step::Next => {
 						let next = {
 							let mut buffers = buffers.lock().unwrap();
-							// Eviction can empty a replacement until its next keyframe; one a
-							// later replacement already follows never gets another.
+							// A replacement is empty until its first keyframe; one a later
+							// replacement already follows never gets it.
 							while buffers.len() > 2 && buffers[1].oldest().is_none() {
 								buffers.remove(1);
 							}
@@ -721,6 +745,62 @@ pub(crate) mod tests {
 		}
 		let _finished = producer.finish().unwrap();
 		moq_mux::container::Consumer::new(subscriber, format)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn cold_audio_join_keeps_video_moving() {
+		let delay = Duration::from_millis(100);
+		let media = media(delay);
+		let audio = media.presentation.track(moq_mux::container::Kind::Audio);
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let source = broadcast
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let subscriber = source
+			.consume()
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
+			)
+			.await
+			.unwrap();
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
+		let mut producer = moq_mux::container::Producer::new(source, format());
+		let stream = moq_mux::container::Consumer::new(subscriber, format());
+		let task = tokio::spawn(playback(&media, delay).run(stream, Buffered::new(0)));
+		let mut last = None;
+		let mut longest = Duration::ZERO;
+		for at in 0..=4400 {
+			if at % 36 == 0 {
+				producer.write(frame(at, true)).unwrap();
+			}
+			tokio::task::yield_now().await;
+			if media.output.present(&media).is_some() {
+				let now = Instant::now();
+				if let Some(previous) = last.replace(now) {
+					longest = longest.max(now.duration_since(previous));
+				}
+			}
+			if at == 496 {
+				assert!(last.is_some());
+				let output = Duration::from_millis(250);
+				audio.set_estimated_delay(
+					moq_mux::sync::Delay {
+						network: delay,
+						extra: output,
+					},
+					output,
+					Instant::now(),
+				);
+			}
+			tokio::time::advance(Duration::from_millis(1)).await;
+		}
+		task.abort();
+		assert_eq!(longest, Duration::from_millis(40));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1254,7 +1334,7 @@ pub(crate) mod tests {
 	}
 
 	#[tokio::test]
-	async fn an_emptied_superseded_segment_is_discarded() {
+	async fn superseded_segments_past_the_budget_give_way() {
 		tokio::time::pause();
 		let delay = Duration::from_millis(200);
 		let media = media(delay);
@@ -1280,8 +1360,8 @@ pub(crate) mod tests {
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let task = tokio::spawn(playback(&media, delay).run(track, Buffered::new(0)));
 		producer.write(frame(0, true)).unwrap();
-		// Each replacement is one GOP longer than the age budget, so eviction
-		// takes its only keyframe and leaves it empty.
+		// Each replacement is one GOP longer than the age budget, with no later
+		// keyframe of its own to skip to.
 		const SEGMENTS: u64 = 10;
 		for segment in 0..SEGMENTS {
 			producer.discontinuity().unwrap();
@@ -1291,8 +1371,8 @@ pub(crate) mod tests {
 					.unwrap();
 			}
 		}
-		// The emptied segments must give way to the one after them, rather than
-		// leave the decoder waiting on media that never comes.
+		// Each must give way to the one after it, rather than leave the decoder
+		// waiting on media that never comes.
 		producer.discontinuity().unwrap();
 		producer.write(frame(3_040, true)).unwrap();
 		let _finished = producer.finish().unwrap();
@@ -1491,6 +1571,39 @@ pub(crate) mod tests {
 			decoded < SEGMENTS,
 			"media queued behind the front past the age budget was kept, not evicted: {decoded}"
 		);
+	}
+
+	/// One endless group landing faster than it decodes, with no later keyframe to skip to, holds
+	/// no more than the longest delay, leaving the rest in the subscription, and plays to its end.
+	#[tokio::test(start_paused = true)]
+	async fn a_group_longer_than_the_longest_delay_is_held_in_part() {
+		const STEP: u64 = 40;
+		const FRAMES: u64 = 60_000 / STEP;
+		let delay = Duration::from_millis(200);
+		let media = media(delay);
+		let track = track((0..FRAMES).map(|index| frame(index * STEP, index == 0)), delay).await;
+		let decoder = Buffered {
+			cost: Duration::from_millis(5),
+			..Buffered::new(0)
+		};
+		let decoded = decoder.decoded.clone();
+		let report = Arc::new(moq_mux::report::Received::default());
+		let mut playback = playback(&media, delay);
+		playback.report = Some(report.clone());
+		let task = tokio::spawn(playback.run(track, decoder));
+		let mut most = 0;
+		while !task.is_finished() {
+			tokio::task::yield_now().await;
+			media.output.present(&media);
+			let stats = report.stats();
+			most = most.max(stats.frames - stats.decoded);
+			tokio::time::advance(Duration::from_millis(1)).await;
+		}
+		task.await.unwrap().unwrap();
+		// Both ends of the longest span, the frame that crosses it, and the one being decoded.
+		let limit = DELAY_MAX.as_millis() as u64 / STEP + 3;
+		assert!((2..=limit).contains(&most), "held {most} frames");
+		assert_eq!(decoded.lock().unwrap().len() as u64, FRAMES, "the tail was cut");
 	}
 
 	/// Play one burst of 33 ms pictures, given by slot in decode order, through a

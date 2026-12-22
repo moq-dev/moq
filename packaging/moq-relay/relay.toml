@@ -19,10 +19,8 @@ key = "/var/lib/moq-relay/key.pem"
 
 [web.https]
 # Listen for TCP/HTTPS/WSS connections on port 443.
-# Reuse the same certificate as the QUIC endpoint.
 listen = "[::]:443"
-cert = "/var/lib/moq-relay/cert.pem"
-key = "/var/lib/moq-relay/key.pem"
+# Uses the [listen.tls] certificate and key unless you set both here.
 
 # Uncomment to also serve plain HTTP/WebSocket on port 80.
 # [web.http]

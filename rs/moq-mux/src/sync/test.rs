@@ -42,6 +42,9 @@ fn lookahead_keeps_the_burst_on_its_first_deadline() {
 
 const DELAY: Duration = Duration::from_millis(100);
 
+/// Longer than any test runs, for audio that never stops sounding.
+const LASTING: Duration = Duration::from_secs(60);
+
 #[test]
 fn only_the_inferred_delay_is_capped() {
 	use crate::container::DELAY_MAX;
@@ -662,5 +665,347 @@ fn measured_delay_moves_the_schedule_until_reset_or_handoff() {
 			drop(audio);
 		}
 		assert_eq!(clock.consume().delay(), DELAY);
+	}
+}
+
+#[test]
+fn video_eases_only_the_stretchable_part_of_a_rise() {
+	let d = Duration::from_millis;
+	// Sounding stretch bound, device rise, network rise, part eased.
+	for (stretch, device, network, eased) in [
+		(None, 250, 0, 250),
+		(None, 0, 500, 500),
+		(None, 0, 501, 0),
+		(Some(0), 250, 0, 0),
+		(Some(200), 250, 0, 0),
+		(Some(200), 250, 90, 90),
+		(Some(0), 0, 90, 0),
+		(Some(200), 0, 200, 200),
+		(Some(200), 0, 201, 0),
+		(Some(600), 0, 501, 0),
+	] {
+		let mut time = kio::clock::Manual::new();
+		let clock = Producer::new(DELAY);
+		let reader = clock.consume();
+		let video = clock.track(Kind::Video);
+		let audio = clock.track(Kind::Audio);
+		video.received(ms(0), time.now());
+		// Place timestamp zero on the playhead immediately after the
+		// device step, when the remaining rise starts slowing the picture.
+		let target = time.now().saturating_add(DELAY + d(device + network));
+		time.advance(DELAY + d(device + network - eased));
+		if let Some(stretch) = stretch {
+			audio.set_sounding(d(stretch), time.now().saturating_add(DELAY));
+		}
+		audio.set_estimated_delay(
+			Delay {
+				network: DELAY + d(network),
+				extra: d(device),
+			},
+			d(device),
+			time.now(),
+		);
+		let schedule = reader.video();
+		let mut previous = time.now();
+		assert_eq!(schedule.due(ms(0)), Some(previous));
+		for frame in 1..=130 {
+			let timestamp = ms(frame * 36);
+			let audio_due = target.saturating_add(d(frame * 36));
+			assert_eq!(reader.due(timestamp), Some(audio_due));
+			assert_eq!(reader.position(audio_due), Some(d(frame * 36)));
+			let due = schedule.due(timestamp).unwrap();
+			assert_eq!(due, previous.saturating_add(d(40)).min(audio_due));
+			assert_eq!(reader.present_video([timestamp], due), Some(0));
+			assert_eq!(reader.present_video([timestamp], previous), None);
+			previous = due;
+		}
+		assert_eq!(Some(previous), reader.due(ms(130 * 36)));
+	}
+}
+
+#[test]
+fn cold_join_retargets_from_the_picture_on_screen_and_reset_wakes_video() {
+	for stretch in [Duration::ZERO, DELAY] {
+		let mut time = kio::clock::Manual::new();
+		let clock = Producer::new(DELAY);
+		let reader = clock.consume();
+		let video = clock.track(Kind::Video);
+		let audio = clock.track(Kind::Audio);
+		video.received(ms(0), time.now());
+		time.advance(DELAY);
+		let change = |update: &dyn Fn()| {
+			let seen = reader.video();
+			let (wakes, waiter) = Wakes::waiter();
+			assert!(reader.poll_video_changed(&waiter, seen).is_pending());
+			update();
+			assert!(wakes.count() > 0);
+			assert_eq!(reader.poll_video_changed(&waiter, seen), Poll::Ready(reader.video()));
+		};
+		change(&|| {
+			audio.set_estimated_delay(
+				Delay {
+					network: DELAY * 2,
+					extra: Duration::ZERO,
+				},
+				Duration::ZERO,
+				time.now(),
+			);
+		});
+		audio.set_sounding(stretch, time.now().saturating_add(LASTING));
+		time.advance(DELAY * 5);
+		let next = ms(486);
+		let due = time.now().saturating_add(Duration::from_millis(40));
+		assert_eq!(reader.video().due(next), Some(due));
+		change(&|| {
+			audio.set_estimated_delay(
+				Delay {
+					network: DELAY * 2,
+					extra: DELAY * 2,
+				},
+				DELAY * 2,
+				time.now(),
+			);
+		});
+		assert_eq!(reader.video().due(next), Some(due));
+		let target = reader.schedule();
+		audio.reset();
+		assert_eq!(reader.schedule(), target);
+		assert_eq!(reader.video().due(next), Some(due));
+		change(&|| video.reset());
+		assert_eq!(reader.video().due(next), None);
+		video.received(ms(0), time.now());
+		assert_eq!(reader.video().due(next), reader.due(next));
+	}
+}
+
+#[test]
+fn an_earlier_reference_pays_for_the_inferred_delay() {
+	let clock = Producer::new(DELAY);
+	let reader = clock.consume();
+	let video = clock.track(Kind::Video);
+	let audio = clock.track(Kind::Audio);
+	let mut time = kio::clock::Manual::new();
+	video.set_estimated_delay(
+		Delay {
+			network: DELAY,
+			extra: Duration::ZERO,
+		},
+		Duration::ZERO,
+		time.now(),
+	);
+	video.received(ms(0), time.now());
+	time.advance(FOLLOW);
+	video.received(ms(2000), time.now());
+	let before = reader.video().due(ms(2100));
+	audio.received(ms(2150), time.now());
+	assert_eq!(reader.delay(), Duration::from_millis(250));
+	assert_eq!(reader.due(ms(2100)), before);
+	assert_eq!(reader.video().due(ms(2100)), before);
+}
+
+#[test]
+fn overlapping_audio_renditions_share_the_device_step() {
+	let clock = Producer::new(DELAY);
+	let reader = clock.consume();
+	let video = clock.track(Kind::Video);
+	let audio = clock.track(Kind::Audio);
+	let mut time = kio::clock::Manual::new();
+	let output = Duration::from_millis(250);
+	let delay = Delay {
+		network: DELAY,
+		extra: output,
+	};
+	audio.set_estimated_delay(delay, output, time.now());
+	audio.set_sounding(DELAY, time.now().saturating_add(LASTING));
+	video.received(ms(0), time.now());
+	time.advance(DELAY + output);
+	let next = clock.track(Kind::Audio);
+	assert!(!next.set_estimated_delay(delay, output, time.now()));
+	assert_eq!(reader.video().due(ms(0)), Some(time.now()));
+	let higher = Delay {
+		network: DELAY * 2,
+		extra: output,
+	};
+	next.set_estimated_delay(higher, output, time.now());
+	drop(audio);
+	assert_eq!(
+		reader.video().due(ms(36)),
+		time.now().checked_add(Duration::from_millis(40))
+	);
+	assert_eq!(reader.due(ms(36)), time.now().checked_add(Duration::from_millis(136)));
+	let seen = reader.video();
+	let (wakes, waiter) = Wakes::waiter();
+	assert!(reader.poll_video_changed(&waiter, seen).is_pending());
+	next.set_delay(higher);
+	assert!(wakes.count() > 0);
+	assert_eq!(reader.video().due(ms(36)), reader.due(ms(36)));
+}
+
+#[test]
+fn a_lower_estimate_above_the_playhead_keeps_easing() {
+	let d = Duration::from_millis;
+	for stretch in [Duration::ZERO, d(200)] {
+		let clock = Producer::new(DELAY);
+		let reader = clock.consume();
+		let video = clock.track(Kind::Video);
+		let audio = clock.track(Kind::Audio);
+		let mut time = kio::clock::Manual::new();
+		video.received(ms(0), time.now());
+		time.advance(DELAY);
+		let target = |network| Delay {
+			network: d(network),
+			extra: d(250),
+		};
+		audio.set_estimated_delay(target(120), d(250), time.now());
+		audio.set_sounding(stretch, time.now().saturating_add(LASTING));
+		time.advance(d(1500));
+		let old = clock.track(Kind::Audio);
+		old.set_estimated_delay(target(105), d(250), time.now());
+		audio.set_estimated_delay(target(100), d(250), time.now());
+		assert_eq!(reader.delay(), d(355));
+		assert_eq!(reader.video().due(ms(1386)), time.now().checked_add(d(40)));
+		drop(old);
+		assert_eq!(reader.delay(), d(350));
+		for frame in 0..=25 {
+			assert_eq!(reader.video().due(ms(1350 + frame * 36)), Some(time.now()));
+			time.advance(d(40));
+		}
+		audio.set_estimated_delay(
+			Delay {
+				network: d(200),
+				extra: Duration::ZERO,
+			},
+			Duration::ZERO,
+			time.now(),
+		);
+		assert_eq!(reader.video().due(ms(2500)), reader.due(ms(2500)));
+	}
+}
+
+#[test]
+fn a_video_only_switch_keeps_easing() {
+	let clock = Producer::new(DELAY);
+	let reader = clock.consume();
+	let mut time = kio::clock::Manual::new();
+	let hold = |track: &Track, network, now| {
+		let delay = Delay {
+			network,
+			extra: Duration::ZERO,
+		};
+		track.set_estimated_delay(delay, Duration::ZERO, now)
+	};
+	let old = clock.track(Kind::Video);
+	hold(&old, DELAY, time.now());
+	old.received(ms(0), time.now());
+	time.advance(DELAY);
+
+	// The replacement asks for its delay before its first arrival, then the old track goes.
+	let next = clock.track(Kind::Video);
+	assert!(hold(&next, DELAY * 3, time.now()));
+	drop(old);
+	assert_eq!(reader.delay(), DELAY * 3);
+	for frame in 0..=50 {
+		assert_eq!(reader.video().due(ms(frame * 36)), Some(time.now()));
+		time.advance(Duration::from_millis(40));
+		if frame == 5 {
+			next.received(ms(340), time.now());
+		}
+	}
+	assert_eq!(reader.video().due(ms(51 * 36)), reader.due(ms(51 * 36)));
+}
+
+#[test]
+fn losing_the_reference_keeps_easing() {
+	let d = Duration::from_millis;
+	for reset in [true, false] {
+		let clock = Producer::new(DELAY);
+		let reader = clock.consume();
+		let video = clock.track(Kind::Video);
+		let audio = clock.track(Kind::Audio);
+		let mut time = kio::clock::Manual::new();
+		let delay = Delay {
+			network: DELAY,
+			extra: Duration::ZERO,
+		};
+		for track in [&video, &audio] {
+			track.set_estimated_delay(delay, Duration::ZERO, time.now());
+		}
+		video.received(ms(0), time.now());
+		time.advance(d(200));
+		audio.received(ms(0), time.now());
+		time.advance(FOLLOW);
+		audio.received(ms(2000), time.now());
+		assert_eq!(reader.delay(), d(300));
+		time.advance(d(1000));
+
+		// Halfway through the rise, the reference passes to audio, 200 ms later. The target stands
+		// where it did, so the picture must too.
+		let (target, next) = (reader.due(ms(3036)), time.now().checked_add(d(40)));
+		assert_eq!(target, time.now().checked_add(d(136)));
+		assert_eq!(reader.video().due(ms(3036)), next);
+		let video = match reset {
+			true => {
+				video.reset();
+				video
+			}
+			false => {
+				drop(video);
+				clock.track(Kind::Video)
+			}
+		};
+		assert_eq!(reader.delay(), DELAY);
+		assert_eq!(reader.due(ms(3036)), target);
+		assert_eq!(reader.video().due(ms(3036)), next);
+		// Video anchoring again leaves it there as well.
+		video.received(ms(3200), time.now());
+		assert_eq!(reader.video().due(ms(3036)), next);
+	}
+}
+
+#[test]
+fn a_new_timeline_ends_the_rise() {
+	let clock = Producer::new(DELAY);
+	let reader = clock.consume();
+	let video = clock.track(Kind::Video);
+	let audio = clock.track(Kind::Audio);
+	let mut time = kio::clock::Manual::new();
+	audio.received(ms(0), time.now());
+	video.received(ms(5000), time.now());
+	time.advance(DELAY);
+	audio.set_estimated_delay(
+		Delay {
+			network: DELAY * 2,
+			extra: Duration::ZERO,
+		},
+		Duration::ZERO,
+		time.now(),
+	);
+	assert_ne!(reader.video().due(ms(5010)), reader.due(ms(5010)));
+	// Without video, the clock falls back to audio five seconds behind it.
+	drop(video);
+	assert_eq!(reader.video().due(ms(36)), reader.due(ms(36)));
+}
+
+#[test]
+fn audio_that_ran_dry_does_not_bound_a_rise() {
+	for dry in [true, false] {
+		let clock = Producer::new(DELAY);
+		let reader = clock.consume();
+		let video = clock.track(Kind::Video);
+		let audio = clock.track(Kind::Audio);
+		let mut time = kio::clock::Manual::new();
+		video.received(ms(0), time.now());
+		audio.set_sounding(DELAY, time.now().saturating_add(if dry { DELAY } else { DELAY * 2 }));
+		time.advance(DELAY);
+		video.set_estimated_delay(
+			Delay {
+				network: DELAY * 4,
+				extra: Duration::ZERO,
+			},
+			Duration::ZERO,
+			time.now(),
+		);
+		let eased = time.now().checked_add(Duration::from_millis(40));
+		assert_eq!(reader.video().due(ms(36)), if dry { eased } else { reader.due(ms(36)) });
 	}
 }

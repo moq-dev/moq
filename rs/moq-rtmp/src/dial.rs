@@ -526,6 +526,9 @@ impl<S: Stream> Client<S> {
 			result = self.await_event(Direction::Play) => result?,
 		}
 
+		// A budget of its own, so this publisher's newest groups never crowd out another's.
+		let limited = (ingest.live_edges).map(|limit| origin.clone().with_live_edges(Some(limit)));
+		let origin = limited.as_ref().unwrap_or(origin);
 		let mut publisher = Publisher::new(origin, path.as_str(), ingest.catalog())?;
 
 		// The stream key is the ingest credential (`rtmp://host/<app>/<key>`), so the
@@ -629,10 +632,13 @@ impl<S: Stream> Client<S> {
 							.push(flv::TAG_AUDIO, timestamp.value, &data)
 							.map_err(crate::Error::session)?;
 					}
-					// Codec config arrives in the sequence-header tags, so script
-					// data isn't forwarded.
-					ClientSessionEvent::StreamMetadataReceived { .. }
-					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
+					// Codec config arrives in the sequence-header tags, so only the rates are read.
+					ClientSessionEvent::StreamMetadataReceived { metadata } => {
+						if !publisher.describe(&metadata).map_err(crate::Error::session)? {
+							self.metadata.record();
+						}
+					}
+					ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
 					// An error level or failure code fails the play, even on a completion code.
 					ClientSessionEvent::UnhandleableOnStatusCode { code, error }
 						if error || is_status_failure(&code) =>
@@ -662,19 +668,33 @@ impl<S: Stream> Client<S> {
 	async fn await_event(&mut self, direction: Direction) -> Result<()> {
 		kio::clock::timeout(crate::server::REQUEST_TIMEOUT, async {
 			let mut buffer = [0u8; READ_BUFFER];
+			let mut described = None;
 			loop {
 				while let Some(result) = self.work.pop_front() {
 					match result {
 						ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
 						ClientSessionResult::RaisedEvent(event) => match (direction, event) {
 							(Direction::Publish, ClientSessionEvent::PublishRequestAccepted)
-							| (Direction::Play, ClientSessionEvent::PlaybackRequestAccepted) => return Ok(()),
-							// Script data can precede Play.Start; count it without keeping the payload.
-							(
-								Direction::Play,
-								ClientSessionEvent::StreamMetadataReceived { .. }
-								| ClientSessionEvent::UnhandleableAmf0Data { .. },
-							) => self.metadata.record(),
+							| (Direction::Play, ClientSessionEvent::PlaybackRequestAccepted) => {
+								// Read again ahead of the media it describes.
+								if let Some(metadata) = described {
+									let event = ClientSessionEvent::StreamMetadataReceived { metadata };
+									self.work.push_front(ClientSessionResult::RaisedEvent(event));
+								}
+								return Ok(());
+							}
+							// Script data can precede Play.Start: keep only the last description stating a
+							// rate, and count the rest without its payload.
+							(Direction::Play, ClientSessionEvent::StreamMetadataReceived { metadata }) => {
+								if crate::metadata::Rates::of(&metadata).is_none()
+									|| described.replace(metadata).is_some()
+								{
+									self.metadata.record();
+								}
+							}
+							(Direction::Play, ClientSessionEvent::UnhandleableAmf0Data { .. }) => {
+								self.metadata.record()
+							}
 							// A refused publish/play arrives as an `_error`, or as an onStatus
 							// *failure* code; surface it instead of hanging until the peer closes.
 							(Direction::Publish, ClientSessionEvent::PublishRequestRejected { code, description })
@@ -983,6 +1003,16 @@ impl Publisher {
 	fn push(&mut self, tag_type: u8, timestamp: u32, body: &Bytes) -> anyhow::Result<()> {
 		self.media_deadline = kio::clock::Instant::now().saturating_add(crate::server::PUBLISH_IDLE_TIMEOUT);
 		flv::import(&mut self.importer, tag_type, timestamp, body)
+	}
+
+	/// Declare the rates the remote's `onMetaData` states, returning whether it states any. Not media,
+	/// so it leaves the deadline alone.
+	fn describe(&mut self, metadata: &kodecs_rtmp::sessions::StreamMetadata) -> anyhow::Result<bool> {
+		let Some(rates) = crate::metadata::Rates::of(metadata) else {
+			return Ok(false);
+		};
+		flv::import(&mut self.importer, flv::TAG_SCRIPT, 0, &rates.script())?;
+		Ok(true)
 	}
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
@@ -1420,6 +1450,95 @@ mod tests {
 			assert_eq!(start.elapsed(), linger, "push={push}");
 			assert!(copy.is_closed());
 		}
+	}
+
+	/// Accepting a push, pulling a play, and opening an importer each give the publisher the
+	/// ingest's `live_edges` in place of the caller's budget, which `None` keeps.
+	#[tokio::test(start_paused = true)]
+	async fn every_ingest_applies_its_live_edge_limit() {
+		let peer = "127.0.0.1:1935".parse().unwrap();
+		let path = || moq_net::Path::from_static("live/cam0");
+		let wait = Duration::from_secs(1);
+		let bounded = moq_mux::Ingest::default();
+		let mut inherited = moq_mux::Ingest::default();
+		inherited.live_edges = None;
+		for (ingest, push) in [
+			(&bounded, true),
+			(&bounded, false),
+			(&inherited, true),
+			(&inherited, false),
+		] {
+			let upstream = moq_tokio::origin::spawn();
+			let downstream = moq_tokio::origin::spawn().with_live_edges(Some(0));
+			let (_broadcast, _catalog, _importer) = source(&upstream);
+			let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+			let (served, publisher, config) = (upstream.consume(), downstream.clone(), ingest.clone());
+			let server = tokio::spawn(async move {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
+					Request::Publish(publish) => {
+						let mut import = Import::new(&publisher, path());
+						import.ingest = config;
+						publish.accept(import).await
+					}
+					Request::Play(play) => play.accept(Export::new(&served, path())).await,
+				}
+			});
+			let (origin, publisher, config) = (upstream.consume(), downstream.clone(), ingest.clone());
+			let client = tokio::spawn(async move {
+				let client = Client::with_stream(client_io, &live_url()).await.unwrap();
+				match push {
+					true => client.publish(Push::new("cam0", exported(origin).await)).await,
+					false => {
+						let mut pull = Pull::new("cam0", &publisher, path());
+						pull.ingest = config;
+						client.pull(pull).await
+					}
+				}
+			});
+			let kept = cached(&downstream.consume(), "live/cam0", wait).await;
+			assert_eq!(kept, ingest.live_edges.is_some(), "push {push}");
+			server.abort();
+			client.abort();
+		}
+		for ingest in [bounded, inherited] {
+			let origin = moq_tokio::origin::spawn().with_live_edges(Some(0));
+			let applied = ingest.live_edges.is_some();
+			let mut import = Import::new(&origin, path());
+			import.ingest = ingest;
+			let mut importer = import.open().unwrap();
+			let mut header = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+			header.extend_from_slice(&[0x01, 0x42, 0xc0, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x42, 0xc0, 0x1f]);
+			header.extend_from_slice(&[0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80]);
+			let keyframe = vec![0x17, 0x01, 0, 0, 0, 0, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0x00];
+			for data in [header, keyframe] {
+				importer
+					.push(&Message::new(MessageKind::Video, data.into(), 0))
+					.unwrap();
+			}
+			let kept = cached(&origin.consume(), "live/cam0", wait).await;
+			assert_eq!(kept, applied, "an opened importer");
+		}
+	}
+
+	/// Whether the publisher at `path` still caches its catalog and its first rendition's newest group
+	/// once it settles, looked for until `wait`. With a budget of nothing, each frame written sheds
+	/// what the other tracks hold.
+	async fn cached(origin: &moq_net::origin::Consumer, path: &str, wait: Duration) -> bool {
+		async fn first(broadcast: &moq_net::broadcast::Consumer, name: &str) -> Option<bytes::Bytes> {
+			let mut track = broadcast.track(name).ok()?.subscribe(None).await.ok()?;
+			let frame = track.recv_group().await.ok()??.read_frame().await.ok()??;
+			Some(frame.payload)
+		}
+		let probe = async {
+			let broadcast = origin.follow(path, None).ok()?.available().await.ok()??;
+			kio::clock::sleep(Duration::from_millis(300)).await;
+			let listed = first(&broadcast, hang::Catalog::DEFAULT_NAME).await?;
+			let catalog = hang::Catalog::<()>::from_slice(&listed).unwrap();
+			let mut names = catalog.video.renditions.keys().chain(catalog.audio.renditions.keys());
+			first(&broadcast, names.next()?).await
+		};
+		matches!(kio::clock::timeout(wait, probe).await, Ok(Some(_)))
 	}
 
 	/// A server that answers the publish or play with `_error` fails the client with

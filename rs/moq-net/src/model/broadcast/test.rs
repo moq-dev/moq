@@ -339,6 +339,96 @@ fn a_pending_request_is_demand_until_its_reader_leaves() {
 	assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
 }
 
+/// A filtered handle counts only the tracks its filter names, cached before the handle or
+/// after it, while an unfiltered one still counts them all. Its clones keep the filter.
+#[test]
+fn filtered_demand_skips_excluded_tracks() {
+	let producer = Info::new().produce();
+	let status = producer.create_track(".status", None).unwrap();
+	let mut filtered = producer.demand_where(|name| !name.starts_with('.'));
+	let mut all = producer.demand();
+	let health = producer.create_track(".health", None).unwrap();
+	let video = producer.create_track("video", None).unwrap();
+	let flag = Arc::new(Flag::default());
+	let waiter = flag.waiter();
+	let noop = kio::Waiter::noop();
+	assert_eq!(wanted_changed(&mut filtered, &waiter), Some(false));
+	assert_eq!(wanted_changed(&mut all, &noop), Some(false));
+
+	flag.take();
+	let _reading_status = status.subscribe(None);
+	let _reading_health = health.subscribe(None);
+	assert!(!flag.take(), "an excluded track's reader woke the handle");
+	assert_eq!(wanted_changed(&mut filtered, &waiter), None);
+	assert!(!filtered.wanted());
+	assert_eq!(wanted_changed(&mut filtered.clone(), &noop), Some(false));
+	assert_eq!(wanted_changed(&mut all, &noop), Some(true));
+	assert!(all.wanted());
+
+	let reading_video = video.subscribe(None);
+	assert!(flag.take(), "a counted track's reader wakes the handle");
+	assert_eq!(wanted_changed(&mut filtered, &waiter), Some(true));
+	assert!(filtered.wanted());
+
+	drop(reading_video);
+	assert_eq!(wanted_changed(&mut filtered, &waiter), Some(false));
+	assert!(!filtered.wanted());
+	assert_eq!(wanted_changed(&mut all, &noop), None, "still read");
+}
+
+/// The filter judges a request while it waits for a handler and the track it becomes alike.
+#[test]
+fn filtered_demand_skips_excluded_requests() {
+	let producer = Info::new().produce();
+	producer.serve_meta();
+	let mut requests = producer.requests();
+	let mut demand = producer.demand_where(|name| !name.starts_with('.'));
+	let waiter = kio::Waiter::noop();
+	assert_eq!(wanted_changed(&mut demand, &waiter), Some(false));
+
+	let consumer = producer.consume();
+	let _status = consumer.track(".status").unwrap().subscribe(None);
+	assert_eq!(wanted_changed(&mut demand, &waiter), None, "queued");
+	assert!(!demand.wanted());
+	assert!(producer.demand().wanted(), "unfiltered, the queued request counts");
+
+	let video = consumer.track("video").unwrap().subscribe(None);
+	assert_eq!(wanted_changed(&mut demand, &waiter), Some(true), "queued beside it");
+	assert!(demand.wanted());
+
+	let mut tracks = Vec::new();
+	while let Poll::Ready(Ok(request)) = requests.poll_requested_track(&waiter) {
+		tracks.push(request.accept(None));
+		assert_eq!(wanted_changed(&mut demand, &waiter), None);
+	}
+	assert_eq!(tracks.len(), 2);
+
+	drop(video);
+	assert_eq!(
+		wanted_changed(&mut demand, &waiter),
+		Some(false),
+		"only .status is read"
+	);
+	assert!(!demand.wanted());
+}
+
+/// The filter runs with no lock held, so it may read the broadcast it filters.
+#[test]
+fn a_demand_filter_may_read_the_broadcast() {
+	let producer = Info::new().produce();
+	let _requests = producer.requests();
+	let video = producer.create_track("video", None).unwrap();
+	let _reading = video.subscribe(None);
+	let _pending = producer.consume().track("audio").unwrap().subscribe(None);
+	let inner = producer.clone();
+	let mut demand = producer.demand_where(move |name| {
+		assert!(inner.create_track("video", None).is_none());
+		name == "audio"
+	});
+	assert!(demand.wanted());
+	assert_eq!(wanted_changed(&mut demand, &kio::Waiter::noop()), Some(true));
+}
+
 /// A closed track is never demand, even while a reader lingers to drain it.
 #[test]
 fn a_closed_track_is_not_demand() {
@@ -1128,9 +1218,9 @@ fn a_not_found_rejection_reads_as_absent() {
 	assert!(query.refusal().is_some_and(|refusal| !refusal.is_absent()));
 
 	// Nothing serves a name with no handler, which a lookup knows at once.
-	assert!(matches!(consumer.lookup("missing", false), Err(Unserved::Absent)));
+	assert!(matches!(consumer.lookup("missing", None), Err(Unserved::Absent)));
 	producer.close();
-	assert!(matches!(consumer.lookup("missing", false), Err(Unserved::Ended)));
+	assert!(matches!(consumer.lookup("missing", None), Err(Unserved::Ended)));
 }
 
 /// The interleave every unused-driven teardown has to survive: a wire subscriber
@@ -2522,7 +2612,7 @@ async fn viewer_lag_excludes_metadata_sharing_a_payload_cache() {
 	let consumer = broadcast
 		.consume()
 		.with_stats(session.egress(crate::Path::from_static("live")));
-	let _meta = consumer.track_meta("video").unwrap().subscribe(None).await.unwrap();
+	let _meta = consumer.meta("video").unwrap().subscribe(None).await.unwrap();
 	let _payload = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 	let _group = video
 		.append_group(Frame::new(crate::Timestamp::ZERO, vec![0; 10]))

@@ -565,15 +565,17 @@ pub fn supervise(
 	// The drains are boxed: they run once, at the session's end, and inline they would size
 	// every session's future for them.
 	async move {
-		let reported = lease.reported();
-		let result = loop {
+		// Each arm takes `reported` just before it ends the lease, which consumes it: held from the
+		// start, its wait would size this future for the session's whole life.
+		let (result, reported) = loop {
 			tokio::select! {
 				// A close withdraws every in-band credential in the same step, so the lease
 				// can end with it; the close is the cause, not a revocation.
 				biased;
 				err = session.closed() => {
+					let reported = lease.reported();
 					lease.close_session(&err, session_bytes(&session));
-					break Err(err.into());
+					break (Err(err.into()), reported);
 				}
 				ended = lease.outcome() => {
 					let why = match ended {
@@ -591,8 +593,9 @@ pub fn supervise(
 							why
 						}
 					};
+					let reported = lease.reported();
 					lease.conclude(why, session_bytes(&session));
-					break Ok(());
+					break (Ok(()), reported);
 				}
 				_ = shutdown.started() => {
 					tracing::info!("relay shutting down; draining session");
@@ -601,8 +604,9 @@ pub fn supervise(
 					// we wait here, and the drain deadline closes it if the peer stays.
 					let drain = serving.drain(&session);
 					let why = Box::pin(draining(&session, &mut lease, &registration, drain, moq_auth::lease::Reason::Shutdown)).await;
+					let reported = lease.reported();
 					lease.conclude(why, session_bytes(&session));
-					break Ok(());
+					break (Ok(()), reported);
 				}
 				() = nudged(&registration) => lease.revalidate(),
 			}

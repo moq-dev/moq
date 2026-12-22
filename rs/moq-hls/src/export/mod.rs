@@ -10,7 +10,7 @@
 //! final sample without a declared end. A successor can bound an unavailable group,
 //! but a failed final group fails the rendition instead of publishing an end list.
 //! These probes and the live index are unmetered. A segment request fetches and transmuxes
-//! its rendition's groups to CMAF. Playlists require the catalog's `sync.interval`, or
+//! its rendition's groups to CMAF. Live HTTP playlists drive the same cuts for recent segments. Playlists require the catalog's `sync.interval`, or
 //! [`Config::fallback_interval`] while it declares none.
 //!
 //! Every rendition numbers its groups into segments on the grid the interval draws (see the
@@ -62,6 +62,23 @@ use rand::RngExt;
 /// is [unscaled](moq_net::Timestamp::unscaled) is skipped before it reaches the grid.
 pub(crate) fn nanos(pts: moq_net::Timestamp) -> u128 {
 	pts.as_nanos().expect("the export places only scaled timestamps")
+}
+
+/// The timestamp `nanos` past the track's zero, rounded down to the finest scale it fits. A
+/// [`moq_net::Timestamp`] counts at most 73 years of nanoseconds, and a publisher's clock may start
+/// anywhere.
+pub(crate) fn timestamp(nanos: u128) -> moq_net::Timestamp {
+	const SECOND: u128 = 1_000_000_000;
+	[SECOND, 1_000_000, 1_000]
+		.into_iter()
+		.find_map(|scale| {
+			let value = u64::try_from(nanos / (SECOND / scale)).ok()?;
+			moq_net::Timestamp::from_scale(value, scale as u64).ok()
+		})
+		.unwrap_or_else(|| {
+			let seconds = (nanos / SECOND).min((1 << 61) - 1);
+			moq_net::Timestamp::from_secs(seconds as u64).expect("clamped to the largest timestamp")
+		})
 }
 
 /// `pts` as the time since the track's zero; see [`nanos`].
@@ -116,8 +133,8 @@ impl Source {
 /// Distinct broadcasts supplying a resource, ordered by path and stream identity.
 ///
 /// Masters and DASH manifests name the root catalog and the sources of visible variants.
-/// A media playlist names the owners of its listed segments, or its binding when ended
-/// without segments. Included resources also name the included catalog. A catalog-only
+/// A media playlist names the owners of its listed segments and any reported sibling renditions,
+/// or its binding when ended without segments. Included resources also name the included catalog. A catalog-only
 /// init can name the catalog before its media resolves.
 ///
 /// Share a cache entry only when [`is_shareable`](Self::is_shareable) and after authorizing
@@ -177,8 +194,9 @@ impl<'a> IntoIterator for &'a Sources {
 pub struct Config {
 	/// Minimum duration of media listed in each rendition's playlist window. Older segments are
 	/// evicted once the remaining ones still cover this span. Past 256 segments they are evicted
-	/// however short they are. Keep it within the media's max age and the relay's group-cache
-	/// retention, since segments are fetched from there on request. It also caps segment `Cache-Control: max-age`.
+	/// however short they are. Keep it within the media's max age and the publisher's own cache
+	/// retention, since a segment is fetched from there when it is first requested. It also caps
+	/// segment `Cache-Control: max-age`.
 	///
 	/// A durable archive gets the same window: a live playlist stays bounded however much its store
 	/// retains.
@@ -476,6 +494,35 @@ impl Broadcaster {
 	/// it while the catalog declares none.
 	pub fn rendition(&self, kind: Kind, name: &str) -> Option<Arc<Rendition>> {
 		self.renditions.get(kind, name)
+	}
+
+	/// The same visible renditions as the master, with URIs relative to the requesting
+	/// media playlist. An include nests three more directories below the master.
+	#[cfg(feature = "server")]
+	pub(crate) fn playlists(&self, query: Option<&str>, included: bool) -> Vec<(Arc<Rendition>, String)> {
+		let mut listed: Vec<_> = self
+			.renditions
+			.snapshot()
+			.into_iter()
+			.filter(|r| r.is_enabled() && r.is_advertised())
+			.map(|r| {
+				let uri = master::rendition_uri(&self.token, r.kind, &r.name, query);
+				(r, uri)
+			})
+			.collect();
+		if let Some(include) = &self.include {
+			listed.extend(
+				include
+					.playlists(&self.token, query)
+					.into_iter()
+					.map(|(r, uri, _)| (r, uri)),
+			);
+		}
+		let prefix = if included { "../../../../../../" } else { "../../../" };
+		for (_, uri) in &mut listed {
+			*uri = format!("{prefix}{}", master::quoted_string(uri));
+		}
+		listed
 	}
 
 	/// A cursor over rendition add/remove events, for a consumer that mirrors or records the
@@ -1009,6 +1056,7 @@ mod tests {
 	mod avc;
 	mod catalog_format;
 	mod cursor;
+	mod lineage;
 	mod metadata;
 	mod parts;
 	mod stalled;
@@ -1117,6 +1165,19 @@ mod tests {
 			bytes::Bytes::copy_from_slice(payload),
 		)
 		.with_keyframe(keyframe)
+	}
+
+	/// [`vp8_frame`] in the legacy container on a millisecond track.
+	fn legacy_frame(millis: u64, keyframe: bool) -> Frame {
+		let sample = vp8_frame(millis * 1_000, keyframe);
+		let mut bytes = bytes::BytesMut::new();
+		hang::container::Frame {
+			timestamp: sample.timestamp,
+			payload: sample.payload,
+		}
+		.encode(&mut bytes)
+		.unwrap();
+		Frame::new(moq_net::Timestamp::from_millis(millis).unwrap(), bytes.freeze())
 	}
 
 	pub(super) fn video_config() -> hang::catalog::VideoConfig {
@@ -3395,10 +3456,7 @@ mod tests {
 				None,
 			)
 			.unwrap();
-		let video = broadcast
-			.broadcast()
-			.create_track("video0", timed().with_timescale(moq_net::Timescale::SECOND))
-			.unwrap();
+		let video = broadcast.broadcast().create_track("video0", timed()).unwrap();
 		let source = crate::resolved(&relay, "live").await;
 		let broadcaster = Broadcaster::spawned(source.clone(), Config::default());
 		let Some(renditions::Event::Added(rendition)) = broadcaster.renditions().next().await.unwrap() else {
@@ -3412,29 +3470,17 @@ mod tests {
 				_ = first.as_mut() => panic!("a segment before publishing media"),
 				_ = async { while !demand.wanted_changed().await.unwrap() {} } => {}
 			}
-			for (start, (pts, frames)) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)]
-				.into_iter()
-				.enumerate()
-			{
-				// Whole-second transport timestamps keep the legacy group keys consecutive.
-				let timestamp = moq_net::Timestamp::from_secs(start as u64).unwrap();
-				let mut encoded = (0..frames).map(|index| {
-					let sample = vp8_frame((pts + index * 200) * 1000, index == 0);
-					let frame = hang::container::Frame {
-						timestamp: sample.timestamp,
-						payload: sample.payload,
-					};
-					let mut bytes = bytes::BytesMut::new();
-					frame.encode(&mut bytes).unwrap();
-					Frame::new(timestamp, bytes.freeze())
-				});
+			// Millisecond group keys, so most keys never hold a group.
+			for (pts, frames) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)] {
+				let mut encoded = (0..frames).map(|index| legacy_frame(pts + index * 200, index == 0));
 				let mut group = video.append_group(encoded.next().unwrap()).unwrap();
 				for frame in encoded {
 					group.write_frame(frame).unwrap();
 				}
 				group.finish().unwrap();
 			}
-			assert_eq!(first.await.unwrap().unwrap().segment, 0);
+			let first = kio::clock::timeout(Duration::from_secs(5), first).await;
+			assert_eq!(first.expect("a listed segment").unwrap().unwrap().segment, 0);
 		}
 		let copy = source.broadcast().track("video0").unwrap().info().await.unwrap();
 		assert_eq!(copy.timescale, None, "{version} must deliver an untimed copy");
@@ -3458,6 +3504,90 @@ mod tests {
 			assert_eq!(sample_durations(&fragment).len(), count);
 		}
 		assert!(preserved.next().await.unwrap().is_none());
+	}
+
+	/// A group missing from the feed is asked for again, and placed when the publisher still serves
+	/// it. One it dropped is a gap on a timed copy, but an untimed one can't tell it from keys that
+	/// never held a group.
+	#[tokio::test(start_paused = true)]
+	async fn a_group_missing_among_sparse_keys_is_recovered() {
+		for (version, servable, samples) in [
+			("moq-lite-05", true, Some(4)),
+			("moq-lite-06", true, Some(4)),
+			("moq-lite-07", true, Some(4)),
+			("moq-lite-05", false, Some(2)),
+			("moq-lite-06", false, Some(2)),
+			("moq-lite-07", false, None),
+		] {
+			let context = format!("{version}, servable {servable}");
+			let origin = produce_origin();
+			let relay = produce_origin();
+			let _sessions = relay_publisher(&origin, &relay, version).await;
+			let broadcast = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+			let mut catalog = hls_catalog(&mut broadcast.broadcast().clone());
+			catalog
+				.mutate(
+					|catalog| {
+						catalog.video.renditions.insert("video0".into(), video_config());
+					},
+					None,
+				)
+				.unwrap();
+			let video = broadcast.broadcast().create_track("video0", timed()).unwrap();
+			// Two frames a group and two groups a segment, all but the group at 3 s cached.
+			let frames = |start: u64| [legacy_frame(start, true), legacy_frame(start + 500, false)];
+			const MISSING: u64 = 3_000;
+			let requests = video.requests();
+			let answer = async {
+				// The feed asks for it first, then the export once the feed gave up on it.
+				let fill = requests.requested_fill().await.unwrap().unwrap();
+				let missing = MISSING..MISSING + 1;
+				assert_eq!(fill.start().group..fill.end(), missing, "{context}");
+				if !servable {
+					return fill.drop_groups(missing);
+				}
+				fill.refuse_groups(missing, moq_net::Error::Stream(moq_net::StreamError::NotSupported));
+				let fill = requests.requested_fill().await.unwrap().unwrap();
+				let mut group = fill.accept(MISSING, None).unwrap().expect("still missing");
+				for frame in frames(MISSING) {
+					group.write_frame(frame).unwrap();
+				}
+				group.finish().unwrap();
+			};
+			let source = crate::resolved(&relay, "live").await;
+			let broadcaster = Broadcaster::spawned(source, Config::default());
+			let Some(renditions::Event::Added(rendition)) = broadcaster.renditions().next().await.unwrap() else {
+				panic!("the catalog did not list the rendition");
+			};
+			let mut segments = rendition.segments();
+			let mut demand = video.demand();
+			let publish = async {
+				while !demand.wanted_changed().await.unwrap() {}
+				for start in (0..=6_000).step_by(1_000) {
+					let [first, second] = frames(start);
+					let mut group = video.append_group(first).unwrap();
+					group.write_frame(second).unwrap();
+					group.finish().unwrap();
+					if start == MISSING {
+						video.evict(start);
+					}
+					kio::clock::sleep(Duration::from_secs(1)).await;
+				}
+			};
+			let read = async {
+				for (number, samples) in [(0, Some(4)), (1, samples), (2, Some(4))] {
+					let segment = kio::clock::timeout(Duration::from_secs(20), segments.next())
+						.await
+						.unwrap_or_else(|_| panic!("{context}: segment {number} was never listed"))
+						.unwrap()
+						.expect("a segment");
+					assert_eq!(segment.segment, number, "{context}");
+					let read = segment.media.map(|media| sample_durations(&media).len());
+					assert_eq!(read, samples, "{context}: segment {number}");
+				}
+			};
+			tokio::join!(publish, read, answer);
+		}
 	}
 
 	#[tokio::test(start_paused = true)]

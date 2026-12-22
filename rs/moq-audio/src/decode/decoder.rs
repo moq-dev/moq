@@ -67,9 +67,9 @@ impl Decoder {
 	/// it takes the catalog's channel count and applies neither. PCM uses the
 	/// catalog fields directly and requires an absent `description`. AAC reads
 	/// its AudioSpecificConfig; without one, legacy and LOC packets carry ADTS headers,
-	/// while demuxed CMAF samples remain raw. Software decodes AAC-LC in mono or
-	/// stereo, and AC-3 and E-AC-3 one presentation period per packet; on macOS and iOS,
-	/// AudioToolbox also decodes HE-AAC, multichannel AAC, MP3, and FLAC (whose
+	/// while demuxed CMAF samples remain raw. Software decodes AAC-LC up to
+	/// 7.1, HE-AAC v1 and v2 that the config signals, and AC-3 and E-AC-3 one presentation
+	/// period per packet; on macOS and iOS, AudioToolbox also decodes MP3 and FLAC (whose
 	/// `description` is its `fLaC` header).
 	pub fn new(catalog: &hang::catalog::AudioConfig, config: &Config) -> Result<Self, Error> {
 		let backend = backend::open(catalog, config)?;

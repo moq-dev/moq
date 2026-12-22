@@ -308,6 +308,12 @@ pub struct Granted {
 	pub subscribe: moq_auth::Access,
 	/// What the session may publish, relative to `root`, and its cap.
 	pub publish: moq_auth::Access,
+	/// Where the session may dial 1:1 tunnels, relative to `root`. Neither publish nor
+	/// subscribe implies it.
+	pub dial: Prefixes,
+	/// Where the session may accept 1:1 tunnels, relative to `root`. Neither publish nor
+	/// subscribe implies it.
+	pub accept: Prefixes,
 	/// The tier this session's stats record under.
 	pub tier: Tier,
 	/// The path this session's stats record under, empty when the grant names none.
@@ -348,6 +354,8 @@ impl Granted {
 				.map_err(invalid)?,
 			subscribe: grant.subscribe.clone(),
 			publish: grant.publish.access(),
+			dial: grant.dial.clone(),
+			accept: grant.accept.clone(),
 			tier: crate::configured_tier(grant.tier.clone()).map_err(invalid)?,
 			label: Path::new(grant.label.as_deref().unwrap_or_default()).map_err(invalid)?,
 			link: grant.link,
@@ -361,13 +369,20 @@ impl Granted {
 	}
 
 	/// Whether `other` still covers everything this scopes: the same root, mounts, and
-	/// hidden exclusions, and every path still held.
+	/// hidden exclusions, and every path still held under each verb.
 	pub(crate) fn covered_by(&self, other: &Self) -> bool {
 		self.root == other.root
 			&& self.mounts == other.mounts
 			&& self.exclude_hidden == other.exclude_hidden
 			&& other.subscribe.path.covers(&self.subscribe.path)
 			&& other.publish.path.covers(&self.publish.path)
+			&& other.dial.covers(&self.dial)
+			&& other.accept.covers(&self.accept)
+	}
+
+	/// Whether the session may dial or accept a tunnel anywhere.
+	pub(crate) fn tunnels(&self) -> bool {
+		!self.dial.is_empty() || !self.accept.is_empty()
 	}
 }
 
@@ -497,14 +512,23 @@ impl Lease {
 
 	/// Authorize `handle` for what `token` allows within the endpoint's bound.
 	fn authorize(&self, handle: &moq_net::auth::Handle, token: &Granted) {
-		let mut grant = moq_net::auth::Grant::default();
-		grant.publish = token.publish.path.clone();
-		grant.subscribe = token.subscribe.path.clone();
+		handle.authorize(&self.bounded(token));
+	}
+
+	/// What `token` allows within the endpoint's bound, every verb.
+	fn bounded(&self, token: &Granted) -> moq_net::auth::Grant {
+		let mut grant = moq_net::auth::Grant::default()
+			.with_publish(token.publish.path.clone())
+			.with_subscribe(token.subscribe.path.clone())
+			.with_dial(token.dial.clone())
+			.with_accept(token.accept.clone());
 		if let Some(bound) = &self.bound {
 			grant.publish = grant.publish.intersect(&bound.publish);
 			grant.subscribe = grant.subscribe.intersect(&bound.subscribe);
+			grant.dial = grant.dial.intersect(&bound.dial);
+			grant.accept = grant.accept.intersect(&bound.accept);
 		}
-		handle.authorize(&grant);
+		grant
 	}
 
 	/// Re-authorize `session` in place when a re-check changes what the grant allows,
@@ -530,8 +554,15 @@ impl Lease {
 
 	/// The scope the session holds: what it was admitted under, with the patterns of
 	/// the latest re-check that resized it.
+	///
+	/// Once the session answers in-band AUTH, `publish` and `subscribe` stay as admitted,
+	/// since the session enforces each credential's itself. `dial` and `accept` are then the
+	/// union of its live credentials'.
 	pub fn granted(&self) -> &Granted {
-		&self.token
+		match &self.watch {
+			Watch::Refresh(refresh) => refresh.granted(),
+			Watch::Lease | Watch::Drained => &self.token,
+		}
 	}
 
 	/// The caps the connection is held to: the union of its live credentials once
@@ -645,17 +676,23 @@ impl Lease {
 						(self.token.publish.rate, self.token.subscribe.rate) = (fresh.publish.rate, fresh.subscribe.rate);
 						if fresh.publish.path != self.token.publish.path
 							|| fresh.subscribe.path != self.token.subscribe.path
+							|| fresh.dial != self.token.dial
+							|| fresh.accept != self.token.accept
 						{
 							match &self.session {
 								Some(session) => {
 									tracing::info!(
 										publish = %join(&fresh.publish.path),
 										subscribe = %join(&fresh.subscribe.path),
+										dial = %join(&fresh.dial),
+										accept = %join(&fresh.accept),
 										"grant changed; re-authorizing the session",
 									);
 									self.authorize(session, &fresh);
 									self.token.publish.path = fresh.publish.path;
 									self.token.subscribe.path = fresh.subscribe.path;
+									self.token.dial = fresh.dial;
+									self.token.accept = fresh.accept;
 								}
 								None if !self.token.covered_by(&fresh) => return lease::Reason::Narrowed,
 								None => {}

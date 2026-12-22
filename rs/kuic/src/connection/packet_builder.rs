@@ -282,6 +282,9 @@ impl<P: Copy> PacketBuilder<P> {
 			// The probe paces only the data path, which alone resends data to probe
 			if R::id(path) == R::id(R::data_path(conn)) {
 				conn.bandwidth_probe.on_transmit(size);
+				if ack_eliciting && space_id == SpaceId::Data {
+					conn.liveness.on_sent(now);
+				}
 			}
 			if sent.bandwidth_probe {
 				let stats = &mut conn.paths[path].stats;

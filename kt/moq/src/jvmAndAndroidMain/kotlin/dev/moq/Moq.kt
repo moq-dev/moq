@@ -7,8 +7,8 @@ package dev.moq
  * subscriber (wired from the origins in its [ClientConfig], or auto-created), so you can [route]
  * and collect [announced] updates without touching the raw [Client] handle.
  *
- * Call [shutdown], then await [Session.closed] to drain finished tracks before disconnecting.
- * [AutoCloseable] disposal through `use { ... }` or [close] cancels immediately.
+ * Passing [connect] a block drains finished tracks before it returns. Without one, `use` and
+ * [close] cancel immediately: to drain first, call [shutdown], then await [Session.closed].
  */
 class Moq
 internal constructor(
@@ -158,6 +158,30 @@ internal constructor(
             // soon as it hands the session back.
             Client(config.copy(implementation = implementation(config.implementation))).use {
                 Moq(it.connect(url))
+            }
+
+        /**
+         * Connect to a relay at [url], run [block], and disconnect, returning the block's result.
+         *
+         * When [block] returns, this drains finished tracks to the peer before returning, and
+         * throws if that fails, such as when a track was left unfinished. When [block] throws or is
+         * cancelled, or has already called [close], it disconnects without draining.
+         *
+         * `connect(url, config).use { ... }` never drains and never waits. See the other overload
+         * for how the dial and [config] behave.
+         */
+        suspend fun <T> connect(
+            url: String,
+            config: ClientConfig = ClientConfig(),
+            block: suspend (Moq) -> T,
+        ): T =
+            connect(url, config).use { moq ->
+                val result = block(moq)
+                if (!moq.closed.get()) {
+                    moq.shutdown()
+                    moq.session.closed()
+                }
+                result
             }
     }
 }

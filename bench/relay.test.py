@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -97,6 +98,22 @@ class Dial(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unknown relay transport", result.stderr)
+
+
+class Runtime(unittest.TestCase):
+    def config(self, runtime):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "relay.toml"
+            script = 'source "$1/bench/relay.sh"; RUN=$2 relay_config "$3" 4500 "$4" 8'
+            command = ["bash", "-euc", script, "test", str(ROOT), directory, str(path), runtime]
+            subprocess.run(command, check=True)
+            return tomllib.loads(path.read_text()).get("runtime")
+
+    def test_each_runtime_is_explicit_so_a_new_default_moves_no_row(self):
+        self.assertIsNone(self.config(""))
+        self.assertEqual(self.config("tokio-shared"), {"workers": "shared"})
+        self.assertEqual(self.config("tokio-workers"), {"workers": 8, "pin": False})
+        self.assertEqual(self.config("io-uring-workers"), {"workers": 8, "pin": False, "io_uring": True})
 
 
 class Lifecycle(unittest.TestCase):

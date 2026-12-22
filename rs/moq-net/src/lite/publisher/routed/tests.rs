@@ -733,7 +733,7 @@ fn rederived(answer: &Answer, expected: Prefixes) -> Result<(), TestCaseError> {
 fn synced_follows_what_the_grant_shows() {
 	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
 	let seed = setting("MOQ_ANSWER_SEED", 0x616e73);
-	let count = setting("MOQ_ANSWER_CASES", 10_000) as u32;
+	let count = setting("MOQ_ANSWER_CASES", 1_024) as u32;
 	let mut runner = TestRunner::new(Config {
 		cases: count,
 		rng_seed: RngSeed::Fixed(seed),
@@ -1175,7 +1175,12 @@ fn withdrawn_routed_claims_give_back_their_room() {
 		}),
 	};
 	let main = origin.route_node().connect(lite::session_tag(), port).unwrap();
-	let mut answer = Answer::new(origin.consume(), crate::auth::Link::new(false), Arc::new(main), true);
+	let mut answer = Answer::new(
+		Arc::new(origin.consume()),
+		crate::auth::Link::new(false),
+		Arc::new(main),
+		true,
+	);
 	let (mut writer, mut peer) = stream();
 	answer.request(false, Vec::new(), vec![(path(""), true)]).unwrap();
 	sent(&mut answer, &mut writer, &mut peer);

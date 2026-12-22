@@ -368,7 +368,9 @@ async fn internal_bind_failure_fails_load() {
 async fn shared_tokio_custom_route_and_quic() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
-	embed_and_stop(http_and_quic(&cert, &key, "127.0.0.1:0".into())).await;
+	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
+	embed_and_stop(config).await;
 }
 
 /// Thread-per-core Tokio workers. Linux-only: the mode binds with `SO_REUSEPORT`.
@@ -469,7 +471,9 @@ async fn webrtc_feed(mut config: Config) {
 async fn shared_tokio_webrtc_feed() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
-	webrtc_feed(http_and_quic(&cert, &key, "127.0.0.1:0".into())).await;
+	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	config.runtime.workers = moq_relay::runtime::Workers::Shared;
+	webrtc_feed(config).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -481,6 +485,69 @@ async fn worker_tokio_webrtc_feed() {
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(2).unwrap());
 	config.runtime.pin = false;
 	webrtc_feed(config).await;
+}
+
+/// The start of an SRT caller's induction: the handshake header, HSv4, a datagram socket,
+/// and handshake type 1, padded to a handshake's length.
+fn srt_induction() -> Vec<u8> {
+	let mut packet = vec![0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55, 0, 0, 0, 0];
+	packet.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+	packet.resize(64, 0);
+	packet
+}
+
+/// An embedder takes both feeds: SRT handshakes on the QUIC port reach the SRT feed and
+/// WebRTC's DTLS its own, and the SRT feed answers from the QUIC port.
+#[tokio::test]
+async fn shared_tokio_srt_feed() {
+	let _ = rind_rustls::default_provider().install_default();
+	let dir = tempfile::tempdir().expect("tempdir");
+	let (cert, key) = certificate(dir.path());
+	let mut config = http_and_quic(&cert, &key, "127.0.0.1:0".into());
+	config.drain_timeout = Some((Duration::ZERO).into());
+	let mut relay = Relay::load(config).await.expect("load relay").with_signals(false);
+	let quic = relay.quic_addr().expect("quic listener bound");
+	let srt = relay.srt().expect("tokio serves QUIC");
+	assert!(relay.srt().is_none(), "one SRT feed at a time");
+	let webrtc = relay.webrtc().expect("the WebRTC feed is separate");
+	assert_eq!(srt.local_addr(), quic);
+	let trigger = relay.shutdown_trigger().clone();
+	let running = tokio::spawn(relay.run());
+
+	let caller = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind caller");
+	let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
+	caller.send_to(&srt_induction(), quic).await.expect("send induction");
+	peer.send_to(&[0x16, 0xfe, 0xfd], quic).await.expect("send DTLS");
+	let datagram = kio::clock::timeout(TIMEOUT, srt.recv())
+		.await
+		.expect("the induction reached the SRT feed")
+		.expect("feed open");
+	assert_eq!(datagram.remote, caller.local_addr().unwrap());
+	assert_eq!(datagram.data[..], srt_induction()[..]);
+	let datagram = kio::clock::timeout(TIMEOUT, webrtc.recv())
+		.await
+		.expect("the DTLS reached the WebRTC feed")
+		.expect("feed open");
+	assert_eq!(datagram.remote, peer.local_addr().unwrap());
+
+	srt.send(&moq_tokio::quic::demux::Transmit {
+		destination: caller.local_addr().expect("caller addr"),
+		ecn: None,
+		contents: b"reply",
+		segment_size: None,
+		src_ip: None,
+	})
+	.await
+	.expect("send reply");
+	let mut buf = [0; 16];
+	let (len, from) = kio::clock::timeout(TIMEOUT, caller.recv_from(&mut buf))
+		.await
+		.expect("reply arrived")
+		.expect("recv reply");
+	assert_eq!(&buf[..len], b"reply");
+	assert_eq!(from.port(), quic.port());
+
+	stop(trigger, running).await;
 }
 
 /// An embedder-owned accept loop joins the relay's own /metrics exposition.
@@ -667,6 +734,7 @@ async fn cluster_listener_outlives_external_drain() {
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.web.http.listen = Some("127.0.0.1:0".parse().unwrap());
+	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.cluster.listen.cert = vec![server_cert];
 	config.cluster.listen.key = vec![server_key];
@@ -686,6 +754,14 @@ async fn cluster_listener_outlives_external_drain() {
 	let tcp = relay.tcp_addr().unwrap();
 	let http = relay.web_addrs().http.unwrap();
 	let internal = relay.cluster_addr().unwrap();
+	let ops = relay.internal().addr().unwrap();
+	let probe = async |path: &str| {
+		reqwest::get(format!("http://{ops}{path}"))
+			.await
+			.unwrap()
+			.status()
+			.as_u16()
+	};
 	#[cfg(target_os = "linux")]
 	let sockets = bound(socket2::Type::DGRAM, internal.port());
 	let trigger = relay.shutdown_trigger().clone();
@@ -710,7 +786,10 @@ async fn cluster_listener_outlives_external_drain() {
 	let goaway = first.draining().unwrap();
 	assert_eq!(external.tally().open, 0, "peer counted against the external cutoff");
 
+	assert_eq!(probe("/ready").await, 200);
 	trigger.start();
+	assert_eq!(probe("/ready").await, 503, "the external drain left the relay ready");
+	assert_eq!(probe("/health").await, 200);
 	assert!(external.admission().enter().is_none(), "external admission stayed open");
 	assert!(
 		client()

@@ -783,10 +783,11 @@ describe("AudioBuffer steering", () => {
 			clock: { position: () => -120, out: { reference: new Signal<number | undefined>(0) } },
 		});
 		try {
+			context.currentTime = 1;
 			context.sounding = 1;
 			state(ms(0), false, 0);
 			expect(sent.filter((msg) => msg.type === "clock")).toEqual([
-				{ type: "clock", timestamp: -1_120_000, time: 0 },
+				{ type: "clock", timestamp: -120_000, time: 1 },
 			]);
 		} finally {
 			buffer.close();
@@ -862,6 +863,33 @@ describe("AudioBuffer steering", () => {
 		}
 	});
 
+	// Safari's getOutputTimestamp names the sample its device callback takes, not the one sounding, so
+	// the reported output latency is still to come. Chrome's position already trails by it.
+	it.each([
+		["at the device callback", 2],
+		["at the speaker", 1.74],
+	])("places the clock at the speaker when the output position is %s", (_, sounding) => {
+		const clock = started();
+		const { buffer, sent, state, context } = fake(300, {
+			clock: { position: () => 5000, out: { reference: new Signal<number | undefined>(0) } },
+		});
+		try {
+			context.baseLatency = 0.01;
+			context.outputLatency = 0.26;
+			context.currentTime = 2;
+			context.sounding = sounding;
+			state(ms(4900), false, 0, 2);
+			expect(buffer.lead.peek()).toEqual(Duration.millis(260));
+			const reading = sent.findLast((msg) => msg.type === "clock");
+			// What renders now sounds 260 ms later, so it must be the media due then.
+			expect(reading).toMatchObject({ type: "clock", time: 2 });
+			expect(reading?.type === "clock" && reading.timestamp).toBeCloseTo(ms(5260));
+		} finally {
+			buffer.close();
+			clock.close();
+		}
+	});
+
 	// Startup holds only what the ring must from the first message, before any state report.
 	it("holds the delay less the output latency the context reports at construction", () => {
 		const sent: Message[] = [];
@@ -888,6 +916,7 @@ describe("AudioBuffer steering", () => {
 		const clock = started();
 		const { buffer, state, context } = fake(100);
 		try {
+			context.currentTime = 1.005;
 			context.sounding = 1.005;
 			state(ms(5000), false, 0, 1);
 			for (let i = 1; i <= 75; i++) state(ms(5010), true, 0, 1 + i / 75);
@@ -902,6 +931,7 @@ describe("AudioBuffer steering", () => {
 		const clock = started();
 		const { buffer, state, context } = fake(100);
 		try {
+			context.currentTime = 1.2;
 			context.sounding = 1;
 			state(ms(5000), false, 0, 1.1);
 			// Nothing rendered at or before what is sounding: the first report, back by the difference.

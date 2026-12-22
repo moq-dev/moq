@@ -18,7 +18,7 @@ fn a_missing_adapter_never_selects_another_encoder() {
 /// than skipping it.
 fn advertised(codec: Codec, qp: Qp) -> Option<Rate> {
 	let _com = ComGuard::new().ok()?;
-	let (transform, _) = enumerate_encoder(OutputFormat::for_codec(codec).subtype, None).ok()?;
+	let (transform, _) = enumerate_encoder(OutputFormat::for_codec(codec).ok()?.subtype, None).ok()?;
 	let codec_api = transform.cast::<ICodecAPI>().ok()?;
 	Some(Rate::probe(&codec_api, qp).expect("the MFT refused the QP bounds"))
 }
@@ -31,7 +31,8 @@ fn dropping_an_activated_mft_shuts_it_down() {
 
 	let _com = ComGuard::new().unwrap();
 	for codec in [Codec::H264, Codec::H265] {
-		let Ok((transform, name)) = enumerate_encoder(OutputFormat::for_codec(codec).subtype, None) else {
+		let format = OutputFormat::for_codec(codec).unwrap();
+		let Ok((transform, name)) = enumerate_encoder(format.subtype, None) else {
 			eprintln!("skipping: no hardware {codec:?} MFT");
 			continue;
 		};
