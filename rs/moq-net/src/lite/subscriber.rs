@@ -4056,19 +4056,20 @@ impl SubStream {
 		let feeding = || self.live.iter().filter(|(id, _)| self.feeds(*id));
 		let mut start: Option<u64> = None;
 		let mut unanswered = false;
-		for (id, _) in feeding() {
+		for (id, range) in feeding() {
 			match self.starts.get(&id) {
 				// A range with no group there serves nothing to start from.
 				Some(Some(at)) => start = Some(start.map_or(*at, |start| start.min(*at))),
 				Some(None) => {}
-				None => unanswered = true,
+				None => unanswered |= !self.withheld(id, range),
 			}
 		}
 		let lower = |range: &lite::Range| match (self.started, start) {
 			(Some(_), Some(start)) => !starts_past(range, start),
 			_ => true,
 		};
-		if unanswered && feeding().any(|(id, range)| !self.starts.contains_key(&id) && lower(range)) {
+		let unplaced = |(id, range)| !self.starts.contains_key(&id) && !self.withheld(id, range) && lower(range);
+		if unanswered && feeding().any(unplaced) {
 			return Some((self.start, true));
 		}
 		Some((start, self.started.is_none()))
@@ -4243,15 +4244,35 @@ impl SubStream {
 		Some(owed)
 	}
 
+	/// Whether the publisher holds back where the live join `range` starts, having answered a
+	/// range asked after it: it waits on an open group below the join, or a group yet to come,
+	/// for as long as that takes, which no other read may wait out.
+	fn withheld(&self, id: u64, range: &lite::Range) -> bool {
+		matches!(range.start, Some(lite::Anchor::Live { .. }))
+			&& !self.starts.contains_key(&id)
+			&& self.starts.last_key_value().is_some_and(|(&answered, _)| answered > id)
+	}
+
+	/// The lowest group the demand's open ranges deliver from, by the starts the publisher
+	/// named: the feed has no gap above it.
+	fn follows(&self) -> Option<u64> {
+		(self.live.iter())
+			.filter(|(id, range)| self.feeds(*id) && range.end.is_none())
+			.filter_map(|(id, _)| *self.starts.get(&id)?)
+			.min()
+	}
+
 	/// The groups the demand's ranges feed the copy, each from where it delivers, or from the
 	/// oldest while nothing says yet, so a read of history waits for the feed rather than ask
-	/// a fill for a group it may still deliver. An absolute floor feeds from itself: a group
+	/// a fill for a group it may still deliver. A join the publisher [holds back](Self::withheld)
+	/// feeds nothing yet. An absolute floor feeds from itself: a group
 	/// created below the first served one still arrives. So does a time not placed yet: its
 	/// publisher may answer only once a later group lands, which a read below it can't wait for.
 	fn fed(&self) -> track::Fed {
 		let mut groups = rangemap::RangeSet::new();
 		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
 			let start = match range.start {
+				_ if self.withheld(id, range) => continue,
 				Some(lite::Anchor::Absolute(start)) => start.group,
 				_ => match self.range_start(id, range) {
 					Some(Some(start)) => start,
@@ -7629,6 +7650,9 @@ impl ServeLoop {
 				(_, Sub::Active(active)) if active.demand.is_some() => {
 					if self.last_fed != FedState::Active || active.fed_dirty {
 						self.serving.set_fed(active.fed());
+						if let Some(from) = active.follows() {
+							self.serving.close_gap(from);
+						}
 						active.fed_dirty = false;
 						self.last_fed = FedState::Active;
 					}
