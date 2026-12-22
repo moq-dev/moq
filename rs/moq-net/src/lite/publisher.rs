@@ -4765,7 +4765,8 @@ struct TrackRun {
 /// Spike: a subscription's place on its track's fast path.
 struct FastRun {
 	fast: track::Fast,
-	/// Fires on what ends it besides the log.
+	/// Fires on what ends it besides the log. `None` while only joined: the general path must
+	/// find nothing once more, or a skip landing between its last look and the join is lost.
 	watch: Option<Box<Idle>>,
 }
 
@@ -5850,7 +5851,7 @@ impl TrackRun {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
 
-		if let Some(polled) = self.poll_fast(waiter) {
+		if let Some(polled) = self.poll_fast(writer, waiter) {
 			return polled;
 		}
 
@@ -5870,8 +5871,12 @@ impl TrackRun {
 	}
 
 	/// Take the next live group off the track's log, `None` once this is on the general path.
-	fn poll_fast(&mut self, waiter: &kio::Waiter) -> Option<Poll<Result<ControlFlow<()>, Error>>> {
-		let run = self.fast.as_mut()?;
+	fn poll_fast(
+		&mut self,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+		waiter: &kio::Waiter,
+	) -> Option<Poll<Result<ControlFlow<()>, Error>>> {
+		let run = self.fast.as_mut().filter(|run| run.watch.is_some())?;
 		// A route change, or a group waiting on stream credit, which the general path ranks
 		// against the backlog behind it.
 		if !Idle::parked(&run.watch, (), waiter) || self.opening.is_some() {
@@ -5883,6 +5888,9 @@ impl TrackRun {
 				self.serve(group);
 				Some(Poll::Ready(Ok(ControlFlow::Continue(()))))
 			}
+			track::FastRead::Skipped(groups) => Some(Poll::Ready(
+				(self.drop_range(groups, &Hole::Skip, writer)).map(|_| ControlFlow::Continue(())),
+			)),
 			track::FastRead::Parked => Some(Poll::Pending),
 			track::FastRead::Closed => {
 				self.leave_fast();
@@ -5915,6 +5923,7 @@ impl TrackRun {
 			&& !self.peer_fin
 			&& !self.waited_on_children;
 		if !simple {
+			self.leave_fast();
 			return false;
 		}
 		let mut watch = None;
@@ -5922,9 +5931,18 @@ impl TrackRun {
 		let track = &mut self.track;
 		let fast = idle.with_waiter(|waiter| track.join_fast(waiter));
 		idle.finish(&mut watch, (), true);
-		let Some(fast) = fast else { return false };
+		let Some(fast) = fast else {
+			self.leave_fast();
+			return false;
+		};
 		self.idle = None;
-		self.fast = Some(Box::new(FastRun { fast, watch }));
+		match &mut self.fast {
+			Some(run) => {
+				run.fast.activate(fast);
+				run.watch = watch;
+			}
+			None => self.fast = Some(Box::new(FastRun { fast, watch: None })),
+		}
 		true
 	}
 

@@ -10,18 +10,23 @@ use super::*;
 /// does on each. Only the settling is put off: the keys themselves are kept until then.
 const SETTLE: usize = 64;
 
-/// A group as the log carries it.
+/// What the log carries.
 #[derive(Clone)]
-pub(super) struct Landed {
-	group: group::Handle,
-	/// The arrival position past it, where a cursor that took it resumes its walk.
-	arrivals: usize,
+pub(super) enum Landed {
+	Group {
+		group: group::Handle,
+		/// The arrival position past it, where a cursor that took it resumes its walk.
+		arrivals: usize,
+	},
+	/// Keys the publisher will never produce, none of which landed.
+	Skipped(ops::Range<u64>),
 }
 
 /// See the module docs.
 pub(crate) struct Fast {
 	log: ring::Reader<Landed>,
 	taken: Vec<u64>,
+	skipped: Vec<ops::Range<u64>>,
 	arrivals: usize,
 }
 
@@ -29,6 +34,8 @@ pub(crate) struct Fast {
 #[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 pub(crate) enum FastRead {
 	Group(group::Consumer),
+	/// Keys to tell the peer are skipped, some of which the general path may have told.
+	Skipped(ops::Range<u64>),
 	/// The log closed: [leave](Subscriber::leave_fast) for the general path.
 	Closed,
 	Parked,
@@ -39,6 +46,13 @@ impl Fast {
 	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
 	pub(crate) fn relay(&self) {
 		self.log.relay();
+	}
+
+	/// Read on from `caught_up`, joined after the general path looked again: what this logged
+	/// before it was handed out there already, while a skip in between is still told here.
+	#[cfg_attr(not(feature = "async"), expect(dead_code, reason = "async-only"))]
+	pub(crate) fn activate(&mut self, caught_up: Self) {
+		self.arrivals = caught_up.arrivals;
 	}
 }
 
@@ -53,10 +67,17 @@ impl TrackState {
 			*log = None;
 			return;
 		}
-		writer.push(Landed {
+		writer.push(Landed::Group {
 			group: group.clone(),
 			arrivals,
 		});
+	}
+
+	/// Log `groups` as skipped.
+	pub(super) fn log_skipped(&mut self, groups: ops::Range<u64>) {
+		if let Some(writer) = self.data.log.get_mut().unwrap_or_else(PoisonError::into_inner) {
+			writer.push(Landed::Skipped(groups));
+		}
 	}
 
 	/// Send every fast reader back to the general path, for a change the log cannot carry.
@@ -103,6 +124,7 @@ impl Subscriber {
 				Some(Fast {
 					log,
 					taken: Vec::with_capacity(SETTLE),
+					skipped: Vec::with_capacity(SETTLE),
 					arrivals,
 				})
 			}
@@ -115,17 +137,29 @@ impl Subscriber {
 
 	/// The next group off the log, or park `waiter` for one.
 	pub(crate) fn poll_fast(&mut self, fast: &mut Fast, waiter: &kio::Waiter) -> FastRead {
-		let landed = match fast.log.poll(waiter) {
-			ring::Next::Entry(landed) => landed,
-			ring::Next::Closed => return FastRead::Closed,
-			ring::Next::Parked => return FastRead::Parked,
-		};
-		fast.arrivals = landed.arrivals;
-		fast.taken.push(landed.group.start);
-		if fast.taken.len() == SETTLE {
-			self.settle_fast(fast);
+		loop {
+			let (group, arrivals) = match fast.log.poll(waiter) {
+				ring::Next::Entry(Landed::Group { group, arrivals }) => (group, arrivals),
+				ring::Next::Entry(Landed::Skipped(groups)) => {
+					fast.skipped.push(groups.clone());
+					if fast.skipped.len() == SETTLE {
+						self.settle_fast(fast);
+					}
+					return FastRead::Skipped(groups);
+				}
+				ring::Next::Closed => return FastRead::Closed,
+				ring::Next::Parked => return FastRead::Parked,
+			};
+			if arrivals <= fast.arrivals {
+				continue;
+			}
+			fast.arrivals = arrivals;
+			fast.taken.push(group.start);
+			if fast.taken.len() == SETTLE {
+				self.settle_fast(fast);
+			}
+			return FastRead::Group(self.hand_out_fast(&group));
 		}
-		FastRead::Group(self.hand_out_fast(&landed.group))
 	}
 
 	/// Hand out `group` as a take does, its records left to [`Self::settle_fast`].
@@ -143,8 +177,26 @@ impl Subscriber {
 	}
 
 	fn settle_fast(&mut self, fast: &mut Fast) {
+		self.settle_skipped(&fast.skipped);
+		fast.skipped.clear();
 		self.settle_taken(&fast.taken, fast.arrivals);
 		fast.taken.clear();
+	}
+
+	/// Record `runs` as told skipped on the copy that logged them, as its own drop scan would,
+	/// or it would ask for them again once the cache forgets them.
+	pub(in super::super) fn settle_skipped(&mut self, runs: &[ops::Range<u64>]) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				for run in runs {
+					cursor.record.tell(run.clone(), Report::Final);
+					if let Some(misses) = &mut cursor.misses {
+						misses.give_up_skipped(run.clone(), &mut Vec::new());
+					}
+				}
+			}
+			Inner::Resume(resume, _) => resume.settle_skipped(runs),
+		}
 	}
 
 	/// Record `keys`, ascending, as handed out, on every layer.

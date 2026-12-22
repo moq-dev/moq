@@ -1143,7 +1143,13 @@ impl TrackState {
 	fn change_from(&mut self, groups: ops::Range<u64>, hole: Option<Hole>, source: Source<'_>) {
 		// A fast reader is owed the verdict. An evicted group's span was told with its GROUP_END.
 		if hole.is_some() && !matches!(source, Source::Eviction(_)) {
-			self.close_log();
+			match hole {
+				// Sparse keys skip the gap below every group, so it is an ordinary entry.
+				Some(Hole::Skip) if self.data.lookup.range(groups.clone()).next().is_none() => {
+					self.log_skipped(groups.clone());
+				}
+				_ => self.close_log(),
+			}
 		}
 		// A group skipped never arrives to take the head lent for it. A drop, stale or not, can
 		// still be followed by the group, so its loan stands until the pool reclaims it.

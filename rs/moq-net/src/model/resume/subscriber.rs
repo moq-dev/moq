@@ -958,6 +958,12 @@ impl Subscriber {
 		reader.hand_out(0, group)
 	}
 
+	pub(in super::super) fn settle_skipped(&mut self, runs: &[std::ops::Range<u64>]) {
+		if let Some(Sub::Ready(sub)) = self.reader().copies.first_mut().map(|copy| &mut copy.sub) {
+			sub.settle_skipped(runs);
+		}
+	}
+
 	pub(in super::super) fn settle_taken(&mut self, keys: &[u64], arrivals: usize) {
 		self.disarm();
 		if let Some(Sub::Ready(sub)) = self.reader().copies.first_mut().map(|copy| &mut copy.sub) {

@@ -2631,7 +2631,7 @@ impl Misses {
 	}
 
 	/// Give up `groups` as never produced, as a fill answered: reported skipped.
-	fn give_up_skipped(&mut self, groups: ops::Range<u64>, given_up: &mut GivenUp) {
+	pub(super) fn give_up_skipped(&mut self, groups: ops::Range<u64>, given_up: &mut GivenUp) {
 		if groups.is_empty() {
 			return;
 		}
