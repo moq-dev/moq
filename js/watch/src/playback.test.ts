@@ -14,8 +14,8 @@ import { createMockTransportPair, type MockTransport, manual } from "../../net/s
 import { wireOf } from "../../net/src/wire.ts";
 import { QUANTUM } from "./audio/replay.test-util.ts";
 import { defined } from "./defined.test-util.ts";
-import { browser, DECODE, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
-import { STRETCH } from "./sync.ts";
+import { browser, DECODE, mediaOf, type Output, PACKET, QUANTUM_MS, RATE } from "./playback.test-util.ts";
+import { type Delay, STRETCH } from "./sync.ts";
 import { type Indicators, observeIndicators } from "./ui/indicators.ts";
 import * as playhead from "./video/playhead.ts";
 
@@ -367,6 +367,11 @@ type Scenario = {
 	animationHold?: { from: number; to: number };
 	early?: boolean;
 	fault?: "goaway" | "drop" | "restart";
+	delay?: Delay;
+	/** The output device, and what it changes to and when. */
+	output?: Output & { change?: { at: number; latency: number } };
+	/** Muted until this long after the start. */
+	unmute?: number;
 };
 const FAULT = START + GOP + 15 * FRAME;
 const RESTART = FAULT + GOP;
@@ -386,6 +391,9 @@ async function replay({
 	fault,
 	early,
 	animationHold,
+	delay = Duration.millis(DELAY),
+	output = { latency: 0, stamped: true },
+	unmute,
 }: Scenario) {
 	const { scope, clock, during } = fixture();
 	clock.jump(Duration.secs(1)); // A performanceTime of zero means the speaker has no position yet.
@@ -407,23 +415,28 @@ async function replay({
 		for (const link of links) link.close();
 	});
 	const device = scope.use(
-		browser(function Dial() {
-			const { server, client } = createMockTransportPair(ALPN_07, {
-				latency,
-				stats: { estimatedSendRate: 2 * TOP },
-			});
-			if ((fault === "drop" || early) && links.length) server.hold();
-			links.push(server);
-			void Connection.accept({ transport: server, url, publish: source }).then(
-				(session) => {
-					if (scope.disposed) session.abort();
-					else sessions.push(session);
-				},
-				(error: unknown) => failures.push(error),
-			);
-			return client;
-		}),
+		browser(
+			function Dial() {
+				const { server, client } = createMockTransportPair(ALPN_07, {
+					latency,
+					stats: { estimatedSendRate: 2 * TOP },
+				});
+				if ((fault === "drop" || early) && links.length) server.hold();
+				links.push(server);
+				void Connection.accept({ transport: server, url, publish: source }).then(
+					(session) => {
+						if (scope.disposed) session.abort();
+						else sessions.push(session);
+					},
+					(error: unknown) => failures.push(error),
+				);
+				return client;
+			},
+			undefined,
+			output,
+		),
 	);
+	const muted = new Signal(unmute !== undefined);
 	const reload = new Reload({
 		url,
 		consume: origin,
@@ -437,9 +450,10 @@ async function replay({
 		origin,
 		name: NAME,
 		catalogFormat: "hang",
-		delay: Duration.millis(DELAY),
+		delay,
 		viewer: { viewers: reload.viewers },
 		video: { canvas: device.canvas, backend: "2d", visible: "always" },
+		audio: { muted },
 	});
 	scope.defer(() => player.close());
 	const signals = new Effect();
@@ -465,6 +479,8 @@ async function replay({
 	const frames: (Frame & { publisher: number })[] = [];
 	const display: Display[] = [];
 	const audible: Span[] = [];
+	// When each quantum sounds at the speaker, and the media in it.
+	const heard: { at: number; timestamp: number }[] = [];
 	const grants: number[] = [];
 	const jitter: number[] = [];
 	signals.watch(player.video.out.jitter, (delay) => {
@@ -548,8 +564,18 @@ async function replay({
 	// Finish advancing before teardown even if an individual driver fails.
 	const drivers = Promise.allSettled([
 		periodic(QUANTUM_MS, (at) => {
-			const output = device.quantum();
-			if (output) record(audible, samples(at), output);
+			const pcm = device.quantum();
+			if (!pcm) return;
+			record(audible, samples(at), pcm);
+			if (pcm[0] !== 0) heard.push({ at: at + output.latency, timestamp: mediaOf(pcm[0]) });
+		}),
+		...(output.change ? [output.change] : []).map(async ({ at, latency }) => {
+			await until(at);
+			output.latency = latency;
+		}),
+		...(unmute === undefined ? [] : [unmute]).map(async (at) => {
+			await until(at);
+			muted.set(false);
 		}),
 		periodic(REFRESH, paint),
 		disrupt(),
@@ -593,6 +619,7 @@ async function replay({
 		frames,
 		display,
 		audible,
+		heard,
 		grants,
 		jitter,
 		stages,
@@ -869,4 +896,120 @@ test("a video-only stall trips the freeze budget and a stuck live UI fails Never
 
 test.each(["goaway", "drop"] as const)("%s mid-GOP recovery", async (fault) => {
 	await replay({ duration: 3 * GOP, fault, early: true });
+});
+
+// How far the speaker trails each picture as it goes up, in ms, by the media in the sample sounding then.
+function lipSync({ frames, heard }: Pick<Row, "frames" | "heard">, from: number, to: number): number[] {
+	return frames
+		.filter(({ at }) => at >= from && at <= to)
+		.map(({ at, timestamp }) => {
+			const sounding = defined(heard.findLast((sample) => sample.at <= at));
+			expect(at - sounding.at).toBeLessThan(PACKET);
+			return timestamp - sounding.timestamp;
+		});
+}
+
+// A sample is known to its packet, and a picture to its frame and the refresh it waited for.
+const IN_SYNC = PACKET + FRAME + REFRESH;
+// Past the opening picture, which stands until the measured delay fills.
+const OPENED = START + GOP;
+const BLUETOOTH = [200, 250, 300];
+// Safari's output position leaves the device latency out. See `AudioBuffer`.
+const ENGINES = [
+	["Chrome", true],
+	["Safari", false],
+] as const;
+
+for (const [engine, stamped] of ENGINES) {
+	test.each(BLUETOOTH)(
+		`${engine}: a cold unmute onto a %i ms Bluetooth output never freezes the picture`,
+		async (latency) => {
+			const unmute = START + 2 * GOP;
+			const row = await replay({
+				duration: 8 * GOP,
+				delay: "auto",
+				unmute,
+				// The headset sleeps while nothing plays.
+				output: { latency: 0, stamped, change: { at: unmute, latency } },
+			});
+			if (!row) return;
+			const metrics = video({ ...row, from: OPENED });
+			expect(metrics.video_freezes_total).toBe(0);
+			// The picture eases back by the whole latency at 90% speed, then the two play together.
+			const settled = unmute + (latency + 2 * FRAME) / 0.1;
+			expect(Math.max(...lipSync(row, settled, row.to).map(Math.abs))).toBeLessThanOrEqual(IN_SYNC);
+			// It never waited longer than the output needs.
+			expect(Math.min(...row.heard.map(({ at }) => at))).toBeGreaterThanOrEqual(unmute + latency);
+		},
+	);
+
+	test.each(BLUETOOTH)(
+		`${engine}: playing audio moved to a %i ms Bluetooth output takes the picture with it`,
+		async (latency) => {
+			const change = START + 3 * GOP;
+			const row = await replay({
+				duration: 7 * GOP,
+				delay: "auto",
+				output: { latency: 20, stamped, change: { at: change, latency } },
+			});
+			if (!row) return;
+			const before = lipSync(row, OPENED, change - FRAME);
+			expect(Math.max(...before.map(Math.abs))).toBeLessThanOrEqual(IN_SYNC);
+			// Video holds once for the time the sound itself is late, rather than drifting out of sync.
+			const metrics = video({ ...row, from: OPENED });
+			expect(metrics.video_freezes_total).toBe(1);
+			expect(metrics.video_freeze_ms_max).toBeLessThanOrEqual(latency + FRAME + REFRESH);
+			const after = lipSync(row, change + 2 * latency, row.to);
+			expect(Math.max(...after.map(Math.abs))).toBeLessThanOrEqual(IN_SYNC);
+		},
+	);
+
+	test.each(BLUETOOTH)(
+		`${engine}: playing audio moved off a %i ms Bluetooth output brings the picture forward with it`,
+		async (latency) => {
+			const speaker = 20;
+			const change = START + 2 * GOP;
+			const row = await replay({
+				duration: 10 * GOP,
+				delay: "auto",
+				output: { latency, stamped, change: { at: change, latency: speaker } },
+			});
+			if (!row) return;
+			const before = lipSync(row, OPENED, change - FRAME);
+			expect(Math.max(...before.map(Math.abs))).toBeLessThanOrEqual(IN_SYNC);
+			expect(video({ ...row, from: OPENED }).video_freezes_total).toBe(0);
+			// Playback closes on the live edge by what the new output saves.
+			const trail = (at: number) => at - defined(row.frames.findLast((frame) => frame.at <= at)).timestamp;
+			expect(trail(change) - trail(row.to)).toBeGreaterThanOrEqual(latency - speaker - FRAME);
+			// The delay holds the old latency for five seconds. Within the stretch bound the sound and the
+			// picture then speed up as one, so they never part. Past it the picture jumps and the sound
+			// catches up at 110% speed.
+			const eased = latency - speaker <= STRETCH.asMillis();
+			const after = lipSync(row, change + (eased ? 2 * GOP : 7 * GOP), row.to);
+			expect(Math.max(...after.map(Math.abs))).toBeLessThanOrEqual(IN_SYNC);
+		},
+	);
+}
+
+test("a network rise under Bluetooth eases the picture and the speaker back together", async () => {
+	const rise = START + 3 * GOP;
+	const burst = 120;
+	const row = await replay({
+		duration: 8 * GOP,
+		delay: "auto",
+		output: { latency: 250, stamped: true },
+		// The path starts delivering in bursts, so the estimate rises and nothing about the device does.
+		arrivals: paced(8 * GOP)
+			.map((arrival) =>
+				arrival.at < rise ? arrival : { ...arrival, at: rise + Math.ceil((arrival.at - rise) / burst) * burst },
+			)
+			.filter(({ at }) => at < 8 * GOP),
+	});
+	if (!row) return;
+	expect(video({ ...row, from: OPENED }).video_freezes_total).toBe(0);
+	// Playback did trail the live edge by more for it.
+	const trail = (at: number) => at - defined(row.frames.findLast((frame) => frame.at <= at)).timestamp;
+	expect(trail(row.to) - trail(rise)).toBeGreaterThanOrEqual(FRAME);
+	const skew = lipSync(row, OPENED, row.to);
+	expect(Math.max(...skew.map(Math.abs))).toBeLessThanOrEqual(IN_SYNC);
 });
