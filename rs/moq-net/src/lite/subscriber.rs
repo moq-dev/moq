@@ -6356,11 +6356,14 @@ impl TrackServeRun {
 					let pending = request.as_mut().expect("request pending");
 					// Demand that arrives before the info goes upstream with it, the TRACK
 					// first. One that needs the info to say what it asks for waits for it.
+					// One asking for nothing yet, or gone again, leaves later demand to wait for.
 					let mut started = Ok(());
-					if pipelined.is_none()
-						&& let Poll::Ready(Some(pref)) = pending.poll_subscription_changed(waiter)
+					while pipelined.is_none()
+						&& started.is_ok() && let Poll::Ready(changed) = pending.poll_subscription_changed(waiter)
 					{
-						started = self.serve.pipeline(pref).map(|subscribing| *pipelined = subscribing);
+						if let Some(pref) = changed {
+							started = self.serve.pipeline(pref).map(|subscribing| *pipelined = subscribing);
+						}
 					}
 					// A lite-07 fill needs nothing from TRACK_INFO to go out, only to read its answer.
 					// It holds whole-group multi-group fills (so they go out as one bounded

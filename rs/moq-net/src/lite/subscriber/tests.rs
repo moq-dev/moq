@@ -96,6 +96,16 @@ fn start_answer(version: Version, largest: Option<lite::Largest>) -> lite::Subsc
 
 const VERSION: Version = Version::Lite05;
 
+/// Counts how often its waker was woken.
+#[derive(Default)]
+struct Wakes(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for Wakes {
+	fn wake(self: Arc<Self>) {
+		self.0.fetch_add(1, atomic::Ordering::Relaxed);
+	}
+}
+
 /// A pre-lite-05 relay's track, untimed, with a fetch of `key` queued on it.
 fn feed_fetch(key: u64) -> (track::Producer, kio::Pending<track::Fetching>, track::FillGroups) {
 	let info = track::Info::default().with_timescale(None).with_max_age(None);
@@ -739,13 +749,6 @@ fn feed_batch(
 /// another thread, is taken by that poll or wakes its owner: never left queued unseen.
 #[kio::test]
 async fn a_feed_fetch_readied_during_a_drain_is_not_lost() {
-	#[derive(Default)]
-	struct Wakes(std::sync::atomic::AtomicUsize);
-	impl std::task::Wake for Wakes {
-		fn wake(self: Arc<Self>) {
-			self.0.fetch_add(1, atomic::Ordering::Relaxed);
-		}
-	}
 	let start = crate::clock::Instant::now();
 	let clock = crate::clock::Deadlines::new(start);
 	let tail = kio::Producer::new(Tail::default());
@@ -779,13 +782,6 @@ async fn a_feed_fetch_readied_during_a_drain_is_not_lost() {
 
 #[kio::test]
 async fn an_abandoned_feed_fetch_wakes_its_owner_without_an_arrival() {
-	#[derive(Default)]
-	struct Wakes(std::sync::atomic::AtomicUsize);
-	impl std::task::Wake for Wakes {
-		fn wake(self: Arc<Self>) {
-			self.0.fetch_add(1, atomic::Ordering::Relaxed);
-		}
-	}
 	let start = crate::clock::Instant::now();
 	let clock = crate::clock::Deadlines::new(start);
 	let tail = kio::Producer::new(Tail::default());
@@ -4772,13 +4768,6 @@ async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
 /// keeps it is woken then, not by whatever happens to poll it next.
 #[kio::test]
 async fn a_recovery_wakes_its_keeper_once_its_last_stream_is_read() {
-	#[derive(Default)]
-	struct Wakes(std::sync::atomic::AtomicUsize);
-	impl std::task::Wake for Wakes {
-		fn wake(self: Arc<Self>) {
-			self.0.fetch_add(1, atomic::Ordering::Relaxed);
-		}
-	}
 	let version = Version::Lite07;
 	let responses = encode_responses(
 		version,
@@ -6276,6 +6265,49 @@ async fn a_subscribe_goes_out_with_its_track() {
 			"{version}: registered with its copy pending"
 		);
 		assert!((&mut waiting).now_or_never().is_none(), "{version}: no TRACK_INFO yet");
+	}
+}
+
+/// Demand that asks for nothing sends no SUBSCRIBE, and the demand after it, still ahead of
+/// the TRACK_INFO, wakes the track to send one.
+#[kio::test]
+async fn demand_after_an_empty_one_goes_out_with_its_track() {
+	for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new(), Vec::new()]);
+		let subscriber = pipelining(crate::driver::Transport::new(session.clone()), version);
+		let broadcast = crate::broadcast::Info::new().produce();
+		let mut dynamic = broadcast.requests();
+		let video = broadcast.consume().track("video").unwrap();
+		let mut nothing = video.subscribe(Subscription::default().with_ranges([]));
+		assert!((&mut nothing).now_or_never().is_none(), "waiting on the publisher");
+		let request = dynamic.requested_track().now_or_never().unwrap().expect("request");
+		let serve = TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber: subscriber.clone(),
+			path: Path::from_static("room"),
+			identity: None,
+			node: None,
+			name: "video".to_string(),
+			meta: false,
+		};
+		let mut run = TrackServeRun::new(serve, request);
+		let wakes = Arc::new(Wakes::default());
+		let waiter = kio::Waiter::new(std::task::Waker::from(wakes.clone()));
+		assert!(kio::Task::poll(&mut run, &waiter).is_pending());
+		assert!(sent(&session.log, 1).is_empty(), "{version}: nothing asked");
+
+		let before = wakes.0.load(atomic::Ordering::Relaxed);
+		let mut everything = video.subscribe(Subscription::default().prioritized(3));
+		assert!((&mut everything).now_or_never().is_none(), "waiting on the publisher");
+		assert!(
+			wakes.0.load(atomic::Ordering::Relaxed) > before,
+			"{version}: the demand never woke the track"
+		);
+		assert!(kio::Task::poll(&mut run, &waiter).is_pending());
+		let (msg, _) = sent_subscribe(&sent(&session.log, 1), version);
+		assert_eq!(msg.priority, 3, "{version}");
 	}
 }
 
@@ -8177,13 +8209,6 @@ async fn an_update_waiting_on_credit_still_reads_and_cancels() {
 			let urgent = serving
 				.serving
 				.subscribe(Some(Subscription::default().with_start(0).prioritized(5)));
-			#[derive(Default)]
-			struct Wakes(std::sync::atomic::AtomicUsize);
-			impl std::task::Wake for Wakes {
-				fn wake(self: Arc<Self>) {
-					self.0.fetch_add(1, atomic::Ordering::Relaxed);
-				}
-			}
 			let wakes = Arc::new(Wakes::default());
 			let counted = kio::Waiter::new(std::task::Waker::from(wakes.clone()));
 			assert!(serving.poll(&serve, &counted).is_pending());
