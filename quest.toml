@@ -1,7 +1,8 @@
 # Content-addressed tasks for the non-Rust checks. A local `just check` or `just ci` still picks
 # the modules a diff selects (sh/dispatch.sh) and runs these for them through `quest test`,
 # which skips a task, or a JS package, whose inputs match a pass this user recorded on this host
-# (~/.cache/quest/tasks). The merge queue runs each module's own command instead, uncached.
+# (~/.cache/quest/tasks) or one a task cache server holds (task_cache below). The merge queue runs
+# each module's own command instead, uncached.
 #
 # A task's digest is the dev shell's derivation, its `run`, and the files its `paths` and `inputs`
 # name, so they cover at least what selects its module in sh/dispatch.sh (sh/quest-tasks.test.py
@@ -13,6 +14,9 @@
 invalidate_all = ["justfile", "sh/local.sh", "sh/local.ts", "sh/quest.sh"]
 # The Nix the flake imports; flake.nix and flake.lock count already.
 shell = ["nix/"]
+# After a disk miss, look the digest up on the host's configured cache server, else Kixel Quest,
+# without credentials. Only a host holding a write token shares its own passes.
+task_cache = "public"
 
 # `quest land` regenerates a dropped PR's stale rs/Cargo.nix itself instead of handing it back.
 # Only the plan: the app fails when Cargo.lock, rs/crate-hashes.json, or the Hakari workspace-hack

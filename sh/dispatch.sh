@@ -530,7 +530,7 @@ files() {
 }
 
 # Whether a module's quest.toml task runs through `quest test`, which skips it
-# while its inputs match a pass this user recorded on this host: in the dev
+# while its inputs match a pass from this host or the shared cache: in the dev
 # shell with Nix and Quest on PATH. GitHub Actions runs each
 # module's own command instead, so the merge queue checks everything it
 # selects, as it does for a memo module, and so does a host toolchain.
