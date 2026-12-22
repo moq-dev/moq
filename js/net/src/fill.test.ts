@@ -97,6 +97,9 @@ const unwritable = {
 	createHeader: () => {
 		throw new Error("unwritable");
 	},
+	createMetadata: () => {
+		throw new Error("unwritable");
+	},
 	createGroup: () => {
 		throw new Error("unwritable");
 	},

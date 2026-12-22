@@ -5735,7 +5735,7 @@ impl Watching {
 	) -> super::standby::Standby {
 		let meta = track::Key {
 			name: name.name.clone(),
-			meta: true,
+			meta: Some(crate::meta::Format::Times),
 		};
 		// No source yet: the standby reports only quiet, once its patience runs out with the
 		// route still unanswered.
@@ -6211,7 +6211,7 @@ impl Judge<'_> {
 					let watch = rival.watches.entry(probe.id).or_insert_with(|| {
 						let meta = track::Key {
 							name: Arc::clone(name),
-							meta: true,
+							meta: Some(crate::meta::Format::Times),
 						};
 						super::rival::Watch::new(
 							source_track(source, &meta).map_err(broadcast::Unserved::error),
@@ -7051,7 +7051,7 @@ impl FrontServe {
 	/// track is never a probe, and its payload track stays one.
 	fn retire_probe(&self, name: &track::Key) {
 		if let Some(judging) = &self.judging
-			&& !name.meta
+			&& name.meta.is_none()
 		{
 			judging.remove(&name.name);
 		}
@@ -7324,7 +7324,7 @@ impl FrontServe {
 				// and a metadata track never has a standby.
 				let widest = match (&io.watch, &self.judging) {
 					(None, None) => None,
-					(None, Some(_)) if name.meta => None,
+					(None, Some(_)) if name.meta.is_some() => None,
 					_ => io.weak.poll_budget(waiter),
 				};
 				let copy = io.copy.as_ref().map(|(_, copy, _)| copy);
@@ -7356,7 +7356,7 @@ impl FrontServe {
 				// its own patience moves it on: the sweep the judge asked of it.
 				if io.sweep.sync()
 					&& let Some(widest) = widest
-					&& !name.meta
+					&& name.meta.is_none()
 				{
 					let owes = standby.as_ref().is_some_and(|(_, standby)| standby.owes());
 					let watching = standby.as_ref().map(|(watched, _)| *watched);
@@ -7383,7 +7383,7 @@ impl FrontServe {
 				}
 				// After the standby, as it stands once it read its reports.
 				if let Some(judging) = &self.judging
-					&& !name.meta
+					&& name.meta.is_none()
 				{
 					let probe = widest.map(|_| {
 						let owes = (io.watch.as_ref())

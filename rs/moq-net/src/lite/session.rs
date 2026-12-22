@@ -417,7 +417,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 			.then_some(crate::session::DirectSetup::Lite(peer_setup)),
 		params: direct_params,
 		kinds: version.has_datagram_tracks(),
-		meta: version.has_meta(),
+		meta: version.meta_format(),
 		live: Default::default(),
 		collect,
 	};

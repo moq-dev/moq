@@ -247,7 +247,7 @@ pub fn start(config: Config) -> Result<(Driver, crate::goaway::Handle), Error> {
 		setup: Some(crate::session::DirectSetup::Ietf(peer_setup.clone())),
 		params: subscribe.direct_params(),
 		kinds: false,
-		meta: false,
+		meta: None,
 		live: Default::default(),
 		collect,
 	};

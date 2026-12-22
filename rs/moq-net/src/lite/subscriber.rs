@@ -1969,7 +1969,7 @@ impl GroupRecv {
 				// GROUP_END without blocking or allocating; if more bytes are still on the wire,
 				// STOP_SENDING reaches the live publisher stream and it re-sends the cut span.
 				if self.subscriber.version.has_group_span()
-					&& let Some(end) = ingest.try_drain_end(&mut self.reader, group.compressed(), group.is_meta())
+					&& let Some(end) = ingest.try_drain_end(&mut self.reader, group.compressed(), group.handle().meta_format())
 					&& group.handle().check_end(end).is_ok()
 				{
 					reading.account(hdr.key..end, self.subscriber.runtime.now());
@@ -2324,11 +2324,15 @@ impl FrameIngest {
 						self.phase = IngestPhase::GroupEnd;
 						continue;
 					};
+					// A metadata FRAME without a size starts with its record type 1.
+					if group.handle().timestamps_only() && length != 1 {
+						return Poll::Ready(Err(Error::MalformedTrack));
+					}
 					self.phase = IngestPhase::Timing { size: Some(size) };
 				}
 				IngestPhase::GroupEnd => {
 					// A group starts at its first frame, so a stream from frame 0 carries one.
-					if self.empty && self.frame_start == 0 {
+					if self.empty && self.frame_start == 0 && !group.handle().timestamps_only() {
 						return Poll::Ready(Err(Error::MalformedTrack));
 					}
 					let delta = ready!(reader.poll_varint(waiter))?;
@@ -2465,7 +2469,7 @@ impl FrameIngest {
 		&mut self,
 		reader: &mut Reader<R, Version>,
 		compressed: bool,
-		meta: bool,
+		meta: Option<crate::meta::Format>,
 	) -> Option<u64> {
 		if self.records.is_some() || !self.framing.length_first {
 			return None;
@@ -2487,7 +2491,7 @@ impl FrameIngest {
 					max_ts = max_ts.max(header.info.timestamp.value());
 				}
 				// A metadata FRAME paused to admit has no payload behind it to skip.
-				if !meta {
+				if meta.is_none() {
 					skip = header.info.size;
 				}
 				IngestPhase::Length
@@ -2505,6 +2509,9 @@ impl FrameIngest {
 				IngestPhase::Length => match reader.poll_varint_maybe(&noop) {
 					Poll::Ready(Ok(Some(0))) => phase = IngestPhase::GroupEnd,
 					Poll::Ready(Ok(Some(length))) => {
+						if meta == Some(crate::meta::Format::Times) && length != 1 {
+							return None;
+						}
 						empty = false;
 						phase = IngestPhase::Timing { size: Some(length - 1) };
 					}
@@ -2536,11 +2543,11 @@ impl FrameIngest {
 						};
 					}
 					// A metadata FRAME has no payload to skip.
-					skip = if meta { 0 } else { size };
+					skip = if meta.is_some() { 0 } else { size };
 					phase = IngestPhase::Length;
 				}
 				IngestPhase::GroupEnd => {
-					if empty && self.frame_start == 0 {
+					if empty && self.frame_start == 0 && meta != Some(crate::meta::Format::Times) {
 						return None;
 					}
 					let Poll::Ready(Ok(delta)) = reader.poll_varint(&noop) else {
@@ -4916,9 +4923,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 			subscriber.version.has_datagram_tracks(),
 		);
 		// A metadata reader gets a copy of its own, filled by a metadata subscription.
-		if subscriber.version.has_meta() {
-			source.serve_meta();
-		}
+		source.serve_format(subscriber.version.meta_format());
 		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 		request.serve(&*source);
 		let _ = subscriber.sources.try_push(MintedSource {
