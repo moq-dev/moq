@@ -40,8 +40,8 @@ private suspend fun videoTrack(bc: BroadcastConsumer): Pair<String, Video> =
     }
 
 private suspend fun subscribe(url: String, broadcast: String) {
-    // insecure: the smoke relay uses a self-signed cert. `use` shuts the
-    // session down (graceful close) on the way out.
+    // insecure: the smoke relay uses a self-signed cert. `use` cancels
+    // the session on the way out: a subscriber has nothing to drain.
     Moq.connect(url, ClientConfig(tls = ClientTls(insecure = true))).use { moq ->
         // The first answer is the broadcast once it is announced, never null.
         moq.follow(broadcast).use { following ->
