@@ -4635,7 +4635,7 @@ impl SubscribeOnce {
 				None => accepted,
 			},
 			Err((err, retry)) => {
-				tracing::debug!(%err, "subscribe response error");
+				tracing::debug!(id = %request_id, broadcast = %crate::path::Rooted(this.origin.root(), broadcast_path), track = %track_name, %err, "subscribe response error");
 				// Refuse before waiting on the peer to acknowledge the cancellation.
 				if let Some(pending) = this.take_pending(request_id) {
 					pending.refuse(crate::track::Refusal::new(err.clone(), retry));

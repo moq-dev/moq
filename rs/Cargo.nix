@@ -18991,6 +18991,10 @@ rec {
             features = [ "test-util" ];
           }
           {
+            name = "tracing-subscriber";
+            packageId = "tracing-subscriber";
+          }
+          {
             name = "vt100";
             packageId = "vt100";
           }
