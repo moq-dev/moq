@@ -64,6 +64,10 @@ struct State<E: CatalogExt> {
 
 	/// What the MSF catalog declares.
 	msf: Msf,
+
+	/// The video rotation an imported file declared, while the catalog still holds it: the next
+	/// file replaces it, where one the caller set stays for a file that declares none.
+	imported_rotation: Option<f64>,
 }
 
 impl<E: CatalogExt> State<E> {
@@ -809,6 +813,7 @@ impl<E: CatalogExt> Producer<E> {
 				joins: 0,
 				revisions: Default::default(),
 				msf: Msf::default(),
+				imported_rotation: None,
 			})
 		});
 
@@ -950,6 +955,20 @@ impl<E: CatalogExt> Producer<E> {
 			undo: Undo::Internal,
 			unwinding: std::thread::panicking(),
 		})
+	}
+
+	/// Declare the rotation an imported file's video has in clockwise degrees, or `None` for upright
+	/// video, which clears only a rotation an earlier file declared.
+	pub(crate) fn import_rotation(&mut self, rotation: Option<f64>) -> crate::Result<()> {
+		let mut guard = self.edit()?;
+		let current = guard.state.catalog.video.rotation;
+		let imported = guard.state.imported_rotation.is_some() && guard.state.imported_rotation == current;
+		if rotation == current || (rotation.is_none() && !imported) {
+			return Ok(());
+		}
+		guard.state.imported_rotation = rotation;
+		guard.catalog_mut().video.rotation = rotation;
+		guard.commit()
 	}
 
 	/// Get a snapshot of the current catalog.

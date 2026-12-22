@@ -129,6 +129,7 @@ export interface FrameFormat {
 	 * track or not. {@link readFrames} takes it from the group it writes.
 	 */
 	meta?: boolean;
+	timestampsOnly?: boolean;
 }
 
 /**
@@ -149,6 +150,7 @@ export function frameDecoder({
 	compress = false,
 	lengthFirst = false,
 	meta = false,
+	timestampsOnly = false,
 }: FrameFormat): (c: Cursor) => WireFrame | GroupEnd {
 	if (meta && !lengthFirst) throw new Error("a metadata Group Stream needs moq-lite-07");
 	const timescale = scale === 0 ? undefined : Time.Timescale(scale);
@@ -163,11 +165,12 @@ export function frameDecoder({
 			const length = c.u53();
 			if (length === 0) {
 				// A group starts at its first frame, so a stream from frame 0 carries one.
-				if (implicit) throw malformed("GROUP_END before frame 0");
+				if (implicit && !timestampsOnly) throw malformed("GROUP_END before frame 0");
 				const end = prevTs + c.u62();
 				if (end > RESERVED) throw malformed(`GROUP_END at ${end}, past the largest group end`);
 				return { end };
 			}
+			if (timestampsOnly && length !== 1) throw malformed("unknown metadata record type");
 			size = length - 1;
 		}
 		const delta = timescale === undefined || implicit ? 0n : c.u62();
@@ -214,7 +217,8 @@ async function readEach(stream: Reader, producer: netGroup.Producer, format: Fra
 		...format,
 		start: producer.start,
 		frameStart: format.frameStart ?? hooks.groupOffset(producer),
-		meta: hooks.groupMeta(producer),
+		meta: !!hooks.groupMeta(producer),
+		timestampsOnly: hooks.groupMeta(producer) === "times",
 	});
 
 	// A plain reader can fail the compressed copy while we wait for more bytes. Check before
@@ -244,7 +248,12 @@ async function readEach(stream: Reader, producer: netGroup.Producer, format: Fra
 			if (done !== true) return undefined;
 			return frame.end;
 		}
-		if (frame.header) hooks.writeGroupHeader(producer, Time.received(frame.timestamp, producer.start), frame.size);
+		if (frame.header)
+			hooks.writeGroupHeader(
+				producer,
+				Time.received(frame.timestamp, producer.start),
+				hooks.groupMeta(producer) === "times" ? undefined : frame.size,
+			);
 		else if (frame.payload)
 			hooks.writeGroupFrame(
 				producer,

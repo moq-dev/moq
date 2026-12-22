@@ -348,7 +348,7 @@ function fakeCapture(feed: Feed) {
 			format: new Signal<Format>({ sampleRate: 48_000, channelCount: 1 }),
 			frames: new Signal({ subscribe: () => feed.stream }),
 		},
-		blocked: new Signal(false),
+		blocked: new Signal(undefined),
 	};
 }
 
@@ -1475,7 +1475,7 @@ test("settles when the codec settings can't resolve", async () => {
 			format: new Signal<Format>({ sampleRate: 48_000, channelCount: 1 }),
 			frames: new Signal(undefined),
 		},
-		blocked: new Signal(false),
+		blocked: new Signal(undefined),
 	};
 	const encoder = new Encoder("audio", {
 		capture: capture as never,
@@ -1514,7 +1514,7 @@ test("refuses a join that is not a positive duration", async () => {
 				format: new Signal<Format>({ sampleRate: 48_000, channelCount: 1 }),
 				frames: new Signal(undefined),
 			},
-			blocked: new Signal(false),
+			blocked: new Signal(undefined),
 		};
 		const encoder = new Encoder("audio", { capture: capture as never, config: { join } });
 		try {
@@ -1569,7 +1569,7 @@ test("settles while the capture waits on a gesture", async () => {
 	const capture = {
 		in: { source: new Signal(undefined) },
 		out: { root: new Signal(undefined), format: new Signal(undefined), frames: new Signal(undefined) },
-		blocked: new Signal(true),
+		blocked: new Signal<"gesture" | undefined>("gesture"),
 	};
 	const encoder = new Encoder("audio", { capture: capture as never });
 
@@ -1578,7 +1578,7 @@ test("settles while the capture waits on a gesture", async () => {
 		expect(encoder.settled.peek()).toBe(true);
 
 		// The gesture arrives, so a format is on its way: unsettled until it resolves.
-		capture.blocked.set(false);
+		capture.blocked.set(undefined);
 		await settle();
 		expect(encoder.settled.peek()).toBe(false);
 	} finally {

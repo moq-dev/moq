@@ -7,20 +7,21 @@ use crate::lite::test_transport::SinkSession;
 use crate::model::ProduceTest;
 use futures::FutureExt;
 
+/// The rest of a stream in one read, then its FIN.
+struct Once(Option<bytes::Bytes>);
+
+impl crate::transport::poll::Chunks for Once {
+	type Error = Error;
+	fn poll_read_chunk(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<bytes::Bytes>, Self::Error>> {
+		Poll::Ready(Ok(self.0.take()))
+	}
+	fn stop(&mut self, _: u32) {}
+}
+
 /// A metadata group dropped while its ingest waits to admit a header still finds the
 /// GROUP_END buffered behind it: no payload follows that header, so the drain skips none.
 #[test]
 fn a_paused_metadata_frame_drains_to_its_group_end() {
-	/// The rest of the stream in one read, then its FIN.
-	struct Once(Option<bytes::Bytes>);
-	impl crate::transport::poll::Chunks for Once {
-		type Error = Error;
-		fn poll_read_chunk(&mut self, _: &kio::Waiter, _: usize) -> Poll<Result<Option<bytes::Bytes>, Self::Error>> {
-			Poll::Ready(Ok(self.0.take()))
-		}
-		fn stop(&mut self, _: u32) {}
-	}
-
 	let version = Version::Lite07;
 	let info = crate::track::Info::default();
 	// Untimed headers each declaring 4 MiB, more than the whole stream holds, so skipping one
@@ -59,9 +60,61 @@ fn a_paused_metadata_frame_drains_to_its_group_end() {
 	}
 	assert!(matches!(ingest.phase, IngestPhase::Admit { .. }), "paused to admit");
 	assert!(
-		ingest.try_drain_end(&mut reader, false, true).is_some(),
+		ingest
+			.try_drain_end(&mut reader, false, Some(crate::meta::Format::Sizes))
+			.is_some(),
 		"the GROUP_END was lost"
 	);
+}
+
+/// A lite-08 metadata stream leads each record with its type, so it may end before any frame,
+/// and a leading varint past the known types is malformed rather than a length. The ingest and
+/// the drain of a dropped group agree on both.
+#[test]
+fn a_lite08_metadata_record_is_a_type() {
+	let version = Version::Lite08;
+	let info = crate::track::Info::timed();
+	// Each stream, and the end its GROUP_END names, or `None` when it is malformed.
+	for (stream, end) in [
+		(&[0, 5][..], Some(15)),
+		(&[1, 0, 5], Some(15)),
+		(&[1, 1, 3, 0, 5], Some(18)),
+		(&[2, 0, 5], None),
+		(&[1, 2, 3, 0, 5], None),
+	] {
+		let reader = || {
+			let bytes = bytes::Bytes::copy_from_slice(stream);
+			crate::coding::Reader::new(crate::transport::poll::Buffered::new(Once(Some(bytes))), version)
+		};
+		let ingest = || {
+			let framing = lite::Framing::new(&info, version);
+			FrameIngest::new(framing, false, 0, lite::Clock::new(version, 10, 0))
+		};
+		let track = crate::track::Producer::create(
+			Arc::new(crate::broadcast::Info::default()),
+			"test".into(),
+			info.clone(),
+			version.meta_format(),
+		);
+		let mut group = crate::recv::Group::new(track.create_empty(crate::group::Info { start: 10 }).unwrap());
+		let polled = ingest().poll(&mut reader(), &mut group, &kio::Waiter::noop());
+		match end {
+			Some(end) => assert!(
+				matches!(polled, Poll::Ready(Ok(Some(at))) if at == end),
+				"{stream:?}: {polled:?}"
+			),
+			None => assert!(
+				matches!(polled, Poll::Ready(Err(Error::MalformedTrack))),
+				"{stream:?}: {polled:?}"
+			),
+		}
+
+		// The drain reads only what is buffered, so buffer it first.
+		let mut reader = reader();
+		assert!(reader.poll_has_more(&kio::Waiter::noop()).is_ready());
+		let drained = ingest().try_drain_end(&mut reader, false, version.meta_format());
+		assert_eq!(drained, end, "{stream:?}");
+	}
 }
 
 /// A burst's answers naming the same largest position keep it ended if any says so, in

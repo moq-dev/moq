@@ -312,7 +312,7 @@ pub(crate) struct Direct {
 	pub queue: kio::Queue<DirectRequest>,
 	pub params: crate::origin::DirectParams,
 	pub kinds: bool,
-	pub meta: bool,
+	pub meta: Option<crate::meta::Format>,
 	/// The direct broadcasts still held, shared per path so repeat requests for one path
 	/// share its tracks' subscriptions (and, before lite-07, its datagram routing).
 	pub live: kio::Lock<crate::model::WeakCache<DirectKey, crate::model::broadcast::WeakConsumer>>,
@@ -772,9 +772,7 @@ impl Session {
 			.create_source(&path),
 			self.direct.kinds,
 		);
-		if self.direct.meta {
-			source.serve_meta();
-		}
+		source.serve_format(self.direct.meta);
 		let handlers = crate::model::broadcast::SourceHandlers::new(source.requests());
 		let consumer = source.consume();
 		let req = DirectRequest {

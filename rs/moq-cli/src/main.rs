@@ -732,7 +732,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 		args.echo.is_none() || args.catalog_format(&name) != moq_mux::catalog::CatalogFormat::Msf,
 		"--echo follows the hang catalog’s echo section, which the MSF catalog does not carry"
 	);
-	let (cluster, driver) = moq.cluster()?;
+	let (cluster, driver) = moq.cluster(&[])?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(driver.run());
 
@@ -773,7 +773,7 @@ async fn run_play(moq: MoqSide, args: play::Args, net: Net) -> anyhow::Result<()
 /// and the first endpoint to finish ends the process. A shutdown signal keeps
 /// accepted sessions serving through the configured drain window.
 async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Result<()> {
-	let (cluster, driver) = moq.cluster()?;
+	let (cluster, driver) = moq.cluster(&stages)?;
 	let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
 	tasks.spawn(boxed(|| driver.run()));
 	let mut finishing = Finishing::default();
@@ -2084,7 +2084,7 @@ mod tests {
 			"ts",
 		])
 		.expect("parse");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -2108,7 +2108,7 @@ mod tests {
 	async fn a_listener_without_auth_stops_startup() {
 		let invocation = Invocation::try_parse_from(["moq", "--listen-tcp-bind", "127.0.0.1:0", "import", "ts"])
 			.expect("parse TCP-only invocation");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -2148,7 +2148,7 @@ mod tests {
 			"ts",
 		])
 		.expect("parse TCP-only invocation");
-		let (cluster, driver) = invocation.moq.cluster().expect("create cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("create cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),
@@ -2191,7 +2191,7 @@ mod tests {
 			Invocation::try_parse_from(["moq", "--cluster-api-url", "https://api.example/peers", "import", "ts"])
 				.expect("parse");
 		assert!(invocation.moq.validate().is_ok());
-		let (cluster, driver) = invocation.moq.cluster().expect("cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("cluster");
 		tokio::spawn(driver.run());
 		let err = cluster
 			.clone()
@@ -2229,7 +2229,7 @@ mod tests {
 		])
 		.expect("parse");
 		invocation.moq.validate().expect("validate");
-		let (cluster, driver) = invocation.moq.cluster().expect("cluster");
+		let (cluster, driver) = invocation.moq.cluster(&[]).expect("cluster");
 		tokio::spawn(driver.run());
 		let net = Net {
 			quic: invocation.moq.quic.clone(),

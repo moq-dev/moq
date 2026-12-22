@@ -10,7 +10,7 @@ replacement track with a different display aspect does not end the recording.
 
 Non-goals: changing public `moq-mux` APIs or wire formats; carrying `tkhd.matrix`
 video rotation (tracked in
-[Carry video rotation across moq-mux containers](/quest/0.22.0/mux-container-rotation.md)).
+Carry video rotation across moq-mux containers).
 
 ## Plan
 
@@ -18,7 +18,7 @@ Decided 2026-12-22 (afk, /quest-afk): plan writing `pasp` on fMP4/MP4 video
 tracks (synthesized and CMAF passthrough when missing) and excluding `pasp`
 from `sample_entry` replacement checks in `0.22.0` (alternatives: fold into
 [moq-dev/moq#13095](https://github.com/moq-dev/moq/pull/13095) or
-[mux-container-rotation](/quest/0.22.0/mux-container-rotation.md)).
+mux-container-rotation).
 
 Verified locations (`rs/moq-mux/src/container/fmp4/`):
 
@@ -62,7 +62,7 @@ Steps:
      (mirroring PR `#13095`'s exclusion of display size in MKV's replacement
      check), so a replacement video track with a different aspect ratio
      continues the recording instead of failing with `Error::TrackChanged`.
-4. **Note overlap:** [Carry video rotation across moq-mux containers](/quest/0.22.0/mux-container-rotation.md)
+4. **Note overlap:** Carry video rotation across moq-mux containers
    also touches `rs/moq-mux/src/container/fmp4/mod.rs` and `fmp4/export.rs`
    for `tkhd.matrix`; keep changes scoped to `pasp` synthesis/normalization and
    `sample_entry`.
@@ -92,5 +92,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Carry video rotation across moq-mux containers](/quest/0.22.0/mux-container-rotation.md) - also edits `fmp4/mod.rs` and `fmp4/export.rs` for `tkhd.matrix`
 - [moq-dev/moq#13095](https://github.com/moq-dev/moq/pull/13095) - parent metadata export PR that filed `#13108`

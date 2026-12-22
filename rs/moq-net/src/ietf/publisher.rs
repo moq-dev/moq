@@ -2087,7 +2087,7 @@ impl Serving {
 							Ok(None) => return Poll::Ready(Ok(Subscribed::Withdrawn)),
 						};
 					let datagrams = serving_datagrams(request, &broadcast);
-					let track = broadcast.lookup(&request.msg.track_name, false);
+					let track = broadcast.lookup(&request.msg.track_name, None);
 					self.step = ServingStep::Resolved(Resolved {
 						broadcast,
 						step: ResolvedStep::Subscribe {
@@ -2362,7 +2362,7 @@ impl Serving {
 						}
 						let broadcast = &resolved.broadcast;
 						let datagrams = serving_datagrams(request, broadcast);
-						let track = broadcast.lookup(&request.msg.track_name, false);
+						let track = broadcast.lookup(&request.msg.track_name, None);
 						resolved.step = ResolvedStep::Subscribe {
 							track,
 							subscribe: SubscribeTrack::new(),
@@ -6276,7 +6276,7 @@ impl TrackStatusOpen {
 						}
 					};
 					let messages = super::request_stream::Messages::new(self.publisher.session.clone());
-					self.state = match broadcast.lookup(&self.track_name, false) {
+					self.state = match broadcast.lookup(&self.track_name, None) {
 						Ok(track) => TrackStatusState::Info {
 							broadcast,
 							query: track.info(),
