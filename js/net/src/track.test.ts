@@ -6,7 +6,7 @@ import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
 import { useManualClock } from "./clock.test-util.ts";
 import { Delivered } from "./delivered.ts";
 import { joinTick } from "./demand.ts";
-import { Runs } from "./drops.ts";
+import { DropSet, Runs } from "./drops.ts";
 import {
 	NotFound,
 	ProtocolViolation,
@@ -8856,4 +8856,26 @@ test.each([null, 50, 100])("a fold writes off only keys stale by their own succe
 						],
 		},
 	);
+});
+
+// The track settles a verdict it already carries, whoever repeats it, so its record never changes
+// until saying it again would keep the record longer. Mirrors the Rust
+// `a_verdict_the_track_already_carries_wakes_no_reader`.
+test("a received drop the track already carries changes nothing", () => {
+	const clock = manualTime(0);
+	const track = new TrackProducer("test", {});
+	const set = spyOn(DropSet.prototype, "set");
+	const say = (start: bigint, end: bigint) => {
+		set.mockClear();
+		hooks.dropTrackGroups(track, start, end, staleHole(500));
+		return set.mock.calls.map(([start, end]) => [start, end]);
+	};
+	expect(say(0n, 8n)).toEqual([[0n, 8n]]);
+	expect(say(0n, 8n)).toEqual([]);
+	expect(say(3n, 4n)).toEqual([]);
+	expect(say(0n, 9n)).toEqual([[8n, 9n]]);
+	clock.set(CACHE_WINDOW_MS / 2);
+	expect(say(0n, 9n)).toEqual([[0n, 9n]]);
+	set.mockRestore();
+	track.close();
 });

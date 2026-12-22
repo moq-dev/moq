@@ -165,7 +165,7 @@ async fn a_verdict_the_track_already_carries_wakes_no_reader() {
 	let mut parked = Readers::new(&track, 4).await;
 	let say = || {
 		track.drop_received(0..128, Vec::new());
-		track.give_up(0..128, track::Hole::stale(BUDGET));
+		track.give_up(128..192, track::Hole::stale(BUDGET));
 		track.skip_received(0..128)
 	};
 	let kept = say();
