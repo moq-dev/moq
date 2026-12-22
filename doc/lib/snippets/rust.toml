@@ -21,7 +21,7 @@ moq-net = { path = "../../rs/moq-net", features = ["async"] }
 moq-relay = { path = "../../rs/moq-relay" }
 moq-rtmp = { path = "../../rs/moq-rtmp" }
 moq-rtsp = { path = "../../rs/moq-rtsp" }
-moq-srt = { path = "../../rs/moq-srt" }
+moq-srt = { path = "../../rs/moq-srt", features = ["demux"] }
 moq-tokio = { path = "../../rs/moq-tokio" }
 moq-transcode = { path = "../../rs/moq-transcode", default-features = false }
 moq-video = { path = "../../rs/moq-video", default-features = false, features = ["capture"] }

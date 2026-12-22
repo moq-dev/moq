@@ -3774,6 +3774,7 @@ dependencies = [
  "arc-swap",
  "cfg_aliases",
  "core_affinity",
+ "foldhash",
  "futures",
  "kio",
  "libc",
@@ -4813,6 +4814,7 @@ dependencies = [
  "moq-mux",
  "moq-net",
  "moq-srt",
+ "moq-tokio",
  "rand 0.10.5",
  "swole",
  "thiserror 2.0.21",
@@ -4820,6 +4822,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tracing-test",
+ "url",
  "workspace-hack",
 ]
 

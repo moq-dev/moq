@@ -656,9 +656,9 @@ impl CacheUsage {
 	}
 }
 
-/// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC feed,
-/// one row per reason from zero. `unclaimed` is WebRTC traffic while no embedder
-/// takes the feed, which is every WebRTC datagram on a bare relay.
+/// Datagrams the QUIC port dropped instead of handing to QUIC or the WebRTC or SRT feed,
+/// one row per reason from zero. `unclaimed` is WebRTC or SRT traffic while no embedder
+/// takes its feed, which is every such datagram on a bare relay.
 fn encode_demux(encoder: &mut DescriptorEncoder, counters: &moq_tokio::quic::demux::Counters) -> std::fmt::Result {
 	counter(
 		encoder,

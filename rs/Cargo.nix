@@ -16292,6 +16292,10 @@ rec {
             packageId = "core_affinity";
           }
           {
+            name = "foldhash";
+            packageId = "foldhash";
+          }
+          {
             name = "kio";
             packageId = "kio";
             usesDefaultFeatures = false;
@@ -21461,6 +21465,12 @@ rec {
             features = [ "async" ];
           }
           {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
             name = "rand";
             packageId = "rand 0.10.5";
           }
@@ -21502,7 +21512,10 @@ rec {
           {
             name = "moq-srt";
             packageId = "moq-srt";
-            features = [ "_sim" ];
+            features = [
+              "_sim"
+              "demux"
+            ];
           }
           {
             name = "swole";
@@ -21517,6 +21530,10 @@ rec {
             packageId = "tracing-test";
           }
           {
+            name = "url";
+            packageId = "url";
+          }
+          {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
@@ -21528,10 +21545,12 @@ rec {
             "kuic/sim"
             "kio/sim"
           ];
+          "demux" = [ "dep:moq-tokio" ];
         };
         resolvedDefaultFeatures = [
           "_fuzz"
           "_sim"
+          "demux"
         ];
       };
       "moq-stats" = rec {
