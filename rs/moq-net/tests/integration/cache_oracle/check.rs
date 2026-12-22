@@ -302,13 +302,13 @@ fn verdicts(report: &Report) {
 	let truth = &report.truth;
 	for exchange in &report.exchanges {
 		let link = &exchange.link;
-		let mut named: Vec<std::ops::Range<u64>> = Vec::new();
+		// A publisher forgets giving up the starts no range holds any more, and answers afresh a
+		// range asking for them again.
+		let mut named = (!exchange.retired).then(Vec::new);
 		let mut end = None;
 		for verdict in &exchange.verdicts {
 			match verdict {
-				// A new range may ask again for starts the publisher forgot giving up, once no range
-				// held them, and is answered afresh.
-				Verdict::Start(..) => named.clear(),
+				Verdict::Start(..) => {}
 				Verdict::End(at) => {
 					assert!(truth.finished.is_some(), "{link}: ended a track its publisher did not");
 					let last = truth.groups.last_key_value().map_or(0, |(&start, _)| start + 1);
@@ -328,9 +328,9 @@ fn verdicts(report: &Report) {
 						"{link}: skipped {span:?}, which no publisher did"
 					);
 				}
-				Verdict::Drop(span) => once(link, &mut named, span),
+				Verdict::Drop(span) => once(link, named.as_mut(), span),
 				Verdict::Old(span, max_age) => {
-					once(link, &mut named, span);
+					once(link, named.as_mut(), span);
 					assert!(
 						exchange.live.iter().flatten().next().is_some(),
 						"{link}: gave up {span:?} as old to a reader with no max age"
@@ -353,8 +353,11 @@ fn verdicts(report: &Report) {
 	}
 }
 
-/// The ranges of a subscription are told of each start once.
-fn once(link: &str, named: &mut Vec<std::ops::Range<u64>>, span: &std::ops::Range<u64>) {
+/// The ranges of a subscription are told of each start once, where `named` counts them.
+fn once(link: &str, named: Option<&mut Vec<std::ops::Range<u64>>>, span: &std::ops::Range<u64>) {
+	let Some(named) = named else {
+		return;
+	};
 	let twice = named
 		.iter()
 		.find(|named| named.start < span.end && span.start < named.end);

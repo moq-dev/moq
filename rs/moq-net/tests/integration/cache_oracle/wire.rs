@@ -15,6 +15,8 @@ pub struct Exchange {
 	pub link: String,
 	/// The max age of each live join it ever asked for, `None` for one without a limit.
 	pub live: Vec<Option<Duration>>,
+	/// Whether an update retired a range.
+	pub retired: bool,
 	pub verdicts: Vec<Verdict>,
 }
 
@@ -46,10 +48,14 @@ pub fn groups(sender: &MockSession) -> Vec<u64> {
 pub fn exchanges(link: &str, reader: &MockSession) -> Vec<Exchange> {
 	let exchanges = reader.exchanges(SUBSCRIBE).into_iter();
 	exchanges
-		.map(|[asked, answered]| Exchange {
-			link: link.to_string(),
-			live: asks(&asked).expect("a whole SUBSCRIBE and its updates"),
-			verdicts: verdicts(&answered),
+		.map(|[asked, answered]| {
+			let (live, retired) = asks(&asked).expect("a whole SUBSCRIBE and its updates");
+			Exchange {
+				link: link.to_string(),
+				live,
+				retired,
+				verdicts: verdicts(&answered),
+			}
 		})
 		.collect()
 }
@@ -71,9 +77,11 @@ fn age(buf: &mut &[u8]) -> Option<Option<Duration>> {
 	Some(varint(buf)?.checked_sub(1).map(Duration::from_millis))
 }
 
-/// The max ages of the live joins in a SUBSCRIBE and the updates after it.
-fn asks(mut buf: &[u8]) -> Option<Vec<Option<Duration>>> {
+/// The max ages of the live joins in a SUBSCRIBE and the updates after it, and whether one of
+/// those retired a range.
+fn asks(mut buf: &[u8]) -> Option<(Vec<Option<Duration>>, bool)> {
 	let mut live = Vec::new();
+	let mut retired = false;
 	let mut subscribe = message(&mut buf)?;
 	let body = &mut subscribe;
 	varint(body)?;
@@ -93,6 +101,7 @@ fn asks(mut buf: &[u8]) -> Option<Vec<Option<Duration>>> {
 		let body = &mut update;
 		for _ in 0..varint(body)? {
 			varint(body)?;
+			retired = true;
 		}
 		ranges(body, &mut joins, &mut live)?;
 		for _ in 0..varint(body)? {
@@ -104,7 +113,7 @@ fn asks(mut buf: &[u8]) -> Option<Vec<Option<Duration>>> {
 			}
 		}
 	}
-	Some(live)
+	Some((live, retired))
 }
 
 fn ranges(body: &mut &[u8], joins: &mut Vec<bool>, live: &mut Vec<Option<Duration>>) -> Option<()> {
