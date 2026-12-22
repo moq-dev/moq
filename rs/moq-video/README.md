@@ -220,7 +220,8 @@ downloads it through I420 for you. Every frame carries a `Surface`, a
 or CPU `I420`). Match
 it to take a GPU path for a representation you recognize, and fall back to
 `Surface::into_i420()` for readback-capable surfaces. GPU-only
-`Surface::Vulkan` refuses CPU conversion. On macOS `Surface::into_pixel_buffer()`
+`Surface::Vulkan` refuses CPU conversion. A CUDA consumer copies a `Surface::Cuda`
+frame into its own device memory with `copy_to_device`. On macOS `Surface::into_pixel_buffer()`
 is the mirror: free for a hardware-decoded frame, an upload for a CPU one.
 `Surface::into_i420()` returns typed pixels with size and color intact;
 `I420::into_data()` explicitly extracts the packed bytes. `Surface::to_rgba(config)`

@@ -487,3 +487,83 @@ fn nvdec_to_nvenc_zero_copy() {
 	assert_eq!((last.width, last.height), (160, 120));
 	assert!(mae(last.y(), &expected) < 16, "transcoded Y plane corrupt");
 }
+
+/// A decoded frame copies into caller-owned memory at the caller's own pitch, byte
+/// for byte what the CPU download reads and nothing in the padding, and a buffer
+/// the frame would overrun is refused untouched.
+#[test]
+#[ignore = "requires NVIDIA NVDEC; run just rs nvidia"]
+fn nvdec_copies_to_caller_memory() {
+	use cudarc::driver::result;
+
+	const PADDING: u8 = 0xA5;
+	let (w, h) = (320u32, 240u32);
+	let mut encoder = Encoder::new(&EncodeConfig {
+		backend: EncodeBackend::Software,
+		..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
+	})
+	.unwrap();
+	let mut decoder = Nvdec::open(&Codec::H264.into(), &decode_config(None)).expect("NVDEC H.264 decoder");
+	encoder.cut().unwrap();
+	let mut decoded = Vec::new();
+	for encoded in encoder
+		.encode_all(&gradient_frame(&gradient_rgba(w, h), w, h, 0))
+		.unwrap()
+	{
+		decoded.extend(decoder.decode_all(encoded.payload, encoded.timestamp, true).unwrap());
+	}
+	decoded.extend(decoder.flush_all().unwrap());
+	let frame = decoded.first().expect("NVDEC produced no frames");
+	let Surface::Cuda(cuda) = &frame.surface else {
+		panic!("NVDEC produced a non-CUDA frame");
+	};
+
+	// A pitch NVDEC would not pick, so a copy at the source's pitch shears.
+	let pitch = 1000u32;
+	assert!(pitch > w && pitch != cuda.pitch);
+	let len = pitch as usize * h as usize * 3 / 2;
+	let ctx = CudaContext::new(cuda.device_ordinal()).unwrap();
+	ctx.bind_to_thread().unwrap();
+	let stream = ctx.new_stream().unwrap();
+	// SAFETY: a plain allocation, freed once below.
+	let ptr = unsafe { result::malloc_sync(len) }.unwrap();
+	// SAFETY: `ptr` is `len` bytes on the current context.
+	unsafe { result::memset_d8_sync(ptr, PADDING, len) }.unwrap();
+	let download = || {
+		let mut host = vec![0u8; len];
+		// SAFETY: `ptr` is `len` bytes on the current context.
+		unsafe { result::memcpy_dtoh_sync(&mut host, ptr) }.unwrap();
+		host
+	};
+
+	let dst = cuda::Destination { ptr, len, pitch };
+	for bad in [
+		cuda::Destination { len: len - 1, ..dst },
+		cuda::Destination { pitch: w - 1, ..dst },
+	] {
+		// SAFETY: `ptr` holds at least `bad.len` bytes that nothing else uses, on `stream`'s device.
+		unsafe { cuda.copy_to_device(bad, stream.cu_stream().cast()) }.expect_err("an overrun must be refused");
+	}
+	assert!(download().iter().all(|&byte| byte == PADDING), "a refused copy wrote");
+
+	// SAFETY: `ptr` is `len` bytes that nothing else uses, on `stream`'s device.
+	unsafe { cuda.copy_to_device(dst, stream.cu_stream().cast()) }.unwrap();
+	let host = download();
+	// SAFETY: allocated above, and every copy on it has completed.
+	unsafe { result::free_sync(ptr) }.unwrap();
+
+	let (w, h) = (w as usize, h as usize);
+	let expected = frame.surface.to_i420().unwrap();
+	let mut nv12 = expected.y().to_vec();
+	for (u, v) in expected.u().iter().zip(expected.v()) {
+		nv12.extend([u, v]);
+	}
+	assert_eq!(nv12.len(), w * h * 3 / 2);
+	for (index, (row, expected)) in host.chunks_exact(pitch as usize).zip(nv12.chunks_exact(w)).enumerate() {
+		assert!(row[..w] == *expected, "row {index} differs from the CPU download");
+		assert!(
+			row[w..].iter().all(|&byte| byte == PADDING),
+			"row {index} wrote into the padding"
+		);
+	}
+}
