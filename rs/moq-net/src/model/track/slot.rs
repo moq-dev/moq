@@ -254,7 +254,12 @@ impl Holdings for TrackState {
 		!self.data.upstream.anchors.received() && self.data.fills.read().has_handlers()
 	}
 
-	fn containing(&self, time: u64, _: Duration) -> Containing {
+	fn containing(&self, time: u64, budget: Duration) -> Containing {
+		if let Some(serving) = self.data.front.as_ref().and_then(super::super::resume::Consumer::serving)
+			&& let Some(placed) = serving.with_state(|state| Some(state?.read().containing(time, budget)))
+		{
+			return placed;
+		}
 		if self.data.upstream.starts_at_keys {
 			return Containing::At(time);
 		}

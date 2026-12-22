@@ -2426,6 +2426,9 @@ pub(crate) struct Handle {
 	track: track::Info,
 	cache: Arc<cache::Track>,
 	alive: Arc<Alive>,
+	/// SPIKE: set on a handle a front's logical track borrows from a route's copy: that copy
+	/// alone pays for, evicts, and aborts the group.
+	lent: Option<Arc<super::resume::Lent>>,
 }
 
 /// A group the track no longer caches, held without keeping it open or allocated, so a
@@ -2436,6 +2439,7 @@ pub(super) struct Detached {
 	track: track::Info,
 	cache: Arc<cache::Track>,
 	alive: Arc<Alive>,
+	lent: Option<Arc<super::resume::Lent>>,
 }
 
 impl Detached {
@@ -2447,6 +2451,7 @@ impl Detached {
 			track: self.track.clone(),
 			cache: self.cache.clone(),
 			alive: self.alive.clone(),
+			lent: self.lent.clone(),
 		};
 		(!handle.is_settled()).then_some(handle)
 	}
@@ -2459,6 +2464,7 @@ impl Detached {
 			track: self.track.clone(),
 			cache: self.cache.clone(),
 			alive: self.alive.clone(),
+			lent: self.lent.clone(),
 		};
 		(!handle.is_aborted()).then_some(handle)
 	}
@@ -2688,6 +2694,7 @@ impl Producer {
 				track,
 				cache,
 				alive,
+				lent: None,
 			},
 			stats: stats::Meter::default(),
 			timing: stats::Timing::default(),
@@ -3852,6 +3859,9 @@ impl Handle {
 	/// Abort the group without taking ownership of its writer.
 	// Sessions cancel a group while its writer is in a frame.
 	pub(crate) fn abort(&self, err: Error) -> Result<()> {
+		if self.lent.is_some() {
+			return Ok(());
+		}
 		self.close_aborted(err)?;
 		self.abandoned();
 		Ok(())
@@ -3916,6 +3926,9 @@ impl Handle {
 
 	/// Abort the copy unless it already ended, returning whether it did.
 	pub(super) fn abort_unfinished(&self, abort: impl Into<Abort>) -> bool {
+		if self.lent.is_some() {
+			return false;
+		}
 		if let Ok(state) = self.state.write()
 			&& state.outcome.frames().is_none()
 		{
@@ -4025,6 +4038,9 @@ impl Handle {
 	/// return the bytes freed: see [`GroupState::shed`]. Takes the group's lock, under the
 	/// track's.
 	pub(super) fn shed(&self, debt: u64, cap: u64) -> u64 {
+		if self.lent.is_some() {
+			return 0;
+		}
 		match self.state.write() {
 			Ok(mut state) => state.shed(debt, cap),
 			Err(_) => 0,
@@ -4034,6 +4050,9 @@ impl Handle {
 	/// Shed like [`Self::shed`] while the group still grows: a finished live edge is pinned,
 	/// what a new reader starts from.
 	pub(super) fn shed_growing(&self, debt: u64, cap: u64) -> u64 {
+		if self.lent.is_some() {
+			return 0;
+		}
 		match self.state.write() {
 			Ok(mut state) if state.outcome.frames().is_none() => state.shed(debt, cap),
 			_ => 0,
@@ -4044,6 +4063,9 @@ impl Handle {
 	/// arriving cannot be shed, so a copy holding one is aborted with `Error::Stream(StreamError::Evicted)`
 	/// instead: only a publisher leaving frames unfinished loses the group itself.
 	pub(super) fn shed_all(&self) {
+		if self.lent.is_some() {
+			return;
+		}
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
@@ -4056,6 +4078,9 @@ impl Handle {
 	/// Shed the frames this copy's fastest reader took, see [`GroupState::shed_taken`]. A copy
 	/// no reader holds keeps the rest: one not yet handed out is still owed downstream.
 	pub(super) fn shed_taken(&self) {
+		if self.lent.is_some() {
+			return;
+		}
 		let Ok(mut state) = self.state.write() else {
 			return;
 		};
@@ -4075,6 +4100,9 @@ impl Handle {
 	/// copy no reader held yet keeps every frame when it starts past frame 0, such as a flight
 	/// waiting for its first rider. A no-op unless it [`reflies`](Self::reflies).
 	pub(super) fn shed_read(&self, debt: u64, cap: u64) -> u64 {
+		if self.lent.is_some() {
+			return 0;
+		}
 		// Before the write guard, which these read through the state.
 		let (owed, held) = (self.owed(), self.held());
 		let Ok(mut state) = self.state.write() else {
@@ -4101,6 +4129,9 @@ impl Handle {
 	/// (Tier 0), only what a writer that ran past its pacing left beyond it. Returns the bytes
 	/// freed. A no-op unless it [`reflies`](Self::reflies).
 	pub(super) fn shed_lag(&self, debt: u64, cap: u64) -> u64 {
+		if self.lent.is_some() {
+			return 0;
+		}
 		let Ok(mut state) = self.state.write() else {
 			return 0;
 		};
@@ -4115,6 +4146,9 @@ impl Handle {
 	/// joining at frame 0 boards a flight from there instead. A head larger than `debt` stays,
 	/// carrying the debt over as a whole group does, so a small write never costs one.
 	pub(super) fn drop_warm(&self, debt: u64) -> u64 {
+		if self.lent.is_some() {
+			return 0;
+		}
 		let Ok(mut state) = self.state.write() else {
 			return 0;
 		};
@@ -4350,6 +4384,9 @@ impl Handle {
 	}
 
 	pub(super) fn close_aborted(&self, abort: impl Into<Abort>) -> Result<()> {
+		if self.lent.is_some() {
+			return Ok(());
+		}
 		self.commit_abort(modify(&self.state)?, abort);
 		Ok(())
 	}
@@ -4416,7 +4453,18 @@ impl Handle {
 			track: self.track.clone(),
 			cache: self.cache.clone(),
 			alive: self.alive.clone(),
+			lent: self.lent.clone(),
 		}
+	}
+
+	pub(super) fn is_lent(&self) -> bool {
+		self.lent.is_some()
+	}
+
+	/// Borrow this group for a front's logical track.
+	pub(super) fn lend(mut self, lent: Arc<super::resume::Lent>) -> Self {
+		self.lent = Some(lent);
+		self
 	}
 
 	/// This group's [`Fate`], readable after the group and its frames are gone.
@@ -4628,6 +4676,9 @@ impl Handle {
 	/// group's inflated copy as far as it is built), used by the track to size this group
 	/// as an eviction victim.
 	pub(super) fn cache_size(&self) -> u64 {
+		if self.lent.is_some() {
+			return 0;
+		}
 		let state = self.state.read();
 		state.charge.size()
 			+ state
@@ -4673,6 +4724,9 @@ impl Handle {
 	/// Enter the group into the evictable population: demoted from the live edge,
 	/// or inserted behind it. Idempotent; a no-op once the group is closed.
 	pub(super) fn cache_demote(&self) {
+		if self.lent.is_some() {
+			return;
+		}
 		if let Ok(mut state) = self.state.write() {
 			state.charge.demote();
 			if let Some(content) = &state.content {
@@ -4684,6 +4738,9 @@ impl Handle {
 	/// Stop billing the session for this copy as it leaves the cache, though it lives on for
 	/// its holders, unless a sibling copy sharing its frames is still the live edge.
 	pub(super) fn cache_leave_edge(&self) {
+		if self.lent.is_some() {
+			return;
+		}
 		if let Ok(mut state) = self.state.write() {
 			state.charge.leave_edge();
 			if let Some(content) = &state.content {
@@ -4695,6 +4752,9 @@ impl Handle {
 	/// Bill the group to its session's live edges: its track's newest, which eviction never
 	/// takes. Idempotent; a no-op once demoted or closed.
 	pub(super) fn cache_promote(&self) {
+		if self.lent.is_some() {
+			return;
+		}
 		if let Ok(mut state) = self.state.write() {
 			state.charge.promote();
 			if let Some(content) = &state.content {
@@ -4709,6 +4769,9 @@ impl Handle {
 	/// takes the write guard, as demoting does. A no-op once the group is closed, whose
 	/// charge cleared every mark.
 	pub(super) fn cache_mark(&self, mark: cache::Mark, on: bool) {
+		if self.lent.is_some() {
+			return;
+		}
 		match mark {
 			cache::Mark::Held => {
 				let state = self.state.read();
@@ -4780,7 +4843,7 @@ impl Handle {
 	}
 
 	fn consumer(&self, state: kio::Consumer<ChannelState>) -> Consumer {
-		Consumer {
+		let consumer = Consumer {
 			info: self.info,
 			delivery: Arc::new(Delivery {
 				timescale: self.track.timescale,
@@ -4814,6 +4877,13 @@ impl Handle {
 			carry: None,
 			idle: None,
 			parked: false,
+		};
+		match &self.lent {
+			Some(lent) => {
+				let handoff = consumer.handoff();
+				consumer.with_recover(lent.recover(self.info.start, handoff))
+			}
+			None => consumer,
 		}
 	}
 

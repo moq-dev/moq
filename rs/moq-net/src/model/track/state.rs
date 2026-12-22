@@ -3381,7 +3381,7 @@ impl TrackState {
 	/// eviction. Published groups reach arrival-order subscribers. A fetched backfill
 	/// is served by key only. A group counts as content only once [`Self::reveal`]
 	/// reports its first frame or finish.
-	fn insert_group(&mut self, group: &group::Handle, placement: Placement, filled: bool) {
+	pub(super) fn insert_group(&mut self, group: &group::Handle, placement: Placement, filled: bool) {
 		let visible = placement != Placement::Backfill;
 		self.latch_settled();
 		let key = group.start;
@@ -3389,7 +3389,9 @@ impl TrackState {
 		if visible {
 			self.data.contents.remove(key);
 		}
-		group.register_content(&self.data.contents);
+		if !group.is_lent() {
+			group.register_content(&self.data.contents);
+		}
 		self.data.next_stamp = self.data.next_stamp.wrapping_add(1);
 		let stamp = self.data.next_stamp;
 

@@ -1024,6 +1024,9 @@ pub(crate) struct CacheState {
 	// both of which pressure passes over; see [`kept`].
 	pins: kept::Pins,
 	floor: kept::Floor,
+	/// SPIKE: on a front's logical track, the routes feeding it: a range places against the
+	/// serving copy, since this cache holds only the groups readers asked for.
+	front: Option<super::resume::Consumer>,
 }
 
 /// The channel's type fixes the backend before the first reader can join. Only handles
@@ -1120,6 +1123,7 @@ pub(super) use reuse::{Check as ReuseCheck, Recent};
 	expect(dead_code, reason = "only ranked reads consult the memo")
 )]
 mod proven;
+mod shared;
 mod slot;
 mod spans;
 mod state;

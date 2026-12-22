@@ -1747,7 +1747,6 @@ impl Subscriber {
 	}
 
 	/// This subscriber's range keyed `key` as resolved here; see [`Self::resolved_keys`].
-	#[cfg(test)]
 	pub(crate) fn resolved_range(&mut self, key: u64) -> Option<Resolved> {
 		self.resolved_keys([key]).pop().flatten()
 	}

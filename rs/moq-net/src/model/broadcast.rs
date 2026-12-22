@@ -170,7 +170,7 @@ struct BroadcastData {
 
 /// A front serves only logical tracks. Keep one queue of the right type, so each
 /// pending lookup carries only what its handler will take.
-type Routed = (track::RouteRequest, super::resume::Producer);
+type Routed = (track::Request, super::resume::Producer);
 type Queue<T> = RequestQueue<track::Key, T>;
 type TrackRequests = Backend<Queue<track::Request>, Queue<Routed>>;
 
@@ -1629,7 +1629,7 @@ impl Consumer {
 			}
 			Backend::Routed(queue) => {
 				let routes = super::resume::Producer::new();
-				let request = track::RouteRequest::new(self.info.clone(), key.clone(), routes.consume());
+				let request = track::Request::new(self.info.clone(), key.clone());
 				let resolved = request.peek().join(subscription);
 				queue
 					.insert(key.clone(), (request, routes))

@@ -5585,6 +5585,8 @@ struct TrackIo {
 	ready: Arc<crate::util::QueueWake<track::Key>>,
 	park: kio::Park,
 	logical: Logical,
+	/// SPIKE: what fills the logical track from the serving copy, once accepted.
+	feed: Option<super::resume::Feed>,
 	/// Whether anyone reads the logical track.
 	weak: track::TrackWeak,
 	/// Which copy serves the track, and how it ends; see [`super::resume`].
@@ -6288,10 +6290,10 @@ impl Drop for JudgeTask {
 /// The logical track the front answers its readers with.
 enum Logical {
 	/// Until the first copy says what it is.
-	Requested(track::RouteRequest),
+	Requested(track::Request),
 	/// Accepted with that copy's info. Nothing writes it: its readers read the serving
 	/// route's copy through `routes`.
-	Accepted(track::RouteProducer),
+	Accepted(track::Producer),
 	/// Finished, aborted, or refused.
 	Ended,
 }
@@ -6302,7 +6304,7 @@ impl Logical {
 		if let Self::Requested(_) = self
 			&& let Self::Requested(request) = std::mem::replace(self, Self::Ended)
 		{
-			*self = Self::Accepted(request.accept(info));
+			*self = Self::Accepted(request.stage(info).commit());
 		}
 	}
 }
@@ -6323,6 +6325,16 @@ impl TrackIo {
 		self.ready.wake_by_ref();
 		if let Some(info) = asked.info.clone() {
 			self.logical.accept(info);
+		}
+		if self.feed.is_none()
+			&& let Logical::Accepted(accepted) = &self.logical
+		{
+			accepted.received();
+			self.feed = Some(super::resume::Feed::new(
+				accepted.clone(),
+				self.weak.clone(),
+				self.routes.consume(),
+			));
 		}
 		self.routes.splice(asked.copy.clone(), asked.staged);
 		self.copy = Some((asked.source, asked.copy, asked.query));
@@ -6347,9 +6359,17 @@ impl TrackIo {
 			Logical::Accepted(accepted) => {
 				let result = result.map_err(|refusal| refusal.error().clone());
 				match &result {
-					Ok(()) => accepted.finish(),
+					Ok(()) => {
+						if let Some(feed) = &mut self.feed {
+							feed.poll(&kio::Waiter::noop());
+						}
+						let _ = accepted.finish_shared();
+					}
 					// A failed track refuses newcomers too, so they ask afresh.
-					Err(err) => accepted.abort(err.clone()),
+					Err(err) => {
+						self.feed = None;
+						let _ = accepted.abort(err.clone());
+					}
 				};
 				self.routes.end(result);
 			}
@@ -6445,6 +6465,7 @@ struct InFlight {
 	// before the copy's info arrived, the query holding its copy, and the copy's
 	// subscription, which follows their demand as it did while the front served it.
 	logical: Logical,
+	feed: Option<super::resume::Feed>,
 	query: track::Resolving,
 	held: Option<super::resume::Held>,
 }
@@ -6488,7 +6509,7 @@ impl InFlight {
 		match self.logical {
 			Logical::Requested(request) => request.reject(Error::Stream(crate::StreamError::Cancel)),
 			Logical::Accepted(accepted) => {
-				accepted.abort(Error::Stream(crate::StreamError::Cancel));
+				let _ = accepted.abort(Error::Stream(crate::StreamError::Cancel));
 			}
 			Logical::Ended => {}
 		}
@@ -6531,7 +6552,7 @@ impl Drop for FrontServeRun {
 	fn drop(&mut self) {
 		let close = |logical: &mut Logical| {
 			if let Logical::Accepted(accepted) = std::mem::replace(logical, Logical::Ended) {
-				accepted.abort(Error::Closed);
+				let _ = accepted.abort(Error::Closed);
 			}
 		};
 		match &mut self.state {
@@ -6596,6 +6617,9 @@ impl kio::Task for FrontServeRun {
 				}
 			}
 			follow_demand(&mut io.held, None, &io.weak, &io.routes, waiter);
+			if let Some(feed) = &mut io.feed {
+				feed.poll(waiter);
+			}
 			match io.weak.poll_unwanted(waiter) {
 				Poll::Pending => in_flight.push(io),
 				Poll::Ready(_) => io.release(),
@@ -6640,7 +6664,7 @@ fn pick<'a>(
 enum FrontStep {
 	Answer(Answer),
 	/// Boxed, as it dwarfs every other step.
-	Assigned(Box<(track::RouteRequest, super::resume::Producer)>),
+	Assigned(Box<(track::Request, super::resume::Producer)>),
 	Resolved(Result<broadcast::Consumer, Error>),
 	SourceClosed(u64),
 	Info(track::Key, u64, Result<track::Info, Error>),
@@ -7283,6 +7307,9 @@ impl FrontServe {
 					}
 				}
 				follow_demand(&mut io.held, None, &io.weak, &io.routes, waiter);
+				if let Some(feed) = &mut io.feed {
+					feed.poll(waiter);
+				}
 				// Settled once the copy closes: a group still open below a declared end is
 				// owed until then, and a session closing first means it never came.
 				if let Some((source, copy, _)) = &io.copy
@@ -7790,6 +7817,7 @@ impl kio::Task for FrontServe {
 									weak,
 									routes,
 									logical,
+									feed,
 									held,
 									..
 								} = io;
@@ -7798,6 +7826,7 @@ impl kio::Task for FrontServe {
 									routes,
 									end: err.clone(),
 									logical,
+									feed,
 									query,
 									held,
 								});
@@ -7847,6 +7876,7 @@ impl kio::Task for FrontServe {
 							park: Default::default(),
 							weak: request.weak(),
 							logical: Logical::Requested(request),
+							feed: None,
 							routes,
 							query: None,
 							staged: None,

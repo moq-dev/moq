@@ -18,6 +18,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use proptest::prelude::*;
+use proptest::strategy::ValueTree as _;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 
 use super::origin::{Producer, RouteInfo};
@@ -1295,4 +1296,47 @@ fn regressions() {
 			panic!("{name}: {err}");
 		}
 	}
+}
+
+/// SPIKE: run every regression and `MOQ_RESUME_CASES` random cases, listing each failure
+/// rather than stopping at the first.
+#[test]
+#[ignore = "spike report"]
+fn report() {
+	let caught = |case: &Case| {
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(case)))
+			.unwrap_or_else(|panic| {
+				let what = panic
+					.downcast_ref::<String>()
+					.cloned()
+					.or_else(|| panic.downcast_ref::<&str>().map(|what| what.to_string()));
+				Err(TestCaseError::fail(format!("PANIC {}", what.unwrap_or_default())))
+			})
+	};
+	let cases: Vec<Regression> =
+		serde_json::from_str(include_str!("../../../../vectors/resume-model/regressions.json")).unwrap();
+	let mut failed = 0;
+	for Regression { name, case, .. } in &cases {
+		if let Err(err) = caught(case) {
+			failed += 1;
+			eprintln!("FAIL {name}: {err}");
+		}
+	}
+	eprintln!("REGRESSIONS {failed} of {} failed", cases.len());
+	let setting = |name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
+	let count = setting("MOQ_RESUME_CASES", 256);
+	let mut runner = TestRunner::new(Config {
+		rng_seed: RngSeed::Fixed(setting("MOQ_RESUME_SEED", 0x6d6f71)),
+		failure_persistence: None,
+		..Default::default()
+	});
+	let mut failed = 0;
+	for index in 0..count {
+		let case = case().new_tree(&mut runner).unwrap().current();
+		if let Err(err) = caught(&case) {
+			failed += 1;
+			eprintln!("RANDOM {index}: {err}");
+		}
+	}
+	eprintln!("RANDOM {failed} of {count} failed");
 }

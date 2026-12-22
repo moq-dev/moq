@@ -889,6 +889,8 @@ mod subscriber;
 
 use copy::{Below, Copy, Retain, Retains, Serving, Span, Sub, copy_failed, raised, route_lost};
 pub(super) use fetch::Fetching;
+mod feed;
+pub(super) use feed::{Feed, Lent};
 use fold::{AskedRange, Fold, Mirrored, asked, mirrored_window, split, widens};
 #[cfg(test)]
 use reader::Resumed;
