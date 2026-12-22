@@ -805,6 +805,8 @@ export class Requests {
 	 * A key another group holds is replaced: the new group takes the slot, and readers already
 	 * draining the old one keep it. The same broadcast, track, and group key always name the same
 	 * content, and nothing checks it, as with {@link Producer.appendGroup}.
+	 *
+	 * It throws once the track is released, even while this handle still answers fills of its history.
 	 */
 	createGroup(frame: Frame): GroupProducer {
 		this.#open();

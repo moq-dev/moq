@@ -1678,6 +1678,42 @@ async fn a_dropped_track_serves_history_below_its_edge() {
 	assert_eq!(kept.fetch_group(2, None).await.unwrap().start, 2);
 }
 
+/// A released track's handler answers fills below the cut, but its other writes are refused.
+/// Mirrored by the JS "a released track takes fills below its cut but no other writes from its handler".
+#[kio::test]
+#[cfg(feature = "async")]
+async fn a_released_track_takes_fills_but_no_other_writes() {
+	for finished in [false, true] {
+		let producer = Info::new().produce();
+		let consumer = producer.consume();
+		let track = producer.create_track("video", kept_info()).unwrap();
+		let fills = track.requests();
+		track.create_group(keyed(5)).unwrap().finish().unwrap();
+		if finished {
+			drop(track.finish().unwrap());
+		} else {
+			drop(track);
+		}
+
+		for key in [2, 5, 6] {
+			assert!(matches!(fills.create_group(keyed(key)), Err(Error::Closed)));
+			let info = crate::frame::Info {
+				timestamp: crate::Timestamp::unscaled(key),
+				size: 1,
+			};
+			assert!(matches!(fills.create_frame(info), Err(Error::Closed)));
+		}
+
+		// Nothing refused was cached, so the fetch still asks the handler, whose fill lands.
+		let missing = consumer.track("video").unwrap().fetch_group(2, None);
+		let fill = fills.requested_fill().await.unwrap().expect("still serving history");
+		let mut group = fill.accept(2, None).unwrap().expect("below the cut");
+		group.write_frame(keyed(2)).unwrap();
+		group.finish().unwrap();
+		assert_eq!(missing.await.unwrap().start, 2);
+	}
+}
+
 /// A peer's read of a dropped track reaching far past where it was cut asks its handler only
 /// for the history below the cut, so a store answering key by key never walks the rest, and
 /// the read ends as the track did once that history is served.

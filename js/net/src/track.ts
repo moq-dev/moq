@@ -4142,16 +4142,17 @@ export class Producer {
 		}
 	}
 
-	// Whether a group may still be written at `key`: while the track is open, or below where a
+	// Whether a fill may still be written at `key`: while the track is open, or below where a
 	// release cut it while its history is served.
 	#takes(key: bigint): boolean {
 		if (this.#state.closed.peek() === undefined) return true;
 		return this.#servesHistory && this.#edge !== undefined && key < this.#edge;
 	}
 
-	// Refuse a write once the track is closed, but for its history, or at or past its declared end.
-	#writable(key: bigint): void {
-		if (!this.#takes(key)) throw new Error("track is closed");
+	// Refuse a write once the track is closed, but for a `fill` of its history, or at or past its
+	// declared end. Mirrors the Rust `Writer::admit_group`.
+	#writable(key: bigint, fill = false): void {
+		if (fill ? !this.#takes(key) : this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 		const end = this.#state.end.peek()?.at;
 		if (end !== undefined && key >= finalKey(end)) {
 			throw new Error(`sequence ${key} is at or past the track's end ${end.group}/${end.frame}`);
@@ -4416,7 +4417,7 @@ export class Producer {
 		}: { fetched?: boolean; replace?: boolean; first?: boolean } = {},
 	): GroupProducer {
 		checkKey(key);
-		this.#writable(key);
+		this.#writable(key, fetched);
 		// A skip says the key will never be produced, so it is final. A drop is not: a
 		// publisher may re-create a group it cut or aborted.
 		this.#refuseSkipped(key);

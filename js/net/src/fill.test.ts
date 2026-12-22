@@ -743,6 +743,30 @@ test("fill: a released track's history serves a fetch below its cut, and nothing
 	broadcast.close();
 });
 
+// Mirrors the Rust `a_released_track_takes_fills_but_no_other_writes`.
+test("fill: a released track takes fills below its cut but no other writes from its handler", async () => {
+	for (const finished of [false, true]) {
+		const { broadcast, track } = resumed(5n);
+		const requests = track.requests();
+		if (finished) track.finish();
+		track.close();
+
+		const payload = enc.encode("late");
+		for (const key of [2n, 5n, 6n]) {
+			const timestamp = Timestamp.unscaled(key);
+			expect(() => requests.createGroup({ payload, timestamp })).toThrow("track is closed");
+			expect(() => requests.createFrame({ size: payload.byteLength, timestamp })).toThrow("track is closed");
+		}
+
+		// Nothing refused was cached, so the fetch still asks the handler, whose fill lands.
+		const fills = respond(requests, new Map([[2n, ["old"]]]));
+		expect(await frames(await wireOf(broadcast).fetchGroup("video", 2n))).toEqual(["old"]);
+		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[2n, 3n]]);
+		requests.close();
+		broadcast.close();
+	}
+});
+
 test("fill: an aborted group records nothing, so a fetch of it asks the handler again", async () => {
 	const { broadcast, track } = resumed(5n);
 	const requests = track.requests();
