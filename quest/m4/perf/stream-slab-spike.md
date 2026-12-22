@@ -2,13 +2,13 @@
 
 ## Goal
 
-A measured verdict on whether replacing `moq-net`'s `frame/segment.rs` and `COPY_WHOLE` path with a split append-only `StreamSlab` or packed small-frame blocks meaningfully improves retained heap, cross-core refcount contention, or relay throughput once the [relay fast-path spike](/quest/0.22.x/relay-fast-path-spike.md) settles the fanout direction. The spike is a draft PR that never merges: it compares all three storage designs on `backing`, `evicted`, and relay `chat`/`fanout`, checks lone-live-frame slab pinning, and delivers a clear keep/drop recommendation with numbers.
+A measured verdict on whether replacing `moq-net`'s `frame/segment.rs` and `COPY_WHOLE` path with a split append-only `StreamSlab` or packed small-frame blocks meaningfully improves retained heap, cross-core refcount contention, or relay throughput, now that the [relay fast-path spike](/quest/m4/relay-fast-path/README.md#spike-verdict) chose to build the fanout ring. The spike is a draft PR that never merges: it compares all three storage designs on `backing`, `evicted`, and relay `chat`/`fanout`, checks lone-live-frame slab pinning, and delivers a clear keep/drop recommendation with numbers.
 
 Non-goals: changing public `Bytes` APIs (`Frame::payload` at `rs/moq-net/src/model/frame.rs:88-93`, `Consumer::poll_read_chunk` at `rs/moq-net/src/model/frame.rs:1739`); introducing `crossbeam-epoch`; discarding the Verus proof on `frame/segment.rs` ([moq-dev/moq#12616](https://github.com/moq-dev/moq/pull/12616)) before benchmark numbers prove a clear win.
 
 ## Plan
 
-Decided 2026-12-22 (maintainer, `/quest-import` triage): ✅ plan `#13170` as a separate bench-gated spike in `m4` waiting on [relay-fast-path-spike](/quest/0.22.x/relay-fast-path-spike.md) (claimed by [moq-dev/moq#13172](https://github.com/moq-dev/moq/pull/13172)) to settle its verdict (rejected: closing `#13170` and folding only a small-frame candidate into `recv-backing-pinning.md`; closing outright).
+Decided 2026-12-22 (maintainer, `/quest-import` triage): ✅ plan `#13170` as a separate bench-gated spike in `m4`, after the [relay fast-path spike's verdict](/quest/m4/relay-fast-path/README.md#spike-verdict) ([moq-dev/moq#13172](https://github.com/moq-dev/moq/pull/13172)) (rejected: closing `#13170` and folding only a small-frame candidate into `recv-backing-pinning.md`; closing outright).
 
 Verified baseline facts on `main` (ground the comparison in what the code actually does):
 
@@ -21,7 +21,7 @@ Verified baseline facts on `main` (ground the comparison in what the code actual
 What to prototype and measure:
 
 1. If [Fix COPY_WHOLE spanning-chunk and first-frame recv64k heap pinning](/quest/m4/perf/recv-backing-pinning.md) has not landed yet, fix `rs/moq-net/benches/backing.rs:306-318` first so each group's first frame goes through `GroupRecv` instead of bypassing `poll_read_frame`.
-2. Benchmark three storage candidates head-to-head against `main` (and account for the frame-storage interface settled by [relay-fast-path-spike](/quest/0.22.x/relay-fast-path-spike.md); because that spike lands only its verdict and plan updates while the SPMC ring code lands later in [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md), note whether `spmc-fanout` is already on `main` when measuring `chat`/`fanout` and whether any win holds under the ring's storage layout):
+2. Benchmark three storage candidates head-to-head against `main` (and account for the ring's log, which the [verdict](/quest/m4/relay-fast-path/README.md#spike-verdict) keeps on the track; the ring code lands later in [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md), so note whether `spmc-fanout` is already on `main` when measuring `chat`/`fanout` and whether any win holds under the ring's storage layout):
    - Current `rs/moq-net/src/model/frame/segment.rs` + `COPY_WHOLE` baseline.
    - Packed small-frame blocks (reclaimed without `crossbeam-epoch`, e.g. per-block refcount or shard-local reclamation) while keeping `frame/segment.rs` for large chunked frames.
    - Split append-only `StreamSlab` + compact `SliceRef` for both small and chunked frames.
@@ -33,10 +33,6 @@ What to prototype and measure:
 
 Public API: none (spike). Wire: none.
 
-## Required
-
-- [Spike: lock-free SPMC fanout ring and live-edge fast path](/quest/0.22.x/relay-fast-path-spike.md) - settles the fast-path fanout verdict and whether overlapping `m4/perf/` storage work survives (claimed by [moq-dev/moq#13172](https://github.com/moq-dev/moq/pull/13172))
-
 ## Closes
 
 - [#13170](https://github.com/moq-dev/moq/issues/13170)
@@ -45,5 +41,5 @@ Public API: none (spike). Wire: none.
 
 - [Fix COPY_WHOLE spanning-chunk and first-frame recv64k heap pinning](/quest/m4/perf/recv-backing-pinning.md) - fixes `benches/backing.rs`'s first-frame bypass
 - [Delete deprecated kio::log and crossbeam-epoch](/quest/0.23/delete-kio-log.md) - removes `crossbeam-epoch`, ruling out epoch-based slab reclamation
-- [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) - implements the lock-free fanout ring if the spike succeeds
+- [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) - implements the lock-free fanout ring
 - [Slab-pooled zero-copy kuic](/quest/m4/relay-fast-path/quic-engine.md) - owns `kuic` send-buffer storage past `moq-net`'s `Bytes` boundary
